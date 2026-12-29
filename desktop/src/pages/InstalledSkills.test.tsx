@@ -8,6 +8,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { api, ApiError } from '@/api/client'
 import { marketApi } from '@/api/market'
+import * as clipboard from '@/lib/clipboard'
 import type { SkillDetail } from '@/types/skill'
 
 vi.mock('@/components/markdown/MarkdownRenderer', () => ({ MarkdownRenderer: () => <div /> }))
@@ -136,6 +137,18 @@ describe('InstalledSkills', () => {
     },
   )
 
+  it('keeps a market copy without proof inspectable with a copyable local path', async () => {
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    render(<InstalledSkills />)
+    selectSkill({ ...detail, marketMeta: legacy })
+    expect(screen.getByText(detail.skillRoot)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy path' }))
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeVisible()
+    expect(copy).toHaveBeenCalledExactlyOnceWith(detail.skillRoot)
+    expect(screen.queryByRole('button', { name: 'Uninstall' })).toBeNull()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
   it('never uses a local confirmation for a different directory', () => {
     render(<InstalledSkills />)
     selectSkill({ ...alice, localUninstall: { ...confirmation, dirName: 'other' } })
@@ -224,6 +237,37 @@ describe('InstalledSkills', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(useSkillStore.getState().selectedSkill).toBe(selected)
     expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'error', message: expect.stringMatching(/version changed/i) })
+  })
+
+  it.each(['CONFLICT', 'MARKET_NOT_MANAGED'])('requires a fresh local check and separate confirmation after %s', async code => {
+    useSessionStore.setState({ activeSessionId: 'a', sessions: [{ id: 'a', workDir: '/fixture/project' } as never] })
+    vi.mocked(api.post).mockRejectedValueOnce(new ApiError(409, { error: code }))
+    const read = vi.spyOn(api, 'get').mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ detail: bob })
+    render(<InstalledSkills />)
+    selectSkill({ ...alice, marketUninstallToken: 'c'.repeat(64) }, '/fixture/project')
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' })) })
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall-local', confirmation, expect.anything())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByTestId('local-skill-uninstall-button')).toBeNull()
+    expect(screen.getByText(detail.skillRoot)).toBeVisible()
+    const check = screen.getByRole('button', { name: 'Check again' })
+    expect(check).toHaveAccessibleDescription(/version changed/i)
+
+    await act(async () => { fireEvent.click(check) })
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to load skill details')
+    expect(screen.queryByTestId('local-skill-uninstall-button')).toBeNull()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check again' })) })
+    expect(read).toHaveBeenLastCalledWith('/api/skills/detail?source=user&name=example&cwd=%2Ffixture%2Fproject', expect.anything())
+    expect(screen.getByText('@bob')).toBeVisible()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    expect(screen.getByRole('dialog')).toHaveTextContent('@bob')
+    expect(api.post).toHaveBeenCalledTimes(1)
+    await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' })) })
+    expect(api.post).toHaveBeenCalledTimes(2)
+    expect(api.post).toHaveBeenLastCalledWith('/api/market/uninstall-local', bob.localUninstall, expect.anything())
+    expect(marketApi.uninstall).not.toHaveBeenCalled()
   })
 
   it('requires the local confirmation even if a host returned a market marker', () => {

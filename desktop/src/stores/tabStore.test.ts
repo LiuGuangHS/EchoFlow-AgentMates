@@ -98,6 +98,24 @@ describe('tabStore', () => {
     useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
     expect(localStorage.getItem(key)).toBeNull()
     expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(raw)
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it.each(['restore', 'save'])('reports a malformed legacy layout on %s without shadowing it', async operation => {
+    const raw = '{"openTabs":null}'
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTabs, raw)
+
+    if (operation === 'restore') {
+      await useTabStore.getState().restoreTabs()
+    } else {
+      useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    }
+
+    expect(useUIStore.getState().toasts).toMatchObject([
+      { type: 'error', action: { onClick: expect.any(Function) } },
+    ])
+    expect(localStorage.getItem('agentmates-open-tabs')).toBeNull()
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(raw)
   })
 
   it('keeps extension fields through migration, restore, reorder and a second launch', async () => {
@@ -237,6 +255,19 @@ describe('tabStore', () => {
     expect(closed).toHaveLength(10)
     expect(closed[0]).toBe('session-2')
     expect(closed[9]).toBe('session-11')
+  })
+
+  it('allows a reused session id back into closed tabs only on a new connection', () => {
+    const store = useTabStore.getState()
+    const id = 'deleted-on-previous-host'
+    store.openTab(id, 'Old')
+    store.markSessionsDeleted([id])
+    store.closeTab(id)
+    expect(store.takeClosedSessionTab()).toBeNull()
+    endConnection()
+    store.openTab(id, 'New')
+    store.closeTab(id)
+    expect(store.takeClosedSessionTab()).toEqual({ sessionId: id, title: 'New' })
   })
 
   it('refreshes an existing tab title when opening the same session again', () => {
@@ -508,6 +539,58 @@ describe('tabStore', () => {
     expect(useTabStore.getState().activeTabId).toBe(MARKET_TAB_ID)
   })
 
+  it.each(['list', 'summary', 'failure'])('drops a late restore %s after switching connections twice', async stage => {
+    const session = historicalSummary()
+    const layout = JSON.stringify({ openTabs: [{ sessionId: session.id, title: 'Saved' }], activeTabId: session.id })
+    localStorage.setItem('agentmates-open-tabs', layout)
+    const list = vi.mocked(sessionsApi.list)
+    const summary = vi.mocked(sessionsApi.getSummary)
+    if (stage === 'failure') list.mockRejectedValueOnce(new Error('Old connection failed'))
+    else summary.mockResolvedValueOnce(session)
+    const restoring = useTabStore.getState().restoreTabs()
+    if (stage === 'summary') {
+      await Promise.resolve()
+      expect(summary).toHaveBeenCalledOnce()
+    }
+    endConnection()
+    endConnection()
+    await restoring
+
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null, pendingRestore: null })
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useSessionRuntimeStore.getState().selections).toEqual({})
+    expect(useUIStore.getState().toasts).toEqual([])
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(layout)
+    expect(list.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+    if (stage === 'summary') expect(summary.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+    else expect(summary).not.toHaveBeenCalled()
+  })
+
+  it('does not retry or save pending tabs from a previous connection', async () => {
+    const key = 'agentmates-open-tabs'
+    localStorage.setItem(key, JSON.stringify({ openTabs: [{ sessionId: 'old', title: 'Old' }], activeTabId: 'old' }))
+    vi.mocked(sessionsApi.list).mockRejectedValueOnce(new Error('Offline'))
+    await useTabStore.getState().restoreTabs()
+    const retry = useUIStore.getState().toasts[0]!.action!.onClick
+    endConnection()
+    useTabStore.getState().openTab('current', 'Current')
+    retry()
+    expect(sessionsApi.list).toHaveBeenCalledOnce()
+    expect(JSON.parse(localStorage.getItem(key)!).openTabs.map((tab: { sessionId: string }) => tab.sessionId)).toEqual(['current'])
+  })
+
+  it('keeps the layout retryable when a restore summary has a different ID', async () => {
+    const layout = JSON.stringify({ openTabs: [{ sessionId: 'saved', title: 'Saved' }], activeTabId: 'saved' })
+    localStorage.setItem('agentmates-open-tabs', layout)
+    vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce(historicalSummary('wrong'))
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useSessionRuntimeStore.getState().selections).toEqual({})
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(layout)
+    expect(useUIStore.getState().toasts[0]?.action).toBeDefined()
+  })
+
   it('restores historical session tabs by id with metadata ready before activation', async () => {
     const historical = historicalSummary()
     localStorage.setItem('agentmates-open-tabs', JSON.stringify({
@@ -533,8 +616,8 @@ describe('tabStore', () => {
       unsubscribe()
     }
 
-    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
-    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id)
+    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { signal: expect.any(AbortSignal) })
+    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id, { signal: expect.any(AbortSignal) })
     expect(metadataAtActivation).toEqual({
       session: historical,
       runtime: { providerId: 'historical-provider', modelId: 'historical-model', effortLevel: 'high' },
@@ -604,7 +687,7 @@ describe('tabStore', () => {
 
     await useTabStore.getState().restoreTabs()
 
-    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id)
+    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id, { signal: expect.any(AbortSignal) })
     expect(useTabStore.getState().tabs).toEqual([
       { sessionId: historical.id, title: historical.title, type: 'session', status: 'idle' },
     ])
@@ -647,7 +730,7 @@ describe('tabStore', () => {
 
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([available.id])
     expect(useTabStore.getState().activeTabId).toBe(available.id)
-    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
+    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { signal: expect.any(AbortSignal) })
   })
 
   it('preserves saved tabs when a historical lookup has a transient failure', async () => {
@@ -755,14 +838,14 @@ describe('tabStore', () => {
     })
     const retry = store.restoreTabs()
     if (timing === 'during') {
-      await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledWith('A'))
+      await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledWith('A', { signal: expect.any(AbortSignal) }))
     }
     store.openTab('A', 'Reopened')
     store.closeTab('A')
     if (timing === 'during') rejectA(new Error('timeout'))
     await retry
 
-    if (timing === 'before') expect(sessionsApi.getSummary).not.toHaveBeenCalledWith('A')
+    if (timing === 'before') expect(vi.mocked(sessionsApi.getSummary).mock.calls.map(([id]) => id)).not.toContain('A')
     expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['B'])
     expect(useTabStore.getState().activeTabId).toBe('B')
     expect(JSON.parse(localStorage.getItem(key)!).openTabs).toMatchObject([{ sessionId: 'B' }])
@@ -844,7 +927,7 @@ describe('tabStore', () => {
     expect(sessionsApi.getSummary).toHaveBeenCalledTimes(ids.length)
     expect(maximumActiveRequests).toBe(1)
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(ids)
-    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
+    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { signal: expect.any(AbortSignal) })
   })
 
   it.each(['2026-08-01T00:00:00.000Z', '2026-08-02T00:00:00.000Z'])(
@@ -887,7 +970,7 @@ describe('tabStore', () => {
       resolveSummary(historical)
       await restoring
 
-      expect(sessionsApi.list).toHaveBeenNthCalledWith(1, { limit: 200 })
+      expect(sessionsApi.list).toHaveBeenNthCalledWith(1, { limit: 200 }, { signal: expect.any(AbortSignal) })
       expect(sessionsApi.list).toHaveBeenNthCalledWith(2, { view: 'sidebar', perProjectLimit: 6 })
       expect(useSessionStore.getState().sessions.find((session) => session.id === freshRecent.id))
         .toEqual(freshRecent)

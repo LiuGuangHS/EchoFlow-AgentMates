@@ -33,7 +33,7 @@ export function RemoteMcpSync({ choice, busy, onAction }: Props) {
   const t = useTranslation()
   const message = useId()
   const [confirm, setConfirm] = useState<'replace' | 'rollback'>()
-  const { operation, status, name } = choice
+  const { operation, status, name, unconfirmed } = choice
   const changes = (Object.keys(fields) as (keyof typeof fields)[])
     .filter(field => choice.changes?.includes(field)).map(field => t(fields[field]))
   return (
@@ -42,8 +42,8 @@ export function RemoteMcpSync({ choice, busy, onAction }: Props) {
         <div className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]">
           <p>{t('settings.tab.mcp')} · {name}</p>
           <div id={message} className="text-[13px] text-[var(--color-text-secondary)]"
-            role={status === 'failed' ? 'alert' : 'status'}>
-            <p>{t(statuses[status])}</p>
+            role={unconfirmed || status === 'failed' ? 'alert' : 'status'}>
+            <p>{t(unconfirmed ? 'remoteHost.syncUnknown' : statuses[status])}</p>
             {changes.length > 0 && <p>{t('remoteHost.mcpChanges', { fields: changes.join(', ') })}</p>}
             <ul>
               {(Object.keys(checks) as RemoteMcpCheck[]).map(key => {
@@ -54,6 +54,10 @@ export function RemoteMcpSync({ choice, busy, onAction }: Props) {
             </ul>
           </div>
         </div>
+        {unconfirmed && operation === 'apply' && (
+          <Button variant="secondary" disabled={busy} aria-describedby={message}
+            onClick={() => void onAction('preflight')}>{t(actions.preflight)}</Button>
+        )}
         {operation && (
           <Button variant="secondary" disabled={busy} aria-describedby={message} onClick={() => {
             if (operation === 'replace' || operation === 'rollback') setConfirm(operation)

@@ -1,5 +1,4 @@
 import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
-import memoize from 'lodash-es/memoize.js'
 import { z } from 'zod/v4'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -59,31 +58,30 @@ function getDeferredToolsCacheKey(deferredTools: Tools): string {
     .join(',')
 }
 
-/**
- * Get tool description, memoized by tool name.
- * Used for keyword search scoring.
- */
-const getToolDescriptionMemoized = memoize(
-  async (toolName: string, tools: Tools): Promise<string> => {
-    const tool = findToolByName(tools, toolName)
-    if (!tool) {
-      return ''
-    }
-    return tool.prompt({
-      getToolPermissionContext: async () => ({
-        mode: 'default' as const,
-        additionalWorkingDirectories: new Map(),
-        alwaysAllowRules: {},
-        alwaysDenyRules: {},
-        alwaysAskRules: {},
-        isBypassPermissionsModeAvailable: false,
-      }),
-      tools,
-      agents: [],
-    })
-  },
-  (toolName: string) => toolName,
-)
+// A refreshed MCP tool can have a new description under the same name.
+// Cache the resolved tool so SDK overrides follow normal lookup precedence.
+let descriptions = new WeakMap<Tool, Promise<string>>()
+
+async function getToolDescriptionMemoized(toolName: string, tools: Tools): Promise<string> {
+  const tool = findToolByName(tools, toolName)
+  if (!tool) return ''
+  const cached = descriptions.get(tool)
+  if (cached) return cached
+  const description = tool.prompt({
+    getToolPermissionContext: async () => ({
+      mode: 'default' as const,
+      additionalWorkingDirectories: new Map(),
+      alwaysAllowRules: {},
+      alwaysDenyRules: {},
+      alwaysAskRules: {},
+      isBypassPermissionsModeAvailable: false,
+    }),
+    tools,
+    agents: [],
+  })
+  descriptions.set(tool, description)
+  return description
+}
 
 /**
  * Invalidate the description cache if deferred tools have changed.
@@ -94,13 +92,13 @@ function maybeInvalidateCache(deferredTools: Tools): void {
     logForDebugging(
       `ToolSearchTool: cache invalidated - deferred tools changed`,
     )
-    getToolDescriptionMemoized.cache.clear?.()
+    clearToolSearchDescriptionCache()
     cachedDeferredToolNames = currentKey
   }
 }
 
 export function clearToolSearchDescriptionCache(): void {
-  getToolDescriptionMemoized.cache.clear?.()
+  descriptions = new WeakMap()
   cachedDeferredToolNames = null
 }
 

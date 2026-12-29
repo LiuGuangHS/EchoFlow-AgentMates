@@ -385,6 +385,23 @@ test.each(['exit', 'unmount'])('a pending check cannot install after %s', async 
   }
 })
 
+test('an unreadable existing configuration never reaches workflow setup', async () => {
+  const { press, gh, install, screen } = await wizard({ key: 'fixture-key', workflow: true })
+  gh.mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'read failed' })
+  await press('\r')
+  expect(gh.mock.calls.at(-1)?.[1].slice(0, 2)).toEqual(['secret', 'list'])
+  expect(install).not.toHaveBeenCalled()
+  await screen('Could not check existing repository secrets')
+})
+
+test('a case-insensitive existing secret name without metadata still requires a choice', async () => {
+  const { press, gh, install, screen } = await wizard({ key: 'fixture-key' })
+  gh.mockResolvedValueOnce({ code: 0, stdout: 'anthropic_api_key\n', stderr: '' })
+  await press('\r')
+  expect(install).not.toHaveBeenCalled()
+  await screen('Setup API key secret')
+})
+
 test('two confirmations in one terminal read start only one installation', async () => {
   const { press, screen, submission } = await wizard({ key: 'fixture-key', secret: true })
   await press('\r')

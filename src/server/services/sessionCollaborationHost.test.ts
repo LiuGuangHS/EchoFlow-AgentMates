@@ -456,6 +456,65 @@ test('only an explicit successful root result persists completion, and a stop fe
   expect((await service.listCompletionStates()).find(row => row.id === 'failed')).toEqual({ id: 'failed', state: 'stopped' })
 })
 
+test('mobile activity reads the emitted root result on its first poll without holding a live approval', async () => {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = directory
+  const { getMobileSessionActivity } = await import('./mobileSessionActivityRuntime.js')
+  const { cronScheduler } = await import('./cronScheduler.js')
+  const handler = await import('../ws/handler.js')
+  const plans = await import('../../utils/swarm/teamPlanStore.js')
+  const dispose = configureSessionCollaborationHost('127.0.0.1', 1234)
+  const entered = Promise.withResolvers<void>()
+  const hold = Promise.withResolvers<void>()
+  const done = Promise.withResolvers<void>()
+  let first: ReturnType<typeof getMobileSessionActivity> | undefined
+  try {
+    const service = await getSessionCollaborationService()
+    await service.onUserInput('resumed', { dispatch: false })
+    spyOn(cronScheduler, 'getRunsPage').mockResolvedValue({ runs: [], revisionToken: 'fixture' } as never)
+    spyOn(plans, 'listTeamPlansAwaitingReview').mockResolvedValue([])
+    const live = spyOn(handler, 'listMobileSessionActivity').mockReturnValue([{ id: 'resumed', activityState: 'idle' }])
+    const save = service.onSessionState.bind(service)
+    spyOn(service, 'onSessionState').mockImplementationOnce(async (...args) => {
+      entered.resolve()
+      try {
+        await hold.promise
+        await save(...args)
+      } finally { done.resolve() }
+    })
+    emitSessionTurnEvent({ type: 'output', sessionId: 'resumed', message: {
+      type: 'result', is_error: false, subtype: 'success', uuid: 'resumed-result',
+    } })
+    await entered.promise
+    let read = false
+    first = getMobileSessionActivity().then(rows => { read = true; return rows })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    live.mockReturnValue([{ id: 'other', activityState: 'waiting', requestId: 'ask', toolName: 'AskUserQuestion' }])
+    const waiting = await getMobileSessionActivity()
+    expect(waiting.find(row => row.id === 'other')).toMatchObject({ activityState: 'waiting', requestId: 'ask' })
+    expect(waiting.find(row => row.id === 'resumed')?.terminalOutcome).toBeUndefined()
+    live.mockReturnValue([{ id: 'resumed', activityState: 'idle' }])
+    expect(read).toBe(false)
+    hold.resolve()
+    const completed = (await first).find(row => row.id === 'resumed')
+    expect(completed?.terminalOutcome).toBe('completed')
+    expect(completed?.completedAt).toBeGreaterThan(0)
+    expect((await getMobileSessionActivity()).find(row => row.id === 'resumed')).toEqual(completed)
+    live.mockReturnValue([{ id: 'resumed', activityState: 'running' }])
+    expect((await getMobileSessionActivity()).find(row => row.id === 'resumed')?.terminalOutcome).toBeUndefined()
+    emitSessionTurnEvent({ type: 'stopped', sessionId: 'resumed' })
+    live.mockReturnValue([{ id: 'resumed', activityState: 'idle' }])
+    expect((await getMobileSessionActivity()).find(row => row.id === 'resumed')).toMatchObject({ terminalOutcome: 'stopped' })
+  } finally {
+    hold.resolve()
+    if (first) await Promise.allSettled([first, done.promise])
+    dispose()
+    mock.restore()
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+})
+
 test('host rejects unavailable source workspace explicitly instead of silently choosing another directory', async () => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory

@@ -7,11 +7,15 @@ import type { TaskRun } from '../types/task'
 import { useScheduledTaskDesktopNotifications } from './useScheduledTaskDesktopNotifications'
 
 const { get } = vi.hoisted(() => ({ get: vi.fn() }))
-vi.mock('../api/client', () => ({ api: { get } }))
+vi.mock('../api/client', () => ({
+  api: { get },
+  getDefaultBaseUrl: () => 'http://127.0.0.1:3456',
+}))
 vi.mock('../lib/desktopRuntime', () => ({
   whenDesktopServerReady: async () => {},
   isDesktopRuntime: () => desktop,
   getServerBaseUrl: () => serverUrl,
+  isLoopbackServerUrl: (url: string) => new URL(url).hostname === '127.0.0.1',
 }))
 vi.mock('../stores/settingsStore', () => ({
   useSettingsStore: { getState: () => ({ desktopNotificationsEnabled: true }) },
@@ -21,8 +25,8 @@ vi.mock('../lib/desktopHost', () => ({ getDesktopHost: () => { throw Error('Unex
 const start = Date.parse('2026-05-03T00:00:30Z')
 const idsKey = 'agentmates.notifiedDesktopTaskRuns.v1'
 const scanKey = 'agentmates.scheduledTaskNotificationScan.v1'
-const scan = () => JSON.parse(localStorage.getItem(scanKey)!)
-const ids = (): string[] => JSON.parse(localStorage.getItem(idsKey) ?? '[]')
+const scan = (scope = '') => JSON.parse(localStorage.getItem(scanKey + scope)!)
+const ids = (scope = ''): string[] => JSON.parse(localStorage.getItem(idsKey + scope) ?? '[]')
 const tasks = ['one', 'two', 'three'].map(id => ({
   id, name: id, notification: { enabled: true, channels: ['desktop'] },
 }))
@@ -109,7 +113,7 @@ beforeEach(() => {
   vi.setSystemTime(start)
   localStorage.clear()
   revision = 1
-  serverUrl = 'https://a.invalid'
+  serverUrl = 'http://127.0.0.1:3456'
   desktop = true
   rows.length = sent.length = pages.length = details.length = 0
   get.mockReset().mockImplementation(response)
@@ -320,6 +324,7 @@ it('discards a late page from an old connection and can poll the replacement imm
 
 it('does not send the previous cursor or share a delivery key with a different connection', async () => {
   desktop = false
+  serverUrl = 'https://a.invalid'
   rows.push(...Array.from({ length: 55 }, (_, i) => run(i)))
   const previous = rows.slice()
   await mount()
@@ -356,6 +361,7 @@ it('keeps the desktop cursor when a local server restarts on another port', asyn
 
 it('does not resume the old browser server cursor after switching while unmounted', async () => {
   desktop = false
+  serverUrl = 'https://a.invalid'
   rows.push(...Array.from({ length: 55 }, (_, i) => run(i)))
   const first = await mount()
   first.unmount()
@@ -370,6 +376,7 @@ it('does not resume the old browser server cursor after switching while unmounte
 
 it('keeps an accepted in-flight delivery with its server and abandons the rest of its old page', async () => {
   desktop = false
+  serverUrl = 'https://a.invalid'
   rows.push(run(1), run(2))
   let finish!: (result: boolean) => void
   const send = vi.fn().mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve })).mockReturnValue(true)
@@ -380,18 +387,48 @@ it('keeps an accepted in-flight delivery with its server and abandons the rest o
   rows.splice(0, rows.length, run(3))
   endConnection()
   await vi.advanceTimersByTimeAsync(0)
-  const replacement = scan()
+  const firstScope = ':' + encodeURIComponent('https://a.invalid')
+  const secondScope = ':' + encodeURIComponent('https://b.invalid')
+  const replacement = scan(secondScope)
+  expect(replacement.boundary.runId).toBe('r-3')
   finish(true)
   await vi.advanceTimersByTimeAsync(0)
   expect(send).toHaveBeenCalledTimes(2)
-  expect(scan()).toEqual(replacement)
-  expect(ids()).toEqual(['r-3'])
+  expect(scan(secondScope)).toEqual(replacement)
+  expect(ids(secondScope)).toEqual(['r-3'])
+  expect(ids(firstScope)).toEqual(['r-1'])
+  expect(ids()).toEqual([])
   serverUrl = 'https://a.invalid'
   rows.splice(0, rows.length, run(1), run(2))
   endConnection()
   await vi.advanceTimersByTimeAsync(0)
   expect(send).toHaveBeenCalledTimes(3)
-  expect(ids()).toEqual(['r-1', 'r-2'])
+  expect(ids(firstScope)).toEqual(['r-1', 'r-2'])
+  expect(ids(secondScope)).toEqual(['r-3'])
+})
+
+it('resumes the original server cursor after switching paths and a cold remount', async () => {
+  desktop = false
+  serverUrl = 'https://a.invalid/first'
+  rows.push(...Array.from({ length: 55 }, (_, i) => run(i)))
+  const previous = rows.slice()
+  const first = await mount()
+  expect(sent).toHaveLength(50)
+  first.unmount()
+  serverUrl = 'https://a.invalid/second'
+  rows.splice(0, rows.length, run(54))
+  endConnection()
+  const second = await mount()
+  expect(pages[pages.length - 1]?.cursor).toBeNull()
+  expect(sent.slice(50)).toEqual(['r-54'])
+  second.unmount()
+  installSender()
+  serverUrl = 'https://a.invalid/first'
+  rows.splice(0, rows.length, ...previous)
+  endConnection()
+  await mount()
+  expect(pages[pages.length - 1]?.cursor).toBe('1:50')
+  expect(sent.slice(51)).toEqual(['r-0', 'r-1', 'r-2', 'r-3', 'r-4'])
 })
 
 it('keeps progress in memory on a future desktop schema without writing either v1 value', async () => {

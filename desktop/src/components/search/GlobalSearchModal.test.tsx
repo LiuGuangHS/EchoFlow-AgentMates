@@ -594,7 +594,11 @@ describe('GlobalSearchModal', () => {
       fireEvent.click(screen.getByText(session.title))
       rerender(<GlobalSearchModal open={false} onClose={close} />)
       expect(sessionsApi.getHistoryPage).toHaveBeenCalledOnce()
-      if (change === 'device') act(() => endConnection())
+      const replacement = { ...ready(), messages: mapHistoryMessagesToUiMessages([second]), historyPage: page('older') }
+      if (change === 'device') act(() => {
+        endConnection()
+        useChatStore.setState({ sessions: { chat: replacement } })
+      })
       if (change === 'archive') act(() => useSessionStore.setState({ sessions: [{ ...session, archived: true }] }))
       if (change === 'tab') act(() => {
         useTabStore.setState({ activeTabId: 'other' })
@@ -603,6 +607,7 @@ describe('GlobalSearchModal', () => {
       if (change === 'new search') rerender(<GlobalSearchModal open onClose={close} />)
       if (change === 'unmount') unmount()
       await act(async () => finish())
+      if (change === 'device') expect(useChatStore.getState().sessions.chat).toBe(replacement)
       expect(useTrajectoryViewStore.getState().nav).toBeNull()
       expect(sessionsApi.getHistoryPage).toHaveBeenCalledOnce()
     })

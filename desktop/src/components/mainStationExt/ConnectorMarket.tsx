@@ -3,6 +3,7 @@ import { Cable } from 'lucide-react'
 import { create } from 'zustand'
 import { mainStationExtApi, type ConnectorCatalogItem } from '@/api/mainStationExt'
 import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { useUIStore } from '@/stores/uiStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -51,32 +52,48 @@ export function ConnectorMarket() {
   const submittingToken = tokenTarget !== null && installingSlugs.has(tokenTarget.slug)
   const [tokenInput, setTokenInput] = useState('')
   const [modalError, setModalError] = useState<string | null>(null)
+  // Old buttons can still receive a click before React commits the new catalog.
+  const connection = connectionSignal()
   const selection = useRef(0)
+  const catalogRequest = useRef(0)
 
   useLayoutEffect(() => () => { selection.current++ }, [])
 
-  const clearSelection = () => {
+  const clearSelection = useCallback(() => {
     selection.current++
     setTokenTarget(null)
     setTokenInput('')
     setModalError(null)
-  }
+  }, [])
 
   const load = useCallback(async () => {
+    const requestId = ++catalogRequest.current
     setLoading(true)
     setLoadError(null)
     try {
       const result = await mainStationExtApi.listConnectors()
-      setItems(result.items ?? [])
+      if (requestId === catalogRequest.current) setItems(result.items ?? [])
     } catch (error) {
+      if (requestId !== catalogRequest.current) return
       const code = apiErrorCode(error)
       setLoadError(code in ERROR_KEY_MAP ? t(ERROR_KEY_MAP[code]!) : t('mainStationExt.loadFailed'))
     } finally {
-      setLoading(false)
+      if (requestId === catalogRequest.current) setLoading(false)
     }
   }, [t])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+    const unsubscribe = subscribeConnection(() => {
+      clearSelection()
+      setItems([])
+      void load()
+    })
+    return () => {
+      catalogRequest.current++
+      unsubscribe()
+    }
+  }, [clearSelection, load])
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -88,23 +105,24 @@ export function ConnectorMarket() {
 
   const performInstall = async (item: InstallTarget, tokenValue?: string) => {
     const pending = useInstallingSlugs.getState()
-    if (item.requestId !== selection.current || pending.has(item.slug)) return
+    if (connection.aborted || item.requestId !== selection.current || pending.has(item.slug)) return
     useInstallingSlugs.setState(new Set(pending).add(item.slug), true)
     setModalError(null)
     try {
       const result = await mainStationExtApi.installConnector(item.slug, tokenValue ? { tokenValue } : {})
+      if (connection.aborted) return
       if (item.requestId === selection.current) clearSelection()
       addToast({
         type: 'success',
         message: t('mainStationExt.installSuccess', { name: result.mcpName }),
       })
     } catch (error) {
+      if (connection.aborted) return
       const code = apiErrorCode(error)
-      const message = code === 'CONNECTOR_COMMAND_UNAVAILABLE'
-        ? t('mainStationExt.commandUnavailable')
-        : code in ERROR_KEY_MAP
-          ? t(ERROR_KEY_MAP[code]!)
-          : t('mainStationExt.installFailed', { message: error instanceof Error ? error.message : String(error) })
+      const detail = error instanceof Error ? error.message : String(error)
+      const message = code in ERROR_KEY_MAP
+        ? t(ERROR_KEY_MAP[code]!)
+        : t('mainStationExt.installFailed', { message: tokenValue ? detail.replaceAll(tokenValue, '•••') : detail })
       if (tokenValue && item.requestId === selection.current) setModalError(message)
       else addToast({ type: 'error', message: `${localizedName(item)} · ${message}` })
     } finally {
@@ -115,6 +133,7 @@ export function ConnectorMarket() {
   }
 
   const handleInstallClick = (item: ConnectorCatalogItem) => {
+    if (connection.aborted) return
     clearSelection()
     const requestId = selection.current
     void (async () => {

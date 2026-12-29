@@ -17,40 +17,43 @@ order: 15
 
 ## 第四轮复审（2026-12-29 UTC）
 
-本轮以 `288a315ada18d216250b4e3f14cd31e6f895d4e8` 为本地修复起点，沿用 T01～T24 和[质量计划](quality-gate-plan.md)的编号。下文前三轮的失败、重试和勾选属于各自的候选。
+本轮从 `288a315ada18d216250b4e3f14cd31e6f895d4e8` 接手。2026-12-29 15:24 UTC，远端 main 前进至 `e21d97fa4bb2ca04740ffc8408e5ce9b184a96e4`。已从该 SHA 另建干净副本，以它作为下表主线、当前交付基线及本地增量比较点。未提交候选由补丁摘要标识，受测工作树另列。沿用 T01～T24 和[质量计划](quality-gate-plan.md)的编号。下文前三轮的失败、重试和勾选属于各自的候选。
 
 | 范围 | 提交 | 文件 | 增 / 删行 | 用途 |
 | --- | ---: | ---: | ---: | --- |
 | v0.7.7 → v0.8.0 | 251 | 2,477 | 163,496 / 37,369 | 已发布标签间差异 |
-| v0.8.0 → 本轮起点 | 609 | 1,900 | 121,241 / 23,245 | 标签后的主线 |
-| v0.7.7 → 本轮起点 | 860 | 3,426 | 279,917 / 55,794 | 累计新增 848、修改 2,507、删除 57、改名 14 |
-| v0.8.0 同版工作台修复 `f54addb51` → 本轮起点 | 599 | 1,892 | 120,030 / 23,325 | 核对用户实际收到的修复 |
-| `7463aee69` → 本轮起点 | 10 | 32 | 739 / 117 | 上次交接后的推送及远端增量覆盖 |
-| 本轮起点 → 接手时主工作树 | 0 | 8 | 167 / 34 | 并行工作流和覆盖报告调整，另行核验 |
+| v0.8.0 → 主线 | 619 | 1,957 | 125,608 / 24,861 | 新增 322、修改 1,630、删除 4、改名 1 |
+| v0.7.7 → 主线 | 870 | 3,457 | 284,164 / 57,290 | 新增 861、修改 2,525、删除 57、改名 14 |
+| v0.8.0 同版工作台修复 `f54addb51` → 主线 | 609 | 1,952 | 124,423 / 24,967 | 核对用户实际收到的修复 |
+| `7463aee69` → 主线 | 20 | 137 | 5,310 / 1,937 | 历史交接后两批推送 |
+| `288a315ad` → 主线 | 10 | 115 | 4,684 / 1,933 | 当前推送检查的增量基线 |
+| `288a315ad` → 接手时主工作树 | 0 | 8 | 167 / 34 | 空暂存、无新增。开发包、保留期、工作流和覆盖改动独立复核，随后并行任务继续改写 |
 
 优先复核 T04～T09 和 T20 的原件、恢复与重复执行，再对照 T14～T18 的六目标报告、T10～T13 的检查资格和实际运行。每项反例用相同输入记录修复前后结果，T19、T21 复验组合改动。T22、T23 仍需同批制品与实机，T24 按证据分阶段判断。
 
 ### T01～T03 · 对账与影响矩阵
 
-历史标签分别指向 `a577f7c04557e9f143b2dccda88710da59e7bc49` 和 `ccbbca5c80c8bcc4c62426b262c62fc94d96ec8a`。治理代码 `f5846f2c7`、归档 `baec7cba6`、综合集成 `4be369934`、上次交接 `7463aee69` 均为本轮起点祖先，分别相距 31、30、15、10 个提交。后 10 个提交涉及录制隔离、远程恢复、微信登录、Android 下载失败缓存、Windows 版本核对、桌面与移动升版、回执校验及维护规范。
+历史标签分别指向 `a577f7c04557e9f143b2dccda88710da59e7bc49` 和 `ccbbca5c80c8bcc4c62426b262c62fc94d96ec8a`。治理代码 `f5846f2c7`、归档 `baec7cba6`、综合集成 `4be369934`、上次交接 `7463aee69` 均为当前主线祖先，分别相距 41、40、25、20 个提交。第一批 10 个提交涉及录制隔离、远程恢复、微信登录、Android 下载失败缓存、Windows 版本核对、桌面与移动升版、回执校验及维护规范。
+
+第二批 10 个提交涉及 Swift 清理和 LCOV（`535c436e7`）、CLI 编辑器（`7f6ebf8b7`）、仓库输入与渲染（`8f6391a2c`）、harness（`44334626d`）、根依赖（`22d970355`）、Electron 及 Vitest（`dfd3e0f0a`）、IM（`04748a79b`）、站点（`d4528863e`）、桌面与 Android 联合暂存（`b71cd80e5`）、发版记录（`e21d97fa4`）。该批无删除或改名。
 
 按 `git diff --name-status --find-renames` 归入目标路径，每列独立计算，改名只计一次。左两列有重复和相互抵消的改动。
 
-| 路径 | 0.7.7 → 0.8.0 | 0.8.0 → 起点 | 累计 | 入口与核查重点 |
+| 路径 | 0.7.7 → 0.8.0 | 0.8.0 → 主线 | 累计 | 入口与核查重点 |
 | --- | ---: | ---: | ---: | --- |
-| src/server | 511 | 256 | 592 | 服务端路由、会话写入者、执行绑定、投递回执、索引、远程主机 |
-| src 其余 | 443 | 418 | 743 | CLI、SDK、工具、上下文、团队邮箱、历史恢复与账号 |
-| desktop/src | 423 | 437 | 660 | 草稿、审批、持久化、工作区、轨迹和手机嵌入页 |
-| desktop/electron | 134 | 52 | 142 | 冷启动、IPC、原生窗口、权限、隧道和更新 |
-| desktop 其余 | 142 | 30 | 150 | sidecar、安装桥、打包与回执 |
-| adapters | 96 | 96 | 132 | 平台配对、分片、断线、附件与消息归属 |
-| mobile | 228 | 287 | 393 | 配对、独立运行、文件路由、审批、切网和通知 |
-| harness | 1 | 6 | 7 | native worker 装配、锁文件、宿主契约 |
+| src/server | 511 | 260 | 594 | 服务端路由、会话写入者、执行绑定、投递回执、索引、远程主机 |
+| src 其余 | 443 | 440 | 761 | CLI、SDK、工具、上下文、团队邮箱、历史恢复与账号 |
+| desktop/src | 423 | 439 | 660 | 草稿、审批、持久化、工作区、轨迹和手机嵌入页 |
+| desktop/electron | 134 | 53 | 143 | 冷启动、IPC、原生窗口、权限、隧道和更新 |
+| desktop 其余 | 142 | 33 | 150 | sidecar、安装桥、打包与回执 |
+| adapters | 96 | 105 | 134 | 平台配对、分片、断线、附件与消息归属 |
+| mobile | 228 | 288 | 394 | 配对、独立运行、文件路由、审批、切网和通知 |
+| harness | 1 | 8 | 9 | native worker 装配、锁文件、宿主契约 |
 | native | 70 | 0 | 70 | macOS / Windows 原生控制、权限、资源清理 |
-| scripts | 97 | 113 | 151 | 选检、覆盖、升级、交付和测试隔离 |
-| .github | 18 | 8 | 20 | 主线与 PR 检查、分诊、发布、依赖更新 |
-| docs | 194 | 122 | 229 | 双语指南、升级操作和历史计划 |
-| site | 89 | 43 | 92 | 首页、下载、更新与旧链接 |
+| scripts | 97 | 120 | 156 | 选检、覆盖、升级、交付和测试隔离 |
+| .github | 18 | 9 | 20 | 主线与 PR 检查、分诊、发布、依赖更新 |
+| docs | 194 | 123 | 229 | 双语指南、升级操作和历史计划 |
+| site | 89 | 47 | 92 | 首页、下载、更新与旧链接 |
 | 其余 | 31 | 32 | 45 | 品牌、启动器、依赖、仓库规范与说明 |
 
 删除项逐类追踪。终端图案转入 `LogoV2/AgentMatesMark.tsx`（`006d8b5f4`），旧 npm 提示随安装说明调整（`58c7c212c`）。SDK 从 `agentSdkTypes.ts` 导出 `sdk/coreTypes.ts`（`642598064`），轨迹复用 `trace/detail` 的消息块和区段（`d5c8692b1`）。其余删除包括分散的区域规范、旧锁、旧推送工作流与站点素材。14 次改名覆盖启动器、存储、sidecar、详情和 Android 驻留模块。SDK 编译兼容另见 G45，Android 包名与历史安装身份由 T23 实测。
@@ -59,9 +62,11 @@ order: 15
 | --- | --- |
 | 用户升级 T13 | v0.7.7 正式版 `447165522` 于 2026-11-16 发布，21 件。当前 v0.8.0 正式版 `498136560` 于 2026-12-26 发布，49 件含 21 件桌面、Android 0.1.7 及其记录和 26 件备份。同版先修 Windows（`81e34b849`），再修工作台（`f54addb51`）。按现行附件 ID 和摘要取包，保留修复前样本。[重建](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52078815767) · [放行](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52087509809) |
 | 草稿 | `497422095`、`497424811`、`497431250` 名为 v0.8.1～v0.8.3，目标均为 main，分别有 0、0、2 件，涉及旧 Android 0.1.5 / 0.1.6，无同名标签。另有 `497408177` 指向 `2ee0dfde7`，`444591407` 指向 `6d51d17eb`。保留历史内容，复用前另核归属。桌面 0.8.1、移动 0.1.8 处于源码准备阶段。 |
-| 主线质量 | 推送起点 `7463aee698b4843f076301f4ae35fc7d1756f928`，实际检查 `288a315ad`。首轮 Swift 排队取消，第二轮 19 项成功，跳过 harness、独立技能检查与 PR 审批。15 类选检仅 harness 关闭。桌面两片、服务端三片、索引、策略、原生、移动、IM、provider、聊天、Agent 流程及端到端、持久化、文档和覆盖均成功。五套覆盖报告 `18129448327` 仅计此次已提交变化，12/13 行（92.31%）。[选检](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/job/162373004454) · [重试](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/attempts/2) |
-| 独立检查 | 同一 SHA 的 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481226294) 失败，六语言成功，Swift 等待 macOS ARM64 容量，零步骤。最近 [Full Quality](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52410012741) 在 `7463aee69`，三个 job 成功，其中 agent-browser 缺席的 UI smoke 与回放跳过。该 SHA 的[推送检查](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52409963994)与 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52409961018) 已通过。 |
-| 本地 | Linux x64，Bun 1.4.3 与 packageManager 一致，Node 26.15.1。隔离树复制已有根、desktop、adapters、mobile、site、harness 依赖，未重新安装，锁文件与起点一致。主工作树的开发包范围、保存期、覆盖输出与发布等待改动独立复核。实际推送前重算 T21。 |
+| 当前主线 | [Main Quality 52551857398](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52551857398) 第 1 次，受测 `e21d97fa4`。10 成功、8 执行失败、1 汇总失败、Swift 取消、2 跳过。成功含选检、harness、服务端 1、provider、Agent 两项、持久化、移动、策略和文档。失败含服务端 2/3、桌面 1/2、原生、IM、聊天与覆盖。Swift 等待约 15 分钟，未获执行器，零步骤。技能测试和 push 审批按条件跳过。[CodeQL 52551854558](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52551854558) 七项均成功，含 Swift 分析。 |
+| 远端增量 T13 | [覆盖作业](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52551857398/job/162596326848) 附件 `18158599970` 的 SHA-256 为 `8ad80c281a9479e88f1fa8e2321a081833f93b2d23cfb8759939386b3f71d50b`，已独立核验。以 `288a315ad` 起算，实测 215/247（87.04%，门槛 90%）。另有 179 行因 IM 与桌面失败无法计量。根进程退出 1，5 个断言失败，三个根套件的 passed 仅指 LCOV 可计量。IM 1 例失败。桌面 9 文件 49 例失败、37 跳过。 |
+| 前次质量 | 推送起点 `7463aee698b4843f076301f4ae35fc7d1756f928`，实际检查 `288a315ad`。首轮 Swift 排队取消，第二轮 19 项成功，跳过 harness、独立技能检查与 PR 审批。15 类选检仅 harness 关闭。桌面两片、服务端三片、索引、策略、原生、移动、IM、provider、聊天、Agent 流程及端到端、持久化、文档和覆盖均成功。五套覆盖报告 `18129448327` 仅计此次已提交变化，12/13 行（92.31%）。[选检](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/job/162373004454) · [重试](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/attempts/2) |
+| 历史独立检查 | `288a315ad` 的 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481226294) 失败，六语言成功，Swift 等待 macOS ARM64 容量，零步骤。最近 [Full Quality](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52410012741) 在 `7463aee69`，三个 job 成功，其中 agent-browser 缺席的 UI smoke 与回放跳过。该 SHA 的[推送检查](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52409963994)与 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52409961018) 已通过。 |
+| 本地 | WSL Linux x64，Bun 1.4.3 与 packageManager 一致，Node 26.15.1。新交付树 root、desktop、adapters 各自离线冻结安装且禁用 scripts，复用了同版 Electron 42.11.18、node-pty 二进制。site 和 harness 沿用已核对的依赖。mobile 只复用已有依赖，其中 14 处传递版本与新锁不符，涉及 semver、ws、cross-spawn。按授权留待干净安装。 |
 
 ### 第四轮任务与回归
 
@@ -149,7 +154,7 @@ order: 15
 
 **远端证据**：[PR Quality](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561) 的策略、桌面两分片、服务端三分片、移动端、适配器、provider、聊天、Agent 流程及端到端、harness、Linux 原生打包、持久化和文档任务均通过。[覆盖率报告](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162024387689) 的五个套件均通过，按推送前 SHA 显式比较，仅含已提交代码，增量 374/374，与本地一致。该报告不替代 Swift 或实际安装验收。
 
-**未通过的门禁**：代码候选的 [Swift 任务](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162045262839) 两次均因 GitHub 托管 macOS ARM64 容量不足而取消，未分配执行器、未执行测试。[汇总门禁](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561/job/162053828936) 因此失败：18 项成功、2 项按范围跳过、1 项取消、1 项汇总失败。独立 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838487) 成功。容量恢复后，在原代码运行中重试 Swift 并核对汇总结果；文档提交的检查不能替代它。T21 保持未通过，T22、T23 不放行。
+**历史门禁更正**　`f5846f2c7` 的 [Swift 任务](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838561) 共三次在 macOS ARM64 队列取消。该运行的汇总失败，独立 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381838487) 成功。后续 `7463aee69` 的 Swift 已实际通过。第四轮以新候选的运行记录判断 T21。
 
 ### 故障处理与放行
 

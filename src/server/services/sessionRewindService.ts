@@ -105,11 +105,14 @@ export type RewindTargetSelector = {
   previewToken?: string
   expectedUserMessageCount?: number
   expectedLastUserMessageId?: string
+  expectedRestoreRevision?: string
   stoppedTurnId?: string
 }
 
 export type SessionRewindPreview = {
   lastUserMessageId?: string
+  /** Binds a dry run to the exact writes it offered, including an empty plan. */
+  restoreRevision?: string
   target: {
     targetUserMessageId: string
     userMessageIndex: number
@@ -1561,7 +1564,9 @@ function fileRevision(stats: BigIntStats): string {
 }
 
 function fileEvidence(state: RestorableFileState) {
-  return state.exists ? [state.revision, state.changedAt, state.mode, digest(state.content)] : null
+  if (!state.exists) return null
+  const fingerprint = [state.mode, digest(state.content)]
+  return { fingerprint, identity: [state.revision, state.changedAt, ...fingerprint] }
 }
 
 async function directoryIdentity(path: string): Promise<string | null> {
@@ -1765,6 +1770,13 @@ async function applyRestoreFile(
         await next.writeFile(state.content)
         await next.chmod(state.mode)
         state.revision = fileRevision(await next.stat({ bigint: true }))
+      } catch (error) {
+        signal?.throwIfAborted()
+        const failure = ApiError.badRequest(
+          'The checkpoint file could not be staged. Check file permissions or rewind the conversation only.',
+        )
+        failure.cause = error
+        throw failure
       } finally {
         await next.close()
       }
@@ -1882,9 +1894,13 @@ async function buildRestorePlan(
   return plan
 }
 
-async function verifyRestorePoint(sessionId: string, checkpointBaseDir: string, entry: RestorePlanEntry) {
+async function verifyRestorePath(checkpointBaseDir: string, entry: RestorePlanEntry) {
   await checkRestoreDirectories(entry)
   if (!(await isSafeTrackedPath(checkpointBaseDir, entry.trackingPath))) throw previewChanged()
+}
+
+async function verifyRestorePoint(sessionId: string, checkpointBaseDir: string, entry: RestorePlanEntry) {
+  await verifyRestorePath(checkpointBaseDir, entry)
   if (entry.backupFileName !== null && entry.targetState.exists) {
     const backup = await readBackupFileSafely(entry.backupFileName, sessionId).catch(() => { throw previewChanged() })
     if (backup.mode !== entry.targetState.mode || !backup.content.equals(entry.targetState.content)) throw previewChanged()
@@ -1894,8 +1910,9 @@ async function verifyRestorePoint(sessionId: string, checkpointBaseDir: string, 
 async function rollbackRestorePlan(
   checkpointBaseDir: string,
   plan: AppliedRestore[],
-): Promise<string[]> {
+) {
   const rollbackErrors: string[] = []
+  let conflict = false
   for (const entry of [...plan].reverse()) {
     try {
       await checkRestoreDirectories(entry)
@@ -1914,6 +1931,7 @@ async function rollbackRestorePlan(
       } catch (error) {
         // A newer save owns the path. Leave it and continue with other files.
         if (!(error instanceof ApiError && error.code === 'REWIND_PREVIEW_CHANGED')) throw error
+        conflict = true
       }
       await discardPreviousFile(entry)
       if (entry.staged) {
@@ -1924,13 +1942,16 @@ async function rollbackRestorePlan(
       }
     } catch (rollbackError) {
       // A replaced parent must never receive the displaced original.
-      if (rollbackError instanceof ApiError && rollbackError.code === 'REWIND_PREVIEW_CHANGED') continue
+      if (rollbackError instanceof ApiError && rollbackError.code === 'REWIND_PREVIEW_CHANGED') {
+        conflict = true
+        continue
+      }
       rollbackErrors.push(
         rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
       )
     }
   }
-  return rollbackErrors
+  return { rollbackErrors, conflict }
 }
 
 async function buildCodePreview(
@@ -2496,17 +2517,31 @@ async function prepareSessionRewind(
     sessionId, messages, transcriptEvidenceComplete, snapshots, workDir, target, signal,
   )
   await assertHistoryUnchanged(sessionId, signature, signal)
+  // Both protocols cover the same ordered writes. Hash each buffer once.
+  // The preview token additionally binds filesystem identity and history.
+  const evidence = plan.map(entry => ({
+    entry,
+    original: fileEvidence(entry.originalState),
+    restored: fileEvidence(entry.targetState),
+  }))
   const files = digest(JSON.stringify([
     checkpointBaseDir, preview.code, preview.restoreAvailable, preview.unverifiedChangeSources,
     [...backupDigests],
-    plan.map(entry => [
+    evidence.map(({ entry, original, restored }) => [
       entry.absolutePath, entry.trackingPath, entry.directories, entry.backupFileName,
-      fileEvidence(entry.originalState), fileEvidence(entry.targetState),
+      original?.identity ?? null, restored?.identity ?? null,
     ]),
   ]))
+  const restoreRevision = preview.restoreAvailable ? digest(JSON.stringify([
+    sessionId, target.targetUserMessageId, target.userMessageIndex,
+    evidence.map(({ entry, original, restored }) => [
+      entry.absolutePath, original?.fingerprint ?? null, restored?.fingerprint ?? null,
+    ]),
+  ])) : undefined
   return {
     preview: { ...preview, lastUserMessageId: target.lastUserMessageId },
     previewToken: historyToken + files,
+    restoreRevision,
     signature,
     checkpointBaseDir,
     plan,
@@ -2520,9 +2555,9 @@ export async function previewSessionRewind(
   signal?: AbortSignal,
 ): Promise<SessionRewindPreview & { previewToken: string }> {
   await assertRewindSupported(sessionId)
-  const { preview, previewToken } = await prepareSessionRewind(sessionId, selector, mode, signal)
+  const { preview, previewToken, restoreRevision } = await prepareSessionRewind(sessionId, selector, mode, signal)
   previewedTargets.set(JSON.stringify([sessionId, preview.target.targetUserMessageId]), true)
-  return { ...preview, previewToken }
+  return { ...preview, previewToken, restoreRevision }
 }
 
 // ACP records independent before/after pairs. The next prompt, a tool list
@@ -2801,7 +2836,7 @@ async function executeExclusiveRewind(
   }
   signal?.throwIfAborted()
   assertIdle()
-  const { preview, previewToken, signature, checkpointBaseDir, plan } = await prepareSessionRewind(
+  const { preview, previewToken, restoreRevision, signature, checkpointBaseDir, plan } = await prepareSessionRewind(
     sessionId,
     {
       targetUserMessageId: selectedTarget.targetUserMessageId,
@@ -2814,11 +2849,18 @@ async function executeExclusiveRewind(
     signal,
   )
   const restoreFiles = mode !== 'conversation'
-  if (restoreFiles && selector.previewToken !== undefined && previewToken !== selector.previewToken) throw previewChanged()
-  if (restoreFiles && !preview.restoreAvailable) {
-    throw ApiError.badRequest(
-      'This turn includes file changes without a complete restorable checkpoint. No messages or files were changed.',
-    )
+  if (restoreFiles) {
+    if (selector.previewToken !== undefined && previewToken !== selector.previewToken) throw previewChanged()
+    if (!preview.restoreAvailable) {
+      throw ApiError.badRequest(
+        'This turn includes file changes without a complete restorable checkpoint. No messages or files were changed. Restore the missing backup or rewind the conversation only.',
+      )
+    }
+    if (selector.expectedRestoreRevision !== undefined && selector.expectedRestoreRevision !== restoreRevision) {
+      throw ApiError.conflict(
+        'Files changed after the rewind preview. Review the changes again or rewind the conversation only.',
+      )
+    }
   }
 
   const applied: AppliedRestore[] = []
@@ -2832,21 +2874,30 @@ async function executeExclusiveRewind(
     assertIdle()
     if (conversationService.hasSession(sessionId)) throw previewChanged()
   }
+  let filesReady = false
   let trimResult: Pick<Awaited<ReturnType<typeof sessionService.trimSessionMessagesFrom>>, 'removedCount' | 'removedMessageIds'> = { removedCount: 0, removedMessageIds: [] }
   try {
     if (restoreFiles && plan.length > 0) {
       try {
-        // Reject the entire plan before writing if even its last path drifted.
+        for (const entry of plan) {
+          signal?.throwIfAborted()
+          await verifyRestorePath(checkpointBaseDir, entry)
+          await assertRestoreTargetWritable(entry.absolutePath, entry.originalState, entry.targetState)
+        }
+        // A writable probe can yield to edits anywhere in the plan. Recheck
+        // all originals and backups before staging even the first file.
         for (const entry of plan) {
           signal?.throwIfAborted()
           await verifyRestorePoint(sessionId, checkpointBaseDir, entry)
           await assertFileUnchanged(entry.absolutePath, entry.originalState)
-          await assertRestoreTargetWritable(entry.absolutePath, entry.originalState, entry.targetState)
         }
       } catch (error) {
         signal?.throwIfAborted()
         if (error instanceof ApiError) throw error
-        throw ApiError.badRequest('The checkpoint could not be prepared safely. No messages or files were changed.')
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw previewChanged()
+        throw ApiError.badRequest(
+          'Check file permissions and checkpoint backups or rewind the conversation only. No messages or files were changed.',
+        )
       }
       await assertHistoryUnchanged(sessionId, signature, signal)
       assertIdle()
@@ -2856,6 +2907,7 @@ async function executeExclusiveRewind(
         await applyRestoreFile(entry, applied, assertIdle, signal)
       }
     }
+    filesReady = true
     if (mode === 'code') {
       await beforeCommit()
     } else {
@@ -2866,12 +2918,23 @@ async function executeExclusiveRewind(
       )
     }
   } catch (error) {
-    const rollbackErrors = await rollbackRestorePlan(checkpointBaseDir, applied)
+    const { rollbackErrors, conflict } = await rollbackRestorePlan(checkpointBaseDir, applied)
     if (rollbackErrors.length > 0) {
       throw new Error(
         `Rewind failed and file rollback was incomplete: ${rollbackErrors.join('; ')}`,
         { cause: error },
       )
+    }
+    // Keep unexpected publication failures (e.g. a failed stat) diagnosable.
+    // A rejected restore or failed trim must still report any newer saves.
+    if (conflict && !signal?.aborted && (filesReady || error instanceof ApiError)) {
+      const changed = new ApiError(
+        409,
+        'Files changed during rewind. Newer changes were preserved. Review the files before trying again.',
+        error instanceof ApiError && error.code === 'REWIND_PREVIEW_CHANGED' ? error.code : 'CONFLICT',
+      )
+      changed.cause = error
+      throw changed
     }
     throw error
   }

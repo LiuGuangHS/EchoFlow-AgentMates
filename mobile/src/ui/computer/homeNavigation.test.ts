@@ -24,8 +24,9 @@ function run(body: string) {
     }))
     const alerts = []
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
-      Alert: { alert: (title, message, buttons) => alerts.push(buttons) },
-      Animated: {}, PanResponder: {}, Platform: { OS: 'android' }, Pressable: 'Pressable', RefreshControl: 'RefreshControl', ScrollView: 'ScrollView', View: 'View',
+      Alert: { alert: (title, message, buttons) => alerts.push({ title, message, buttons }) },
+      Animated: { View: 'Animated.View', Value: class {} }, PanResponder: { create: () => ({ panHandlers: {} }) },
+      Platform: { OS: 'android' }, Pressable: 'Pressable', RefreshControl: 'RefreshControl', ScrollView: 'ScrollView', View: 'View',
     }))
     mock.module(${JSON.stringify(import.meta.resolve('../theme'))}, () => ({ errorText: String, useTheme: () => ({ dark: false }) }))
     const record = name => (...args) => navigation.push([name, ...args])
@@ -38,10 +39,11 @@ function run(body: string) {
     mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/h5'))}, () => ({ isH5: false }))
     const host = { id: 'desk', name: '书房电脑', url: 'http://192.168.1.5:3456', auth: 'lan' }
+    const hosts = [host, { ...host, id: 'lab', name: '实验室' }]
     const selected = [], removed = [], added = []
     mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({
       useApp: () => ({
-        registry: { hosts: [host, { ...host, id: 'lab', name: '实验室' }], selectedId: 'lab' },
+        registry: { hosts, selectedId: 'lab' },
         select: async id => { selected.push(id) },
         remove: async id => { removed.push(id) },
         add: async next => { added.push(next.id) },
@@ -96,6 +98,80 @@ test('在「你的电脑」里选一台电脑后退回原来的首页，不再�
   expect(result.navigation).toEqual(backToExistingHome)
 })
 
+const sameNameHosts = `
+  const assert = require('node:assert/strict')
+  const domain = 'long-workstation-name.fixture.invalid'
+  hosts[0] = { ...host, auth: 'remote', url: 'https://' + domain + ':8443' }
+  hosts[1] = { ...hosts[0], id: 'lab', url: 'https://' + domain + ':8444' }
+  mock.module(${JSON.stringify(import.meta.resolve('../home/parts'))}, () => ({
+    StatusDot: 'StatusDot', useNow: () => 0, useToneColor: () => () => 'black',
+  }))
+  mock.module(${JSON.stringify(import.meta.resolve('../home/useHostCheck'))}, () => ({
+    useHostCheck: () => ({ state: 'online', running: 1 }),
+  }))
+  const { default: HostsRoute } = require(${JSON.stringify(import.meta.resolve('../../app/hosts'))})
+  const route = HostsRoute()
+  const page = route.type(route.props)
+  function row(id) {
+    const entry = find(page, node => node.type?.name === 'HostRow' && node.props.host.id === id)
+    const content = entry.type(entry.props)
+    return {
+      address: find(content, node => node.type === 'Mono').props,
+      select: find(content, node => node.props?.onLongPress).props,
+      remove: find(content, node => node.type === 'Pressable' && !node.props.onLongPress).props,
+    }
+  }
+`
+
+test('同名电脑的地址保留末尾端口，选择和移除的读屏名称都能区分两台电脑', () => {
+  const result = run(sameNameHosts + `
+    for (const [id, port] of [['desk', '8443'], ['lab', '8444']]) {
+      const { address, select, remove } = row(id)
+      const target = domain + ':' + port
+      assert.equal(address.children, target)
+      for (const button of [select, remove]) {
+        assert.ok(button.accessibilityLabel.includes('书房电脑'))
+        assert.ok(button.accessibilityLabel.includes(target))
+      }
+      assert.ok(select.accessibilityActions.find(action => action.name === 'delete').label.includes(target))
+      assert.ok(!address.numberOfLines || address.ellipsizeMode === 'head')
+      assert.equal(select.accessibilityLabel.includes('当前电脑'), id === 'lab')
+      select.onPress()
+      await tick()
+    }
+  `)
+  expect(result.selected).toEqual(['desk', 'lab'])
+  expect(result.removed).toEqual([])
+})
+
+test('同名电脑长按和左滑取消后仍可选，读屏确认只移除指定端口的配对', () => {
+  const result = run(sameNameHosts + `
+    const desk = row('desk')
+    for (const open of [desk.select.onLongPress, desk.remove.onPress]) {
+      open()
+      const dialog = alerts.at(-1)
+      assert.equal(dialog.title, '移除「书房电脑」？')
+      assert.ok(dialog.message.includes('电脑上的会话会保留'))
+      assert.ok(dialog.message.includes('连不上也能移除'))
+      assert.ok(dialog.message.includes(domain + ':8443'))
+      assert.ok(!dialog.message.includes(':8444'))
+      dialog.buttons.find(action => action.style === 'cancel').onPress?.()
+      await tick()
+      assert.deepEqual(removed, [])
+    }
+    const lab = row('lab').select
+    lab.onAccessibilityAction({ nativeEvent: { actionName: 'delete' } })
+    const dialog = alerts.at(-1)
+    assert.ok(dialog.message.includes(domain + ':8444'))
+    assert.ok(!dialog.message.includes(':8443'))
+    assert.deepEqual(removed, [])
+    dialog.buttons.find(action => action.style === 'destructive').onPress()
+    await tick()
+  `)
+  expect(result.removed).toEqual(['lab'])
+  expect(result.selected).toEqual([])
+})
+
 test('在电脑设置页移除这台电脑后退回原来的首页', () => {
   const result = run(`
     // 渲染时用到的展示模型都和导航无关，统一给一个取什么都不报错的占位。
@@ -119,7 +195,7 @@ test('在电脑设置页移除这台电脑后退回原来的首页', () => {
     const page = route.type(route.props)
     const button = find(page, node => String(node.props?.accessibilityLabel ?? '').startsWith('从这台手机移除'))
     button.props.onPress()
-    alerts.at(-1).find(action => action.style === 'destructive').onPress()
+    alerts.at(-1).buttons.find(action => action.style === 'destructive').onPress()
     await tick()
   `)
   expect(result.removed).toEqual(['desk'])

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { appendFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFileSync, constants, readdirSync, writeFileSync } from 'node:fs'
+import * as fs from 'node:fs/promises'
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -10,6 +11,7 @@ let sandbox: string
 let workDir: string
 let configDir: string
 let handleSessionsApi: typeof import('./sessions.js').handleSessionsApi
+let openFile: ReturnType<typeof spyOn<typeof fs, 'open'>>
 let mobileSidecar: ReturnType<typeof spyOn<typeof import('../../utils/desktopBundledCli.js'), 'isMobileSidecar'>>
 
 beforeAll(async () => {
@@ -26,10 +28,13 @@ beforeAll(async () => {
   await mkdir(workDir)
   await mkdir(join(configDir, 'projects', 'fixture'), { recursive: true })
   mobileSidecar = spyOn(await import('../../utils/desktopBundledCli.js'), 'isMobileSidecar')
+  // Install the spy before the rewind service binds its file operations.
+  openFile = spyOn(fs, 'open')
   handleSessionsApi = (await import('./sessions.js')).handleSessionsApi
 })
 
 afterAll(async () => {
+  openFile.mockRestore()
   mobileSidecar.mockRestore()
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, originalEnvironment)
@@ -84,6 +89,295 @@ async function errorText(response: Response) {
   const body = await errorBody(response)
   return body.message ?? body.error ?? ''
 }
+
+async function createFileRewind(unchanged = false) {
+  const { sessionService } = await import('../services/sessionService.js')
+  const sessionId = crypto.randomUUID()
+  const targetUserMessageId = crypto.randomUUID()
+  const folder = join(workDir, sessionId)
+  const history = join(configDir, 'file-history', sessionId)
+  const transcript = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const first = join(folder, 'first.bin')
+  const second = join(folder, 'second.txt')
+  const backup = join(history, 'first@v1')
+  await mkdir(folder)
+  await mkdir(history, { recursive: true })
+  await writeFile(backup, Buffer.from([0, 1]))
+  await writeFile(join(history, 'second@v1'), 'before\r\n')
+  await writeFile(first, Buffer.from([0, unchanged ? 1 : 0xfe]))
+  await writeFile(second, unchanged ? 'before\r\n' : 'after\r\n')
+  const timestamp = '2026-10-01T08:00:00.000Z'
+  const snapshot = {
+    messageId: targetUserMessageId, timestamp,
+    trackedFileBackups: {
+      'first.bin': { backupFileName: 'first@v1', version: 1, backupTime: timestamp },
+      'second.txt': { backupFileName: 'second@v1', version: 1, backupTime: timestamp },
+    },
+  }
+  await writeFile(transcript,
+    JSON.stringify({ type: 'file-history-snapshot', messageId: targetUserMessageId, snapshot, isSnapshotUpdate: false }) + '\n' +
+    row('user', 'edit files', { uuid: targetUserMessageId, cwd: folder, sessionId }) +
+    row('assistant', 'done', { cwd: folder, sessionId, parentUuid: targetUserMessageId }),
+  )
+  const selector = {
+    targetUserMessageId, userMessageIndex: 0, expectedContent: 'edit files',
+    expectedUserMessageCount: 1, expectedLastUserMessageId: targetUserMessageId,
+  }
+  const preview = async () => {
+    const response = await post(sessionId, { ...selector, dryRun: true })
+    expect(response.status).toBe(200)
+    return await response.json() as {
+      previewToken: string
+      restoreRevision?: string
+      restoreAvailable: boolean
+      code: { filesChanged: string[] }
+    }
+  }
+  const execute = (expectedRestoreRevision?: string, mode = 'both', previewToken?: string) =>
+    post(sessionId, { ...selector, mode, expectedRestoreRevision, previewToken })
+  const state = async () => ({
+    first: await readFile(first).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    }),
+    second: await readFile(second),
+    transcript: await readFile(transcript),
+    messages: await sessionService.getSessionMessages(sessionId),
+  })
+  return { first, second, backup, preview, execute, state }
+}
+
+test.each(['external', 'backup changed', 'missing backup', 'deleted', 'new change', 'reverted', 'during drain'])(
+  'rewind validates the preview before any write or trim: %s',
+  async change => {
+    const { conversationService } = await import('../services/conversationService.js')
+    const fixture = await createFileRewind(change === 'new change')
+    const preview = await fixture.preview()
+    expect(preview.restoreAvailable).toBe(true)
+    expect(preview.code.filesChanged).toHaveLength(change === 'new change' ? 0 : 2)
+    const edit = () => writeFile(fixture.first, Buffer.from([0, 0xff]))
+    if (change === 'external' || change === 'new change') await edit()
+    if (change === 'backup changed') await writeFile(fixture.backup, Buffer.from([0, 2]))
+    if (change === 'missing backup') await unlink(fixture.backup)
+    if (change === 'deleted') await unlink(fixture.first)
+    if (change === 'reverted') await writeFile(fixture.first, await readFile(fixture.backup))
+    const before = await fixture.state()
+    const stop = change === 'during drain'
+      ? spyOn(conversationService, 'stopSessionAndWait').mockImplementation(edit)
+      : undefined
+    try {
+      const result = await fixture.execute(preview.restoreRevision)
+      expect(result.status).toBe(change === 'missing backup' ? 400 : 409)
+      expect(await errorText(result)).toContain('conversation only')
+      expect(preview.restoreRevision).toBeTruthy()
+      if (change === 'during drain') before.first = Buffer.from([0, 0xff])
+      expect(await fixture.state()).toEqual(before)
+    } finally {
+      stop?.mockRestore()
+    }
+  },
+)
+
+test.each(['first', 'backup'] as const)(
+  'rewind detects a mode change to the %s file',
+  async key => {
+    if (process.platform === 'win32') return
+    const fixture = await createFileRewind()
+    const preview = await fixture.preview()
+    const mode = (await stat(fixture[key])).mode & 0o777
+    await chmod(fixture[key], mode ^ 0o100)
+    const before = await fixture.state()
+    expect((await fixture.execute(preview.restoreRevision)).status).toBe(409)
+    expect(await fixture.state()).toEqual(before)
+    expect((await stat(fixture[key])).mode & 0o777).toBe(mode ^ 0o100)
+  },
+)
+
+test.each(['backup during preflight', 'last file during preflight', 'file at open', 'file between writes'])(
+  'rewind preserves a late external edit to a %s and rolls back earlier files',
+  async change => {
+    const fixture = await createFileRewind()
+    const preview = await fixture.preview()
+    const before = await fixture.state()
+    const realOpen = openFile.getMockImplementation()!
+    let staged = 0
+    let edits = 0
+    let published: Buffer | undefined
+    const external = Buffer.from('external edit\n')
+    openFile.mockImplementation(async (...args) => {
+      const [path, flags] = args
+      // Rewind stages bytes under an exclusive name, then reopens the live
+      // file for verification immediately before replacing it.
+      if (flags === 'wx' && typeof path === 'string' && dirname(path) === dirname(fixture.first)) staged++
+      if (edits) return realOpen(...args)
+      let editPath: string | undefined
+      if (path === fixture.second && typeof flags === 'number' && (flags & constants.O_WRONLY)) {
+        if (change === 'backup during preflight') editPath = fixture.backup
+        if (change === 'last file during preflight') editPath = fixture.second
+      }
+      if (change === 'file at open' && staged === 1 && path === fixture.first) editPath = fixture.first
+      if (change === 'file between writes' && staged === 2) {
+        published = await readFile(fixture.first)
+        editPath = fixture.second
+      }
+      const handle = await realOpen(...args)
+      if (editPath) {
+        try {
+          await writeFile(editPath, external)
+          edits++
+        } catch (error) {
+          await handle.close()
+          throw error
+        }
+      }
+      return handle
+    })
+    try {
+      const response = await fixture.execute(preview.restoreRevision)
+      expect(edits).toBe(1)
+      expect(response.status).toBe(409)
+      if (change === 'file at open') before.first = external
+      if (change.endsWith('during preflight')) expect(staged).toBe(0)
+      if (change === 'last file during preflight') before.second = external
+      if (change === 'file between writes') {
+        expect(published).toEqual(Buffer.from([0, 1]))
+        before.second = external
+      }
+      expect(await fixture.state()).toEqual(before)
+    } finally {
+      openFile.mockImplementation(realOpen)
+    }
+  },
+)
+
+test('a valid preview token or restore revision cannot override a stale counterpart', async () => {
+  const fixture = await createFileRewind()
+  const first = await fixture.preview()
+  await writeFile(fixture.first, 'external')
+  const current = await fixture.preview()
+  const before = await fixture.state()
+  expect((await fixture.execute(first.restoreRevision, 'both', current.previewToken)).status).toBe(409)
+  const stale = await fixture.execute(current.restoreRevision, 'code', first.previewToken)
+  expect(stale.status).toBe(409)
+  expect((await errorBody(stale)).error).toBe('REWIND_PREVIEW_CHANGED')
+  expect(await fixture.state()).toEqual(before)
+  expect((await fixture.execute(current.restoreRevision, 'both', current.previewToken)).status).toBe(200)
+})
+
+test.each(['edited', 'removed', 'mode changed', 'unchanged'])(
+  'rewind rollback respects the first restored file when it is %s before the second write fails',
+  async change => {
+    if (change === 'mode changed' && process.platform === 'win32') return
+    const fixture = await createFileRewind()
+    const { restoreRevision } = await fixture.preview()
+    const before = await fixture.state()
+    const originalMode = (await stat(fixture.first)).mode & 0o777
+    const external = Buffer.from([0, 0xff])
+    const realOpen = openFile.getMockImplementation()!
+    let staged = 0
+    let restored: Buffer | undefined
+    openFile.mockImplementation(async (...args) => {
+      const [path, flags] = args
+      const handle = await realOpen(...args)
+      if (flags === 'wx' && typeof path === 'string' && dirname(path) === dirname(fixture.first) && ++staged === 2) {
+        spyOn(handle, 'writeFile').mockImplementationOnce(async () => {
+          // Interrupt the second staging write after the first file was published.
+          await handle.write(Buffer.from('be'))
+          restored = await readFile(fixture.first)
+          if (change === 'edited') await writeFile(fixture.first, external)
+          if (change === 'removed') await unlink(fixture.first)
+          if (change === 'mode changed') await chmod(fixture.first, originalMode & ~0o222)
+          throw new Error('simulated second write failure')
+        })
+      }
+      return handle
+    })
+    try {
+      const response = await fixture.execute(restoreRevision)
+      expect(restored).toEqual(Buffer.from([0, 1]))
+      expect(staged).toBe(2)
+      expect(readdirSync(dirname(fixture.first)).filter(name => name.startsWith('.rewind-'))).toEqual([])
+      const after = await fixture.state()
+      expect(after.transcript).toEqual(before.transcript)
+      expect(after.messages).toHaveLength(2)
+      expect(after.messages).toEqual(before.messages)
+      expect(after.second).toEqual(before.second)
+      if (change === 'unchanged') {
+        expect(after.first).toEqual(before.first)
+        expect(response.status).toBe(400)
+        return
+      }
+      if (change === 'edited') expect(after.first).toEqual(external)
+      if (change === 'removed') expect(after.first).toBeNull()
+      if (change === 'mode changed') {
+        expect(after.first).toEqual(restored)
+        expect((await stat(fixture.first)).mode & 0o777).toBe(originalMode & ~0o222)
+      }
+      expect(response.status).toBe(409)
+      expect(await errorText(response)).toContain('Review the files')
+    } finally {
+      openFile.mockImplementation(realOpen)
+      if (change === 'mode changed') await chmod(fixture.first, originalMode)
+    }
+  },
+)
+
+test('rewind rollback continues past a newer edit after transcript trimming fails', async () => {
+  const { sessionService } = await import('../services/sessionService.js')
+  const fixture = await createFileRewind()
+  const { restoreRevision } = await fixture.preview()
+  const before = await fixture.state()
+  const external = Buffer.from('new work\n')
+  const trim = spyOn(sessionService, 'trimSessionMessagesFrom').mockImplementationOnce(async () => {
+    await writeFile(fixture.second, external)
+    throw new Error('simulated transcript replacement failure')
+  })
+  try {
+    const response = await fixture.execute(restoreRevision)
+    expect(trim).toHaveBeenCalledTimes(1)
+    expect(await fixture.state()).toEqual({ ...before, second: external })
+    expect(response.status).toBe(409)
+    expect(await errorText(response)).toContain('Review the files')
+  } finally {
+    trim.mockRestore()
+  }
+})
+
+test('a fresh preview, an old client, and explicit conversation-only rewind keep their own behavior', async () => {
+  for (const choice of ['fresh', 'legacy', 'conversation']) {
+    const fixture = await createFileRewind()
+    const first = await fixture.preview()
+    expect(first.restoreRevision).toBeTruthy()
+    expect((await fixture.preview()).restoreRevision).toBe(first.restoreRevision)
+    await writeFile(fixture.first, 'external')
+    const fresh = await fixture.preview()
+    expect(fresh.restoreRevision).not.toBe(first.restoreRevision)
+    if (choice === 'conversation') await unlink(fixture.backup)
+    const response = choice === 'conversation'
+      ? await fixture.execute(first.restoreRevision, 'conversation')
+      : await fixture.execute(choice === 'fresh' ? fresh.restoreRevision : undefined)
+    expect(response.status).toBe(200)
+    const after = await fixture.state()
+    expect(after.messages).toHaveLength(0)
+    expect(after.first).toEqual(choice === 'conversation' ? Buffer.from('external') : Buffer.from([0, 1]))
+    expect(after.second.toString()).toBe(choice === 'conversation' ? 'after\r\n' : 'before\r\n')
+  }
+})
+
+test('an empty restore revision belongs to the session and prompt that were previewed', async () => {
+  const a = await createTwoPromptSession()
+  const b = await createTwoPromptSession()
+  const dry = await post(a.sessionId, { targetUserMessageId: a.firstId, dryRun: true })
+  const { restoreRevision } = await dry.json() as { restoreRevision: string }
+  expect(restoreRevision).toBeTruthy()
+  for (const [sessionId, targetUserMessageId] of [[a.sessionId, a.secondId], [b.sessionId, b.firstId]] as const) {
+    const path = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+    const before = await readFile(path)
+    const response = await post(sessionId, { targetUserMessageId, expectedRestoreRevision: restoreRevision })
+    expect(response.status).toBe(409)
+    expect(await readFile(path)).toEqual(before)
+  }
+})
 
 // The selector is a trust boundary: it names which messages get deleted, so a
 // stale or wrong id must fail loudly rather than trim the wrong turn.
@@ -515,8 +809,9 @@ test('conversation-only confirmation ignores file drift but still protects later
   const stale = await post(sessionId, { ...confirm, mode: 'conversation' })
   expect(stale.status).toBe(409)
   const refreshed = await post(sessionId, { targetUserMessageId: confirm.targetUserMessageId, dryRun: true })
-  const preview = await refreshed.json() as { previewToken: string; restoreAvailable: boolean }
+  const preview = await refreshed.json() as { previewToken: string; restoreAvailable: boolean; restoreRevision?: string }
   expect(preview.restoreAvailable).toBe(false)
+  expect(preview.restoreRevision).toBeUndefined()
   await writeFile(created, 'another edit')
   const response = await post(sessionId, { ...confirm, previewToken: preview.previewToken, mode: 'conversation' })
   expect(response.status).toBe(200)

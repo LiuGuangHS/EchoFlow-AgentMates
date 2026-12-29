@@ -12,6 +12,8 @@ import { localCheckCommands } from './local-checks'
 // Assert only the protections that have previously disappeared during integration.
 test.each([
   ['desktop/tsconfig.json', { desktop: true, desktopNative: true }],
+  ['desktop/package.json', { policy: true, desktop: true, desktopNative: true }],
+  ['desktop/scripts/build-sidecars.ts', { policy: true, desktopNative: true }],
   ['package.json', { policy: true, server: true, adapters: true, desktopNative: true }],
   ['bun.lock', { policy: true, server: true, adapters: true, desktopNative: true }],
   ['patches/react-reconciler-types-0.33.1.patch', { policy: true, server: true }],
@@ -23,6 +25,9 @@ test.each([
   ['desktop/scripts/windows-installer-smoke.ps1', { desktopNative: true, policy: true }],
   ['harness/src/nativeWorker.js', { harness: true, server: true, desktopNative: true }],
   ['scripts/mobile-runtime.ts', { mobile: true }],
+  ['adapters/bun.lock', { adapters: true, mobile: true, desktopNative: true }],
+  ['adapters/package.json', { adapters: true, mobile: true, desktopNative: true }],
+  ['scripts/whatsapp-runtime.ts', { adapters: true, mobile: true, desktopNative: true }],
   ['scripts/quality-gate/compiled-cli-zip.ts', { mobile: true, desktopNative: true }],
   ['scripts/quality-gate/mock-llm/providerMediaTransport.test.ts', { providerContract: true }],
   ['scripts/perf/local-index-acceptance.test.ts', { policy: true, localIndex: true }],

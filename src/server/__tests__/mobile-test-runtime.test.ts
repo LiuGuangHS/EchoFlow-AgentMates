@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { appendFile, lstat, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readFile, rename, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
@@ -296,6 +296,36 @@ async function createPhoneSession(rows: object[], workDir?: string) {
   return { sessionId, session: base + '/api/sessions/' + sessionId, filePath }
 }
 
+test('phone project history and memory keep named directories separate inside a parent repository', async () => {
+  const marker = join(project, '.git')
+  await mkdir(marker)
+  try {
+    const projects = await Promise.all(['Alpha', 'Beta'].map(async name => {
+      const workDir = join(project, name)
+      const session = await createPhoneSession([
+        { type: 'user', message: { role: 'user', content: 'Notes for ' + name } },
+      ], workDir)
+      const projectId = sanitizePath(workDir)
+      const saved = await fetch(base + '/api/memory/file', {
+        method: 'PUT', headers, body: JSON.stringify({ projectId, path: 'MEMORY.md', content: name, createOnly: true }),
+      })
+      expect(saved.status).toBe(200)
+      return { ...session, workDir, projectId }
+    }))
+    for (const { workDir, session, sessionId, projectId } of projects) {
+      const summary = await fetch(session + '/summary', { headers })
+      expect(await summary.json()).toMatchObject({ workDir, projectRoot: workDir })
+      const history = await fetch(base + '/api/sessions/project-history?projectRoot=' + encodeURIComponent(workDir), { headers })
+      expect((await history.json()).sessions).toMatchObject([{ id: sessionId, projectRoot: workDir }])
+      const memories = await fetch(base + '/api/memory/projects?cwd=' + encodeURIComponent(workDir), { headers })
+      const current = (await memories.json()).projects.filter((item: { isCurrent: boolean }) => item.isCurrent)
+      expect(current).toMatchObject([{ id: projectId, label: workDir }])
+    }
+  } finally {
+    await rmdir(marker)
+  }
+})
+
 test('phone search finds a reply in a conversation and keeps its history through archive and restore', async () => {
   const { session, sessionId } = await createPhoneSession([
     { type: 'user', message: { role: 'user', content: 'Plan the journey' } },
@@ -413,9 +443,9 @@ test('phone edit and resend previews and trims only the matching conversation, p
   expect(await readFile(join(project, 'note.txt'), 'utf8')).toBe('phone note\n')
 })
 
-test('phone diffs without git distinguish frozen turn evidence from the current workspace', async () => {
-  const { session, sessionId, filePath, targetMessageId } = await createPhoneNote()
-  const bin = join(sandbox.home, 'diff-bin')
+test.each(['completed snapshot', 'successful Write'])('phone diffs without git separate a %s from later workspace edits', async evidence => {
+  const { session, sessionId, filePath, targetMessageId, replyId } = await createPhoneNote()
+  const bin = join(sandbox.home, 'diff-bin-' + sessionId)
   await mkdir(bin)
   const originalPath = process.env.PATH
   try {
@@ -441,19 +471,26 @@ test('phone diffs without git distinguish frozen turn evidence from the current 
     expect(await get('/turn-checkpoints')).toMatchObject({ checkpoints: [{ code: recorded }] })
     expect(await get(frozenList)).toMatchObject({ checkpoints: [{ code: { available: false, filesChanged: [] } }] })
 
-    const snapshots = await sessionService.getSessionFileHistorySnapshots(sessionId)
-    const snapshot = snapshots.find(entry => entry.messageId === targetMessageId)
-    expect(snapshot).toBeDefined()
-    const backups = join(sandbox.configDir, 'file-history', sessionId)
-    await mkdir(backups, { recursive: true })
-    await writeFile(join(backups, 'completed-note'), 'phone note\n')
-    await appendFile(filePath, JSON.stringify({
-      type: 'file-history-snapshot', messageId: targetMessageId, isSnapshotUpdate: true,
-      snapshot: {
-        ...snapshot,
-        completedFileBackups: { 'note.txt': { backupFileName: 'completed-note', version: 1, backupTime: new Date() } },
-      },
-    }) + '\n')
+    if (evidence === 'completed snapshot') {
+      const snapshots = await sessionService.getSessionFileHistorySnapshots(sessionId)
+      const snapshot = snapshots.find(entry => entry.messageId === targetMessageId)
+      expect(snapshot).toBeDefined()
+      const backups = join(sandbox.configDir, 'file-history', sessionId)
+      await mkdir(backups, { recursive: true })
+      await writeFile(join(backups, 'completed-note'), 'phone note\n')
+      await appendFile(filePath, JSON.stringify({
+        type: 'file-history-snapshot', messageId: targetMessageId, isSnapshotUpdate: true,
+        snapshot: {
+          ...snapshot,
+          completedFileBackups: { 'note.txt': { backupFileName: 'completed-note', version: 1, backupTime: new Date() } },
+        },
+      }) + '\n')
+    } else {
+      await appendFile(filePath, JSON.stringify({
+        type: 'user', uuid: crypto.randomUUID(), parentUuid: replyId, sessionId, cwd: project, timestamp: new Date(),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'write-1', content: 'File created' }] },
+      }) + '\n')
+    }
     await writeFile(note, 'later edit\n')
     expect(await get(frozenList)).toMatchObject({ checkpoints: [{ code: recorded }] })
     const frozen = await get(turn + '&frozen=true')

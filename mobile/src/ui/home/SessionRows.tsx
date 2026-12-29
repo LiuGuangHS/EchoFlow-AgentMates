@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
 import { Text } from '../Text'
-import { StatusGlyph, useColors, type StatusKind } from '../kit'
+import { StatusGlyph, TextButton, useColors, type StatusKind } from '../kit'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
 import { decisionAction, outcomeLine, projectOf, settledOutcome, type Outcome } from './homeModel'
 import { Highlight, PlainDot, TaskRow, TimeLabel } from './parts'
@@ -23,12 +23,14 @@ export function SearchRow({
   query,
   snippet,
   onPress,
+  onOpenNative,
 }: {
   row: DashboardRow
   phoneProject?: string
   query: string
   snippet?: string
   onPress(): void
+  onOpenNative?(): void
 }) {
   const colors = useColors()
   const state = row.activity?.activityState
@@ -100,7 +102,7 @@ export function SearchRow({
     )
     description = [description, `正文，${snippet}`].filter(Boolean).join('，')
   }
-  return (
+  const task = (
     <TaskRow
       glyph={glyph}
       title={<Highlight text={untitled(row)} query={query} />}
@@ -110,6 +112,20 @@ export function SearchRow({
       accessibilityLabel={`${untitled(row)}，${description}`}
       onPress={onPress}
     />
+  )
+  if (!onOpenNative) return task
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+      <View style={{ flex: 1, minWidth: 0 }}>{task}</View>
+      <TextButton
+        title="原生打开"
+        accessibilityLabel={`原生打开，${untitled(row)}`}
+        onPress={onOpenNative}
+        hitSlop={0}
+        fontSize={14}
+        style={{ paddingHorizontal: 12 }}
+      />
+    </View>
   )
 }
 

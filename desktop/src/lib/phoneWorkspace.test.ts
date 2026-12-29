@@ -39,7 +39,7 @@ async function loadRenderer() {
 
 let renderer: Awaited<ReturnType<typeof loadRenderer>>
 
-async function start(device: { name: string; projectRoot?: string; remote?: boolean; voice?: boolean } = localDevice) {
+async function start(device: Omit<Extract<WorkspaceEvent, { type: 'welcome' }>, 'type'> = localDevice) {
   const started = renderer.initializePhoneWorkspace()
   expect(outbound.shift()).toEqual({ type: 'hello' })
   receive({ type: 'welcome', ...device })
@@ -74,6 +74,33 @@ afterEach(() => {
 })
 
 describe('phone workspace bootstrap', () => {
+  it('uses the native photo picker and cancels on scope changes or document replacement', async () => {
+    const phone = await start({ ...localDevice, photoPicker: true })
+    expect(phone.photoPicker).toBe(true)
+    const controller = new AbortController()
+    const photos = phone.pickImages('photos', controller.signal)
+    expect(outbound.shift()).toEqual({ type: 'pickImages', source: 'photos', id: 1 })
+    const body = [{ name: '照片.jpg', data: 'YQ==' }]
+    receive({ type: 'response', id: 1, status: 200, body })
+    await expect(photos).resolves.toEqual(body)
+    for (const [offset, name] of ['NotAllowedError', 'QuotaExceededError'].entries()) {
+      const pick = phone.pickImages('camera', controller.signal)
+      const id = 2 + offset
+      expect(outbound.shift()).toEqual({ type: 'pickImages', source: 'camera', id })
+      receive({ type: 'response', id, status: offset ? 413 : 403 })
+      await expect(pick).rejects.toMatchObject({ name })
+    }
+    const aborted = phone.pickImages('camera', controller.signal)
+    controller.abort()
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
+    expect(outbound.pop()).toEqual({ type: 'cancel', id: 4 })
+    receive({ type: 'response', id: 4, status: 200, body })
+    const late = phone.pickImages('photos', new AbortController().signal)
+    window.dispatchEvent(new Event('pagehide'))
+    await expect(late).rejects.toThrow('Host unavailable')
+    expect(outbound.pop()).toEqual({ type: 'cancel', id: 5 })
+  })
+
   it('ignores a port in ordinary browser mode', async () => {
     vi.stubEnv('MODE', 'test')
     await renderer.initializePhoneWorkspace()
@@ -100,6 +127,53 @@ describe('phone workspace bootstrap', () => {
     expect(outbound).toEqual([{ type: 'external', url: 'https://example.org/keys' }])
     expect(popup).not.toHaveBeenCalled()
   })
+
+  it.each([false, true])('opens a native browser only on the selected live socket (remote=%s)', async remote => {
+    const phone = await start({ name: 'Desk', remote, browserViewer: true })
+    expect(phone.browserViewer).toBe(true)
+    const target = {
+      hostId: 'local', sessionId, turnId: 'turn', messageId: 'm', runId: 'run', tabId: 'a+b', driver: 'system' as const,
+      origin: 'https://private.example', image: 'YQ==',
+    }
+    phone.connect('other')
+    receive({ type: 'open', id: takeId('connect') })
+    const first = phone.connect(sessionId)
+    const id = takeId('connect')
+    expect(phone.openBrowser(sessionId)).toBe(false)
+    receive({ type: 'open', id })
+    expect(phone.openBrowser('other', target)).toBe(false)
+    expect(phone.openBrowser(sessionId, { ...target, hostId: 'foreign' })).toBe(false)
+    expect(phone.openBrowser(sessionId)).toBe(true)
+    expect(phone.openBrowser(sessionId, target)).toBe(true)
+    expect(outbound.splice(0)).toEqual([
+      { type: 'browser', id },
+      { type: 'browser', id, target: { runId: 'run', tabId: 'a+b' } },
+    ])
+    phone.connect(sessionId)
+    const replacement = takeId('connect')
+    expect(phone.openBrowser(sessionId)).toBe(false)
+    receive({ type: 'open', id: replacement })
+    expect(phone.openBrowser(sessionId)).toBe(true)
+    expect(outbound.shift()).toEqual({ type: 'browser', id: replacement })
+    first.close()
+    expect(outbound.shift()).toEqual({ type: 'close', id })
+    receive({ type: 'closed', id })
+    expect(phone.openBrowser(sessionId)).toBe(true)
+    expect(outbound).toEqual([{ type: 'browser', id: replacement }])
+    window.dispatchEvent(new Event('pagehide'))
+    expect(phone.openBrowser(sessionId)).toBe(false)
+  })
+
+  it.each([{ name: 'Legacy', voice: true }, { ...localDevice, browserViewer: true }])(
+    'never infers browser viewing from another capability on $name', async device => {
+      const phone = await start(device)
+      phone.connect(sessionId)
+      receive({ type: 'open', id: takeId('connect') })
+      expect(phone.browserViewer).toBe(false)
+      expect(phone.openBrowser(sessionId)).toBe(false)
+      expect(outbound).toEqual([])
+    },
+  )
 
   it('restores a detached draft without re-sending file data on each keystroke', async () => {
     const composer = { input: 'draft', mentions: [], workDir: '/private/project', team: false }
@@ -262,6 +336,23 @@ describe('phone workspace bootstrap', () => {
     ])
   })
 
+  it('delivers a completed local import only to current file subscribers', async () => {
+    const phone = await start()
+    const refresh = vi.fn()
+    const alsoOpen = vi.fn()
+    const stop = phone.onWorkspaceImported(refresh)
+    const stopOther = phone.onWorkspaceImported(alsoOpen)
+    const imported = { type: 'workspaceImported', sessionId, path: 'notes/我的文件%2F.md' } as const
+    receive({ ...imported, path: '../other' })
+    receive({ ...imported, sessionId: 'other' })
+    stopOther()
+    receive(imported)
+    stop()
+    receive(imported)
+    expect(refresh.mock.calls).toEqual([[sessionId, imported.path]])
+    expect(alsoOpen).not.toHaveBeenCalled()
+  })
+
   it('round-trips only desktop preferences, with the established locale, theme, tab and appearance codecs', async () => {
     const started = renderer.initializePhoneWorkspace()
     const preferences = {
@@ -310,10 +401,14 @@ describe('phone workspace bootstrap', () => {
     await started
     const phone = renderer.getPhoneWorkspace()!
     expect(phone.getSessionDraft('another')).toBeUndefined()
+    expect(phone.hasSessionDraft('another')).toBe(false)
+    expect(phone.hasSessionDraft(sessionId)).toBe(true)
+    expect(phone.firstDraftSessionIds()).toEqual([])
     const draft = phone.getSessionDraft(sessionId)!
     expect(draft).toMatchObject({ input: 'follow up', attachments: [{ name: 'file.md' }] })
     phone.saveSessionDraft(sessionId, { input: 'revised', mentions: [], attachments: draft.attachments })
     phone.saveSessionDraft(sessionId)
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
     expect(outbound).toEqual([
       { type: 'hello' },
       { type: 'sessionDraft', sessionId, composer: JSON.stringify({ input: 'revised', mentions: [], extra: 'keep' }) },
@@ -343,6 +438,116 @@ describe('phone workspace bootstrap', () => {
     expect(phone.getSessionDraft(sessionId)).toBeUndefined()
   })
 
+  it('prefers a keyed project over the previous single draft without borrowing its files', async () => {
+    const workDir = localDevice.projectRoot
+    const old = JSON.stringify({ input: 'old', workDir, team: false })
+    const composer = JSON.stringify({ input: 'current', workDir, team: true })
+    const phone = await start({ ...localDevice, composer: old, attachments: '[{"name":"old.png"}]',
+      drafts: { [workDir]: { composer } }, activeDraft: workDir })
+    expect(phone.getProjectDraft(workDir)).toMatchObject({ input: 'current', attachments: [] })
+    expect(phone.newDraft).toBe(phone.getProjectDraft(workDir))
+  })
+
+  it('copies legacy files to the original session before clearing the old single draft', async () => {
+    const workDir = localDevice.projectRoot
+    const composer = JSON.stringify({ input: 'old', workDir, team: true })
+    const attachments = '[{"name":"legacy.png"}]'
+    const phone = await start({ ...localDevice, composer, attachments })
+    const draft = { ...phone.newDraft!, input: 'updated' }
+    phone.saveNewDraft(draft, workDir)
+    phone.transferFirstDraft(sessionId, draft, workDir)
+    expect(outbound[0]).toEqual({ type: 'draft', composer: JSON.stringify({ input: 'updated', workDir, team: true }) })
+    expect(outbound[1]).toMatchObject({ type: 'sessionDraft', sessionId, attachments })
+    expect(outbound[1]).not.toHaveProperty('fromProject')
+    expect(outbound[2]).toEqual({ type: 'draft', composer: null })
+    expect(phone.hasSessionDraft(sessionId)).toBe(true)
+    expect(phone.firstDraftSessionIds()).toEqual([sessionId])
+    expect(phone.getProjectDraft(workDir)).toBeUndefined()
+    expect(phone.newDraft).toBeUndefined()
+    expect(phone.restoreFirstDraft(sessionId)).toMatchObject({ input: 'updated', agentTeam: true, attachments: [{ name: 'legacy.png' }] })
+    expect(phone.firstDraftSessionIds()).toEqual([sessionId])
+    phone.saveSessionDraft(sessionId)
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    expect(phone.firstDraftSessionIds()).toEqual([])
+  })
+
+  it.each(['different directory', 'reused match', 'missing attachment', 'different contents'])(
+    'does not consume an unconfirmed first draft on a similar replay with %s', async cause => {
+      const phone = await start()
+      const original = { type: 'file' as const, id: 'a', name: 'note.txt', path: '/project/a/note.txt' }
+      const other = { ...original, id: 'b', name: 'b.txt', path: '/project/a/b.txt' }
+      const inline = { type: 'file' as const, id: 'c', name: 'note.txt', data: 'data:text/plain;base64,YQ==' }
+      const current = cause === 'different contents' ? [inline] : cause === 'reused match' ? [original, other] : [original]
+      phone.transferFirstDraft(sessionId, { input: 'read', attachments: current, workDir: '', team: false }, '')
+      const attachments = cause === 'different directory' ? [{ ...original, path: '/project/b/note.txt' }]
+        : cause === 'different contents' ? [{ ...inline, data: 'data:text/plain;base64,Yg==' }]
+        : cause === 'reused match' ? [original, original] : []
+      const restored = reconcileFirstDraft(phone, sessionId, {
+        connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+        messages: [{ id: 'row', type: 'user_text', content: 'read', timestamp: 1, attachments }],
+      })
+      expect(restored?.attachments).toEqual(current)
+    },
+  )
+
+  it('keeps a pending draft through a partial history and refuses a different attachment with the same text', async () => {
+    const phone = await start()
+    phone.transferFirstDraft(sessionId, {
+      input: 'read', workDir: '', team: false,
+      attachments: [{ type: 'file', id: 'f', name: 'notes.md', data: 'data:text/plain;base64,YQ==' }],
+    }, '')
+    const session = {
+      connectionSnapshotReady: true, historyStatus: 'ready' as const, chatState: 'idle' as const,
+      messages: [{ id: 'row', type: 'user_text' as const, content: 'read', timestamp: 1,
+        attachments: [{ type: 'file' as const, name: 'different.md', path: '/p/different.md' }] }],
+    }
+    const historyPage = { nextCursor: 'older', hasMore: true, historyComplete: false,
+      sourceVersion: 'page', scannedBytes: 1, omittedOversizedEntries: 0 }
+    expect(reconcileFirstDraft(phone, sessionId, { ...session, historyPage })).toBeUndefined()
+    expect(phone.getPendingFirstDraft(sessionId)?.input).toBe('read')
+    expect(reconcileFirstDraft(phone, sessionId, session)?.attachments[0]?.name).toBe('notes.md')
+  })
+
+  it.each([
+    ['a different path', [{ type: 'file', name: 'notes.md', path: '/other/notes.md' }]],
+    ['a repeated attachment', [{ type: 'file', name: 'notes.md', path: '/p/notes.md' },
+      { type: 'file', name: 'notes.md', path: '/p/notes.md' }]],
+  ] as const)('keeps the original phone files when a same-text receipt has %s', async (_, files) => {
+    const phone = await start()
+    const attachments = [
+      { id: 'first', type: 'file' as const, name: 'notes.md', path: '/p/notes.md' },
+      { id: 'second', type: 'file' as const, name: 'second.md', path: '/p/second.md' },
+    ]
+    phone.transferFirstDraft(sessionId, { input: 'read', workDir: '', team: false, attachments }, '')
+    const session = {
+      connectionSnapshotReady: true, historyStatus: 'ready' as const, chatState: 'idle' as const,
+      messages: [{ id: 'row', type: 'user_text' as const, content: 'read', timestamp: 1, attachments: [...files] }],
+    }
+    expect(reconcileFirstDraft(phone, sessionId, session)?.attachments).toEqual(attachments)
+    expect(phone.getSessionDraft(sessionId)?.phoneFirstTurn).toEqual({ team: false })
+  })
+
+  it('confirms a named native upload only when the replay has no conflicting bytes', async () => {
+    const phone = await start()
+    const file = { type: 'file' as const, name: 'notes.md' }
+    const draft = {
+      input: 'read', workDir: '', team: false,
+      attachments: [{ ...file, id: 'upload', data: 'data:text/plain;base64,YQ==' }],
+    }
+    const row = { id: 'row', type: 'user_text' as const, content: 'read', timestamp: 1 }
+    const session = { connectionSnapshotReady: true, historyStatus: 'ready' as const, chatState: 'idle' as const }
+    phone.transferFirstDraft(sessionId, draft, '')
+    const different = { ...file, data: 'data:text/plain;base64,Yg==' }
+    expect(reconcileFirstDraft(phone, sessionId, {
+      ...session, messages: [{ ...row, attachments: [different] }],
+    })?.attachments).toEqual(draft.attachments)
+    phone.transferFirstDraft(sessionId, draft, '')
+    expect(reconcileFirstDraft(phone, sessionId, {
+      ...session, messages: [{ ...row, attachments: [file] }],
+    })).toBeUndefined()
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+  })
+
   it('moves the submitted project snapshot to its actual session before the first send', async () => {
     const phone = await start()
     const draft = {
@@ -359,6 +564,7 @@ describe('phone workspace bootstrap', () => {
     expect(outbound.some(message => message.type === 'send')).toBe(false)
     const state = { historyStatus: 'ready' as const, connectionSnapshotReady: true, chatState: 'idle' as const, messages: [] }
     expect(reconcileFirstDraft(phone, sessionId, { ...state, historyStatus: 'loading' })).toBeUndefined()
+    expect(reconcileFirstDraft(phone, sessionId, { ...state, isPreparingTurn: true })).toBeUndefined()
     expect(reconcileFirstDraft(phone, sessionId, { ...state, connectionSnapshotReady: false })).toBeUndefined()
     expect(reconcileFirstDraft(phone, sessionId, { ...state, chatState: 'thinking' })).toBeUndefined()
     expect(reconcileFirstDraft(phone, sessionId, state)).toMatchObject({
@@ -420,9 +626,12 @@ describe('phone workspace bootstrap', () => {
     const row = { id: 'msg', timestamp: 1, type: 'user_text' as const, content: 'run' }
     const state = { historyStatus: 'ready' as const, connectionSnapshotReady: true, chatState: 'idle' as const }
     expect(phone.getSessionDraft(sessionId)).toBeUndefined()
+    expect(phone.hasSessionDraft(sessionId)).toBe(true)
+    expect(phone.firstDraftSessionIds()).toEqual([sessionId])
     expect(reconcileFirstDraft(phone, sessionId, { ...state, messages: [{ ...row, awaitingReplay: true }] })).toBeUndefined()
     expect(outbound).toEqual([{ type: 'hello' }])
     expect(reconcileFirstDraft(phone, sessionId, { ...state, messages: [row] })).toBeUndefined()
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
     expect(reconcileFirstDraft(phone, sessionId, { ...state, messages: [] })).toBeUndefined()
     expect(outbound).toEqual([{ type: 'hello' }, { type: 'sessionDraft', sessionId, composer: null }])
   })

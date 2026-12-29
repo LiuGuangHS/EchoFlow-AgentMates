@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { gzipSync } from 'node:zlib'
 import { parse, stringify } from 'yaml'
+import { macBlockChecksums, releaseAssetBytes } from './pr/release-asset-fixture'
 import { mergeUpdateMetadataArtifacts } from './release-update-metadata'
 
 const directories: string[] = []
@@ -22,24 +22,12 @@ function writeYaml(path: string, content: string) {
   writeFileSync(path, content.trimStart().replace(/^ {6}/gm, ''))
 }
 
-const macBlockChecksums: Record<string, string> = {
-  'mac-x64.zip': 'AmzGaiiX6Jc9NYHn/zBhI96t',
-  'mac-x64.dmg': 'oZNUx48zK5tsMt4hBdVw6VMK',
-  'mac-arm64.zip': 'q14l5E7ZmScBiqrOii8F/x8V',
-  'mac-arm64.dmg': '5uLcksJQob5Uq2pEuajSr8Qo',
-}
-
 function writeAsset(assetsDir: string, version: string, suffix: string) {
   const url = `EchoFlow-AgentMates-${version}-${suffix}`
-  const checksum = macBlockChecksums[suffix]
-  const bytes = checksum ? suffix.padEnd(13) : suffix
+  const bytes = releaseAssetBytes(suffix)
   const path = join(assetsDir, url)
   writeFileSync(path, bytes)
-  if (checksum) {
-    writeFileSync(path + '.blockmap', gzipSync(JSON.stringify({
-      version: '2', files: [{ name: 'file', offset: 0, sizes: [bytes.length], checksums: [checksum] }],
-    })))
-  }
+  if (macBlockChecksums[suffix]) writeFileSync(path + '.blockmap', releaseAssetBytes(suffix + '.blockmap'))
   return { url, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
 }
 

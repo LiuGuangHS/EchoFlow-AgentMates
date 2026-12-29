@@ -13,11 +13,19 @@ import { SettingsGroup, SettingsRow, SettingsSection, SettingsSwitchRow } from '
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { cx } from '@/lib/cx'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
+import { resolveCatalogEffort, resolveConfiguredProviderModelId } from '@/lib/runtimeSelection'
+import { useProviderStore } from '@/stores/providerStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { PHONE_OUTPUT_STYLE_OPTIONS, useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
-import type { OutputStyleOption, OutputStyleSource, PermissionMode, ReasoningEffortLevel } from '@/types/settings'
-import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
+import type { ModelInfo, OutputStyleOption, OutputStyleSource, PermissionMode, ReasoningEffortLevel } from '@/types/settings'
+import {
+  catalogEfforts,
+  hasPhoneProviderKey,
+  hasProjectedCatalog,
+  isAccountCatalog,
+  suppressesModelEffort,
+} from '../../../../src/shared/pairedProviderCatalog'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
 
 const BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS = {
@@ -284,9 +292,33 @@ function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
   )
 }
 
+function useEffortModel(current: ModelInfo | null, activeProviderName: string | null, models: ModelInfo[]) {
+  const provider = useProviderStore(({ activeId, providers }) => providers.find(item =>
+    activeId ? item.id === activeId : item.name === activeProviderName,
+  ))
+  const hasLoadedProviders = useProviderStore(state => state.hasLoadedProviders)
+  if (!current || suppressesModelEffort(provider, current.id)) return null
+  if (provider && activeProviderName && provider.name !== activeProviderName) return null
+  if (getPhoneWorkspace()?.projectRoot && hasLoadedProviders) {
+    if (!provider || !hasPhoneProviderKey(provider)) return null
+  }
+
+  // /models/current can outlive account access. Check the active list for
+  // projected accounts and the saved mapping for older inline catalogs.
+  const listed = models.find(model => model.id === current.id)
+  if (provider && isAccountCatalog(provider)) {
+    const available = hasProjectedCatalog(provider)
+      ? !!listed
+      : resolveConfiguredProviderModelId(provider, current.id) === current.id
+    if (!available) return null
+  }
+  return current.supportedReasoningEfforts === undefined ? listed ?? current : current
+}
+
 function EffortRow() {
   const t = useTranslation()
-  const { currentModel, effortLevel, setEffort } = useSettingsStore()
+  const { activeProviderName, currentModel, availableModels, effortLevel, setEffort } = useSettingsStore()
+  const model = useEffortModel(currentModel, activeProviderName, availableModels)
   const latest = useRef<Promise<void>>()
   const effortLabels: Record<ReasoningEffortLevel, string> = {
     low: t('settings.general.effort.low'),
@@ -295,21 +327,8 @@ function EffortRow() {
     xhigh: t('settings.general.effort.xhigh'),
     max: t('settings.general.effort.max'),
   }
-  const supportedReasoningEfforts = currentModel?.supportedReasoningEfforts
-  const effortOptions = !currentModel
-    ? []
-    : supportedReasoningEfforts === undefined
-      // Match the new-session selector's compatibility fallback for models
-      // that predate explicit capability metadata. xhigh is opt-in; the other
-      // Claude Code levels remain available until the provider declares it.
-      ? MODEL_REASONING_EFFORTS.filter((level) => level !== 'xhigh')
-      : MODEL_REASONING_EFFORTS.filter((level) => supportedReasoningEfforts.includes(level))
-  const modelDefaultEffort = currentModel?.defaultReasoningEffort
-  const selectedEffort = effortOptions.includes(effortLevel)
-    ? effortLevel
-    : modelDefaultEffort && effortOptions.includes(modelDefaultEffort)
-      ? modelDefaultEffort
-      : effortOptions[0]
+  const effortOptions = model ? catalogEfforts(model.supportedReasoningEfforts) : []
+  const selectedEffort = resolveCatalogEffort(effortOptions, model?.defaultReasoningEffort, effortLevel)
 
   async function saveEffort(level: ReasoningEffortLevel) {
     const save = setEffort(level)

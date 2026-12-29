@@ -130,14 +130,32 @@ let releasing: Promise<void> | undefined
 
 export async function initializeProcessStorage(): Promise<void> {
   if (lifetime) { await lifetime; return }
-  lifetime = prepareHeadlessStorage()
-  await lifetime
-  process.once('beforeExit', () => {
-    void releaseProcessStorage().catch(error => {
-      console.error('[Storage] Writer lease release failed', error)
-      process.exitCode = 1
-    })
+  const starting = prepareHeadlessStorage()
+  lifetime = starting
+  try {
+    await starting
+  } catch (error) {
+    if (lifetime === starting) {
+      lifetime = undefined
+      releasing = undefined
+    }
+    throw error
+  }
+  process.once('beforeExit', releaseOnNaturalExit)
+}
+
+function releaseOnNaturalExit(): void {
+  void releaseProcessStorage().catch(error => {
+    console.error('[Storage] Writer lease release failed', error)
+    process.exitCode = 1
   })
+}
+
+/** A pending shutdown promise alone cannot keep beforeExit from firing. */
+export function takeProcessStorageRelease(): typeof releaseProcessStorage | undefined {
+  if (!lifetime) return
+  process.off('beforeExit', releaseOnNaturalExit)
+  return releaseProcessStorage
 }
 
 /** Call only after the host has stopped and drained its writers. */

@@ -4,7 +4,7 @@ import {
   type MessageUsage,
   type SessionTaskNotification,
 } from './sessionService.js'
-import { workflowService } from './workflowService.js'
+import { workflowService, type ReconstructedRun } from './workflowService.js'
 
 export type SubagentRunStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'unknown'
 export type SubagentRunSource = 'subagent-jsonl' | 'session-history' | 'live-task' | 'none'
@@ -547,6 +547,19 @@ export function truncateSubagentMessages(messages: MessageEntry[]): TruncateResu
   }
 }
 
+function workflowMemberStatus(
+  run: ReconstructedRun,
+  agent: ReconstructedRun['agents'][number],
+): SubagentRunStatus {
+  if (agent.state === 'done' && !agent.skipped) return 'completed'
+  if (run.progress?.some(row => row.type === 'workflow_agent' &&
+    row.index === agent.agentIndex && row.agentId === agent.agentId && row.blocked)) return 'failed'
+  if (agent.skipped) return 'stopped'
+  // Run settlement can synthesize an error row without a member failure.
+  if (agent.state === 'error' && (agent.error || run.status !== 'failed')) return 'failed'
+  return run.status === 'running' ? 'running' : 'stopped'
+}
+
 function statusFromResolution(
   resolution: SubagentRunResolution,
   notification: SessionTaskNotification | undefined,
@@ -730,13 +743,7 @@ export async function getSubagentRunByAgentId(
     .getAgentRunState(sessionId, transcript.agentId)
     .catch(() => null)
   const status: SubagentRunStatus = workflowState
-    ? workflowState.agent.state === 'done'
-      ? 'completed'
-      : workflowState.run.status === 'stopped'
-        ? 'stopped'
-        : workflowState.agent.state === 'error' || workflowState.run.status === 'failed'
-          ? 'failed'
-          : 'running'
+    ? workflowMemberStatus(workflowState.run, workflowState.agent)
     : transcript.historyComplete === false ? 'unknown' : 'completed'
 
   return {

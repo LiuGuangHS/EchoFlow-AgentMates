@@ -1,5 +1,5 @@
-import { expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { expect, spyOn, test } from 'bun:test'
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
@@ -116,7 +116,7 @@ test('cold CLI reads receipts from a named transcript and allows fresh fork deli
   })
 }, 30_000)
 
-test.each(['legacy', 'pending', 'truncated'] as const)('cold CLI refuses an ambiguous %s peer enqueue without claiming consumption', async kind => {
+test.each(['legacy', 'pending', 'truncated', 'scheduled'] as const)('cold CLI refuses an ambiguous %s enqueue without claiming consumption', async kind => {
   await withResumeFixture(async ({ cwd, sessionId, path, run }) => {
     const source = { sessionId, timestamp: new Date().toISOString() }
     const rows = [
@@ -131,14 +131,120 @@ test.each(['legacy', 'pending', 'truncated'] as const)('cold CLI refuses an ambi
     const original = rows.map(row => JSON.stringify(row)).join('\n') + '\n'
       + (kind === 'truncated' ? '{"type":"queue-operation","operation":"consumed",' : '')
     await writeFile(path, original)
-    const result = await run([...streamArgs, '--resume', sessionId], peerFrame)
+    const input = kind === 'scheduled' ? JSON.stringify({
+      type: 'control_request', request_id: 'peer', request: {
+        subtype: 'enqueue_scheduled_task', message_id: busyPeer.message_id, text: 'scheduled check',
+        scheduled_task: scheduledTask, start_if_idle: true,
+      },
+    }) + '\n' : peerFrame
+    const result = await run([...streamArgs, '--resume', sessionId], input)
+    expect(result.code).toBe(0)
     const frames = result.stdout.trim().split('\n').map(line => JSON.parse(line))
-    expect(frames.find(event => event.response?.request_id === 'peer')?.response)
-      .toMatchObject({ subtype: 'error', error: expect.stringMatching(/unknown/i) })
+    const { SDKControlResponseSchema } = await import('../entrypoints/sdk/controlSchemas.js')
+    const reply = SDKControlResponseSchema().parse(frames.find(event => event.response?.request_id === 'peer'))
+    expect(reply.response).toEqual({
+      subtype: 'success', request_id: 'peer', response: { status: 'unknown', message_id: busyPeer.message_id },
+    })
+    expect(frames.filter(event => event.subtype === 'session_message_receipt' || event.subtype === 'input_turn_start')).toHaveLength(0)
     expect(result.requests).toBe(0)
     expect(await readFile(path, 'utf8')).toBe(original)
   })
 }, 30_000)
+
+test.each(['retained', 'cleared', 'consumed', 'refused'] as const)(
+  'cold collaboration host retries only a refused CLI delivery after restart (%s)',
+  async kind => withResumeFixture(async ({ cwd, configDir, sessionId, path, run }) => {
+    const base = { sessionId, timestamp: new Date().toISOString() }
+    const prompt = { ...base, type: 'user', uuid: crypto.randomUUID(), cwd, parentUuid: null, isSidechain: false,
+      message: { role: 'user', content: 'start a turn' } }
+    const history = { ...base, type: 'queue-operation', operation: kind === 'consumed' ? 'consumed' : 'enqueue',
+      source_uuid: sessionMessageUuid(busyPeer.message_id) }
+    const original = (kind === 'refused' ? [prompt] : [prompt, history]).map(row => JSON.stringify(row)).join('\n') + '\n'
+    await writeFile(path, original)
+
+    const host = await import('../server/services/sessionCollaborationHost.js')
+    const handler = await import('../server/ws/handler.js')
+    const { conversationService } = await import('../server/services/conversationService.js')
+    const { sessionService } = await import('../server/services/sessionService.js')
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    const running = spyOn(handler, 'getSessionTurnState').mockReturnValue('running')
+    const sessions = conversationService['sessions']
+    const deliveries: string[] = []
+    const responses: Record<string, unknown>[] = []
+    const pending = new Map<string, (error: Error) => void>()
+    const launches: Promise<void>[] = []
+    let attempts = 0
+    let requests = 0
+    let dispose = () => {}
+    function send(line: string) {
+      attempts++
+      if (kind === 'refused' && attempts === 1) return 0
+      const { request, request_id } = JSON.parse(line)
+      deliveries.push(request.message_id)
+      const launch = run([...streamArgs, '--resume', sessionId], line).then(result => {
+        requests = result.requests
+        expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 })
+        expect(pending.has(request_id)).toBe(true)
+        conversationService.handleSdkPayload(sessionId, result.stdout)
+        expect(pending.has(request_id)).toBe(false)
+      })
+      void launch.catch(error => pending.get(request_id)?.(error))
+      launches.push(launch)
+      return line.length
+    }
+    try {
+      process.env.CLAUDE_CONFIG_DIR = configDir
+      // Bridge the SDK socket to a fresh CLI process, keeping the actual
+      // control request ID, response decoder and durable delivery reservation.
+      sessions.set(sessionId, {
+        outputCallbacks: [], sdkMessages: responses, pendingPermissionRequests: new Map(), pendingControlRequests: pending,
+        sdkSocket: { send },
+      } as never)
+      dispose = host.configureSessionCollaborationHost('127.0.0.1', 1234)
+      const service = await host.getSessionCollaborationService()
+      const first = await service.send(busyPeer.sender_session_id, sessionId, busyPeer.text, busyPeer.message_id)
+      await Promise.all(launches)
+      expect(await readFile(path, 'utf8')).toBe(original)
+      expect(requests).toBe(0)
+      dispose()
+      if (kind === 'cleared') {
+        await sessionService.clearSessionTranscript(sessionId, cwd)
+        expect(await readFile(path, 'utf8')).not.toContain(history.source_uuid)
+        // The next user turn has committed to the replacement transcript.
+        const next = { ...prompt, uuid: crypto.randomUUID(), message: { role: 'user', content: 'next turn' } }
+        await appendFile(path, JSON.stringify(next) + '\n')
+      }
+      dispose = host.configureSessionCollaborationHost('127.0.0.1', 1234)
+      const recovered = await host.getSessionCollaborationService()
+      await host.handleSessionCollaborationEvent(recovered, { type: 'user-input', sessionId })
+      await host.handleSessionCollaborationEvent(recovered, { type: 'input-committed', sessionId })
+      await Promise.all(launches)
+      for (const message of responses.filter(frame => frame.subtype === 'session_message_receipt')) {
+        await host.handleSessionCollaborationEvent(recovered, { type: 'output', sessionId, message })
+      }
+      const final = (await recovered.status()).messages[0]
+      expect({ deliveries, requests, attempts }).toEqual({
+        deliveries: [busyPeer.message_id], requests: kind === 'refused' ? 1 : 0, attempts: kind === 'refused' ? 2 : 1,
+      })
+      if (kind === 'refused') {
+        expect(first).toMatchObject({ status: 'queued', error: expect.stringContaining('not accepted') })
+        expect(final).toMatchObject({ status: 'consumed' })
+      } else {
+        const expected = kind === 'consumed' ? { status: 'consumed' }
+          : { status: 'accepted', deliveryOutcome: 'unknown', errorCode: 'DELIVERY_OUTCOME_UNKNOWN' }
+        expect(first).toMatchObject(expected)
+        expect(final).toMatchObject(expected)
+      }
+    } finally {
+      await Promise.allSettled(launches)
+      dispose()
+      sessions.delete(sessionId)
+      running.mockRestore()
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+    }
+  }), 30_000,
+)
 
 test('a CLI with persistence disabled deduplicates only in memory', async () => {
   await withResumeFixture(async ({ sessionId, path, run }) => {
@@ -232,6 +338,7 @@ test.each(['collaboration', 'scheduled'] as const)('headless %s inbox acknowledg
 
 async function withResumeFixture(check: (fixture: {
   cwd: string
+  configDir: string
   sessionId: string
   path: string
   run: (args: string[], input: string, resumeInterrupted?: boolean) => Promise<{ code: number; stderr: string; stdout: string; requests: number }>
@@ -251,7 +358,7 @@ async function withResumeFixture(check: (fixture: {
     const dir = join(env.CLAUDE_CONFIG_DIR!, 'projects', sanitizePath(cwd))
     await mkdir(dir, { recursive: true })
     await check({
-      cwd, sessionId, path: join(dir, `${sessionId}.jsonl`),
+      cwd, configDir: env.CLAUDE_CONFIG_DIR!, sessionId, path: join(dir, `${sessionId}.jsonl`),
       async run(args, input, resumeInterrupted = false) {
         const child = spawnWithInput(['./bin/agentmates', '--bare', '-p', ...args], {
           ...env, ...(resumeInterrupted && { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '1' }),

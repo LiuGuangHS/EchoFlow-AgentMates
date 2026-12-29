@@ -4,6 +4,7 @@ import { runSessionMarkdown } from '@/lib/sessionMarkdown'
 import { useSessionPins } from './useSessionPins'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
+import { Menu } from '@base-ui/react/menu'
 import { Archive, ArrowDown, ArrowUp, Bell, CalendarClock, Check, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, MessageSquare, Pencil, Pin, PinOff, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -96,8 +97,18 @@ const ICON_STROKE = 1.75
 const PROJECT_GROUP_VISIBLE_COUNT = SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT
 // Long enough to notice a mistaken archive and take it back.
 const ARCHIVE_UNDO_DURATION_MS = 6000
+// Toast actions can outlive the sidebar. Match the exact action, even when
+// several toasts share the same label or the next host reuses the session ID.
+const archiveUndoOwners = new WeakMap<() => void, AbortSignal>()
 
-type SidebarHeaderMenuType = 'main' | 'organize' | 'sort' | 'create'
+function dismissExpiredArchiveUndos() {
+  const { toasts, removeToast } = useUIStore.getState()
+  for (const { id, action } of toasts) {
+    if (action && archiveUndoOwners.get(action.onClick)?.aborted) removeToast(id)
+  }
+}
+
+type SidebarHeaderMenuType = 'main' | 'organize' | 'sort'
 
 type ProjectGroup = {
   key: string
@@ -205,7 +216,7 @@ export function Sidebar({
   const [locateProject, setLocateProject] = useState<string | null>(null)
   const [archiveView, setArchiveView] = useState<{ projectRoot?: string } | null>(null)
   const [projectContextMenu, setProjectContextMenu] = useState<{ key: string; x: number; y: number } | null>(null)
-  const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: SidebarHeaderMenuType; x: number; y: number } | null>(null)
+  const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: 'main'; x: number; y: number } | { type: 'create' } | null>(null)
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
@@ -295,13 +306,14 @@ export function Sidebar({
     if (!sidebarOpen || (touch && activeModal)) closeAllSidebarMenus()
   }, [sidebarOpen, touch, activeModal, closeAllSidebarMenus])
 
+  const createOpen = projectHeaderMenu?.type === 'create'
   const menuOpen = !!(contextMenu || projectContextMenu || projectHeaderMenu || projectHeaderSubmenu)
   // Each menu already stops propagation on its own container, so listing them
   // as "inside" reproduces the previous behavior. `triggerRef` covers the two
   // project-header buttons: without it their own click would reopen the menu
   // this hook just closed.
   useDismissable({
-    open: !touch && menuOpen,
+    open: !touch && !createOpen && menuOpen,
     refs: [sessionContextMenuRef, projectContextMenuRef, projectHeaderMenuRef, projectHeaderSubmenuRef],
     triggerRef: projectHeaderActionsRef,
     onDismiss: closeAllSidebarMenus,
@@ -631,15 +643,24 @@ export function Sidebar({
     createSessionInCurrentProject()
   }, [createSessionInCurrentProject, newSessionRequest])
 
-  const openProjectHeaderMenu = useCallback((event: React.MouseEvent, type: SidebarHeaderMenuType) => {
+  const setCreateOpen = useCallback((open: boolean) => {
+    if (open) {
+      closeAllSidebarMenus()
+      setProjectHeaderMenu({ type: 'create' })
+    } else {
+      setProjectHeaderMenu(current => current?.type === 'create' ? null : current)
+    }
+  }, [closeAllSidebarMenus])
+
+  const openProjectHeaderMenu = useCallback((event: React.MouseEvent) => {
     event.stopPropagation()
     const rect = event.currentTarget.getBoundingClientRect()
-    const width = type === 'create' ? 250 : 270
+    const width = 270
     setProjectContextMenu(null)
     setContextMenu(null)
     setProjectHeaderSubmenu(null)
     setProjectHeaderMenu({
-      type,
+      type: 'main',
       x: Math.max(10, Math.min(rect.right - width, window.innerWidth - width - 10)),
       y: rect.bottom + 8,
     })
@@ -942,6 +963,7 @@ export function Sidebar({
     setPendingDeleteSessionId(null)
     setPendingBatchDeleteSessionIds(null)
     setIsDeleting(false)
+    setIsBatchArchiving(false)
   }), [])
 
   const handleDelete = useCallback((id: string) => {
@@ -949,30 +971,38 @@ export function Sidebar({
     setPendingDeleteSessionId(id)
   }, [])
 
-  const restoreArchivedSessions = useCallback(async (ids: string[]) => {
-    const { failures } = await setSessionsArchived(ids, false)
-    if (failures.length > 0) addToast({ type: 'error', message: t('sidebar.archiveRestoreFailed') })
+  const showArchiveUndo = useCallback((owner: AbortSignal, ids: string[], message: string) => {
+    const undo = async () => {
+      if (owner.aborted) return
+      const { failures } = await setSessionsArchived(ids, false)
+      if (!owner.aborted && failures.length > 0) addToast({ type: 'error', message: t('sidebar.archiveRestoreFailed') })
+    }
+    archiveUndoOwners.set(undo, owner)
+    owner.addEventListener('abort', dismissExpiredArchiveUndos, { once: true })
+    addToast({
+      type: 'success',
+      message,
+      duration: ARCHIVE_UNDO_DURATION_MS,
+      action: { label: t('common.undo'), onClick: undo },
+    })
   }, [addToast, setSessionsArchived, t])
 
   const handleArchive = useCallback(async (id: string) => {
+    const owner = connectionSignal()
     setContextMenu(null)
     const title = sessions.find((session) => session.id === id)?.title || t('tabs.untitled')
     try {
       await setSessionArchived(id, true)
     } catch (error) {
+      if (owner.aborted) return
       addToast({
         type: 'error',
         message: t(error instanceof ApiError && error.status === 409 ? 'sidebar.archiveBusy' : 'sidebar.archiveFailed'),
       })
       return
     }
-    addToast({
-      type: 'success',
-      message: t('sidebar.archivedToast', { title }),
-      duration: ARCHIVE_UNDO_DURATION_MS,
-      action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions([id]) },
-    })
-  }, [addToast, restoreArchivedSessions, sessions, setSessionArchived, t])
+    if (!owner.aborted) showArchiveUndo(owner, [id], t('sidebar.archivedToast', { title }))
+  }, [addToast, sessions, setSessionArchived, showArchiveUndo, t])
 
   const confirmDelete = useCallback(async () => {
     if (!pendingDeleteSessionId || isDeleting) return
@@ -1036,6 +1066,7 @@ export function Sidebar({
   }, [closeAllSidebarMenus, handleExitBatchMode, isBatchMode])
 
   const handleBatchArchive = useCallback(async (ids: string[]) => {
+    const owner = connectionSignal()
     // Running or waiting sessions would be refused one by one; skip them up
     // front and count them with the server's refusals.
     const busyIds = ids.filter((id) => runningSessionIds.has(id) || attentionSessionIds.has(id))
@@ -1045,13 +1076,9 @@ export function Sidebar({
       const { successes, failures } = eligibleIds.length > 0
         ? await setSessionsArchived(eligibleIds, true)
         : { successes: [], failures: [] }
+      if (owner.aborted) return
       if (successes.length > 0) {
-        addToast({
-          type: 'success',
-          message: t('sidebar.batchArchiveSucceeded', { count: successes.length }),
-          duration: ARCHIVE_UNDO_DURATION_MS,
-          action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions(successes) },
-        })
+        showArchiveUndo(owner, successes, t('sidebar.batchArchiveSucceeded', { count: successes.length }))
       }
       const failedCount = busyIds.length + failures.length
       if (failedCount > 0) {
@@ -1060,9 +1087,9 @@ export function Sidebar({
         handleExitBatchMode()
       }
     } finally {
-      setIsBatchArchiving(false)
+      if (!owner.aborted) setIsBatchArchiving(false)
     }
-  }, [addToast, attentionSessionIds, handleExitBatchMode, restoreArchivedSessions, runningSessionIds, setSessionsArchived, t])
+  }, [addToast, attentionSessionIds, handleExitBatchMode, runningSessionIds, setSessionsArchived, showArchiveUndo, t])
 
   const requestBatchDelete = useCallback((ids: string[]) => {
     if (ids.length === 0) return
@@ -1171,7 +1198,7 @@ export function Sidebar({
   }, [])
 
   useEffect(() => {
-    if (!isBatchMode || (touch && menuOpen)) return
+    if (!isBatchMode || (touch && menuOpen) || createOpen || projectEditor?.mode === 'create') return
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
@@ -1189,7 +1216,7 @@ export function Sidebar({
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, menuOpen, selectSessions, touch])
+  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, menuOpen, selectSessions, touch, createOpen, projectEditor?.mode])
 
   return (
     <aside
@@ -1423,8 +1450,11 @@ export function Sidebar({
                   batchLabel={isBatchMode ? t('sidebar.batchExit') : t('sidebar.batchManage')}
                   batchActive={isBatchMode}
                   onToggleBatch={isBatchMode ? handleExitBatchMode : enterBatchMode}
-                  onOpenMenu={(event) => openProjectHeaderMenu(event, 'main')}
-                  onOpenCreate={(event) => openProjectHeaderMenu(event, 'create')}
+                  onOpenMenu={openProjectHeaderMenu}
+                  createOpen={createOpen}
+                  onCreateOpenChange={setCreateOpen}
+                  onCreateBlank={() => openDraftForWorkDir('')}
+                  onUseExistingFolder={workspace ? undefined : openProjectCreator}
                   actionsRef={projectHeaderActionsRef}
                 />
               )}
@@ -1893,7 +1923,7 @@ export function Sidebar({
         )
       })()}
 
-      {projectHeaderMenu && !(touch && projectHeaderSubmenu) && (
+      {projectHeaderMenu?.type === 'main' && !(touch && projectHeaderSubmenu) && (
         <ProjectHeaderMenu
           ref={projectHeaderMenuRef}
           touch={touch}
@@ -1906,8 +1936,6 @@ export function Sidebar({
           onOpenSubmenu={openProjectHeaderSubmenu}
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
-          onCreateBlank={() => void openDraftForWorkDir('')}
-          onUseExistingFolder={workspace ? undefined : openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
@@ -1928,8 +1956,6 @@ export function Sidebar({
           onOpenSubmenu={openProjectHeaderSubmenu}
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
-          onCreateBlank={() => void openDraftForWorkDir('')}
-          onUseExistingFolder={workspace ? undefined : openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
@@ -2068,7 +2094,10 @@ function ProjectHeaderActions({
   batchActive,
   onToggleBatch,
   onOpenMenu,
-  onOpenCreate,
+  createOpen,
+  onCreateOpenChange,
+  onCreateBlank,
+  onUseExistingFolder,
   actionsRef,
 }: {
   touch: boolean
@@ -2082,11 +2111,62 @@ function ProjectHeaderActions({
   batchActive: boolean
   onToggleBatch: () => void
   onOpenMenu: (event: React.MouseEvent) => void
-  onOpenCreate: (event: React.MouseEvent) => void
+  createOpen: boolean
+  onCreateOpenChange: (open: boolean) => void
+  onCreateBlank: () => void
+  onUseExistingFolder?: () => void
   /** Handed to `useDismissable` as the trigger, so opening does not self-close. */
   actionsRef: React.RefObject<HTMLDivElement>
 }) {
+  const t = useTranslation()
+  const createTrigger = useRef<HTMLButtonElement>(null)
+  const firstItem = useRef<HTMLButtonElement>(null)
+  const returnToTrigger = useRef(false)
+  const createOptions = [{ label: t('sidebar.newBlankSession'), icon: SquarePen, action: onCreateBlank }]
+  if (onUseExistingFolder) {
+    createOptions.push({
+      label: t('sidebar.useExistingFolder'),
+      icon: FolderOpen,
+      action: () => {
+        // The editor remembers its opener. Its menu item is about to unmount.
+        createTrigger.current?.focus({ preventScroll: true })
+        onUseExistingFolder()
+      },
+    })
+  }
   const size = touch ? '2xl' : 'xs'
+  const trigger = (
+    <IconButton
+      ref={createTrigger}
+      icon={<FolderPlus size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+      label={createLabel}
+      size={size}
+      tone="muted"
+      surface="sidebar"
+      aria-haspopup={touch ? 'dialog' : 'menu'}
+      aria-expanded={createOpen}
+      onClick={touch ? () => onCreateOpenChange(true) : undefined}
+    />
+  )
+
+  useEffect(() => {
+    if (!createOpen || touch) return
+    const close = () => onCreateOpenChange(false)
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && !event.target.contains(createTrigger.current)) return
+      returnToTrigger.current = true
+      close()
+    }
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', close)
+    window.addEventListener('blur', close)
+    return () => {
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', close)
+      window.removeEventListener('blur', close)
+    }
+  }, [createOpen, onCreateOpenChange, touch])
+
   return (
     <div
       data-testid="sidebar-projects-header"
@@ -2100,7 +2180,7 @@ function ProjectHeaderActions({
           stays in sight. */}
       <div
         ref={actionsRef}
-        className={`flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 ${touch || batchActive ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
+        className={`flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 ${touch || batchActive || createOpen ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
       >
         <IconButton
           icon={<RefreshCw size={14} strokeWidth={ICON_STROKE} className={refreshing ? 'animate-spin' : undefined} aria-hidden="true" />}
@@ -2129,14 +2209,56 @@ function ProjectHeaderActions({
           tone="muted"
           surface="sidebar"
         />
-        <IconButton
-          icon={<FolderPlus size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-          label={createLabel}
-          onClick={onOpenCreate}
-          size={size}
-          tone="muted"
-          surface="sidebar"
-        />
+        {touch ? (
+          <>
+            {trigger}
+            {createOpen && (
+              <SidebarMenu touch title={createLabel} style={{}} onClose={() => onCreateOpenChange(false)}>
+                <SidebarMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
+                  {t('sidebar.newBlankSession')}
+                </SidebarMenuItem>
+              </SidebarMenu>
+            )}
+          </>
+        ) : (
+          <Menu.Root
+            modal={false}
+            open={createOpen}
+            onOpenChange={(open, { reason }) => {
+              returnToTrigger.current = !open && (reason === 'escape-key' || reason === 'trigger-press')
+              onCreateOpenChange(open)
+            }}
+          >
+            <Menu.Trigger render={trigger} />
+            <Menu.Portal>
+              <Menu.Positioner positionMethod="fixed" align="end" sideOffset={8} collisionPadding={10} className="z-[var(--z-dropdown)]">
+                <Menu.Popup
+                  aria-label={createLabel}
+                  finalFocus={() => returnToTrigger.current}
+                  onFocus={event => {
+                    if (event.target === event.currentTarget) firstItem.current?.focus({ preventScroll: true })
+                  }}
+                  className="max-h-[var(--available-height)] w-[250px] max-w-[calc(100vw-20px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+                >
+                  {createOptions.map(({ label, icon: Icon, action }, index) => (
+                    <Menu.Item
+                      key={label}
+                      ref={index === 0 ? firstItem : undefined}
+                      nativeButton
+                      render={<button type="button" />}
+                      label={label}
+                      onClick={action}
+                      className="flex min-h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] text-[var(--color-text-primary)] focus:outline-hidden data-[highlighted]:bg-[var(--color-surface-hover)] focus-visible:bg-[var(--color-surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] forced-colors:data-[highlighted]:underline"
+                    >
+                      <Icon size={16} strokeWidth={ICON_STROKE} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                      {label}
+                    </Menu.Item>
+                  ))}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        )}
       </div>
     </div>
   )
@@ -2158,8 +2280,6 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onOpenSubmenu: (event: React.MouseEvent, type: 'organize' | 'sort') => void
   onSetOrganization: (organization: SidebarProjectOrganization) => void
   onSetSortBy: (sortBy: SidebarProjectSortBy) => void
-  onCreateBlank: () => void
-  onUseExistingFolder?: () => void
   onRestoreHiddenProjects: () => void
   onOpenArchives: () => void
   hiddenProjectCount: number
@@ -2175,28 +2295,13 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onOpenSubmenu,
   onSetOrganization,
   onSetSortBy,
-  onCreateBlank,
-  onUseExistingFolder,
   onRestoreHiddenProjects,
   onOpenArchives,
   hiddenProjectCount,
   t,
 }, ref) {
-  const width = type === 'sort' ? 230 : type === 'create' ? 250 : 270
+  const width = type === 'sort' ? 230 : 270
   const menu = { ref, touch, onClose, style: { left: x, top: y, width } }
-
-  if (type === 'create') {
-    return (
-      <SidebarMenu {...menu} title={t('sidebar.newProject')}>
-        <SidebarMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
-          {t('sidebar.newBlankSession')}
-        </SidebarMenuItem>
-        {onUseExistingFolder && <SidebarMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
-          {t('sidebar.useExistingFolder')}
-        </SidebarMenuItem>}
-      </SidebarMenu>
-    )
-  }
 
   if (type === 'organize') {
     return (

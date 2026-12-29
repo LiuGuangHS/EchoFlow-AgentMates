@@ -24,14 +24,7 @@ import {
   isRecoverableContextRejection,
 } from './services/compact/promptTooLongRecovery.js'
 import { rememberProviderContextLimit } from './utils/context.js'
-/* eslint-disable @typescript-eslint/no-require-imports */
-const reactiveCompact = feature('REACTIVE_COMPACT')
-  ? (require('./services/compact/reactiveCompact.js') as typeof import('./services/compact/reactiveCompact.js'))
-  : null
-const contextCollapse = feature('CONTEXT_COLLAPSE')
-  ? (require('./services/contextCollapse/index.js') as typeof import('./services/contextCollapse/index.js'))
-  : null
-/* eslint-enable @typescript-eslint/no-require-imports */
+import { getContextCollapse, getHistorySnip, getReactiveCompact } from './services/compact/optional.js'
 import {
   logEvent,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -131,9 +124,6 @@ import { createBudgetTracker, checkTokenBudget } from './query/tokenBudget.js'
 import { count } from './utils/array.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const snipModule = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipCompact.js') as typeof import('./services/compact/snipCompact.js'))
-  : null
 const taskSummaryModule = feature('BG_SESSIONS')
   ? (require('./utils/taskSummary.js') as typeof import('./utils/taskSummary.js'))
   : null
@@ -292,6 +282,9 @@ async function* queryLoop(
     skipCacheWrite,
   } = params
   const deps = params.deps ?? productionDeps()
+  const reactiveCompact = getReactiveCompact()
+  const contextCollapse = getContextCollapse()
+  const snipModule = getHistorySnip()
   // One object for the whole agentic turn, including tool continuations and
   // retries. Never put server routing state on the reusable ToolUseContext.
   using openAITurnState = new OpenAICodexTurnState(params.toolUseContext.abortController.signal)
@@ -436,9 +429,9 @@ async function* queryLoop(
     // what snip removed; tokenCountWithEstimation alone can't see it (reads usage
     // from the protected-tail assistant, which survives snip unchanged).
     let snipTokensFreed = 0
-    if (feature('HISTORY_SNIP')) {
+    if (snipModule) {
       queryCheckpoint('query_snip_start')
-      const snipResult = snipModule!.snipCompactIfNeeded(messagesForQuery)
+      const snipResult = snipModule.snipCompactIfNeeded(messagesForQuery)
       messagesForQuery = snipResult.messages
       snipTokensFreed = snipResult.tokensFreed
       if (snipResult.boundaryMessage) {
@@ -475,7 +468,7 @@ async function* queryLoop(
     // Within a turn, the view flows forward via state.messages at the
     // continue site (query.ts:1192), and the next projectView() no-ops
     // because the archived messages are already gone from its input.
-    if (feature('CONTEXT_COLLAPSE') && contextCollapse) {
+    if (contextCollapse) {
       const collapseResult = await contextCollapse.applyCollapsesIfNeeded(
         messagesForQuery,
         toolUseContext,
@@ -670,19 +663,15 @@ async function* queryLoop(
     // API call and starve both recovery paths. The isAutoCompactEnabled()
     // conjunct preserves the user's explicit "no automatic anything"
     // config — if they set DISABLE_AUTO_COMPACT, they get the preempt.
-    let collapseOwnsIt = false
-    if (feature('CONTEXT_COLLAPSE')) {
-      collapseOwnsIt =
-        (contextCollapse?.isContextCollapseEnabled() ?? false) &&
-        isAutoCompactEnabled()
-    }
-    // Hoist media-recovery gate once per turn. Withholding (inside the
-    // stream loop) and recovery (after) must agree; CACHED_MAY_BE_STALE can
-    // flip during the 5-30s stream, and withhold-without-recover would eat
-    // the message. PTL doesn't hoist because its withholding is ungated —
-    // it predates the experiment and is already the control-arm baseline.
-    const mediaRecoveryEnabled =
-      reactiveCompact?.isReactiveCompactEnabled() ?? false
+    const collapseOwnsIt =
+      contextCollapse?.isContextCollapseEnabled() && isAutoCompactEnabled()
+    const mediaRecoveryEnabled = reactiveCompact?.isReactiveCompactEnabled() ?? false
+    // Remember the exact error withheld during streaming. Flags can change
+    // before recovery and ordinary overflow retry has a separate policy.
+    let withheldByOptional: {
+      message: AssistantMessage
+      reason: 'prompt_too_long' | 'image_error'
+    } | undefined
     // One compaction per overflow: a retry that is still too long surfaces.
     const promptTooLongRecoveryEnabled =
       !hasAttemptedReactiveCompact && canRecoverFromPromptTooLong(querySource)
@@ -690,9 +679,7 @@ async function* queryLoop(
       !compactionResult &&
       querySource !== 'compact' &&
       querySource !== 'session_memory' &&
-      !(
-        reactiveCompact?.isReactiveCompactEnabled() && isAutoCompactEnabled()
-      ) &&
+      !(mediaRecoveryEnabled && isAutoCompactEnabled()) &&
       !collapseOwnsIt
     ) {
       const { isAtBlockingLimit } = calculateTokenWarningState(
@@ -858,48 +845,22 @@ async function* queryLoop(
                 }
               }
             }
-            // Withhold recoverable errors (prompt-too-long, max-output-tokens)
-            // until we know whether recovery (collapse drain / reactive
-            // compact / truncation retry) can succeed. Still pushed to
-            // assistantMessages so the recovery checks below find them.
-            // Either subsystem's withhold is sufficient — they're
-            // independent so turning one off doesn't break the other's
-            // recovery path.
-            //
-            // feature() only works in if/ternary conditions (bun:bundle
-            // tree-shaking constraint), so the collapse check is nested
-            // rather than composed.
-            let withheld = false
-            if (feature('CONTEXT_COLLAPSE')) {
-              if (
-                contextCollapse?.isWithheldPromptTooLong(
-                  message,
-                  isPromptTooLongMessage,
-                  querySource,
-                )
-              ) {
-                withheld = true
+            // The error stays in assistantMessages for recovery. Only the
+            // strategy that withheld this message may consume or re-emit it.
+            const optionalOverflow =
+              contextCollapse?.isWithheldPromptTooLong(message, isPromptTooLongMessage, querySource) ||
+              reactiveCompact?.isWithheldPromptTooLong(message)
+            const optionalMedia =
+              mediaRecoveryEnabled && reactiveCompact?.isWithheldMediaSizeError(message)
+            if (message.type === 'assistant' && (optionalOverflow || optionalMedia)) {
+              withheldByOptional = {
+                message,
+                reason: optionalMedia ? 'image_error' : 'prompt_too_long',
               }
-            }
-            if (reactiveCompact?.isWithheldPromptTooLong(message)) {
-              withheld = true
-            }
-            if (
-              mediaRecoveryEnabled &&
-              reactiveCompact?.isWithheldMediaSizeError(message)
+            } else if (
+              !(promptTooLongRecoveryEnabled && isRecoverableContextRejection(message, messagesForQuery)) &&
+              !isWithheldMaxOutputTokens(message)
             ) {
-              withheld = true
-            }
-            if (
-              promptTooLongRecoveryEnabled &&
-              isRecoverableContextRejection(message, messagesForQuery)
-            ) {
-              withheld = true
-            }
-            if (isWithheldMaxOutputTokens(message)) {
-              withheld = true
-            }
-            if (!withheld) {
               yield yieldMessage
             }
             if (message.type === 'assistant') {
@@ -1159,32 +1120,17 @@ async function* queryLoop(
     if (!needsFollowUp) {
       const lastMessage = assistantMessages.at(-1)
 
-      // Prompt-too-long recovery: the streaming loop withheld the error
-      // (see withheldByCollapse / withheldByReactive above). Try collapse
-      // drain first (cheap, keeps granular context), then reactive compact
-      // (full summary). Single-shot on each — if a retry still 413's,
-      // the next stage handles it or the error surfaces.
-      const isWithheld413 =
-        lastMessage?.type === 'assistant' &&
-        lastMessage.isApiErrorMessage &&
-        isPromptTooLongMessage(lastMessage)
-      // Media-size rejections (image/PDF/many-image) are recoverable via
-      // reactive compact's strip-retry. Unlike PTL, media errors skip the
-      // collapse drain — collapse doesn't strip images. mediaRecoveryEnabled
-      // is the hoisted gate from before the stream loop (same value as the
-      // withholding check — these two must agree or a withheld message is
-      // lost). If the oversized media is in the preserved tail, the
-      // post-compact turn will media-error again; hasAttemptedReactiveCompact
-      // prevents a spiral and the error surfaces.
-      const isWithheldMedia =
-        mediaRecoveryEnabled &&
-        reactiveCompact?.isWithheldMediaSizeError(lastMessage)
+      // Only a withheld overflow can drain staged collapses. A media
+      // rejection needs stripping, which collapse cannot do.
+      const withheldReason = withheldByOptional?.message === lastMessage
+        ? withheldByOptional?.reason
+        : undefined
+      const isWithheld413 = withheldReason === 'prompt_too_long'
       if (isWithheld413) {
         // First: drain all staged context-collapses. Gated on the PREVIOUS
         // transition not being collapse_drain_retry — if we already drained
         // and the retry still 413'd, fall through to reactive compact.
         if (
-          feature('CONTEXT_COLLAPSE') &&
           contextCollapse &&
           state.transition?.reason !== 'collapse_drain_retry'
         ) {
@@ -1213,7 +1159,7 @@ async function* queryLoop(
           }
         }
       }
-      if ((isWithheld413 || isWithheldMedia) && reactiveCompact) {
+      if (withheldReason && reactiveCompact) {
         const compacted = await reactiveCompact.tryReactiveCompact({
           hasAttempted: hasAttemptedReactiveCompact,
           querySource,
@@ -1262,21 +1208,13 @@ async function* queryLoop(
           continue
         }
 
-        // No recovery — surface the withheld error and exit. Do NOT fall
-        // through to stop hooks: the model never produced a valid response,
-        // so hooks have nothing meaningful to evaluate. Running stop hooks
-        // on prompt-too-long creates a death spiral: error → hook blocking
-        // → retry → error → … (the hook injects more tokens each cycle).
+      }
+      if (withheldReason) {
+        // No model response for stop hooks to evaluate. Running them here
+        // could add more tokens and trigger the same rejection indefinitely.
         yield lastMessage
         void executeStopFailureHooks(lastMessage, toolUseContext)
-        return { reason: isWithheldMedia ? 'image_error' : 'prompt_too_long' }
-      } else if (feature('CONTEXT_COLLAPSE') && isWithheld413) {
-        // reactiveCompact compiled out but contextCollapse withheld and
-        // couldn't recover (staged queue empty/stale). Surface. Same
-        // early-return rationale — don't fall through to stop hooks.
-        yield lastMessage
-        void executeStopFailureHooks(lastMessage, toolUseContext)
-        return { reason: 'prompt_too_long' }
+        return { reason: withheldReason }
       }
 
       // The provider rejected the request as too long before auto-compact's

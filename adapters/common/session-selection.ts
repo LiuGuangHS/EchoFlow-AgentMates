@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { AdapterHttpClient, RecentProject, SessionListItem } from './http-client.js'
+import { bindSessionHandler } from './session-recovery.js'
 import { sameSessionBinding, type SessionEntry, type SessionStore } from './session-store.js'
 import { listProjectScope, matchScopedProject, projectMatchNotice, scopeNotice } from './project-selection-router.js'
 import type { ServerMessage, WsBridge } from './ws-bridge.js'
@@ -87,7 +88,7 @@ export async function restoreSelectedSession(
     if (previous) {
       try {
         deps.bridge.connectSession(chatId, previous.sessionId)
-        deps.bridge.onServerMessage(chatId, (message) => deps.onServerMessage(chatId, message))
+        bindSessionHandler(chatId, deps.bridge, previous, message => deps.onServerMessage(chatId, message))
       } catch {
         // The persisted binding is still intact; normal message recovery retries.
       }
@@ -97,7 +98,7 @@ export async function restoreSelectedSession(
   deps.clearTransientState(chatId)
   // Queue live frames behind the initial batch, even while an approval notice is in flight.
   const presented = Promise.withResolvers<void>()
-  deps.bridge.onServerMessage(chatId, async message => {
+  bindSessionHandler(chatId, deps.bridge, { sessionId: session.id, workDir: session.workDir }, async message => {
     const current = connection()
     await presented.promise
     if (current?.aborted) return

@@ -307,7 +307,7 @@ function getInitialState(): State {
     totalLinesRemoved: 0,
     hasUnknownModelCost: false,
     cwd: resolvedCwd,
-    modelUsage: {},
+    modelUsage: Object.create(null),
     mainLoopModelOverride: undefined,
     initialMainLoopModel: null,
     modelStrings: null,
@@ -923,7 +923,7 @@ export function resetCostState(): void {
   STATE.totalLinesAdded = 0
   STATE.totalLinesRemoved = 0
   STATE.hasUnknownModelCost = false
-  STATE.modelUsage = {}
+  STATE.modelUsage = Object.create(null)
   STATE.promptId = null
 }
 
@@ -933,6 +933,7 @@ export function resetCostState(): void {
  */
 export function setCostStateForRestore({
   totalCostUSD,
+  hasUnknownModelCost = false,
   totalAPIDuration,
   totalAPIDurationWithoutRetries,
   totalDecodeDuration,
@@ -946,6 +947,7 @@ export function setCostStateForRestore({
   modelUsage,
 }: {
   totalCostUSD: number
+  hasUnknownModelCost?: boolean
   totalAPIDuration: number
   totalAPIDurationWithoutRetries: number
   totalDecodeDuration: number
@@ -971,15 +973,9 @@ export function setCostStateForRestore({
   STATE.totalLinesAdded = totalLinesAdded
   STATE.totalLinesRemoved = totalLinesRemoved
 
-  // Restore per-model usage breakdown
-  if (modelUsage) {
-    STATE.modelUsage = modelUsage
-  }
-
-  // Adjust startTime to make wall duration accumulate
-  if (lastDuration) {
-    STATE.startTime = Date.now() - lastDuration
-  }
+  STATE.hasUnknownModelCost = hasUnknownModelCost
+  STATE.modelUsage = Object.assign(Object.create(null), modelUsage)
+  STATE.startTime = Date.now() - (validDuration(lastDuration) ? lastDuration : 0)
 }
 
 // Only used in tests

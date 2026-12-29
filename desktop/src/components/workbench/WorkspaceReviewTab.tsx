@@ -36,7 +36,7 @@ import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
 import { formatBytes } from '../../lib/formatBytes'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
-import type { WorkspaceDiffCommentSelection } from '@/components/workspace/WorkspaceDiffSurface'
+import type { WorkspaceDiffCommentSelection, WorkspaceDiffDraft } from '@/components/workspace/WorkspaceDiffSurface'
 import type { WorkspaceDiffMode } from '@/components/workspace/workspaceDiffLayout'
 import { WorkspaceDiffSurface } from '../workspace/WorkspaceDiffSurface'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
@@ -235,6 +235,8 @@ export function WorkspaceReviewTab({
   const source = tab.source
   useWorkspaceReviewRefresh(sessionId, source, active)
   const reviewScope = JSON.stringify([sessionId, tab.id, reviewSourceKey(source)])
+  // A status refresh can unmount every file. Drafts live only in this comparison.
+  const drafts = useMemo(() => new Map<string, WorkspaceDiffDraft>(), [reviewScope])
   const setFileOpen = useCallback((path: string, open: boolean | undefined) => {
     setOpenByScope(current => {
       if (current[reviewScope]?.[path] === open) return current
@@ -678,6 +680,8 @@ export function WorkspaceReviewTab({
                   source={source}
                   viewed={entry.viewedPaths.includes(file.path)}
                   diff={entry.diffsByPath[file.path]?.diff}
+                  snapshot={entry.status?.snapshot}
+                  drafts={drafts}
                   diffUnavailable={entry.diffsByPath[file.path]?.state === 'missing' || entry.diffsByPath[file.path]?.state === 'error'}
                   diffTruncated={entry.diffsByPath[file.path]?.truncated}
                   diffPartial={entry.diffsByPath[file.path]?.partial}
@@ -864,6 +868,8 @@ function ReviewFileSection({
   source,
   viewed,
   diff,
+  snapshot,
+  drafts,
   diffTruncated,
   diffPartial,
   diffUnavailable,
@@ -889,6 +895,8 @@ function ReviewFileSection({
   source: WorkspaceReviewSource
   viewed: boolean
   diff?: string
+  snapshot?: string
+  drafts: Map<string, WorkspaceDiffDraft>
   /** The file was past the diff cap; `diff` is a header with no hunk. */
   diffTruncated?: boolean
   diffPartial?: boolean
@@ -1103,6 +1111,8 @@ function ReviewFileSection({
           } : undefined}
           onAddComment={onAddComment}
           value={diff}
+          snapshot={snapshot}
+          drafts={drafts}
           path={file.path}
           hideSingleFileHeader
           // Sideways only: the gutter buttons' enlarged hit areas poke a few px

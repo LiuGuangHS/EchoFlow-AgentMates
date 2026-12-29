@@ -34,7 +34,7 @@ import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from '../components/controls/PermissionModeSelector'
 import { PERMISSION_MODE_LABEL_KEYS } from '../components/controls/permissionModeState'
 import { ModelSelector, type ModelSelectorHandle } from '../components/controls/ModelSelector'
-import { AttachmentGallery } from '../components/chat/AttachmentGallery'
+import { AttachmentGallery, useAttachmentEditorFocus } from '../components/chat/AttachmentGallery'
 import { ComposerDropOverlay } from '../components/chat/ComposerDropOverlay'
 import { ComposerReferenceMenu, type ComposerReferenceMenuHandle } from '@/components/chat/ComposerReferenceMenu'
 import { ComposerReferenceDetail } from '@/components/chat/ComposerReferenceDetail'
@@ -112,6 +112,7 @@ type PhoneFirstSend = {
   tabId: string | null
   background?: boolean
   sessionId?: string
+  releaseDraft?: () => void
   repository?: CreateSessionRepositoryOptions
   keepDraft?: boolean
 }
@@ -332,12 +333,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   const workspaceRequestAttemptRef = useRef(new Map<number, number>())
   const [materializationAttempt, setMaterializationAttempt] = useState(0)
   const composerContainerRef = useRef<HTMLDivElement>(null)
-  const focusableDraftRef = useRef<number | null | undefined>(null)
-  focusableDraftRef.current = visible && !isSubmitting ? draftRevision : null
-  const focusAfterRemoval = useCallback(() => {
-    const editor = composerRef.current
-    if (focusableDraftRef.current === draftRevision && editor && !editor.hasFocus()) editor.focus()
-  }, [draftRevision])
+  const focusAfterRemoval = useAttachmentEditorFocus(composerRef, composerContainerRef, visible && !isSubmitting, draftRevision)
   const modelSelectorRef = useRef<ModelSelectorHandle>(null)
   const permissionSelectorRef = useRef<PermissionModeSelectorHandle>(null)
   const agentProfileRef = useRef<AgentProfileControlHandle>(null)
@@ -749,6 +745,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
           firstSend.background = detached
           // Keep the draft's model until the handshake hands off to this session.
           if (runtimeSelection) runtimeStore.setSelection(sessionId, runtimeSelection)
+          if (firstSend.draft) firstSend.releaseDraft = workspace?.holdFirstDraft(sessionId)
           connectToSession(sessionId)
           firstSend.sessionId = sessionId
           firstSend.repository = repository
@@ -956,21 +953,17 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       }
       if (hasMessage) {
         const cancelled = firstSend && ((!stillOnDraft && !firstSend.background) ||
-          firstSend.controller.signal.aborted || !wsManager.isConnected(sessionId))
+          firstSend.controller.signal.aborted || !wsManager.isSynchronized(sessionId))
         const send = () => sendMessage(sessionId, outboundContent, attachmentPayload, { displayContent: text, sessionReferences })
-        const sent = !cancelled && (firstSend?.draft && workspace
-          ? workspace.transferFirstDraft(sessionId, firstSend.draft, origin, outboundContent, send)
-          : send())
+        const firstTurn = { team: sendAsTeam, repository: firstSend?.repository }
+        const snapshot = cancelled && ownedDraft ? savedDraft.current : firstSend?.draft
+        const sent = snapshot && workspace
+          ? workspace.transferFirstDraft(sessionId, snapshot, origin, outboundContent, cancelled ? false : send, firstTurn)
+          : !cancelled && send()
         if (sent === false) {
           if (firstSend) {
             const retry = firstSend.background ? { input, mentions, attachments } : latest
-            if (cancelled && ownedDraft && savedDraft.current && workspace?.newDraft === savedDraft.current) {
-              workspace.saveNewDraft(savedDraft.current, origin, sessionId)
-            }
-            chat.setComposerDraft(sessionId, {
-              ...retry,
-              phoneFirstTurn: { team: sendAsTeam, repository: firstSend.repository },
-            })
+            chat.setComposerDraft(sessionId, { ...retry, phoneFirstTurn: firstTurn })
             if (firstSend.repository?.branch) chat.setRepositoryLaunchDraft(sessionId, {
               workDir, branch: firstSend.repository.branch, branchAutomatic, useWorktree,
             })
@@ -1005,6 +998,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         message: resolveCreateSessionErrorMessage(error, t),
       })
     } finally {
+      firstSend?.releaseDraft?.()
       firstSend?.controller.abort()
       if (firstSend?.sessionId && !owner.aborted) useChatStore.getState().setPreparingTurn(firstSend.sessionId, false)
       phoneFirstSendRef.current = null
@@ -1357,9 +1351,9 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         setInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },
-      onAttachment: () => {
+      onAttachment: (source) => {
         setPlusMenuOpen(false)
-        void openPicker()
+        void openPicker(source)
       },
       onSlashTrigger: insertSlashCommand,
       onSaveWorkflow: () => setLocalSlashPanel('save-workflow'),

@@ -236,6 +236,7 @@ type SessionOutputCallback = (msg: any) => void
 const PROMPT_CONTROL_PREFIX = 'prompt-optimize:'
 
 type TrackedPermissionRequest = {
+  requestInstanceId?: string
   toolName: string
   agentId?: string
   ambiguousOnLead?: boolean
@@ -391,6 +392,7 @@ type SessionProcess = {
 
 export type PendingPermissionRequest = {
   requestId: string
+  requestInstanceId?: string
   agentId?: string
   toolName: string
   toolUseId?: string
@@ -476,7 +478,10 @@ export class ConversationStartupError extends Error {
   }
 }
 
-/** The control frame was written, but its owner did not receive a response. */
+/** Proof that the SDK did not accept this control frame. */
+export class ControlRequestNotSentError extends Error {}
+
+/** The control frame was written, but its outcome could not be confirmed. */
 export class ControlRequestOutcomeUnknownError extends Error {
   readonly outcome = 'unknown' as const
 
@@ -561,6 +566,7 @@ export class ConversationService {
       type: 'control_request', request_id: requestId,
       request: {
         subtype: 'can_use_tool', tool_name: request.toolName, tool_use_id: request.toolUseId,
+        request_instance_id: request.requestInstanceId,
         input: request.input, description: request.description, display_name: request.displayName,
         ...(request.agentId && { agent_id: request.agentId }),
         auto_answer_deadline: request.autoAnswerDeadline ?? null,
@@ -1146,10 +1152,8 @@ export class ConversationService {
     })
 
     const STARTUP_GRACE_MS = 3000
-    const checkStartup = () => {
-      if (!signal?.aborted) return
+    const retireStartup = () => {
       if (this.sessions.get(sessionId) === session) this.stopSession(sessionId, { keepTeamWorkers: true })
-      signal.throwIfAborted()
     }
     const wakeStartup = () => session.resolveSdkAttached?.()
     signal?.addEventListener('abort', wakeStartup, { once: true })
@@ -1164,7 +1168,10 @@ export class ConversationService {
     ])
     if (startupGraceTimer) clearTimeout(startupGraceTimer)
     signal?.removeEventListener('abort', wakeStartup)
-    checkStartup()
+    if (signal?.aborted) {
+      retireStartup()
+      signal.throwIfAborted()
+    }
 
     const currentSession = this.sessions.get(sessionId)
     if (!currentSession && this.revokedProviderSessions.get(sessionId) !== revoked) {
@@ -1224,37 +1231,44 @@ export class ConversationService {
       !!options?.effort ||
       options?.persistCliRuntimeId === true
     if (!options?.teamWorker && (shouldReplacePlaceholder || !launchInfo || shouldPersistRuntimeMetadata)) {
-      // system/init can move a newly-created session into its worktree while
-      // startup is still awaiting the SDK. Once that authoritative cwd is
-      // known, never recreate a late metadata placeholder in launchWorkDir.
-      const metadataWorkDir = this.getSessionWorkDir(sessionId) || launchWorkDir
-      await sessionService.appendSessionMetadata(sessionId, {
-        workDir: metadataWorkDir,
-        additionalDirectories,
-        customTitle: prewarm ? null : launchInfo?.customTitle ?? null,
-        repository: launchRepository,
-        permissionMode: options?.permissionMode || launchInfo?.permissionMode,
-        ...(options?.providerId !== undefined
-          ? { runtimeProviderId: options.providerId }
-          : {}),
-        ...(options?.model ? { runtimeModelId: options.model } : {}),
-        ...(options?.effort ? { effortLevel: options.effort } : {}),
-        ...readRuntimeModes(options ?? {}),
-        ...(options?.persistCliRuntimeId && options.cliRuntimeId
-          ? { cliRuntimeId: resolvedRuntime.cliRuntimeId }
-          : {}),
-      }, undefined, prewarm ? 'prewarm' : undefined)
-      // Startup resumes once the SDK socket attaches, usually before init, so
-      // init can move the session while this write is in flight. If it lands
-      // after init's own write, restore init's cwd and drop the placeholder.
-      const initWorkDir = this.getSessionWorkDir(sessionId)
-      if (initWorkDir && initWorkDir !== metadataWorkDir) {
-        await sessionService.appendSessionMetadata(sessionId, { workDir: initWorkDir })
-        await sessionService.deletePlaceholderSessionFiles(sessionId, initWorkDir)
+      // A cancelled restart still owns this process while the metadata write drains.
+      signal?.addEventListener('abort', retireStartup, { once: true })
+      try {
+        // system/init may already have moved the session into its worktree.
+        const metadataWorkDir = this.getSessionWorkDir(sessionId) || launchWorkDir
+        await sessionService.appendSessionMetadata(sessionId, {
+          workDir: metadataWorkDir,
+          additionalDirectories,
+          customTitle: prewarm ? null : launchInfo?.customTitle ?? null,
+          repository: launchRepository,
+          permissionMode: options?.permissionMode || launchInfo?.permissionMode,
+          ...(options?.providerId !== undefined
+            ? { runtimeProviderId: options.providerId }
+            : {}),
+          ...(options?.model ? { runtimeModelId: options.model } : {}),
+          ...(options?.effort ? { effortLevel: options.effort } : {}),
+          ...readRuntimeModes(options ?? {}),
+          ...(options?.persistCliRuntimeId && options.cliRuntimeId
+            ? { cliRuntimeId: resolvedRuntime.cliRuntimeId }
+            : {}),
+        }, undefined, prewarm ? 'prewarm' : undefined)
+        // If init moved it during the write, restore init's cwd and drop the placeholder.
+        signal?.throwIfAborted()
+        const initWorkDir = this.getSessionWorkDir(sessionId)
+        if (initWorkDir && initWorkDir !== metadataWorkDir) {
+          await sessionService.appendSessionMetadata(sessionId, { workDir: initWorkDir })
+          signal?.throwIfAborted()
+          await sessionService.deletePlaceholderSessionFiles(sessionId, initWorkDir)
+        }
+      } catch (error) {
+        signal?.throwIfAborted()
+        throw error
+      } finally {
+        signal?.removeEventListener('abort', retireStartup)
       }
     }
 
-    checkStartup()
+    signal?.throwIfAborted()
     console.log(`[ConversationService] CLI started successfully for ${sessionId}`)
     for (const listener of this.teamRuntimeListeners) {
       try {
@@ -1548,9 +1562,13 @@ export class ConversationService {
       session.pendingPermissionRequests.get(requestId) === pendingRequest
     try {
       if (!stillCurrent()) return false
+      // A plan transition can replace the CLI immediately. A queued decision
+      // would be lost with that process, so require a live SDK for this tool.
+      const offlinePlan = pendingRequest?.toolName === 'ExitPlanMode' &&
+        (!session.sdkSocket || session.proc?.exitCode != null)
       // A thrown send keeps the claim. A definitive refusal permits a manual
       // retry, but must not restart the automatic countdown.
-      if (!this.sendSdkMessage(sessionId, payload)) {
+      if (offlinePlan || !this.sendSdkMessage(sessionId, payload)) {
         // A terminal delivered inside send already retired this ID.
         if (stillCurrent()) {
           session.permissionResponseRequestIds.delete(requestId)
@@ -1697,8 +1715,10 @@ export class ConversationService {
     return owner
   }
 
-  getPendingPermissionToolName(sessionId: string, requestId: string): string | undefined {
-    return this.pendingPermissionOwner(sessionId, requestId)?.session.pendingPermissionRequests.get(requestId)?.toolName
+  getPendingPermissionToolName(sessionId: string, requestId: string, requestInstanceId?: string): string | undefined {
+    const pending = this.pendingPermissionOwner(sessionId, requestId)?.session.pendingPermissionRequests.get(requestId)
+    if (requestInstanceId !== undefined && pending?.requestInstanceId !== requestInstanceId) return
+    return pending?.toolName
   }
 
   hasPendingPermissionRequest(sessionId: string, requestId: string): boolean {
@@ -1718,13 +1738,14 @@ export class ConversationService {
    * sending this while the CLI is blocked on a permission decision is
    * race-free (unlike sending it after the allow response).
    */
-  async setModel(sessionId: string, model: string, timeoutMs = 10_000): Promise<boolean> {
+  async setModel(sessionId: string, model: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<boolean> {
     const session = this.sessions.get(sessionId)
+    if (signal && !session?.sdkSocket) throw new ControlRequestNotSentError('Model control channel is offline')
     if (!session) return false
     await this.requestControl(sessionId, {
       subtype: 'set_model',
       model,
-    }, timeoutMs)
+    }, timeoutMs, signal)
     if (this.sessions.get(sessionId) !== session) return false
     session.runtimeSelection = { ...session.runtimeSelection, providerId: session.providerId ?? null, modelId: model }
     return true
@@ -1798,7 +1819,12 @@ export class ConversationService {
     return sent
   }
 
-  sendInterrupt(sessionId: string, plan?: TeamPlanRecord): boolean {
+  sendInterrupt(sessionId: string, plan?: TeamPlanRecord | 'lead-only'): boolean {
+    const send = (subtype: 'interrupt' | 'team_plan_pause') => this.sendSdkMessage(sessionId, {
+      type: 'control_request', request_id: crypto.randomUUID(), request: { subtype },
+    })
+    // Replacing the lead must not mark independent workers as user-stopped.
+    if (plan === 'lead-only') return Boolean(this.sessions.get(sessionId)?.sdkSocket) && send('interrupt')
     if (plan && plan.sessionId !== sessionId) return false
     const exits = new Map<string, Promise<void>>()
     const pauseWrites: Promise<void>[] = []
@@ -1856,11 +1882,7 @@ export class ConversationService {
     // A paused team's lead also holds the mail its members sent before the
     // Stop until the user speaks again; acting on it would start lead turns,
     // and restart members, that the user just stopped.
-    return this.sendSdkMessage(sessionId, {
-      type: 'control_request',
-      request_id: crypto.randomUUID(),
-      request: { subtype: pausedTeam ? 'team_plan_pause' : 'interrupt' },
-    })
+    return send(pausedTeam ? 'team_plan_pause' : 'interrupt')
   }
 
   async waitForTeamWorkersStopped(sessionId: string): Promise<void> {
@@ -1954,25 +1976,32 @@ export class ConversationService {
     beforeSend?: () => Promise<boolean>,
     onScheduledDispatch?: (owner: ScheduledTaskProcess) => void,
   ): Promise<Record<string, unknown>> {
-    if (signal?.aborted) {
-      return Promise.reject(controlRequestAbortReason(signal))
-    }
+    const isModelChange = request.subtype === 'set_model'
+    // A Stop can arrive between the readiness check and callback registration.
+    // The plan owner may retry only when no model frame reached the SDK.
+    const beforeWriteError = (reason: Error) => isModelChange
+      ? new ControlRequestNotSentError(reason.message)
+      : reason
+    if (signal?.aborted) throw beforeWriteError(controlRequestAbortReason(signal))
     const owner = this.sessions.get(sessionId)
-    if (!owner) {
-      return Promise.reject(new Error('CLI session is not running'))
-    }
+    if (!owner) throw new ControlRequestNotSentError('CLI session is not running')
+    const modelSocket = isModelChange ? owner.sdkSocket : undefined
 
     const deadline = Date.now() + timeoutMs
     const remainingBudget = () => {
-      if (signal?.aborted) throw controlRequestAbortReason(signal)
+      if (signal?.aborted) throw beforeWriteError(controlRequestAbortReason(signal))
       const remaining = deadline - Date.now()
-      if (remaining <= 0) throw new Error('Timed out before sending ' + String(request.subtype ?? 'control'))
+      if (remaining <= 0) throw new ControlRequestNotSentError('Timed out before sending ' + String(request.subtype ?? 'control'))
       return remaining
     }
-    await this.waitForControlChannelReady(sessionId, timeoutMs, signal)
+    try {
+      await this.waitForControlChannelReady(sessionId, timeoutMs, signal)
+    } catch (error) {
+      throw beforeWriteError(error instanceof Error ? error : new Error(String(error)))
+    }
     const session = this.sessions.get(sessionId)
-    if (!session || session !== owner || !session.sdkSocket) {
-      throw new Error('CLI session is not running')
+    if (!session || session !== owner || !session.sdkSocket || (modelSocket && session.sdkSocket !== modelSocket)) {
+      throw new ControlRequestNotSentError('CLI session is not running')
     }
     const socket = session.sdkSocket
     const delivery = request.subtype === 'enqueue_session_message' || request.subtype === 'enqueue_scheduled_task'
@@ -1984,8 +2013,9 @@ export class ConversationService {
     )
     const checkAdmission = () => {
       remainingBudget()
-      if ((canSend && !canSend()) || this.sessions.get(sessionId) !== session || session.sdkSocket !== socket) {
-        throw new Error('CLI session is not running')
+      if ((canSend && !canSend()) || this.sessions.get(sessionId) !== session || session.sdkSocket !== socket ||
+          (isModelChange && (migrationMaintenance.isActive || session.proc?.exitCode != null))) {
+        throw new ControlRequestNotSentError('CLI session is not running')
       }
       if (needsLogin && this.syncOfficialOAuth(sessionId, session) !== 'ready') {
         throw new Error('Claude OAuth is unavailable for this delivery')
@@ -2040,6 +2070,12 @@ export class ConversationService {
       }
 
       const interrupted = (reason: Error) => {
+        if (isModelChange) {
+          finish(() => reject(sentToRuntime
+            ? new ControlRequestOutcomeUnknownError('set_model', reason)
+            : new ControlRequestNotSentError(reason.message)))
+          return
+        }
         if (sentToRuntime && isDraft && !signal?.aborted) {
           finish(() => reject(new ControlRequestOutcomeUnknownError('optimize_prompt', reason)))
           return
@@ -2060,6 +2096,10 @@ export class ConversationService {
 
         if (msg.response.subtype === 'error') {
           finish(() => reject(new Error(String(msg.response.error || 'Control request failed'))))
+          return
+        }
+        if (isModelChange && msg.response.subtype !== 'success') {
+          finish(() => reject(new ControlRequestOutcomeUnknownError('set_model')))
           return
         }
         if (isDraft && msg.response.subtype !== 'success') {
@@ -2123,7 +2163,9 @@ export class ConversationService {
         }
         sentToRuntime = true
         const accepted = this.sendSdkMessage(sessionId, { type: 'control_request', request_id: requestId, request })
-        if (delivery && !accepted) {
+        if (isModelChange && !accepted) {
+          finish(() => reject(new ControlRequestNotSentError('Model control frame was not accepted')))
+        } else if (delivery && !accepted) {
           const label = delivery === 'enqueue_scheduled_task' ? 'Scheduled task' : 'Session message'
           finish(() => reject(new Error(label + ' control frame was not accepted')))
         }
@@ -2158,12 +2200,13 @@ export class ConversationService {
     return session?.permissionMode || 'default'
   }
 
-  getPendingPermissionRequests(sessionId: string): PendingPermissionRequest[] {
+  getPendingPermissionRequests(sessionId: string, includeInstanceId = false): PendingPermissionRequest[] {
     const session = this.sessions.get(sessionId)
     if (!session) return []
 
     return [...session.pendingPermissionRequests.entries(), ...[...this.sessions.values()].filter(child => child.teamWorker?.parentSessionId === sessionId).flatMap(child => [...child.pendingPermissionRequests.entries()])].map(([requestId, request]) => ({
       requestId,
+      ...(includeInstanceId && request.requestInstanceId && { requestInstanceId: request.requestInstanceId }),
       ...(request.agentId ? { agentId: request.agentId } : {}),
       toolName: request.toolName,
       ...(request.toolUseId ? { toolUseId: request.toolUseId } : {}),
@@ -2375,6 +2418,9 @@ export class ConversationService {
           typeof msg.request_id === 'string'
         ) {
           const request: TrackedPermissionRequest = {
+            // SDK IDs may recur on another process. Only this pending object
+            // and its countdown / reconnect projections share an instance.
+            requestInstanceId: crypto.randomUUID(),
             toolName:
               typeof msg.request.tool_name === 'string'
                 ? msg.request.tool_name
@@ -2419,6 +2465,7 @@ export class ConversationService {
             msg.request.agent_id = request.agentId
             msg.request.display_name = request.displayName
           }
+          msg.request.request_instance_id = request.requestInstanceId
           session.pendingPermissionRequests.set(msg.request_id, request)
           powerActivityClock.changed()
           void this.scheduleAutoQuestionAnswer(sessionId, session, msg.request_id, request)

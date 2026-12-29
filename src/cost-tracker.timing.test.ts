@@ -1,16 +1,21 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import {
   addToTotalGenerationDuration,
   getSessionId,
   resetCostState,
   resetTotalDurationStateAndCost_FOR_TESTS_ONLY,
 } from './bootstrap/state.js'
+import costCommand from './commands/cost/index.js'
 import {
+  addToTotalSessionCost,
   getSessionUsageSnapshot,
   restoreCostStateForSession,
   saveCurrentSessionCosts,
 } from './cost-tracker.js'
+import { normalizeUsage } from './services/api/emptyUsage.js'
+import * as auth from './utils/auth.js'
 import { getCurrentProjectConfig } from './utils/config.js'
+import { calculateUSDCost } from './utils/modelCost.js'
 
 // In test mode the current project is an in-memory fixture.
 let previous: Record<string, unknown>
@@ -21,10 +26,149 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  mock.restore()
   const config = getCurrentProjectConfig()
   for (const key of Object.keys(config)) Reflect.deleteProperty(config, key)
   Object.assign(config, previous)
   resetCostState()
+})
+
+async function runCost() {
+  spyOn(auth, 'isClaudeAISubscriber').mockReturnValue(false)
+  const { call } = await costCommand.load()
+  const result = await call('', {} as never)
+  if (result.type !== 'text') throw new Error('Expected a text cost breakdown')
+  return result.value
+}
+
+function recordUsage(model: string) {
+  const usage = normalizeUsage({ input_tokens: 35, output_tokens: 7 })
+  const cost = calculateUSDCost(model, usage)
+  addToTotalSessionCost(cost, usage, model)
+  return cost
+}
+
+test('/cost keeps unknown model tokens but never quotes the fallback used for budgeting', async () => {
+  const budget = recordUsage('custom-provider-model')
+  expect(budget).toBeGreaterThan(0)
+  for (const stage of ['live', 'resumed']) {
+    if (stage === 'resumed') {
+      saveCurrentSessionCosts()
+      resetCostState()
+      expect(restoreCostStateForSession(getSessionId())).toBe(true)
+    }
+    const output = await runCost()
+    expect(output).toContain('35 input, 7 output')
+    expect(output).not.toContain('$')
+    expect(getSessionUsageSnapshot()).toMatchObject({
+      totalCostUSD: budget, costDisplay: 'n/a', hasUnknownModelCost: true,
+      models: [{ model: 'custom-provider-model', costUSD: budget, costDisplay: 'n/a' }],
+    })
+  }
+})
+
+test('mixed sessions show only priced model estimates after a save and resume', async () => {
+  recordUsage('us.anthropic.claude-sonnet-4-6-v1:0')
+  recordUsage('claude-sonnet-4-6')
+  recordUsage('third-party')
+  saveCurrentSessionCosts()
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  const output = await runCost()
+  expect(output.split('\n')[0]).not.toContain('$')
+  expect(output).toMatch(/claude-sonnet-4-6: +70 input, 14 output.*\$0\.0004.*estimated/i)
+  expect(output.match(/\$/g)).toHaveLength(1)
+  const snapshot = getSessionUsageSnapshot()
+  expect(snapshot.hasUnknownModelCost).toBe(true)
+  expect(snapshot.models.map(item => item.costDisplay)).toEqual(['$0.0002', '$0.0002', 'n/a'])
+})
+
+test('switching sessions replaces stale prices, models and unknown flags even for legacy totals', async () => {
+  recordUsage('claude-sonnet-4-6')
+  saveCurrentSessionCosts()
+  recordUsage('unknown-model')
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect((await runCost()).split('\n')[0]).toMatch(/\$0\.0002.*estimated/i)
+  expect(getSessionUsageSnapshot().hasUnknownModelCost).toBe(false)
+
+  Object.assign(getCurrentProjectConfig(), {
+    lastModelUsage: undefined, lastCost: 1.25,
+    lastTotalInputTokens: undefined, lastTotalOutputTokens: undefined,
+  })
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect(getSessionUsageSnapshot()).toMatchObject({
+    hasUnknownModelCost: true, models: [], totalCostUSD: 1.25, costDisplay: 'n/a',
+  })
+  recordUsage('claude-sonnet-4-6')
+  saveCurrentSessionCosts()
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect((await runCost()).split('\n')[0]).not.toContain('$')
+  resetCostState()
+  expect(await runCost()).toContain('$0.0000')
+})
+
+test('a legacy session with only aggregate counts retains its tokens across the next resume', async () => {
+  Object.assign(getCurrentProjectConfig(), {
+    lastSessionId: getSessionId(), lastCost: 0, lastModelUsage: undefined,
+    lastTotalInputTokens: 72, lastTotalOutputTokens: 9,
+    lastTotalCacheCreationInputTokens: 30, lastTotalCacheReadInputTokens: 25,
+    lastTotalWebSearchRequests: 1,
+  })
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect(await runCost()).toContain('72 input, 9 output, 25 cache read, 30 cache write, 1 web search')
+  recordUsage('claude-sonnet-4-6')
+  saveCurrentSessionCosts()
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect(getSessionUsageSnapshot()).toMatchObject({
+    totalInputTokens: 107, totalOutputTokens: 16, totalCacheCreationInputTokens: 30,
+    totalCacheReadInputTokens: 25, totalWebSearchRequests: 1, hasUnknownModelCost: true,
+  })
+})
+
+test('a model with missing historical cost never reports a free session', async () => {
+  Object.assign(getCurrentProjectConfig(), {
+    lastSessionId: getSessionId(), lastCost: undefined,
+    lastModelUsage: { 'claude-sonnet-4-6': { inputTokens: 23, outputTokens: 14 } },
+  })
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  const output = await runCost()
+  expect(output).toContain('23 input, 14 output, 0 cache read, 0 cache write')
+  expect(output).not.toMatch(/NaN|\$/)
+  expect(getSessionUsageSnapshot().costDisplay).toBe('n/a')
+  recordUsage('claude-sonnet-4-6')
+  saveCurrentSessionCosts()
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect(await runCost()).not.toContain('$')
+})
+
+test('unpriced IDs stay separate from a priced model with a similar name across resumes', async () => {
+  recordUsage('claude-opus-5')
+  recordUsage('lab-claude-opus-5-custom')
+  recordUsage('claude-opus-5-99')
+  saveCurrentSessionCosts()
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  const output = await runCost()
+  expect(output).toContain('lab-claude-opus-5-custom:  35 input')
+  expect(output).toContain('claude-opus-5-99:  35 input')
+  expect(output.match(/\$/g)).toHaveLength(1)
+  expect(getSessionUsageSnapshot().hasUnknownModelCost).toBe(true)
+})
+
+test('custom model IDs are counted independently of built-in object names', async () => {
+  for (const name of ['constructor', '__proto__']) {
+    expect(recordUsage(name)).toBeGreaterThan(0)
+  }
+  saveCurrentSessionCosts()
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect(getSessionUsageSnapshot().totalInputTokens).toBe(70)
+  const output = await runCost()
+  expect(output.match(/35 input, 7 output/g)).toHaveLength(2)
+  expect(output).not.toContain('$')
 })
 
 const empty = { totalDecodeDuration: 0, totalTtftDuration: 0, totalTtftCount: 0, lastTtftDuration: null }

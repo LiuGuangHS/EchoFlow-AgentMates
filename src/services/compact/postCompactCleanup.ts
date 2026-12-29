@@ -1,8 +1,10 @@
 import { feature } from 'bun:bundle'
-import type { QuerySource } from '../../constants/querySource.js'
+import { getContextCollapse } from './optional.js'
+import { isMainConversation, type QuerySource } from '../../constants/querySource.js'
 import { clearSystemPromptSections } from '../../constants/systemPromptSections.js'
 import { getUserContext } from '../../context.js'
 import { clearSpeculativeChecks } from '../../tools/BashTool/bashPermissions.js'
+import { getAgentContext } from '../../utils/agentContext.js'
 import { clearClassifierApprovals } from '../../utils/classifierApprovals.js'
 import { resetGetMemoryFilesCache } from '../../utils/claudemd.js'
 import { clearSessionMessagesCache } from '../../utils/sessionStorage.js'
@@ -29,26 +31,15 @@ import { resetMicrocompactState } from './microCompact.js'
  * genuinely main-thread-only (/compact, /clear).
  */
 export function runPostCompactCleanup(querySource?: QuerySource): void {
-  // Subagents (agent:*) run in the same process and share module-level
-  // state with the main thread. Only reset main-thread module-level state
-  // (context-collapse, memory file cache) for main-thread compacts.
-  // Same startsWith pattern as isMainThread (index.ts:188).
+  // Explicit /compact and /clear omit the source. A Ctrl+B task keeps the
+  // REPL source but runs in its own async agent context.
   const isMainThreadCompact =
     querySource === undefined ||
-    querySource.startsWith('repl_main_thread') ||
-    querySource === 'sdk'
+    (isMainConversation(querySource) && !getAgentContext())
 
-  resetMicrocompactState()
-  if (feature('CONTEXT_COLLAPSE')) {
-    if (isMainThreadCompact) {
-      /* eslint-disable @typescript-eslint/no-require-imports */
-      ;(
-        require('../contextCollapse/index.js') as typeof import('../contextCollapse/index.js')
-      ).resetContextCollapse()
-      /* eslint-enable @typescript-eslint/no-require-imports */
-    }
-  }
   if (isMainThreadCompact) {
+    resetMicrocompactState()
+    getContextCollapse()?.resetContextCollapse()
     // getUserContext is a memoized outer layer wrapping getClaudeMds() →
     // getMemoryFiles(). If only the inner getMemoryFiles cache is cleared,
     // the next turn hits the getUserContext cache and never reaches
@@ -58,8 +49,8 @@ export function runPostCompactCleanup(querySource?: QuerySource): void {
     // clear so all compaction paths behave consistently.
     getUserContext.cache.clear?.()
     resetGetMemoryFilesCache('compact')
+    clearSystemPromptSections()
   }
-  clearSystemPromptSections()
   clearClassifierApprovals()
   clearSpeculativeChecks()
   // Intentionally NOT calling resetSentSkillNames(): re-injecting the full

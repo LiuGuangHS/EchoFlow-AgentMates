@@ -679,6 +679,18 @@ describe('ImChatRuntime session lifecycle', () => {
     expect(bridge.sent.map(message => message.content)).toEqual(['same socket'])
   })
 
+  it('holds input when an existing socket has the same ID but its project has changed', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const id = bridge.getSessionId(CHAT_ID)!
+    const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    other.set(CHAT_ID, id, path.join(tmpDir, 'other'))
+    await inbound(runtime, 'hold')
+    expect(bridge.sent.map(item => item.content)).toEqual(['original'])
+    expect(sessionStore.get(CHAT_ID)).toEqual(other.get(CHAT_ID))
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
   it.each(['directory', 'socket', '/clear', '/stop'])('keeps the original send target across an open-session handoff: %s', async change => {
     const { runtime, bridge, sessionStore, notices } = createRuntime()
     sessionStore.set(CHAT_ID, 'before', tmpDir)
@@ -1383,7 +1395,7 @@ describe('ImChatRuntime server stream', () => {
     expect(notices.join('\n')).toContain('req-missing')
   })
 
-  it.each(['rebound', 'deleted', 'same ID'])('rejects a rebuild from an obsolete binding: %s', async stage => {
+  it.each(['rebound', 'deleted', 'same ID', 'same ID before error'])('rejects a rebuild from an obsolete binding: %s', async stage => {
     const { runtime, port, bridge, sessionStore, httpClient } = createRuntime()
     await inbound(runtime, 'original')
     const original = bridge.getSessionId(CHAT_ID)!
@@ -1392,6 +1404,7 @@ describe('ImChatRuntime server stream', () => {
     const project = path.join(tmpDir, 'selected')
     if (stage === 'rebound') other.set(CHAT_ID, 'selected', project)
     if (stage === 'deleted') other.deleteBySessionId(original)
+    if (stage === 'same ID before error') other.set(CHAT_ID, original, project)
     if (stage === 'same ID') port.sendNotice = async () => { other.set(CHAT_ID, original, project) }
     await runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
     expect(httpClient.createdSessions).toHaveLength(1)
@@ -1400,6 +1413,41 @@ describe('ImChatRuntime server stream', () => {
     else expect(sessionStore.get(CHAT_ID)).toMatchObject({
       sessionId: stage === 'rebound' ? 'selected' : original, workDir: project,
     })
+  })
+
+  it('gives /new priority while the requested project is being looked up', async () => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const automatic = Promise.withResolvers<string>()
+    const creating = Promise.withResolvers<void>()
+    const lookingUp = Promise.withResolvers<void>()
+    const project = Promise.withResolvers<void>()
+    const realPath = path.join(tmpDir, 'manual')
+    httpClient.createSession = workDir => {
+      if (workDir === realPath) return Promise.resolve('manual')
+      creating.resolve()
+      return automatic.promise
+    }
+    httpClient.matchProject = async () => {
+      lookingUp.resolve()
+      await project.promise
+      return { project: { projectName: 'manual', realPath } }
+    }
+    const error = runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    await creating.promise
+    const starting = inbound(runtime, '/new manual')
+    try {
+      await lookingUp.promise
+      automatic.resolve('auto')
+      await error
+    } finally {
+      automatic.resolve('auto')
+      project.resolve()
+      await Promise.all([error, starting])
+    }
+    expect(sessionStore.get(CHAT_ID)).toMatchObject({ sessionId: 'manual', workDir: realPath })
+    expect(bridge.getSessionId(CHAT_ID)).toBe('manual')
+    expect(notices.at(-1)).toContain('已新建会话')
   })
 
   it('gives /new priority when the stale rebuild finishes creating first', async () => {

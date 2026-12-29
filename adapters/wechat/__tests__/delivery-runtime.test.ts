@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, expect, it, spyOn } from 'bun:test'
+import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as sockets from 'ws'
 import { enqueue } from '../../common/chat-queue.js'
+import { adapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
+import { BINDING_CHANGED_NOTICE, SessionStore } from '../../common/session-store.js'
+import type { ServerMessage } from '../../common/ws-bridge.js'
 import { createDecipheriv, createHash } from 'node:crypto'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
@@ -718,6 +723,103 @@ it('isolates a reviewed approval by account and chat and retires it only on a co
   await runtime.handleServerMessage(other, request)
   expect(approvalRecipients(request.requestId)).toEqual([chat, other])
 })
+
+class WechatPeer extends EventEmitter {
+  readyState = 1
+  sent: unknown[] = []
+
+  send(raw: string) { this.sent.push(JSON.parse(raw)) }
+
+  close(code: number) {
+    this.readyState = 3
+    this.emit('close', code, 'fixture')
+  }
+
+  async receive(...frames: ServerMessage[]) {
+    // Wait for the real bridge queue even when every frame should be ignored.
+    const tracked = spyOn(adapterMigrationLifecycle, 'track')
+    try {
+      for (const frame of frames) this.emit('message', JSON.stringify(frame))
+      const handlers = tracked.mock.calls.map(([operation]) => operation)
+      await Promise.all(handlers)
+      expect(handlers).toHaveLength(frames.length)
+    } finally {
+      tracked.mockRestore()
+    }
+  }
+}
+
+it.each(['after /new', 'during /new', 'during /clear'])(
+  'isolates WeChat socket delivery when the same session ID is rebound %s', async stage => {
+    const sessionId = 'reused'
+    const project = await mkdtemp(join(home, 'selected-'))
+    const other = new SessionStore(undefined, { platform: 'wechat', accountId: 'fixture-account' })
+    const rebind = () => other.set(chat, sessionId, project)
+    const peers: WechatPeer[] = []
+    const ws = sockets as unknown as { default: () => WechatPeer }
+    const socket = spyOn(ws, 'default').mockImplementation(() => {
+      if (stage === 'during /new' && !peers.length) rebind()
+      const peer = new WechatPeer()
+      peers.push(peer)
+      return peer
+    })
+    Object.assign(socket, { OPEN: 1, CLOSED: 3 })
+    const markActive = spyOn(runtime.bridge, 'markActive')
+    const transport = globalThis.fetch
+    globalThis.fetch = (async (input, init) => {
+      if (String(input) === 'http://fixture.invalid/api/sessions' && init?.method === 'POST') {
+        return Response.json({ sessionId })
+      }
+      if (String(input) === 'http://fixture.invalid/api/sessions/' + sessionId) {
+        return Response.json({ workDir: project })
+      }
+      return transport(input, init)
+    }) as typeof fetch
+    try {
+      const opened = await command('/new')
+      if (stage === 'during /new') expect(opened).toBe('无法创建会话: ' + BINDING_CHANGED_NOTICE)
+      else expect(opened).toContain('已新建会话')
+      if (stage === 'after /new') rebind()
+      if (stage === 'during /clear') {
+        markActive.mockImplementationOnce(rebind)
+        expect(await command('/clear')).toBe(BINDING_CHANGED_NOTICE)
+      }
+      const selected = other.get(chat)
+      expect(selected).toMatchObject({ sessionId, workDir: project })
+      const old = peers[0]!
+      const before = attempts.length
+      await old.receive(
+        { type: 'content_delta', text: 'old reply' }, { type: 'message_complete' },
+        request, { type: 'error', code: 'CLI_ERROR', message: 'old error' },
+      )
+      expect(attempts).toHaveLength(before)
+      expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(0)
+      expect(new WechatDeliveryJournal('fixture-account').list(chat, sessionId)).toEqual([])
+      expect(await command('/clear')).toBe(BINDING_CHANGED_NOTICE)
+      expect(attempts).toHaveLength(before + 1)
+      expect(old.sent).toEqual([])
+      expect(runtime.sessionStore.get(chat)).toEqual(selected)
+
+      old.close(1000)
+      expect(await command('清空')).toBe('已清空当前会话上下文。')
+      expect(peers).toHaveLength(2)
+      const current = peers[1]!
+      expect(current.sent).toEqual([expect.objectContaining({ type: 'user_message', content: '/clear' })])
+      const deliveryStart = attempts.length
+      await current.receive({ type: 'content_delta', text: 'new reply' }, { type: 'message_complete' }, request)
+      expect(attempts.slice(deliveryStart).map(item => item.to_user_id)).toEqual([chat, chat])
+      expect(attempts[deliveryStart]?.item_list[0].text_item.text).toBe('new reply')
+      expect(approvalRecipients(request.requestId)).toEqual([chat])
+      expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
+      expect(runtime.sessionStore.get(chat)).toEqual(selected)
+    } finally {
+      runtime.bridge.destroy()
+      globalThis.fetch = transport
+      markActive.mockRestore()
+      socket.mockRestore()
+    }
+  },
+)
 
 it.each(['switched', 'removed'])('drops late WeChat output from the previous socket after the binding is %s', async change => {
   const journal = new WechatDeliveryJournal('fixture-account')

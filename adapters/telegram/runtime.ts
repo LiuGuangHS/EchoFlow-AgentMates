@@ -30,7 +30,8 @@ import {
 import { SessionStore } from '../common/session-store.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, restoreStoredSessionBinding, sessionRestoreNotice,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { SessionSelectionController } from '../common/session-selection.js'
@@ -300,18 +301,17 @@ async function createSessionForChat(chatId: string, workDir: string, rebuild?: S
     rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
     if (rebuild && !rebuild.isCurrent()) return false
-    sessionStore.set(chatId, sessionId, workDir, previous)
-    bridge.connectSession(chatId, sessionId)
-    bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
-    const target = captureSessionBinding(chatId, bridge, sessionStore)
+    const target = connectCreatedSession(
+      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
+    )
     rebuild?.expectBinding(target.session)
     const opened = await bridge.waitForOpen(chatId)
     if (rebuild && !rebuild.isCurrent()) return false
-    if (opened) target.assertReady(sessionId)
     if (!opened) {
       await bot.api.sendMessage(numericChatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
+    target.assertReady()
     return target
   } catch (err) {
     if (rebuild && !rebuild.isCurrent()) return false
@@ -472,7 +472,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       // Auto-recover from stale thinking block signatures by creating a fresh session.
       // This happens when the API key or provider changed since the session was created.
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
-        const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId) === runtime)
+        const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId))
         if (!rebuild.isCurrent()) return
         const workDir = rebuild.workDir
         if (workDir) {
@@ -516,13 +516,13 @@ registerTelegramSessionCommands(bot, (ctx, text) => routeUserMessage(ctx as Cont
  *  otherwise use the configured/default work directory. */
 async function startNewSession(chatId: string, query?: string): Promise<void> {
   const numericChatId = Number(chatId)
-  const previous = sessionStore.get(chatId)
+  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId))
   const project = query
     ? await pendingProjectSelection.select(chatId, query, text => bot.api.sendMessage(numericChatId, text))
     : null
   if (query && !project) return
 
-  sessionStore.delete(chatId, previous)
+  sessionStore.delete(chatId, expected())
   bridge.resetSession(chatId)
   clearTransientChatState(chatId)
   pendingProjectSelection.delete(chatId)
@@ -563,11 +563,11 @@ registerAuthorizedTelegramCommand(bot, 'clear', isAuthorizedTelegramUser, (ctx) 
   const chatId = String(ctx.chat!.id)
   return adapterMigrationLifecycle.track((async () => {
     const result = await ensureExistingSession(chatId)
-    if (result.status !== 'restored') {
-      await ctx.reply(sessionRestoreNotice(result))
+    const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
+    if (notice) {
+      await ctx.reply(notice)
       return
     }
-    captureSessionBinding(chatId, bridge, sessionStore, result).assertReady()
     clearTransientChatState(chatId)
     const sent = bridge.sendUserMessage(chatId, '/clear')
     if (!sent) {

@@ -312,7 +312,7 @@ test('signing out during a Codex fallback cannot redirect the prompt to the conf
 
 function useOAuthSession() {
   const keys = [
-    'CI', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_SIMPLE',
+    'CI', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_SIMPLE',
     'CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_EXTRA_METADATA',
   ]
   const previous = keys.map(key => process.env[key])
@@ -335,6 +335,26 @@ function useOAuthSession() {
     },
   }
 }
+
+test.each(['login', 'endpoint', 'API key', 'custom authorization'])('a 404 fallback cannot redirect a Claude prompt after a change of %s', async change => {
+  using oauth = useOAuthSession()
+  failures.push(404)
+  const result = await conversation(model, undefined, {
+    apiAttemptBudget: { remaining: 2 },
+    onStreamingFallback() {
+      if (change === 'endpoint') process.env.ANTHROPIC_BASE_URL += '/another'
+      if (change === 'custom authorization') process.env.ANTHROPIC_CUSTOM_HEADERS = 'Authorization: Bearer fixture-other'
+      if (change === 'login') process.env.CLAUDE_CODE_OAUTH_TOKEN = 'different'
+      if (change === 'API key') {
+        delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+        process.env.ANTHROPIC_API_KEY = 'fixture-only-second'
+      }
+      clearOAuthTokenCache()
+    },
+  })
+  expect(requests.map(request => request.path)).toEqual(['/v1/messages'])
+  expect(result).toEqual({ failed: true, fallbacks: ['404_stream_creation'] })
+})
 
 test.each(['/direct', '/proxy/providers/agent'])('an Agent provider at %s never receives the session OAuth UUID', async path => {
   using oauth = useOAuthSession()

@@ -260,6 +260,7 @@ describe('Telegram entrypoint session routing', () => {
     const chatId = nextId++
     store.set(String(chatId), 'old', project)
     await text(chatId, '/status')
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('old'))
     const reuse = spyOn(WsBridge.prototype, 'markActive').mockImplementationOnce(id => {
       queueMicrotask(() => store.set(id, 'history', worktree))
     })
@@ -267,10 +268,10 @@ describe('Telegram entrypoint session routing', () => {
     const stop = spyOn(WsBridge.prototype, 'sendStopGeneration')
     try {
       await text(chatId, input)
+      await eventually(() => expect(texts(chatId).at(-1)).toContain('绑定已变更'))
       expect(store.get(String(chatId))?.sessionId).toBe('history')
       expect(forward).not.toHaveBeenCalled()
       expect(stop).not.toHaveBeenCalled()
-      expect(texts(chatId).at(-1)).toContain('绑定已变更')
     } finally {
       stop.mockRestore()
       reuse.mockRestore()
@@ -481,6 +482,51 @@ describe('Telegram entrypoint session routing', () => {
       tracked.mockRestore()
       hold.mockRestore()
       historyIds[0] = history
+    }
+  })
+
+  it('ignores an old socket error after another writer changes the project for the same ID', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    store.set(String(chatId), sessionId, worktree)
+    const selected = store.get(String(chatId))
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    const tracked = spyOn(adapterMigrationLifecycle, 'track')
+    try {
+      broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+      await eventually(() => expect(tracked.mock.calls.length).toBeGreaterThan(0))
+      await Promise.all(tracked.mock.calls.map(([operation]) => operation))
+      expect(store.get(String(chatId))).toEqual(selected)
+      expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+    } finally {
+      tracked.mockRestore()
+    }
+  })
+
+  it('gives Telegram /new priority while the requested project is being looked up', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const automatic = Promise.withResolvers<string>()
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      .mockImplementationOnce(() => automatic.promise)
+      .mockResolvedValueOnce('manual-selection')
+    const match = AdapterHttpClient.prototype.matchProjectWithScope
+    const lookup = spyOn(AdapterHttpClient.prototype, 'matchProjectWithScope')
+      .mockImplementationOnce(async function (this: AdapterHttpClient, query) {
+        automatic.resolve('auto-selection')
+        await eventually(() => expect(texts(chatId).at(-1)).toContain('已重建会话'))
+        return match.call(this, query)
+      })
+    try {
+      broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+      await eventually(() => expect(create).toHaveBeenCalledTimes(1))
+      await text(chatId, '/new repo')
+      expect(store.get(String(chatId))?.sessionId).toBe('manual-selection')
+      expect(texts(chatId).at(-1)).toContain('已新建会话')
+    } finally {
+      automatic.resolve('auto-selection')
+      lookup.mockRestore()
+      create.mockRestore()
     }
   })
 

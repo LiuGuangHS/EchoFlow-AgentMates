@@ -10,11 +10,12 @@ import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate, taskIsActive } from
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { Clock, Info, TriangleAlert } from 'lucide-react'
 import { useTaskStore } from '../../stores/taskStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { Modal } from '@/components/ui/Modal'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
 import { Checkbox } from '@/components/ui/Checkbox'
@@ -23,6 +24,7 @@ import { SelectField } from '@/components/ui/SelectField'
 import { Button } from '@/components/ui/Button'
 import { PromptEditor } from './PromptEditor'
 import { DayOfWeekPicker } from './DayOfWeekPicker'
+import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { useTranslation } from '../../i18n'
 import { buildCron, describeCron, isValidCron, parseCron, type FrequencyKey } from '@/lib/cronDescribe'
 import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
@@ -45,6 +47,86 @@ function includeSavedValue(options: number[], value?: number) {
   return value === undefined || options.includes(value) ? options : [...options, value].sort((a, b) => a - b)
 }
 
+type TaskEditorDialogProps = Pick<Props, 'open' | 'onClose'> & {
+  title: string
+  touch: boolean
+  width?: number
+  footer?: ReactNode
+  children: ReactNode
+}
+
+export function TaskEditorDialog({ touch, title, open, onClose, width, children, footer }: TaskEditorDialogProps) {
+  const t = useTranslation()
+  const panelRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const footerRef = useRef<HTMLElement>(null)
+
+  // The sheet is portaled outside the app shell. Follow the visible keyboard
+  // edge and pan only the sheet body, keeping the draft and its focus mounted.
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    const body = contentRef.current?.parentElement
+    if (!open || !touch || !panel || !body) return
+    const viewport = window.visualViewport
+    const fit = () => {
+      if ((viewport?.scale ?? 1) !== 1) return
+      const height = viewport?.height || window.innerHeight
+      panel.style.bottom = `calc(100% - ${height + (viewport?.offsetTop ?? 0)}px)`
+      panel.style.maxHeight = `calc(${height}px - 8px - env(safe-area-inset-top, 0px))`
+      const actions = footerRef.current
+      // Leave room for the title and a multi-line input even if actions wrap.
+      const actionHeight = actions?.offsetHeight ?? 0
+      const pin = height - actionHeight >= 240
+      if (actions) actions.style.position = pin ? 'sticky' : 'static'
+      const field = document.activeElement
+      if (!field || !body.contains(field) || actions?.contains(field)) return
+      const bounds = body.getBoundingClientRect()
+      const bottom = bounds.bottom - (pin ? actionHeight : 0) - 8
+      const rect = field.getBoundingClientRect()
+      if (rect.top < bounds.top + 8) body.scrollTop += rect.top - bounds.top - 8
+      else if (rect.bottom > bottom) body.scrollTop += Math.min(rect.bottom - bottom, rect.top - bounds.top - 8)
+    }
+    fit()
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(fit)
+    if (footerRef.current) observer?.observe(footerRef.current)
+    body.addEventListener('focusin', fit)
+    viewport?.addEventListener('resize', fit)
+    viewport?.addEventListener('scroll', fit)
+    window.addEventListener('resize', fit)
+    return () => {
+      observer?.disconnect()
+      body.removeEventListener('focusin', fit)
+      viewport?.removeEventListener('resize', fit)
+      viewport?.removeEventListener('scroll', fit)
+      window.removeEventListener('resize', fit)
+    }
+  }, [open, touch])
+
+  if (!touch) {
+    return <Modal open={open} onClose={onClose} title={title} width={width} footer={footer}>{children}</Modal>
+  }
+  return (
+    <MobileBottomSheet
+      open={open}
+      onClose={onClose}
+      title={<h2 className="text-base font-semibold">{title}</h2>}
+      ariaLabel={title}
+      closeLabel={t('common.close')}
+      panelRef={panelRef}
+      panelClassName="mx-auto max-w-[760px] [&>div:first-child]:py-1 [&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11"
+      contentClassName="overscroll-contain px-4"
+      tall
+    >
+      <div ref={contentRef} className="min-w-0 py-3 [overflow-wrap:anywhere]">{children}</div>
+      {footer && (
+        <footer ref={footerRef} className="bottom-0 bg-[var(--color-surface-container-lowest)] pb-[calc(env(safe-area-inset-bottom,0px)+8px)]">
+          {footer}
+        </footer>
+      )}
+    </MobileBottomSheet>
+  )
+}
+
 export function NewTaskModal({ open, onClose, editTask }: Props) {
   const [reload, setReload] = useState(0)
   useLayoutEffect(() => {
@@ -61,6 +143,9 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
 
 function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open'> & { onReload: () => void }) {
   const t = useTranslation()
+  const touch = useTaskTouchLayout()
+  const fieldSize = touch ? 'xl' : 'lg'
+  const actionClass = touch ? 'min-h-11 min-w-11' : undefined
   const { createTask, updateTask, fetchTasks } = useTaskStore()
   // Save, pause and resume all belong to the version the user actually opened.
   const [editTask] = useState(latestTask)
@@ -147,6 +232,10 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [notifyChannels, setNotifyChannels] = useState<NotificationChannel[]>(editTask?.notification?.channels || [])
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const errorRef = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    if (touch && submitError) errorRef.current?.focus()
+  }, [touch, submitError])
   const [timeZone, setTimeZone] = useState(editTask?.schedule?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [runAt, setRunAt] = useState(() => editTask?.schedule?.kind === 'once' ? dateTimeInZone(editTask.schedule.runAt, editTask.schedule.timeZone) : '')
   const [executionMode, setExecutionMode] = useState<'legacy' | 'session' | 'new-session'>(editTask ? editTask.execution?.kind ?? 'legacy' : 'new-session')
@@ -314,7 +403,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     : describeCron(cronValue, t, legacyClock)
 
   return (
-    <Modal
+    <TaskEditorDialog
+      touch={touch}
       open
       onClose={onClose}
       // 760px, per the handoff: the prompt editor's embedded toolbar puts a
@@ -323,24 +413,24 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
       width={760}
       title={isEdit ? t('tasks.editTitle') : t('newTask.title')}
       footer={
-        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-4">
+        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-2 sm:pt-4">
           {/* The human-readable schedule reads as the sentence the buttons are
               about to commit to, so it sits with them rather than in the body. */}
           {conflict ? <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <span role="alert" className="text-[13px] text-[var(--color-text-primary)]">{t('scheduledChat.changed')}</span>
-            <Button variant="secondary" size="sm" disabled={isSubmitting} onClick={changed ? onReload : () => void fetchTasks()}>
+            <Button variant="secondary" size="sm" className={actionClass} disabled={isSubmitting} onClick={changed ? onReload : () => void fetchTasks()}>
               {changed ? t('scheduledChat.reload') : t('common.retry')}
             </Button>
           </div> : !missingTime && <>
             <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-            <span className="min-w-0 text-[13px] text-[var(--color-text-secondary)]">{cronPreview}</span>
+            <span className="min-w-0 max-w-[calc(100%-1.5rem)] text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{cronPreview}</span>
           </>}
           <div className="ml-auto flex max-w-full flex-wrap justify-end gap-2">
-            {editTask && !completed && !latestCompleted ? <Button variant="secondary" size="base" disabled={isSubmitting || conflict}
+            {editTask && !completed && !latestCompleted ? <Button variant="secondary" size="base" className={actionClass} disabled={isSubmitting || conflict}
               onClick={() => submit(() => updateTask(editTask.id, { enabled: !active, revision }))}
             >{active ? t('scheduledChat.pause') : t('scheduledChat.resume')}</Button> : null}
-            <Button variant="secondary" size="base" onClick={onClose}>{t('common.cancel')}</Button>
-            <Button size="base" onClick={handleSubmit} disabled={!canSubmit || conflict} loading={isSubmitting}>
+            <Button variant="secondary" size="base" className={actionClass} onClick={onClose}>{t('common.cancel')}</Button>
+            <Button size="base" className={actionClass} onClick={handleSubmit} disabled={!canSubmit || conflict} loading={isSubmitting}>
               {isEdit ? t('tasks.saveChanges') : t('newTask.create')}
             </Button>
           </div>
@@ -355,8 +445,9 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
       </div>
 
       <div className="flex flex-col gap-4">
-        {submitError ? <p role="alert" className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
+        {submitError ? <p ref={errorRef} role="alert" tabIndex={-1} className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
         <Input
+          size={fieldSize}
           label={t('newTask.name')}
           required
           value={name}
@@ -365,6 +456,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         />
 
         <Input
+          size={fieldSize}
           label={t('newTask.description')}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
@@ -372,6 +464,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         />
 
         <SelectField
+          size={fieldSize}
           label={t('scheduledChat.execution')}
           value={executionMode}
           disabled={phoneEdit}
@@ -383,7 +476,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           ]}
         />
         {executionMode === 'session' ? <>
-          <SelectField label={t('scheduledChat.runIn')} value={targetSessionId} disabled={phoneEdit} onChange={setTargetSessionId} options={[
+          <SelectField size={fieldSize} label={t('scheduledChat.runIn')} value={targetSessionId} disabled={phoneEdit} onChange={setTargetSessionId} options={[
             { value: '', label: t('scheduledChat.selectSession') },
             ...(!sessions.some(session => session.id === targetSessionId) && targetSessionId ? [{ value: targetSessionId, label: targetSessionId }] : []),
             ...sessions.map(session => ({ value: session.id, label: session.title || t('tabs.untitled') })),
@@ -399,6 +492,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         {executionMode === 'session' || phoneEdit ?
           <TextArea label={t('scheduledChat.prompt')} placeholder={t('newTask.promptPlaceholder')} value={prompt} onChange={event => setPrompt(event.target.value)} />
         : <PromptEditor
+          touch={touch}
           label={t('scheduledChat.prompt')}
           value={prompt}
           onChange={setPrompt}
@@ -427,7 +521,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
             to reproduce what the platform control draws for free. */}
         <div className="flex flex-wrap items-end gap-2.5">
           <SelectField<FrequencyKey | 'once'>
-            containerClassName="min-w-[220px] flex-1"
+            size={fieldSize}
+            containerClassName="grow basis-[220px]"
             label={t('newTask.frequency')}
             value={frequency}
             onChange={setFrequency}
@@ -441,12 +536,13 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               own `labelHidden` fields. */}
           {showTime && (
             <Input
+              size={fieldSize}
               type="time"
               aria-label={t('newTask.time')}
               error={missingTime ? t('newTask.timeRequired') : undefined}
               value={time}
               onChange={(e) => setTime(e.target.value)}
-              containerClassName="w-40"
+              containerClassName="w-full sm:w-40"
               className="font-mono tabular-nums"
             />
           )}
@@ -454,12 +550,13 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
 
         {legacyClock
           ? <p className="text-xs text-[var(--color-text-secondary)]">{t('scheduledChat.hostTime')}</p>
-          : <Input label={t('scheduledChat.zone')} value={timeZone} onChange={event => setTimeZone(event.target.value)} error={!zoneValid ? t('scheduledChat.invalidTime') : undefined} />}
-        {frequency === 'once' ? <Input type="datetime-local" label={t('scheduledChat.runAt')} value={runAt} onChange={event => setRunAt(event.target.value)} error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined} /> : null}
+          : <Input size={fieldSize} label={t('scheduledChat.zone')} value={timeZone} onChange={event => setTimeZone(event.target.value)} error={!zoneValid ? t('scheduledChat.invalidTime') : undefined} />}
+        {frequency === 'once' ? <Input size={fieldSize} type="datetime-local" label={t('scheduledChat.runAt')} value={runAt} onChange={event => setRunAt(event.target.value)} error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined} /> : null}
 
         {/* Sub-controls based on frequency */}
         {frequency === 'everyNMinutes' && (
           <SelectField
+            size={fieldSize}
             label={t('newTask.everyNMinutes')}
             labelHidden
             value={String(minuteInterval)}
@@ -469,9 +566,10 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         )}
 
         {frequency === 'everyNHours' && (
-          <div className="flex flex-wrap gap-2.5">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
             <SelectField
-              containerClassName="min-w-0 flex-[1_1_150px]"
+              size={fieldSize}
+              containerClassName="min-w-0 sm:flex-[1_1_150px]"
               label={t('newTask.everyNHours')}
               labelHidden
               value={String(hourInterval)}
@@ -479,7 +577,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               options={includeSavedValue(HOUR_INTERVALS, parsed?.hourInterval).map((n) => ({ value: String(n), label: t('newTask.intervalHours', { n }) }))}
             />
             <SelectField
-              containerClassName="min-w-0 flex-[1_1_150px]"
+              size={fieldSize}
+              containerClassName="min-w-0 sm:flex-[1_1_150px]"
               label={t('newTask.atMinute', { m: '00' })}
               labelHidden
               value={String(minuteOffset)}
@@ -493,11 +592,12 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         )}
 
         {frequency === 'specificDays' && (
-          <DayOfWeekPicker selected={selectedDays} onChange={setSelectedDays} />
+          <DayOfWeekPicker touch={touch} selected={selectedDays} onChange={setSelectedDays} />
         )}
 
         {frequency === 'monthly' && (
           <SelectField
+            size={fieldSize}
             label={t('newTask.monthly')}
             labelHidden
             value={String(monthDay)}
@@ -512,6 +612,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
 
         {frequency === 'customCron' && (
           <Input
+            size={fieldSize}
             aria-label={t('newTask.customCron')}
             value={customCron}
             onChange={(e) => setCustomCron(e.target.value)}
@@ -531,6 +632,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
             the channel rows were spelling out by hand. */}
         {!projectRoot && <Card radius="lg" surface="lowest" padding="none" className="flex flex-col gap-3 px-4 py-3.5">
           <Checkbox
+            containerClassName={actionClass}
             label={t('newTask.notifyOnComplete')}
             description={t('newTask.notifyHint')}
             checked={notifyEnabled}
@@ -542,15 +644,16 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
             }}
           />
           {notifyEnabled && (
-            <div className="flex flex-col gap-2 pl-6">
-              <SelectField<TaskNotificationPolicy> label={t('scheduledChat.policy')} value={notificationPolicy} onChange={setNotificationPolicy} options={[
+            <div className="flex min-w-0 flex-col gap-2 sm:pl-6">
+              <SelectField<TaskNotificationPolicy> size={fieldSize} label={t('scheduledChat.policy')} value={notificationPolicy} onChange={setNotificationPolicy} options={[
                 { value: 'important', label: t('scheduledChat.important') },
                 { value: 'all', label: t('scheduledChat.all') },
                 { value: 'failed', label: t('scheduledChat.failed') },
                 { value: 'none', label: t('scheduledChat.none') },
               ]} />
-              <div className="flex flex-wrap items-center gap-4">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <Checkbox
+                  containerClassName={actionClass}
                   size="sm"
                   label={t('newTask.notifyDesktop')}
                   checked={notifyChannels.includes('desktop')}
@@ -561,6 +664,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
                   }}
                 />
                 <Checkbox
+                  containerClassName={actionClass}
                   size="sm"
                   label={
                     <span className="inline-flex items-center gap-1.5">
@@ -577,6 +681,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
                   }}
                 />
                 <Checkbox
+                  containerClassName={actionClass}
                   size="sm"
                   label={
                     <span className="inline-flex items-center gap-1.5">
@@ -609,6 +714,6 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           )}
         </Card>}
       </div>
-    </Modal>
+    </TaskEditorDialog>
   )
 }

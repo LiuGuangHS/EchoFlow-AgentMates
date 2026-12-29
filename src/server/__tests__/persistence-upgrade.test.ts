@@ -889,6 +889,138 @@ describe('persistent storage upgrade migrations', () => {
     })
   }
 
+  test.each(['sihub', 'free'])('%s catalog sync preserves unknown model metadata', async kind => {
+    const service = new ProviderService()
+    const signal = new AbortController().signal
+    const sync = (main: string) => kind === 'free'
+      ? service.configureEchoFlowMainFree({
+        kind: 'echoflow-main-free', freeModels: ['first', 'second'], tokenId: 'fixture', tokenName: 'fixture',
+      }, main, signal, undefined)
+      : service.configureEchoFlowSiHub({
+        kind: 'echoflowsihub-app-oauth', subject: 'fixture', bindingId: 'fixture',
+        models: [{ id: main, protocol: 'anthropic_messages' }],
+      }, main, signal, 'select')
+    await sync('first')
+    const index = path.join(tempDir, 'echoflow-code', 'providers.json')
+    const saved = JSON.parse(await fs.readFile(index, 'utf8'))
+    saved.providers[0].models.extra = { retained: false }
+    saved.providers[0].models.fable = 'retired'
+    await fs.writeFile(index, JSON.stringify(saved))
+    await sync('second')
+    const { providers } = await service.listProviders()
+    expect(providers).toHaveLength(1)
+    const expectedModels = {
+      main: 'second', opus: 'second', haiku: 'second', sonnet: 'second', extra: { retained: false },
+    }
+    expect(providers[0]!.models).toEqual(expectedModels)
+  })
+
+  test('a provider activation interrupted by another writer retains ambiguous evidence and blocks the derived route', async () => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const managed = path.join(dir, 'settings.json')
+    const index = path.join(dir, 'providers.json')
+    const rename = fs.rename
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === managed) {
+        const newer = JSON.parse(await fs.readFile(managed, 'utf8'))
+        newer.traceCapture = { enabled: false, extension: true }
+        await fs.writeFile(managed, JSON.stringify(newer))
+      }
+    })
+    try {
+      await expect(service.activateProvider(id)).rejects.toThrow()
+    } finally { trap.mockRestore() }
+    expect(JSON.parse(await fs.readFile(index, 'utf8')).activeId).toBeNull()
+    expect(await fs.exists(index + '.pending')).toBe(true)
+    await expect(service.getManagedSettings()).rejects.toThrow()
+    resetPersistentStorageMigrationsForTests()
+    await expect(ensurePersistentStorageUpgraded()).rejects.toThrow()
+    expect(JSON.parse(await fs.readFile(managed, 'utf8')).traceCapture.extension).toBe(true)
+    expect(await fs.exists(index + '.pending')).toBe(true)
+  })
+
+  test('official activation rechecks managed bytes after staging the provider index', async () => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    await service.activateProvider(id)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const managed = path.join(dir, 'settings.json')
+    const index = path.join(dir, 'providers.json')
+    const previous = await fs.readFile(managed)
+    const write = fs.writeFile
+    const trap = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await write(...args)
+      if (String(args[0]).startsWith(index + '.tmp.')) await write(managed, previous)
+    })
+    try {
+      await expect(service.activateOfficial()).rejects.toThrow()
+    } finally { trap.mockRestore() }
+    expect((await service.listProviders()).activeId).toBe(id)
+    expect(await fs.readFile(managed)).toEqual(previous)
+    expect(await fs.exists(path.join(tempDir, 'settings.json'))).toBe(false)
+  })
+
+  test.each(['user', 'managed'])('a %s reader cannot return the uncommitted provider snapshot', async kind => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    if (kind === 'user') await service.activateProvider(id)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const file = path.join(kind === 'user' ? tempDir : dir, 'settings.json')
+    const index = path.join(dir, 'providers.json')
+    await fs.writeFile(file, '{"model":"previous"}')
+    const read = fs.readFile
+    const rename = fs.rename
+    let targetRead = true
+    const started = Promise.withResolvers<void>()
+    const published = Promise.withResolvers<void>()
+    const rollback = Promise.withResolvers<void>()
+    const onRead = spyOn(fs, 'readFile').mockImplementation(new Proxy(read, {
+      async apply(target, receiver, args) {
+        if (args[0] === file && targetRead) {
+          targetRead = false
+          started.resolve()
+          await published.promise
+        }
+        return Reflect.apply(target, receiver, args)
+      },
+    }))
+    const onRename = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      if (destination === index) {
+        published.resolve()
+        await rollback.promise
+        throw new Error('fixture index unavailable')
+      }
+      await rename(source, destination)
+    })
+    const reader = kind === 'user' ? new SettingsService().getUserSettings() : service.getManagedSettings()
+    await started.promise
+    const switcher = kind === 'user' ? service.activateOfficial() : service.activateProvider('openai-official')
+    try {
+      await expect(reader).rejects.toMatchObject({ statusCode: 409 })
+    } finally {
+      rollback.resolve()
+      await Promise.allSettled([reader, switcher])
+      onRead.mockRestore()
+      onRename.mockRestore()
+    }
+    await expect(switcher).rejects.toThrow()
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).model).toBe('previous')
+  })
+
+  test('a rejected provider migration can be retried after the source is repaired', async () => {
+    const dir = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    const file = path.join(dir, 'providers.json')
+    await fs.writeFile(file, '{"schemaVersion":987,"extension":true}')
+    await expect(ensurePersistentStorageUpgraded()).rejects.toThrow(/unsupported/i)
+    await fs.writeFile(file, '{"providers":[],"extension":true}')
+    expect((await ensurePersistentStorageUpgraded()).failures).toEqual([])
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).extension).toBe(true)
+  })
+
   test.each(['user', 'index'])('an error releasing the %s lease cannot undo a committed selection', async lock => {
     const service = new ProviderService()
     const { id } = await createFixtureProvider(service)

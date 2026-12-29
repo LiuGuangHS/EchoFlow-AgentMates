@@ -3634,6 +3634,21 @@ describe('SessionService', () => {
     }
   })
 
+  it('preserves a placeholder when its project directory has become a link', async () => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const { filePath } = (await sessionService.findSessionFile(sessionId))!
+    const before = await fs.readFile(filePath)
+    const outside = path.join(tmpDir, 'relocated-project')
+    await fs.rename(path.dirname(filePath), outside)
+    await fs.symlink(outside, path.dirname(filePath), 'junction')
+    try {
+      expect((await discardPlaceholder(sessionId)).status).toBe(409)
+      expect(await fs.readFile(path.join(outside, path.basename(filePath)))).toEqual(before)
+    } finally {
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
   for (const changed of [false, true]) {
     it(`checks the original memory-only project placeholder before cleanup, updated=${changed}`, async () => {
       await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
@@ -3846,6 +3861,50 @@ describe('SessionService', () => {
 
     // File should no longer exist
     expect(fs.access(filePath)).rejects.toThrow()
+  })
+
+  it.each([0, 365])('blocks a stale clear after explicit deletion, retention=%i', async days => {
+    await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: days }))
+    resetSettingsCache()
+    const { sessionId, workDir } = await service.createSession(tmpDir)
+    const deleted = service.deleteSession(sessionId)
+    const clear = service.clearSessionTranscript(sessionId, workDir)
+    await deleted
+    await expect(clear).rejects.toMatchObject({ statusCode: 404 })
+    expect(await service.getSessionLaunchInfo(sessionId)).toBeNull()
+    expect(await new SessionService().getSessionLaunchInfo(sessionId)).toBeNull()
+  })
+
+  it('rejects late launch metadata as evidence of a deleted memory session', async () => {
+    await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+    resetSettingsCache()
+    const { sessionId, workDir } = await service.createSession(tmpDir)
+    await service.deleteSession(sessionId)
+    await service.appendSessionMetadata(sessionId, { workDir })
+    expect(await service.getSessionLaunchInfo(sessionId)).toBeNull()
+  })
+
+  it.each(['metadata lock', 'batch request'])('keeps deletion in the storage root across the %s', async stage => {
+    const { handleSessionsApi } = await import('../api/sessions.js')
+    const id = crypto.randomUUID()
+    const first = await writeSessionFile('-tmp-first', id, [makeUserEntry('first root')])
+    const other = path.join(tmpDir, 'alternate')
+    const second = path.join(other, 'projects', '-tmp-second', id + '.jsonl')
+    await fs.mkdir(path.dirname(second), { recursive: true })
+    await fs.writeFile(second, JSON.stringify(makeUserEntry('second root')) + '\n')
+    const batch = stage === 'batch request'
+    const url = new URL(`http://localhost/api/sessions/${batch ? 'batch-delete' : id}`)
+    const req = new Request(url, batch ? { method: 'POST', body: JSON.stringify({ sessionIds: [id] }) } : { method: 'DELETE' })
+    const response = handleSessionsApi(req, url, url.pathname.split('/').filter(Boolean))
+    process.env.CLAUDE_CONFIG_DIR = other
+    try {
+      expect((await response).status).toBe(409)
+      expect(await fs.readFile(first, 'utf8')).toContain('first root')
+      expect(await fs.readFile(second, 'utf8')).toContain('second root')
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = tmpDir
+      conversationService.unmarkSessionDeleted(id)
+    }
   })
 
   it('should throw when deleting non-existent session', async () => {
@@ -5629,6 +5688,8 @@ describe('Sessions API', () => {
 
   it('DELETE /api/sessions/:id should invalidate recent projects cache', async () => {
     const workDir = await fs.mkdtemp(path.join(tmpDir, 'recent-cache-delete-'))
+    // Pin the project root even when the temporary directory lives inside a repository.
+    git(workDir, 'init')
     const createRes = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5643,7 +5704,7 @@ describe('Sessions API', () => {
     const firstRecent = await firstRecentRes.json() as {
       projects: Array<{ realPath: string }>
     }
-    expect(firstRecent.projects.some((project) => project.realPath === realWorkDir)).toBe(true)
+    expect(firstRecent.projects).toContainEqual(expect.objectContaining({ realPath: realWorkDir }))
 
     const deleteRes = await fetch(`${baseUrl}/api/sessions/${sessionId}`, { method: 'DELETE' })
     expect(deleteRes.status).toBe(200)
@@ -5660,7 +5721,7 @@ describe('Sessions API', () => {
     it(`finishes committed deletions across IM accounts when a runtime fails to retire, batch=${batch}`, async () => {
       const first = crypto.randomUUID()
       const second = crypto.randomUUID()
-      const ids = batch ? [first, second] : [first]
+      const ids: string[] = batch ? [first, second] : [first]
       const kept = crypto.randomUUID()
       for (const id of [...ids, kept]) await writeSessionFile('-tmp-api-test', id, [makeSnapshotEntry()])
       const file = path.join(tmpDir, 'adapter-sessions.json')
@@ -5709,6 +5770,172 @@ describe('Sessions API', () => {
     })
   }
 
+  const deleteOne = (id: string) => fetch(`${baseUrl}/api/sessions/${id}`, { method: 'DELETE' })
+  const deleteBatch = (sessionIds: string[]) => fetch(`${baseUrl}/api/sessions/batch-delete`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionIds }),
+  })
+
+  // A missing workDir makes the unguarded path fail before any CLI could spawn.
+  const attemptStaleStart = (id: string) =>
+    conversationService.startSession(id, path.join(tmpDir, 'absent'), 'ws://127.0.0.1:1/sdk/fixture')
+
+  it.each(['single', 'batch', 'discard'] as const)('keeps a committed deletion fenced after a %s delete and retry', async first => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const retired: string[] = []
+    retireSession = async id => { retired.push(id) }
+    try {
+      const response = first === 'batch' ? await deleteBatch([sessionId, sessionId])
+        : first === 'discard' ? await fetch(`${baseUrl}/api/sessions/${sessionId}/discard-placeholder`, { method: 'POST' })
+        : await deleteOne(sessionId)
+      expect(response.status).toBe(200)
+      if (first === 'single') {
+        const duplicate = await deleteBatch([sessionId])
+        expect(await duplicate.json()).toMatchObject({ ok: false, successes: [], failures: [{ sessionId, code: 'NOT_FOUND' }] })
+      } else {
+        expect((await deleteOne(sessionId)).status).toBe(404)
+      }
+      expect(retired).toEqual([sessionId])
+      expect(await new SessionService().getSessionLaunchInfo(sessionId)).toBeNull()
+      await expect(attemptStaleStart(sessionId)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    } finally {
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
+  it('keeps a committed deletion fenced across overlapping single and partial batch requests', async () => {
+    const shared = crypto.randomUUID()
+    const other = crypto.randomUUID()
+    const missing = crypto.randomUUID()
+    for (const id of [shared, other]) await writeSessionFile('-tmp-overlap', id, [makeSnapshotEntry()])
+    const retired: string[] = []
+    retireSession = async id => { retired.push(id) }
+    try {
+      const [single, batch] = await Promise.all([deleteOne(shared), deleteBatch([shared, other, missing])])
+      const result = await batch.json() as { successes: string[]; failures: Array<{ sessionId: string }> }
+      expect([200, 404]).toContain(single.status)
+      expect(result.successes).toEqual(single.status === 200 ? [other] : [shared, other])
+      expect(result.failures.map(f => f.sessionId)).toEqual(single.status === 200 ? [shared, missing] : [missing])
+      expect(retired.sort()).toEqual([shared, other].sort())
+      await expect(attemptStaleStart(missing)).rejects.toMatchObject({ code: 'WORKDIR_INVALID' })
+      await expect(attemptStaleStart(shared)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+      await expect(attemptStaleStart(other)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    } finally {
+      conversationService.unmarkSessionsDeleted([shared, other, missing])
+    }
+  })
+
+  it('rolls back only a refused unlink before a successful retry overtakes the rest of its batch', async () => {
+    const id = crypto.randomUUID()
+    const delayed = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-refused', id, [makeSnapshotEntry()])
+    const otherFile = await writeSessionFile('-tmp-refused', delayed, [makeSnapshotEntry()])
+    const blocked = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const failed = Promise.withResolvers<void>()
+    const unlink = fs.unlink
+    let refuse = true
+    const intercepted = spyOn(fs, 'unlink').mockImplementation(async target => {
+      if (target === otherFile) {
+        blocked.resolve()
+        await resume.promise
+      }
+      if (target === file && refuse) {
+        refuse = false
+        failed.resolve()
+        throw Object.assign(new Error('fixture busy'), { code: 'EBUSY' })
+      }
+      return unlink(target)
+    })
+    const batch = deleteBatch([id, delayed])
+    try {
+      await blocked.promise
+      await failed.promise
+      expect((await deleteOne(id)).status).toBe(200)
+      resume.resolve()
+      expect(await (await batch).json()).toMatchObject({ ok: false, successes: [delayed], failures: [{ sessionId: id }] })
+      await expect(attemptStaleStart(id)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    } finally {
+      resume.resolve()
+      await batch
+      intercepted.mockRestore()
+      conversationService.unmarkSessionsDeleted([id, delayed])
+    }
+  })
+
+  it('preserves the live session when deletion cannot read the projects directory', async () => {
+    const { sessionId } = await sessionService.createSession(tmpDir)
+    const file = (await sessionService.findSessionFile(sessionId))!.filePath
+    const original = await fs.readFile(file)
+    const denied = spyOn(fs, 'readdir').mockRejectedValue(Object.assign(new Error('fixture denied'), { code: 'EACCES' }))
+    try {
+      const batch = await deleteBatch([sessionId])
+      expect(await batch.json()).toMatchObject({ ok: false, successes: [], failures: [{ sessionId }] })
+      expect(await fs.readFile(file)).toEqual(original)
+    } finally {
+      denied.mockRestore()
+      conversationService.unmarkSessionDeleted(sessionId)
+    }
+  })
+
+  it.each(['duplicate', 'linked directory'] as const)('preserves all originals at an ambiguous deletion boundary (%s)', async kind => {
+    const id = crypto.randomUUID()
+    const original = await writeSessionFile('-tmp-first', id, [makeUserEntry('keep this transcript')])
+    if (kind === 'duplicate') {
+      await writeSessionFile('-tmp-second', id, [makeUserEntry('another transcript')])
+    } else {
+      const outside = path.join(tmpDir, 'outside-projects')
+      await fs.rename(path.dirname(original), outside)
+      await fs.symlink(outside, path.dirname(original), 'junction')
+    }
+    const bytes = await fs.readFile(original)
+    const retired: string[] = []
+    retireSession = async target => { retired.push(target) }
+    try {
+      expect((await deleteOne(id)).status).toBe(409)
+      expect(retired).toEqual([])
+      expect(await fs.readFile(original)).toEqual(bytes)
+      if (kind === 'duplicate') expect(await fs.readFile(path.join(tmpDir, 'projects', '-tmp-second', id + '.jsonl'), 'utf8')).toContain('another transcript')
+    } finally {
+      conversationService.unmarkSessionDeleted(id)
+    }
+  })
+
+  it('keeps IM deletion in the original storage root across runtime retirement', async () => {
+    const id = crypto.randomUUID()
+    await writeSessionFile('-tmp-api-test', id, [makeSnapshotEntry()])
+    const otherRoot = path.join(tmpDir, 'other')
+    const original = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    const other = new SessionStore(path.join(otherRoot, 'adapter-sessions.json'))
+    original.set('chat', id, tmpDir)
+    other.set('chat', id, otherRoot)
+    retireSession = async () => { process.env.CLAUDE_CONFIG_DIR = otherRoot }
+    try {
+      expect((await deleteOne(id)).status).toBe(200)
+      expect(other.get('chat')?.sessionId).toBe(id)
+      expect(original.get('chat')).toBeNull()
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = tmpDir
+      conversationService.unmarkSessionDeleted(id)
+    }
+  })
+
+  it('reports an IM cleanup failure without reopening a committed deletion or changing unknown bindings', async () => {
+    const id = crypto.randomUUID()
+    await writeSessionFile('-tmp-api-test', id, [makeSnapshotEntry()])
+    const file = path.join(tmpDir, 'adapter-sessions.json')
+    const original = JSON.stringify({ ['\0im2:future']: { sessionId: id, workDir: tmpDir, updatedAt: 1 } })
+    await fs.writeFile(file, original)
+    try {
+      const response = await deleteOne(id)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ ok: true, cleanupFailures: [{ sessionId: id, stage: 'adapter' }] })
+      expect(await fs.readFile(file, 'utf8')).toBe(original)
+      await expect(attemptStaleStart(id)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    } finally {
+      conversationService.unmarkSessionDeleted(id)
+    }
+  })
+
   it('DELETE /api/sessions/:id should remove matching IM adapter session mappings', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     const otherSessionId = 'ffffffff-1111-2222-3333-ffffffffffff'
@@ -5747,26 +5974,24 @@ describe('Sessions API', () => {
   })
 
   it('DELETE /api/sessions/:id should roll back the deleted marker when file deletion fails', async () => {
-    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-    await writeSessionFile('-tmp-api-test', sessionId, [makeSnapshotEntry()])
-
-    const originalDeleteSession = sessionService.deleteSession.bind(sessionService)
-    sessionService.deleteSession = (async (targetSessionId: string) => {
-      if (targetSessionId === sessionId) {
-        throw new Error('simulated unlink failure')
-      }
-      return originalDeleteSession(targetSessionId)
-    }) as typeof sessionService.deleteSession
+    const sessionId = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-api-test', sessionId, [makeSnapshotEntry()])
+    const unlink = fs.unlink
+    const failure = spyOn(fs, 'unlink').mockImplementation(async target => {
+      if (target === file) throw new Error('simulated unlink failure')
+      return unlink(target)
+    })
 
     try {
       const res = await fetch(`${baseUrl}/api/sessions/${sessionId}`, { method: 'DELETE' })
       expect(res.status).toBe(500)
       expect((conversationService as any).deletedSessions.has(sessionId)).toBe(false)
+      await expect(attemptStaleStart(sessionId)).rejects.toMatchObject({ code: 'WORKDIR_INVALID' })
 
       const detailRes = await fetch(`${baseUrl}/api/sessions/${sessionId}`)
       expect(detailRes.status).toBe(200)
     } finally {
-      sessionService.deleteSession = originalDeleteSession as typeof sessionService.deleteSession
+      failure.mockRestore()
       conversationService.unmarkSessionDeleted(sessionId)
     }
   })
@@ -5823,18 +6048,15 @@ describe('Sessions API', () => {
   })
 
   it('POST /api/sessions/batch-delete should report partial failures and roll back failed delete markers', async () => {
-    const successSessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
-    const failedSessionId = 'ffffffff-1111-2222-3333-ffffffffffff'
+    const successSessionId = crypto.randomUUID()
+    const failedSessionId = crypto.randomUUID()
     await writeSessionFile('-tmp-api-test', successSessionId, [makeSnapshotEntry()])
-    await writeSessionFile('-tmp-api-test', failedSessionId, [makeSnapshotEntry()])
-
-    const originalDeleteSession = sessionService.deleteSession.bind(sessionService)
-    sessionService.deleteSession = (async (targetSessionId: string) => {
-      if (targetSessionId === failedSessionId) {
-        throw new Error('simulated batch unlink failure')
-      }
-      return originalDeleteSession(targetSessionId)
-    }) as typeof sessionService.deleteSession
+    const file = await writeSessionFile('-tmp-api-test', failedSessionId, [makeSnapshotEntry()])
+    const unlink = fs.unlink
+    const failure = spyOn(fs, 'unlink').mockImplementation(async target => {
+      if (target === file) throw new Error('simulated batch unlink failure')
+      return unlink(target)
+    })
 
     try {
       const res = await fetch(`${baseUrl}/api/sessions/batch-delete`, {
@@ -5853,10 +6075,12 @@ describe('Sessions API', () => {
         }],
       })
       expect((conversationService as any).deletedSessions.has(failedSessionId)).toBe(false)
+      await expect(attemptStaleStart(failedSessionId)).rejects.toMatchObject({ code: 'WORKDIR_INVALID' })
+      await expect(attemptStaleStart(successSessionId)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
       expect((await fetch(`${baseUrl}/api/sessions/${successSessionId}`)).status).toBe(404)
       expect((await fetch(`${baseUrl}/api/sessions/${failedSessionId}`)).status).toBe(200)
     } finally {
-      sessionService.deleteSession = originalDeleteSession as typeof sessionService.deleteSession
+      failure.mockRestore()
       conversationService.unmarkSessionDeleted(successSessionId)
       conversationService.unmarkSessionDeleted(failedSessionId)
     }

@@ -238,9 +238,10 @@ function androidStage(repo: string, platform: Platform, tag: string, commit: str
     run_id: positiveId('GITHUB_RUN_ID'), run_attempt: positiveId('GITHUB_RUN_ATTEMPT'),
   }
   const frozen: Pick<Release, 'id' | 'tag_name' | 'draft' | 'prerelease'> & {
-    candidate_sha: string, candidate_version: string, previous_release_sha: string, run_id: number, assets: unknown[],
+    candidate_sha: string, candidate_version: string, candidate_draft_id: number, previous_release_sha: string, run_id: number, assets: unknown[],
   } = JSON.parse(process.env.PREVIOUS_RELEASE ?? 'null')
   if (!frozen || !Number.isSafeInteger(frozen.id) || frozen.id <= 0 || frozen.id === candidate.release_id
+    || frozen.candidate_draft_id !== candidate.release_id
     || frozen.candidate_sha !== commit || frozen.candidate_version !== tag.slice(1) || frozen.run_id !== candidate.run_id
     || frozen.draft !== false || frozen.prerelease !== false || typeof frozen.previous_release_sha !== 'string' || !sha.test(frozen.previous_release_sha)
     || !Array.isArray(frozen.assets) || frozen.assets.length !== 6) {

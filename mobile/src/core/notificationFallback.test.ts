@@ -51,6 +51,31 @@ test('the phone withdraws resolved decisions on restart and when a pending reque
   expect(dismissed).toEqual(['old', 'current', 'next'])
 })
 
+test('a replacement SDK instance supersedes the same tray ID even while continuously waiting', async () => {
+  const fallback = new NotificationFallback()
+  const dismissed: string[] = []
+  const tray: { identifier: string; content: { data: object } }[] = []
+  const native = {
+    ...delivery(),
+    presented: async () => tray,
+    dismiss: async (id: string) => { dismissed.push(id) },
+  }
+  const poll = (requestInstanceId: string, startedAt: number) => fallback.observe({
+    hostId: phoneId,
+    activity: [{ ...waiting().activity[0]!, requestInstanceId, startedAt }],
+  }, undefined, preferences, native)
+  await poll('first', 100)
+  tray.push({ identifier: 'old', content: { data: {
+    hostId: phoneId, sessionId: 'session', requestId: 'request-1', requestInstanceId: 'first', eventType: 'decision',
+  } } })
+  await poll('first', 200)
+  await poll('second', 200)
+  await poll('second', 300)
+  expect(dismissed).toEqual(['old'])
+  expect(native.scheduled.map(item => item.requestInstanceId)).toEqual(['first', 'second'])
+  expect(new Set(native.scheduled.map(item => item.key)).size).toBe(2)
+})
+
 test('leaving the phone while reading notifications preserves its pending decisions', async () => {
   const fallback = new NotificationFallback()
   const dismissed: string[] = []

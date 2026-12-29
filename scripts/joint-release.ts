@@ -5,7 +5,8 @@ import { lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod/v4'
 import {
-  desktopAssetNames, desktopReleaseReceipt, validateFrozenRelease, verifySmokeReports,
+  desktopAssetNames, desktopReleaseReceipt, releaseIdentity as identity, validateFrozenRelease,
+  verifyReceiptComparison, verifySmokeReports,
 } from '../desktop/scripts/verify-desktop-upgrade'
 import { isAndroidUpdate } from '../mobile/src/core/androidUpdateManifest'
 import { PRODUCT_IDENTITY } from '../src/utils/productIdentity.generated'
@@ -19,7 +20,6 @@ const desktopName = 'desktop-release-receipt.json'
 const positive = z.number().int().positive()
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/)
 const version = z.string().regex(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
-const identity = desktopReleaseReceipt.omit({ assets: true, metadata: true })
 const artifact = z.strictObject({ id: positive, attempt: positive, digest: z.string().regex(/^sha256:[a-f0-9]{64}$/) })
 const buildEvidence = identity.extend({
   version, fingerprint: sha256, previous: z.strictObject({
@@ -119,6 +119,27 @@ export function verifyJointReceipt(desktop: unknown, mobile: unknown, joint: unk
   return expected.assets
 }
 
+// A repair can replace public assets without changing the release ID or tag.
+function verifyPreviousAssets(directory: string, latest: unknown) {
+  const mobile = mobileReceipt.parse(readJson(join(directory, mobileName)))
+  const frozen = validateFrozenRelease(readJson(join(directory, 'evidence/previous.json')),
+    mobile.tag.slice(1), mobile.release_sha, mobile.run_id)
+  const previous = mobile.build.previous
+  assert.equal(previous.release_id, frozen.id)
+  assert.equal(previous.tag, frozen.tag_name)
+  const { assets } = z.object({
+    id: z.literal(frozen.id), tag_name: z.literal(frozen.tag_name), draft: z.literal(false), prerelease: z.literal(false),
+    assets: z.array(z.object({ name: z.string(), state: z.string(), digest: z.string().nullish() })),
+  }).parse(latest)
+  for (const installer of frozen.assets) {
+    assert.deepEqual(assets.filter(file => file.name === installer.name), [installer], 'Previous installer changed: ' + installer.name)
+  }
+  const prefixes = [PRODUCT_IDENTITY.mobileArtifactPrefix, ...PRODUCT_IDENTITY.legacyMobileArtifactPrefixes]
+  const apks = assets.filter(file => file.state === 'uploaded' && file.digest === 'sha256:' + previous.sha256
+    && file.name.endsWith('.apk') && prefixes.some(prefix => file.name.startsWith(prefix + '-' + previous.version + '-')))
+  assert.equal(apks.length, 1, 'Previous paired APK changed')
+}
+
 function verifyArchive(directory: string, repoUrl: string) {
   const evidence = join(directory, 'evidence')
   const desktop = desktopReleaseReceipt.strict().parse(readJson(join(directory, desktopName)))
@@ -130,11 +151,7 @@ function verifyArchive(directory: string, repoUrl: string) {
   assert.equal(previous.id, mobile.build.previous.release_id)
   assert.equal(previous.tag_name, mobile.build.previous.tag)
   assert.notEqual(previous.id, desktop.release_id)
-  z.strictObject({
-    coverage_base_sha: z.string().regex(/^[a-f0-9]{40}$/),
-    previous_release_sha: z.literal(previous.previous_release_sha),
-    candidate_sha: z.literal(desktop.release_sha),
-  }).parse(readJson(join(evidence, 'comparison.json')))
+  verifyReceiptComparison(evidence, desktop, previous)
   verifySmokeReports(evidence, desktop, appVersion, new Map(desktop.assets.map(item =>
     [item.name, item.digest.slice(7)])), previous.tag_name.slice(1), previous, true)
   return joint
@@ -145,6 +162,7 @@ async function main() {
   const env = process.env
   assert.ok(directory && env.GITHUB_REPOSITORY)
   const repoUrl = 'https://github.com/' + env.GITHUB_REPOSITORY
+  if (mode === '--previous') return verifyPreviousAssets(directory, await Bun.stdin.json())
   if (mode === '--verify') {
     console.log(JSON.stringify(verifyArchive(directory, repoUrl)))
     return

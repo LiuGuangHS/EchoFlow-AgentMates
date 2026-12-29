@@ -36,15 +36,18 @@ export class BackgroundDuty {
    * or not: the service drops a computer that answered 404, and the next
    * registration restores it. Unchanged hosts keep their connection.
    */
-  set(hostId: string, host: DutyHost | undefined) {
+  set(hostId: string, host: DutyHost | undefined): boolean {
     try {
-      if (host) this.native?.setHost(JSON.stringify(host))
-      else {
+      if (host) {
+        if (!this.native) return false
+        this.native.setHost(JSON.stringify(host))
+      } else {
         this.native?.removeHost(hostId)
         this.deferredRetirements.delete(hostId)
       }
+      return true
     } catch {
-      // The next registration reports this computer again.
+      return false
     }
   }
 

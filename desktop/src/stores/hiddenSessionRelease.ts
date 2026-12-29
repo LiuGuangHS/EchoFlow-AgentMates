@@ -2,6 +2,7 @@ import type { StoreApi } from 'zustand'
 import { connectionSignal } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { isSideChatSession } from '../lib/sideChatSessions'
 import { useTabStore, type Tab } from './tabStore'
 import { useTeamStore } from './teamStore'
@@ -38,7 +39,9 @@ function isShown(sessionId: string, scope: SessionDisplayScope): boolean {
 export function hasSessionDraft(sessionId: string, session: PerSessionState | undefined): boolean {
   const draft = session?.composerDraft
   return Boolean(
+    getPhoneWorkspace()?.hasSessionDraft(sessionId) ||
     draft?.input.trim() || draft?.attachments.length || draft?.mentions?.length ||
+    draft?.agentTeam || draft?.workspaceReferences?.length ||
     session?.composerPrefill || session?.queuedUserMessages?.length || session?.nativeDelivery?.draft ||
     session?.pendingRuntimeAttachment || session?.pendingRuntimeGuides?.length ||
     hasRepositoryLaunchChoice(session?.repositoryLaunchDraft) ||

@@ -10,28 +10,30 @@ import { Spinner } from '@/components/ui/Spinner'
 import { TaskList } from '../components/tasks/TaskList'
 import { TaskEmptyState } from '../components/tasks/TaskEmptyState'
 import { NewTaskModal } from '../components/tasks/NewTaskModal'
+import { useTaskTouchLayout } from '../components/tasks/useTaskTouchLayout'
 
 export function ScheduledTasks() {
   const { tasks, fetchTasks, loaded, isLoading, error } = useTaskStore()
   const { activeModal, openModal, closeModal } = useUIStore()
   const t = useTranslation()
   const createButton = useRef<HTMLButtonElement>(null)
+  const touch = useTaskTouchLayout()
 
   useEffect(() => {
     void fetchTasks()
   }, [fetchTasks])
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[var(--color-surface)]">
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--color-surface)]">
       <div className="mx-auto max-w-[960px] px-4 pb-16 pt-5 sm:px-10 sm:pt-9">
         {/* Page head: 22 semibold title, 13 tertiary description, the one
             primary action on the right — the same head every list page uses. */}
-        <header className="flex items-end gap-4">
-          <div className="min-w-0 flex-1">
+        <header className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 sm:flex sm:items-end sm:gap-4">
+          <div className="contents sm:block sm:min-w-0 sm:flex-1">
             <h1 className="text-[22px] font-semibold leading-[1.3] text-[var(--color-text-primary)]">
               {t('scheduledPage.title')}
             </h1>
-            <p className="mt-1.5 text-[13px] leading-[1.6] text-[var(--color-text-tertiary)]">
+            <p className="col-span-2 row-start-2 text-[13px] leading-[1.6] text-[var(--color-text-tertiary)] sm:mt-1.5">
               {(() => {
                 const parts = t('scheduledPage.subtitle').split('{code}')
                 return (
@@ -47,7 +49,9 @@ export function ScheduledTasks() {
             </p>
           </div>
           {/* The label carries its own "+", so no icon beside it. */}
-          <Button ref={createButton} size="base" className="shrink-0" onClick={() => openModal('new-task')}>{t('tasks.newTask')}</Button>
+          <Button ref={createButton} size="base" className={touch ? 'min-h-11 shrink-0' : 'shrink-0'} onClick={() => openModal('new-task')}>
+            {t('tasks.newTask')}
+          </Button>
         </header>
 
         {/* Desktop-online notice: a standing condition, not a fault, so it is
@@ -65,7 +69,7 @@ export function ScheduledTasks() {
               detail={error}
               onRetry={() => void fetchTasks()}
               retryLabel={t('common.retry')}
-              className="mb-4 [overflow-wrap:anywhere]"
+              className={touch ? 'mb-4 [overflow-wrap:anywhere] [&>button]:min-h-11' : 'mb-4 [overflow-wrap:anywhere]'}
             />
           )}
           {tasks.length > 0 ? (
@@ -75,7 +79,7 @@ export function ScheduledTasks() {
               <Spinner size={20} tone="brand" label={t('common.loading')} />
             </div>
           ) : !error && (
-            <TaskEmptyState onCreateTask={() => openModal('new-task')} />
+            <TaskEmptyState touch={touch} onCreateTask={() => openModal('new-task')} />
           )}
         </div>
       </div>

@@ -1132,6 +1132,7 @@ export async function* executeNonStreamingRequest(
       }
     },
     {
+      authorization,
       model: retryOptions.model,
       fallbackModel: retryOptions.fallbackModel,
       thinkingConfig: retryOptions.thinkingConfig,
@@ -2232,6 +2233,7 @@ async function* queryModel(
     agentId: identity.agentId,
   }
   const retryOptions = {
+    authorization,
     model: options.model,
     fallbackModel: options.fallbackModel,
     thinkingConfig,

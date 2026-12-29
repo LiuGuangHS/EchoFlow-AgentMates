@@ -78,19 +78,21 @@ export class NotificationFallback {
     )
     // Android leaves the notification in the tray after an action button.
     // Reconcile against the phone's current requests, including after restart.
-    const pending = localOnly ? new Map(activity
-      .filter(item => item.activityState === 'waiting')
-      .map(item => [item.id, item.requestId ?? ''])) : null
+    const matches = (id: string, requestId: unknown, instance: unknown) => {
+      const row = rows.get(id)
+      return row?.activityState === 'waiting' && (row.requestId ?? '') === (requestId ?? '') &&
+        row.requestInstanceId === instance
+    }
     const resolved = (item: MobileActivity) =>
-      item.activityState === 'waiting' && pending?.get(item.id) !== (item.requestId ?? '')
+      item.activityState === 'waiting' && !matches(item.id, item.requestId, item.requestInstanceId)
     const retryingDecision = events.some(event => event.kind === 'decision' && this.attempts.has(event.key))
-    if (pending && (!prior || prior.some(resolved) || retryingDecision)) {
+    if (localOnly && (!prior || prior.some(resolved) || retryingDecision)) {
       const presented = await delivery.presented().catch(() => [])
       if (epoch !== this.epoch) return
       for (const request of presented) {
         const data = notificationData(request)
         if (data?.hostId !== phoneId || data.eventType !== 'decision' || typeof data.sessionId !== 'string') continue
-        if (pending.get(data.sessionId) !== (data.requestId ?? '')) {
+        if (!matches(data.sessionId, data.requestId, data.requestInstanceId)) {
           await delivery.dismiss(request.identifier).catch(() => {})
           if (epoch !== this.epoch) return
         } else {

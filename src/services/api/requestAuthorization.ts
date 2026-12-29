@@ -1,10 +1,14 @@
 import { addAbortListener } from 'node:events'
+import type { captureOAuthRequest } from '../../utils/auth.js'
 
 // A logical request can recreate its SDK client for a retry or a buffered
 // fallback. Only its original adapter can advance the login after a refresh.
 export type RequestAuthorization = {
   provider?: 'deepseek' | 'grok' | 'openai' | 'default' | 'routed'
   generation?: string | null
+  // Carry the sender across stream restarts and buffered fallbacks without
+  // exposing its bearer in serializable request options.
+  previous?: () => { baseURL: string; oauth: ReturnType<typeof captureOAuthRequest> }
 }
 
 export function bindProvider(

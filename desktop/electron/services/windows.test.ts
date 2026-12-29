@@ -1,5 +1,4 @@
-'@vitest-environment node'
-
+// @vitest-environment node
 import { EventEmitter } from 'node:events'
 import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'

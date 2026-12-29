@@ -335,7 +335,7 @@ type ProviderCommit = {
 type ProviderIndexWrite = {
   index: ProvidersIndex
   commit: (options?: ProviderCommit) => Promise<void>
-  commitModel: CommitJsonUpdate
+  verifyIndex: () => Promise<void>
 }
 
 export class ProviderService {
@@ -410,17 +410,13 @@ export class ProviderService {
           published = true
           options.onCommitted?.()
         }
-        const commitModel: CommitJsonUpdate = async update => {
-          // An older client can switch providers without taking the index lease
-          // while the picker waits for settings or stages its replacement.
-          await replaceSnapshot(update, signal, async () => {
-            if (this.getIndexPath() !== filePath) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
-            await assertProviderSettingsReady(root)
-            await assertJsonFileUnchanged(filePath, snapshot.raw)
-          })
-          published = true
+        // An older client may switch providers while the picker waits for settings.
+        const verifyIndex = async () => {
+          if (this.getIndexPath() !== filePath) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
+          await assertProviderSettingsReady(root)
+          await assertJsonFileUnchanged(filePath, snapshot.raw)
         }
-        const result = await change({ index, commit, commitModel })
+        const result = await change({ index, commit, verifyIndex })
         if (published) completed = { result }
         return result
       }
@@ -512,11 +508,21 @@ export class ProviderService {
     settings: Record<string, unknown>,
     envPatch: Record<string, string>,
   ): Promise<void> {
-    await this.withProviderWrite(async ({ index, commitModel }) => {
-      if (index.activeId !== expectedId) throw ApiError.conflict('The active provider changed. Select the model again.')
-      if (expectedId) return this.updateManagedSettings(settings, envPatch, commitModel)
-      await this.settingsService.updateUserSettings(settings, commitModel)
-    })
+    let committed = false
+    try {
+      await this.withProviderWrite(async ({ index, verifyIndex }) => {
+        if (index.activeId !== expectedId) throw ApiError.conflict('The active provider changed. Select the model again.')
+        const publish: CommitJsonUpdate = async update => {
+          await replaceSnapshot(update, undefined, verifyIndex)
+          committed = true
+        }
+        if (expectedId) return this.updateManagedSettings(settings, envPatch, publish)
+        await this.settingsService.updateUserSettings(settings, publish)
+      })
+    } catch (error) {
+      if (!committed) throw error
+      console.warn('[provider] The model selection committed, but releasing a storage lease failed.')
+    }
   }
 
   // --- CRUD ---
@@ -640,7 +646,7 @@ export class ProviderService {
         authStrategy: 'auth_token',
         apiFormat,
         runtimeKind: 'anthropic_compatible',
-        models: { main, sonnet: main, opus: main, haiku: main },
+        models: normalizeModelMapping({ main, sonnet: main, opus: main, haiku: main }, existing?.models),
         credentialSource: { ...existing?.credentialSource, ...source },
       }
       await this.saveEchoFlowProvider(write, existing, provider, signal, change)
@@ -673,7 +679,7 @@ export class ProviderService {
         authStrategy: 'auth_token',
         apiFormat: 'openai_chat',
         runtimeKind: 'anthropic_compatible',
-        models: { main, sonnet: main, opus: main, haiku: main },
+        models: normalizeModelMapping({ main, sonnet: main, opus: main, haiku: main }, existing?.models),
         credentialSource: { ...existing?.credentialSource, ...source },
       }
       await this.saveEchoFlowProvider(write, existing, provider, signal, change)
@@ -960,10 +966,14 @@ export class ProviderService {
             : index.providers.find((p) => p.id === id)
       if (!provider) throw ApiError.notFound(`Provider not found: ${id}`)
 
+      const switching = index.activeId !== id
       index.activeId = id
-      const oauth = provider.runtimeKind === 'openai_oauth' ||
+      const officialAccount = provider.runtimeKind === 'openai_oauth' ||
         provider.runtimeKind === 'grok_oauth' || provider.runtimeKind === 'deepseek_oauth'
-      await commit({ provider: !oauth && provider.presetId === 'official' ? null : provider, selectMain: true })
+      await commit({
+        provider: !officialAccount && provider.presetId === 'official' ? null : provider,
+        selectMain: switching || officialAccount,
+      })
     }, signal)
   }
 

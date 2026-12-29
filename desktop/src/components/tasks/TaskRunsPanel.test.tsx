@@ -6,14 +6,22 @@ import '@testing-library/jest-dom'
 import { TaskRunsPanel } from './TaskRunsPanel'
 import { endConnection } from '@/api/connectionLifetime'
 import { tasksApi } from '@/api/tasks'
+import { TaskList } from './TaskList'
+import { isPhoneWorkspaceRoute } from '../../../../src/shared/phoneWorkspace'
+import * as phoneWorkspace from '@/lib/phoneWorkspace'
+import { useChatStore } from '@/stores/chatStore'
+import { SCHEDULED_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTaskStore } from '../../stores/taskStore'
 import type { TaskRun } from '../../types/task'
 
 afterEach(() => {
   cleanup()
-  vi.restoreAllMocks()
   vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  useChatStore.setState(useChatStore.getInitialState(), true)
+  useTabStore.setState(useTabStore.getInitialState(), true)
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useTaskStore.setState(useTaskStore.getInitialState(), true)
 })
@@ -406,6 +414,204 @@ describe('history response ownership', () => {
 })
 
 describe('TaskRunsPanel', () => {
+  const task = {
+    id: '18ac92fd', name: 'Daily summary', cron: '0 9 * * *', prompt: 'Summarize',
+    enabled: true, recurring: true, createdAt: 1,
+  }
+  const sessionId = 'af489fd0-735a-4022-a9ff-4f949bdba665'
+  const runRecord = {
+    id: '2fc38a09b46b480f8f51a856', taskId: task.id, taskName: task.name,
+    startedAt: '2026-05-08T12:05:37.000Z', prompt: task.prompt,
+  }
+
+  function openLogs(row = task) {
+    const connectToSession = vi.fn()
+    const runTask = vi.fn()
+    useSettingsStore.setState({ locale: 'en' })
+    useTaskStore.setState({ tasks: [row], runTask })
+    useChatStore.setState({ connectToSession })
+    useTabStore.setState({
+      saveTabs: vi.fn(),
+      tabs: [{ sessionId: SCHEDULED_TAB_ID, type: 'scheduled', title: 'Scheduled', status: 'idle' }],
+      activeTabId: SCHEDULED_TAB_ID,
+    })
+    render(<TaskList tasks={[row]} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Logs' }))
+    return { connectToSession, runTask }
+  }
+
+  it('links the phone log and summary controls to their content and returns focus on close', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    useTaskStore.setState({
+      fetchTaskRuns: async () => [{ ...runRecord, status: 'completed', output: 'Review output' }],
+    })
+    openLogs()
+    const trigger = screen.getByRole('button', { name: 'Logs' })
+    const logs = screen.getByRole('region', { name: 'Execution logs' })
+    expect(trigger).toHaveAttribute('aria-controls', logs.id)
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    const summary = await screen.findByRole('button', { name: 'Summary' })
+    fireEvent.click(summary)
+    const output = document.getElementById(summary.getAttribute('aria-controls')!)
+    expect(output).toHaveTextContent('Review output')
+    const close = screen.getByRole('button', { name: 'Close' })
+    expect(close).toHaveClass('h-11', 'w-11')
+    fireEvent.click(close)
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(logs).not.toBeInTheDocument()
+  })
+
+  it.each(['running', 'completed', 'failed', 'timeout'] as const)(
+    'opens the recorded %s session from Logs without loading output or rerunning the task', async status => {
+      const fetchTaskRunDetail = vi.fn()
+      useTaskStore.setState({
+        fetchTaskRuns: async () => [{ ...runRecord, sessionId, status, hasOutput: true }],
+        fetchTaskRunDetail,
+      })
+      const { connectToSession, runTask } = openLogs()
+      const view = await screen.findByRole('button', { name: 'View conversation' })
+      fireEvent.click(view)
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(useTabStore.getState().tabs).toHaveLength(2)
+      expect(useTabStore.getState().tabs[1]).toMatchObject({ type: 'session', sessionId, title: task.name })
+      expect(connectToSession).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(fetchTaskRunDetail).not.toHaveBeenCalled()
+      expect(runTask).not.toHaveBeenCalled()
+    },
+  )
+
+  it('opens a running session as soon as polling resolves its ID and reuses its tab', async () => {
+    vi.useFakeTimers()
+    const pending = { ...runRecord, status: 'running' as const }
+    useTaskStore.setState({
+      fetchTaskRuns: vi.fn().mockResolvedValueOnce([pending]).mockResolvedValue([{ ...pending, sessionId }]),
+    })
+    const { connectToSession, runTask } = openLogs()
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByText('Running')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'View conversation' })).toBeNull()
+    useTabStore.setState(state => ({
+      tabs: [...state.tabs, { type: 'session', sessionId, title: 'Existing conversation', status: 'running' }],
+    }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(connectToSession).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'View conversation' }))
+    expect(useTabStore.getState().activeTabId).toBe(sessionId)
+    expect(useTabStore.getState().tabs).toHaveLength(2)
+    expect(useTabStore.getState().tabs[1]).toMatchObject({ title: 'Existing conversation', status: 'running' })
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith(sessionId)
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it.each(['9bcd0330f82e', runRecord.id])('loads a sessionless phone summary by its original run ID %s', async id => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const phone = new phoneWorkspace.PhoneWorkspace({ postMessage: vi.fn() })
+    phone.connected = true
+    vi.spyOn(phoneWorkspace, 'getPhoneTransport').mockReturnValue(phone)
+    const summary = { id, taskId: task.id, status: 'completed', startedAt: runRecord.startedAt }
+    const request = vi.spyOn(phone, 'request')
+      .mockResolvedValueOnce(Response.json({ runs: [summary] }))
+      .mockResolvedValueOnce(Response.json({ run: { ...summary, output: 'Stored result', sessionId } }))
+    const { connectToSession, runTask } = openLogs()
+    await screen.findByText('Completed')
+    expect(screen.queryByRole('button', { name: 'View conversation' })).toBeNull()
+    expect(request).toHaveBeenCalledTimes(1)
+    const show = screen.getByRole('button', { name: 'Summary' })
+    expect(show).toHaveClass('min-h-11')
+    fireEvent.click(show)
+    expect(await screen.findByText('Stored result')).toBeVisible()
+    expect(request.mock.calls.map(([method, path]) => [method, path])).toEqual([
+      ['GET', `/api/scheduled-tasks/${task.id}/runs?limit=100&summaryOnly=true`],
+      ['GET', `/api/scheduled-tasks/runs/${id}`],
+    ])
+    for (const [method, path] of request.mock.calls) {
+      const route = path.split('?')[0]!
+      expect(isPhoneWorkspaceRoute(method, route, true)).toBe(true)
+      expect(isPhoneWorkspaceRoute(method, route, false)).toBe(true)
+    }
+    expect(connectToSession).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'View conversation' }))
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith(sessionId)
+    expect(useTabStore.getState().tabs[1]).toMatchObject({ sessionId, title: task.name })
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it('reconciles a phone one-shot while keeping its recorded session available without a rerun', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const phone = new phoneWorkspace.PhoneWorkspace({ postMessage: vi.fn() })
+    phone.connected = true
+    vi.spyOn(phoneWorkspace, 'getPhoneTransport').mockReturnValue(phone)
+    const once = { ...task, recurring: false }
+    const finished = { ...once, enabled: false, lastFiredAt: runRecord.startedAt }
+    const request = vi.spyOn(phone, 'request')
+      .mockResolvedValueOnce(Response.json({ runs: [{ ...runRecord, sessionId, status: 'completed' }] }))
+      .mockResolvedValueOnce(Response.json({ tasks: [finished] }))
+    const { connectToSession, runTask } = openLogs(once)
+    await waitFor(() => expect(useTaskStore.getState().tasks).toEqual([finished]))
+    expect(request.mock.calls.map(([method, path]) => [method, path])).toEqual([
+      ['GET', '/api/scheduled-tasks/' + task.id + '/runs?limit=100&summaryOnly=true'],
+      ['GET', '/api/scheduled-tasks'],
+    ])
+    fireEvent.click(screen.getByRole('button', { name: 'View conversation' }))
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith(sessionId)
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it.each([{ taskId: 'd37ec09f' }, { id: '9bcd0330f82e' }])(
+    'rejects a detail from a different task or run before exposing its conversation (%j)', async mismatch => {
+      const summary = { ...runRecord, status: 'completed' as const, hasOutput: true }
+      useTaskStore.setState({
+        fetchTaskRuns: async () => [summary],
+        fetchTaskRunDetail: async () => ({ ...summary, ...mismatch, sessionId, output: 'Other result' }),
+      })
+      openLogs()
+      fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+      expect(await screen.findByRole('button', { name: 'Retry' })).toBeEnabled()
+      expect(screen.queryByText('Other result')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'View conversation' })).toBeNull()
+    },
+  )
+
+  it('keeps a resolved session when a later summary omits it and clears the previous output', async () => {
+    const initial = { ...runRecord, status: 'completed' as const, hasOutput: true }
+    useSettingsStore.setState({ locale: 'en' })
+    useTaskStore.setState({
+      fetchTaskRuns: vi.fn().mockResolvedValueOnce([initial]).mockResolvedValue([{ ...initial, hasOutput: false }]),
+      fetchTaskRunDetail: async () => ({ ...initial, sessionId, output: 'Previous output' }),
+    })
+    const view = render(<TaskRunsPanel taskId={task.id} onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    expect(await screen.findByText('Previous output')).toBeVisible()
+    await act(async () => { view.rerender(<TaskRunsPanel taskId={task.id} refreshKey={1} onClose={vi.fn()} />) })
+    expect(screen.getByRole('button', { name: 'View conversation' })).toBeEnabled()
+    expect(screen.queryByText('Previous output')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Hide' }))
+    expect(screen.queryByRole('button', { name: 'Summary' })).toBeNull()
+  })
+
+  it('keeps the session and terminal status from a newer poll when a pending detail arrives', async () => {
+    const pending = { ...runRecord, status: 'running' as const, hasOutput: true }
+    let resolveDetail!: (value: TaskRun) => void
+    const detail = new Promise<TaskRun>(resolve => { resolveDetail = resolve })
+    useSettingsStore.setState({ locale: 'en' })
+    useTaskStore.setState({
+      fetchTaskRuns: vi.fn().mockResolvedValueOnce([pending]).mockResolvedValue([{ ...pending, sessionId, status: 'completed' }]),
+      fetchTaskRunDetail: () => detail,
+    })
+    const view = render(<TaskRunsPanel taskId={task.id} refreshKey={0} onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    view.rerender(<TaskRunsPanel taskId={task.id} refreshKey={1} onClose={vi.fn()} />)
+    await screen.findByText('Completed')
+    await act(async () => {
+      resolveDetail({ ...pending, output: 'Stored result' })
+      await detail
+    })
+    expect(screen.getByText('Completed')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'View conversation' })).toBeEnabled()
+    expect(screen.getByText('Stored result')).toBeVisible()
+  })
+
   it('renders scheduled task summaries as markdown', async () => {
     const run: TaskRun = {
       id: 'run-1',

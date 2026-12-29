@@ -1,5 +1,5 @@
 import { ApiError, type ApiClient } from './client'
-import { ApprovalHandoff, type ApprovalSubmission } from './approvalHandoff'
+import { ApprovalHandoff, approvalKey, selectToolApproval, type ApprovalSubmission } from './approvalHandoff'
 import { buildSocketOptions } from './connection'
 import { validateEncodedMessageSize } from './chatComposer'
 import { resumeAction } from './resume'
@@ -1481,13 +1481,15 @@ export class SessionTransport {
     const kind = message.type === 'permission_response' ? 'tool' : 'computer_use'
     const { requestId } = message
     if (!this.#approvals.releaseUndelivered(kind, requestId, cseq, cack)) return
-    // 只有队首工具卡持有组件内的已提交状态，其他请求不能覆盖它的重试信号。
-    if (kind !== 'tool' || this.state.permissions[0]?.requestId !== requestId) return
+    // 前面的卡片可能仍在等回执。只重置当前显示的同一条审批。
+    if (kind !== 'tool') return
+    const selected = selectToolApproval(this.#options.client.host.id, this.state)?.request
+    if (!selected || approvalKey(selected) !== approvalKey(message)) return
     this.#publish({
       ...this.state,
       error: {
         code: 'APPROVAL_NOT_DELIVERED', message: '电脑未收到这次审批，请重新选择。',
-        requestId, permissionType: kind, approvalOutcome: 'rejected',
+        requestId, requestInstanceId: selected.requestInstanceId, permissionType: kind, approvalOutcome: 'rejected',
       },
     })
   }

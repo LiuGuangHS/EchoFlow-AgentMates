@@ -428,8 +428,21 @@ test('SDK rechecks the desktop grant after rebuilding the client', async () => {
 
 const differentAccount = JSON.stringify({ oauthAccount: { ...account, accountUuid: 'account-b' } })
 
-test('CLI SDK stream cannot resend the message after another process changes the login', async () => {
+test.each(['401', '404', 'fallback', 'restart'])('CLI SDK stream cannot resend the message after another process changes the login (%s)', async phase => {
   const file = cacheDiskLogin()
+  if (phase === '404') onMessageRequest = () => new Response('unavailable', { status: 404 })
+  if (phase === 'restart' || phase === 'fallback') {
+    onMessageRequest = () => new Response('', { headers: { 'content-type': 'text/event-stream' } })
+  }
+  if (phase === 'restart') {
+    const flag = process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK
+    process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = '1'
+    restore.push(() => {
+      if (flag === undefined) delete process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK
+      else process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = flag
+    })
+  }
+  const handoff = phase === '401' ? 'api_error' : 'streaming_fallback'
   const events: string[] = []
   for await (const event of queryModelWithStreaming({
     messages: [createUserMessage({ content: 'only for account A' })],
@@ -445,7 +458,15 @@ test('CLI SDK stream cannot resend the message after another process changes the
       fetchOverride: (_, init) => fetch(`${apiBase}/v1/messages`, init),
     },
   })) {
-    if (event.type === 'system' && event.subtype === 'api_error') {
+    if (event.type === 'system' && event.subtype === handoff && !events.length) {
+      if (event.subtype === 'streaming_fallback') {
+        const cause: Record<string, typeof event.cause> = {
+          '404': '404_stream_creation',
+          fallback: 'stream_error',
+          restart: 'stream_retry',
+        }
+        expect(event.cause).toBe(cause[phase])
+      }
       events.push(event.subtype)
       const peer = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', `
         const { writeFileSync } = await import('node:fs')
@@ -461,7 +482,7 @@ test('CLI SDK stream cannot resend the message after another process changes the
     }
     if (event.type === 'assistant') events.push(event.isApiErrorMessage ? 'error' : 'answer')
   }
-  expect(events).toEqual(['api_error', 'error'])
+  expect(events).toEqual([handoff, 'error'])
   expect(sentAuthorizations).toEqual(['Bearer rejected'])
   expect(requests).toHaveLength(0)
   expect(await getClaudeAIOAuthTokensAsync()).toMatchObject({ accessToken: 'peer' })
@@ -1304,6 +1325,54 @@ test('a late roles request cannot attach the old organization to a new login', a
   }
   await fetchAndStoreUserRoles(grant.accessToken)
   expect(getGlobalConfig().oauthAccount).toEqual(next)
+})
+
+test.each(['account', 'organization', 'unprofiled'])('a late profile cannot replace a disk login before the watcher runs (%s)', async change => {
+  const file = cacheDiskLogin()
+  configStore.enableConfigs()
+  if (change === 'unprofiled') {
+    writeFileSync(file, '{}')
+    expect(configStore.refreshGlobalConfigFromDisk()).toBe(true)
+  }
+  const peer = JSON.stringify({
+    oauthAccount: change === 'unprofiled' ? undefined : {
+      ...account, accountUuid: change === 'account' ? 'account-b' : account.accountUuid,
+      organizationUuid: 'org-b',
+    },
+    claudeCodeFirstTokenDate: null, futureField: 'preserved',
+  })
+  const profile = onProfileRequest
+  let peerExit: number | undefined
+  onProfileRequest = () => {
+    const writer = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '-e', `
+      const { writeFileSync } = await import('node:fs')
+      const { file, config, grant } = await Bun.stdin.json()
+      if (grant) writeFileSync('.credentials.json', JSON.stringify({ claudeAiOauth: grant }))
+      writeFileSync(file, config)
+    `], {
+      cwd: configDir,
+      stdin: Buffer.from(JSON.stringify({
+        file, config: peer, grant: change === 'organization' ? undefined : peerGrant(),
+      })),
+      timeout: 5000,
+    })
+    peerExit = writer.exitCode
+    return profile()
+  }
+  const populated = await populateOAuthAccountInfoIfNeeded()
+  expect(peerExit).toBe(0)
+  expect(readFileSync(file, 'utf8')).toBe(peer)
+  expect(populated).toBe(false)
+})
+
+test('startup profile still fills a missing account for the original disk grant', async () => {
+  const file = cacheDiskLogin()
+  configStore.enableConfigs()
+  writeFileSync(file, JSON.stringify({ userID: 'fixture-user', futureField: 'preserved' }))
+  expect(configStore.refreshGlobalConfigFromDisk()).toBe(true)
+  expect(await populateOAuthAccountInfoIfNeeded()).toBe(true)
+  expect(getGlobalConfig().oauthAccount).toMatchObject({ ...account, organizationUuid: 'org-a' })
+  expect(readFileSync(file, 'utf8')).toContain('preserved')
 })
 
 test('a late profile lookup cannot restore a signed-out account', async () => {

@@ -369,7 +369,7 @@ function androidStageFixture() {
     ],
   }
   const frozen = {
-    ...release, previous_release_sha: commit, candidate_sha: head, candidate_version: '0.8.1', run_id: 73,
+    ...release, previous_release_sha: commit, candidate_sha: head, candidate_version: '0.8.1', candidate_draft_id: 32, run_id: 73,
     assets: ['win-x64.exe', 'win-arm64.exe', 'mac-x64.dmg', 'mac-arm64.dmg', 'linux-x86_64.AppImage', 'linux-arm64.AppImage']
       .map(name => ({ name: 'EchoFlow-AgentMates-0.8.0-' + name, state: 'uploaded', digest: 'sha256:' + hash(name) })),
   }
@@ -460,6 +460,13 @@ test('stage-android prepares exactly the paired APK, delivery and run receipt fr
     previous: { release_id: 31, tag: previous.tag, version: previous.version, versionCode: 3, certificateSha256: previous.certificateSha256, sha256: previous.sha256 },
   })
   expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
+})
+
+test('stage-android rejects a replaced frozen draft before consulting EAS', () => {
+  const { run } = androidStageFixture()
+  const result = run({ RELEASE_ID: '33' })
+  expect(result.calls).toEqual([])
+  expect(result.code).toBe(1)
 })
 
 test('stage-android requires an exclusive flag and trusted dispatch with matching commits, IDs and frozen run', () => {

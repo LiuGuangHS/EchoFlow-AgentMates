@@ -1,11 +1,13 @@
 import { expect, spyOn, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { useChatStore } from '../../desktop/src/stores/chatStore'
 import { useSessionCliRuntimeStore } from '../../desktop/src/stores/sessionCliRuntimeStore'
 import { useTeamPlanStore } from '../../desktop/src/stores/teamPlanStore'
 import { useTeamStore } from '../../desktop/src/stores/teamStore'
 import { notificationPermissionResponse } from '../../mobile/src/core/chatActions'
 import { SessionTransport, type SocketLike } from '../../mobile/src/core/sessionTransport'
-import { decisionResponse } from '../../mobile/src/ui/approvalData'
+import type { PermissionRequest } from '../../mobile/src/core/types'
+import { decisionResponse, type DecisionResponse } from '../../mobile/src/ui/approvalData'
 import { PLAN_REJECTION_MESSAGE } from '../../src/constants/messages'
 import { conversationService } from '../../src/server/services/conversationService'
 import { sessionService } from '../../src/server/services/sessionService'
@@ -108,6 +110,77 @@ const approvals = [
   },
 ]
 
+// Keep React and native view doubles out of the desktop store's process.
+// Use the actual phone controls and Approval's send callback to build the frame.
+function approvePlan(request: PermissionRequest, execution: (typeof approvals)[number]['execution']): DecisionResponse {
+  const script = `
+    import assert from 'node:assert/strict'
+    import { resolve } from 'node:path'
+    import { mock } from 'bun:test'
+    const ui = resolve('../../mobile/src/ui')
+    const states = []
+    let cursor = 0
+    mock.module(Bun.resolveSync('react', ui), () => ({
+      useState(initial) {
+        const index = cursor++
+        if (!(index in states)) states[index] = initial
+        return [states[index], value => { states[index] = value }]
+      },
+    }))
+    const controls = new Map()
+    const jsx = (type, props) => {
+      controls.set(type === 'Button' ? props.title : type, props)
+      return { type, props }
+    }
+    mock.module(Bun.resolveSync('react/jsx-runtime', ui), () => ({ jsx, jsxs: jsx }))
+    mock.module(Bun.resolveSync('react/jsx-dev-runtime', ui), () => ({ jsxDEV: jsx }))
+    const views = (...names) => Object.fromEntries(names.map(name => [name, name]))
+    mock.module('react-native', () => views('Pressable', 'ScrollView', 'View'))
+    mock.module(Bun.resolveSync('./kit', ui), () => ({
+      ...views('Button', 'Callout', 'Card', 'Icon', 'InlineError', 'Mono', 'PageSheet', 'Segmented', 'TextButton'),
+      useColors: () => ({}),
+    }))
+    mock.module(Bun.resolveSync('./decision/parts', ui), () => ({
+      ...views('DecisionHeader', 'DecisionSurface', 'NoteInput', 'SubmittedRow'), useBottomInset: () => 0,
+    }))
+    for (const name of ['Text', 'KeyboardViewport', 'EffortControl', 'decision/QuestionDecision', 'decision/ToolDecision', 'decision/PlanDocument']) {
+      mock.module(Bun.resolveSync('./' + name, ui), () => views(name.split('/').at(-1)))
+    }
+    mock.module(Bun.resolveSync('./RuntimePicker', ui), () => views('RuntimeSheet'))
+    const { Approval } = require('../../mobile/src/ui/Approval')
+    const sent = []
+    function render() {
+      cursor = 0
+      controls.clear()
+      const page = Approval({
+        request: ${JSON.stringify(request)}, ready: true, client: {},
+        send: frame => { sent.push(frame); return true },
+      })
+      page.type(page.props)
+    }
+    render()
+    const mode = controls.get('Segmented')
+    assert.equal(mode.value, 'acceptEdits')
+    mode.onChange(mode.options.find(option => option.value === 'default').value)
+    const execution = ${JSON.stringify(execution)}
+    if (execution) {
+      controls.get('Pressable').onPress()
+      render()
+      assert.equal(controls.get('RuntimeSheet').visible, true)
+      controls.get('RuntimeSheet').onApply(execution)
+    }
+    render()
+    const approve = controls.get('批准并执行')
+    assert.equal(approve.disabled, false)
+    approve.onPress()
+    assert.equal(sent.length, 1)
+    console.log(JSON.stringify(sent[0]))
+  `
+  return JSON.parse(execFileSync(process.execPath, ['--no-env-file', '--no-install', '-e', script], {
+    cwd: import.meta.dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
+  }))
+}
+
 for (const { toolName, input, execution, planUpdates } of approvals) {
   const approvingPlan = toolName === 'ExitPlanMode'
   // Without an override the server sends the approval directly, outside the runtime transition.
@@ -161,7 +234,10 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
       const plan = spyOn(useTeamPlanStore.getState(), 'refresh').mockResolvedValue()
       const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected HTTP request'))
       try {
-        sessions.set(sessionId, { pendingPermissionRequests: pending, sdkSocket, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' } })
+        sessions.set(sessionId, {
+          pendingPermissionRequests: pending, sdkSocket, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+          permissionMode: approvingPlan ? 'plan' : 'default',
+        })
         globalThis.WebSocket = Socket as unknown as typeof WebSocket
         connect()
         phone.start()
@@ -170,11 +246,10 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         expect(card()).toMatchObject({ requestId, toolName, input })
         expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input }])
         const request = phone.state.permissions[0]!
-        const answer = decisionResponse({
+        const answer = approvingPlan ? approvePlan(request, execution) : decisionResponse({
           requestId: request.requestId, toolName: request.toolName,
           input: request.input as Record<string, unknown>, allowed: true,
           answers: question ? { 'Which?': 'blue' } : undefined,
-          plan: approvingPlan ? { mode: 'default', runtime: execution } : undefined,
         })
         if (approvingPlan) {
           expect(answer).toEqual({
@@ -189,6 +264,10 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         await Socket.flush()
         const retryable = outcome === 'dropped'
         expect(card()).toMatchObject({ requestId, submitting: !retryable })
+        expect(phone.state.error).toMatchObject({
+          requestId, permissionType: 'tool', approvalOutcome: retryable ? 'rejected' : 'uncertain',
+        })
+        if (!retryable) expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         expect(decisions).toEqual(['phone'])
         if (approvingPlan) {
           if (execution) expect(launch).toHaveBeenCalledWith(sessionId)

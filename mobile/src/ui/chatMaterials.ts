@@ -1,7 +1,7 @@
 import { Platform } from 'react-native'
 import * as ImagePicker from 'expo-image-picker'
 import * as DocumentPicker from 'expo-document-picker'
-import { File } from 'expo-file-system'
+import { File, Paths } from 'expo-file-system'
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator'
 import {
   FILE_MAX_BYTES,
@@ -13,8 +13,10 @@ import {
 import { PRODUCT_NAME } from '../config/productIdentity.generated'
 
 export async function pickChatMaterial(
-  kind: 'camera' | 'photos' | 'file'
+  kind: 'camera' | 'photos' | 'file',
+  signal?: AbortSignal,
 ): Promise<ComposerAttachment[]> {
+  if (signal?.aborted) return []
   if (kind === 'file') {
     const result = await DocumentPicker.getDocumentAsync({
       copyToCacheDirectory: true,
@@ -44,10 +46,14 @@ export async function pickChatMaterial(
   }
   if (kind === 'camera' && Platform.OS !== 'web') {
     const permission = await ImagePicker.requestCameraPermissionsAsync()
-    if (!permission.granted)
-      throw new Error(
+    if (signal?.aborted) return []
+    if (!permission.granted) {
+      const error = new Error(
         `相机权限未开启。可以选择相册，或到系统设置允许 ${PRODUCT_NAME} 使用相机。`
       )
+      error.name = 'NotAllowedError'
+      throw error
+    }
   }
   const result =
     kind === 'camera'
@@ -64,33 +70,41 @@ export async function pickChatMaterial(
           quality: 1,
           exif: false,
         })
-  if (result.canceled) return []
-  return Promise.all(
-    result.assets.map(async (asset) => {
-      const context = ImageManipulator.manipulate(asset.uri)
-      if (Math.max(asset.width, asset.height) > IMAGE_MAX_EDGE)
-        context.resize(
-          asset.width >= asset.height
-            ? { width: IMAGE_MAX_EDGE }
-            : { height: IMAGE_MAX_EDGE }
-        )
-      const rendered = await context.renderAsync()
-      try {
-        const result = await rendered.saveAsync({
-          format: SaveFormat.JPEG,
-          compress: 0.72,
-          base64: true,
-        })
-        return attachmentFromBase64({
-          name: `${(asset.fileName ?? '照片').replace(/\.[^.]+$/, '')}.jpg`,
-          mimeType: 'image/jpeg',
-          base64: result.base64 ?? '',
-          uri: result.uri,
-        })
-      } finally {
-        rendered.release()
-        context.release()
-      }
+  if (result.canceled || signal?.aborted) return []
+  // Decode one full-resolution original at a time on the phone.
+  const images: ComposerAttachment[] = []
+  for (const asset of result.assets) {
+    images.push(await preparePhoto(asset))
+    if (signal?.aborted) return []
+  }
+  return images
+}
+
+async function preparePhoto(asset: ImagePicker.ImagePickerAsset) {
+  const context = ImageManipulator.manipulate(asset.uri)
+  let rendered: Awaited<ReturnType<typeof context.renderAsync>> | undefined
+  let temporary: string | undefined
+  try {
+    if (Math.max(asset.width, asset.height) > IMAGE_MAX_EDGE) {
+      context.resize(asset.width >= asset.height ? { width: IMAGE_MAX_EDGE } : { height: IMAGE_MAX_EDGE })
+    }
+    rendered = await context.renderAsync()
+    const result = await rendered.saveAsync({ format: SaveFormat.JPEG, compress: 0.72, base64: true })
+    if (Platform.OS === 'android' && result.uri !== asset.uri &&
+        result.uri.startsWith(Paths.cache.uri.replace(/\/?$/, '/') + 'ImageManipulator/')) {
+      temporary = result.uri
+    }
+    return attachmentFromBase64({
+      name: `${(asset.fileName ?? '照片').replace(/\.[^.]+$/, '')}.jpg`,
+      mimeType: 'image/jpeg',
+      base64: result.base64 ?? '',
+      uri: temporary ? undefined : result.uri,
     })
-  )
+  } finally {
+    rendered?.release()
+    context.release()
+    if (temporary) {
+      try { new File(temporary).delete() } catch { /* Android may already have reclaimed the cache file. */ }
+    }
+  }
 }

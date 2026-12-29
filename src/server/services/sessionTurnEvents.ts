@@ -92,19 +92,22 @@ export function observeSessionTurns(listener: (event: SessionTurnEvent) => void)
   return () => { events.off('event', listener) }
 }
 
-export type SessionTurnAdmissionLease = { release(): Promise<void> }
-type AdmissionGuard = (sessionId: string, canAdmit: () => boolean) => Promise<SessionTurnAdmissionLease>
+type Reservation = { release(): Promise<void> }
+export type SessionTurnAdmissionLease = Reservation & { isCurrent?(): boolean }
+type AdmissionGuard = (sessionId: string, canAdmit: () => boolean) => Promise<Reservation>
 type CapacityProbe = (sessionId: string) => Promise<boolean>
-let admissionGuard: { reserve: AdmissionGuard; hasCapacity?: CapacityProbe } | undefined
+// Even an unconfigured interval needs an identity. A host can start and stop
+// while a previously unguarded turn is still preparing its input.
+let admissionGuard: { reserve?: AdmissionGuard; hasCapacity?: CapacityProbe } = {}
 
 export function registerSessionTurnAdmissionGuard(reserve: AdmissionGuard, hasCapacity?: CapacityProbe): () => void {
   const guard = { reserve, hasCapacity }
   admissionGuard = guard
-  return () => { if (admissionGuard === guard) admissionGuard = undefined }
+  return () => { if (admissionGuard === guard) admissionGuard = {} }
 }
 
 export async function hasSessionWorkerCapacity(sessionId: string): Promise<boolean> {
-  return admissionGuard?.hasCapacity?.(sessionId) ?? true
+  return admissionGuard.hasCapacity?.(sessionId) ?? true
 }
 
 export async function admitSessionUserTurn(
@@ -114,18 +117,25 @@ export async function admitSessionUserTurn(
 ): Promise<SessionTurnAdmissionLease> {
   migrationMaintenance.assertAvailable()
   const guard = admissionGuard
-  if (!guard) return { release: async () => {} }
+  const isCurrent = () => guard === admissionGuard
+  const canReserve = () => isCurrent() && !scheduledSignal?.aborted && canAdmit()
+  if (!guard.reserve) return { release: async () => {}, isCurrent }
   for (;;) {
     scheduledSignal?.throwIfAborted()
+    let lease: Reservation
     try {
-      return await guard.reserve(sessionId, canAdmit)
+      lease = await guard.reserve(sessionId, canReserve)
     } catch (error) {
       // A sibling can claim the last slot after the scheduler's preflight.
       // Only this explicit pre-write refusal can wait under the same occurrence.
       if (!scheduledSignal || !(error instanceof ApiError) || error.code !== 'SESSION_WORKER_CAPACITY') throw error
       await delay(250, undefined, { signal: scheduledSignal })
       migrationMaintenance.assertAvailable()
-      if (guard !== admissionGuard || !canAdmit()) throw error
+      if (!canReserve()) throw error
+      continue
     }
+    if (canReserve()) return { release: () => lease.release(), isCurrent }
+    await lease.release()
+    throw new ApiError(409, 'Session admission changed before delivery. Retry the turn.', 'SESSION_ADMISSION_CHANGED')
   }
 }

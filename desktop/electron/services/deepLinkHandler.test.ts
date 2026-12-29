@@ -1,6 +1,11 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { ScriptTarget, transpile } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import { encodeConfigPayload } from '../../src/lib/configShare'
 import type { ShareableConfig } from '../../src/types/configShare'
+import { ELECTRON_IPC_CHANNELS } from '../ipc/channels'
 import { DeepLinkHandler, extractDeepLinkFromArgs } from './deepLinkHandler'
 
 const config: ShareableConfig = {
@@ -78,6 +83,80 @@ describe('deep link handler', () => {
 
     handler.ack()
     expect(handler.take()).toBeNull()
+  })
+
+  it('does not let an old acknowledgement consume an unread replacement', () => {
+    const handler = new DeepLinkHandler(vi.fn())
+    const url = 'echoflowcode://config/import?v=1&data=' + encodeConfigPayload(config)
+    handler.handle(url)
+    expect(handler.take()).toEqual({ config })
+    handler.handle(url)
+    handler.ack()
+    expect(handler.take()).toEqual({ config })
+    handler.ack()
+    expect(handler.take()).toBeNull()
+  })
+
+  it('binds each config import to its receipt across remounts, invalid links and identical arrivals', () => {
+    const handler = new DeepLinkHandler(vi.fn())
+    const url = 'echoflowcode://config/import?v=1&data=' + encodeConfigPayload(config)
+    handler.handle(url)
+    const first = handler.takeWithReceipt()!
+    expect(first).toEqual({ config, receipt: expect.any(Number) })
+    expect(handler.takeWithReceipt()).toEqual(first)
+    handler.handle('echoflowcode://unknown')
+    handler.ack(first.receipt)
+    const invalid = handler.takeWithReceipt()!
+    expect(invalid).toEqual({ invalid: true, receipt: expect.any(Number) })
+    expect(invalid.receipt).not.toBe(first.receipt)
+    handler.handle(url)
+    const latest = handler.takeWithReceipt()!
+    expect(latest.receipt).not.toBe(first.receipt)
+    handler.ack(first.receipt)
+    handler.ack(invalid.receipt)
+    expect(handler.take()).toEqual({ config })
+    handler.ack()
+    expect(handler.takeWithReceipt()).toEqual(latest)
+    handler.ack(latest.receipt)
+    handler.ack(latest.receipt)
+    expect(handler.takeWithReceipt()).toBeNull()
+  })
+
+  it('only serves config import reads and acknowledgements from the live main frame', () => {
+    const main = readFileSync(resolve(__dirname, '../main.ts'), 'utf8')
+    const start = main.indexOf('const canReceiveConfigImport =')
+    const source = main.slice(start, main.indexOf('ipcMain.on(', start))
+    const handlers = new Map<string, (event: unknown, payload?: unknown) => unknown>()
+    const sender = { mainFrame: {} }
+    const event = { sender, senderFrame: sender.mainFrame }
+    const deepLinkHandler = new DeepLinkHandler(vi.fn())
+    const context = {
+      mainWindow: { webContents: sender, isDestroyed: () => false }, isQuitting: false,
+      deepLinkHandler, ELECTRON_IPC_CHANNELS, registerHandler: handlers.set.bind(handlers),
+    }
+    runInNewContext(transpile(source, { target: ScriptTarget.ES2022 }), context)
+    const take = handlers.get(ELECTRON_IPC_CHANNELS.configImportTake)!
+    const ack = handlers.get(ELECTRON_IPC_CHANNELS.configImportAck)!
+    const url = 'echoflowcode://config/import?v=1&data=' + encodeConfigPayload(config)
+    deepLinkHandler.handle(url)
+    const first = take(event, 'withReceipt') as { receipt: number }
+    deepLinkHandler.handle(url)
+    const latest = take(event, 'withReceipt') as { receipt: number }
+    ack(event, first.receipt)
+    expect(take(event)).toEqual({ config })
+    const foreign = { mainFrame: {} }
+    for (const denied of [{ sender: foreign, senderFrame: foreign.mainFrame }, { sender, senderFrame: {} }]) {
+      expect(take(denied, 'withReceipt')).toBeNull()
+      expect(take(denied)).toBeNull()
+      ack(denied, latest.receipt)
+    }
+    context.isQuitting = true
+    expect(take(event)).toBeNull()
+    ack(event, latest.receipt)
+    context.isQuitting = false
+    expect(take(event, 'withReceipt')).toEqual(latest)
+    ack(event, latest.receipt)
+    expect(take(event)).toBeNull()
   })
 
   it('replaces malformed links with a safe invalid-link result', () => {

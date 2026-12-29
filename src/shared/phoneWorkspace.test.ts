@@ -48,6 +48,20 @@ test('the phone routes include current session, team and schedule operations wit
   }
 })
 
+test('scheduled run details handle the original 12-digit IDs and current 24-digit receipts on both devices', () => {
+  for (const local of [true, false]) {
+    for (const id of ['a23def456789', 'ab0123456789ab0123456789']) {
+      const path = '/api/scheduled-tasks/runs/' + id
+      expect(isPhoneWorkspaceRoute('GET', path, local)).toBe(true)
+      expect(isPhoneWorkspaceRoute('DELETE', path, local)).toBe(false)
+      expect(isPhoneWorkspaceRoute('POST', path, local)).toBe(false)
+    }
+    for (const wrong of ['a'.repeat(11), 'a'.repeat(13), 'a'.repeat(23), 'a'.repeat(25), 'z'.repeat(12)]) {
+      expect(isPhoneWorkspaceRoute('GET', '/api/scheduled-tasks/runs/' + wrong, local)).toBe(false)
+    }
+  }
+})
+
 test('the phone service exposes usage reads and project memory only through its existing endpoints', () => {
   for (const path of ['/api/activity-stats', '/api/activity-stats/7d', '/api/activity-stats/30d',
     '/api/activity-stats/rolling', '/api/memory/projects', '/api/memory/files', '/api/memory/file']) {
@@ -57,6 +71,14 @@ test('the phone service exposes usage reads and project memory only through its 
   }
   expect(isPhoneWorkspaceRoute('GET', '/api/activity-stats/other')).toBe(false)
   expect(isPhoneWorkspaceRoute('GET', '/api/memory/file/other')).toBe(false)
+})
+
+test('browser streaming, replays and control stay outside the generic WebView routes', () => {
+  for (const local of [true, false]) {
+    for (const method of ['GET', 'POST']) {
+      expect(isPhoneWorkspaceRoute(method, session + '/workspace/browser', local)).toBe(false)
+    }
+  }
 })
 
 test('native status, SDK, provider proxy, unrestricted filesystem and desktop operations stay outside the renderer', () => {

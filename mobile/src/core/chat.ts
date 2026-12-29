@@ -157,6 +157,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
     case 'permission_request':
       valid =
         requestId(v.requestId) &&
+        (v.requestInstanceId === undefined || requestId(v.requestInstanceId)) &&
         string(v.toolName) &&
         (v.submitting === undefined || typeof v.submitting === 'boolean') &&
         (v.autoAnswerDeadline === undefined ||
@@ -169,6 +170,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
       break
     case 'permission_resolved':
       valid = requestId(v.requestId) && permissionType(v.permissionType) &&
+        (v.requestInstanceId === undefined || requestId(v.requestInstanceId)) &&
         (v.allowed === undefined || typeof v.allowed === 'boolean')
       break
     case 'permission_requests_snapshot':
@@ -211,6 +213,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
       valid = string(v.message) && string(v.code) &&
         (v.guideId === undefined || requestId(v.guideId)) &&
         (v.requestId === undefined || (requestId(v.requestId) && permissionType(v.permissionType))) &&
+        (v.requestInstanceId === undefined || requestId(v.requestInstanceId)) &&
         (v.approvalOutcome === undefined ||
           (v.requestId !== undefined && (v.approvalOutcome === 'rejected' || v.approvalOutcome === 'uncertain')))
       break
@@ -1039,9 +1042,12 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
     }
     case 'permission_request': {
       // A later card refresh is not a rejection of the outstanding decision.
-      const waiting = state.permissions.some(item => item.requestId === event.requestId && item.submitting)
+      const waiting = state.permissions.some(item => item.requestId === event.requestId &&
+        item.requestInstanceId === event.requestInstanceId && item.submitting)
       return {
         ...state,
+        error: state.error?.permissionType === 'tool' && state.error.requestId === event.requestId &&
+          state.error.requestInstanceId !== event.requestInstanceId ? undefined : state.error,
         permissions: upsertRequest(state.permissions, waiting ? { ...event, submitting: true } : event),
         status: 'permission_pending',
         turnActive: true,
@@ -1249,6 +1255,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             code: event.code,
             retryable: event.retryable,
             requestId: event.requestId,
+            requestInstanceId: event.requestInstanceId,
             permissionType: event.permissionType,
             approvalOutcome: event.approvalOutcome,
           },

@@ -132,9 +132,9 @@ type CleanupSpawn = (
   options: childProcess.SpawnSyncOptionsWithStringEncoding,
 ) => childProcess.SpawnSyncReturns<string>
 
-describe('Swift sandbox disk image lifecycle', () => {
+describe('Swift sandbox disk image lifecycle with non-seekable plist input', () => {
   test.skipIf(process.platform === 'win32').each([
-    'success', 'piped-plist', 'failed-swift', 'busy', 'info-failure', 'invalid-plist', 'still-mounted',
+    'success', 'failed-swift', 'busy', 'info-failure', 'invalid-plist', 'still-mounted',
     'outside', 'sibling', 'mixed', 'symlink-escape', 'invalid-device', 'replacement',
     'replacement-directory', 'replacement-during-retry', 'other-error', 'cleanup-failure', 'parser-failure', 'invalid-json',
     'changed-after-first-detach', 'changed-during-recheck', 'reassigned-device', 'two-images', 'entity-data', 'replacement-after-info',
@@ -201,7 +201,7 @@ describe('Swift sandbox disk image lifecycle', () => {
       if (scenario === 'changed-after-first-detach') replaceSandbox()
       return scenario === 'busy' ? result('', 1, 'fixture resource busy') : result()
     })
-    const exit = ['success', 'piped-plist', 'busy'].includes(scenario) ? 0 : 7
+    const exit = scenario === 'success' || scenario === 'busy' ? 0 : 7
     try {
       expect(await runSwiftChecks({ platform: 'darwin', run: async (_command, options) => {
         if (home) return exit
@@ -247,16 +247,18 @@ describe('Swift sandbox disk image lifecycle', () => {
       } })).toBe(exit)
       expect(existsSync(join(outside, 'keep'))).toBe(true)
       const detaches = commands.filter(command => command[1] === 'detach')
-      const cleaned = ['success', 'piped-plist', 'failed-swift', 'two-images', 'entity-data'].includes(scenario)
-      const shouldDetach = cleaned || ['busy', 'still-mounted', 'cleanup-failure', 'changed-after-first-detach', 'changed-during-recheck', 'reassigned-device', 'replacement-after-info'].includes(scenario)
-      const expectedDevices = shouldDetach ? ['/dev/disk9s1'] : []
-      if (scenario === 'two-images') expectedDevices.push('/dev/disk10s1')
-      expect(detaches, warn.mock.calls.flat().join(' ')).toEqual(expectedDevices.map(device => ['/usr/bin/hdiutil', 'detach', device]))
+      const cleaned = ['success', 'failed-swift', 'two-images', 'entity-data'].includes(scenario)
+      const shouldDetach = cleaned || [
+        'busy', 'still-mounted', 'cleanup-failure', 'changed-after-first-detach', 'changed-during-recheck', 'reassigned-device', 'replacement-after-info',
+      ].includes(scenario)
+      const devices = shouldDetach ? ['/dev/disk9s1'] : []
+      if (scenario === 'two-images') devices.push('/dev/disk10s1')
+      expect(detaches, warn.mock.calls.flat().join(' ')).toEqual(devices.map(device => ['/usr/bin/hdiutil', 'detach', device]))
       expect(commands.some(command => command[0] === '/bin/rm')).toBe(false)
       if (cleaned) {
         expect(existsSync(home)).toBe(false)
         expect(warn).not.toHaveBeenCalled()
-        expect(log.mock.calls.flat().join(' ')).toContain(`detached ${expectedDevices.length} sandbox disk image(s)`)
+        expect(log.mock.calls.flat().join(' ')).toContain(`detached ${devices.length} sandbox disk image(s)`)
       } else {
         expect(existsSync(home)).toBe(true)
         expect(warn).toHaveBeenCalledTimes(1)
@@ -265,6 +267,7 @@ describe('Swift sandbox disk image lifecycle', () => {
       if (['replacement', 'replacement-directory', 'replacement-during-retry', 'other-error'].includes(scenario)) expect(commands).toEqual([])
       if (scenario === 'busy') expect(warn.mock.calls.flat().join(' ')).toContain('fixture resource busy')
       if (scenario === 'mixed') expect(warn.mock.calls.flat().join(' ')).toContain('mount outside sandbox')
+      if (scenario === 'reassigned-device') expect(warn.mock.calls.flat().join(' ')).toContain('ownership changed')
       if (scenario === 'symlink-escape') expect(warn.mock.calls.flat().join(' ')).toContain('resolves outside sandbox')
       if (scenario.startsWith('changed-') || scenario.startsWith('replacement')) {
         expect(warn.mock.calls.flat().join(' ')).toContain('identity changed')

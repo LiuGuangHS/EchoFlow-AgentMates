@@ -523,6 +523,79 @@ describe('marketStore ClawHub owner pinning', () => {
     expect(useMarketStore.getState().detailCache.has(marketSkillKey(alice.id, 'alice'))).toBe(false)
   })
 
+  it('rechecks an installable cache entry when the same release is now listed as installed', async () => {
+    const cached = { ...fromBob, version: '1.0' }
+    const installed = {
+      ...cached, installState: 'installed' as const,
+      installedInfo: { dirName: 'pdf', owner: 'bob', uninstallToken: 'b'.repeat(64) },
+    }
+    const refresh = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.detail.mockReturnValueOnce(refresh.promise)
+    mockedApi.list.mockResolvedValueOnce(listResponse([installed]))
+    const store = useMarketStore.getState()
+    const read = store.openDetail(cached.id, 'bob')
+    await store.fetchList()
+    refresh.resolve({ skill: cached, sourceStatus: { status: 'ok' } })
+    await read
+    store.backToList()
+
+    mockedApi.detail.mockResolvedValueOnce({ skill: installed, sourceStatus: { status: 'ok' } })
+    await store.openDetail(cached.id, 'bob')
+    expect(mockedApi.detail).toHaveBeenCalledTimes(2)
+    expect(useMarketStore.getState().detail).toBe(installed)
+  })
+
+  it.each(['success', 'failure'])('does not let a late detail refresh undo an offline uninstall (%s)', async outcome => {
+    const confirmation = { owner: 'bob', uninstallToken: 'b'.repeat(64) }
+    const stale = { ...fromBob, installState: 'installed' as const, installedInfo: { dirName: 'pdf', ...confirmation } }
+    const key = marketSkillKey(stale.id, 'bob')
+    useMarketStore.setState({
+      selectedId: stale.id, selectedOwner: 'bob', detail: stale, items: [stale], detailCache: new Map([[key, stale]]),
+    })
+    const refresh = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.detail.mockReturnValueOnce(refresh.promise)
+    mockedApi.uninstall.mockResolvedValueOnce({ ok: true, removedPath: '/skills/pdf', skill: null })
+    const store = useMarketStore.getState()
+    const read = store.refreshDetail(stale.id)
+    expect(await store.uninstall(stale.id, confirmation)).toBe(true)
+    if (outcome === 'success') refresh.resolve({ skill: stale, sourceStatus: { status: 'ok' } })
+    else refresh.reject(new Error('old connection'))
+    await read
+
+    const state = useMarketStore.getState()
+    expect(state.detail?.installState).toBe('installable')
+    expect(state.detail?.installedInfo).toBeUndefined()
+    expect(state.items[0]?.installState).toBe('installable')
+    expect(state.detailCache.has(key)).toBe(false)
+    expect(state.detailError).toBeNull()
+    expect(state.isDetailLoading).toBe(false)
+
+    mockedApi.detail.mockResolvedValueOnce({ skill: fromBob, sourceStatus: { status: 'ok' } })
+    await store.refreshDetail(stale.id)
+    expect(useMarketStore.getState().detailCache.get(key)).toBe(fromBob)
+  })
+
+  it('keeps the new installation proof when a pre-install detail refresh finishes last', async () => {
+    const detail = { ...fromBob, securityStatus: 'benign' as const }
+    const installedInfo = { owner: 'bob', dirName: 'pdf', uninstallToken: 'b'.repeat(64) }
+    const key = marketSkillKey(detail.id, 'bob')
+    useMarketStore.setState({
+      selectedId: detail.id, selectedOwner: 'bob', detail, items: [detail], detailCache: new Map([[key, detail]]),
+    })
+    const refresh = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.detail.mockReturnValueOnce(refresh.promise)
+    mockedApi.install.mockResolvedValueOnce({
+      ok: true, installedPath: '/skills/pdf', skill: { ...detail, installState: 'installed', installedInfo },
+    })
+    const store = useMarketStore.getState()
+    const read = store.refreshDetail(detail.id)
+    expect(await store.install(detail.id, 'bob')).toBe(true)
+    refresh.resolve({ skill: detail, sourceStatus: { status: 'ok' } })
+    await read
+    expect(useMarketStore.getState().detail).toMatchObject({ installState: 'installed', installedInfo })
+    expect(useMarketStore.getState().detailCache.get(key)?.installedInfo).toEqual(installedInfo)
+  })
+
   it('sends no owner for SkillHub, whose ids are unique', async () => {
     const skillhub = makeDetail({ id: 'skillhub:pdf', slug: 'pdf', source: 'skillhub', author: { handle: 'carol' } })
     mockedApi.detail.mockResolvedValue({ skill: skillhub, sourceStatus: { status: 'ok' } })

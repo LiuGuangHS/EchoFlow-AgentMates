@@ -10,6 +10,7 @@ import * as path from 'node:path'
 import { getEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot.js'
 import { relocateManagedStoragePath, resolveManagedStoragePath } from '../../src/utils/managedStoragePath.js'
 import { expandHomePath } from './expand-home-path.js'
+import { hasWhatsAppAuthCandidate } from '../whatsapp/storageAdoption.js'
 
 export type PairedUser = {
   userId: string | number
@@ -235,13 +236,11 @@ export function getConfiguredAdapterPlatforms(options: ConfigSource = {}): Adapt
       const values = config[platform] as unknown as Record<string, string>
       return adapterCredentialFields[platform].every(key => Boolean(values[key]))
     }
-    const selected = env.WHATSAPP_AUTH_DIR?.trim() || file.whatsapp?.authDir || ''
-    const directory = relocateManagedStoragePath(resolveWhatsAppAuthPath(selected, root), 'whatsapp.authDir', root)
+    const { directory, backupAccount } = whatsAppBinding(root, env, file.whatsapp)
     if (!isPathWithinRoots(directory, [root])) return false
     try {
-      const credentials = path.join(directory, 'creds.json')
       return isPathWithinRoots(fs.realpathSync(directory), [fs.realpathSync(root)]) &&
-        fs.lstatSync(credentials).isFile()
+        hasWhatsAppAuthCandidate(directory, backupAccount)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
       throw error
@@ -541,6 +540,25 @@ function resolveExistingDirectory(value: string | undefined): string | null {
 
 function defaultWhatsAppAuthDir(root = getEchoFlowConfigDir()): string {
   return path.join(root, 'whatsapp-auth', 'default')
+}
+
+function whatsAppBinding(root: string, env: Readonly<Record<string, string | undefined>>, saved?: Partial<WhatsAppConfig>) {
+  const resolve = (value: string) => relocateManagedStoragePath(resolveWhatsAppAuthPath(value, root), 'whatsapp.authDir', root)
+  const stored = saved?.authDir || ''
+  const directory = resolve(env.WHATSAPP_AUTH_DIR?.trim() || stored)
+  const backupAccount = () => {
+    if (env.WHATSAPP_ACCOUNT_JID) return env.WHATSAPP_ACCOUNT_JID
+    if (saved?.accountJid && directory === resolve(stored)) return saved.accountJid
+  }
+  return { directory, backupAccount }
+}
+
+/** A path-only sidecar check must not borrow another directory's configured account. */
+export function getWhatsAppBackupAccount(authDir: string): string | undefined {
+  const root = getEchoFlowConfigDir()
+  const { directory, backupAccount } = whatsAppBinding(root, process.env, loadFile(root, true).whatsapp)
+  if (directory === path.resolve(authDir) && isPathWithinRoots(directory, [root]) &&
+    isPathWithinRoots(fs.realpathSync(directory), [fs.realpathSync(root)])) return backupAccount()
 }
 
 export function resolveWhatsAppAuthPath(value: string, root?: string): string {

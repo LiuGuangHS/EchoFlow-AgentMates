@@ -153,6 +153,28 @@ export function useRemoteSession({
       `[useRemoteSession] Initializing for session ${config.sessionId}`,
     )
 
+    // A tool use can be prompted again. Each control request owns its own
+    // synthetic message, even when the tool_use_id is reused.
+    const permissionMessages = new Map<string, ToolUseConfirm['assistantMessage']>()
+    function removePermission(requestId: string) {
+      const message = permissionMessages.get(requestId)
+      if (!message) return false
+      permissionMessages.delete(requestId)
+      setToolUseConfirmQueue(queue =>
+        queue.filter(item => item.assistantMessage !== message),
+      )
+      return true
+    }
+
+    function expireSessionPermissions() {
+      if (!permissionMessages.size) return
+      const expired = new Set(permissionMessages.values())
+      permissionMessages.clear()
+      setToolUseConfirmQueue(queue =>
+        queue.filter(item => !expired.has(item.assistantMessage)),
+      )
+    }
+
     const manager = new RemoteSessionManager(config, {
       onMessage: sdkMessage => {
         const parts = [`type=${sdkMessage.type}`]
@@ -344,6 +366,13 @@ export function useRemoteSession({
           requestId,
         )
 
+        function respond(response: RemotePermissionResponse) {
+          if (permissionMessages.get(requestId) !== syntheticMessage) return
+          manager.respondToPermissionRequest(requestId, response)
+          removePermission(requestId)
+          if (response.behavior === 'allow') setIsLoading(true)
+        }
+
         const permissionResult: PermissionAskDecision = {
           behavior: 'ask',
           message:
@@ -366,55 +395,38 @@ export function useRemoteSession({
             // No-op for remote — classifier runs on the container
           },
           onAbort() {
-            const response: RemotePermissionResponse = {
-              behavior: 'deny',
-              message: 'User aborted',
-            }
-            manager.respondToPermissionRequest(requestId, response)
-            setToolUseConfirmQueue(queue =>
-              queue.filter(item => item.toolUseID !== request.tool_use_id),
-            )
+            respond({ behavior: 'deny', message: 'User aborted' })
           },
           onAllow(updatedInput, _permissionUpdates, _feedback) {
-            const response: RemotePermissionResponse = {
-              behavior: 'allow',
-              updatedInput,
-            }
-            manager.respondToPermissionRequest(requestId, response)
-            setToolUseConfirmQueue(queue =>
-              queue.filter(item => item.toolUseID !== request.tool_use_id),
-            )
-            // Resume loading indicator after approving
-            setIsLoading(true)
+            respond({ behavior: 'allow', updatedInput })
           },
           onReject(feedback?: string) {
-            const response: RemotePermissionResponse = {
+            respond({
               behavior: 'deny',
               message: feedback ?? 'User denied permission',
-            }
-            manager.respondToPermissionRequest(requestId, response)
-            setToolUseConfirmQueue(queue =>
-              queue.filter(item => item.toolUseID !== request.tool_use_id),
-            )
+            })
           },
           async recheckPermission() {
             // No-op for remote — permission state is on the container
           },
         }
 
-        setToolUseConfirmQueue(queue => [...queue, toolUseConfirm])
+        // Redelivery replaces the pending request without moving it behind
+        // another prompt while the user is making a decision.
+        const previous = permissionMessages.get(requestId)
+        permissionMessages.set(requestId, syntheticMessage)
+        setToolUseConfirmQueue(queue => {
+          const index = previous ? queue.findIndex(item => item.assistantMessage === previous) : -1
+          return index < 0 ? [...queue, toolUseConfirm] : queue.with(index, toolUseConfirm)
+        })
         // Pause loading indicator while waiting for permission
         setIsLoading(false)
       },
-      onPermissionCancelled: (requestId, toolUseId) => {
+      onPermissionCancelled: requestId => {
         logForDebugging(
           `[useRemoteSession] Permission request cancelled: ${requestId}`,
         )
-        const idToRemove = toolUseId ?? requestId
-        setToolUseConfirmQueue(queue =>
-          queue.filter(item => item.toolUseID !== idToRemove),
-        )
-        setIsLoading(true)
+        if (removePermission(requestId)) setIsLoading(true)
       },
       onConnected: () => {
         logForDebugging('[useRemoteSession] Connected')
@@ -433,6 +445,7 @@ export function useRemoteSession({
       },
       onDisconnected: () => {
         logForDebugging('[useRemoteSession] Disconnected')
+        expireSessionPermissions()
         setConnStatus('disconnected')
         setIsLoading(false)
         runningTaskIdsRef.current.clear()
@@ -454,6 +467,7 @@ export function useRemoteSession({
         clearTimeout(responseTimeoutRef.current)
         responseTimeoutRef.current = null
       }
+      expireSessionPermissions()
       manager.disconnect()
       managerRef.current = null
     }

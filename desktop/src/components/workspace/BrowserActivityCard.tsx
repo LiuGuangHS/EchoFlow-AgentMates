@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight, Globe, MousePointer2, Pause, PictureInPicture2, Play, ExternalLink, Pin, X } from 'lucide-react'
 import { getDesktopHost, type BrowserWindowTarget } from '@/lib/desktopHost'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { IconButton } from '@/components/ui/IconButton'
@@ -33,8 +34,12 @@ function Activity({ activity, liveRunId, replay, summary, onShowMessage }: Props
   const t = useTranslation()
   const [open, setOpen] = useState<'modal' | 'pin' | null>(null)
   const [failed, setFailed] = useState(false)
+  const failureId = useId()
   const pin = useRef<HTMLButtonElement>(null)
-  const windowHost = getDesktopHost().browserWindow
+  const workspace = getPhoneWorkspace()
+  const packaged = !!workspace || isPhoneWorkspaceMode()
+  const buttonClass = packaged ? 'min-h-11 min-w-11' : undefined
+  const windowHost = packaged ? undefined : getDesktopHost().browserWindow
   useEffect(() => {
     if (!open) return
     const close = () => setOpen(null)
@@ -46,6 +51,8 @@ function Activity({ activity, liveRunId, replay, summary, onShowMessage }: Props
     }
   }, [open])
   const live = liveRunId === activity.runId && activity.state !== 'closed'
+  const canView = !packaged || (workspace?.browserViewer && workspace.connected &&
+    activity.hostId === 'local' && (live || activity.state === 'closed'))
   const title = t(activity.driver === 'system' ? 'workspace.browser.use.system' : 'workspace.browser.use.builtin')
   return (
     <Card as="article" padding="sm" surface="low" aria-label={title}>
@@ -53,28 +60,38 @@ function Activity({ activity, liveRunId, replay, summary, onShowMessage }: Props
         <Globe size={16} strokeWidth={1.75} aria-hidden />
         <span className="min-w-0 flex-1 truncate text-sm">{activity.origin || title}</span>
         {onShowMessage && (
-          <Button size="sm" variant="ghost" onClick={() => onShowMessage(activity)}>
+          <Button size="sm" variant="ghost" className={buttonClass} onClick={() => onShowMessage(activity)}>
             {t('workspace.browser.use.message')}
           </Button>
         )}
-        <Button size="sm" variant="secondary" icon={<PictureInPicture2 size={15} strokeWidth={1.75} aria-hidden />}
-          onClick={() => setOpen('modal')}>
-          {t(live ? 'workspace.browser.use.watch' : 'workspace.browser.use.replay')}
-        </Button>
-        {live && <IconButton ref={pin} icon={<Pin size={16} />} label={t('workspace.browser.use.pin')}
+        {canView && (
+          <Button size="sm" variant="secondary" className={buttonClass} aria-describedby={failed && packaged ? failureId : undefined}
+            icon={<PictureInPicture2 size={15} strokeWidth={1.75} aria-hidden />}
+            onClick={() => {
+              if (workspace) setFailed(!workspace.openBrowser(activity.sessionId, activity))
+              else setOpen('modal')
+            }}>
+            {t(live ? 'workspace.browser.use.watch' : 'workspace.browser.use.replay')}
+          </Button>
+        )}
+        {!packaged && live && <IconButton ref={pin} icon={<Pin size={16} />} label={t('workspace.browser.use.pin')}
           aria-pressed={open === 'pin'} onClick={() => {
             window.dispatchEvent(new Event('browser-viewer-pin'))
             if (open !== 'pin') setOpen('pin')
           }} />}
         {live && windowHost && activity.hostId === 'local' && (
-          <IconButton icon={<ExternalLink size={16} />} label={t('workspace.browser.use.popout')} onClick={() => {
+          <IconButton icon={<ExternalLink size={16} />} label={t('workspace.browser.use.popout')} aria-describedby={failed ? failureId : undefined} onClick={() => {
             const { hostId, sessionId, turnId, messageId, runId, tabId, driver } = activity
             setFailed(false)
             void windowHost.open({ hostId, sessionId, turnId, messageId, runId, tabId, driver }).catch(() => setFailed(true))
           }} />
         )}
       </div>
-      {failed && <span role="alert">{t('workspace.browser.use.windowFailed')}</span>}
+      {failed && (
+        <span role="alert" id={failureId}>
+          {t(packaged ? 'workspace.browser.use.disconnected' : 'workspace.browser.use.windowFailed')}
+        </span>
+      )}
       {summary && (
         <details className="mt-1 text-sm text-[var(--color-text-secondary)]">
           <summary className="cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">

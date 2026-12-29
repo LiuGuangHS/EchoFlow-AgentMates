@@ -268,13 +268,22 @@ function InstallGitHubApp(props: {
     // A newer choice can supersede this one while gh is still returning.
     if (signal.aborted) return;
     pendingCheck.current = null;
+    if (result.code !== 0) {
+      setState({
+        ...selection,
+        step: 'error',
+        error: 'Could not check existing repository secrets. Check your GitHub CLI permissions and try again.'
+      });
+      return;
+    }
     if (selection.step === 'api-key') {
       logEvent('tengu_install_github_app_step_completed', {
         step: 'api-key' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
     }
-    const hasSecret = result.code === 0 &&
-      result.stdout.split('\n').some(line => /^ANTHROPIC_API_KEY\s+/.test(line));
+    const hasSecret = result.stdout.split('\n').some(line =>
+      line.trim().split(/\s+/, 1)[0]?.toUpperCase() === selection.secretName.toUpperCase()
+    );
     if (hasSecret) {
       setState({ ...selection, secretExists: true, step: 'check-existing-secret' });
       return;

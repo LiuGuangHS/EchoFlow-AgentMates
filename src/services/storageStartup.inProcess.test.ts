@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import { join } from 'node:path'
@@ -45,6 +46,45 @@ describe.skipIf(process.platform !== 'linux')('in-process headless storage start
     await expect(prepareHeadlessStorage()).rejects.toThrow('Unproven or future storage ownership')
     expect(existsSync(writers)).toBe(false)
     for (const directory of profiles) expect(await readFile(join(directory, 'opaque.bin'), 'utf8')).toBe(directory)
+  })
+
+  test.serial('retries provider recovery after an invalid receipt without requiring an unrelated user lease', async () => {
+    const directory = join(root, 'echoflow-code')
+    const file = join(directory, 'settings.json')
+    const receipt = join(directory, 'providers.json.pending')
+    const userLock = join(root, 'settings.json.lock')
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(root, 'app.json'), JSON.stringify(config.buildEchoFlowOwnershipMarker()))
+    await mkdir(userLock)
+    await writeFile(join(userLock, 'sentinel'), 'other editor')
+    await writeFile(receipt, '{"version":999}')
+    const isolated = await import(`../utils/echoFlowConfigRoot.js?startup=${encodeURIComponent(home)}`) as typeof config
+    const startup = await import(`./storageStartup.js?retry=${encodeURIComponent(home)}`) as typeof import('./storageStartup.js')
+    const binder = spyOn(config, 'bindStorageRoot').mockImplementation(isolated.bindStorageRoot)
+    try {
+      const first = await Promise.allSettled([startup.initializeProcessStorage(), startup.initializeProcessStorage()])
+      expect(first.map(outcome => outcome.status)).toEqual(['rejected', 'rejected'])
+      for (const outcome of first) {
+        if (outcome.status === 'rejected') expect(String(outcome.reason)).toContain('version')
+      }
+      expect(await readFile(receipt, 'utf8')).toBe('{"version":999}')
+      expect(await readdir(writers)).toEqual([])
+      const contents = '{"model":"partial"}'
+      await writeFile(file, contents)
+      await writeFile(receipt, JSON.stringify({
+        version: 1, beforeIndex: null, afterIndex: 'a'.repeat(64),
+        managed: { before: null, beforeHash: null, afterHash: createHash('sha256').update(contents).digest('hex') },
+      }))
+      await Promise.all([startup.initializeProcessStorage(), startup.initializeProcessStorage()])
+      expect(await readdir(writers)).toHaveLength(1)
+      expect(existsSync(receipt)).toBe(false)
+      expect(existsSync(file)).toBe(false)
+      expect(await readFile(join(userLock, 'sentinel'), 'utf8')).toBe('other editor')
+    } finally {
+      binder.mockRestore()
+      await startup.releaseProcessStorage().catch(() => {})
+    }
+    expect(await readdir(writers)).toEqual([])
   })
 
   test.serial('recovers failed validation before granting a writer, and preserves shared settings on cleanup', async () => {

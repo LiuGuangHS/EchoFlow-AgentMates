@@ -7,6 +7,7 @@ import {
   WORKFLOW_KEYWORD_REMINDER,
 } from './workflows/ultracode.js'
 import { feature } from 'bun:bundle'
+import { getHistorySnip, getSnipProjection } from '../services/compact/optional.js'
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type {
   ContentBlock,
@@ -2102,18 +2103,6 @@ function isRequestTooLargeAnchor(
   )
 }
 
-function isSnipRuntimeEnabled(): boolean {
-  const snip: typeof import('../services/compact/snipCompact.js') =
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('../services/compact/snipCompact.js')
-  return (
-    !Object.hasOwn(snip, '__stubMissing') &&
-    'isSnipRuntimeEnabled' in snip &&
-    typeof snip.isSnipRuntimeEnabled === 'function' &&
-    snip.isSnipRuntimeEnabled() === true
-  )
-}
-
 export function normalizeMessagesForAPI(
   messages: Message[],
   tools: Tools = [],
@@ -2582,7 +2571,7 @@ export function normalizeMessagesForAPI(
   // inject [id:] tags when the tool isn't available (confuses the model
   // and wastes tokens on every non-meta user message for every ant).
   if (feature('HISTORY_SNIP') && process.env.NODE_ENV !== 'test') {
-    if (isSnipRuntimeEnabled()) {
+    if (getHistorySnip()?.isSnipRuntimeEnabled()) {
       for (let i = 0; i < sanitized.length; i++) {
         if (sanitized[i]!.type === 'user') {
           sanitized[i] = appendMessageTagToUserMessage(
@@ -2723,7 +2712,7 @@ export function mergeUserMessages(a: UserMessage, b: UserMessage): UserMessage {
     // affects downstream callers (e.g., VCR fixture hashing in SDK harness
     // tests), so this must only fire when snip is actually enabled — not
     // for all ants.
-    if (isSnipRuntimeEnabled()) {
+    if (getHistorySnip()?.isSnipRuntimeEnabled()) {
       return {
         ...a,
         isMeta: a.isMeta && b.isMeta ? (true as const) : undefined,
@@ -4454,15 +4443,8 @@ You have exited auto mode. The user may now want to interact more directly. You 
     }
     case 'context_efficiency': {
       if (feature('HISTORY_SNIP')) {
-        const snip: typeof import('../services/compact/snipCompact.js') =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../services/compact/snipCompact.js')
-        if (
-          Object.hasOwn(snip, '__stubMissing') ||
-          !('SNIP_NUDGE_TEXT' in snip) ||
-          typeof snip.SNIP_NUDGE_TEXT !== 'string' ||
-          !snip.SNIP_NUDGE_TEXT
-        ) return []
+        const snip = getHistorySnip()
+        if (!snip?.SNIP_NUDGE_TEXT) return []
         return wrapMessagesInSystemReminder([
           createUserMessage({
             content: snip.SNIP_NUDGE_TEXT,
@@ -5028,15 +5010,8 @@ export function getMessagesAfterCompactBoundary<
   const boundaryIndex = findLastCompactBoundaryIndex(messages)
   const sliced = boundaryIndex === -1 ? messages : messages.slice(boundaryIndex)
   if (!options?.includeSnipped && feature('HISTORY_SNIP')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const projection: typeof import('../services/compact/snipProjection.js') =
-      require('../services/compact/snipProjection.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    if (
-      !Object.hasOwn(projection, '__stubMissing') &&
-      'projectSnippedView' in projection &&
-      typeof projection.projectSnippedView === 'function'
-    ) {
+    const projection = getSnipProjection()
+    if (projection) {
       const view: unknown = projection.projectSnippedView(sliced)
       if (view === sliced) return sliced
       // A snip projection filters the original messages, including normalized ones.

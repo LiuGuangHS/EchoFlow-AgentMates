@@ -5,8 +5,9 @@ import ignore from 'ignore'
 import memoize from 'lodash-es/memoize.js'
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs'
 import { homedir } from 'os'
-import { join, normalize, posix, sep } from 'path'
+import { basename, dirname, join, normalize, posix, sep } from 'path'
 import { hasAutoMemPathOverride, isAutoMemPath } from 'src/memdir/paths.js'
+import { getMemoryBaseDir, memoryProjectLabel } from 'src/memdir/projectMemory.js'
 import { isAgentMemoryPath } from 'src/tools/AgentTool/agentMemory.js'
 import {
   CLAUDE_FOLDER_PERMISSION_PATTERN,
@@ -281,17 +282,41 @@ function isSessionMemoryPath(absolutePath: string): boolean {
   return normalizedPath.startsWith(getSessionMemoryDir())
 }
 
-/**
- * Check if file is within the current project's directory.
- * Path format: ~/.claude/projects/{sanitized-cwd}/...
- */
-function isProjectDirPath(absolutePath: string): boolean {
-  const projectDir = getProjectDir(getCwd())
-  // SECURITY: Normalize to prevent path traversal bypasses via .. segments
-  const normalizedPath = normalize(absolutePath)
-  return (
-    normalizedPath === projectDir || normalizedPath.startsWith(projectDir + sep)
-  )
+// The transcript slug can belong to multiple checkouts. A recursive search
+// of its root would include old memory. Only the active memory selectors
+// below can authorize those directories, including through aliases.
+function isProjectHistoryPath(absolutePath: string, checkedPaths?: readonly string[]): boolean {
+  const project = getProjectDir(getCwd())
+  if (!absolutePath.startsWith(project + sep)) return false
+  const paths = checkedPaths ?? getPathsForPermissionCheck(absolutePath)
+  const roots = paths.length === 1
+    ? [project + sep]
+    : getPathsForPermissionCheck(dirname(project)).map(dir => join(dir, basename(project)) + sep)
+  return paths.every(path => {
+    const normalized = normalize(path)
+    const root = roots.find(prefix => normalized.startsWith(prefix))
+    if (!root) return false
+    const first = normalized.slice(root.length).split(sep, 1)[0]?.toLowerCase()
+    return !!first && first !== 'memory' && first !== 'agent-memory-local'
+  })
+}
+
+// Only the full ID in the active managed directory is a long name. A
+// separate short component anywhere in the path still needs approval.
+function hasActiveMemoryId(path: string): boolean {
+  if (!path.includes(sep + 'memory~')) return false
+  try {
+    const projects = join(getMemoryBaseDir(), 'projects') + sep
+    if (!path.startsWith(projects) || /~\d/.test(projects)) return false
+    const [id, scope] = path.slice(projects.length).split(sep, 2)
+    if (!id || !memoryProjectLabel(id) || /~\d/.test(path.slice(projects.length + 'memory~'.length))) {
+      return false
+    }
+    return (scope === 'memory' && isAutoMemPath(path)) ||
+      (scope === 'agent-memory-local' && isAgentMemoryPath(path))
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -537,7 +562,7 @@ function hasSuspiciousWindowsPathPattern(
   // Check for 8.3 short names
   // Look for '~' followed by a digit
   // Examples: GIT~1, CLAUDE~1, SETTIN~1.JSON, BASHRC~1
-  if (/~\d/.test(path)) {
+  if (/~\d/.test(path) && !hasActiveMemoryId(path)) {
     return true
   }
 
@@ -1142,7 +1167,11 @@ export function checkReadPermissionForTool(
 
   // 7. Allow reads from internal harness paths (session-memory, plans, tool-results)
   const absolutePath = expandPath(path)
-  const internalReadResult = checkReadableInternalPath(absolutePath, input)
+  const internalReadResult = checkReadableInternalPath(
+    absolutePath,
+    input,
+    path === absolutePath ? pathsToCheck : undefined,
+  )
   if (internalReadResult.behavior !== 'passthrough') {
     return internalReadResult
   }
@@ -1604,6 +1633,7 @@ export function checkEditableInternalPath(
 export function checkReadableInternalPath(
   absolutePath: string,
   input: { [key: string]: unknown },
+  checkedPaths?: readonly string[],
 ): PermissionResult {
   // SECURITY: Normalize path to prevent traversal bypasses via .. segments
   // This is defense-in-depth; individual helper functions also normalize
@@ -1621,9 +1651,8 @@ export function checkReadableInternalPath(
     }
   }
 
-  // Project directory (for reading past session memories)
-  // Path format: ~/.claude/projects/{sanitized-cwd}/...
-  if (isProjectDirPath(normalizedPath)) {
+  // Session history shares its legacy project directory with inactive memory.
+  if (isProjectHistoryPath(normalizedPath, checkedPaths)) {
     return {
       behavior: 'allow',
       updatedInput: input,

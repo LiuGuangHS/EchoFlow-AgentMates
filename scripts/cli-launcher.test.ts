@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { createSandboxedTestEnvironment } from './pr/test-environment'
 
 test('source CLI launcher runs through Bun without requiring Bash', async () => {
   const configDir = await mkdtemp(path.join(tmpdir(), 'agentmates-cli-launcher-'))
@@ -12,11 +13,10 @@ test('source CLI launcher runs through Bun without requiring Bash', async () => 
       [process.execPath, 'run', 'agentmates', '--version'],
       {
         cwd: repoRoot,
-        env: {
-          ...process.env,
+        env: createSandboxedTestEnvironment(configDir, {
           ECHOFLOW_SKIP_DOTENV: '1',
-          CLAUDE_CONFIG_DIR: configDir,
-        },
+        }),
+        timeout: 4000,
         stdout: 'pipe',
         stderr: 'pipe',
       },

@@ -643,6 +643,29 @@ describe('SubagentRunPage', () => {
     },
   )
 
+  it.each([
+    [{ state: 'error', skipped: true, startedAt: 10 }, 'Interrupted'],
+    [{ state: 'error', skipped: true, error: 'skipped by user' }, 'Skipped'],
+    [{ state: 'error', skipped: true, queuedAt: 5 }, 'Not started'],
+    [{ state: 'error', error: 'compile error' }, 'Failed'],
+    [{ state: 'done', cached: true }, 'Cached'],
+  ] as const)('shows the workflow member outcome %s as %s on the transcript', async (event, label) => {
+    vi.mocked(subagentsApi.getRunByAgent).mockResolvedValue(subagentRun({ agentId: 'worker', status: 'stopped' }))
+    const store = useWorkflowStore.getState()
+    store.handleTaskEvent('session-1', 'task_notification', {
+      task_id: 'review', workflow_run_id: 'wf_review', status: 'stopped',
+      workflow_progress: [{ type: 'workflow_agent', agentId: 'worker', index: 1, label: 'Worker', ...event }],
+    })
+    render(<SubagentRunPage sourceSessionId="session-1" toolUseId="agent:worker" title="Reviewer" />)
+    const header = (await screen.findByRole('heading', { name: 'Reviewer' })).parentElement!
+    expect(await within(header).findByText(label)).toBeInTheDocument()
+    if ('error' in event && !('skipped' in event)) expect(await screen.findByText(event.error)).toBeInTheDocument()
+    expect(screen.queryByText('skipped by user')).toBeNull()
+    await waitFor(() => expect(
+      useChatStore.getState().sessions['__subagent__session-1__agent:worker']?.chatState,
+    ).toBe('idle'))
+  })
+
   it('uses live workflow progress instead of sealing a running agent as completed', async () => {
     vi.mocked(subagentsApi.getRunByAgent).mockResolvedValue(subagentRun({
       agentId: 'abc123',

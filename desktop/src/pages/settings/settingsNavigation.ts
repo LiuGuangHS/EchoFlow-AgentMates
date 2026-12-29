@@ -23,6 +23,7 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react'
+import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import type { TranslationKey } from '@/i18n'
 import { canOpenPhoneSettingsTab, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import type { SettingsTab } from '@/stores/uiStore'
@@ -73,14 +74,14 @@ const groups: SettingsNavGroup[] = [
         controls: [
           'settings.general.appearanceTitle', 'settings.general.appearance.followSystem', 'settings.themes.title',
           'settings.general.languageTitle', 'settings.general.responseLangTitle',
-          'settings.general.activityDisplay', 'settings.general.completionSound',
+          'settings.general.sidebarPosition', 'settings.general.activityDisplay', 'settings.general.completionSound',
           'settings.chatAppearance.title', 'settings.chatAppearance.font', 'settings.chatAppearance.fontSize',
           'settings.chatAppearance.width', 'settings.chatAppearance.selectionMenuPlacement',
           'settings.tabs.title', 'settings.tabs.limit', 'settings.tabs.restoreOnLaunch',
           'settings.general.chatSendBehaviorTitle', ...behaviorControls,
         ],
         desktopControls: [
-          'settings.general.notificationsTitle', 'settings.general.sidebarPosition',
+          'settings.general.notificationsTitle',
           'settings.general.launchAtLogin', 'settings.general.startHidden', 'settings.general.fileLinkAction',
           'settings.general.autoCompactPercentTitle', 'settings.general.outputLimitRetryTitle',
           'settings.general.agentTeamsEnabled', 'settings.general.subagentConcurrencyTitle',
@@ -128,10 +129,16 @@ const groups: SettingsNavGroup[] = [
   },
 ]
 
-export function settingsNavigation(workspace: PhoneWorkspace | null) {
+export function settingsNavigation(workspace: PhoneWorkspace | null, automation?: PhoneAutomation) {
   if (!workspace) return groups
+  const statuses: Control[] = []
+  if (automation?.agentTeamsEnabled !== undefined) statuses.push('settings.general.agentTeamsTitle')
+  if (automation?.autoDreamEnabled !== undefined) statuses.push('settings.general.autoDreamTitle')
   return groups.map(group => ({
     ...group,
-    entries: group.entries.filter(({ tab }) => canOpenPhoneSettingsTab(tab, workspace)),
+    entries: group.entries.filter(({ tab }) => canOpenPhoneSettingsTab(tab, workspace)).map(entry => {
+      if (!statuses.length || (entry.tab !== 'general' && entry.tab !== 'runtime')) return entry
+      return { ...entry, controls: [...(entry.controls ?? []), ...statuses] }
+    }),
   })).filter(group => group.entries.length > 0)
 }

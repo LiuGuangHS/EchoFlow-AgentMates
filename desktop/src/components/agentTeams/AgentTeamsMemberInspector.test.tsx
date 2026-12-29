@@ -129,7 +129,7 @@ describe('AgentTeamsMemberInspector', () => {
       ).map((row) => row.getAttribute('data-find-row'))
     }
 
-    function renderFor(member: TeamMember, messages: TeamWorkbenchMessage[]) {
+    function renderFor(member: TeamMember, messages: TeamWorkbenchMessage[], now?: number) {
       const selected = snapshot('2026-08-08T08:00:00.000Z', 'in_progress', messages)
       return (
         <AgentTeamsMemberInspector
@@ -139,6 +139,7 @@ describe('AgentTeamsMemberInspector', () => {
           member={member}
           isLead={false}
           leadIsStreaming={false}
+          now={now}
           onBack={vi.fn()}
           onClose={vi.fn()}
           onOpenExecution={vi.fn()}
@@ -199,6 +200,104 @@ describe('AgentTeamsMemberInspector', () => {
 
       view.rerender(renderFor(reviewer, messages))
       expect(mounted()).toHaveLength(REVEAL_PAGE_SIZE)
+    })
+
+    it('keeps the first visible member message across a page boundary and a round trip to another member', () => {
+      const view = render(renderFor(builder, history(REVEAL_PAGE_SIZE)))
+      const root = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('.overflow-y-auto')!
+      const oldest = () => screen.getByTestId('agent-teams-member-message-m-0')
+      const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (!this.hasAttribute('data-find-row')) return new DOMRect(0, 0, 300, 80)
+        const index = Array.from(this.parentElement!.children).indexOf(this)
+        return new DOMRect(0, index * 100 - root().scrollTop, 300, 100)
+      })
+      onTestFinished(() => rect.mockRestore())
+      const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: oldest })
+      onTestFinished(() => {
+        if (hit) Object.defineProperty(document, 'elementFromPoint', hit)
+        else Reflect.deleteProperty(document, 'elementFromPoint')
+      })
+      root().scrollTop = (REVEAL_PAGE_SIZE - 1) * 100 + 13
+      fireEvent.scroll(root())
+      view.rerender(renderFor(builder, history(REVEAL_PAGE_SIZE + 3)))
+      expect(oldest().getBoundingClientRect().top).toBe(-13)
+      view.rerender(renderFor(reviewer, history(100)))
+      expect(root().scrollTop).toBe(0)
+      expect(mounted()).toHaveLength(REVEAL_PAGE_SIZE)
+      view.rerender(renderFor(builder, history(100)))
+      expect(oldest().getBoundingClientRect().top).toBe(-13)
+      root().scrollTop = 0
+      fireEvent.scroll(root())
+      view.rerender(renderFor(builder, history(101)))
+      expect(root().scrollTop).toBe(0)
+      view.rerender(renderFor({ ...builder, sessionId: 'replacement' }, history(101)))
+      expect(mounted()).toHaveLength(REVEAL_PAGE_SIZE)
+      expect(root().scrollTop).toBe(0)
+    })
+
+    it('returns to the newest member page on leaving replay and lets the scroller take keyboard focus', () => {
+      const view = render(renderFor(builder, history(90)))
+      const root = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('.overflow-y-auto')!
+      fireEvent.click(screen.getByRole('button', { name: /Show earlier messages/ }))
+      root().scrollTop = 125
+      fireEvent.scroll(root())
+      view.rerender(renderFor(builder, history(103), 1000))
+      expect(root().scrollTop).toBe(0)
+      expect(mounted()).toHaveLength(REVEAL_PAGE_SIZE)
+      expect(mounted()[0]).toBe('m-102')
+      root().focus()
+      expect(document.activeElement).toBe(root())
+      root().scrollTop = 50
+      fireEvent.scroll(root())
+      view.rerender(renderFor(builder, history(103), 2000))
+      expect(root().scrollTop).toBe(50)
+      expect(document.activeElement).toBe(root())
+      view.rerender(renderFor(builder, history(90)))
+      view.rerender(renderFor(builder, history(110), 3000))
+      expect(root().scrollTop).toBe(0)
+      expect(mounted()[0]).toBe('m-109')
+    })
+
+    it('scopes the exact find occurrence to the member execution and the open search', async () => {
+      const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+      Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+      onTestFinished(() => {
+        if (scroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', scroll)
+        else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+      })
+      const highlights = new Map<string, { ranges: Range[] }>()
+      vi.stubGlobal('CSS', { highlights })
+      vi.stubGlobal('Highlight', class {
+        ranges: Range[] = []
+        add(range: Range) { this.ranges.push(range) }
+      })
+      const historyWithHits = history(95)
+      historyWithHits[85]!.text = 'marker'
+      historyWithHits[2]!.text = 'marker and marker'
+      const reader = (member: TeamMember, open = true) => (
+        <>{renderFor(member, [...historyWithHits])}<FindInPageModal open={open} onClose={vi.fn()} /></>
+      )
+      const view = render(reader(builder))
+      const field = () => screen.getByPlaceholderText('Find')
+      const count = () => document.querySelector('[data-find-bar] span.font-mono')?.textContent
+      const range = () => highlights.get('cc-find-active')?.ranges[0]
+      fireEvent.change(field(), { target: { value: 'marker' } })
+      await waitFor(() => expect(count()).toBe('1 / 3'))
+      fireEvent.keyDown(field(), { key: 'Enter', shiftKey: true })
+      expect(count()).toBe('3 / 3')
+      expect(range()?.startOffset).toBe(11)
+      view.rerender(reader(reviewer))
+      expect(count()).toBe('1 / 3')
+      historyWithHits.push(message({ id: 'newer', text: 'marker' }))
+      view.rerender(reader(builder))
+      expect(count()).toBe('4 / 4')
+      expect(range()?.startContainer.parentElement?.closest('[data-find-row]')?.getAttribute('data-find-row')).toBe('m-2')
+      expect(range()?.startOffset).toBe(11)
+      view.rerender(reader(reviewer, false))
+      view.rerender(reader(builder))
+      fireEvent.change(field(), { target: { value: 'marker' } })
+      await waitFor(() => expect(count()).toBe('1 / 4'))
     })
 
     it('finds a message that is not mounted yet', async () => {

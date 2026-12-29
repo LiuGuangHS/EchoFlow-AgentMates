@@ -4,10 +4,44 @@ import '@testing-library/jest-dom'
 import { ScheduledTaskCard } from './ScheduledTaskCard'
 import { useTaskStore } from '@/stores/taskStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useTabStore } from '@/stores/tabStore'
+import { useChatStore } from '@/stores/chatStore'
 import { parseScheduledTaskResult, type ScheduledTaskResult } from '@/lib/scheduledTask'
 
 const result: ScheduledTaskResult = { schemaVersion: 1, kind: 'scheduled_task', operation: 'created', taskId: 'task', task: { id: 'task', name: 'Check build', cron: '0 9 * * *', prompt: 'Check', enabled: true, createdAt: 1 } }
-afterEach(() => { cleanup(); useTaskStore.setState(useTaskStore.getInitialState(), true) })
+afterEach(() => {
+  cleanup()
+  vi.unstubAllEnvs()
+  useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+  useTaskStore.setState(useTaskStore.getInitialState(), true)
+  useChatStore.setState(useChatStore.getInitialState(), true)
+  useTabStore.setState(useTabStore.getInitialState(), true)
+})
+
+it.each(['running', 'completed'] as const)('opens the %s conversation from the phone run result card', status => {
+  vi.stubEnv('MODE', 'phone-workspace')
+  const sessionId = 'af489fd0-735a-4022-a9ff-4f949bdba665'
+  const connectToSession = vi.fn()
+  const runTask = vi.fn()
+  useSettingsStore.setState({ locale: 'en' })
+  useTaskStore.setState({ runTask })
+  useChatStore.setState({ connectToSession })
+  useTabStore.setState({ saveTabs: vi.fn() })
+  const run = {
+    id: '9bcd0330f82e', taskId: '18ac92fd', taskName: 'Check build',
+    startedAt: '2026-05-08T12:05:37.000Z', status, prompt: 'Check', sessionId,
+  }
+  render(<ScheduledTaskCard result={{ schemaVersion: 1, kind: 'scheduled_task_runs', runs: [
+    run, { ...run, id: '2fc38a09b46b480f8f51a856', sessionId: undefined, output: 'Offline report' },
+  ] }} />)
+  expect(screen.getByText('Offline report')).toBeInTheDocument()
+  const open = screen.getByRole('button', { name: 'Open session Check build' })
+  expect(open).toHaveClass('min-h-11')
+  fireEvent.click(open)
+  expect(useTabStore.getState().activeTabId).toBe(sessionId)
+  expect(connectToSession).toHaveBeenCalledExactlyOnceWith(sessionId)
+  expect(runTask).not.toHaveBeenCalled()
+})
 
 it('keeps legacy one-time schedules tied to the live ID, original receipt or tool projection', () => {
   useSettingsStore.setState({ locale: 'en' })

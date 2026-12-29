@@ -1,6 +1,6 @@
 import { describeTaskSchedule, taskIsActive } from '@/lib/scheduledTask'
 import { Menu } from '@base-ui/react/menu'
-import { Fragment, useState, useRef } from 'react'
+import { Fragment, useId, useState, useRef } from 'react'
 import { CirclePause, CirclePlay, Clock, Ellipsis, Pencil, Play, ScrollText, Trash2, type LucideIcon } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { connectionSignal } from '@/api/connectionLifetime'
@@ -9,7 +9,8 @@ import type { CronTask } from '../../types/task'
 import { isOneTimeTask, useTaskStore } from '../../stores/taskStore'
 import { useTranslation } from '../../i18n'
 import { TaskRunsPanel } from './TaskRunsPanel'
-import { ConfirmPopover } from '@/components/tasks/ConfirmPopover'
+import { ConfirmPopover, TaskActionPopover } from './ConfirmPopover'
+import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { Badge, StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Spinner } from '@/components/ui/Spinner'
@@ -29,7 +30,8 @@ type Confirmation = Pick<CronTask, 'id' | 'revision'> & {
   owner: AbortSignal
 }
 
-function TaskMenuItem({ icon: Icon, label, busy, danger, onSelect }: {
+function TaskMenuItem({ touch, icon: Icon, label, busy, danger, onSelect }: {
+  touch: boolean
   icon: LucideIcon
   label: string
   busy?: boolean
@@ -38,19 +40,20 @@ function TaskMenuItem({ icon: Icon, label, busy, danger, onSelect }: {
 }) {
   const button = (
     <Button
-      role="menuitem"
+      role={touch ? undefined : 'menuitem'}
+      onClick={touch ? onSelect : undefined}
       variant={danger ? 'danger-ghost' : 'ghost'}
       size="base"
       block
       loading={busy}
       icon={<Icon size={14} strokeWidth={1.75} aria-hidden="true" />}
-      className="focus-visible:ring-inset focus-visible:ring-offset-0 forced-colors:data-[highlighted]:underline [[data-touch-h5]_&]:min-h-11"
+      className={touch ? 'min-h-11' : 'focus-visible:ring-inset focus-visible:ring-offset-0 forced-colors:data-[highlighted]:underline [[data-touch-h5]_&]:min-h-11'}
     >
       <span className="flex-1 text-left">{label}</span>
     </Button>
   )
   // Busy commands stay natively disabled and out of arrow navigation.
-  return busy ? button : <Menu.Item nativeButton label={label} render={button} onClick={onSelect} />
+  return touch || busy ? button : <Menu.Item nativeButton label={label} render={button} onClick={onSelect} />
 }
 
 export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
@@ -66,6 +69,12 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
   } = rowStates.get(task.id) ?? {}
   // Only launches settling during this visit should start the panel's fast polling.
   const [initialLogsVersion] = useState(logsVersion)
+  const touch = useTaskTouchLayout()
+  const [showMenu, setShowMenu] = useState(false)
+  const popoverId = useId()
+  const logsId = useId()
+  const runOpen = confirmation?.action === 'run'
+  const moreOpen = showMenu || (confirmation !== null && !runOpen)
   const menuTrigger = useRef<HTMLButtonElement>(null)
   const runTrigger = useRef<HTMLButtonElement>(null)
   const logsTrigger = useRef<HTMLButtonElement>(null)
@@ -75,6 +84,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
   const enabled = taskIsActive(task)
   const oneTime = isOneTimeTask(task)
   const openConfirm = (action: Confirmation['action']) => {
+    setShowMenu(false)
     setConfirmation({ action, owner, id: task.id, revision: task.revision, enabled, oneTime })
   }
 
@@ -166,7 +176,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
     if (action === 'run' && !canRun) return
     // Read synchronously so even two clicks in the same render batch share the lock.
     if (useTaskStore.getState().rowStates.get(id)?.[action]) return
-    closeConfirm()
+    setConfirmation(null)
     setRowState(id, action === 'run' ? { run: true, unconfirmedRun: undefined } : { [action]: true })
     try {
       if (action === 'run') await handleRunNow(confirmation)
@@ -188,6 +198,42 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
     ...(task.description ? [{ key: 'desc', value: task.description, mono: false }] : []),
   ]
 
+  const menuItems = (
+    <>
+      <TaskMenuItem
+        touch={touch}
+        icon={Pencil}
+        label={t('tasks.edit')}
+        onSelect={() => {
+          setShowMenu(false)
+          // Modal restores focus to the element active when it opens.
+          menuTrigger.current?.focus({ preventScroll: true })
+          openTaskEditor(task.id)
+        }}
+      />
+      {!finished && (
+        <TaskMenuItem
+          touch={touch}
+          icon={enabled ? CirclePause : CirclePlay}
+          label={t(enabled ? 'common.disable' : 'common.enable')}
+          busy={isToggling}
+          onSelect={() => openConfirm('toggle')}
+        />
+      )}
+      {touch
+        ? <div className="mx-1 my-1 h-px bg-[var(--color-border)]" />
+        : <Menu.Separator className="mx-1 my-1 h-px bg-[var(--color-border)]" />}
+      <TaskMenuItem
+        touch={touch}
+        icon={Trash2}
+        label={t('common.delete')}
+        busy={isDeleting}
+        danger
+        onSelect={() => openConfirm('delete')}
+      />
+    </>
+  )
+
   return (
     <div className="@container">
       <div
@@ -203,7 +249,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
         />
         <div className="min-w-0 flex-1 @max-xl:contents">
           <div className="text-sm font-medium text-[var(--color-text-primary)] [overflow-wrap:anywhere] @xl:truncate">{task.name}</div>
-          <div className="col-start-2 col-end-4 row-start-2 truncate text-xs text-[var(--color-text-tertiary)] @xl:mt-0.5">
+          <div className="col-start-2 col-end-4 row-start-2 text-xs text-[var(--color-text-tertiary)] @max-xl:[overflow-wrap:anywhere] @xl:mt-0.5 @xl:truncate">
             {meta.map((part, index) => (
               <Fragment key={part.key}>
                 {index > 0 && ' · '}
@@ -235,87 +281,101 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
             label={t('tasks.runNow')}
             className="@max-xl:min-h-11 @max-xl:min-w-11"
             showTooltip={canRun}
-            size="sm"
+            size={touch ? '2xl' : 'sm'}
             tone="secondary"
-            aria-haspopup="dialog"
-            aria-expanded={confirmation?.action === 'run'}
             aria-busy={isRunning || undefined}
+            aria-haspopup="dialog"
+            aria-expanded={runOpen}
+            aria-controls={runOpen ? popoverId : undefined}
             disabled={isRunning || !canRun}
-            onClick={() => confirmation?.action === 'run' ? closeConfirm() : openConfirm('run')}
+            onClick={() => runOpen ? closeConfirm() : openConfirm('run')}
           />
+
           <IconButton
             ref={logsTrigger}
             icon={<ScrollText size={16} strokeWidth={1.75} aria-hidden="true" />}
             label={t('tasks.viewLogs')}
             className="@max-xl:min-h-11 @max-xl:min-w-11"
-            size="sm"
+            size={touch ? '2xl' : 'sm'}
             tone="secondary"
             pressed={showLogs}
+            aria-expanded={showLogs}
+            aria-controls={showLogs ? logsId : undefined}
             onClick={onToggleLogs}
           />
-          <Menu.Root
-            modal={false}
-            onOpenChange={(open, { reason }) => {
-              returnToMenu.current = !open && (reason === 'escape-key' || reason === 'trigger-press')
-              if (open) closeConfirm()
-            }}
-          >
-            <Menu.Trigger render={
+          {touch ? (
+            <>
               <IconButton
                 ref={menuTrigger}
                 data-task-actions=""
                 icon={<Ellipsis size={16} strokeWidth={1.75} aria-hidden="true" />}
                 label={t('tasks.moreActions')}
                 className="@max-xl:min-h-11 @max-xl:min-w-11"
-                size="sm"
+                size="2xl"
                 tone="secondary"
+                aria-haspopup="dialog"
+                aria-expanded={moreOpen}
+                aria-controls={moreOpen ? popoverId : undefined}
+                onClick={() => {
+                  setShowMenu(!moreOpen)
+                  closeConfirm()
+                }}
               />
-            } />
-            <Menu.Portal>
-              <Menu.Positioner
-                positionMethod="fixed"
-                align="end"
-                sideOffset={6}
-                collisionPadding={8}
-                className="z-[var(--z-dropdown)]"
-              >
-                <Menu.Popup
-                  aria-label={t('tasks.moreActions')}
-                  finalFocus={() => returnToMenu.current}
-                  className="glass-panel max-h-[var(--available-height)] w-44 max-w-[var(--available-width)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] p-1"
+              {showMenu && (
+                <TaskActionPopover
+                  id={popoverId}
+                  label={t('tasks.moreActions')}
+                  anchor={menuTrigger}
+                  onCancel={() => setShowMenu(false)}
                 >
-                  <TaskMenuItem
-                    icon={Pencil}
-                    label={t('tasks.edit')}
-                    onSelect={() => {
-                      // Modal restores focus to the element active when it opens.
-                      menuTrigger.current?.focus({ preventScroll: true })
-                      openTaskEditor(task.id)
-                    }}
-                  />
-                  {!finished && (
-                    <TaskMenuItem
-                      icon={enabled ? CirclePause : CirclePlay}
-                      label={t(enabled ? 'common.disable' : 'common.enable')}
-                      busy={isToggling}
-                      onSelect={() => openConfirm('toggle')}
-                    />
-                  )}
-                  <Menu.Separator className="mx-1 my-1 h-px bg-[var(--color-border)]" />
-                  <TaskMenuItem
-                    icon={Trash2}
-                    label={t('common.delete')}
-                    busy={isDeleting}
-                    danger
-                    onSelect={() => openConfirm('delete')}
-                  />
-                </Menu.Popup>
-              </Menu.Positioner>
-            </Menu.Portal>
-          </Menu.Root>
+                  {menuItems}
+                </TaskActionPopover>
+              )}
+            </>
+          ) : (
+            <Menu.Root
+              modal={false}
+              onOpenChange={(open, { reason }) => {
+                returnToMenu.current = !open && (reason === 'escape-key' || reason === 'trigger-press')
+                if (open) closeConfirm()
+              }}
+            >
+              <Menu.Trigger render={
+                <IconButton
+                  ref={menuTrigger}
+                  data-task-actions=""
+                  icon={<Ellipsis size={16} strokeWidth={1.75} aria-hidden="true" />}
+                  label={t('tasks.moreActions')}
+                  className="@max-xl:min-h-11 @max-xl:min-w-11"
+                  size="sm"
+                  tone="secondary"
+                />
+              } />
+              <Menu.Portal>
+                <Menu.Positioner
+                  positionMethod="fixed"
+                  align="end"
+                  sideOffset={6}
+                  collisionPadding={8}
+                  className="z-[var(--z-dropdown)]"
+                >
+                  <Menu.Popup
+                    aria-label={t('tasks.moreActions')}
+                    finalFocus={() => returnToMenu.current}
+                    className="glass-panel max-h-[var(--available-height)] w-44 max-w-[var(--available-width)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] p-1"
+                  >
+                    {menuItems}
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.Root>
+          )}
           {confirmation && (
             <ConfirmPopover
-              anchor={confirmation.action === 'run' ? runTrigger : menuTrigger}
+              key={confirmation.action}
+              touch={touch}
+              id={popoverId}
+              anchor={runOpen ? runTrigger : menuTrigger}
               fallbackFocus={logsTrigger}
               taskName={task.name || task.id}
               message={t(prompts[confirmation.action].message)}
@@ -338,9 +398,16 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
       {/* Runs panel — full-bleed inside the list card, so it reads as a drawer
           under the row rather than a second card floating inside it. */}
       {showLogs && (
-        <TaskRunsPanel taskId={task.id} onClose={onToggleLogs} refreshKey={logsVersion - initialLogsVersion} />
+        <TaskRunsPanel
+          id={logsId}
+          taskId={task.id}
+          onClose={() => {
+            onToggleLogs()
+            logsTrigger.current?.focus()
+          }}
+          refreshKey={logsVersion - initialLogsVersion}
+        />
       )}
-
     </div>
   )
 }

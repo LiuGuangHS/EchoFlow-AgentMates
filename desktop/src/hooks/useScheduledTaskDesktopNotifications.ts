@@ -1,8 +1,9 @@
 import { useEffect } from 'react'
-import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
+import { getDefaultBaseUrl } from '../api/client'
+import { subscribeConnection } from '../api/connectionLifetime'
 import { tasksApi } from '../api/tasks'
 import { notifyDesktop } from '../lib/desktopNotifications'
-import { getServerBaseUrl, isDesktopRuntime, whenDesktopServerReady } from '../lib/desktopRuntime'
+import { getServerBaseUrl, isDesktopRuntime, isLoopbackServerUrl, whenDesktopServerReady } from '../lib/desktopRuntime'
 import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
 import type { CronTask, TaskRun } from '../types/task'
 
@@ -11,6 +12,7 @@ const NOTIFIED_RUNS_STORAGE_KEY = 'agentmates.notifiedDesktopTaskRuns.v1'
 const NOTIFICATION_SCAN_STORAGE_KEY = 'agentmates.scheduledTaskNotificationScan.v1'
 const RECENT_RUN_IDS = 200
 const NOTIFICATION_PAGE_SIZE = 50
+const DETAIL_BATCH_SIZE = 4
 
 type NotificationBoundary = {
   runId: string
@@ -38,9 +40,6 @@ type NotificationProgress = {
 // Only outstanding native calls outlive their effect. A remount must join the
 // actual result, since notifyDesktop returns false for both pending and failed.
 const pendingDeliveries = new Map<string, { progress: NotificationProgress; result: Promise<boolean> }>()
-// The two legacy v1 values carry no server identity. Keep the last owner across
-// effect remounts without persisting connection information in either value.
-let lastSource: string | undefined
 
 function isTerminalRun(run: TaskRun): boolean {
   return run.status === 'completed' || run.status === 'failed' || run.status === 'timeout'
@@ -50,9 +49,23 @@ function hasDesktopNotification(task: CronTask | undefined): boolean {
   return task?.notificationPolicy !== 'none' && !!task?.notification?.enabled && task.notification.channels.includes('desktop')
 }
 
-function readNotifiedRunIds(): Set<string> {
+function notificationScope(): string | undefined {
+  const base = getServerBaseUrl()
+  // Keep local v1 history across sidecar port changes. H5 can switch servers
+  // within one browser origin, so its scans and native dedupe need a host key.
+  if (isLoopbackServerUrl(base) && (isDesktopRuntime() || base === getDefaultBaseUrl())) return ''
   try {
-    const raw = localStorage.getItem(NOTIFIED_RUNS_STORAGE_KEY)
+    const url = new URL(base)
+    return ':' + encodeURIComponent(url.origin + url.pathname.replace(/\/+$/, ''))
+  } catch {
+    // The configured address may still be awaiting validation at startup.
+    return undefined
+  }
+}
+
+function readNotifiedRunIds(scope: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(NOTIFIED_RUNS_STORAGE_KEY + scope)
     const parsed = raw ? JSON.parse(raw) : []
     return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [])
   } catch {
@@ -70,9 +83,9 @@ function isBoundary(value: unknown): value is NotificationBoundary {
     typeof boundary.terminal === 'boolean'
 }
 
-function readNotificationScanState(): NotificationScanState | null {
+function readNotificationScanState(scope: string): NotificationScanState | null {
   try {
-    const raw = localStorage.getItem(NOTIFICATION_SCAN_STORAGE_KEY)
+    const raw = localStorage.getItem(NOTIFICATION_SCAN_STORAGE_KEY + scope)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<NotificationScanState>
     if (
@@ -92,22 +105,22 @@ function readNotificationScanState(): NotificationScanState | null {
   }
 }
 
-function writeProgress(state?: NotificationScanState, notified?: Set<string>): boolean {
+function writeProgress(scope: string, state?: NotificationScanState, notified?: Set<string>): boolean {
   try {
     if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(localStorage))) return false
     // The previous cursor must still be safe if saving the new one fails.
-    if (notified) localStorage.setItem(NOTIFIED_RUNS_STORAGE_KEY, JSON.stringify([...notified]))
-    if (state) localStorage.setItem(NOTIFICATION_SCAN_STORAGE_KEY, JSON.stringify(state))
+    if (notified) localStorage.setItem(NOTIFIED_RUNS_STORAGE_KEY + scope, JSON.stringify([...notified]))
+    if (state) localStorage.setItem(NOTIFICATION_SCAN_STORAGE_KEY + scope, JSON.stringify(state))
     return true
   } catch {
     return false
   }
 }
 
-function checkpoint(progress: NotificationProgress, page: TaskRun[], hasMore: boolean): void {
+function checkpoint(scope: string, progress: NotificationProgress, page: TaskRun[], hasMore: boolean): void {
   const { scan, notified, observed } = progress
   progress.observed = undefined
-  if (!writeProgress(scan, notified)) return
+  if (!writeProgress(scope, scan, notified)) return
   const { boundary } = scan
   if (!boundary || !observed || notified.size <= RECENT_RUN_IDS) return
   // A cursor resumed after a restart has no observations for its earlier pages.
@@ -120,7 +133,7 @@ function checkpoint(progress: NotificationProgress, page: TaskRun[], hasMore: bo
     const startedAt = observed.get(id)
     if (startedAt === undefined || startedAt < boundary.startedAtMs) notified.delete(id)
   }
-  if (notified.size !== size) writeProgress(undefined, notified)
+  if (notified.size !== size) writeProgress(scope, undefined, notified)
 }
 
 function runStartedAtMs(run: TaskRun): number {
@@ -210,16 +223,25 @@ function formatTaskRunNotification(run: TaskRun): { title: string; body: string 
   }
 }
 
-function deliverTaskRunNotification(run: TaskRun, source: string): Promise<boolean> {
+function deliverTaskRunNotification(scope: string, run: TaskRun): Promise<boolean> {
   const notification = formatTaskRunNotification(run)
   return notifyDesktop({
-    dedupeKey: source ? `scheduled-task:${source}:${run.id}` : `scheduled-task:${run.id}`,
+    dedupeKey: `scheduled-task${scope}:${run.id}`,
     title: notification.title,
     body: notification.body,
     target: run.sessionId
       ? { type: 'session', sessionId: run.sessionId, title: run.taskName || run.taskId }
       : { type: 'scheduled' },
   })
+}
+
+function permitsDelivery(task: CronTask | undefined, run: TaskRun): boolean {
+  if (!hasDesktopNotification(task)) return false
+  const policy = run.notificationPolicy ?? task?.notificationPolicy
+  if (policy === 'none') return false
+  if (policy === 'failed') return run.status === 'failed' || run.status === 'timeout'
+  if (policy === 'important' && run.status === 'completed') return run.notificationDecision !== 'silent'
+  return true
 }
 
 export function collectDesktopNotifiableRuns(
@@ -230,33 +252,67 @@ export function collectDesktopNotifiableRuns(
   const taskById = new Map(tasks.map((task) => [task.id, task]))
   return runs
     .filter((run) => isTerminalRun(run))
-    .filter((run) => hasDesktopNotification(taskById.get(run.taskId)))
-    .filter((run) => {
-      const policy = taskById.get(run.taskId)?.notificationPolicy
-      if (policy === 'failed') return run.status === 'failed' || run.status === 'timeout'
-      if (policy === 'important' && run.status === 'completed') return run.notificationDecision !== 'silent'
-      return true
-    })
+    .filter((run) => permitsDelivery(taskById.get(run.taskId), run))
     .filter((run) => !notifiedRunIds.has(run.id))
     .map((run) => {
       const taskName = taskById.get(run.taskId)?.name
-      return taskName ? { ...run, taskName } : run
+      return !run.taskName && taskName ? { ...run, taskName } : run
     })
     .sort((a, b) => Date.parse(a.completedAt ?? a.startedAt) - Date.parse(b.completedAt ?? b.startedAt))
 }
 
-async function resolveNotificationCandidates(tasks: CronTask[], runs: TaskRun[], notifiedRunIds: Set<string>): Promise<TaskRun[]> {
-  const eligible = collectDesktopNotifiableRuns(tasks, runs, notifiedRunIds)
-  const candidates = [...new Map(eligible.map(run => [run.id, run])).values()]
-  const policies = new Map(tasks.map(task => [task.id, task.notificationPolicy]))
-  // Summary rows intentionally omit the agent's decision. Resolve it before
-  // advancing the scan boundary; a failed read retries on the next poll.
-  const resolved = await Promise.all(candidates.map(async run => {
-    if (policies.get(run.taskId) !== 'important' || run.status !== 'completed' || run.notificationDecision !== undefined) return run
-    const { run: detail } = await tasksApi.getRunDetail(run.id)
-    return { ...run, notificationDecision: detail.notificationDecision }
-  }))
-  return collectDesktopNotifiableRuns(tasks, resolved, notifiedRunIds)
+async function resolveNotificationRun(run: TaskRun, task: CronTask, signal: AbortSignal): Promise<TaskRun> {
+  // Older servers may already return complete rows for a summary request.
+  const needsDecision = (run.notificationPolicy ?? task.notificationPolicy) === 'important' &&
+    run.status === 'completed' && run.notificationDecision === undefined
+  const complete = run.taskName && typeof run.prompt === 'string'
+  // A legacy unversioned task can already carry its session in a minimal row.
+  // Modern projections omit the original policy and name even for bound sessions.
+  const legacySession = run.sessionId && task.revision === undefined && !task.execution &&
+    !task.notificationPolicy && run.hasOutput === undefined && run.hasError === undefined
+  if (!needsDecision && (complete || legacySession)) return run
+  const { run: detail } = await tasksApi.getRunDetail(encodeURIComponent(run.id), { signal })
+  if (detail.id !== run.id || detail.taskId !== run.taskId || detail.startedAt !== run.startedAt ||
+      detail.status !== run.status || (run.completedAt && detail.completedAt && run.completedAt !== detail.completedAt) ||
+      (run.sessionId && detail.sessionId && run.sessionId !== detail.sessionId)) {
+    throw new Error('Scheduled run changed during notification lookup')
+  }
+  // Resolve the original routing and policy without copying private output
+  // or prompts from the detail response into a summary notification.
+  return {
+    ...run,
+    taskName: detail.taskName || run.taskName,
+    sessionId: detail.sessionId ?? run.sessionId,
+    notificationPolicy: detail.notificationPolicy ?? run.notificationPolicy,
+    notificationDecision: detail.notificationDecision ?? run.notificationDecision,
+  }
+}
+
+async function resolveNotificationCandidates(
+  tasks: CronTask[],
+  runs: TaskRun[],
+  notified: Set<string>,
+  signal: AbortSignal,
+) {
+  const taskById = new Map(tasks.map(task => [task.id, task]))
+  const unique = new Map<string, TaskRun>()
+  for (const run of runs) {
+    if (isTerminalRun(run) && taskById.has(run.taskId) && !notified.has(run.id)) unique.set(run.id, run)
+  }
+  const candidates = [...unique.values()]
+  const resolved: TaskRun[] = []
+  let failed = false
+  // Each detail reads the canonical log. Retry only unresolved rows on this page.
+  for (let i = 0; i < candidates.length; i += DETAIL_BATCH_SIZE) {
+    signal.throwIfAborted()
+    const batch = candidates.slice(i, i + DETAIL_BATCH_SIZE)
+    const results = await Promise.allSettled(batch.map(run => resolveNotificationRun(run, taskById.get(run.taskId)!, signal)))
+    for (const result of results) {
+      if (result.status === 'fulfilled') resolved.push(result.value)
+      else failed = true
+    }
+  }
+  return { pendingRuns: collectDesktopNotifiableRuns(tasks, resolved, notified), failed }
 }
 
 async function readBoundarySummary(boundary: NotificationBoundary, signal: AbortSignal): Promise<TaskRun | undefined> {
@@ -264,8 +320,8 @@ async function readBoundarySummary(boundary: NotificationBoundary, signal: Abort
     const { run } = await tasksApi.getRunDetail(encodeURIComponent(boundary.runId), { signal })
     if (run.id !== boundary.runId || runStartedAtMs(run) !== boundary.startedAtMs || !isTerminalRun(run)) return
     // Match the normal summary path. Details can contain private prompts and output.
-    const { id, taskId, startedAt, completedAt, status, sessionId, notificationDecision } = run
-    return { id, taskId, startedAt, completedAt, status, sessionId, notificationDecision, taskName: taskId, prompt: '' }
+    const { id, taskId, taskName, startedAt, completedAt, status, sessionId, notificationPolicy, notificationDecision } = run
+    return { id, taskId, taskName, startedAt, completedAt, status, sessionId, notificationPolicy, notificationDecision, prompt: '' }
   } catch {
     // A retained boundary can age out. The ordinary page is still authoritative.
     return undefined
@@ -274,45 +330,46 @@ async function readBoundarySummary(boundary: NotificationBoundary, signal: Abort
 
 export function useScheduledTaskDesktopNotifications(): void {
   useEffect(() => {
-    let stopped = false
+    let controller = new AbortController()
     let interval: number | undefined
     let unsubscribe: (() => void) | undefined
     let polling: AbortSignal | undefined
     const histories = new Map<string, NotificationProgress>()
+    const startedAt = Date.now()
 
-    // Record the floor before server readiness, task lookup or history can stall.
-    const stored = readNotificationScanState()
-    let activeSource = stored && !isDesktopRuntime() ? lastSource : undefined
-    const initial = stored ?? { initializedAtMs: Date.now(), initializationPending: true }
-    if (!stored) writeProgress(initial)
+    const progressFor = (scope: string, initializedAtMs: number): NotificationProgress => {
+      let progress = pendingDeliveries.get(scope)?.progress ?? histories.get(scope)
+      if (!progress) {
+        const stored = readNotificationScanState(scope)
+        const scan = stored ?? { initializedAtMs, initializationPending: true }
+        progress = { scan, notified: readNotifiedRunIds(scope) }
+        if (!stored) writeProgress(scope, scan)
+      }
+      histories.set(scope, progress)
+      return progress
+    }
 
-    const poll = async () => {
-      const signal = connectionSignal()
-      if (stopped || signal === polling) return
+    // Establish the startup floor even if readiness stalls or changes the base URL.
+    const initialScope = notificationScope()
+    if (initialScope !== undefined) progressFor(initialScope, startedAt)
+
+    const poll = async (floor = Date.now()) => {
+      const { signal } = controller
+      if (signal.aborted || signal === polling) return
       polling = signal
-      const stale = () => stopped || signal.aborted
       try {
-        // A local server can change ports. A verified browser server change,
-        // however, must not inherit another server's cursor or delivery IDs.
-        const source = isDesktopRuntime() ? '' : getServerBaseUrl()
-        const switching = activeSource !== undefined && activeSource !== source
-        const pending = pendingDeliveries.get(source)
-        const progress: NotificationProgress = histories.get(source) ?? pending?.progress ?? (switching
-          ? { scan: { initializedAtMs: Date.now(), initializationPending: true }, notified: new Set() }
-          : { scan: initial, notified: readNotifiedRunIds() })
-        histories.set(source, progress)
-        if (switching) writeProgress(progress.scan, progress.notified)
-        activeSource = source
-        lastSource = source || undefined
+        const scope = notificationScope()
+        if (scope === undefined) return
+        const progress = progressFor(scope, floor)
+        const pending = pendingDeliveries.get(scope)
         if (pending) {
           await pending.result
-          if (stale()) return
-          writeProgress(undefined, progress.notified)
+          if (signal.aborted) return
         }
 
         const { scan: scanState, notified } = progress
         const { tasks } = await tasksApi.list()
-        if (stale()) return
+        if (signal.aborted) return
         const desktopTasks = tasks.filter(hasDesktopNotification)
         if (desktopTasks.length === 0) return
 
@@ -323,7 +380,7 @@ export function useScheduledTaskDesktopNotifications(): void {
           summaryOnly: true,
           ...(initializing ? { completedAfterMs: scanState.initializedAtMs } : {}),
         })
-        if (stale()) return
+        if (signal.aborted) return
 
         const pageRuns = runs.slice(0, NOTIFICATION_PAGE_SIZE)
         let nonterminalRuns: TaskRun[] | undefined
@@ -332,7 +389,7 @@ export function useScheduledTaskDesktopNotifications(): void {
             summaryOnly: true,
             nonterminalOnly: true,
           })
-          if (stale()) return
+          if (signal.aborted) return
           if (revisionToken && snapshot.revisionToken && revisionToken !== snapshot.revisionToken) {
             // A run may finish between snapshots. Retry from the original floor.
             progress.scan = {
@@ -342,7 +399,7 @@ export function useScheduledTaskDesktopNotifications(): void {
               scanHead: undefined,
               scanLowWater: undefined,
             }
-            writeProgress(progress.scan, notified)
+            writeProgress(scope, progress.scan, notified)
             return
           }
           nonterminalRuns = snapshot.runs
@@ -363,12 +420,13 @@ export function useScheduledTaskDesktopNotifications(): void {
           : scanState.scanHead ?? boundaryFromRun(pageRuns[0])
         const scanLowWater = oldestNonTerminalBoundary(desktopTasks, nonterminalRuns ?? page.candidates) ??
           (resetProgress ? undefined : scanState.scanLowWater)
-        const pendingRuns = await resolveNotificationCandidates(
+        const { pendingRuns, failed } = await resolveNotificationCandidates(
           desktopTasks,
           page.candidates.filter(run => completedAfterInitialization(run, scanState.initializedAtMs)),
           notified,
+          signal,
         )
-        if (stale()) return
+        if (signal.aborted) return
 
         // Continuous prepends can reset every cursor. Use one remaining slot
         // to check the known running boundary without advancing past the page.
@@ -378,26 +436,30 @@ export function useScheduledTaskDesktopNotifications(): void {
           pendingRuns.length < NOTIFICATION_PAGE_SIZE && !pageRuns.some(run => run.id === running.runId)
         ) {
           const summary = await readBoundarySummary(running, signal)
-          if (stale()) return
+          if (signal.aborted) return
           if (summary && completedAfterInitialization(summary, scanState.initializedAtMs)) {
             pendingRuns.push(...collectDesktopNotifiableRuns(desktopTasks, [summary], notified))
           }
         }
 
-        let deliveryFailed = false
+        let deliveryFailed = failed
         for (const run of pendingRuns) {
-          const result = deliverTaskRunNotification(run, source)
-          pendingDeliveries.set(source, { progress, result })
+          // A task can be muted or deleted during lookup or an earlier native call.
+          const current = await tasksApi.list()
+          if (signal.aborted) return
+          if (!permitsDelivery(current.tasks.find(task => task.id === run.taskId), run)) continue
+          const result = deliverTaskRunNotification(scope, run)
+          pendingDeliveries.set(scope, { progress, result })
           try {
-            if (await result) notified.add(run.id)
-            else deliveryFailed = true
+            if (await result) {
+              // Accepted sends belong to their original scope, even after a reconnect.
+              notified.add(run.id)
+              writeProgress(scope, undefined, notified)
+            } else deliveryFailed = true
           } finally {
-            pendingDeliveries.delete(source)
+            pendingDeliveries.delete(scope)
           }
-          if (stale()) {
-            if (!signal.aborted) writeProgress(undefined, notified)
-            return
-          }
+          if (signal.aborted) return
         }
 
         if (!requestedCursor || resetProgress) progress.observed = new Map()
@@ -419,10 +481,10 @@ export function useScheduledTaskDesktopNotifications(): void {
           scanLowWater: scanning ? scanLowWater : undefined,
           cursor,
         }
-        if (scanning) writeProgress(progress.scan, notified)
-        else checkpoint(progress, pageRuns, !!nextCursor)
+        if (scanning) writeProgress(scope, progress.scan, notified)
+        else checkpoint(scope, progress, pageRuns, !!nextCursor)
       } catch (err) {
-        if (!stale() && typeof console !== 'undefined') {
+        if (!signal.aborted && typeof console !== 'undefined') {
           console.warn('[scheduledTaskNotifications] failed to poll task runs:', err)
         }
       } finally {
@@ -431,16 +493,19 @@ export function useScheduledTaskDesktopNotifications(): void {
     }
 
     void whenDesktopServerReady().then(() => {
-      if (stopped) return
-      const refresh = () => { void poll() }
-      unsubscribe = subscribeConnection(refresh)
-      refresh()
-      interval = window.setInterval(refresh, POLL_INTERVAL_MS)
+      if (controller.signal.aborted) return
+      unsubscribe = subscribeConnection(() => {
+        controller.abort()
+        controller = new AbortController()
+        void poll()
+      })
+      void poll(startedAt)
+      interval = window.setInterval(() => { void poll() }, POLL_INTERVAL_MS)
     })
 
     return () => {
-      stopped = true
       unsubscribe?.()
+      controller.abort()
       if (interval !== undefined) window.clearInterval(interval)
     }
   }, [])

@@ -4,8 +4,10 @@ import { useTranslation } from '@/i18n'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
+import type { UserSettings } from '@/types/settings'
 import type { AutoQuestionSettings } from '../../../../src/shared/autoQuestionSettings'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS } from '../../../../src/shared/autoQuestionSettings'
+import { Badge } from '@/components/ui/Badge'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { SelectField } from '@/components/ui/SelectField'
 import { Switch, type SwitchProps } from '@/components/ui/Switch'
@@ -13,15 +15,27 @@ import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDial
 import { SettingsHelpTopic } from '@/pages/settings/SettingsHelpTopic'
 import { SettingsBlock, SettingsGroup, SettingsRow, SettingsSection, SettingsSwitchRow } from './SettingsSection'
 
+export type PhoneAutomation = Pick<UserSettings, 'agentTeamsEnabled' | 'autoDreamEnabled'>
+
 type AutomationSectionProps = Pick<SwitchProps, 'label' | 'checked' | 'onChange' | 'disabled' | 'description'> & {
   inline: boolean
+  readOnly?: boolean
   title: string
   summary: string
   help: ReactNode
   children?: ReactNode
 }
 
-function AutomationSection({ inline, title, summary, help, children, label, ...toggle }: AutomationSectionProps) {
+function AutomationSection({ inline, readOnly, title, summary, help, children, label, ...toggle }: AutomationSectionProps) {
+  const t = useTranslation()
+  if (readOnly) return (
+    <SettingsRow title={title} description={summary}>
+      <output tabIndex={-1} aria-label={title} className="flex flex-wrap items-center gap-2 text-sm">
+        <span>{t(toggle.checked ? 'settings.plugins.status.enabled' : 'settings.plugins.status.disabled')}</span>
+        <Badge size="sm">{t('settings.agents.readOnly')}</Badge>
+      </output>
+    </SettingsRow>
+  )
   if (inline) return (
     <>
       <SettingsSwitchRow title={label} help={help} {...toggle} />
@@ -42,18 +56,22 @@ function AutomationSection({ inline, title, summary, help, children, label, ...t
   )
 }
 
-export function AgentAutomationSettings({ inline = false, children }: { inline?: boolean; children?: ReactNode }) {
+export function AgentAutomationSettings({ inline = false, phoneAutomation, children }: {
+  inline?: boolean
+  phoneAutomation?: PhoneAutomation
+  children?: ReactNode
+}) {
   const workspace = getPhoneWorkspace()
   const t = useTranslation()
   const timeoutId = useId()
   const addToast = useUIStore((state) => state.addToast)
   const workflowKeywordTriggerEnabled = useSettingsStore((state) => state.workflowKeywordTriggerEnabled)
   const setWorkflowKeywordTriggerEnabled = useSettingsStore((state) => state.setWorkflowKeywordTriggerEnabled)
-  const agentTeamsEnabled = useSettingsStore((state) => state.agentTeamsEnabled)
+  const agentTeamsEnabled = useSettingsStore(state => workspace ? phoneAutomation?.agentTeamsEnabled : state.agentTeamsEnabled)
   const setAgentTeamsEnabled = useSettingsStore((state) => state.setAgentTeamsEnabled)
   const autoQuestion = useSettingsStore((state) => state.autoQuestion)
   const setAutoQuestion = useSettingsStore((state) => state.setAutoQuestion)
-  const autoDreamEnabled = useSettingsStore((state) => state.autoDreamEnabled)
+  const autoDreamEnabled = useSettingsStore(state => workspace ? phoneAutomation?.autoDreamEnabled : state.autoDreamEnabled)
   const setAutoDreamEnabled = useSettingsStore((state) => state.setAutoDreamEnabled)
   const [workflowSaving, setWorkflowSaving] = useState(false)
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
@@ -115,9 +133,10 @@ export function AgentAutomationSettings({ inline = false, children }: { inline?:
         description={t(inline ? 'settings.general.workflowKeywordDescription' : 'settings.general.workflowKeywordHint')}
         help={<SettingsHelpTopic topic="ultracode" />}
       />
-      {!workspace && (
+      {agentTeamsEnabled !== undefined && (
         <AutomationSection
           inline={inline}
+          readOnly={!!workspace}
           title={t('settings.general.agentTeamsTitle')}
           summary={t('settings.general.agentTeamsDescription')}
           checked={agentTeamsEnabled}
@@ -165,9 +184,10 @@ export function AgentAutomationSettings({ inline = false, children }: { inline?:
           </SettingsRow>
         )}
       </AutomationSection>
-      {!workspace && (
+      {autoDreamEnabled !== undefined && (
         <AutomationSection
           inline={inline}
+          readOnly={!!workspace}
           title={t('settings.general.autoDreamTitle')}
           summary={t('settings.general.autoDreamDescription')}
           checked={autoDreamEnabled}

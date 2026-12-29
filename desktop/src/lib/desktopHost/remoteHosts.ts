@@ -39,6 +39,7 @@ export type RemoteMcpChoice = {
   name: string
   status: 'idle' | RemoteSyncStatus | 'restored' | 'changed'
   operation?: RemoteMcpAction
+  unconfirmed?: boolean
   checks?: Partial<Record<RemoteMcpCheck, 'ok' | 'failed'>>
   changes?: string[]
 }

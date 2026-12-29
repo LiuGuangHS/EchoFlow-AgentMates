@@ -16,7 +16,8 @@ const lan: Host = { ...paired, url: 'http://192.168.1.2:3456', auth: 'lan' }
 const credential = 'fixture-credential'
 const tick = () => Bun.sleep(0)
 
-function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({}), drafts = new Drafts()) {
+function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({}), drafts = new Drafts(),
+  pickImages?: Parameters<typeof createWorkspaceBridge>[0]['pickImages']) {
   const events: WorkspaceEvent[] = []
   const actions: unknown[] = []
   const sent: string[] = []
@@ -27,6 +28,7 @@ function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({
     client: new ApiClient(host, credential, { fetch }),
     credential,
     projectRoot: '/private/project',
+    pickImages,
     post(event) { events.push(event) },
     navigate(page) { actions.push(page) },
     openExternal(url) { actions.push(url) },
@@ -63,6 +65,73 @@ function privateStorage() {
   }
   return { records, writes, storage }
 }
+
+test.each([local, lan, paired])('only the active, ready document can pick images on $name', async host => {
+  const calls: string[] = []
+  const image = { name: '拍照.jpg', data: 'YQ==', uri: 'file:///local', path: '/private/photo' }
+  const page = workspace(host, undefined, undefined, async source => {
+    calls.push(source)
+    return source === 'camera' ? [image] : []
+  })
+  const pick = { type: 'pickImages', source: 'camera', id: 1 }
+  page.send(pick)
+  page.send({ type: 'hello' })
+  expect(page.events[0]).toMatchObject({ photoPicker: true })
+  page.send(pick)
+  page.send({ type: 'ready' })
+  page.send({ ...pick, id: 2, source: 'files' })
+  expect(calls).toEqual([])
+  page.send({ ...pick, id: 3 })
+  page.send({ ...pick, id: 3 })
+  page.send({ ...pick, id: 4 })
+  await tick()
+  expect(page.events.filter(e => e.type === 'response' && e.id === 3)).toEqual([
+    { type: 'response', id: 3, status: 200, body: [{ name: '拍照.jpg', data: 'YQ==' }] },
+  ])
+  expect(page.events).toContainEqual({ type: 'response', id: 4, status: 200, body: [] })
+  page.send({ ...pick, source: 'photos', id: 5 })
+  await tick()
+  expect(page.events.at(-1)).toEqual({ type: 'response', id: 5, status: 200, body: [] })
+  expect(calls).toEqual(['camera', 'photos'])
+  expect(JSON.stringify(page.events)).not.toContain('/private/photo')
+  page.dispose()
+})
+
+test.each(['abort', 'host', 'dispose', 'failed'])('drops a late image after %s', async action => {
+  const drafts = new Drafts()
+  const selected = Promise.withResolvers<{ name: string; data: string }[]>()
+  const page = workspace(lan, undefined, drafts, () => selected.promise)
+  page.send({ type: 'hello' })
+  page.send({ type: 'ready' })
+  page.send({ type: 'pickImages', source: 'photos', id: 1 })
+  if (action === 'abort') page.send({ type: 'cancel', id: 1 })
+  if (action === 'host') drafts.workspace.bind(local.id)
+  if (action === 'dispose') page.dispose()
+  if (action === 'failed') page.send({ type: 'failed' })
+  selected.resolve([{ name: 'late.jpg', data: 'YQ==' }])
+  await tick()
+  expect(page.events).toHaveLength(1)
+  page.dispose()
+})
+
+test('image permission, read errors and the complete UTF-8 response limit are reported without exposing native errors', async () => {
+  let count = 0
+  const page = workspace(paired, undefined, undefined, async () => {
+    count++
+    if (count === 1) throw Object.assign(new Error('/private/permission'), { name: 'NotAllowedError' })
+    if (count === 2) throw new Error('/private/image')
+    return [{ name: '照片'.repeat(20) + '.jpg', data: 'A'.repeat(1024 * 1024 - 100) }]
+  })
+  page.send({ type: 'hello' })
+  page.send({ type: 'ready' })
+  for (const [offset, status] of [403, 500, 413].entries()) {
+    const id = offset + 1
+    page.send({ type: 'pickImages', source: 'camera', id })
+    await tick()
+    expect(page.events.at(-1)).toEqual({ type: 'response', id, status })
+  }
+  page.dispose()
+})
 
 test('restores desktop preferences, project and session drafts on cold start without leaking host data', async () => {
   const { records, writes, storage } = privateStorage()

@@ -1,4 +1,5 @@
 import '../../../preload.ts'
+import { feature } from 'bun:bundle'
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,6 +8,8 @@ import * as chromeMcp from '@ant/claude-for-chrome-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import { ListPromptsRequestSchema, ListResourcesRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { CLAUDE_IN_CHROME_MCP_SERVER_NAME as chromeName } from '../../utils/claudeInChrome/common.js'
 import { runCleanupFunctions } from '../../utils/cleanupRegistry.js'
 import * as linked from './InProcessTransport.js'
@@ -16,6 +19,8 @@ import {
   fetchToolsForClient,
   getServerCacheKey,
   getMcpClientCacheKey,
+  getMcpToolsCommandsAndResources,
+  reconnectMcpServerImpl,
   setMcpConnectionClosedHandler,
 } from './client.js'
 import type { ScopedMcpServerConfig } from './types.js'
@@ -119,6 +124,26 @@ describe('MCP connection ownership', () => {
   })
 })
 
+const discoveryCase = 'keeps MCP prompts and resources through discovery and reconnect'
+
+if (!feature('MCP_SKILLS')) {
+  test('MCP_SKILLS with the shipped placeholder preserves connections and SDK list updates', () => {
+    // Bun folds feature() at load time. Exercise the same client and hook with the flag enabled.
+    const child = Bun.spawnSync([
+      process.execPath, '--no-env-file', '--no-install',
+      '--feature=MCP_SKILLS', '--feature=TRANSCRIPT_CLASSIFIER',
+      'test', '--isolate', '--preload', './preload.ts', '--timeout=20000',
+      import.meta.path, join(import.meta.dir, 'useManageMCPConnections.lifecycle.test.tsx'),
+      '-t', [discoveryCase, 'an active unexpected close', 'MCP list change notification cache isolation'].join('|'),
+    ], {
+      cwd: join(import.meta.dir, '../../..'),
+      env: createSandboxedTestEnvironment(root, { ENABLE_CLAUDEAI_MCP_SERVERS: '0' }),
+      timeout: 15_000,
+    })
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+  })
+}
+
 describe('in-process Chrome MCP connection ownership', () => {
   const chromeConfig: ScopedMcpServerConfig = {
     type: 'stdio', command: 'fixture-chrome', args: ['--claude-in-chrome-mcp'], scope: 'dynamic',
@@ -126,6 +151,33 @@ describe('in-process Chrome MCP connection ownership', () => {
 
   afterEach(async () => {
     await clearServerCache(chromeName, chromeConfig)
+  })
+
+  test(discoveryCase, async () => {
+    const server = new Server({ name: 'fixture', version: '1' }, {
+      capabilities: { prompts: {}, resources: {} },
+    })
+    let item = 'first'
+    server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: [{ name: item }] }))
+    server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+      resources: [{ name: item, uri: `fixture://${item}` }],
+    }))
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue(server)
+    const results: Awaited<ReturnType<typeof reconnectMcpServerImpl>>[] = []
+    try {
+      await getMcpToolsCommandsAndResources(result => results.push(result), { [chromeName]: chromeConfig })
+      item = 'second'
+      results.push(await reconnectMcpServerImpl(chromeName, chromeConfig))
+      expect(results).toMatchObject(['first', 'second'].map(name => ({
+        client: { type: 'connected' },
+        commands: [{ name: `mcp__${chromeName}__${name}` }],
+        resources: [{ server: chromeName, uri: `fixture://${name}` }],
+      })))
+      await clearServerCache(chromeName, chromeConfig)
+      expect(server.transport).toBeUndefined()
+    } finally {
+      await server.close()
+    }
   })
 
   test('the bundled connect-only server reports the real handshake timeout and closes both endpoints', async () => {

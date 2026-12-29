@@ -16,7 +16,7 @@ EchoFlow AgentMates 是本地优先的编程 Agent 桌面工作台：多 Agent �
 - Desktop packages from v0.7.7 onward include native components for Computer Use. No Python setup is required. One-time consent covers all supported apps.
 - macOS 14.4+ supports background input with signed components and Accessibility and Screen Recording permissions. Unsigned and ad-hoc signed macOS builds cannot run Computer Use.
 - Windows and Linux use the native agent-desktop runtime. Windows supports background actions on compatible UI Automation controls. Physical input uses the foreground mouse or keyboard. Linux supports background AT-SPI actions in X11 and Wayland graphical sessions. Physical pointer input in ordinary apps requires X11.
-- The public Android pairing build, H5 and messaging relay run tasks on the connected computer or server. The Android ARM64 standalone development build also runs tasks locally with This phone selected. Keep the app in the foreground for local work.
+- The public Android pairing build, H5, and messaging relay run tasks on the connected computer or server. The Android ARM64 standalone development build also runs tasks locally with This phone selected. Keep the app in the foreground for local work.
 - Available models and tool-calling support depend on the selected provider. Provider charges are separate from the desktop download.
 - This is an independent project, not an official Anthropic product. Do not infer redistribution or commercial-use permission from public source visibility.
 

@@ -332,6 +332,34 @@ describe.skipIf(process.platform === 'win32')('WebSocket CLI runtime transitions
     expect((await getRuntimeSettings(sessionId)).model).toBe(expectedModel)
   })
 
+  it('keeps an explicit model context when its qualified name also matches the provider default', async () => {
+    const main = 'vendor:tag:1m'
+    const provider = { ...providers[0]!, models: { ...providers[0]!.models, main } }
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      providers: [provider], activeId: provider.id, providerOrder: [provider.id],
+    })
+    spyOn(ProviderService.prototype, 'getManagedSettings').mockResolvedValue({
+      model: 'vendor:tag', modelContext: '1m', env: { ANTHROPIC_MODEL: main },
+    })
+    expect((await getRuntimeSettings(sessionId)).model).toBe(main)
+  })
+
+  it('inherits the mapped 1m default only when its managed environment includes the suffix', async () => {
+    const provider = {
+      ...providers[0]!,
+      model1mSupport: { main: true, fable: false, haiku: false, sonnet: false, opus: false },
+    }
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      providers: [provider], activeId: provider.id, providerOrder: [provider.id],
+    })
+    const model = provider.models.main
+    const settings = spyOn(ProviderService.prototype, 'getManagedSettings')
+    settings.mockResolvedValue({ model, env: { ANTHROPIC_MODEL: model } })
+    expect((await getRuntimeSettings(sessionId)).model).toBe(model)
+    settings.mockResolvedValue({ model, env: { ANTHROPIC_MODEL: model + '[1m]' } })
+    expect((await getRuntimeSettings(sessionId)).model).toBeUndefined()
+  })
+
   it('blocks input after an accepted installed CLI restart fails and recovers only with fresh input after a valid selection', async () => {
     launchInfo.cliRuntimeId = 'bundled'
     const accepted = deferred()

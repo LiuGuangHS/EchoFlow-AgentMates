@@ -32,7 +32,8 @@ import {
   ProjectPicker,
 } from '../common/project-selection-router.js'
 import {
-  captureSessionBinding, checkSessionBinding, restoreStoredSessionBinding, sessionRestoreNotice,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { ECHOFLOW_PRODUCT_NAME } from '../common/brand.js'
@@ -85,7 +86,10 @@ const sessionWebhooks = new Map<string, string>()
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
-  sessionStore,
+  beforeSelection: chatId => {
+    const previous = sessionStore.get(chatId)
+    return () => previous
+  },
   httpClient,
   defaultWorkDir,
   prepareNewSession,
@@ -383,16 +387,15 @@ async function openSessionForChat(
     clearTransientChatState(chatId)
 
     const sessionId = await httpClient.createSession(workDir)
-    sessionStore.set(chatId, sessionId, workDir, previous)
-    bridge.connectSession(chatId, sessionId)
-    bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
-    const target = captureSessionBinding(chatId, bridge, sessionStore)
+    const target = connectCreatedSession(
+      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
+    )
     const opened = await bridge.waitForOpen(chatId)
-    if (opened) target.assertReady(sessionId)
     if (!opened) {
       await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
+    target.assertReady()
     return target
   } catch (err) {
     await sendText(chatId, `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
@@ -578,11 +581,11 @@ async function routeUserMessage(
     }
     if (!hasAttachments && (trimmed === '/clear' || trimmed === '清空')) {
       const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, sessionRestoreNotice(result))
+      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
+      if (notice) {
+        await sendText(chatId, notice)
         return
       }
-      captureSessionBinding(chatId, bridge, sessionStore, result).assertReady()
       clearTransientChatState(chatId)
       if (!bridge.sendUserMessage(chatId, '/clear')) {
         await sendText(chatId, '⚠️ 无法发送 /clear，请先发送 /new 重新连接会话。')

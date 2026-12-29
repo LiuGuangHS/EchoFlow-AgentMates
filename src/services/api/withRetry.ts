@@ -55,6 +55,7 @@ import {
 } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
 import { isLocalProtocolProxy } from './outputBudget.js'
+import type { RequestAuthorization } from './requestAuthorization.js'
 import { StreamEndedEarlyError } from './streamFallback.js'
 import { StreamWatchdogTimeoutError } from './streamWatchdog.js'
 import { isOpenAIPolicyError } from '../openaiAuth/policyError.js'
@@ -177,6 +178,7 @@ export function hasApiAttemptsLeft(budget: ApiAttemptBudget | undefined): boolea
 
 interface RetryOptions {
   maxRetries?: number
+  authorization?: RequestAuthorization
   model: string
   fallbackModel?: string
   thinkingConfig: ThinkingConfig
@@ -483,7 +485,8 @@ export async function* withRetry<T>(
     ...(isFastModeEnabled() && { fastMode: options.fastMode }),
   }
   let client: Anthropic | null = null
-  let oauthRequest: ReturnType<typeof captureOAuthRequest> = null
+  const previous = options.authorization?.previous?.()
+  let oauthRequest = previous?.oauth ?? null
   let consecutive529Errors = options.initialConsecutive529Errors ?? 0
   let lastError: unknown
   let persistentAttempt = 0
@@ -533,7 +536,7 @@ export async function* withRetry<T>(
         disableKeepAlive()
       }
 
-      const retrying = client !== null
+      const retrying = client !== null || previous !== undefined
       const authFailure =
         (lastError instanceof APIError && lastError.status === 401) ||
         (oauthRequest?.remoteInjected && lastError instanceof APIError && lastError.status === 403) ||
@@ -554,21 +557,25 @@ export async function* withRetry<T>(
         const identity = authFailure && oauthRequest && !oauthRequest.remoteInjected
           ? await oauthRequest.recover()
           : oauthRequest
-        if (oauthRequest && (options.signal?.aborted || !identity?.isCurrent())) break
+        if (options.signal?.aborted || (oauthRequest && !identity?.isCurrent())) break
         const nextClient = await getClient()
         const nextRequest = captureClientOAuthRequest(nextClient, options.model)
-        if (client && !identity && nextRequest) break
+        if (retrying && !identity && nextRequest) break
+        const { baseURL } = nextClient
+        if (retrying && baseURL !== (client?.baseURL ?? previous?.baseURL)) break
         if (identity) {
-          if (!nextRequest || nextClient.baseURL !== client?.baseURL || !identity.isCurrent()) break
+          if (!nextRequest || !identity.isCurrent()) break
           if (authFailure && nextRequest.accessToken !== identity.accessToken) break
         }
         client = nextClient
         oauthRequest = nextRequest
+        if (options.authorization) options.authorization.previous = () => ({ baseURL, oauth: nextRequest })
       }
 
       // Recheck after client creation, including retries that reuse a client.
       // A peer's credentials can change before the config watcher runs.
-      if (retrying && oauthRequest && (!(await oauthRequest.canRetry()) || options.signal?.aborted)) break
+      if (retrying && oauthRequest && !(await oauthRequest.canRetry())) break
+      if (options.signal?.aborted) break
       return await operation(client, attempt, retryContext)
     } catch (error) {
       // Policy rejection is final even when a gateway labels it 401/429/5xx.
@@ -858,7 +865,7 @@ export async function* withRetry<T>(
   }
 
   if (options.signal?.aborted) throw new APIUserAbortError()
-  throw new CannotRetryError(lastError, retryContext)
+  throw new CannotRetryError(lastError ?? new Error('Provider authorization changed before resuming the request'), retryContext)
 }
 
 function getRetryAfter(error: unknown): string | null {

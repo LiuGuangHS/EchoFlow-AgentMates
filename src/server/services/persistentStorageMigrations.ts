@@ -1,9 +1,7 @@
 import * as fs from 'fs/promises'
-import { replaceLockedFile } from '../../utils/lockfile.js'
 import { decodeJsonText } from '../../utils/jsonRead.js'
-import { isBlankFileContent } from './blankFileContent.js'
 import { recoverProviderSettings } from './providerSettingsCommit.js'
-import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
+import { readScheduledTaskSnapshot, withScheduledTaskFileLock, writeScheduledTaskSnapshot } from './scheduledTaskFileLock.js'
 import { assertJsonFileUnchanged, publishJsonFile, withJsonFileLease } from './recoverableJsonFile.js'
 import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
 import * as path from 'path'
@@ -124,21 +122,6 @@ function errnoCode(error: unknown): string | undefined {
 
 function stableStringify(value: unknown): string {
   return JSON.stringify(value, null, 2) + '\n'
-}
-
-async function readScheduledTasks(filePath: string): Promise<unknown> {
-  try {
-    const raw = decodeJsonText(await fs.readFile(filePath))
-    return isBlankFileContent(raw) ? undefined : JSON.parse(raw)
-  } catch (error) {
-    if (errnoCode(error) === 'ENOENT') return undefined
-    throw error
-  }
-}
-
-async function backupFile(filePath: string, suffix: string): Promise<void> {
-  const backupPath = `${filePath}.${suffix}-${Date.now()}-${randomBytes(3).toString('hex')}`
-  await fs.copyFile(filePath, backupPath)
 }
 
 class UnsupportedStorageSchemaError extends Error {}
@@ -294,16 +277,13 @@ async function runPersistentStorageMigrations(configDir: string): Promise<Migrat
   // Task definitions are user-authored data: never quarantine/reset malformed JSON.
   const tasksPath = path.join(configDir, 'scheduled_tasks.json')
   try {
-    await withScheduledTaskFileLock(tasksPath, async file => {
-      const current = await readScheduledTasks(file)
-      if (current === undefined) return
-      const migrated = migrateScheduledTasks(current)
-      const contents = stableStringify(migrated)
-      if (contents === stableStringify(current)) return
-      await backupFile(file, 'bak-before-migration')
-      await replaceLockedFile(file, contents)
-      report.migratedEntries.push('scheduled_tasks.json')
+    const migrated = await withScheduledTaskFileLock(tasksPath, async file => {
+      const snapshot = await readScheduledTaskSnapshot(file)
+      if (!snapshot.needsMigration) return false
+      await writeScheduledTaskSnapshot(snapshot)
+      return true
     })
+    if (migrated) report.migratedEntries.push('scheduled_tasks.json')
   } catch (error) {
     report.failures.push(`scheduled_tasks.json: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -328,7 +308,11 @@ export function ensurePersistentStorageUpgraded(): Promise<MigrationReport> {
   const configDir = getConfigDir()
   if (!migrationPromise || migrationConfigDir !== configDir) {
     migrationConfigDir = configDir
-    migrationPromise = runPersistentStorageMigrations(configDir)
+    const pending = runPersistentStorageMigrations(configDir).catch(error => {
+      if (migrationPromise === pending) migrationPromise = null
+      throw error
+    })
+    migrationPromise = pending
   }
   return migrationPromise
 }

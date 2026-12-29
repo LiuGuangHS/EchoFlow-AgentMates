@@ -50,6 +50,7 @@ const mocks = vi.hoisted(() => ({
   search: vi.fn(),
   browse: vi.fn(),
   wsSend: vi.fn(),
+  synchronized: vi.fn(() => true),
   dialogOpen: vi.fn(),
   webviewDragHandlers: [] as Array<(event: { payload: unknown }) => void>,
   webviewUnlisten: vi.fn(),
@@ -126,8 +127,9 @@ vi.mock('../../api/filesystem', () => ({
 
 vi.mock('../../api/websocket', () => ({
   wsManager: {
+    createClientMessageId: vi.fn(),
     isConnected: vi.fn(() => true),
-    isSynchronized: vi.fn(() => true),
+    isSynchronized: mocks.synchronized,
     getDisconnectSignal: vi.fn(() => true),
     connect: vi.fn(),
     disconnect: vi.fn(),
@@ -883,6 +885,72 @@ describe('ChatInput file mentions', () => {
     restored.unmount()
   })
 
+  it('drops a late album selection after leaving the conversation and still uses the file input for documents', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.photoPicker = true
+    let finish!: (images: Array<{ name: string; data: string }>) => void
+    const pick = vi.fn().mockReturnValue(new Promise(resolve => { finish = resolve }))
+    workspace.pickImages = pick
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    viewportMocks.isMobile = true
+    const view = render(<ChatInput compact sessionId={sessionId} />)
+    const file = vi.spyOn(view.container.querySelector<HTMLInputElement>('input[type="file"]')!, 'click')
+    const open = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+      fireEvent.click(screen.getByText('Add files or photos'))
+    }
+    open()
+    fireEvent.click(screen.getByText('Choose files'))
+    expect(file).toHaveBeenCalledOnce()
+    open()
+    fireEvent.click(screen.getByText('Choose from photos'))
+    expect(pick).toHaveBeenCalledExactlyOnceWith('photos', expect.any(AbortSignal))
+    view.rerender(<ChatInput compact sessionId={sessionId} visible={false} />)
+    expect(pick.mock.calls[0]![1].aborted).toBe(true)
+    await act(async () => finish([{ name: 'late.jpg', data: 'cGl4ZWxz' }]))
+    expect(workspace.getSessionDraft(sessionId)).toBeUndefined()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('keeps a restored empty phone session on its original project without requesting repository controls', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    viewportMocks.isMobile = true
+    useSessionStore.setState(state => ({
+      sessions: state.sessions.map(s => ({ ...s, messageCount: 0, workDir: '/project/Notes', projectRoot: '/project/Notes' })),
+    }))
+    useChatStore.setState(state => ({ sessions: { [sessionId]: { ...state.sessions[sessionId]!, messages: [] } } }))
+    workspace.saveSessionDraft(sessionId, { input: 'resume once', attachments: [] })
+    await act(async () => { render(<ChatInput variant="hero" />) })
+    expect(getComposerText()).toBe('resume once')
+    expect(mocks.getRepositoryContext).not.toHaveBeenCalled()
+    expect(screen.getByText('Notes')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({ type: 'user_message', content: 'resume once' }))
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
+
+  it('only retries a returned first turn on a synchronized connection and retains its unconfirmed handoff', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    workspace.transferFirstDraft(sessionId, { input: 'recover here', attachments: [], workDir: '/project', team: false }, '/project')
+    workspace.restoreFirstDraft(sessionId)
+    render(<ChatInput compact sessionId={sessionId} />)
+    setComposerText('edited retry')
+    const run = () => fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    mocks.synchronized.mockReturnValueOnce(false)
+    run()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    expect(getComposerText()).toBe('edited retry')
+    run()
+    expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({ type: 'user_message', content: 'edited retry' }))
+    expect(mocks.create).not.toHaveBeenCalled()
+    expect(workspace.getSessionDraft(sessionId)).toBeUndefined()
+    expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('edited retry')
+  })
+
   it.each(['unconfirmed', 'received', 'newer input', 'image only', 'mention'] as const)(
     'checks the first send against the original session before restoring a phone draft (%s)', async outcome => {
       const frames: WorkspaceRequest[] = []
@@ -1354,16 +1422,40 @@ describe('ChatInput file mentions', () => {
         attachments: [{ type: 'image', name: 'chat.png', data: 'data:image/png;base64,AAAA' }],
       })
     })
-    const remove = await screen.findByRole('button', { name: 'Remove chat.png' })
+    const remove = screen.getByRole('button', { name: 'Remove chat.png' })
     view.rerender(<ChatInput compact visible={visible} />)
     const editor = getComposerView()
     const focus = vi.spyOn(editor, 'focus')
     remove.focus()
-    await act(async () => { fireEvent.click(remove) })
+    fireEvent.click(remove)
+    await Promise.resolve()
     expect(remove).not.toBeInTheDocument()
     expect(focus).toHaveBeenCalledTimes(visible ? 1 : 0)
     if (visible) expect(editor.dom).toHaveFocus()
     else expect(editor.dom).not.toHaveFocus()
+    // The pending prefill frame must not focus a second time or revive a hidden chat.
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    expect(focus).toHaveBeenCalledTimes(visible ? 1 : 0)
+  })
+
+  it.each(['visible', 'hidden', 'disabled'])('returns focus after removing the last image in a %s chat', async state => {
+    useChatStore.getState().setComposerDraft(sessionId, {
+      input: 'draft',
+      attachments: [{ id: 'shot', type: 'image', name: 'chat.png', data: 'data:image/png;base64,AAAA' }],
+    })
+    if (state === 'disabled') useChatStore.getState().setPreparingTurn(sessionId, true)
+    render(<ChatInput compact visible={state !== 'hidden'} />)
+    const remove = await screen.findByRole('button', { name: 'Remove chat.png' })
+    const editor = getComposerView()
+    const focus = vi.spyOn(editor, 'focus')
+    remove.focus()
+    fireEvent.click(remove)
+    await Promise.resolve()
+    expect(remove).not.toBeInTheDocument()
+    expect(focus).toHaveBeenCalledTimes(state === 'visible' ? 1 : 0)
+    if (state === 'visible') expect(editor.dom).toHaveFocus()
+    else expect(editor.dom).not.toHaveFocus()
+    expect(getComposerText()).toBe('draft')
   })
 
   it('does not replay a handled browser screenshot after the composer remounts', async () => {
@@ -2442,6 +2534,80 @@ describe('ChatInput file mentions', () => {
       setComposerText(text, text.length)
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     }
+
+    it('distinguishes queued attachments and describes each action without exposing model-only paths', () => {
+      const store = useChatStore.getState()
+      store.queueUserMessage(sessionId, {
+        content: 'model-only prompt', displayContent: 'same',
+        attachments: [{ type: 'file', path: '/hidden/internal.bin', name: 'internal.bin' }],
+        displayAttachments: [{ type: 'file', name: 'frontend.ts' }],
+      })
+      store.queueUserMessage(sessionId, {
+        content: 'same', displayContent: 'same',
+        attachments: [{ type: 'file', path: 'C:\\repo\\backend.ts' }],
+      })
+      render(<ChatInput compact />)
+      const rows = screen.getAllByTestId('pending-user-message')
+      for (const [index, name] of ['frontend.ts', 'backend.ts'].entries()) {
+        const row = within(rows[index]!)
+        expect(row.getByText(name)).toBeVisible()
+        expect(row.getByText('same')).toBeVisible()
+        expect(rows[index]).not.toHaveTextContent(/model-only|internal|repo/)
+        for (const button of row.getAllByRole('button')) {
+          expect(button).toHaveAccessibleDescription(expect.stringContaining(name))
+        }
+      }
+      const first = within(rows[0]!)
+      fireEvent.click(first.getByRole('button', { name: 'Edit queued message' }))
+      expect(first.getByText('frontend.ts')).toBeVisible()
+      setQueuedPromptText('revised')
+      fireEvent.click(first.getByRole('button', { name: 'Save' }))
+      expect(first.getByText('frontend.ts')).toBeVisible()
+      expect(first.getByText('revised')).toBeVisible()
+      expect(first.getByRole('button', { name: 'Edit queued message' })).toHaveFocus()
+      fireEvent.click(within(rows[1]!).getByRole('button', { name: 'Edit queued message' }))
+      fireEvent.keyDown(screen.getByLabelText('Queued message text'), { key: 'Escape' })
+      expect(within(rows[1]!).getByRole('button', { name: 'Edit queued message' })).toHaveFocus()
+      expect(frames()).toEqual([])
+    })
+
+    it('blocks a refused CLI retry until approvals clear and sends the original attachment without consuming a new draft', async () => {
+      const store = useChatStore.getState()
+      const clientMessageId = crypto.randomUUID()
+      const attachments = [{ type: 'file' as const, path: '/repo/one.ts' }]
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce(clientMessageId)
+      store.sendMessage(sessionId, 'same', attachments)
+      store.handleServerMessage(sessionId, { type: 'status', state: 'thinking', stopTurnId: 'first', clientMessageId })
+      store.handleServerMessage(sessionId, { type: 'error', code: 'RUNTIME_BUSY', message: 'busy', clientMessageId })
+      render(<ChatInput compact />)
+      setComposerText('keep this')
+      const row = within(screen.getByTestId('pending-user-message'))
+      const resend = row.getByRole('button', { name: 'Resend' })
+      act(() => store.handleServerMessage(sessionId, { type: 'permission_request', requestId: 'approval', toolName: 'Read', input: {} }))
+      expect(resend).toBeDisabled()
+      await complete()
+      expect(resend).toBeEnabled()
+      expect(resend).toHaveAccessibleDescription(/one\.ts/)
+      expect(frames()).toHaveLength(1)
+      fireEvent.click(resend)
+      expect(frames()).toHaveLength(2)
+      expect(frames()[1]).toMatchObject({ content: 'same', attachments })
+      expect(getComposerText()).toBe('keep this')
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+    })
+
+    it('locks a refused CLI retry after binding an ACP runtime', () => {
+      const store = useChatStore.getState()
+      const clientMessageId = crypto.randomUUID()
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce(clientMessageId)
+      store.sendMessage(sessionId, 'check locally')
+      store.handleServerMessage(sessionId, { type: 'error', code: 'RUNTIME_BUSY', message: 'busy', clientMessageId })
+      store.handleServerMessage(sessionId, { type: 'antigravity_session', state: 'active' })
+      render(<ChatInput compact />)
+      expect(screen.getByRole('button', { name: 'Resend' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Delete queued message' })).toBeEnabled()
+      expect(frames()).toHaveLength(1)
+    })
 
     it.each(['Save', 'Cancel'] as const)('holds the whole queue across a tab switch and a new turn until explicit send after %s', async action => {
       const panel = render(<ChatInput compact />)
@@ -3914,16 +4080,19 @@ describe('ChatInput file mentions', () => {
 
     it('keeps the original queue and respects a server refusal to discard the replacement', async () => {
       const finishRead = await startWorktreeSend()
+      // Another test sends a prompt to the default fixture ID. Its optimistic
+      // title stays pending until the server confirms it in a later listing.
+      const replacementId = 'unclaimed-queue-replacement'
       mocks.list.mockImplementationOnce(async () => ({ sessions: useSessionStore.getState().sessions }))
       mocks.discardPlaceholder.mockRejectedValueOnce(new Error('session already claimed'))
       mocks.create.mockImplementationOnce(async () => {
         useChatStore.getState().queueUserMessage(sessionId, { content: 'keep in queue', displayContent: 'keep in queue' })
-        return { sessionId: 'created-session', workDir: '/repo' }
+        return { sessionId: replacementId, workDir: '/repo' }
       })
       await finishRead()
-      expect(mocks.discardPlaceholder.mock.calls).toEqual([['created-session']])
+      expect(mocks.discardPlaceholder.mock.calls).toEqual([[replacementId]])
       expect(mocks.delete).not.toHaveBeenCalled()
-      expect(useSessionStore.getState().sessions.map(row => row.id)).toContain('created-session')
+      expect(useSessionStore.getState().sessions.map(row => row.id)).toContain(replacementId)
       expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages?.[0]?.content).toBe('keep in queue')
       expect(getComposerText()).toBe('send once')
       expect(mocks.wsSend).not.toHaveBeenCalled()
@@ -5506,6 +5675,23 @@ describe('ChatInput file mentions', () => {
 
     chooseModel()
     expect(await screen.findByTestId('model-selector-dropdown')).toBeVisible()
+  })
+
+  it('opens the paired browser list from the active chat without requiring an on-screen replay anchor', async () => {
+    viewportMocks.isMobile = true
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.browserViewer = true
+    const openBrowser = vi.spyOn(workspace, 'openBrowser').mockReturnValue(true)
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    render(<ChatInput />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    const sheet = within(screen.getByTestId('mobile-composer-sheet'))
+    expect(sheet.queryByRole('button', { name: 'Browser' })).toBeNull()
+    act(() => useChatStore.getState().handleServerMessage(sessionId, { type: 'browser_activity', sessionId, activities: [] }))
+    fireEvent.click(sheet.getByRole('button', { name: 'Browser' }))
+    expect(screen.queryByTestId('mobile-composer-sheet')).toBeNull()
+    await waitFor(() => expect(openBrowser).toHaveBeenCalledExactlyOnceWith(sessionId))
+    expect(mocks.wsSend).not.toHaveBeenCalled()
   })
 
   it('moves the low-frequency controls off the phone toolbar into the + sheet', async () => {

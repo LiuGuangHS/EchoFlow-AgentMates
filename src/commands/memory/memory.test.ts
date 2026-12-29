@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { Children, isValidElement, type ReactNode } from 'react'
 import {
   getOriginalCwd, getProjectRoot, setOriginalCwd, setProjectRoot,
 } from '../../bootstrap/state.js'
 import { getAutoMemEntrypoint, getAutoMemPath } from '../../memdir/paths.js'
 import * as instructions from '../../utils/claudemd.js'
+import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import * as gitignore from '../../utils/git/gitignore.js'
 import { getProjectDir } from '../../utils/sessionStoragePortable.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
@@ -101,6 +102,71 @@ test('/memory requires a choice and can restore and revoke local memory without 
   expect(await readFile(join(legacy, 'MEMORY.md'), 'utf8')).toBe('original')
   expect(JSON.parse(await readFile(local, 'utf8'))).toEqual(JSON.parse(initial))
   expect(await readdir(legacy)).toEqual(['MEMORY.md'])
+})
+
+test.skipIf(process.platform !== 'linux')('/memory offers both native desktop and NFC legacy paths only by choice', async () => {
+  const native = join(home, 'cafe\u0301')
+  const normalized = native.normalize('NFC')
+  await mkdir(join(native, '.git'), { recursive: true })
+  await mkdir(join(normalized, '.git'), { recursive: true })
+  setOriginalCwd(native)
+  setProjectRoot(native)
+  spies.push(spyOn(process, 'cwd').mockReturnValue(native))
+  const folders = [native, normalized].map(cwd => join(getProjectDir(cwd), 'memory'))
+  for (const folder of folders) {
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'MEMORY.md'), 'old')
+  }
+  expect(folders).not.toContain(resolve(getAutoMemPath()))
+  const { menu } = await open('recover')
+  expect(menu?.options.map(option => option.value).sort()).toEqual(['cancel', ...folders].sort())
+  menu!.onChange(folders[0]!)
+  restart()
+  expect(resolve(getAutoMemPath())).toBe(folders[0]!)
+  expect(await readdir(normalized)).toEqual(['.git'])
+  const reset = await open('reset')
+  reset.menu!.onChange('reset')
+  restart()
+  expect(folders).not.toContain(resolve(getAutoMemPath()))
+})
+
+test('/memory reset follows storage relocation and rechecks the mapping before removing the override', async () => {
+  const oldRoot = process.env.CLAUDE_CONFIG_DIR!
+  const current = getAutoMemEntrypoint()
+  const recover = await open('recover')
+  recover.menu!.onChange(legacy)
+  const configured = await readFile(local, 'utf8')
+  const migrated = join(home, 'moved')
+  process.env.CLAUDE_CONFIG_DIR = migrated
+  const destination = join(migrated, relative(oldRoot, legacy))
+  const migratedCurrent = join(migrated, relative(oldRoot, current))
+  await mkdir(destination, { recursive: true })
+  await mkdir(dirname(migratedCurrent), { recursive: true })
+  await writeFile(join(destination, 'MEMORY.md'), 'moved notes')
+  await writeFile(migratedCurrent, 'dedicated')
+  const internal = getEchoFlowInternalDir(migrated)
+  await mkdir(internal, { recursive: true })
+  const mapTo = (to: string) => writeFile(join(internal, 'storage-relocations.json'), JSON.stringify({
+    version: 2, previousRoots: [oldRoot], mappings: [{ from: oldRoot, to }],
+  }))
+  await mapTo('.')
+  restart()
+  expect(await readFile(getAutoMemEntrypoint(), 'utf8')).toBe('moved notes')
+  const pending = await open('reset')
+  expect(pending.menu?.options.at(-1)?.label).toContain(destination)
+  await mapTo('other')
+  pending.menu!.onChange('reset')
+  expect(await readFile(local, 'utf8')).toBe(configured)
+  expect((await open('reset')).menu).toBeUndefined()
+
+  await mapTo('.')
+  const reset = await open('reset')
+  reset.menu!.onChange('reset')
+  restart()
+  expect(JSON.parse(await readFile(local, 'utf8'))).toEqual({ future: { keep: true }, autoMemoryEnabled: true })
+  expect(await readFile(getAutoMemEntrypoint(), 'utf8')).toBe('dedicated')
+  expect(await readFile(join(legacy, 'MEMORY.md'), 'utf8')).toBe('original')
+  expect(await readFile(join(destination, 'MEMORY.md'), 'utf8')).toBe('moved notes')
 })
 
 test('/memory offers a previous checkout for explicit recovery even after empty prompt setup', async () => {

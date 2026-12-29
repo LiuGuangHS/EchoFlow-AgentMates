@@ -6,6 +6,7 @@ import { marketApi } from '../api/market'
 import { useMarketStore } from '../stores/marketStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useSkillStore } from '../stores/skillStore'
+import { SETTINGS_TAB_ID, useTabStore } from '../stores/tabStore'
 import { useUIStore } from '../stores/uiStore'
 import type { NormalizedSkillDetail } from '../types/market'
 import { Market } from './Market'
@@ -147,8 +148,38 @@ it('offers no install when the ClawHub detail still has no publisher', async () 
   render(<Market />)
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Install' })) })
   expect(useMarketStore.getState().detail?.installState).toBe('not-installable')
+  expect(screen.getByRole('button', { name: 'Installed skills' })).toBeEnabled()
   expect(screen.queryByTestId('market-install-button')).toBeNull()
   expect(screen.queryByRole('dialog')).toBeNull()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('offers the local installed skills browser for an unverified copy without deleting it', async ({ onTestFinished }) => {
+  const { tabs, activeTabId } = useTabStore.getState()
+  const { pendingSettingsTab } = useUIStore.getState()
+  onTestFinished(() => {
+    useTabStore.setState({ tabs, activeTabId })
+    useUIStore.setState({ pendingSettingsTab })
+    useSkillStore.getState().clearSelection()
+  })
+  vi.spyOn(useTabStore.getState(), 'saveTabs').mockImplementation(() => {})
+  useSkillStore.setState({ selectedSkillContext: '/fixture/old', isDetailLoading: true })
+  const conflict = { ...bob, installState: 'not-installable' as const, notInstallableReason: 'name-conflict' as const }
+  useMarketStore.setState({ items: [alice, conflict] })
+  vi.spyOn(marketApi, 'detail').mockResolvedValueOnce({ skill: conflict, sourceStatus: { status: 'ok' } })
+  render(<Market />)
+  const card = within(screen.getAllByRole('article')[1]!)
+  fireEvent.click(card.getByRole('button', { name: 'Demo' }))
+  await screen.findByTestId('market-not-installable-reason')
+  expect(screen.getByTestId('skill-detail-meta-line')).toHaveTextContent('Publisher (@bob)')
+  expect(screen.getByText('@bob')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Uninstall' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Install' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Installed skills' }))
+  expect(useSkillStore.getState().selectedSkillContext).toBeNull()
+  expect(useSkillStore.getState().isDetailLoading).toBe(false)
+  expect(useUIStore.getState().pendingSettingsTab).toBe('skills')
+  expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
   expect(api.post).not.toHaveBeenCalled()
 })
 

@@ -88,9 +88,12 @@ const remoteControlServerCommand =
 const voiceCommand = feature('VOICE_MODE')
   ? require('./commands/voice/index.js').default
   : null
-const forceSnip = feature('HISTORY_SNIP')
-  ? require('./commands/force-snip.js').default
-  : null
+const forceSnipModule: typeof import('./commands/force-snip.js') | null =
+  feature('HISTORY_SNIP') ? require('./commands/force-snip.js') : null
+const forceSnip: Command | null =
+  forceSnipModule && !Object.hasOwn(forceSnipModule, '__stubMissing')
+    ? forceSnipModule.default
+    : null
 const workflowsCmd = (
   require('./commands/workflows/index.js') as typeof import('./commands/workflows/index.js')
 ).default

@@ -1,17 +1,19 @@
 import { DefaultIdentityProviderConfig, NoAuthSigner } from '@smithy/core'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
-import { expect, mock, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { getAnthropicClient } from '../../services/api/client.js'
 import * as auth from '../auth.js'
+import * as log from '../log.js'
 import * as proxy from '../proxy.js'
 import {
   applyBedrockRegionPrefix,
   createBedrockRuntimeClient,
   getBedrockInferenceProfiles,
+  getInferenceProfileBackingModel,
   isFoundationModel,
 } from './bedrock.js'
 
@@ -23,22 +25,111 @@ mock.module('@anthropic-ai/bedrock-sdk', () => ({ AnthropicBedrock: anthropic })
 class ListInferenceProfilesCommand {
   constructor(readonly input: unknown) {}
 }
+class GetInferenceProfileCommand {
+  constructor(readonly input: unknown) {}
+}
+type ProfileCommand = ListInferenceProfilesCommand | GetInferenceProfileCommand
+const send = mock<(command: ProfileCommand) => Promise<unknown>>()
+const destroy = mock<() => void>()
 const control = mock(function (options: unknown) {
-  return {
-    options,
-    async send(command: ListInferenceProfilesCommand) {
-      expect(command).toBeInstanceOf(ListInferenceProfilesCommand)
-      expect(command.input).toEqual({ typeEquals: 'SYSTEM_DEFINED' })
-      return { inferenceProfileSummaries: [{ inferenceProfileId: 'us.anthropic.fixture' }] }
-    },
-  }
+  return { options, send, destroy }
 })
-mock.module('@aws-sdk/client-bedrock', () => ({ BedrockClient: control, ListInferenceProfilesCommand }))
+const loadControl = mock(() => ({
+  BedrockClient: control,
+  ListInferenceProfilesCommand,
+  GetInferenceProfileCommand,
+}))
+mock.module('@aws-sdk/client-bedrock', loadControl)
+
+beforeEach(() => {
+  control.mockClear()
+  send.mockReset()
+  destroy.mockClear()
+})
+
+afterEach(() => {
+  getBedrockInferenceProfiles.cache.clear?.()
+  getInferenceProfileBackingModel.cache.clear?.()
+})
 
 const cached = { accessKeyId: 'exported', secretAccessKey: 'secret', sessionToken: 'session' }
 const defaults = { accessKeyId: 'proxy', secretAccessKey: 'default' }
 const endpoint = 'http://127.0.0.1:4099'
 const proxyUrl = 'http://127.0.0.1:4088'
+
+describe('Bedrock control plane', () => {
+  const profile = 'us.anthropic.fixture'
+  const failure = new Error('control plane unavailable')
+
+  test.each(['success', 'empty', 'failure'])('releases the list client after %s', async outcome => {
+    using refresh = spyOn(auth, 'refreshAndGetAwsCredentials').mockResolvedValue(null)
+    using awsProxy = spyOn(proxy, 'getAWSClientProxyConfig').mockResolvedValue({})
+    using errors = spyOn(log, 'logError').mockImplementation(() => {})
+    if (outcome === 'empty') {
+      send.mockResolvedValueOnce({})
+    } else {
+      send.mockResolvedValueOnce({
+        inferenceProfileSummaries: [{ inferenceProfileId: 'other.model' }],
+        nextToken: 'page-two',
+      })
+      send.mockImplementationOnce(async () => {
+        await Promise.resolve()
+        expect(destroy).not.toHaveBeenCalled()
+        if (outcome === 'failure') throw failure
+        return { inferenceProfileSummaries: [{ inferenceProfileId: profile }] }
+      })
+    }
+
+    if (outcome === 'failure') {
+      await expect(getBedrockInferenceProfiles()).rejects.toBe(failure)
+      expect(errors).toHaveBeenCalledWith(failure)
+    } else {
+      expect(await getBedrockInferenceProfiles()).toEqual(outcome === 'empty' ? [] : [profile])
+    }
+    expect(control).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(outcome === 'empty' ? 1 : 2)
+    expect(send).toHaveBeenNthCalledWith(1, new ListInferenceProfilesCommand({
+      typeEquals: 'SYSTEM_DEFINED',
+    }))
+    if (outcome !== 'empty') {
+      expect(send).toHaveBeenNthCalledWith(2, new ListInferenceProfilesCommand({
+        typeEquals: 'SYSTEM_DEFINED', nextToken: 'page-two',
+      }))
+    }
+    expect(destroy).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([
+    {
+      name: 'success',
+      response: { models: [{ modelArn: 'arn:aws:bedrock:us-west-2::foundation-model/anthropic.fixture' }] },
+      expected: 'anthropic.fixture',
+    },
+    { name: 'no models', response: { models: [] }, expected: null },
+    { name: 'missing ARN', response: { models: [{}] }, expected: null },
+    { name: 'failure', response: failure, expected: null },
+  ])('releases the profile client after $name', async ({ response, expected }) => {
+    using refresh = spyOn(auth, 'refreshAndGetAwsCredentials').mockResolvedValue(null)
+    using awsProxy = spyOn(proxy, 'getAWSClientProxyConfig').mockResolvedValue({})
+    using errors = spyOn(log, 'logError').mockImplementation(() => {})
+    send.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      expect(destroy).not.toHaveBeenCalled()
+      if (response instanceof Error) throw response
+      return response
+    })
+
+    expect(await getInferenceProfileBackingModel(profile)).toBe(expected)
+    expect(control).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]?.[0]).toBeInstanceOf(GetInferenceProfileCommand)
+    expect(send.mock.calls[0]?.[0].input).toEqual({ inferenceProfileIdentifier: profile })
+    if (response instanceof Error) expect(errors).toHaveBeenCalledWith(response)
+    else expect(errors).not.toHaveBeenCalled()
+    expect(destroy).toHaveBeenCalledTimes(1)
+    expect(loadControl).toHaveBeenCalledTimes(1)
+  })
+})
 
 test('Bedrock distinguishes foundation resources from profiles without rewriting foundation ARNs', () => {
   const id = 'anthropic.claude-sonnet-4-5-20250929-v1:0'
@@ -105,7 +196,7 @@ for (const { name, credentials, bearer, skip, refreshes } of [
       requestHandler = proxyConfig.requestHandler
       using awsProxy = spyOn(proxy, 'getAWSClientProxyConfig').mockResolvedValue(proxyConfig)
       anthropic.mockClear()
-      control.mockClear()
+      send.mockResolvedValueOnce({ inferenceProfileSummaries: [{ inferenceProfileId: 'us.anthropic.fixture' }] })
 
       await getAnthropicClient({ maxRetries: 2, model: 'fixture-small' })
       expect(anthropic).toHaveBeenCalledTimes(1)
@@ -125,6 +216,9 @@ for (const { name, credentials, bearer, skip, refreshes } of [
       })
 
       expect(await getBedrockInferenceProfiles()).toEqual(['us.anthropic.fixture'])
+      expect(send.mock.calls[0]?.[0]).toBeInstanceOf(ListInferenceProfilesCommand)
+      expect(send.mock.calls[0]?.[0].input).toEqual({ typeEquals: 'SYSTEM_DEFINED' })
+      expect(destroy).toHaveBeenCalledTimes(1)
       expect(control).toHaveBeenCalledTimes(1)
       expect(control).toHaveBeenCalledWith({
         region: 'us-west-2',
@@ -167,7 +261,6 @@ for (const { name, credentials, bearer, skip, refreshes } of [
         runtime.destroy()
       }
     } finally {
-      getBedrockInferenceProfiles.cache.clear?.()
       requestHandler?.destroy()
       for (const key of Object.keys(process.env)) delete process.env[key]
       Object.assign(process.env, previous)

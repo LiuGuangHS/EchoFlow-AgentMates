@@ -67,11 +67,13 @@ export function initWorkspacePersistence(
     clearTimeout(timer)
     flush()
   }
+  // PhoneWorkspace starts first and closes its preference port on pagehide.
+  // Flush in capture while the port can still forward the final layout.
   const hasWindow = typeof window !== 'undefined'
-  if (hasWindow) window.addEventListener('pagehide', flushPending)
+  if (hasWindow) window.addEventListener('pagehide', flushPending, true)
 
   return () => {
-    if (hasWindow) window.removeEventListener('pagehide', flushPending)
+    if (hasWindow) window.removeEventListener('pagehide', flushPending, true)
     flushPending()
     unsubscribe()
   }

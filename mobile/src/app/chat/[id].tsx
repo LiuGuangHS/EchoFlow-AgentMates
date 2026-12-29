@@ -15,7 +15,7 @@ import { phoneId } from '../../core/localRuntime'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
 import { createChatState, sameReferences, type ChatState } from '../../core/chat'
-import { selectToolApproval, takeNotificationApproval, watchToolApprovals } from '../../core/approvalHandoff'
+import { approvalKey, selectToolApproval, takeNotificationApproval, watchToolApprovals } from '../../core/approvalHandoff'
 import { ChatRecovery } from '../../core/chatRecovery'
 import { setSessionArchived } from '../../core/sessionArchive'
 import { ApiError, type ApiClient } from '../../core/client'
@@ -490,9 +490,8 @@ function ChatSession({
       onState: (value) => {
         if (alive) {
           if (local) {
-            // The system may pause JS timers. Use the live chat to wake the
-            // existing notification path only when a decision or turn changes.
-            const request = value.permissions[0]?.requestId
+            // 后台计时器可能暂停。通知跟随服务端活动列表的队首，即使卡片已切到下一条。
+            const request = value.permissions[0] && approvalKey(value.permissions[0])
             if (request !== pendingRequest || (wasRunning && !value.turnActive)) refreshDashboard()
             pendingRequest = request
             wasRunning = value.turnActive
@@ -794,7 +793,7 @@ function ChatSession({
     client,
     sessionId: id,
     ready,
-    signal: JSON.stringify([state.teamPlanSignal, state.permissions.map(item => item.requestId)]),
+    signal: JSON.stringify([state.teamPlanSignal, state.permissions.map(approvalKey)]),
     inspecting: panel === 'team',
     turnActive: state.turnActive,
   })
@@ -1026,7 +1025,7 @@ function ChatSession({
         loaded.owner !== client || channel?.connection !== 'ready' || connectionRef.current !== 'ready') return
     const request = state.permissions.find(item => item.requestId === tap.requestId)
     const response = request && channel.state.permissions.includes(request) && approvalOwner(request) !== null &&
-      notificationPermissionResponse(channel.state, tap.action, tap.requestId)
+      notificationPermissionResponse(channel.state, tap.action, tap.requestId, tap.requestInstanceId)
     if (!response) {
       setNotice('这条审批已经处理过，或者需要在会话里作答，请核对当前状态。')
       return
@@ -1077,7 +1076,7 @@ function ChatSession({
   const send = (message: ClientMessage) => {
     const live = transport.current?.state
     if (message.type === 'permission_response' || message.type === 'ask_user_question_activity') {
-      if (!live || !approval || approvalWaiting || approval.requestId !== message.requestId ||
+      if (!live || !approval || approvalWaiting || approvalKey(approval) !== approvalKey(message) ||
           activeApproval.current !== state.approval || currentBinding.current !== binding ||
           connectionEpoch.current !== workbenchEpoch || connectionRef.current !== 'ready') return false
       const current = selectToolApproval(hostId, live)
@@ -1094,8 +1093,11 @@ function ChatSession({
 
   function respondToRuntime(action: 'allow' | 'deny' | 'always') {
     const response = action === 'always' && approval && choices?.alwaysLabel
-      ? { type: 'permission_response' as const, requestId: approval.requestId, allowed: true, rule: 'always' }
-      : notificationPermissionResponse(state, action, approval?.requestId)
+      ? {
+          type: 'permission_response' as const, requestId: approval.requestId, allowed: true, rule: 'always',
+          ...(approval.requestInstanceId && { requestInstanceId: approval.requestInstanceId }),
+        }
+      : notificationPermissionResponse(state, action, approval?.requestId, approval?.requestInstanceId)
     if (response) send(response)
   }
   /** 往前翻一批（两页）；in-flight 只认 ref，避免重复请求。更早的内容接在倒置列表末尾（画面顶部），阅读位置不动。 */
@@ -2084,7 +2086,7 @@ function ChatSession({
               />
             ) : (
               <Approval
-                key={approval.requestId}
+                key={approvalKey(approval)}
                 request={approval}
                 ownerKey={legacyOwner}
                 client={client}

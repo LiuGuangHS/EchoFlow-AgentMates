@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { MouseEvent as ReactMouseEvent } from 'react'
+import type { MouseEvent as ReactMouseEvent, RefObject } from 'react'
 import { ChevronDown, Folder, MessageSquare, MousePointerClick, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { attachmentImageSource } from '../../lib/attachmentImages'
@@ -86,7 +86,25 @@ function canUseTrigger(trigger: HTMLElement) {
   return true
 }
 
-function removalFocusTarget(tray: HTMLElement, index: number, allowEditor: boolean) {
+// The tray can unmount during removal. Only its original, still available
+// editor may reclaim focus after that commit.
+export function useAttachmentEditorFocus(
+  editor: RefObject<{ focus(): void }>,
+  container: RefObject<HTMLElement>,
+  enabled: boolean,
+  owner?: string | number | null,
+) {
+  const scope = useMemo(() => ({ owner, enabled }), [owner, enabled])
+  const current = useRef(scope)
+  useLayoutEffect(() => { current.current = scope }, [scope])
+
+  return useCallback(() => {
+    if (!scope.enabled || current.current !== scope) return
+    if (container.current && canUseTrigger(container.current)) editor.current?.focus()
+  }, [scope, container, editor])
+}
+
+function removalFocusTarget(tray: HTMLElement, index: number) {
   // Prefer the next preview, then work backwards. A read-only file can
   // have no focusable control at all.
   const cards = Array.from(tray.children)
@@ -95,16 +113,6 @@ function removalFocusTarget(tray: HTMLElement, index: number, allowEditor: boole
     const action = card.querySelector('button')
     if (action && canUseTrigger(action)) return action
   }
-  if (!allowEditor) return
-
-  // An answer's label precedes its attachments. The other composers can
-  // also contain a queued edit, so only consider editors after this tray.
-  const label = tray.previousElementSibling
-  if (label instanceof HTMLLabelElement && label.control instanceof HTMLTextAreaElement &&
-      tray.parentElement?.contains(label.control)) return label.control
-  const panel = tray.closest('.glass-panel--composer, [data-testid="user-message-editor"]')
-  const editors = panel?.querySelectorAll<HTMLElement>('[data-composer-editor]') ?? []
-  return Array.from(editors).find(editor => tray.compareDocumentPosition(editor) & Node.DOCUMENT_POSITION_FOLLOWING)
 }
 
 export function AttachmentGallery({ attachments, variant = 'message', onRemove, onFocusEditor }: Props) {
@@ -295,9 +303,8 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
     const tray = composerTrayRef.current
     // Only a keyboard activation should bring up an editor on a phone.
     const restoreFocus = tray && document.activeElement === trigger && canUseTrigger(trigger)
-    const allowEditor = !touch || event.detail === 0
-    const target = restoreFocus ? removalFocusTarget(tray, index, allowEditor && !onFocusEditor) : null
-    const focusEditor = allowEditor ? onFocusEditor : undefined
+    const target = restoreFocus ? removalFocusTarget(tray, index) : null
+    const focusEditor = !touch || event.detail === 0 ? onFocusEditor : undefined
     onRemove?.(id)
     if (!restoreFocus || (!target && !focusEditor)) return
     // Removing the last item unmounts the entire tray. Respect any focus

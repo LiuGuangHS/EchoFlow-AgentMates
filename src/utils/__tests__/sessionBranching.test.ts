@@ -1,9 +1,10 @@
 import { describe, expect, it, spyOn } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import { mkdtemp, open, readFile, readdir, rename, rm, writeFile, type FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SerializedMessage } from '../../types/logs.js'
-import { createSessionBranch, deriveFirstPrompt, SessionBranchingError } from '../sessionBranching.js'
+import { createSessionBranch, deriveFirstPrompt, getUniqueForkName, SessionBranchingError } from '../sessionBranching.js'
 import { loadTranscriptFromFile } from '../sessionStorage.js'
 
 function messageId(row: { uuid: string }): string {
@@ -31,6 +32,25 @@ async function withTranscript(
     expect(await readFile(sourceTranscriptPath, 'utf8')).toBe(transcript)
   } finally {
     await rm(cwd, { recursive: true, force: true })
+  }
+}
+
+async function trackReads(path: string) {
+  const file = await open(path, 'r')
+  const prototype = Object.getPrototypeOf(file) as {
+    read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>
+  }
+  await file.close()
+  const whole = spyOn(fs, 'readFile')
+  const ranges = spyOn(prototype, 'read')
+  return {
+    whole,
+    rangeBytes: () => ranges.mock.calls.reduce((total, call) => total + call[2], 0),
+    largestRead: () => ranges.mock.calls.reduce((largest, call) => Math.max(largest, call[2]), 0),
+    restore() {
+      ranges.mockRestore()
+      whole.mockRestore()
+    },
   }
 }
 
@@ -105,29 +125,32 @@ describe('sessionBranching', () => {
   })
 
   it('applies only snips completed at the target and bridges consecutive legacy progress records', async () => {
+    const removed = crypto.randomUUID()
+    const kept = crypto.randomUUID()
     const snip = (uuid: string, parentUuid: string, removedUuids: string[]) => ({
       type: 'system', uuid, parentUuid, snipMetadata: { removedUuids },
     })
     await withTranscript([
-      message('root', null), message('removed', 'root'), message('kept', 'removed'),
-      snip('before', 'kept', ['removed']),
+      message('root', null), message(removed, 'root'), message(kept, removed),
+      snip('before', kept, [removed]),
       { type: 'progress', uuid: 'p1', parentUuid: 'before' },
       { type: 'progress', uuid: 'p2', parentUuid: 'p1' },
-      message('target', 'p2', 'assistant'), snip('later', 'target', ['kept']),
+      message('target', 'p2', 'assistant'), snip('later', 'target', [kept]),
     ], async source => {
       const child = await createSessionBranch({ ...source, targetMessageId: 'target' })
       const log = await loadTranscriptFromFile(child.forkPath)
-      expect(log.messages.map(messageId)).toEqual(['root', 'kept', 'before', 'target'])
+      expect(log.messages.map(messageId)).toEqual(['root', kept, 'before', 'target'])
     })
   })
 
   it('does not recover a sibling through a tool group removed by a completed snip', async () => {
+    const removed = crypto.randomUUID()
     const assistant = (uuid: string, parentUuid: string) => ({
       ...message(uuid, parentUuid, 'assistant'), message: { role: 'assistant', id: 'group', content: uuid },
     })
     await withTranscript([
-      message('root', null), assistant('removed', 'root'), assistant('sibling', 'removed'),
-      { type: 'system', uuid: 'before', parentUuid: 'removed', snipMetadata: { removedUuids: ['removed'] } },
+      message('root', null), assistant(removed, 'root'), assistant('sibling', removed),
+      { type: 'system', uuid: 'before', parentUuid: removed, snipMetadata: { removedUuids: [removed] } },
       message('target', 'before'),
     ], async source => {
       const original = await loadTranscriptFromFile(source.sourceTranscriptPath)
@@ -135,6 +158,22 @@ describe('sessionBranching', () => {
       const child = await createSessionBranch({ ...source, targetMessageId: 'target' })
       const log = await loadTranscriptFromFile(child.forkPath)
       expect(log.messages.map(messageId)).toEqual(['root', 'before', 'target'])
+    })
+  })
+
+  it.each(['system', 'user'])('ignores invalid snip metadata on a %s row in both resume and branch', async type => {
+    const kept = crypto.randomUUID()
+    const removedUuids = type === 'system' ? [kept, 'not-a-uuid'] : [kept]
+    await withTranscript([
+      message(kept, null),
+      { ...message('before', kept, type), snipMetadata: { removedUuids } },
+      message('target', 'before', 'assistant'),
+    ], async source => {
+      const original = await loadTranscriptFromFile(source.sourceTranscriptPath)
+      expect(original.messages.map(messageId)).toEqual([kept, 'before', 'target'])
+      const child = await createSessionBranch({ ...source, targetMessageId: 'target' })
+      const log = await loadTranscriptFromFile(child.forkPath)
+      expect(log.messages.map(messageId)).toEqual([kept, 'before', 'target'])
     })
   })
 
@@ -251,6 +290,141 @@ describe('sessionBranching', () => {
     })
   })
 
+  it('keeps the earlier directory when branching again before a legacy worktree entry', async () => {
+    await withTranscript([
+      { ...message('start', null), cwd: '/repo' },
+      { type: 'worktree-state', worktreeSession: { worktreeName: 'topic', worktreePath: '/tree', originalCwd: '/repo' } },
+      { ...message('inside', 'start', 'assistant'), cwd: '/tree' },
+    ], async source => {
+      const child = await createSessionBranch({ ...source, targetMessageId: 'inside' })
+      expect(child.workDir).toBe('/tree')
+      const earlier = await createSessionBranch({
+        sourceSessionId: child.sessionId, sourceTranscriptPath: child.forkPath, targetMessageId: 'start',
+      })
+      expect(earlier.workDir).toBe('/repo')
+      expect(await readFile(earlier.forkPath, 'utf8')).not.toContain('/tree')
+    })
+  })
+
+  it('keeps an explicit caller directory for old internal branches without a recorded cwd', async () => {
+    await withTranscript([
+      { ...message('old', null), cwd: undefined },
+      { ...message('selected', 'old', 'assistant'), cwd: undefined },
+    ], async source => {
+      const child = await createSessionBranch({ ...source, targetMessageId: 'selected' })
+      expect(child.workDir).toBe(source.sourceWorkDir)
+      const saved = (await readFile(child.forkPath, 'utf8')).trim().split('\n').map(row => JSON.parse(row))
+      expect(saved).toContainEqual(expect.objectContaining({ type: 'session-meta', workDir: source.sourceWorkDir }))
+      expect((await createSessionBranch(source)).workDir).toBe(source.sourceWorkDir)
+    })
+  })
+
+  it('keeps a known launch directory for an internal worktree fork that has not moved into the checkout', async () => {
+    const tree = { worktreeName: 'topic', worktreePath: '/tree', originalCwd: '/repo' }
+    await withTranscript([
+      { type: 'session-meta', workDir: '/repo', repository: { worktree: true, repoRoot: '/repo' } },
+      { type: 'worktree-state', worktreeSession: tree },
+      { ...message('selected', null), cwd: '/repo' },
+    ], async source => {
+      const child = await createSessionBranch({
+        ...source, targetMessageId: 'selected', sourceWorkDir: '/repo',
+        sourceWorktreeSession: { ...tree, sessionId: source.sourceSessionId },
+      })
+      expect(child.workDir).toBe('/repo')
+      expect((await loadTranscriptFromFile(child.forkPath)).worktreeSession).toMatchObject({ worktreePath: '/tree' })
+    })
+  })
+
+  it('does not carry a compacted checkout cwd past its exit when the target has no directory', async () => {
+    await withTranscript([
+      { ...message('old', null), cwd: '/tree/nested' },
+      { type: 'worktree-state', worktreeSession: { worktreeName: 'topic', worktreePath: '/tree', originalCwd: '/repo' } },
+      { type: 'system', subtype: 'compact_boundary', uuid: 'boundary', parentUuid: null, logicalParentUuid: 'old', cwd: undefined },
+      { ...message('summary', 'boundary'), cwd: '/tree/nested', isCompactSummary: true },
+      { type: 'worktree-state', worktreeSession: null },
+      { ...message('selected', 'summary', 'assistant'), cwd: undefined },
+      { type: 'session-meta', workDir: '/future' },
+    ], async source => {
+      const child = await createSessionBranch({ ...source, targetMessageId: 'selected', sourceWorkDir: '/future' })
+      expect(child.workDir).toBe('/repo')
+      expect((await loadTranscriptFromFile(child.forkPath)).worktreeSession).toBeNull()
+    })
+  })
+
+  it('uses the recorded return subdirectory after a legacy worktree exit', async () => {
+    await withTranscript([
+      { type: 'worktree-state', worktreeSession: { worktreeName: 'topic', worktreePath: '/tree', originalCwd: '/repo' } },
+      { ...message('inside', null), cwd: '/tree' },
+      { type: 'worktree-state', worktreeSession: null },
+      { ...message('outside', 'inside'), cwd: '/repo/app' },
+      { ...message('selected', 'outside', 'assistant'), cwd: undefined },
+    ], async source => {
+      const child = await createSessionBranch({ ...source, targetMessageId: 'selected' })
+      expect(child.workDir).toBe('/repo/app')
+      expect((await loadTranscriptFromFile(child.forkPath)).worktreeSession).toBeNull()
+    })
+  })
+
+  it('does not infer a compacted directory from a turn already removed by a snip', async () => {
+    const removed = crypto.randomUUID()
+    await withTranscript([
+      { ...message(removed, null), cwd: '/discarded' },
+      { type: 'system', uuid: 'snip', parentUuid: removed, cwd: undefined, snipMetadata: { removedUuids: [removed] } },
+      { type: 'system', subtype: 'compact_boundary', uuid: 'boundary', parentUuid: null, logicalParentUuid: 'snip', cwd: undefined },
+      { ...message('summary', 'boundary'), isCompactSummary: true, cwd: undefined },
+    ], async ({ sourceSessionId, sourceTranscriptPath, sourceWorkDir }) => {
+      await expect(createSessionBranch({ sourceSessionId, sourceTranscriptPath, targetMessageId: 'summary' }))
+        .rejects.toMatchObject({ code: 'INVALID_TARGET' })
+      expect(await readdir(sourceWorkDir)).toEqual([sourceSessionId + '.jsonl'])
+    })
+  })
+
+  it('rejects an explicit cut without any usable directory before creating a file', async () => {
+    await withTranscript([
+      { ...message('selected', null), cwd: undefined },
+      { type: 'session-meta', workDir: '/future' },
+    ], async source => {
+      await expect(createSessionBranch({ ...source, targetMessageId: 'selected', sourceWorkDir: '/future' }))
+        .rejects.toMatchObject({ code: 'INVALID_TARGET' })
+      expect(await readdir(source.sourceWorkDir)).toEqual([source.sourceSessionId + '.jsonl'])
+    })
+  })
+
+  it('keeps the explicit project when a normal cwd changes after leaving a worktree', async () => {
+    await withTranscript([
+      { type: 'session-meta', workDir: '/repo/pkg' },
+      { ...message('start', null), cwd: '/repo/pkg' },
+      { type: 'worktree-state', worktreeSession: { worktreeName: 'topic', worktreePath: '/tree', originalCwd: '/repo' } },
+      { type: 'session-meta', workDir: '/tree' },
+      { ...message('inside', 'start', 'assistant'), cwd: '/tree' },
+      { type: 'worktree-state', worktreeSession: null },
+      { ...message('outside', 'inside'), cwd: '/repo/pkg' },
+      { ...message('selected', 'outside', 'assistant'), cwd: '/repo/pkg/src' },
+    ], async source => {
+      const child = await createSessionBranch({ ...source, targetMessageId: 'selected' })
+      expect(child.workDir).toBe('/repo/pkg')
+      expect((await loadTranscriptFromFile(child.forkPath)).worktreeSession).toBeNull()
+    })
+  })
+
+  it('reopens a default CLI fork outside the worktree after an explicit exit', async () => {
+    await withTranscript([
+      { type: 'session-meta', workDir: '/repo' },
+      { ...message('start', null), cwd: '/repo' },
+      { type: 'worktree-state', worktreeSession: { worktreeName: 'topic', worktreePath: '/tree', originalCwd: '/repo' } },
+      { type: 'session-meta', workDir: '/tree' },
+      { ...message('inside', 'start', 'assistant'), cwd: '/tree' },
+      { type: 'worktree-state', worktreeSession: null },
+      { ...message('outside', 'inside'), cwd: '/repo' },
+    ], async source => {
+      const child = await createSessionBranch({ ...source, sourceWorkDir: '/repo' })
+      const reopened = await loadTranscriptFromFile(child.forkPath)
+      expect(reopened.worktreeSession).toBeNull()
+      expect(child.workDir).toBe('/repo')
+      expect(reopened.messages.map(messageId)).toEqual(['start', 'inside', 'outside'])
+    })
+  })
+
   it('rejects a later external binding even when selecting an earlier CLI message', async () => {
     await withTranscript([
       message('target', null),
@@ -259,6 +433,117 @@ describe('sessionBranching', () => {
       await expect(createSessionBranch({ ...source, targetMessageId: 'target' }))
         .rejects.toMatchObject({ code: 'UNSUPPORTED_BINDING' })
       expect(await readdir(source.sourceWorkDir)).toEqual([source.sourceSessionId + '.jsonl'])
+    })
+  })
+
+  it('reads the source once and only recent title bytes from large siblings for an early fork', async () => {
+    const title = (customTitle: string) => ({ type: 'custom-title', customTitle })
+    const large = { type: 'user', uuid: 'large', parentUuid: 'target', message: { role: 'user', content: 'x'.repeat(1024 * 1024) } }
+    await withTranscript([
+      message('root', null), { ...message('target', 'root', 'assistant'), extension: { keep: '中文' } },
+      large, title('root (Branch)'),
+    ], async source => {
+      const peer = join(source.sourceWorkDir, 'sibling.jsonl')
+      const body = JSON.stringify(large) + '\n' + JSON.stringify(title('root (Branch 2)')) + '\n'
+      await writeFile(peer, body)
+      const sourceBytes = (await fs.stat(source.sourceTranscriptPath)).size
+      const reads = await trackReads(peer)
+      try {
+        const child = await createSessionBranch({ ...source, targetMessageId: 'target' })
+        expect(child.title).toBe('root (Branch 3)')
+        expect(child.serializedMessages.map(messageId)).toEqual(['root', 'target'])
+        expect(child.serializedMessages.at(-1)).toMatchObject({ extension: { keep: '中文' } })
+        const fullBytes = reads.whole.mock.calls.reduce((total, [path]) =>
+          total + (path === peer ? Buffer.byteLength(body) : path === source.sourceTranscriptPath ? sourceBytes : 0), 0)
+        expect(fullBytes + reads.rangeBytes()).toBeLessThanOrEqual(sourceBytes + 64 * 1024)
+      } finally {
+        reads.restore()
+      }
+    })
+  })
+
+  it('bounds early fork reads across long records and preserves the full selected payload', async () => {
+    const content = '文'.repeat(400_000)
+    const selected = { ...message('target', null), message: { role: 'user', content }, extra: { keep: true } }
+    const later = { ...message('later', 'target'), message: { role: 'user', content } }
+    await withTranscript([
+      selected, later, { type: 'session-meta', runtimeModelId: 'future' },
+      { type: 'custom-title', customTitle: 'long (Branch)' },
+    ], async source => {
+      const sibling = join(source.sourceWorkDir, 'middle.jsonl')
+      await writeFile(sibling, JSON.stringify(later) + '\n' +
+        JSON.stringify({ type: 'custom-title', customTitle: 'long (Branch 2)' }) + '\n' + JSON.stringify(later))
+      const reads = await trackReads(sibling)
+      try {
+        const child = await createSessionBranch({ ...source, targetMessageId: 'target', title: 'long' })
+        expect(child.title).toBe('long (Branch 3)')
+        expect(child.serializedMessages).toHaveLength(1)
+        expect(child.serializedMessages[0]).toMatchObject({ message: { content }, extra: { keep: true } })
+        expect(reads.whole).not.toHaveBeenCalled()
+        expect(reads.largestRead()).toBeLessThanOrEqual(1024 * 1024)
+        expect(reads.rangeBytes()).toBeGreaterThan(4 * 1024 * 1024)
+      } finally {
+        reads.restore()
+      }
+    })
+  })
+
+  it('keeps checking late bindings without treating a later replacement as adjacent', async () => {
+    const result = {
+      type: 'user', uuid: 'target', parentUuid: null,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read', content: 'body' }] },
+    }
+    const future = {
+      type: 'content-replacement',
+      replacements: [{ kind: 'tool-result', toolUseId: 'read', replacement: 'later' }],
+    }
+    await withTranscript([
+      result, message('unrelated', 'target', 'assistant'), future,
+      { ...message('large', 'unrelated'), message: { role: 'user', content: 'x'.repeat(512 * 1024) } },
+    ], async source => {
+      const fork = () => createSessionBranch({ ...source, targetMessageId: 'target' })
+      const child = await fork()
+      expect(child.contentReplacementRecords).toEqual([])
+      expect(await readFile(child.forkPath, 'utf8')).not.toContain('later')
+      const length = (await fs.stat(source.sourceTranscriptPath)).size
+      try {
+        await fs.appendFile(source.sourceTranscriptPath, JSON.stringify({
+          type: 'session-meta', executionBinding: { schemaVersion: 2, driverId: 'future' },
+        }) + '\n')
+        await expect(fork()).rejects.toMatchObject({ code: 'UNSUPPORTED_BINDING' })
+        expect(await readdir(source.sourceWorkDir)).toHaveLength(2)
+      } finally {
+        await fs.truncate(source.sourceTranscriptPath, length)
+      }
+    })
+  })
+
+  it('reuses verified middle and missing titles, invalidating rewrites and explicit clears', async () => {
+    const line = (customTitle: string) => JSON.stringify({ type: 'custom-title', customTitle }) + '\n'
+    const body = JSON.stringify({ type: 'user', message: { content: '长'.repeat(32_768) } }) + '\n'
+    await withTranscript([message('root', null)], async source => {
+      const named = join(source.sourceWorkDir, 'legacy.jsonl')
+      const other = join(source.sourceWorkDir, 'automatic.jsonl')
+      await writeFile(named, body + line(' task (Branch) ') + body)
+      await writeFile(other, body + JSON.stringify({ type: 'ai-title', aiTitle: 'task (Branch 2)' }) + '\n' + body)
+      const name = () => getUniqueForkName('task', source.sourceWorkDir)
+      expect(await name()).toBe('task (Branch 2)')
+      const reads = await trackReads(named)
+      try {
+        expect(await name()).toBe('task (Branch 2)')
+        expect(reads.whole).not.toHaveBeenCalled()
+        expect(reads.rangeBytes()).toBeLessThan(64 * 1024)
+      } finally {
+        reads.restore()
+      }
+      const replacement = join(source.sourceWorkDir, 'replacement.tmp')
+      await writeFile(replacement, body + line(' other(Branch) ') + body)
+      await rename(replacement, named)
+      expect(await name()).toBe('task (Branch)')
+      await fs.appendFile(other, line('task (Branch)'))
+      expect(await name()).toBe('task (Branch 2)')
+      await fs.appendFile(other, line('') + body)
+      expect(await name()).toBe('task (Branch)')
     })
   })
 

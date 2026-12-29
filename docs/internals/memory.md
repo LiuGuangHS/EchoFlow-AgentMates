@@ -127,7 +127,7 @@ Claude：[立即保存为 feedback 类型记忆]
 ```
 <data-root>/
 └── projects/
-    └── {项目路径哈希}/
+    └── <memory-id>/
         └── memory/                    ← 自动记忆目录
             ├── MEMORY.md              ← 索引文件（始终加载到上下文）
             ├── user_role.md           ← 用户画像记忆
@@ -138,6 +138,15 @@ Claude：[立即保存为 feedback 类型记忆]
                 ├── MEMORY.md
                 └── ...
 ```
+
+默认的 `<memory-id>` 同时标识项目的实际位置和目录实例。同一 Git 仓库的关联工作树共享记忆。两个路径即使只相差连字符和下划线，也各有自己的记忆目录。在原址重新创建仓库或迁移到另一块磁盘时，可能会看到新的空目录。
+
+### 找回旧记忆
+
+1. 在桌面「设置 → 记忆」中打开旧目录，核对文件归属。旧版可能把路径相似的项目保存在同一个目录。
+2. 在该项目的启动目录运行交互式 CLI，输入 `/memory recover`，选择要继续使用的目录并确认。默认选项为取消。已经设过自定义目录时，先检查已有设置。
+3. 重启会话。从这个目录启动的会话会通过 `.claude/settings.local.json` 中的 `autoMemoryDirectory` 原位读写所选目录。若项目换了路径，可在本地设置中填写核对过的旧目录绝对路径，范围见下方的自定义记忆目录。
+4. 要撤回通过命令恢复的选择，回到同一启动目录运行 `/memory reset`，确认后重启。恢复和撤回都保留两处的原文件。
 
 ### 记忆文件格式
 
@@ -188,7 +197,7 @@ Claude：[本次对话中不使用任何记忆内容]
 
 ### 手动编辑
 
-直接编辑 `<data-root>/projects/{hash}/memory/` 下的文件，或使用 `/memory` 命令。
+可通过 `/memory` 选择文件，也可直接编辑当前记忆目录中的 Markdown 文件。
 
 ### 禁用自动记忆
 
@@ -265,4 +274,4 @@ Claude：[本次对话中不使用任何记忆内容]
 | 禁用自动记忆 | `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` |
 | 禁用 AutoDream | `settings.json` 中 `"autoDreamEnabled": false` |
 | 手动整合记忆 | `/dream` 命令 |
-| 查看记忆目录 | `<data-root>/projects/{hash}/memory/` |
+| 查看默认记忆目录 | `<data-root>/projects/<memory-id>/memory/` |

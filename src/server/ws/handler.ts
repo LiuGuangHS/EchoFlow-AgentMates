@@ -82,12 +82,14 @@ import { CLI_RUNTIME_APPLIED_EVENT, RUNTIME_CONFIG_APPLIED_EVENT } from './event
 import { resolveClaudeCodeRuntimeId, resolveClaudeCodeRuntimePath, type ClaudeCodeRuntimeId } from '../services/claudeCodeRuntimeService.js'
 
 import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../../constants/messages.js'
+import { INTERRUPT_MESSAGE, INTERRUPT_MESSAGE_FOR_TOOL_USE } from '../../utils/messages.js'
 
 import * as os from 'node:os'
 import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 
 import {
   ConversationStartupError,
+  ControlRequestNotSentError,
   ControlRequestOutcomeUnknownError,
   conversationService,
   type ScheduledTaskProcess,
@@ -300,6 +302,7 @@ type RuntimeOverride = RuntimeModes & {
   modelId: string
   effort?: string
   requestedConfig?: RuntimeConfig
+  approvedPlan?: boolean
 }
 
 const strictCollaborationRuntimeSessions = new Set<string>()
@@ -320,6 +323,7 @@ type TurnDelivery = {
 }
 
 type ActiveUserTurnState = {
+  cliInput?: { sender: SessionConnection; clientMessageId: string; superseded?: boolean }
   runtimeHost?: RuntimeHost
   localController?: AbortController
   guideQueue?: Promise<void>
@@ -330,7 +334,7 @@ type ActiveUserTurnState = {
   messageSent: boolean
   collaborationAck?: 'queued' | 'consumed'
   sendStarted?: boolean
-  interruptBoundaryPending?: boolean
+  interruptBoundaryPending?: boolean | 'lead-only'
   waitingAfterEarlierResult?: boolean
   replacementAfterStop?: boolean
   expectedReplayUuid?: string
@@ -876,7 +880,7 @@ export function listMobileSessionActivity() {
   ])
   return [...ids].filter(id => !conversationService.isTeamWorkerSession(id)).map(id => {
     const activityState = getSessionChatActivityState(id)
-    const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id)[0] : undefined
+    const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id, true)[0] : undefined
     const pending = activityState === 'waiting'
       ? (activeUserTurns.get(id)?.runtimeHost ?? engineOutputs.get(id)?.host)?.pendingApprovals(id)[0] : undefined
     const computerUse = activityState === 'waiting' ? computerUseApprovalService.getPendingRequests(id)[0] : undefined
@@ -893,6 +897,7 @@ export function listMobileSessionActivity() {
       ...(timing ? { stalled: activityState === 'running' && timing.completedAt === undefined && Date.now() - timing.lastProgressAt >= 300000 } : {}),
       ...(request ? {
         requestId: request.requestId,
+        ...(request.requestInstanceId && { requestInstanceId: request.requestInstanceId }),
         toolName: request.toolName,
         preview: preview || (request.toolName === 'AskUserQuestion' ? '等待你回答问题' : request.toolName === 'ExitPlanMode' ? '计划等待确认' : '等待工具权限确认'),
         ...(request.autoAnswerDeadline !== undefined ? { autoAnswerDeadline: request.autoAnswerDeadline } : {}),
@@ -1216,6 +1221,16 @@ export const handleWebSocket = {
         delete message.replyAnchor
       }
 
+      // A notification or replay can arrive after a process replacement. Do
+      // not cancel a timer or broadcast a rejection for the new holder.
+      if ((message.type === 'permission_response' || message.type === 'ask_user_question_activity') &&
+          message.requestInstanceId !== undefined && !pendingPermissionTool(ws.data.sessionId, message)) {
+        if (ws.data.clientKind !== 'pet' && conversationService.hasPendingPermissionRequest(ws.data.sessionId, message.requestId)) {
+          syncPermissionRequests(ws)
+        }
+        return
+      }
+
       if (migrationMaintenance.isActive && message.type !== 'ping' && message.type !== 'sync_state') {
         if (message.type === 'user_message') releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
         if (
@@ -1229,6 +1244,7 @@ export const handleWebSocket = {
             message: 'Data migration is in progress',
             code: 'MIGRATION_IN_PROGRESS',
             requestId: message.requestId,
+            ...(message.type === 'permission_response' && { requestInstanceId: message.requestInstanceId }),
             permissionType: message.type === 'permission_response' ? 'tool' : 'computer_use',
             approvalOutcome: 'rejected',
           })
@@ -1621,6 +1637,7 @@ async function runBoundRuntimeTurn(
   historyText: string,
   workDir: string,
   ws: SessionConnection,
+  admissionCurrent: () => boolean,
 ) {
   const { browserSessions: browsers, localTools } = ws.data
   const owner = host.getSession(sessionId)
@@ -1629,7 +1646,8 @@ async function runBoundRuntimeTurn(
   const uuid = turn.expectedReplayUuid!
   const ownsTurn = () => activeUserTurns.get(sessionId) === turn
   const current = () => ownsTurn() && !turn.cancelled
-  const canSubmit = () => current() && isCurrentRuntime(host, sessionId, owner)
+  const canSubmit = () => current() && isCurrentRuntime(host, sessionId, owner) &&
+    (turn.messageSent || admissionCurrent())
   const background = engineOutputs.get(sessionId)
   if (background?.owner === owner) {
     if (host.pendingApprovals(sessionId).length) throw ApiError.conflict('Resolve the active request first')
@@ -1692,8 +1710,9 @@ async function runBoundRuntimeTurn(
         await sessionService.appendRuntimeMessage(sessionId, owner, { dispatch: uuid }, () => phase() !== undefined)
         bridgeChanged = owner.isNativeBridgeCurrent?.() === false
       }
-      if (bridgeChanged && canSubmit()) turn.nativeDispatch = 'stopped'
-      if (turn.cancelled || bridgeChanged) {
+      const revoked = !admissionCurrent()
+      if ((bridgeChanged || revoked) && current() && isCurrentRuntime(host, sessionId, owner)) turn.nativeDispatch = 'stopped'
+      if (turn.cancelled || bridgeChanged || revoked) {
         await markUnsent()
         outcome = 'not_sent'
         settled = true
@@ -1835,6 +1854,18 @@ async function runBoundRuntimeTurn(
   }
 }
 
+function refuseSupersededCliInput(sessionId: string, turn: ActiveUserTurnState) {
+  const input = turn.cliInput
+  if (!input?.superseded || turn.cancelled || turn.messageSent || turn.runtimeHost) return
+  turn.cliInput = undefined
+  if (activeSessions.get(sessionId)?.has(input.sender)) {
+    sendMessage(input.sender, {
+      type: 'error', code: 'RUNTIME_BUSY', clientMessageId: input.clientMessageId,
+      message: 'Another input replaced this message before it was sent.',
+    })
+  }
+}
+
 async function handleUserMessage(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'user_message' }>,
@@ -1875,6 +1906,18 @@ async function handleUserMessage(
     return
   }
 
+  // Approval validation still needs the planning turn's identity. An explicit
+  // follow-up replaces the automatic continuation, not that turn's ownership.
+  if (!delivery) {
+    for (const approval of approvalTransitions.get(sessionId)?.values() ?? []) {
+      if (!approval || approval.started || approval.controller.signal.aborted) continue
+      approval.waitingInput = true
+      const transition = await waitForRuntimeTransitionBeforeUserTurn(ws, sessionId, message.replyAnchor)
+      if (!transition.ok || approval.controller.signal.aborted || migrationMaintenance.isActive) return
+      break
+    }
+  }
+
   // Keep a stopped-turn fence until the replacement replay proves that later
   // output belongs to this turn, while allowing validated input to start its
   // own activity lifecycle.
@@ -1887,8 +1930,22 @@ async function handleUserMessage(
   activeTurn.replacementAfterStop =
     sessionStopRequested.has(sessionId) || agentStopRequestedSessions.has(sessionId)
   activeTurn.admissionPending = !collaboration
+  const previous = activeUserTurns.get(sessionId)
+  if (!delivery && !desktopSlashCommand && message.replyAnchor === undefined && !message.nativeMessageUuid &&
+      !ws.data.runtimeHost?.hasSession(sessionId) && typeof message.clientMessageId === 'string' &&
+      /^[\w-]{1,128}$/.test(message.clientMessageId)) {
+    activeTurn.cliInput = { sender: ws, clientMessageId: message.clientMessageId }
+  }
   activeUserTurns.set(sessionId, activeTurn)
-  sendMessage(ws, { type: 'status', state: 'thinking', verb: 'Thinking' })
+  if (previous?.cliInput && !previous.messageSent && !previous.cancelled) {
+    previous.cliInput.superseded = true
+    // Once sendMessage starts, only a pre-write veto proves non-delivery.
+    if (!previous.sendStarted) refuseSupersededCliInput(sessionId, previous)
+  }
+  sendMessage(ws, {
+    type: 'status', state: 'thinking', verb: 'Thinking',
+    ...(activeTurn.cliInput && { clientMessageId: activeTurn.cliInput.clientMessageId }),
+  })
   releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
   nonAgentStopRequestedSessions.delete(sessionId)
   clearBackgroundTaskDisconnectCeiling(sessionId)
@@ -1897,6 +1954,19 @@ async function handleUserMessage(
     async id => Boolean(await sessionService.getSessionSummary(id)))
   if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
   let admission: Awaited<ReturnType<typeof admitSessionUserTurn>> | undefined
+  const admissionCurrent = () => admission?.isCurrent?.() ?? true
+  const canSendInput = () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && admissionCurrent()
+  function rejectChangedAdmission() {
+    if (admissionCurrent() || activeTurn.messageSent) return false
+    if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return true
+    releaseUserTurnWithoutResult(sessionId, activeTurn)
+    sendMessage(ws, {
+      type: 'error', replyAnchor: message.replyAnchor, retryable: true,
+      code: 'SESSION_ADMISSION_CHANGED', message: 'Session admission changed before delivery. Retry the turn.',
+    })
+    sendMessage(ws, { type: 'status', state: 'idle' })
+    return true
+  }
   if (!collaboration) {
     try {
       admission = await admitSessionUserTurn(
@@ -1920,6 +1990,7 @@ async function handleUserMessage(
   }
   try {
     if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
+    if (rejectChangedAdmission()) return
     activeTurn.admissionPending = false
     if (!delivery) emitSessionTurnEvent({ type: 'user-input', sessionId })
 
@@ -1939,6 +2010,7 @@ async function handleUserMessage(
     if (delivery) {
       await getCliDeliveryLaunch(sessionId)
       if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
+      if (rejectChangedAdmission()) return
       if (delivery.scheduledTask) emitSessionTurnEvent({ type: 'user-input', sessionId })
     }
     const host = ws.data.runtimeHost
@@ -1991,7 +2063,9 @@ async function handleUserMessage(
       if (!workDir) throw ApiError.conflict('Runtime workspace is unavailable')
       await withRuntimeCheckout(workDir, async () => {
         if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
-        await runBoundRuntimeTurn(host, sessionId, activeTurn, message, content, workDir, ws)
+        if (rejectChangedAdmission()) return
+        await runBoundRuntimeTurn(host, sessionId, activeTurn, message, content, workDir, ws, admissionCurrent)
+        rejectChangedAdmission()
       })
       return
     }
@@ -2034,6 +2108,10 @@ async function handleUserMessage(
 
     if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
 
+    if (rejectChangedAdmission()) {
+      discardActiveTitleTurn(sessionId, titleTurnNumber)
+      return
+    }
     // 启动 CLI 子进程（如果还没有）
     try {
       await ensureCliSessionStarted(ws, sessionId, 'user_message')
@@ -2127,7 +2205,7 @@ async function handleUserMessage(
           const request = delivery.scheduledTask
             ? { subtype: 'enqueue_scheduled_task', message_id: delivery.messageId, text: content, scheduled_task: delivery.scheduledTask, start_if_idle: true }
             : { subtype: 'enqueue_session_message', message_id: delivery.messageId, sender_session_id: delivery.sourceSessionId, text: content, start_if_idle: true }
-          const canSend = () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && (delivery.canSend?.() ?? true)
+          const canSend = () => canSendInput() && (delivery.canSend?.() ?? true)
           let result: Record<string, unknown>
           try {
             result = await conversationService.requestControl(
@@ -2165,8 +2243,11 @@ async function handleUserMessage(
       content,
       message.attachments,
       {
-        canSend: () =>
-          activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled,
+        canSend: () => {
+          const current = canSendInput()
+          if (!current) refuseSupersededCliInput(sessionId, activeTurn)
+          return current
+        },
         messageUuid: activeTurn.expectedReplayUuid,
         ...(ws.data.browserSessions && !desktopSlashCommand && message.replyAnchor === undefined
           ? { browserSessions: ws.data.browserSessions } : {}),
@@ -2194,9 +2275,10 @@ async function handleUserMessage(
     }
     if (!sent) {
       removeActiveTurnOutputCallback()
-      releaseUserTurnWithoutResult(sessionId, activeTurn)
       removeTitleOutputCallback?.()
       discardActiveTitleTurn(sessionId, titleTurnNumber)
+      if (rejectChangedAdmission()) return
+      releaseUserTurnWithoutResult(sessionId, activeTurn)
       sendMessage(ws, {
         type: 'error', replyAnchor: message.replyAnchor,
         message: 'CLI process is not running. The session may have ended or the process crashed.',
@@ -2942,7 +3024,12 @@ async function handlePrewarmSession(ws: SessionConnection) {
 
 const EXIT_PLAN_MODE_TOOL_NAME = 'ExitPlanMode'
 
-type PlanApproval = { started: boolean; controller: AbortController; turn?: ActiveUserTurnState }
+type PlanApproval = {
+  started: boolean
+  controller: AbortController
+  turn?: ActiveUserTurnState
+  waitingInput?: boolean
+}
 // A null entry holds an uncertain ordinary answer. Only plan transitions have
 // a continuation that Stop or a session teardown must revoke.
 const approvalTransitions = new Map<string, Map<string, PlanApproval | null>>()
@@ -3150,13 +3237,17 @@ function recordRejectedAttachment(
   return attemptId
 }
 
+function pendingPermissionTool(sessionId: string, message: { requestId: string; requestInstanceId?: string }) {
+  return conversationService.getPendingPermissionToolName(sessionId, message.requestId, message.requestInstanceId)
+}
+
 function finalizePermissionResponse(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'permission_response' }>,
   contentBlocks?: Record<string, unknown>[],
 ): boolean {
   const { sessionId } = ws.data
-  if (!conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return false
+  if (!pendingPermissionTool(sessionId, message)) return false
   const resolved = contentBlocks
     ? conversationService.respondToPermission(
         sessionId,
@@ -3186,17 +3277,18 @@ function finalizePermissionResponse(
     sendToSession(sessionId, {
       type: 'permission_resolved',
       requestId: message.requestId,
+      requestInstanceId: message.requestInstanceId,
       permissionType: 'tool',
       allowed: message.allowed,
     })
-  } else if (conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
+  } else if (pendingPermissionTool(sessionId, message)) {
     const input = contentBlocks && conversationService.getPendingPermissionRequests(sessionId)
       .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
     const attemptId = contentBlocks && recordRejectedAttachment(sessionId, message, input)
     sendApprovalError(ws, {
       type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', permissionType: 'tool',
       message: 'The approval was not delivered. Reconnect and submit your decision again.',
-      requestId: message.requestId, approvalOutcome: 'rejected',
+      requestId: message.requestId, requestInstanceId: message.requestInstanceId, approvalOutcome: 'rejected',
       ...(attemptId && { attachmentAttemptId: attemptId }),
     })
   }
@@ -3284,9 +3376,10 @@ async function handlePermissionResponse(
 ) {
   const { sessionId } = ws.data
   if (typeof message.requestId === 'string' && /^runtime:[a-f0-9-]{36}:/.test(message.requestId)) {
+    if (message.requestInstanceId !== undefined) return
     return respondRuntimePermission(ws, message)
   }
-  const toolName = conversationService.getPendingPermissionToolName(sessionId, message.requestId)
+  const toolName = pendingPermissionTool(sessionId, message)
   if (!toolName || isPermissionSubmitting(sessionId, message.requestId)) return
   if (message.allowed && message.runtimeOverride && toolName === EXIT_PLAN_MODE_TOOL_NAME) {
     const transitions = approvalTransitions.get(sessionId) ?? new Map<string, PlanApproval | null>()
@@ -3295,8 +3388,9 @@ async function handlePermissionResponse(
     approvalTransitions.set(sessionId, transitions)
     return enqueueRuntimeTransition(sessionId, () => handlePlanApprovalWithRuntimeOverride(ws, message, submission)).catch((err) => {
       if (approvalTransitions.get(sessionId) !== transitions) return
+      if (message.requestInstanceId !== undefined && !pendingPermissionTool(sessionId, message)) return
       console.error(`[WS] Plan approval with runtime override failed for ${sessionId}:`, err)
-      const pending = !submission.started && conversationService.getPendingPermissionToolName(sessionId, message.requestId)
+      const pending = !submission.started && pendingPermissionTool(sessionId, message)
       sendApprovalError(ws, {
         type: 'error',
         message: pending
@@ -3304,11 +3398,12 @@ async function handlePermissionResponse(
           : 'Failed to complete the execution model transition. Synchronize the session before continuing.',
         code: 'RUNTIME_CONFIG_INVALID',
         requestId: message.requestId,
+        requestInstanceId: message.requestInstanceId,
         permissionType: 'tool',
         approvalOutcome: pending ? 'rejected' : 'uncertain',
       })
     }).finally(() => {
-      if (!submission.started || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) {
+      if (!submission.started || !pendingPermissionTool(sessionId, message)) {
         transitions.delete(message.requestId)
         if (transitions.size === 0 && approvalTransitions.get(sessionId) === transitions) approvalTransitions.delete(sessionId)
       }
@@ -3326,13 +3421,14 @@ async function handlePermissionResponse(
       contentBlocks = await conversationService.materializePermissionAttachments(sessionId, message.attachments)
     } catch (err) {
       // Another window may have answered while the images were being prepared.
-      if (superseded() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
+      if (superseded() || !pendingPermissionTool(sessionId, message)) return
       const attemptId = recordRejectedAttachment(sessionId, message, input)
       console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
       sendApprovalError(ws, {
         type: 'error', code: 'ATTACHMENT_PROCESSING_FAILED',
         ...(attemptId && { attachmentAttemptId: attemptId }),
         message: 'Failed to process attached images. The question is still waiting for your answer.',
+        requestInstanceId: message.requestInstanceId,
         requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected',
       })
       return
@@ -3342,14 +3438,19 @@ async function handlePermissionResponse(
   try {
     finalizePermissionResponse(ws, message, contentBlocks)
   } catch (err) {
-    // The SDK may have consumed the answer. Keep the same lock on replay.
-    const locked = approvalTransitions.get(sessionId) ?? new Map<string, PlanApproval | null>()
-    locked.set(message.requestId, null)
-    approvalTransitions.set(sessionId, locked)
+    if (message.requestInstanceId !== undefined && !pendingPermissionTool(sessionId, message)) return
+    // The SDK owner's claim survives reconnects. A session-wide lock would
+    // also block the same request ID on a replacement process.
+    if (!conversationService.isPermissionResponsePending(sessionId, message.requestId)) {
+      const locked = approvalTransitions.get(sessionId) ?? new Map<string, PlanApproval | null>()
+      locked.set(message.requestId, null)
+      approvalTransitions.set(sessionId, locked)
+    }
     console.error(`[WS] Permission response outcome uncertain for ${sessionId}:`, err)
     sendApprovalError(ws, {
       type: 'error', code: 'PERMISSION_RESPONSE_UNCERTAIN',
       message: 'Permission response outcome is uncertain. Synchronize the session before continuing.',
+      requestInstanceId: message.requestInstanceId,
       requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'uncertain',
     })
   }
@@ -3373,14 +3474,30 @@ function extractSessionModeUpdate(
   return undefined
 }
 
-function observeTurnResult(sessionId: string, signal: AbortSignal) {
-  const { promise, resolve } = Promise.withResolvers<void>()
-  const callback = (msg: { type?: string; parent_tool_use_id?: string }) => {
-    if (msg?.type === 'result' && !msg.parent_tool_use_id) resolve()
+function observePlanInterruption(sessionId: string, signal: AbortSignal) {
+  const { promise, resolve } = Promise.withResolvers<boolean>()
+  let interrupted = false
+  const callback = (msg: {
+    type?: string; parent_tool_use_id?: string; isReplay?: boolean; message?: { content?: unknown }
+    subtype?: string; is_error?: boolean; result?: string; stop_reason?: string
+  }) => {
+    if (!msg || msg.parent_tool_use_id) return
+    // QueryEngine reports a synthetic user interruption as an empty success.
+    // A successful result alone can instead mean the old model finished the plan.
+    if (msg.type === 'user' && !msg.isReplay) {
+      const content = msg.message?.content
+      const block = Array.isArray(content) && content.length === 1 ? content[0] : undefined
+      interrupted = block?.type === 'text' &&
+        (block.text === INTERRUPT_MESSAGE || block.text === INTERRUPT_MESSAGE_FOR_TOOL_USE)
+    }
+    if (msg.type === 'result') {
+      resolve(interrupted && msg.subtype === 'success' && msg.is_error === false &&
+        msg.result === '' && msg.stop_reason !== 'end_turn')
+    }
   }
-  const timeout = setTimeout(resolve, 10_000)
+  const cancel = () => resolve(false)
+  const timeout = setTimeout(cancel, 10_000)
   conversationService.onOutput(sessionId, callback)
-  const cancel = () => resolve()
   signal.addEventListener('abort', cancel, { once: true })
   return {
     promise,
@@ -3396,6 +3513,7 @@ function rejectStartedSideChatProviderChange(
   ws: SessionConnection,
   requestedProviderId: string | null,
   requestId?: string,
+  requestInstanceId?: string,
 ): boolean {
   const { sessionId } = ws.data
   const side = getSideChat(sessionId)
@@ -3406,7 +3524,7 @@ function rejectStartedSideChatProviderChange(
     type: 'error',
     code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
     message: 'Open a new side chat to change provider or reasoning effort.',
-    ...(requestId ? { requestId, permissionType: 'tool' as const, approvalOutcome: 'rejected' as const } : {}),
+    ...(requestId ? { requestId, requestInstanceId, permissionType: 'tool' as const, approvalOutcome: 'rejected' as const } : {}),
   })
   return true
 }
@@ -3427,22 +3545,25 @@ async function handlePlanApprovalWithRuntimeOverride(
     submission.started = finalizePermissionResponse(ws, message)
     return submission.started
   }
-  if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message.requestId)) return
-  const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!)
+  if (cancelled() || !pendingPermissionTool(sessionId, message)) return
+  if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message.requestId, message.requestInstanceId)) return
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  if (cancelled() || !pendingPermissionTool(sessionId, message)) return
+  const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!, 'plan')
+  if (cancelled() || !pendingPermissionTool(sessionId, message)) return
   if (normalized.ok === false) {
     sendApprovalError(ws, {
       type: 'error',
       message: runtimeConfigError(normalized.reason),
       code: 'RUNTIME_CONFIG_INVALID',
       requestId: message.requestId,
+      requestInstanceId: message.requestInstanceId,
       permissionType: 'tool',
       approvalOutcome: 'rejected',
     })
     return
   }
-  let nextOverride = normalized.override
-
-  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  let nextOverride: RuntimeOverride = { ...normalized.override, approvedPlan: true }
   const prevOverride = runtimeOverrides.get(sessionId)
   // Older ExitPlanMode clients only supply a model. Preserve the existing
   // process-scoped OAuth tier when the approval does not explicitly change it.
@@ -3464,7 +3585,6 @@ async function handlePlanApprovalWithRuntimeOverride(
   // A next-turn selection has already updated the saved settings, but the
   // process waiting on ExitPlanMode is still using its previous environment.
   const pendingRestart = deferredRuntimeRestarts.has(sessionId) || deferredCliRuntimeRestarts.has(sessionId)
-  if (cancelled() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
   if (activeUserTurns.get(sessionId) !== submission.turn) {
     throw new Error('The turn changed before the plan could be approved')
   }
@@ -3482,7 +3602,12 @@ async function handlePlanApprovalWithRuntimeOverride(
   }
 
   if (isSideChatId(sessionId) && (currentProviderId !== nextOverride.providerId || (nextOverride.effort !== undefined && nextOverride.effort !== currentEffort) || !sameRuntimeModes(prevOverride ?? launchInfo, nextOverride))) {
-    sendApprovalError(ws, { type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', message: 'Open a new side chat to change provider or reasoning effort.', requestId: message.requestId, permissionType: 'tool', approvalOutcome: 'rejected' })
+    sendApprovalError(ws, {
+      type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
+      message: 'Open a new side chat to change provider or reasoning effort.',
+      requestId: message.requestId, requestInstanceId: message.requestInstanceId,
+      permissionType: 'tool', approvalOutcome: 'rejected',
+    })
     return
   }
 
@@ -3494,15 +3619,18 @@ async function handlePlanApprovalWithRuntimeOverride(
     sameRuntimeModes(prevOverride ?? launchInfo, nextOverride)
 
   if (canSwitchInProcess) {
-    // Same provider: the CLI is blocked on this very permission request, so a
-    // set_model control request is acked before the allow response frees the
-    // turn — the first execution request is guaranteed to read the new model.
-    // A failed control acknowledgement does not prove the model change was rejected.
+    // Keep the permission pending until the CLI acknowledges set_model. Only
+    // a confirmed refusal before delivery permits another decision.
     submission.started = true
-    if (!await conversationService.setModel(sessionId, nextOverride.modelId)) {
-      throw new Error('Execution model owner is no longer available')
+    try {
+      if (!await conversationService.setModel(sessionId, nextOverride.modelId, undefined, signal)) {
+        throw new Error('Execution model owner is no longer available')
+      }
+    } catch (error) {
+      if (error instanceof ControlRequestNotSentError) submission.started = false
+      throw error
     }
-    if (cancelled() || !conversationService.getPendingPermissionToolName(sessionId, message.requestId)) return
+    if (cancelled() || !pendingPermissionTool(sessionId, message)) return
     const appliedOverride = nextOverride.effort === undefined && currentEffort
       ? { ...nextOverride, effort: currentEffort, requestedConfig: nextOverride.requestedConfig ?? message.runtimeOverride }
       : nextOverride
@@ -3521,16 +3649,14 @@ async function handlePlanApprovalWithRuntimeOverride(
   // model — same as the manual flow.
   let approvedMode: PermissionMode | undefined
   // A local owner can finish synchronously while receiving the decision or interrupt.
-  const result = observeTurnResult(sessionId, signal)
+  const result = observePlanInterruption(sessionId, signal)
+  let interrupted = false
   try {
     if (!submitApproval()) return
     approvedMode = extractSessionModeUpdate(message.permissionUpdates)
     deferredRuntimeRestarts.delete(sessionId)
     deferredCliRuntimeRestarts.delete(sessionId)
-    handleStopGeneration(ws, { planApproval: submission })
-    // Keep later turns behind this transition until the interrupted result is
-    // written or the restart takes responsibility for stopping the process.
-    await result.promise
+    if (handleStopGeneration(ws, { planApproval: submission })) interrupted = await result.promise
   } finally {
     result.dispose()
     // Preserve the selected model on an ambiguous write, but only persist a
@@ -3541,17 +3667,21 @@ async function handlePlanApprovalWithRuntimeOverride(
   rejectedRuntimeConfigs.delete(sessionId)
   runtimeOverrides.set(sessionId, nextOverride)
   runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
-  if (!cancelled()) {
+  if (interrupted && !cancelled()) {
     const restarted = await restartSessionWithRuntimeConfig(ws, sessionId, ws, signal)
     if (!restarted && !cancelled()) return
   }
-  if (cancelled()) {
+  if (!interrupted || cancelled()) {
     // The approval was delivered. Keep the requested model for the next
     // explicit input, without starting work behind Stop.
     if (ownsApproval()) deferredRuntimeRestarts.set(sessionId, { ...nextOverride, waitForInput: true })
+    if (!cancelled()) sendToSession(sessionId, {
+      type: 'error', code: 'CLI_RESTART_FAILED',
+      message: 'The plan was approved, but interruption was not confirmed. Check the session before continuing.',
+    })
     return
   }
-  if (activeUserTurns.has(sessionId)) return
+  if (submission.waitingInput || activeUserTurns.has(sessionId)) return
 
   const clients = activeSessions.get(sessionId)
   const resumeWs = clients && clients.has(ws) ? ws : clients?.values().next().value
@@ -3714,6 +3844,7 @@ function runtimeConfigError(reason: 'model' | 'effort' | 'fast' | 'ultracode'): 
 
 async function normalizeRuntimeOverrideInput(
   input: RuntimeConfig,
+  source: 'selection' | 'plan' = 'selection',
 ): Promise<
   | { ok: true; override: RuntimeOverride }
   | { ok: false; reason: 'model' | 'effort' | 'fast' | 'ultracode' }
@@ -3731,6 +3862,7 @@ async function normalizeRuntimeOverrideInput(
   if (typeof input.providerId === 'string') {
     const { providers } = await providerService.listProviders()
     if (!isKnownRuntimeProviderId(input.providerId, providers)) {
+      if (source === 'plan') return { ok: false, reason: 'model' }
       // Reopened tabs can still hold a provider deleted in Settings. Resolve
       // the complete replacement before validating effort or acknowledging it:
       // an effort attached to the deleted provider cannot apply to the new one.
@@ -4615,9 +4747,12 @@ function handleStopGeneration(
     stopTrackedBackgroundTask(sessionId, taskId)
   }
 
-  const interrupt = () => options.stopTeam
-    ? conversationService.sendInterrupt(sessionId, options.stopTeam)
-    : conversationService.sendInterrupt(sessionId)
+  const interrupt = () => {
+    if (options.planApproval) return conversationService.sendInterrupt(sessionId, 'lead-only')
+    if (options.stopTeam) return conversationService.sendInterrupt(sessionId, options.stopTeam)
+    return conversationService.sendInterrupt(sessionId)
+  }
+  let interruptSent = false
   if (
     stoppedTurn &&
     conversationService.hasSession(sessionId) &&
@@ -4625,7 +4760,6 @@ function handleStopGeneration(
   ) {
     // First try graceful interrupt via SDK control message
     if (stoppedTurn.messageSent) addPendingInterruptedTurnResult(sessionId)
-    let interruptSent = false
     try {
       interruptSent = interrupt()
     } catch (error) {
@@ -4634,15 +4768,17 @@ function handleStopGeneration(
     }
     if (stoppedTurn.messageSent) {
       if (interruptSent) {
-        stoppedTurn.interruptBoundaryPending = true
+        stoppedTurn.interruptBoundaryPending = options.planApproval ? 'lead-only' : true
       } else {
         removePendingInterruptedTurnResult(sessionId)
       }
     }
-  } else if (options.stopTeam || (!stoppedTurn && conversationService.hasSession(sessionId))) {
+  } else if (options.stopTeam || stoppedTurn?.interruptBoundaryPending === 'lead-only' ||
+      (!stoppedTurn && conversationService.hasSession(sessionId))) {
     // The leader can already be idle while approved process teammates still
     // run or await readiness. Both UI and programmatic Stop revoke those workers.
-    interrupt()
+    if (stoppedTurn?.interruptBoundaryPending === 'lead-only') stoppedTurn.interruptBoundaryPending = true
+    interruptSent = interrupt()
   }
 
   if (
@@ -4687,7 +4823,7 @@ function handleStopGeneration(
         conversationService.hasSession(sessionId)
       ) {
         console.log(`[WS] Force-killing CLI subprocess for session: ${sessionId}`)
-        forceStopSharedRuntimeForAgentCancellation(sessionId, Boolean(options.stopTeam))
+        forceStopSharedRuntimeForAgentCancellation(sessionId, Boolean(options.stopTeam || options.planApproval))
         void emitAuthoritativeStoppedForActiveAgents(sessionId)
       }
     }, 3_000)
@@ -4698,6 +4834,7 @@ function handleStopGeneration(
   if (!stoppedTurn?.runtimeHost || (!stoppedTurn.messageSent && !stoppedTurn.nativeDispatch)) {
     sendToSession(sessionId, { type: 'status', state: 'idle' })
   }
+  return interruptSent
 }
 
 async function handleStopBackgroundTask(
@@ -5844,27 +5981,18 @@ async function resolveSessionWorkDir(sessionId: string): Promise<string> {
     await verifySideChatRoots(side)
     return side.launchInfo.workDir
   }
-  let resolved: string | null = null
-  try {
-    resolved = await sessionService.getSessionWorkDir(sessionId)
-  } catch (resolveErr) {
-    console.warn(
-      `[WS] resolveSessionWorkDir: failed to resolve workDir for ${sessionId}: ${
-        resolveErr instanceof Error ? resolveErr.message : String(resolveErr)
-      }`,
-    )
-  }
-  // Android sets HOME to the app root, one level above the projects.
-  if (!resolved && isMobileSidecar()) {
-    throw new ConversationStartupError('Mobile session project is unavailable', 'WORKDIR_INVALID')
-  }
-  const workDir = resolved || os.homedir()
-  console.log(
-    `[WS] resolveSessionWorkDir: sessionId=${sessionId}, resolved workDir=${JSON.stringify(
-      resolved,
-    )}, will spawn CLI with workDir=${workDir}`,
+  const unavailable = () => new ConversationStartupError(
+    'The session project is unavailable. Check the project and try again.', 'WORKDIR_INVALID', true,
   )
-  return workDir
+  const workDir = await sessionService.getSessionWorkDir(sessionId).catch(() => { throw unavailable() })
+  if (workDir) return workDir
+  if (isMobileSidecar()) throw new ConversationStartupError('Mobile session project is unavailable', 'WORKDIR_INVALID')
+  // Legacy named channels never had transcripts. Product UUIDs must still
+  // resolve their own project after a restart, including prewarm and controls.
+  if (!sessionService.isValidSessionId(sessionId)) return os.homedir()
+  if (sessionService.hasSessionLifetime(sessionId) ||
+      await sessionService.hasSessionStrict(sessionId).catch(() => true)) throw unavailable()
+  throw new ConversationStartupError('This session is no longer available. Open a new session.', 'SESSION_DELETED')
 }
 
 async function ensureCliSessionStarted(
@@ -6339,6 +6467,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
         return [{
           type: 'permission_request',
           requestId: cliMsg.request_id,
+          ...(cliMsg.request.request_instance_id && { requestInstanceId: cliMsg.request.request_instance_id }),
           ...(isPermissionSubmitting(sessionId, cliMsg.request_id) && { submitting: true }),
           toolName: cliMsg.request.tool_name || 'Unknown',
           ...(cliMsg.request.tool_name === 'AskUserQuestion' && { rejectedAttachmentAttemptId: null }),
@@ -6980,13 +7109,14 @@ function replayPendingPermissionRequests(
   ws: SessionConnection,
   sessionId: string,
 ): string[] {
-  const requests = conversationService.getPendingPermissionRequests(sessionId)
+  const requests = conversationService.getPendingPermissionRequests(sessionId, true)
   for (const request of requests) {
     const submitting = isPermissionSubmitting(sessionId, request.requestId)
     const rejection = rejectedAttachments.get(request.input)
     sendMessage(ws, {
       type: 'permission_request',
       requestId: request.requestId,
+      ...(request.requestInstanceId && { requestInstanceId: request.requestInstanceId }),
       ...(submitting && { submitting: true }),
       ...(request.toolName === 'AskUserQuestion' && {
         rejectedAttachmentAttemptId: !submitting && rejection?.sessionId === sessionId && rejection.requestId === request.requestId
@@ -7565,7 +7695,7 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
           ...readRuntimeModes(launchInfo),
         }
       : undefined
-  const runtimeOverride = sessionId
+  const runtimeOverride: RuntimeOverride | undefined = sessionId
     ? runtimeOverrides.get(sessionId) ?? persistedRuntimeOverride
     : undefined
   if (runtimeOverride) {
@@ -7579,6 +7709,7 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
       const { providers } = await providerService.listProviders()
       const providerExists = isKnownRuntimeProviderId(runtimeOverride.providerId, providers)
       if (!providerExists) {
+        if (runtimeOverride.approvedPlan) throw ApiError.conflict('The approved provider is unavailable. Select an execution model again.')
         if (sessionId && strictCollaborationRuntimeSessions.has(sessionId)) throw ApiError.conflict('The selected collaboration provider is unavailable; choose another model')
         console.warn(
           `[WS] Ignoring stale runtime provider id for ${sessionId}: ${runtimeOverride.providerId}`,
@@ -7715,7 +7846,7 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
       effort = await normalizeSavedProviderRuntimeEffort(resolvedActiveId, model, effort)
     } else {
       const activeProvider = providers.find((provider) => provider.id === resolvedActiveId)
-      if (activeProvider && isManagedProviderDefault(activeProvider, model, modelSettings.env)) {
+      if (activeProvider && !modelContext && isManagedProviderDefault(activeProvider, model, modelSettings.env)) {
         model = undefined
       }
       effort = await normalizeSavedProviderRuntimeEffort(

@@ -69,5 +69,6 @@ export type TaskRun = {
   exitCode?: number
   durationMs?: number
   sessionId?: string
+  notificationPolicy?: TaskNotificationPolicy
   notificationDecision?: 'notify' | 'silent'
 }

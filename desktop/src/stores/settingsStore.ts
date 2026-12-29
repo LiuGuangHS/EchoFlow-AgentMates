@@ -107,6 +107,7 @@ type SettingsStore = {
   updateProxyPending: boolean
   autoUpdateEnabled: boolean
   network: NetworkSettings
+  networkPending: boolean
   /** null = never configured; the UI falls back to DEFAULT_CLEANUP_PERIOD_DAYS. */
   cleanupPeriodDays: number | null
   traceCapture: TraceCaptureSettings
@@ -233,7 +234,7 @@ let modelSaveVersion = 0
 let pendingModelSave: AbortSignal | undefined
 
 type QueuedPreference =
-  | 'desktopTerminal' | 'localRedaction' | 'autoQuestion' | 'autoUpdateEnabled'
+  | 'desktopTerminal' | 'localRedaction' | 'autoQuestion' | 'autoUpdateEnabled' | 'network'
   | 'desktopNotificationsEnabled' | 'leanModeEnabled' | 'autoCompactPercent' | 'outputLimitRetry'
 
 // Release the old controls immediately. An already dispatched PUT can still
@@ -321,6 +322,7 @@ function createPreferenceQueues() {
     desktopTerminal: preferenceQueue('desktopTerminal', 'optimistic'),
     localRedaction: preferenceQueue('localRedaction', 'optimistic'),
     autoUpdateEnabled: preferenceQueue('autoUpdateEnabled', 'optimistic'),
+    network: preferenceQueue('network', 'optimistic'),
     autoQuestion: preferenceQueue('autoQuestion', 'optimistic'),
     desktopNotificationsEnabled: preferenceQueue('desktopNotificationsEnabled', 'optimistic'),
     leanModeEnabled: preferenceQueue('leanModeEnabled', 'confirmed'),
@@ -367,6 +369,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   updateProxyPending: false,
   autoUpdateEnabled: true,
   network: DEFAULT_NETWORK_SETTINGS,
+  networkPending: false,
   cleanupPeriodDays: null,
   traceCapture: DEFAULT_TRACE_CAPTURE_SETTINGS,
   h5Access: DEFAULT_H5_ACCESS_SETTINGS,
@@ -399,6 +402,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const readTerminal = preferences.desktopTerminal.beginRead()
     const readRedaction = preferences.localRedaction.beginRead()
     const readAutoUpdate = preferences.autoUpdateEnabled.beginRead()
+    const readNetwork = preferences.network.beginRead()
     const readAutoQuestion = preferences.autoQuestion.beginRead()
     const readNotifications = preferences.desktopNotificationsEnabled.beginRead()
     const readLeanMode = preferences.leanModeEnabled.beginRead()
@@ -478,7 +482,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         updateProxy: normalizeUpdateProxySettings(userSettings.updateProxy),
         updateProxyPending: false,
         autoUpdateEnabled: readAutoUpdate(userSettings.autoUpdateEnabled !== false),
-        network: normalizeNetworkSettings(userSettings.network),
+        network: readNetwork(normalizeNetworkSettings(userSettings.network)),
+        networkPending: false,
         cleanupPeriodDays: normalizeCleanupPeriodDays(userSettings.cleanupPeriodDays),
         traceCapture,
         h5Access: h5AccessResult.settings,
@@ -788,17 +793,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setLocalRedaction: settings => preferences.localRedaction.save(normalizeLocalRedactionSettings(settings)),
 
-  setNetwork: async (settings) => {
-    const prev = get().network
-    const next = normalizeNetworkSettings(settings)
-    set({ network: next })
-    try {
-      await settingsApi.updateUser({ network: next })
-    } catch (error) {
-      set({ network: prev })
-      throw error
-    }
-  },
+  setNetwork: settings => preferences.network.save(normalizeNetworkSettings(settings)),
 
   setCleanupPeriodDays: async (days) => {
     const next = normalizeCleanupPeriodDays(days)
@@ -954,6 +949,9 @@ subscribeConnection(() => {
     autoUpdateEnabled: false,
     updateProxy: initial.updateProxy,
     updateProxyPending: true,
+    // Saving either field replaces both the proxy and the timeout.
+    network: initial.network,
+    networkPending: true,
   })
 })
 

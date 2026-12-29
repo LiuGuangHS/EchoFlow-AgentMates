@@ -67,7 +67,9 @@ function OpenFileDiff({
   const canCompareCurrent = missingSnapshot && phoneFileTarget(sessionId, openPath, result.workDir)?.relPath === openPath
 
   function comparisonMessage() {
-    if (result?.state === 'error') return result.error ?? t('mobile.diff.failed')
+    if (result?.state === 'error' || result?.state === 'not_git_repo') {
+      return local ? t('mobile.diff.failed') : result.error ?? t('mobile.diff.failed')
+    }
     if (!local) return t('mobile.diff.empty')
     if (missingSnapshot) return t('workspace.review.historyUnavailable')
     return t(result?.state === 'ok' ? 'workspace.review.empty' : 'workspace.review.refUnavailable')
@@ -84,6 +86,7 @@ function OpenFileDiff({
       ariaLabel={local ? `${source} ${openPath}` : openPath}
       closeLabel={t('common.close')}
       testId="mobile-turn-diff-sheet"
+      panelClassName={local ? '[&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11' : undefined}
       tall
       headerExtra={paths.length > 1 ? (
         <div className="flex items-center justify-between gap-2">
@@ -118,12 +121,14 @@ function OpenFileDiff({
           mode="unified"
           wrapLines
           hideSingleFileHeader
-          className="bg-[var(--color-surface)]"
+          className={local
+            ? 'bg-[var(--color-surface)] [&_[data-diff-gutter-utility-slot]]:hidden [&_[data-diff-line-number]]:opacity-100! [&_button]:min-h-11'
+            : 'bg-[var(--color-surface)]'}
         />
       ) : (
         <PanelMessage
           message={comparisonMessage()}
-          tone={result.state === 'error' ? 'error' : 'muted'}
+          tone={result.state === 'error' || result.state === 'not_git_repo' ? 'error' : 'muted'}
           action={canCompareCurrent && (
             <Button variant="secondary" className="min-h-11" onClick={() => {
               setResult(null)

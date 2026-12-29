@@ -143,9 +143,9 @@ const overflowModule:
   : null
 export const OverflowTestTool =
   overflowModule && getOptionalTool(overflowModule, 'OverflowTestTool')
-const CtxInspectTool = feature('CONTEXT_COLLAPSE')
-  ? require('./tools/CtxInspectTool/CtxInspectTool.js').CtxInspectTool
-  : null
+const inspectModule: typeof import('./tools/CtxInspectTool/CtxInspectTool.js') | null =
+  feature('CONTEXT_COLLAPSE') ? require('./tools/CtxInspectTool/CtxInspectTool.js') : null
+const CtxInspectTool = inspectModule && getOptionalTool(inspectModule, 'CtxInspectTool')
 const terminalModule:
   | typeof import('./tools/TerminalCaptureTool/TerminalCaptureTool.js')
   | null = feature('TERMINAL_PANEL')
@@ -159,9 +159,9 @@ const WebBrowserTool = feature('WEB_BROWSER_TOOL')
 const coordinatorModeModule = feature('COORDINATOR_MODE')
   ? (require('./coordinator/coordinatorMode.js') as typeof import('./coordinator/coordinatorMode.js'))
   : null
-const SnipTool = feature('HISTORY_SNIP')
-  ? require('./tools/SnipTool/SnipTool.js').SnipTool
-  : null
+const snipModule: typeof import('./tools/SnipTool/SnipTool.js') | null =
+  feature('HISTORY_SNIP') ? require('./tools/SnipTool/SnipTool.js') : null
+const SnipTool = snipModule && getOptionalTool(snipModule, 'SnipTool')
 const ListPeersTool = feature('UDS_INBOX')
   ? require('./tools/ListPeersTool/ListPeersTool.js').ListPeersTool
   : null

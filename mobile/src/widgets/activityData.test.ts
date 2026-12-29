@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { redirectSystemPath } from '../app/+native-intent'
+import { takeNotificationApproval } from '../core/approvalHandoff'
 import {
   FINISHED_ACTIVITY_MS,
   activityBridgeAction,
@@ -37,6 +39,27 @@ test('local activity URLs preserve special-character targets and only attach act
   }
   const open = new URL(activityUrl(hostId, sessionId, undefined, 'allow'))
   expect([...open.searchParams]).toEqual([['host', hostId]])
+})
+
+test('activity and duty buttons hand off the SDK instance once on cold launch', () => {
+  const route = (path: string) => new URL(redirectSystemPath({ path, initial: true }), 'https://fixture.invalid')
+  for (const requestInstanceId of ['first', 'second']) {
+    const card = taskActivityData(host, sessions, [{
+      id: 'one', activityState: 'waiting', requestId: 'same', requestInstanceId, toolName: 'Read',
+    }], true, 100)!
+    const duty = 'agentmates-standalone:///chat/one?host=host-a&requestId=same&requestInstanceId=' + requestInstanceId
+    expect([...route(duty).searchParams]).toEqual([['host', 'host-a'], ['requestId', 'same']])
+    for (const [action, path] of [['allow', card.allowUrl!], ['deny', duty + '&notificationAction=deny']] as const) {
+      const target = route(path)
+      const tap = target.searchParams.get('notificationTap')!
+      expect(target.searchParams.has('requestInstanceId')).toBe(false)
+      expect(takeNotificationApproval(tap)).toMatchObject({ requestId: 'same', requestInstanceId, action })
+      expect(takeNotificationApproval(route(path).searchParams.get('notificationTap')!)).toBeUndefined()
+      for (const extra of ['&requestInstanceId=other', '&host=other', '&requestId=other']) {
+        expect(route(path + extra).searchParams.has('notificationTap')).toBe(false)
+      }
+    }
+  }
 })
 
 test('lock screen displays only real sessions and picks waiting approvals ahead of running work', () => {

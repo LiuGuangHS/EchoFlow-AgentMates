@@ -1,5 +1,6 @@
 import { c as _c } from "react/compiler-runtime";
 import { feature } from 'bun:bundle';
+import { getHistorySnip, getSnipProjection } from '../services/compact/optional.js';
 import type { BetaContentBlock } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs';
 import type { ImageBlockParam, TextBlockParam, ThinkingBlockParam, ToolResultBlockParam, ToolUseBlockParam } from '@anthropic-ai/sdk/resources/index.mjs';
 import * as React from 'react';
@@ -55,6 +56,12 @@ export type Props = {
   /** UUID of the latest user bash output message (for auto-expanding) */
   latestBashOutputUUID?: string | null;
 };
+function getSnipBoundaryRenderer(
+  source: { SnipBoundaryMessage: React.ComponentType<{ message: SystemMessage }> } | { __stubMissing: true },
+) {
+  return '__stubMissing' in source ? null : source.SnipBoundaryMessage
+}
+
 function MessageImpl(t0) {
   const $ = _c(94);
   const {
@@ -247,36 +254,12 @@ function MessageImpl(t0) {
           return null;
         }
         if (feature("HISTORY_SNIP")) {
-          const {
-            isSnipBoundaryMessage
-          } = require("../services/compact/snipProjection.js") as typeof import('../services/compact/snipProjection.js');
-          const {
-            isSnipMarkerMessage
-          } = require("../services/compact/snipCompact.js") as typeof import('../services/compact/snipCompact.js');
-          if (isSnipBoundaryMessage(message)) {
-            let t2;
-            if ($[65] === Symbol.for("react.memo_cache_sentinel")) {
-              t2 = require("./messages/SnipBoundaryMessage.js");
-              $[65] = t2;
-            } else {
-              t2 = $[65];
-            }
-            const {
-              SnipBoundaryMessage
-            } = t2 as typeof import('./messages/SnipBoundaryMessage.js');
-            let t3;
-            if ($[66] !== message) {
-              t3 = <SnipBoundaryMessage message={message} />;
-              $[66] = message;
-              $[67] = t3;
-            } else {
-              t3 = $[67];
-            }
-            return t3;
+          if (getSnipProjection()?.isSnipBoundaryMessage(message)) {
+            const source: typeof import('./messages/SnipBoundaryMessage.js') = require('./messages/SnipBoundaryMessage.js')
+            const SnipBoundaryMessage = getSnipBoundaryRenderer(source)
+            if (SnipBoundaryMessage) return <SnipBoundaryMessage message={message} />
           }
-          if (isSnipMarkerMessage(message)) {
-            return null;
-          }
+          if (getHistorySnip()?.isSnipMarkerMessage(message)) return null
         }
         if (message.subtype === "local_command") {
           let t2;

@@ -98,6 +98,7 @@ vi.mock('../../stores/settingsStore', () => ({
 
 import { AssistantMessage } from './AssistantMessage'
 import { ToastContainer } from '@/components/layout/Toast'
+import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
@@ -260,6 +261,19 @@ describe('AssistantMessage file references', () => {
   )
 
   describe('pending file menu', () => {
+    it('drops ordinary open targets after a nested scroll and accepts a new lookup', async () => {
+      const finish = delayNextTargets()
+      const { container } = render(<AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />)
+      const trigger = screen.getByRole('link')
+      fireEvent.contextMenu(trigger)
+      fireEvent.scroll(container)
+      await finish()
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.contextMenu(trigger)
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.copyPath' }))
+      expect(copyTextToClipboard).toHaveBeenCalledWith('/work/docs/guide.md')
+    })
+
     it('cancels on Escape before the targets arrive', async () => {
       const finish = delayNextTargets()
       render(<AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />)
@@ -719,21 +733,114 @@ describe('AssistantMessage file references', () => {
       expect(useUIStore.getState().toasts).toEqual([])
     })
 
-    it.each(['session', 'connection', 'Escape'])('cancels a pending stat on %s', async change => {
+    function delayNextStat() {
       let finish!: () => void
       statWorkspaceFiles.mockReturnValueOnce(new Promise(resolve => {
         finish = () => resolve({ files: [{ path, state: 'file' }] })
       }))
+      return finish
+    }
+
+    it.each(['session', 'connection', 'Escape', 'scroll', 'resize', 'hidden panel'])('cancels a pending stat on %s', async change => {
+      const finish = delayNextStat()
       const view = render(<AssistantMessage sessionId="s1" content={content} />)
       fireEvent.contextMenu(link())
       await waitFor(() => expect(statWorkspaceFiles).toHaveBeenCalledOnce())
       if (change === 'session') view.rerender(<AssistantMessage sessionId="s2" content={content} />)
       if (change === 'connection') endConnection()
       if (change === 'Escape') fireEvent.keyDown(link(), { key: 'Escape' })
+      if (change === 'scroll') fireEvent.scroll(view.container)
+      if (change === 'resize') fireEvent.resize(window)
+      if (change === 'hidden panel') await act(async () => { view.container.classList.add('hidden') })
       expect(statWorkspaceFiles.mock.calls[0]?.[2].aborted).toBe(true)
+      view.container.classList.remove('hidden')
       await act(async () => { finish() })
       expect(screen.queryByRole('menu')).toBeNull()
       expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    it('dismisses the portal while its panel is retained and requires a fresh menu on return', async () => {
+      const { container } = render(<AssistantMessage sessionId="s1" content={content} />)
+      const trigger = link()
+      fireEvent.contextMenu(trigger)
+      await item('openWith.copyPath')
+      await act(async () => { container.setAttribute('aria-hidden', 'true') })
+      expect(screen.queryByRole('menu')).toBeNull()
+      await act(async () => { fireEvent.contextMenu(trigger) })
+      expect(statWorkspaceFiles).toHaveBeenCalledOnce()
+      container.removeAttribute('aria-hidden')
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.contextMenu(trigger)
+      fireEvent.click(await item('openWith.copyPath'))
+      await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+    })
+
+    it('dismisses the portal when the rendered link is removed', async () => {
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      await item('openWith.copyPath')
+      await act(async () => { link().remove() })
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('rechecks the panel on selection before the visibility observer runs', async () => {
+      hostStatus.mockResolvedValue({ connection: { activeId: 'local', generation: 1 } })
+      const { container } = render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const copy = await item('openWith.copyPath')
+      hostStatus.mockClear()
+      container.setAttribute('inert', '')
+      fireEvent.click(copy)
+      await act(async () => { container.removeAttribute('inert') })
+      expect(hostStatus).not.toHaveBeenCalled()
+      expect(copyTextToClipboard).not.toHaveBeenCalled()
+    })
+
+    it.each(['hide and return', 'unmount'])('cancels the reveal recheck on %s', async change => {
+      const view = render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const reveal = await item('openWith.revealIn.default')
+      const finish = delayNextStat()
+      await act(async () => { fireEvent.click(reveal) })
+      const signal = statWorkspaceFiles.mock.calls[1]?.[2]
+      expect(signal.aborted).toBe(false)
+      if (change === 'unmount') view.unmount()
+      else await act(async () => {
+        view.container.hidden = true
+        view.container.hidden = false
+      })
+      expect(signal.aborted).toBe(true)
+      await act(async () => { finish() })
+      expect(showItemInFolder).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    it.each(['switch', 'close'])('invalidates a pending side-chat copy on host tab %s even after return', async change => {
+      const { activeTabId, tabs } = useTabStore.getState()
+      const status = { connection: { activeId: 'local', generation: 1 } }
+      hostStatus.mockResolvedValue(status)
+      const parent = { sessionId: 'parent', title: 'Parent', type: 'session', status: 'idle' } as const
+      useTabStore.setState({ activeTabId: parent.sessionId, tabs: [parent] })
+      try {
+        render(<section data-side-chat-id="s1"><AssistantMessage sessionId="s1" content={content} /></section>)
+        fireEvent.contextMenu(link())
+        const copy = await item('openWith.copyPath')
+        let finish!: () => void
+        hostStatus.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(status) }))
+        fireEvent.click(copy)
+        act(() => {
+          if (change === 'close') useTabStore.setState({ tabs: [] })
+          else useTabStore.setState({ activeTabId: null })
+          useTabStore.setState({ activeTabId: parent.sessionId, tabs: [parent] })
+        })
+        await act(async () => { finish() })
+        expect(copyTextToClipboard).not.toHaveBeenCalled()
+        fireEvent.contextMenu(link())
+        fireEvent.click(await item('openWith.copyPath'))
+        await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+      } finally {
+        useTabStore.setState({ activeTabId, tabs })
+      }
     })
 
     it('dismisses an open menu on session change', async () => {

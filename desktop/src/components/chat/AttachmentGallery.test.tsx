@@ -11,6 +11,7 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { useUIStore } from '../../stores/uiStore'
 import { AttachmentGallery, type AttachmentPreview } from './AttachmentGallery'
 import { ConversationImageGalleryContext, type GalleryImage } from './conversationImageGallery'
+import { QuestionAnswerInput } from './QuestionAnswerInput'
 
 describe('AttachmentGallery', () => {
   const openPath = vi.fn()
@@ -677,25 +678,49 @@ describe('AttachmentGallery', () => {
         expect(view.queryByRole('dialog')).toBeNull()
       })
 
+      function Answer({ id, switchQuestion = false }: { id: string; switchQuestion?: boolean }) {
+        const [removed, setRemoved] = useState(false)
+        const composing = useRef(false)
+        return <QuestionAnswerInput
+          contextKey={removed && switchQuestion ? 'next' : id}
+          active
+          disabled={false}
+          text={id}
+          selected={false}
+          images={removed ? [] : [a]}
+          allowImages
+          composing={composing}
+          onChange={vi.fn()}
+          onAppend={vi.fn()}
+          onRemove={() => setRemoved(true)}
+          onReading={vi.fn()}
+          onSubmit={vi.fn()}
+          onActivity={vi.fn()}
+        />
+      }
+
       it('keeps the last removal in the current answer and lets a tap leave the keyboard closed', async () => {
+        window.desktopHost = browserHost
         document.documentElement.setAttribute('data-touch-h5', 'true')
         const user = userEvent.setup()
-        function Answer({ id }: { id: string }) {
-          const field = useRef<HTMLTextAreaElement>(null)
-          const [visible, setVisible] = useState(true)
-          return <div>
-            {visible && <AttachmentGallery variant="composer" attachments={[a]}
-              onFocusEditor={() => field.current?.focus()} onRemove={() => setVisible(false)} />}
-            <textarea ref={field} aria-label={id} />
-          </div>
-        }
         const view = render(<><Answer id="First" /><Answer id="Second" /></>)
         const [first, second] = view.getAllByRole('button', { name: 'Remove A.png' })
         second!.focus()
         await user.keyboard('[Space]')
-        expect(view.getByLabelText('Second')).toHaveFocus()
+        expect(view.getByDisplayValue('Second')).toHaveFocus()
         await user.click(first!)
-        expect(view.getByLabelText('First')).not.toHaveFocus()
+        expect(view.getByDisplayValue('First')).not.toHaveFocus()
+      })
+
+      it('does not transfer focus to a different question that reuses the same field', async () => {
+        window.desktopHost = browserHost
+        const view = render(<Answer id="First" switchQuestion />)
+        const remove = view.getByRole('button', { name: 'Remove A.png' })
+        remove.focus()
+        fireEvent.click(remove)
+        await Promise.resolve()
+        expect(remove).not.toBeInTheDocument()
+        expect(view.getByRole('textbox')).not.toHaveFocus()
       })
 
       it('removes only the chosen duplicate and skips a neighboring file without actions', async () => {
@@ -711,15 +736,16 @@ describe('AttachmentGallery', () => {
         expect(view.getByRole('button', { name: 'Open C.png' })).toHaveFocus()
       })
 
-      it('leaves deliberate focus changes alone and keeps read-only previews free of remove actions', async () => {
+      it.each([true, false])('leaves deliberate focus changes alone and keeps read-only previews free of remove actions (last=%s)', async last => {
         const user = userEvent.setup()
         const other = createRef<HTMLButtonElement>()
         const view = render(<>
           <button type="button" ref={other}>Cancel</button>
-          <Draft initial={[b]} onRemove={() => other.current?.focus()} />
+          <Draft initial={last ? [b] : [a, b, c]} onRemove={() => other.current?.focus()} />
         </>)
         view.getByRole('button', { name: 'Remove B.png' }).focus()
         await user.keyboard('{Enter}')
+        expect(view.queryByRole('button', { name: 'Remove B.png' })).toBeNull()
         expect(view.getByRole('button', { name: 'Cancel' })).toHaveFocus()
         view.rerender(<>
           <AttachmentGallery attachments={[a]} />
@@ -728,6 +754,25 @@ describe('AttachmentGallery', () => {
         </>)
         expect(view.getAllByRole('button', { name: /^Open / })).toHaveLength(3)
         expect(view.queryByRole('button', { name: /^Remove / })).toBeNull()
+      })
+
+      it('does not request editor focus for an unfocused or hidden trigger', async () => {
+        const onFocusEditor = vi.fn()
+        function Gallery() {
+          const [visible, setVisible] = useState(true)
+          return visible && <AttachmentGallery variant="composer" attachments={[a]}
+            onRemove={() => setVisible(false)} onFocusEditor={onFocusEditor} />
+        }
+        const view = render(<Gallery />)
+        fireEvent.click(view.getByRole('button', { name: 'Remove A.png' }))
+        await Promise.resolve()
+        view.rerender(<Gallery key="hidden" />)
+        const remove = view.getByRole('button', { name: 'Remove A.png' })
+        remove.focus()
+        view.container.setAttribute('aria-hidden', 'true')
+        fireEvent.click(remove)
+        await Promise.resolve()
+        expect(onFocusEditor).not.toHaveBeenCalled()
       })
     })
 

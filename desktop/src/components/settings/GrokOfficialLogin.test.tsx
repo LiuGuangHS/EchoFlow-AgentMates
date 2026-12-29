@@ -31,7 +31,7 @@ describe('GrokOfficialLogin', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     statusMock.mockResolvedValue({ loggedIn: false })
-    startMock.mockResolvedValue({
+    startMock.mockReset().mockResolvedValue({
       authorizeUrl: 'https://accounts.x.ai/oauth/authorize?state=grok-state',
       state: 'grok-state',
     })

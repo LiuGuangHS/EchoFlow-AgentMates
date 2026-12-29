@@ -23,6 +23,7 @@ import { useTabBehaviorStore } from './tabBehaviorStore'
 import { SETTINGS_TAB_ID, useTabStore } from './tabStore'
 import { useTeamStore } from './teamStore'
 import { DEFAULT_TAB_BEHAVIOR } from '../lib/tabBehavior'
+import * as phone from '../lib/phoneWorkspace'
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve))
 const tabIds = () => useTabStore.getState().tabs.map((tab) => tab.sessionId)
@@ -213,6 +214,19 @@ describe('session tab limit', () => {
     useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
     await flush()
     expect(tabIds()).toEqual(['b', 'c', 'd', 'e', 'f'])
+  })
+
+  it('protects restored first and follow-up drafts before their chat stores mount', async ({ onTestFinished }) => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    workspace.saveSessionDraft('first', { input: 'run', attachments: [], pendingFirstSend: true })
+    workspace.saveSessionDraft('follow-up', { input: 'question', attachments: [] })
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    uninstall = installSessionTabLimit()
+    await openSessions('first', 'follow-up', 'older', 'a', 'b', 'c')
+    expect(tabIds()).toEqual(['first', 'follow-up', 'a', 'b', 'c'])
+    expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('older')
   })
 
   it('closes restored tabs that were never looked at first, leftmost first', async () => {

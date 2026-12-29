@@ -114,25 +114,28 @@ const desktopWebExactPaths = new Set([
   'desktop/vitest.config.ts',
 ])
 
+// Both builders resolve the installed Baileys WASM from the adapters tree.
 const sharedRuntimeInputs = [
+  'adapters/package.json',
+  'adapters/bun.lock',
   'scripts/quality-gate/compiled-cli-zip.ts',
   'scripts/whatsapp-runtime.ts',
 ]
 
-// Bun.build takes the launcher by path. Only direct changes to the build,
-// its frozen packages and the smoke itself need a compiled Linux host.
+// Bun.build takes the launcher by path. The graph reaches it from source
+// changes, but it cannot infer this edge from the build script's arguments.
+const mobileLauncher = 'scripts/mobile-runtime.ts'
+const mobileSmoke = 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts'
 const mobileRuntimeInputs = new Set([
   ...sharedRuntimeInputs,
   'package.json',
   'bun.lock',
-  'adapters/package.json',
-  'adapters/bun.lock',
   'desktop/sidecars/launcherRouting.ts',
   'mobile/plugins/localRuntimeArtifact.js',
-  'scripts/mobile-runtime.ts',
+  mobileLauncher,
   'scripts/build-mobile-runtime.ts',
   'scripts/quality-gate/mock-llm/mobileRuntime.ts',
-  'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts',
+  mobileSmoke,
   'scripts/quality-gate/mock-llm/mobileScenario.ts',
 ])
 
@@ -411,6 +414,8 @@ const policyExactPaths = new Set([
   'scripts/pr/brand-policy-audit.ts',
   'scripts/pr/brand-policy-allowlist.ts',
   'scripts/pr/brand-policy-audit.test.ts',
+  'desktop/package.json',
+  'desktop/scripts/build-sidecars.ts',
   'desktop/scripts/verify-desktop-upgrade.ts',
   'desktop/scripts/windows-installer-smoke.ps1',
   'site/src/lib/androidRelease.js',
@@ -695,9 +700,7 @@ export function evaluateChangePolicy(
       mobile: files.some(file => mobileRuntimeInputs.has(file)) || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
-        file === 'package.json' || file === 'bun.lock' ||
-        // Bun.build receives the launcher as a path, so both entry points need a rule.
-        file === 'scripts/mobile-runtime.ts' ||
+        file === mobileLauncher ||
         file === 'scripts/build-mobile-runtime.ts' ||
         file === 'scripts/pr/run-mobile-checks.ts' ||
         file === '.github/workflows/pr-quality.yml' ||
@@ -860,7 +863,12 @@ export function buildChangePlan(files: string[], labels: string[], options: {
   for (const key of Object.keys(result.checks) as Check[]) {
     if (result.checks[key]) selectedBy[key] = direct[key] ? 'path' : dependency.degraded ? 'fallback' : 'importer'
   }
-  const mobileRuntimeSmoke = dependency.degraded || result.files.some(file => mobileRuntimeInputs.has(file))
+  // Follow production code to either side of the phone connection. Shared
+  // mock fixtures imported by unrelated tests do not select a mobile build.
+  const mobileRuntimeSmoke = dependency.degraded ||
+    result.files.some(file => mobileRuntimeInputs.has(file)) ||
+    dependency.dependents.includes(mobileLauncher) ||
+    (result.files.some(file => file.startsWith('mobile/')) && dependency.dependents.includes(mobileSmoke))
   return { result, dependency, selectedBy, skillTests, mobileRuntimeSmoke, swift: requiresSwift(result, dependency.dependents) }
 }
 

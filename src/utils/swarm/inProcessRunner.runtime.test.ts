@@ -6,6 +6,7 @@ import { resetStateForTests, setIsInteractive } from '../../bootstrap/state.js'
 import * as promptsModule from '../../constants/prompts.js'
 import * as autoCompactModule from '../../services/compact/autoCompact.js'
 import * as compactModule from '../../services/compact/compact.js'
+import * as microCompactModule from '../../services/compact/microCompact.js'
 import type { AppState } from '../../state/AppState.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type {
@@ -244,6 +245,7 @@ describe('in-process teammate compaction', () => {
   }
 
   test('summarizes the real conversation under the teammate own controller after the lead turn was interrupted', async () => {
+    const reset = spyOn(microCompactModule, 'resetMicrocompactState')
     const leaderAbort = new AbortController()
     leaderAbort.abort()
     spyOn(autoCompactModule, 'getAutoCompactThreshold').mockReturnValue(0)
@@ -283,6 +285,7 @@ describe('in-process teammate compaction', () => {
     // The summary fork must see the conversation, not an empty one
     expect(cacheSafeParams.forkContextMessages.map(m => m.uuid)).toContain(firstAnswer.uuid)
     expect(secondTurnContext?.[0]?.uuid).toBe(boundary.uuid)
+    expect(reset).not.toHaveBeenCalled()
     expect(await leadNotifications()).not.toContainEqual(
       expect.objectContaining({ idleReason: 'failed' }),
     )

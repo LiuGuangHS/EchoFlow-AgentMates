@@ -11,12 +11,14 @@ import { expandCapabilityPills, withSessionMentions } from './userMessageEdit'
 import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib/composerCapabilityVisibility'
 import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { ArrowUp, CornerDownRight, Cpu, Feather, Gauge, Pencil, ShieldCheck, Square, Trash2 } from 'lucide-react'
+import { ArrowUp, CircleAlert, CornerDownRight, Cpu, Feather, Gauge, Globe, Paperclip, Pencil, RotateCw, ShieldCheck, Square, Trash2 } from 'lucide-react'
+import { basenameOf } from '@/lib/workspace/types'
 import { useDismissable } from '@/hooks/useDismissable'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '../../i18n'
 import {
+  canSendQueuedUserMessage,
   hasPendingAskUserQuestion,
   isEngineUnresolved,
   listPendingPermissions,
@@ -51,7 +53,7 @@ import type { RuntimeSelection } from '../../types/runtime'
 import type { SlashCommandOption } from '../../types/slashCommand'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { memberHitContextLimit } from '@/components/agentTeams/agentTeamsModel'
-import { AttachmentGallery } from './AttachmentGallery'
+import { AttachmentGallery, useAttachmentEditorFocus } from './AttachmentGallery'
 import { ComposerDropOverlay } from './ComposerDropOverlay'
 import { ProjectContextChip } from '@/components/chat/ProjectContextChip'
 import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@/components/chat/RepositoryLaunchControls'
@@ -243,6 +245,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const [launchReady, setLaunchReady] = useState(true)
   const queuedComposerRef = useRef<MentionComposerHandle>(null)
   const queuedComposingRef = useRef(false)
+  const queuedEditTrigger = useRef<string | null>(null)
   const composingRef = useRef(false)
   const composerRef = useRef<MentionComposerHandle>(null)
   const focusAfterTool = useComposerToolFocus(plusMenuOpen, composerRef)
@@ -258,6 +261,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const slashItemRefs = useRef<(HTMLElement | null)[]>([])
   const slashMenuId = useId()
   const referenceMenuId = useId()
+  const queuedListId = useId()
   const previousActiveTabIdRef = useRef<string | null>(null)
   // The chat on screen right now, for work that outlasts the click that began it.
   const currentChatRef = useRef<string | null>(null)
@@ -441,13 +445,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const retryNativeSelection = sessionState?.nativeAgent?.state === 'failed' && !sessionState.nativeAgent.resume
   const composerDisabled = isWorkspaceMissing || launchTransitioning || questionPending ||
     engineState === 'pending' || engineState === 'resume' || (native && !nativeReady)
-  // Prefill and removal can return focus after this composer is hidden or reused.
-  const focusableChatRef = useRef<string | null>(null)
-  focusableChatRef.current = visible && !composerDisabled ? activeTabId : null
-  const focusDraftEditor = useCallback(() => {
-    const editor = composerRef.current
-    if (activeTabId && focusableChatRef.current === activeTabId && editor && !editor.hasFocus()) editor.focus()
-  }, [activeTabId])
+  const focusDraftEditor = useAttachmentEditorFocus(
+    composerRef, composerContainerRef, !!activeTabId && visible && !composerDisabled, activeTabId,
+  )
   // A hidden composer keeps its state but is not where the user is looking, so
   // dictation started in it must not survive the switch.
   const dictation = useComposerDictation({
@@ -469,7 +469,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const agentTeamDisabledReason = boundEngine || engineState === 'failed'
     ? t(native ? 'settings.runtime.native.textOnly' : 'settings.runtime.antigravity.teamUnavailable')
     : undefined
-  const showLaunchControls = !boundEngine && !isMemberSession && !sideChat && messageCount === 0
+  const workspace = getPhoneWorkspace()
+  const showLaunchControls = !workspace?.projectRoot && !boundEngine && !isMemberSession && !sideChat && messageCount === 0
   const {
     isDragActive, dragHandlers, fileInputRef, pickerKey, handleFileSelect,
     openPicker, readFiles, invalidateFiles, onTextEdit,
@@ -494,7 +495,6 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     blocked: !visible || composerDisabled || dictationLive || !activeTabId,
     menuOpen: slashMenuOpen || fileSearchOpen || plusMenuOpen || !!localSlashPanel,
   })
-  const workspace = getPhoneWorkspace()
   const retryingFirstTurn = sessionState?.composerDraft?.phoneFirstTurn
   const sideChatAvailable = !workspace && !native && !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
@@ -633,12 +633,18 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
   useEffect(() => {
     queuedComposingRef.current = false
+    const trigger = queuedEditTrigger.current
+    queuedEditTrigger.current = null
     if (!visible || !activeTabId) return
     const edit = useChatStore.getState().sessions[activeTabId]?.queuedEdit
-    if (!edit) return
+    if (!edit) {
+      if (trigger && document.activeElement === document.body) document.getElementById(trigger)?.focus()
+      return
+    }
+    queuedEditTrigger.current = `${queuedListId}-${edit.id}-edit`
     queuedComposerRef.current?.focus()
     queuedComposerRef.current?.setSelectionOffsets(edit.text.length)
-  }, [activeTabId, queuedEdit?.id, visible])
+  }, [activeTabId, queuedEdit?.id, queuedListId, visible])
 
   useEffect(() => {
     if (visible) return
@@ -728,7 +734,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     requestAnimationFrame(() => {
       if (currentChatRef.current !== activeTabId ||
           (document.activeElement !== focused && document.activeElement !== document.body)) return
-      focusDraftEditor()
+      if (!composerRef.current?.hasFocus()) focusDraftEditor()
       if (composerPrefill.mode !== 'append') {
         composerRef.current?.setSelectionOffsets(composerPrefill.text.length)
       }
@@ -1337,6 +1343,10 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
     const submittedDraft = workspace?.getSessionDraft(activeTabId!)
     let targetSessionId = activeTabId!
+    if (retryingFirstTurn && !wsManager.isSynchronized(targetSessionId)) {
+      useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
+      return
+    }
     // A chat can wait a long time for its first message, and the server switches
     // the checkout to any launch branch that is not the current one. A branch the
     // controls chose on their own is decided again now, against the checkout as it
@@ -1345,10 +1355,6 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       const placeholderSessionId = targetSessionId
       const current = useChatStore.getState().sessions[placeholderSessionId]
       if (current?.isSwitchingProject || current?.isPreparingTurn) return
-      if (retryingFirstTurn && !wsManager.isSynchronized(placeholderSessionId)) {
-        useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
-        return
-      }
       const retry = retryingFirstTurn ? watchPhoneFirstSend() : null
       phoneRetryRef.current = retry
       const unsubscribe = retry && wsManager.onConnectionState(placeholderSessionId, state => {
@@ -1393,6 +1399,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     }
 
     if (owner.aborted || getPhoneWorkspace() !== workspace || (phoneDraft && workspace?.newDraft !== phoneDraft)) return
+    if (retryingFirstTurn && workspace?.getSessionDraft(targetSessionId) !== submittedDraft) return
     const targetSession = useChatStore.getState().sessions[targetSessionId]
     if (isEngineUnresolved(targetSession) || native !== usesNativeAgent(targetSession)) return
     if (sendAsTeam && (hasBoundEngine(targetSession) || !useSettingsStore.getState().agentTeamsEnabled ||
@@ -1424,7 +1431,18 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       const replaced = targetSessionId !== activeTabId
       if (replaced) setPreparingTurn(targetSessionId, true)
       try {
-        if (sendMessage(targetSessionId, contentForModel, payload, draft) === false) {
+        const send = () => sendMessage(targetSessionId, contentForModel, payload, draft)
+        const sent = retryingFirstTurn && workspace
+          ? workspace.transferFirstDraft(
+            targetSessionId,
+            phoneDraft ?? { ...submittedDraft, input, mentions, attachments, workDir: activeLaunchWorkDir, team: sendAsTeam },
+            phoneDraft?.origin ?? phoneDraft?.workDir,
+            contentForModel,
+            send,
+            { ...retryingFirstTurn, team: sendAsTeam },
+          )
+          : send()
+        if (sent === false) {
           if (replaced) setPreparingTurn(targetSessionId, false)
           return
         }
@@ -1658,6 +1676,17 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
           onSelect: () => openFromComposerSheet(() => contextUsageRef.current?.open()),
         },
       ] : []),
+      ...(workspace?.browserViewer && activeTabId && sessionState?.browserActivities ? [{
+        key: 'browser',
+        icon: <Globe size={16} strokeWidth={1.75} aria-hidden="true" />,
+        label: t('workspace.launcher.browser'),
+        onSelect: () => openFromComposerSheet(() => {
+          if (currentChatRef.current !== activeTabId || getPhoneWorkspace() !== workspace) return
+          if (!workspace.openBrowser(activeTabId)) {
+            useUIStore.getState().addToast({ type: 'warning', message: t('workspace.browser.use.disconnected') })
+          }
+        }),
+      }] : []),
       // A lean session's badge and info button left the toolbar: beside the
       // model they squeezed its name to one letter. The mode is locked, so
       // this row only opens what it includes.
@@ -1740,9 +1769,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         setComposerInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },
-      onAttachment: () => {
+      onAttachment: (source) => {
         setPlusMenuOpen(false)
-        void openPicker()
+        void openPicker(source)
       },
       onSlashTrigger: insertSlashCommand,
       onSaveWorkflow: () => setLocalSlashPanel('save-workflow'),
@@ -1793,6 +1822,10 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     if (!workspace || !activeTabId || activeTabType !== 'session' || !sessionState || !visible) return
     const draft = reconcileFirstDraft(workspace, activeTabId, sessionState)
     if (!draft || currentComposerDraft(activeTabId)) return
+    useChatStore.getState().setComposerDraft(activeTabId, {
+      ...draft,
+      phoneFirstTurn: { ...draft.phoneFirstTurn, team: draft.agentTeam ?? draft.phoneFirstTurn?.team ?? false },
+    })
     setComposerInput(draft.input, draft.mentions ?? [])
     setComposerAttachments(draft.attachments)
     restoreTeamSelection(draft.agentTeam)
@@ -1977,44 +2010,51 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
           )}
 
           {!native && !isMemberSession && activeTabId && queuedUserMessages.length > 0 && (
-            // Dashed outline cards stacked above the input, per §4 of the
-            // handoff. They used to be a full-bleed filled strip pinned to the
-            // panel's top edge, which read as part of the composer chrome
-            // rather than as messages waiting their turn.
             <div
               data-testid="pending-user-message-list"
-              className="flex flex-col gap-1.5 px-1 pb-1 pt-1"
+              className="max-h-[32vh] space-y-1.5 overflow-y-auto overscroll-contain p-1"
             >
               {queuedUserMessages.map((message) => {
                 const isEditing = queuedEdit?.id === message.id
                 const canGuide = !message.delivery && (!message.paused || isActive)
                 const actionLabel = canGuide ? guideLabel : message.delivery ? t('chat.antigravity.retry') : t('common.send')
+                const descriptionId = `${queuedListId}-${message.id}`
+                const stacked = useCompactControls && !isEditing
+                const filenames = (message.displayAttachments ?? message.attachments)?.map(item =>
+                  item.name || (item.path && basenameOf(item.path)) ||
+                    t(item.type === 'image' ? 'openWith.fileType.image' : 'openWith.fileType.file')
+                ).join(' · ')
                 return (
                   <div
                     key={message.id}
                     data-testid="pending-user-message"
                     className={[
-                      'min-h-9 min-w-0 items-center rounded-[var(--radius-md)] py-1 pl-3 pr-1',
-                      isEditing && useCompactControls
-                        ? 'grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-2.5 gap-y-1'
+                      'min-h-9 min-w-0 items-center rounded-[var(--radius-md)] py-1 pl-2.5 pr-1',
+                      useCompactControls
+                        ? 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-1 gap-y-0.5'
                         : 'flex gap-2.5',
-                      // `--color-outline` rather than `--color-border`: a dashed
-                      // line at the lighter weight all but disappears.
                       'border border-dashed border-[var(--color-outline)]',
                       'text-[13px] text-[var(--color-text-secondary)]',
                     ].join(' ')}
                   >
-                    {/* The handoff labels the row in words rather than with a
-                        glyph; the arrow icon here was a stand-in from before
-                        the string existed. */}
-                    <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
+                    <span
+                      role={message.delivery ? 'alert' : undefined}
+                      className={`flex min-w-0 items-center gap-1 text-xs [overflow-wrap:anywhere] ${stacked ? 'col-start-2 row-start-1 justify-self-end pr-1.5' : ''}`}
+                    >
+                      {message.delivery && (
+                        <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-error)]" />
+                      )}
                       {message.delivery === 'uncertain' ? t('chat.antigravity.uncertain')
                         : message.delivery === 'rejected' ? t('chat.antigravity.rejected')
                         : sideChat && sessionState?.connectionState === 'connecting' ? t('status.connecting')
                         : message.paused ? t('chat.activeGoal.paused') : t('chat.pendingMessageQueuedLabel')}
                     </span>
-                    {isEditing ? (
-                      <>
+                    <div
+                      id={descriptionId}
+                      className={useCompactControls
+                        ? `row-start-1 min-w-0 pt-1 pr-1.5 ${stacked ? 'col-start-1' : 'col-span-full'}` : 'min-w-0 flex-1'}
+                    >
+                      {isEditing ? (
                         <MentionComposer
                           ref={queuedComposerRef}
                           value={queuedEdit.text}
@@ -2031,16 +2071,34 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                             else saveQueuedMessageEdit()
                             return true
                           }}
-                          aria={{ 'aria-label': t('chat.pendingMessageEditInput') }}
-                          className={useCompactControls ? 'col-span-full row-start-1 min-w-0' : 'min-w-0 flex-1'}
+                          aria={{
+                            'aria-label': t('chat.pendingMessageEditInput'),
+                            'aria-describedby': filenames ? `${descriptionId}-files` : undefined,
+                          }}
+                          className="min-w-0"
                           editorClassName="max-h-32 overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-text-primary)] outline-none focus:border-[var(--color-border-focus)]"
                         />
+                      ) : message.displayContent && (
+                        <div className="truncate font-medium text-[var(--color-text-primary)]" title={message.displayContent}>
+                          {message.displayContent}
+                        </div>
+                      )}
+                      {filenames && (
+                        <div className="flex min-w-0 items-center gap-1 text-xs">
+                          <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                          <span id={`${descriptionId}-files`} className={message.delivery ? '[overflow-wrap:anywhere]' : 'truncate'} title={filenames}>{filenames}</span>
+                        </div>
+                      )}
+                    </div>
+                    {isEditing ? (
+                      <div className="flex shrink-0 items-center gap-1">
                         <Button
                           variant="primary"
                           size="sm"
                           onClick={saveQueuedMessageEdit}
                           disabled={!queuedEdit.text.trim()}
-                          className="shrink-0"
+                          aria-describedby={descriptionId}
+                          className={isMobileComposer ? 'min-h-11 min-w-11' : undefined}
                         >
                           {t('common.save')}
                         </Button>
@@ -2048,36 +2106,35 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                           variant="ghost"
                           size="sm"
                           onClick={() => setQueuedUserMessageEdit(activeTabId, message.id)}
-                          className="shrink-0"
+                          aria-describedby={descriptionId}
+                          className={isMobileComposer ? 'min-h-11 min-w-11' : undefined}
                         >
                           {t('common.cancel')}
                         </Button>
-                      </>
+                      </div>
                     ) : (
-                      <>
-                        <span className="min-w-0 flex-1 truncate font-medium" title={message.displayContent}>
-                          {message.displayContent || message.attachments?.map(item => item.name).join(', ')}
-                        </span>
-                        {/* The accent action of the three, per the handoff. Blocked
-                            while a question is waiting: sending now would race the
-                            prompt the model is blocked on. */}
+                      <div className={`flex shrink-0 items-center gap-1 ${stacked ? 'col-span-full justify-end' : ''}`}>
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={composerDisabled || engineState === 'failed' ||
-                            sessionState?.connectionState !== 'connected' || sessionState.awaitingReconnectSync}
+                          disabled={composerDisabled || !sessionState || !canSendQueuedUserMessage(sessionState, message)}
                           onClick={() => hasDraft && canGuide ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
                           aria-label={actionLabel}
+                          aria-describedby={descriptionId}
                           title={actionLabel}
-                          className="shrink-0"
-                          icon={<CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
+                          className={isMobileComposer ? 'min-h-11 min-w-11' : undefined}
+                          icon={message.delivery
+                            ? <RotateCw size={14} strokeWidth={1.75} aria-hidden="true" />
+                            : <CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
                         >
                           {canGuide ? t('chat.pendingMessageGuide') : actionLabel}
                         </Button>
                         <IconButton
+                          id={`${descriptionId}-edit`}
                           icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
                           label={t('chat.pendingMessageEdit')}
-                          size="sm"
+                          aria-describedby={descriptionId}
+                          size={isMobileComposer ? '2xl' : 'sm'}
                           tone="muted"
                           disabled={!!queuedEdit}
                           onClick={() => setQueuedUserMessageEdit(activeTabId, message.id, {
@@ -2088,12 +2145,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                         <IconButton
                           icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
                           label={t('chat.pendingMessageDelete')}
-                          size="sm"
+                          aria-describedby={descriptionId}
+                          size={isMobileComposer ? '2xl' : 'sm'}
                           tone="muted"
                           hoverTone="danger"
                           onClick={() => removeQueuedUserMessage(activeTabId, message.id)}
                         />
-                      </>
+                      </div>
                     )}
                   </div>
                 )
@@ -2411,7 +2469,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
             only a session still choosing where to run needs the picker here. */}
         {!isMemberSession && !showLocationInToolbar && !(isMobileComposer && messageCount > 0) && (
           <div className={useCompactControls ? 'mt-2 flex min-w-0 px-1' : 'mt-3 px-1'}>
-            {native || messageCount > 0 ? (
+            {!showLaunchControls ? (
               <ProjectContextChip
                 workDir={resolvedWorkDir}
                 projectRoot={activeSession?.projectRoot}

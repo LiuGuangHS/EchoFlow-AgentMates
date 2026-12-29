@@ -2,14 +2,14 @@ import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
 // Mount the real sheet and use temporary files for the picker, workspace reads and Expo handles.
-function filesScreen(scenario: string, { hostId = '@phone', defaultProject = false } = {}) {
+function filesScreen(scenario: string, { hostId = '@phone', defaultProject = false, sessionId = '任务#1' } = {}) {
   phoneScreen(String.raw`
     const fs = require('node:fs')
     const { tmpdir } = require('node:os')
     const { dirname, basename, join } = require('node:path')
     const { fileURLToPath, pathToFileURL } = require('node:url')
     const sandbox = fs.mkdtempSync(join(tmpdir(), 'phone-import-'))
-    let page
+    let page, releaseWorkspace
     try {
       const root = join(sandbox, 'project')
       const workDir = ${defaultProject} ? root : join(root, '项目 #1')
@@ -81,7 +81,7 @@ function filesScreen(scenario: string, { hostId = '@phone', defaultProject = fal
       }))
       mock.module('expo-crypto', () => ({ randomUUID: () => 'fixture-id' }))
       const host = { id: '${hostId}', name: '设备', auth: 'lan', url: 'http://127.0.0.1:4321' }
-      Object.assign(route, { id: '任务#1', host: host.id, tab: 'all' })
+      Object.assign(route, { id: '${sessionId}', host: host.id, tab: 'all' })
       const base = '/api/sessions/' + encodeURIComponent(route.id)
       const summary = { id: route.id, workDir, workDirExists: true }
       const reads = []
@@ -116,6 +116,13 @@ function filesScreen(scenario: string, { hostId = '@phone', defaultProject = fal
         router: { push: input => navigation.push(input) },
       }))
       mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 20, bottom: 0 }) }))
+      const { bindWorkspaceSettings } = require('./src/ui/navigation')
+      const imports = []
+      const bind = device => bindWorkspaceSettings(device, assert.fail, {
+        drafts: new Map(), open: assert.fail,
+        imported: (sessionId, path) => imports.push([device, sessionId, path]),
+      })
+      releaseWorkspace = bind(host.id)
       mock.module('./src/ui/results/hooks', () => ({ useCheckpointFileSummaries: () => () => undefined }))
       mock.module('./src/ui/kit', () => ({
         useColors: () => ({}), TextButton: 'TextButton', SearchField: 'SearchField', Icon: 'Icon', Mono: 'Mono',
@@ -137,6 +144,7 @@ function filesScreen(scenario: string, { hostId = '@phone', defaultProject = fal
       assert.deepEqual(fs.readFileSync(source), bytes)
     } finally {
       page?.dispose()
+      releaseWorkspace?.()
       fs.rmSync(sandbox, { force: true, recursive: true })
     }
   `)
@@ -159,6 +167,7 @@ test('an expanded phone folder imports a binary copy, refreshes the tree and ope
     await tick()
     const name = '第 1 份# (2).bin'
     assert.equal(picks, 1)
+    assert.deepEqual(imports, [['@phone', route.id, folder + '/' + name]])
     assert.equal(fs.readFileSync(original, 'utf8'), 'old')
     assert.deepEqual(fs.readFileSync(join(child, name)), bytes)
     assert.deepEqual(fs.readdirSync(workDir), [folder])
@@ -171,6 +180,47 @@ test('an expanded phone folder imports a binary copy, refreshes the tree and ope
     action('打开').onPress()
     const preview = { pathname: '/file', params: { id: route.id, host: '@phone', path: folder + '/' + name } }
     assert.deepEqual(navigation, [preview, preview])
+  `)
+})
+
+test('a completed root import announces the literal session path and keeps the encoded native preview', () => {
+  filesScreen(`
+    asset.name = '计划 %2F.md'
+    beforeRename = () => assert.deepEqual(imports, [])
+    const button = action()
+    await button.onPress()
+    await tick()
+    assert.deepEqual(fs.readFileSync(join(workDir, asset.name)), bytes)
+    assert.deepEqual(imports, [['@phone', route.id, asset.name]])
+    assert.deepEqual(navigation, [])
+    const open = action('打开')
+    for (const target of [button, open]) {
+      assert.ok(target.style.minWidth >= 44 && target.style.minHeight >= 44)
+    }
+    open.onPress()
+    assert.deepEqual(navigation, [{ pathname: '/file', params: {
+      id: route.id, host: '@phone', path: asset.name,
+    } }])
+    const { resolveHref } = require('expo-router/build/link/href')
+    const { getStateFromPath } = require('expo-router/build/fork/getStateFromPath')
+    const href = resolveHref(navigation[0])
+    assert.ok(href.includes('path=' + encodeURIComponent('计划 ') + '%252F.md'))
+    const state = getStateFromPath(href, { screens: { file: 'file' } })
+    assert.equal(state.routes[0].params.path, asset.name)
+  `, { sessionId: '073b8670-9249-4ea5-8241-93295d30d2e6' })
+})
+
+test('a device selected during the picker never receives the previous phone import', () => {
+  filesScreen(`
+    pick = async () => {
+      releaseWorkspace()
+      releaseWorkspace = bind('paired-desktop')
+      return selected
+    }
+    await action().onPress()
+    assert.deepEqual(fs.readFileSync(join(workDir, asset.name)), bytes)
+    assert.deepEqual(imports, [])
+    assert.ok(action('打开'))
   `)
 })
 
@@ -191,10 +241,12 @@ test('cancelling, a failed write and a racing filename leave the project intact,
     await action().onPress()
     assert.ok(error() && !action('打开'))
     assert.deepEqual(fs.readdirSync(workDir).sort(), [folder, asset.name].sort())
+    assert.deepEqual(imports, [])
     beforeRename = undefined
     await action().onPress()
     assert.equal(fs.readFileSync(join(workDir, asset.name), 'utf8'), 'other')
     assert.deepEqual(fs.readFileSync(join(workDir, '第 1 份# (1).bin')), bytes)
+    assert.deepEqual(imports, [['@phone', route.id, '第 1 份# (1).bin']])
     assert.ok(!error() && action('打开'))
   `)
 })
@@ -220,6 +272,7 @@ test('invalid names, a changed session and a picker returning after leaving cann
     await selection
     assert.deepEqual(fs.readdirSync(workDir), [folder])
     assert.deepEqual(fs.readdirSync(root), ['项目 #1'])
+    assert.deepEqual(imports, [])
     assert.deepEqual(navigation, [])
   `)
 })
@@ -231,6 +284,7 @@ test('leaving during a write discards only the partial copy', () => {
     onWrite = () => page.dispose()
     await action().onPress()
     assert.equal(fs.readFileSync(original, 'utf8'), 'keep')
+    assert.deepEqual(imports, [])
     assert.deepEqual(fs.readdirSync(workDir).sort(), [folder, asset.name].sort())
     assert.deepEqual(navigation, [])
   `)
@@ -247,6 +301,7 @@ test('short reads are discarded and an empty file can be imported into the defau
     pick = async () => ({ ...selected, assets: [{ name: '空白.txt', uri: pathToFileURL(empty).href }] })
     await action().onPress()
     assert.equal(fs.readFileSync(join(workDir, '空白.txt')).length, 0)
+    assert.deepEqual(imports, [['@phone', route.id, '空白.txt']])
     assert.ok(fs.existsSync(empty))
   `, { defaultProject: true })
 })
@@ -285,5 +340,6 @@ test('paired workspaces only browse files', () => {
   filesScreen(`
     assert.ok(find(page.render(), TreeFileRow))
     assert.ok(!action() && !action('导入到这里'))
+    assert.deepEqual(imports, [])
   `, { hostId: 'desktop' })
 })

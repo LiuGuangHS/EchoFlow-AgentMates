@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { parse } from 'yaml'
 import { parse as parseShell } from 'shell-quote'
 import { createSandboxedTestEnvironment } from './test-environment'
+import { contractSuites } from './contract-tests'
 
 type WorkflowJob = {
   env?: Record<string, string>
@@ -488,6 +489,14 @@ describe('PR quality workflow', () => {
     }
     expect(macos.steps?.some(step => step.run === 'bun run check:swift')).toBe(true)
     expect(linux.steps?.some(step => step.run === 'bun run check:native')).toBe(true)
+    const installers = linux.steps?.find(step => step.run?.includes('scripts/build-macos-arm64.test.ts'))
+    expect(installers?.if).toBe("needs.scope-plan.outputs.desktop_checks != 'true'")
+    expect(installers?.['working-directory']).toBe('desktop')
+    expect(installers?.['continue-on-error']).toBeUndefined()
+    expect(installers?.run?.split(' ')).toEqual([
+      'bun', 'run', 'test', '--', '--run',
+      'scripts/build-macos-arm64.test.ts', 'scripts/build-windows-x64.test.ts',
+    ])
     expect(gate.needs).toContain('macos-swift-checks')
     expect(gate.needs).toContain('desktop-native-checks')
     expect(packageJson.scripts['check:swift']).toBe('bun run scripts/pr/run-swift-checks.ts')
@@ -902,7 +911,22 @@ describe('PR quality workflow', () => {
     // Two paths glued together ("a.test.ts./b.test.ts") silently drop both files
     // from the run instead of failing it.
     const packageJson = JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> }
-    expect(policyTestPaths(packageJson.scripts['check:policy']!).length).toBeGreaterThan(20)
+    const paths = policyTestPaths(packageJson.scripts['check:policy']!)
+    expect(paths.length).toBeGreaterThan(20)
+    expect(new Set(paths).size).toBe(paths.length)
+
+    // The deployment integration suite needs its own service sandbox.
+    // Fixtures are inputs for their parent suites, not standalone tests.
+    const separate = new Set([
+      'scripts/standalone-deploy.test.ts',
+      'scripts/perf/local-index-acceptance.test.ts',
+      ...Object.keys(contractSuites.provider),
+      ...Object.keys(contractSuites.chat),
+    ])
+    const missing = [...new Bun.Glob('scripts/**/*.test.ts').scanSync('.')]
+      .map(path => path.replaceAll('\\', '/'))
+      .filter(path => !path.includes('/fixtures/') && !separate.has(path) && !paths.includes('./' + path))
+    expect(missing.sort()).toEqual([])
   })
 
   test('check:policy accepts quoted paths and an adjacent conditional operator', () => {

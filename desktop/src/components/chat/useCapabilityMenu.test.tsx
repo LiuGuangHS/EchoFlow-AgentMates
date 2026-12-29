@@ -7,7 +7,7 @@ import { computerUseApi } from '@/api/computerUse'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY, dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agentTeamsNotice'
 import { useMarketStore } from '@/stores/marketStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { MARKET_TAB_ID, useTabStore } from '@/stores/tabStore'
+import { MARKET_TAB_ID, SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { pickPopularSkills, resetPopularSkillsCache, useCapabilityMenu, type CapabilityMenuComposerHandlers } from './useCapabilityMenu'
 
@@ -225,14 +225,49 @@ it.each([true, false])('shares the composer with the Android workspace and uses 
     expect(connectorsApi.list).toHaveBeenCalledTimes(local ? 0 : 1)
     expect(computerUseApi.getStatus).toHaveBeenCalledTimes(local ? 0 : 1)
     const keys = result.current.sections.flatMap(section => section.items.map(item => item.key))
-    expect(keys).toEqual(['skills', 'add-files', 'agent-team', 'slash-commands'])
+    expect(keys).toEqual(['skills', 'add-files', 'agent-team', ...(local ? [] : ['computer-use']), 'agents', 'slash-commands'])
     const skills = result.current.sections[0]!.items[0]!
     const all = skills.children!.find(item => item.key === 'skills:all')!
-    expect(all.children).toHaveLength(1)
+    expect(all.children?.map(row => row.key)).toEqual(['skill:review', 'skills:manage'])
+    expect(all.count).toBe(1)
+    expect(all.children?.[1]?.action).toEqual({ type: 'settings', tab: 'skills' })
     act(() => result.current.onAction(all.children![0]!.action!))
     expect(composer.onInsertMention).toHaveBeenCalledWith(skill)
     expect(composer.onClose).toHaveBeenCalledOnce()
     expect(useTabStore.getState().tabs).toEqual([])
+  } finally {
+    current.mockRestore()
+  }
+})
+
+it.each(['phone', 'lan', 'remote'])('uses the same read-only skills and agent settings from the + menu on %s', async device => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  if (device === 'phone') workspace.projectRoot = '/project'
+  workspace.remote = device === 'remote'
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  try {
+    const { result } = renderMenu()
+    await act(async () => {})
+    const items = result.current.sections.flatMap(section => section.items)
+    const allSkills = items.find(row => row.key === 'skills')?.children?.find(row => row.key === 'skills:all')
+    const agentList = items.find(row => row.key === 'agents')
+    expect(agentList?.count).toBe(0)
+    expect(allSkills?.count).toBe(0)
+    for (const [page, button] of [
+      ['skills', allSkills?.children?.find(row => row.key === 'skills:manage')],
+      ['agents', agentList?.children?.find(row => row.key === 'agents:manage')],
+    ] as const) {
+      expect(button?.label).toMatch(/^View /)
+      act(() => result.current.onAction(button!.action!))
+      expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+      expect(useUIStore.getState().pendingSettingsTab).toBe(page)
+    }
+    expect(useTabStore.getState().tabs).toHaveLength(1)
+    act(() => result.current.onAction({ type: 'settings', tab: 'network' }))
+    expect(useUIStore.getState().pendingSettingsTab).toBe('agents')
+    act(() => result.current.onAction({ type: 'installSkill', id: 'review', name: 'review' }))
+    expect(mocks.marketInstall).not.toHaveBeenCalled()
+    expect(mocks.marketList).not.toHaveBeenCalled()
   } finally {
     current.mockRestore()
   }

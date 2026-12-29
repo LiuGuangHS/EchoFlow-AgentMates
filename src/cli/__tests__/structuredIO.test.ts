@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { SDKControlRequest, SDKControlResponse } from '../../entrypoints/sdk/controlTypes.js'
 import type { McpServerConfigForProcessTransport } from '../../entrypoints/sdk/coreTypes.js'
@@ -238,7 +239,19 @@ test('invalid input-only controls cannot fall back to future command handling', 
   ])
 })
 
+const notificationAcks = [undefined, {}, { mcp_response: {} }]
+
+for (const ack of notificationAcks) {
+  test(`SDK control transport accepts initialized acknowledgement ${JSON.stringify(ack)} and still correlates ping`, async () => {
+    await checkSdkInitialization(ack)
+  })
+}
+
 test('SDK control transport delivers a server event during initialization and still correlates ping', async () => {
+  await checkSdkInitialization('event')
+})
+
+async function checkSdkInitialization(ack: 'event' | Record<string, unknown> | undefined) {
   const input = new Stream<string>()
   const io = new StructuredIO(input)
   const client = new Client({ name: 'fixture-cli', version: '1' })
@@ -264,7 +277,7 @@ test('SDK control transport delivers a server event during initialization and st
     }) + '\n')
   }
   const host = new SdkControlServerTransport(message => reply({ mcp_response: message }))
-  server.oninitialized = () => server.sendToolListChanged()
+  server.oninitialized = () => ack === 'event' ? server.sendToolListChanged() : reply(ack)
   await server.connect(host)
   const reading = Array.fromAsync(io.structuredInput)
   const forwarding = (async () => {
@@ -283,12 +296,60 @@ test('SDK control transport delivers a server event during initialization and st
     await client.connect(transport, { timeout: 2_000 })
     expect(await client.ping({ timeout: 2_000 })).toEqual({})
     expect(methods).toEqual(['initialize', 'notifications/initialized', 'ping'])
-    expect(received).toEqual(['notifications/tools/list_changed'])
+    expect(received).toEqual(ack === 'event' ? ['notifications/tools/list_changed'] : [])
     expect(errors).toEqual([])
   } finally {
     input.done()
     io.outbound.done()
     await Promise.all([reading, forwarding, client.close(), server.close()])
+  }
+}
+
+test('SDK control transport rejects an acknowledgement-only callback for a request with ID zero', async () => {
+  const transport = new SdkControlClientTransport('docs', async () => undefined)
+  await transport.start()
+  try {
+    await expect(transport.send({ jsonrpc: '2.0', method: 'ping', id: 0 })).rejects.toThrow('Missing MCP response')
+  } finally {
+    await transport.close()
+  }
+})
+
+test('MCP acknowledgements are notification-only and requests require the matching result or error', async () => {
+  const input = new Stream<string>()
+  const io = new StructuredIO(input)
+  const reading = Array.fromAsync(io.structuredInput)
+  const notification = { jsonrpc: '2.0', method: 'notifications/initialized' } satisfies JSONRPCMessage
+  const request = { jsonrpc: '2.0', method: 'ping', id: 0 } satisfies JSONRPCMessage
+  async function exchange(message: JSONRPCMessage, response: unknown) {
+    const pending = io.sendMcpMessage('docs', message)
+    const frame = await io.outbound.next()
+    if (frame.done === true || frame.value.type !== 'control_request') throw Error('Missing MCP request')
+    input.enqueue(JSON.stringify({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: frame.value.request_id, response },
+    }) + '\n')
+    return pending
+  }
+  try {
+    for (const ack of notificationAcks) {
+      await expect(exchange(request, ack)).rejects.toThrow()
+    }
+    for (const invalid of [
+      null, { unexpected: true }, { mcp_response: null }, { mcp_response: [] },
+      { mcp_response: { jsonrpc: '1.0' } }, { mcp_response: {}, extra: true },
+    ]) {
+      await expect(exchange(notification, invalid)).rejects.toThrow()
+    }
+    for (const invalid of [notification, request, { jsonrpc: '2.0', id: '0', result: {} }]) {
+      await expect(exchange(request, { mcp_response: invalid })).rejects.toThrow()
+    }
+    const error = { jsonrpc: '2.0', id: 0, error: { code: -32603, message: 'fixture' } } satisfies JSONRPCMessage
+    await expect(exchange(request, { mcp_response: error })).resolves.toEqual(error)
+  } finally {
+    input.done()
+    io.outbound.done()
+    await reading
   }
 })
 

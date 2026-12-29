@@ -44,11 +44,13 @@ order: 10
 路径解析优先级（从高到低）：
 
 1. CLAUDE_COWORK_MEMORY_PATH_OVERRIDE  ← Cowork 环境变量（完整路径）
-2. settings.json → autoMemoryDirectory  ← 用户设置（支持 ~/ 展开）
-3. {memoryBase}/projects/{sanitized-git-root}/memory/  ← 默认计算路径
+2. autoMemoryDirectory                ← 策略、启动参数、本地设置、用户设置，依次查找
+3. {memoryBase}/projects/<memory-id>/memory/  ← 默认计算路径
 ```
 
 实现入口为 `src/memdir/paths.ts`。上述优先级只在同一个已绑定数据根内选择目录，不授权根外写入。环境变量和用户设置中的路径也须通过根内边界检查；旧版根外目录应先迁移，不能直接返回为活动目录。默认 `memoryBase` 为 `<data-root>`，项目级 `.claude` 不受用户数据迁移接管。
+
+`src/memdir/projectMemory.ts` 解析物理路径并核对 Git 工作树与主仓库的关联。默认目录标识包含路径摘要和目录实例摘要。后者取自 Git 元数据目录或普通项目目录的设备号、文件编号和创建时间。旧桌面宿主传入的默认目录由子进程按启动位置重新计算。历史会话中的工作路径仅辅助展示目录名称，旧目录通过[显式恢复](./memory.md#找回旧记忆)选择。
 
 ### 路径安全校验
 
@@ -333,7 +335,7 @@ Agent 记忆与主记忆的差异：
 ### 目录结构
 
 ```
-<data-root>/projects/{hash}/memory/
+<data-root>/projects/<memory-id>/memory/
 ├── MEMORY.md           ← 个人记忆索引
 ├── user_*.md           ← 个人记忆
 └── team/               ← 团队共享目录

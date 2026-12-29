@@ -36,6 +36,7 @@ import {
   withDiagnosticsTiming,
 } from 'src/utils/diagLogs.js'
 import { toolMatchesName, type Tool, type Tools } from 'src/Tool.js'
+import { EXIT_PLAN_MODE_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
 import {
   type AgentDefinition,
   isBuiltInAgent,
@@ -65,6 +66,7 @@ import {
 import { externalMetadataToAppState } from 'src/state/onChangeAppState.js'
 import { getInMemoryErrors, logError, logMCPDebug } from 'src/utils/log.js'
 import {
+  writeToStderr,
   writeToStdout,
   registerProcessOutputErrorHandlers,
 } from 'src/utils/process.js'
@@ -716,6 +718,11 @@ export function canBatchWith(
   )
 }
 
+// Interrupts and failures inside a running query can still have active writers.
+function finishPrint(exitCode: number): void {
+  gracefulShutdownSync(exitCode, 'other', { printComplete: true })
+}
+
 export async function runHeadless(
   inputPrompt: string | AsyncIterable<string>,
   getAppState: () => AppState,
@@ -796,6 +803,9 @@ export async function runHeadless(
     }
   })
 
+  // Early validation and resume errors can also hit a closed pipe.
+  registerProcessOutputErrorHandlers()
+
   // Proactive activation is now handled in main.tsx before getTools() so
   // SleepTool passes isEnabled() filtering. This fallback covers the case
   // where CLAUDE_CODE_PROACTIVE is set but main.tsx's check didn't fire
@@ -805,8 +815,8 @@ export async function runHeadless(
     isEnvTruthy(process.env.CLAUDE_CODE_PROACTIVE)
   ) {
     if (!proactiveModule) {
-      process.stderr.write(`Error: ${PROACTIVE_UNAVAILABLE}\n`)
-      gracefulShutdownSync(1)
+      writeToStderr(`Error: ${PROACTIVE_UNAVAILABLE}\n`)
+      finishPrint(1)
       return
     }
     if (!proactiveModule.isProactiveActive()) proactiveModule.activateProactive('command')
@@ -833,22 +843,22 @@ export async function runHeadless(
   void initializeGrowthBook()
 
   if (options.resumeSessionAt && !options.resume) {
-    process.stderr.write(`Error: --resume-session-at requires --resume\n`)
-    gracefulShutdownSync(1)
+    writeToStderr(`Error: --resume-session-at requires --resume\n`)
+    finishPrint(1)
     return
   }
 
   if (options.rewindFiles && !options.resume) {
-    process.stderr.write(`Error: --rewind-files requires --resume\n`)
-    gracefulShutdownSync(1)
+    writeToStderr(`Error: --rewind-files requires --resume\n`)
+    finishPrint(1)
     return
   }
 
   if (options.rewindFiles && inputPrompt) {
-    process.stderr.write(
+    writeToStderr(
       `Error: --rewind-files is a standalone operation and cannot be used with a prompt\n`,
     )
-    gracefulShutdownSync(1)
+    finishPrint(1)
     return
   }
 
@@ -869,11 +879,11 @@ export async function runHeadless(
   const sandboxUnavailableReason = SandboxManager.getSandboxUnavailableReason()
   if (sandboxUnavailableReason) {
     if (SandboxManager.isSandboxRequired()) {
-      process.stderr.write(
+      writeToStderr(
         `\nError: sandbox required but unavailable: ${sandboxUnavailableReason}\n` +
           `  sandbox.failIfUnavailable is set — refusing to start without a working sandbox.\n\n`,
       )
-      gracefulShutdownSync(1)
+      finishPrint(1)
       return
     }
     process.stderr.write(
@@ -887,8 +897,8 @@ export async function runHeadless(
     try {
       await SandboxManager.initialize(structuredIO.createSandboxAskCallback())
     } catch (err) {
-      process.stderr.write(`\n❌ Sandbox Error: ${errorMessage(err)}\n`)
-      gracefulShutdownSync(1, 'other')
+      writeToStderr(`\n❌ Sandbox Error: ${errorMessage(err)}\n`)
+      finishPrint(1)
       return
     }
   }
@@ -1011,10 +1021,10 @@ export async function runHeadless(
     )
 
     if (!targetMessage || targetMessage.type !== 'user') {
-      process.stderr.write(
+      writeToStderr(
         `Error: --rewind-files requires a user message UUID, but ${options.rewindFiles} is not a user message in this session\n`,
       )
-      gracefulShutdownSync(1)
+      finishPrint(1)
       return
     }
 
@@ -1026,16 +1036,16 @@ export async function runHeadless(
       false,
     )
     if (!result.canRewind) {
-      process.stderr.write(`Error: ${result.error || 'Unexpected error'}\n`)
-      gracefulShutdownSync(1)
+      writeToStderr(`Error: ${result.error || 'Unexpected error'}\n`)
+      finishPrint(1)
       return
     }
 
     // Rewind complete - exit successfully
-    process.stdout.write(
+    writeToStdout(
       `Files rewound to state at message ${options.rewindFiles}\n`,
     )
-    gracefulShutdownSync(0)
+    finishPrint(0)
     return
   }
 
@@ -1046,18 +1056,18 @@ export async function runHeadless(
   const isUsingSdkUrl = Boolean(options.sdkUrl)
 
   if (!inputPrompt && !hasValidResumeSessionId && !isUsingSdkUrl) {
-    process.stderr.write(
+    writeToStderr(
       `Error: Input must be provided either through stdin or as a prompt argument when using --print\n`,
     )
-    gracefulShutdownSync(1)
+    finishPrint(1)
     return
   }
 
   if (options.outputFormat === 'stream-json' && !options.verbose) {
-    process.stderr.write(
+    writeToStderr(
       'Error: When using --print, --output-format=stream-json requires --verbose\n',
     )
-    gracefulShutdownSync(1)
+    finishPrint(1)
     return
   }
 
@@ -1099,9 +1109,6 @@ export async function runHeadless(
       tool => !toolMatchesName(tool, options.permissionPromptToolName!),
     )
   }
-
-  // Install errors handlers to gracefully handle broken pipes (e.g., when parent process dies)
-  registerProcessOutputErrorHandlers()
 
   headlessProfilerCheckpoint('after_loadInitialMessages')
 
@@ -1251,9 +1258,7 @@ export async function runHeadless(
     await extractMemoriesModule!.drainPendingExtraction()
   }
 
-  gracefulShutdownSync(
-    lastMessage?.type === 'result' && lastMessage?.is_error ? 1 : 0,
-  )
+  finishPrint(lastMessage?.type === 'result' && lastMessage?.is_error ? 1 : 0)
 }
 
 export function createPromptSuggestionActivityEmitter(structuredIO: StructuredIO) {
@@ -1550,6 +1555,25 @@ function runHeadlessStreaming(
     }
   })
   let activeUserSpecifiedModel = options.userSpecifiedModel
+
+  // ask() has already captured this turn's model when the host receives
+  // ExitPlanMode. Bind a switch to that prompt until its decision arrives.
+  const planModels = new Map<string, string>()
+  const canUseToolWithPlanModel: CanUseToolFn = async (...args) => {
+    const [tool, , context, , toolUseId] = args
+    if (tool.name !== EXIT_PLAN_MODE_TOOL_NAME || context.agentId) return canUseTool(...args)
+    try {
+      const decision = await canUseTool(...args)
+      const model = planModels.get(toolUseId)
+      if (model && decision.behavior === 'allow' && decision.decisionReason?.type === 'permissionPromptTool' &&
+          !context.abortController.signal.aborted) {
+        context.options.mainLoopModel = parseUserSpecifiedModel(model)
+      }
+      return decision
+    } finally {
+      planModels.delete(toolUseId)
+    }
+  }
 
   function injectModelSwitchBreadcrumbs(
     modelArg: string,
@@ -2575,7 +2599,7 @@ function runHeadlessStreaming(
               maxTurns: options.maxTurns,
               maxBudgetUsd: options.maxBudgetUsd,
               taskBudget: options.taskBudget,
-              canUseTool,
+              canUseTool: canUseToolWithPlanModel,
               userSpecifiedModel: activeUserSpecifiedModel,
               fallbackModel: options.fallbackModel,
               jsonSchema: getInitJsonSchema() ?? options.jsonSchema,
@@ -3254,18 +3278,27 @@ function runHeadlessStreaming(
           continue
         }
         if (message.request.subtype === 'enqueue_session_message' || message.request.subtype === 'enqueue_scheduled_task') {
+          let persisted: boolean | 'unknown'
           try {
             if (inboxHistoryPath) {
               await restoreSessionMessageHistory(inboxHistoryPath, sessionMessageInbox.restore)
               inboxHistoryPath = undefined
             }
             const deliveryUuid = sessionMessageUuid(message.request.message_id)
-            const persisted = !isPendingSessionMessage(deliveryUuid) && await doesMessageExistInSession(
+            persisted = !isPendingSessionMessage(deliveryUuid) && await doesMessageExistInSession(
               getSessionId() as UUID,
               deliveryUuid,
             )
-            sendControlResponseSuccess(message, sessionMessageInbox.accept(message.request, persisted))
-            if (message.request.start_if_idle) void run()
+          } catch {
+            // A failed history lookup cannot establish that this ID is safe to replay.
+            persisted = 'unknown'
+          }
+          try {
+            const result = sessionMessageInbox.accept(message.request, persisted)
+            // A control error tells the host it can retry. Report uncertainty as a
+            // delivery status so the host keeps the original reservation instead.
+            sendControlResponseSuccess(message, result)
+            if (result.status !== 'unknown' && message.request.start_if_idle) void run()
           } catch (error) {
             sendControlResponseError(message, error instanceof Error ? error.message : String(error))
           }
@@ -3413,6 +3446,11 @@ function runHeadlessStreaming(
               : requestedModel
           activeUserSpecifiedModel = model
           setMainLoopModelOverride(model)
+          for (const { request } of structuredIO.getPendingPermissionRequests()) {
+            if (request.subtype === 'can_use_tool' && request.tool_name === EXIT_PLAN_MODE_TOOL_NAME && !request.agent_id) {
+              planModels.set(request.tool_use_id, model)
+            }
+          }
           notifySessionMetadataChanged({ model })
           injectModelSwitchBreadcrumbs(requestedModel, model)
 
@@ -4975,13 +5013,13 @@ export function getCanUseToolFn(
       ) as PermissionPromptTool | undefined
       if (!permissionPromptTool) {
         const error = `Error: MCP tool ${permissionPromptToolName} (passed via --permission-prompt-tool) not found. Available MCP tools: ${mcpTools.map(t => t.name).join(', ') || 'none'}`
-        process.stderr.write(`${error}\n`)
+        writeToStderr(`${error}\n`)
         gracefulShutdownSync(1)
         throw new Error(error)
       }
       if (!permissionPromptTool.inputJSONSchema) {
         const error = `Error: tool ${permissionPromptToolName} (passed via --permission-prompt-tool) must be an MCP tool`
-        process.stderr.write(`${error}\n`)
+        writeToStderr(`${error}\n`)
         gracefulShutdownSync(1)
         throw new Error(error)
       }
@@ -5508,9 +5546,9 @@ function emitLoadError(
   outputFormat: string | undefined,
 ): void {
   if (outputFormat === 'stream-json') {
-    process.stdout.write(jsonStringify(executionErrorResult([message])) + '\n')
+    writeToStdout(jsonStringify(executionErrorResult([message])) + '\n')
   } else {
-    process.stderr.write(message + '\n')
+    writeToStderr(message + '\n')
   }
 }
 
@@ -5638,7 +5676,7 @@ async function loadInitialMessages(
         error instanceof Error ? `Failed to continue session: ${error.message}` : 'Failed to continue session',
         options.outputFormat,
       )
-      gracefulShutdownSync(1)
+      finishPrint(1)
       return { messages: [] }
     }
   }
@@ -5677,7 +5715,7 @@ async function loadInitialMessages(
       }
     } catch (error) {
       logError(error)
-      gracefulShutdownSync(1)
+      finishPrint(1)
       return { messages: [] }
     }
   }
@@ -5698,7 +5736,7 @@ async function loadInitialMessages(
           errorMessage += `. Session IDs must be in UUID format (e.g., 550e8400-e29b-41d4-a716-446655440000). Provided value "${options.resume}" is not a valid UUID`
         }
         emitLoadError(errorMessage, options.outputFormat)
-        gracefulShutdownSync(1)
+        finishPrint(1)
         return { messages: [] }
       }
 
@@ -5756,7 +5794,7 @@ async function loadInitialMessages(
             `No conversation found with session ID: ${parsedSessionId.sessionId}`,
             options.outputFormat,
           )
-          gracefulShutdownSync(1)
+          finishPrint(1)
           return { messages: [] }
         }
       }
@@ -5824,7 +5862,7 @@ async function loadInitialMessages(
     } catch (error) {
       if (error instanceof ResumeMessageNotFoundError) {
         emitLoadError(error.message, options.outputFormat)
-        gracefulShutdownSync(1)
+        finishPrint(1)
         return { messages: [] }
       }
       logError(error)
@@ -5833,7 +5871,7 @@ async function loadInitialMessages(
           ? `Failed to resume session: ${error.message}`
           : 'Failed to resume session with --print mode'
       emitLoadError(errorMessage, options.outputFormat)
-      gracefulShutdownSync(1)
+      finishPrint(1)
       return { messages: [] }
     }
   }

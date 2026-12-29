@@ -42,13 +42,17 @@ describe('SettingsSearch', () => {
     expect(visible.includes('memory')).toBe(host === 'local')
     expect(visible.includes('voice')).toBe(host !== 'local')
     expect(visible.includes('computerUse')).toBe(host !== 'local')
-    render(<SettingsSearch onSelect={vi.fn()} />)
+    const locate = vi.fn()
+    render(<SettingsSearch onSelect={vi.fn()} onLocate={locate} />)
     const input = screen.getByRole('combobox')
     for (const { tab, label } of settingsNavigation(null).flatMap(group => group.entries)) {
       fireEvent.change(input, { target: { value: translate('en', label) } })
       const available = screen.getAllByRole('option').some(option => option.getAttribute('aria-disabled') !== 'true')
       expect(available, tab).toBe(visible.includes(tab))
     }
+    fireEvent.change(input, { target: { value: 'sidebar' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(locate).toHaveBeenCalledExactlyOnceWith('general', 'Sidebar position')
   })
 
   it('filters phone tabs and desktop-only operations even when runtime is available', () => {
@@ -56,9 +60,28 @@ describe('SettingsSearch', () => {
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
     render(<SettingsSearch onSelect={vi.fn()} />)
     const input = screen.getByRole('combobox')
-    for (const query of ['Antigravity', 'DeepSeek Harness', 'Auto-dream', 'Agent Teams', 'sidebar', 'Terminal', 'About']) {
+    for (const query of ['Antigravity', 'DeepSeek Harness', 'Auto-dream', 'Agent Teams', 'file links', 'at login', 'Terminal', 'About']) {
       fireEvent.change(input, { target: { value: query } })
       expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
+    }
+  })
+
+  it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('finds each available phone status once in %s', locale => {
+    useSettingsStore.setState({ locale })
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const locate = vi.fn()
+    const props = { onSelect: vi.fn(), onLocate: locate, phoneAutomation: { agentTeamsEnabled: false, autoDreamEnabled: true } }
+    const view = render(<SettingsSearch {...props} activeTab="providers" />)
+    const input = screen.getByRole('combobox')
+    for (const [tab, key] of [['general', 'settings.general.agentTeamsTitle'], ['runtime', 'settings.general.autoDreamTitle']] as const) {
+      if (tab === 'runtime') view.rerender(<SettingsSearch {...props} activeTab="runtime" />)
+      const title = translate(locale, key)
+      fireEvent.change(input, { target: { value: title } })
+      expect(screen.getByRole('option')).toHaveTextContent(title)
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(locate).toHaveBeenLastCalledWith(tab, title)
     }
   })
 
@@ -82,7 +105,7 @@ describe('SettingsSearch', () => {
     const locate = vi.fn()
     render(<SettingsSearch onSelect={vi.fn()} onLocate={locate} />)
     const input = screen.getByRole('combobox')
-    for (const key of ['settings.tabs.restoreOnLaunch', 'settings.chatAppearance.width',
+    for (const key of ['settings.general.sidebarPosition', 'settings.tabs.restoreOnLaunch', 'settings.chatAppearance.width',
       'settings.general.chatSendBehaviorTitle', 'settings.general.effortDefaultLabel',
       'settings.general.autoQuestionEnabled', 'settings.general.defaultPermissionTitle'] as const) {
       const title = translate(locale, key)

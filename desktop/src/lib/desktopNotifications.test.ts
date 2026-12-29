@@ -54,7 +54,24 @@ import {
 
 import { browserHost } from './desktopHost/browserHost'
 
+import { setAuthToken } from '../api/client'
 import { useSettingsStore } from '../stores/settingsStore'
+
+function deferredResult() {
+  let resolve!: (value: boolean) => void
+  const promise = new Promise<boolean>(finish => { resolve = finish })
+  return { promise, resolve }
+}
+
+function toggleOffAndOn() {
+  useSettingsStore.setState({ desktopNotificationsEnabled: false })
+  useSettingsStore.setState({ desktopNotificationsEnabled: true })
+}
+
+function reconnectSameHost() {
+  setAuthToken('fixture-replacement')
+  setAuthToken(null)
+}
 
 describe('desktopNotifications', () => {
   const installElectronNotificationHost = () => {
@@ -274,6 +291,95 @@ describe('desktopNotifications', () => {
     useSettingsStore.setState({ desktopNotificationsEnabled: true })
     notifyDesktop({ dedupeKey: 'permission:1', title: 'Permission required' })
     await vi.waitFor(() => expect(sender).toHaveBeenCalledTimes(1))
+  })
+
+  it.each([
+    { platform: 'Linux x86_64', change: 'disable', revoke: () => useSettingsStore.setState({ desktopNotificationsEnabled: false }) },
+    { platform: 'Win32', change: 'disable and re-enable', revoke: toggleOffAndOn },
+    { platform: 'Linux x86_64', change: 'same-host reconnect', revoke: reconnectSameHost },
+  ])('discards a late $platform permission grant after $change', async ({ platform, revoke }) => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: platform })
+    const permission = deferredResult()
+    const check = platform === 'Win32' ? coreApiMock.invoke : notificationPluginMock.isPermissionGranted
+    check.mockReturnValueOnce(permission.promise).mockResolvedValue(true)
+    const options = {
+      title: 'Scheduled result', dedupeKey: 'scheduled-task:run-1', target: { type: 'scheduled' as const },
+    }
+    const pending = notifyDesktop(options)
+    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce())
+    revoke()
+    permission.resolve(true)
+    await expect(pending).resolves.toBe(false)
+    expect(notificationPluginMock.sendNotification).not.toHaveBeenCalled()
+
+    useSettingsStore.setState({ desktopNotificationsEnabled: true })
+    await expect(notifyDesktop(options)).resolves.toBe(true)
+    await expect(notifyDesktop(options)).resolves.toBe(false)
+    expect(notificationPluginMock.sendNotification).toHaveBeenCalledOnce()
+    expect(notificationPluginMock.requestPermission).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { change: 'off/on', revoke: toggleOffAndOn },
+    { change: 'same-host reconnect', revoke: reconnectSameHost },
+  ])('immediately frees the key and cooldown after $change while the old permission query stalls', async ({ revoke }) => {
+    const permission = deferredResult()
+    const freshPermission = deferredResult()
+    const check = notificationPluginMock.isPermissionGranted
+    check.mockReturnValueOnce(permission.promise).mockReturnValueOnce(freshPermission.promise).mockResolvedValue(true)
+    const options = { title: 'Approval', dedupeKey: 'permission:1', cooldownScope: 'permission-prompt' }
+    const settled = vi.fn()
+    const pending = notifyDesktop(options).then(settled)
+    try {
+      await vi.waitFor(() => expect(check).toHaveBeenCalledOnce())
+      await expect(notifyDesktop(options)).resolves.toBe(false)
+      revoke()
+      const fresh = notifyDesktop({ ...options, title: 'Fresh approval' })
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledWith(false))
+      const duplicate = notifyDesktop(options)
+      freshPermission.resolve(true)
+      await expect(fresh).resolves.toBe(true)
+      await expect(duplicate).resolves.toBe(false)
+    } finally {
+      permission.resolve(true)
+      freshPermission.resolve(true)
+      await pending
+    }
+    expect(notificationPluginMock.sendNotification).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: 'Fresh approval' }),
+    )
+  })
+
+  it.each(['MacIntel', 'Win32', 'Linux x86_64'])('keeps an already submitted %s send and its dedupe result', async platform => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: platform })
+    notificationPluginMock.isPermissionGranted.mockResolvedValue(true)
+    coreApiMock.invoke.mockResolvedValue(true)
+    const sender = platform === 'MacIntel' ? coreApiMock.invoke : notificationPluginMock.sendNotification
+    const delivery = deferredResult()
+    sender.mockReturnValueOnce(delivery.promise)
+    const options = { title: 'Completed', dedupeKey: 'scheduled-task:run-2' }
+    const pending = notifyDesktop(options)
+    await vi.waitFor(() => expect(sender).toHaveBeenCalledOnce())
+    toggleOffAndOn()
+    reconnectSameHost()
+    await expect(notifyDesktop(options)).resolves.toBe(false)
+    delivery.resolve(true)
+    await expect(pending).resolves.toBe(true)
+    await expect(notifyDesktop(options)).resolves.toBe(false)
+    expect(sender).toHaveBeenCalledOnce()
+  })
+
+  it('allows a local browser notification without a session or server credentials', async () => {
+    const show = Object.assign(vi.fn(), { permission: 'granted' })
+    vi.stubGlobal('Notification', show)
+    Reflect.deleteProperty(window, 'desktopHost')
+    try {
+      await expect(notifyDesktop({ title: 'Local test' })).resolves.toBe(true)
+      expect(show).toHaveBeenCalledExactlyOnceWith('Local test', expect.any(Object))
+    } finally {
+      vi.unstubAllGlobals()
+      installElectronNotificationHost()
+    }
   })
 
   it('does not consume dedupe keys when native notification delivery fails', async () => {

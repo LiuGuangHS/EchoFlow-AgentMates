@@ -7,11 +7,12 @@ import type { WorkspaceEvent } from '../../../../src/shared/phoneWorkspace'
 import type { ApiClient } from '../../core/client'
 import { hostLinks } from '../../core/hostLink'
 import { phoneId } from '../../core/localRuntime'
-import { createWorkspaceBridge } from '../../core/workspaceBridge'
+import { createWorkspaceBridge, type WorkspaceBrowser } from '../../core/workspaceBridge'
 import { useApp, useConnection } from '../../state/AppContext'
 import { useDashboard } from '../../state/DashboardContext'
 import { nativeSocketFactory } from '../../state/api'
 import { Button, InlineError, Loading, ScreenView } from '../kit'
+import { BrowserSheet } from '../chat/BrowserSheet'
 import { markdownTarget } from '../chat/markdown'
 import { bindWorkspaceSettings, openWorkspaceFile } from '../navigation'
 import { Dashboard } from './Dashboard'
@@ -72,6 +73,7 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
   const { startPhone, phoneProject, drafts } = useApp()
   const { holdActivityScope } = useDashboard()
   const [NativeView] = useState(loadWorkspaceView)
+  const [browser, setBrowser] = useState<WorkspaceBrowser>()
   const view = useRef<WorkspaceView>(null)
   const bridge = useRef<ReturnType<typeof createWorkspaceBridge> | null>(null)
   const releaseWorkspace = useRef<(() => void) | undefined>(undefined)
@@ -86,6 +88,7 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
   const fail = useCallback(() => {
     // A notification can arrive before React unmounts the failed document.
     releaseWorkspace.current?.()
+    bridge.current?.dismissBrowser()
     bridge.current = null
     setFailed(true)
   }, [setFailed])
@@ -121,9 +124,18 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
       startup(ready) {
         clearTimeout(timeout)
         if (!ready) return fail()
-        releaseWorkspace.current ??= bindWorkspaceSettings(host, tab => void post({ type: 'settings', tab }), {
+        releaseWorkspace.current ??= bindWorkspaceSettings(host, tab => {
+          current.dismissBrowser()
+          void post({ type: 'settings', tab })
+        }, {
           drafts,
-          open: target => void post({ type: 'target', target }),
+          open(target) {
+            current.dismissBrowser()
+            void post({ type: 'target', target })
+          },
+          imported(sessionId, path) {
+            if (host === phoneId) void post({ type: 'workspaceImported', sessionId, path })
+          },
         })
       },
       setBackEnabled(enabled) { backEnabled.current = enabled },
@@ -150,6 +162,18 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
         if (!canInteract()) return
         openWorkspaceFile(host, id, path)
       },
+      async pickImages(source, signal) {
+        const visible = () => canInteract() && !signal.aborted
+        if (!visible()) return []
+        const { pickChatMaterial } = await import('../chatMaterials')
+        if (!visible()) return []
+        const images = await pickChatMaterial(source, signal)
+        return visible() ? images : []
+      },
+      showBrowser(view) {
+        if (view && !canInteract()) current.dismissBrowser()
+        else setBrowser(view)
+      },
     })
     bridge.current = current
     return () => {
@@ -173,6 +197,7 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
     })
     return () => {
       routeFocused.current = false
+      bridge.current?.dismissBrowser()
       back.remove()
       release()
     }
@@ -187,6 +212,16 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
         onMessage={event => bridge.current?.receive(event.nativeEvent.data)}
         onFailure={fail}
       />
+      {browser && (
+        <BrowserSheet
+          client={client}
+          tabs={browser.tabs}
+          ready={browser.ready}
+          syncEpoch={browser.syncEpoch}
+          initialKey={browser.initialKey}
+          onClose={() => bridge.current?.dismissBrowser()}
+        />
+      )}
     </SafeAreaView>
   )
 }

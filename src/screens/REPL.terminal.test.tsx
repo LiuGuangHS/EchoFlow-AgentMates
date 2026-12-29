@@ -3,11 +3,14 @@ import { PassThrough } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
 import React from 'react'
 import stripAnsi from 'strip-ansi'
+import { createToolUseContext, permissionTool } from '../../tests/fixtures/toolUseContext.js'
 import * as activity from '../bootstrap/state.js'
 import * as costCommand from '../commands/cost/cost.js'
 import showCost from '../commands/cost/index.js'
+import * as select from '../components/CustomSelect/select.js'
 import * as survey from '../components/FeedbackSurvey/useMemorySurvey.js'
 import * as layout from '../components/FullscreenLayout.js'
+import * as fallback from '../components/permissions/FallbackPermissionRequest.js'
 import * as status from '../components/PromptInput/Notifications.js'
 import * as footer from '../components/PromptInput/PromptInputFooterLeftSide.js'
 import * as input from '../components/TextInput.js'
@@ -15,10 +18,13 @@ import * as cost from '../costHook.js'
 import { MailboxProvider } from '../context/mailbox.js'
 import * as notifications from '../context/notifications.js'
 import { VoiceProvider } from '../context/voice.js'
+import type { SDKControlCancelRequest, SDKControlRequest } from '../entrypoints/sdk/controlTypes.js'
 import * as history from '../history.js'
 import * as files from '../hooks/fileSuggestions.js'
 import * as ideStatus from '../hooks/notifs/useIDEStatusIndicator.js'
 import * as startup from '../hooks/notifs/useStartupNotification.js'
+import { handleInteractivePermission } from '../hooks/toolPermission/handlers/interactiveHandler.js'
+import { createPermissionContext, createPermissionQueueOps } from '../hooks/toolPermission/PermissionContext.js'
 import * as api from '../hooks/useApiKeyVerification.js'
 import * as ide from '../hooks/useIDEIntegration.js'
 import * as inbox from '../hooks/useInboxPoller.js'
@@ -34,6 +40,7 @@ import { TerminalWriteProvider } from '../ink/useTerminalNotification.js'
 import * as keyboard from '../keybindings/KeybindingProviderSetup.js'
 import * as onboarding from '../projectOnboardingState.js'
 import * as model from '../query.js'
+import type { RemoteSessionConfig } from '../remote/RemoteSessionManager.js'
 import { diagnosticTracker } from '../services/diagnosticTracking.js'
 import * as mcp from '../services/mcp/MCPConnectionManager.js'
 import * as notifier from '../services/notifier.js'
@@ -46,14 +53,18 @@ import * as auth from '../utils/auth.js'
 import * as housekeeping from '../utils/backgroundHousekeeping.js'
 import * as memory from '../utils/claudemd.js'
 import * as config from '../utils/config.js'
+import { createAssistantMessage } from '../utils/messages.js'
+import * as mtls from '../utils/mtls.js'
 import * as gates from '../utils/permissions/bypassPermissionsKillswitch.js'
 import * as checks from '../utils/plugins/performStartupChecks.js'
 import * as sessions from '../utils/sessionStorage.js'
 import { withTimeout } from '../utils/sleep.js'
 import * as detection from '../utils/swarm/backends/detection.js'
+import { getLeaderToolUseConfirmQueue } from '../utils/swarm/leaderPermissionBridge.js'
 import { REPL } from './REPL.js'
 
 type Action = 'suspend' | 'dismiss survey' | 'wait after /cost' | 'type after /cost'
+  | { remoteSessionConfig?: RemoteSessionConfig, run: () => Promise<void> }
 
 async function openSession(action: Action, name?: string) {
   const events = new EventEmitter()
@@ -101,7 +112,7 @@ async function openSession(action: Action, name?: string) {
     spyOn(inbox, 'useInboxPoller').mockImplementation(() => {}),
     spyOn(gates, 'useKickOffCheckAndDisableBypassPermissionsIfNeeded').mockImplementation(() => {}),
     spyOn(gates, 'useKickOffCheckAndDisableAutoModeIfNeeded').mockImplementation(() => {}),
-    spyOn(tools, 'getTools').mockReturnValue([]),
+    ...(typeof action === 'object' ? [] : [spyOn(tools, 'getTools').mockReturnValue([])]),
     spyOn(tasks, 'useTasksV2WithCollapseEffect').mockReturnValue(undefined),
     spyOn(memory, 'getMemoryFiles').mockResolvedValue([]),
     spyOn(diagnosticTracker, 'shutdown').mockResolvedValue(undefined),
@@ -110,7 +121,7 @@ async function openSession(action: Action, name?: string) {
     spyOn(notifications, 'useNotifications').mockReturnValue({ addNotification: mock(), removeNotification: mock() }),
     // Keep the actual prompt and survey mounted, without rendering the transcript or starting servers.
     spyOn(mcp, 'MCPConnectionManager').mockImplementation(({ children }) => children),
-    spyOn(layout, 'FullscreenLayout').mockImplementation(({ bottom }) => bottom),
+    spyOn(layout, 'FullscreenLayout').mockImplementation(({ bottom, overlay }) => <>{bottom}{overlay}</>),
     spyOn(footer, 'PromptInputFooterLeftSide').mockReturnValue(null),
     spyOn(status, 'Notifications').mockReturnValue(null),
     spyOn(files, 'startBackgroundCacheRefresh').mockImplementation(() => {}),
@@ -135,7 +146,8 @@ async function openSession(action: Action, name?: string) {
     const context = React.useContext(StdinContext)
     return (
       <StdinContext.Provider value={{ ...context, setRawMode() {}, internal_eventEmitter: events }}>
-        <REPL commands={[showCost]} debug={false} initialTools={[]} thinkingConfig={{ type: 'disabled' }} />
+        <REPL commands={[showCost]} debug={false} initialTools={[]} thinkingConfig={{ type: 'disabled' }}
+          remoteSessionConfig={typeof action === 'object' ? action.remoteSessionConfig : undefined} />
       </StdinContext.Provider>
     )
   }
@@ -157,7 +169,9 @@ async function openSession(action: Action, name?: string) {
     title = process.platform === 'win32' ? process.title : raw.mock.calls.map(([value]) => value)
     const prompt = () => field.mock.calls.at(-1)![0]
     expect(send).not.toHaveBeenCalled()
-    if (action === 'dismiss survey') {
+    if (typeof action === 'object') {
+      await action.run()
+    } else if (action === 'dismiss survey') {
       prompt().onChange('0')
       await withTimeout(selected.promise, 1_500, 'Survey dismissal timed out')
       await setImmediate()
@@ -246,4 +260,234 @@ test('suspension identifies EchoFlow AgentMates exactly once', async () => {
     '\nEchoFlow AgentMates has been suspended. Run `fg` to resume.\n' +
     'Note: ctrl + z now suspends the session, ctrl + _ undoes input.\n',
   ])
+})
+
+// Keep the real permission panel and capture the callbacks offered by its Select.
+function watchChoices() {
+  const Select = select.Select
+  let menu: select.SelectProps<unknown> | undefined
+  const watch = spyOn(select, 'Select').mockImplementation(function Observe(props) {
+    React.useLayoutEffect(() => {
+      menu = props
+      return () => { menu = undefined }
+    }, [props])
+    return <Select {...props} />
+  })
+  function choice(value: 'yes' | 'no') {
+    const option = menu?.options.find(item => item.value === value)
+    const change = menu?.onChange
+    if (!option || option.disabled || menu?.isDisabled || menu?.disableSelection || !change) {
+      throw new Error('Missing permission choice: ' + value)
+    }
+    return () => change(option.value)
+  }
+  return {
+    get visible() { return !!menu },
+    get approve() { return choice('yes') },
+    get deny() { return choice('no') },
+    cancel() {
+      if (!menu?.onCancel || menu.isDisabled) throw new Error('Missing permission cancellation')
+      menu.onCancel()
+    },
+    [Symbol.dispose]() { watch.mockRestore() },
+  }
+}
+
+class PermissionSocket extends EventTarget {
+  sent: unknown[] = []
+  closed = false
+  close() { this.closed = true }
+  endSession() {
+    this.closed = true
+    this.dispatchEvent(new CloseEvent('close', { code: 4003 }))
+  }
+  send(data: string) { this.sent.push(JSON.parse(data)) }
+  receive(frame: SDKControlRequest | SDKControlCancelRequest) {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }))
+  }
+  ask(requestId: string, name: string, toolUseId: string) {
+    this.receive({
+      type: 'control_request', request_id: requestId,
+      request: { subtype: 'can_use_tool', tool_name: name, tool_use_id: toolUseId, input: { label: requestId } },
+    })
+  }
+}
+
+async function remoteApprovals(run: (socket: PermissionSocket) => Promise<void>) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')
+  if (!original) throw new Error('Missing WebSocket')
+  using tls = spyOn(mtls, 'getWebSocketTLSOptions').mockReturnValue(undefined)
+  const connected = Promise.withResolvers<PermissionSocket>()
+  class OfflineSocket extends PermissionSocket {
+    constructor() {
+      super()
+      connected.resolve(this)
+    }
+  }
+  try {
+    Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: OfflineSocket })
+    await openSession({
+      remoteSessionConfig: { sessionId: 'session', orgUuid: 'org', getAccessToken: () => 'fixture' },
+      async run() {
+        const socket = await withTimeout(connected.promise, 1500, 'Remote session did not connect')
+        socket.dispatchEvent(new Event('open'))
+        await run(socket)
+      },
+    })
+    expect((await connected.promise).closed).toBe(true)
+  } finally {
+    Object.defineProperty(globalThis, 'WebSocket', original)
+  }
+}
+
+function denial(requestId: string) {
+  return {
+    type: 'control_response',
+    response: {
+      subtype: 'success', request_id: requestId,
+      response: { behavior: 'deny', message: 'User denied permission' },
+    },
+  }
+}
+
+test.each(['approval', 'cancellation'])('remote Monitor %s keeps ReviewArtifact queued for a separate denial', async action => {
+  using panel = spyOn(fallback, 'FallbackPermissionRequest')
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    socket.ask('first', 'Monitor', 'tool-a')
+    socket.ask('second', 'ReviewArtifact', 'tool-b')
+    await setImmediate()
+    expect(socket.sent).toEqual([])
+    expect(panel.mock.calls.at(-1)?.[0]).toMatchObject({ toolUseConfirm: { tool: { name: 'Monitor' } } })
+    if (action === 'approval') dialog.approve()
+    else dialog.cancel()
+    await setImmediate()
+    const first = action === 'cancellation' ? denial('first') : {
+      type: 'control_response',
+      response: {
+        subtype: 'success', request_id: 'first', response: { behavior: 'allow', updatedInput: { label: 'first' } },
+      },
+    }
+    expect(socket.sent).toEqual([first])
+    expect(dialog.visible).toBe(true)
+    expect(panel.mock.calls.at(-1)?.[0]).toMatchObject({ toolUseConfirm: { tool: { name: 'ReviewArtifact' } } })
+    dialog.deny()
+    await setImmediate()
+    expect(socket.sent).toEqual([first, denial('second')])
+    expect(dialog.visible).toBe(false)
+  })
+})
+
+test.each(['new', 'old'])('cancellation and a stale choice cannot dismiss a replacement with request ID %s', async requestId => {
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    socket.ask('old', 'Monitor', 'same-tool')
+    await setImmediate()
+    const lateApproval = dialog.approve
+    socket.receive({ type: 'control_cancel_request', request_id: 'old' })
+    await setImmediate()
+    expect(dialog.visible).toBe(false)
+    socket.ask(requestId, 'ReviewArtifact', 'same-tool')
+    await setImmediate()
+    lateApproval()
+    await setImmediate()
+    expect(socket.sent).toEqual([])
+    expect(dialog.visible).toBe(true)
+    dialog.deny()
+    await setImmediate()
+    expect(socket.sent).toEqual([denial(requestId)])
+    expect(dialog.visible).toBe(false)
+  })
+})
+
+test('a remote cancellation only removes its own request even when tool IDs coincide', async () => {
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    socket.ask('keep', 'Monitor', 'shared')
+    socket.ask('cancel', 'ReviewArtifact', 'shared')
+    socket.receive({ type: 'control_cancel_request', request_id: 'cancel' })
+    socket.receive({ type: 'control_cancel_request', request_id: 'shared' })
+    await setImmediate()
+    expect(dialog.visible).toBe(true)
+    expect(socket.sent).toEqual([])
+    dialog.deny()
+    await setImmediate()
+    expect(socket.sent).toEqual([denial('keep')])
+    expect(dialog.visible).toBe(false)
+  })
+})
+
+test('redelivery replaces the pending prompt in place and invalidates the earlier choice', async () => {
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    socket.ask('first', 'Monitor', 'tool-a')
+    socket.ask('second', 'ReviewArtifact', 'tool-b')
+    await setImmediate()
+    const lateApproval = dialog.approve
+    socket.ask('first', 'Monitor', 'tool-a')
+    await setImmediate()
+    lateApproval()
+    await setImmediate()
+    expect(socket.sent).toEqual([])
+    dialog.deny()
+    await setImmediate()
+    expect(socket.sent).toEqual([denial('first')])
+    dialog.deny()
+    await setImmediate()
+    expect(socket.sent).toEqual([denial('first'), denial('second')])
+    expect(dialog.visible).toBe(false)
+  })
+})
+
+test('a permanently closed remote session invalidates its pending approvals', async () => {
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    socket.ask('first', 'Monitor', 'tool-a')
+    socket.ask('second', 'ReviewArtifact', 'tool-b')
+    await setImmediate()
+    const lateApproval = dialog.approve
+    socket.endSession()
+    await setImmediate()
+    expect(dialog.visible).toBe(false)
+    lateApproval()
+    await setImmediate()
+    expect(socket.sent).toEqual([])
+    expect(dialog.visible).toBe(false)
+  })
+})
+
+test('local approval still closes the displayed request after a classifier update', async () => {
+  using dialog = watchChoices()
+  await openSession({
+    async run() {
+      const setQueue = getLeaderToolUseConfirmQueue()
+      if (!setQueue) throw new Error('Missing REPL permission queue')
+      const queue = createPermissionQueueOps(update =>
+        setQueue(items => typeof update === 'function' ? update(items) : update),
+      )
+      const tool = permissionTool({ permissionDecision: { behavior: 'ask', message: 'Confirm' } })
+      const assistantMessage = createAssistantMessage({
+        content: [{ type: 'tool_use', caller: { type: 'direct' }, id: 'local', name: tool.name, input: {} }],
+      })
+      const setPermissions = mock()
+      const ctx = createPermissionContext(
+        tool, {}, createToolUseContext(getDefaultAppState(), { isNonInteractiveSession: false }),
+        assistantMessage, 'local', setPermissions, queue,
+      )
+      const decide = mock()
+      handleInteractivePermission({
+        ctx, description: 'Local request', result: { behavior: 'ask', message: 'Confirm' },
+        awaitAutomatedChecksBeforeDialog: true,
+      }, decide)
+      await setImmediate()
+      const accept = dialog.approve
+      ctx.updateQueueItem({ classifierCheckInProgress: false })
+      accept()
+      await setImmediate()
+      expect(decide).toHaveBeenCalledTimes(1)
+      expect(decide).toHaveBeenCalledWith({ behavior: 'allow', updatedInput: {}, userModified: false })
+      expect(setPermissions).not.toHaveBeenCalled()
+      expect(dialog.visible).toBe(false)
+    },
+  })
 })

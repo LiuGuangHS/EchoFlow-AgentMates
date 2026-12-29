@@ -68,11 +68,13 @@ export function activityUrl(
   hostId: string,
   sessionId: string,
   requestId?: string,
-  action?: 'allow' | 'deny'
+  action?: 'allow' | 'deny',
+  requestInstanceId?: string
 ) {
   const query = new URLSearchParams({ host: hostId })
   if (requestId) query.set('requestId', requestId)
   if (requestId && action) query.set('notificationAction', action)
+  if (requestId && action && requestInstanceId) query.set('requestInstanceId', requestInstanceId)
   return `codemobile:///chat/${encodeURIComponent(sessionId)}?${query}`
 }
 
@@ -181,13 +183,15 @@ export function taskActivityData(
             host.id,
             session.id,
             candidate.requestId,
-            'allow'
+            'allow',
+            candidate.requestInstanceId
           ),
           denyUrl: activityUrl(
             host.id,
             session.id,
             candidate.requestId,
-            'deny'
+            'deny',
+            candidate.requestInstanceId
           ),
         }
       : {}),

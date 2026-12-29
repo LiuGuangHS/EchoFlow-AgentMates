@@ -5,7 +5,12 @@ import type { ClientMessage, PermissionRequest, ServerEvent } from './types'
 
 // Only the most recent tap can authorize a chat. A restored route has a
 // location and a spent key, never the decision itself.
-type NotificationApproval = Required<NotificationTarget> & { token: string; current(): boolean }
+type NotificationApproval = NotificationTarget & {
+  requestId: string
+  action: 'allow' | 'deny'
+  token: string
+  current(): boolean
+}
 let pendingTap: NotificationApproval | undefined
 let tapSequence = 0
 
@@ -18,12 +23,12 @@ export function cancelNotificationApproval() {
   pendingTap = undefined
 }
 
-export function queueNotificationApproval({ hostId, sessionId, requestId, action }: NotificationTarget) {
+export function queueNotificationApproval({ hostId, sessionId, requestId, requestInstanceId, action }: NotificationTarget) {
   cancelNotificationApproval()
   if (!requestId || !action) return
   const sequence = tapSequence
   const token = `${Date.now()}-${sequence}`
-  pendingTap = { hostId, sessionId, requestId, action, token, current: () => sequence === tapSequence }
+  pendingTap = { hostId, sessionId, requestId, requestInstanceId, action, token, current: () => sequence === tapSequence }
   return token
 }
 
@@ -36,6 +41,10 @@ export function takeNotificationApproval(token: string) {
 }
 
 type Kind = 'tool' | 'computer_use'
+export function approvalKey(request: { requestId: string; requestInstanceId?: string }) {
+  return JSON.stringify([request.requestId, request.requestInstanceId])
+}
+
 export type ApprovalSubmission = {
   kind: Kind
   requestId: string
@@ -45,7 +54,8 @@ export type ApprovalSubmission = {
   attachmentAttemptId?: string | null
 }
 type Decision = 'uncertain' | 'submitting' | ApprovalSubmission
-type Attempt = { generation: number; decision?: Decision; releasedByBroadcast?: boolean }
+type Attempt = { requestId: string; generation: number; decision?: Decision; releasedByBroadcast?: boolean }
+type Seen = { key: string; generation: number }
 const category = () => ({ requests: new Map<string, Attempt>(), settled: new Set<string>() })
 type Session = Record<Kind, ReturnType<typeof category>> & {
   pages: number
@@ -73,9 +83,10 @@ export function selectToolApproval(hostId: string, state: ChatState) {
   if (!permissions.length) return
   const tools = sessions.get(sessionKey(hostId, state.sessionId))?.tool
   function waiting(request: PermissionRequest) {
-    const decision = tools?.requests.get(request.requestId)?.decision
+    const key = approvalKey(request)
+    const decision = tools?.requests.get(key)?.decision
     if (decision === 'uncertain') return 'uncertain'
-    if (decision || request.submitting || tools?.settled.has(request.requestId)) return 'submitting'
+    if (decision || request.submitting || tools?.settled.has(key)) return 'submitting'
   }
   const index = Math.max(0, permissions.findIndex(request => {
     if (waiting(request)) return false
@@ -93,7 +104,7 @@ export class ApprovalHandoff {
   readonly #session: Session
   readonly #sender = Symbol()
   // The server broadcasts one rejection per attempt, in order on each socket.
-  readonly #seen = { tool: new Map<string, number>(), computer_use: new Map<string, number>() }
+  readonly #seen = { tool: new Map<string, Seen>(), computer_use: new Map<string, Seen>() }
 
   constructor(hostId: string, sessionId: string) {
     this.#key = sessionKey(hostId, sessionId)
@@ -108,8 +119,8 @@ export class ApprovalHandoff {
    * application of the opening snapshot until after a different page submits. */
   beginStream() {
     for (const kind of ['tool', 'computer_use'] as const) {
-      for (const [id, attempt] of this.#session[kind].requests) {
-        this.#seen[kind].set(id, attempt.generation)
+      for (const [key, attempt] of this.#session[kind].requests) {
+        this.#seen[kind].set(attempt.requestId, { key, generation: attempt.generation })
       }
     }
   }
@@ -127,8 +138,9 @@ export class ApprovalHandoff {
 
   #attempt(kind: Kind, id: string) {
     const requests = this.#session[kind].requests
-    const attempt: Attempt = requests.get(id) ?? { generation: 0 }
-    requests.set(id, attempt)
+    const key = this.#seen[kind].get(id)!.key
+    const attempt: Attempt = requests.get(key) ?? { requestId: id, generation: 0 }
+    requests.set(key, attempt)
     return attempt
   }
 
@@ -162,7 +174,8 @@ export class ApprovalHandoff {
 
   /** Only the original stream's receive cursor can prove a write never arrived. */
   releaseUndelivered(kind: Kind, requestId: string, cseq: number, cack: number) {
-    const attempt = this.#session[kind].requests.get(requestId)
+    const seen = this.#seen[kind].get(requestId)
+    const attempt = seen && this.#session[kind].requests.get(seen.key)
     const decision = attempt?.decision
     if (!attempt || typeof decision !== 'object' || decision.sender !== this.#sender ||
         decision.cseq !== cseq || cseq <= cack) return false
@@ -172,7 +185,7 @@ export class ApprovalHandoff {
 
   awaitingToolResult(state: ChatState, cack: number) {
     return state.permissions.some(request => {
-      const decision = this.#session.tool.requests.get(request.requestId)?.decision
+      const decision = this.#session.tool.requests.get(approvalKey(request))?.decision
       return decision === 'uncertain' || decision === 'submitting' || (typeof decision === 'object' && decision.sender === this.#sender &&
         decision.cseq !== undefined && decision.cseq <= cack)
     })
@@ -182,17 +195,18 @@ export class ApprovalHandoff {
     if (message.type !== 'permission_response' && message.type !== 'computer_use_permission_response' &&
         message.type !== 'ask_user_question_activity') return true
     const kind = message.type === 'computer_use_permission_response' ? 'computer_use' : 'tool'
-    if (this.#session[kind].settled.has(message.requestId)) return false
-    const decision = this.#session[kind].requests.get(message.requestId)?.decision
-    if (kind === 'tool' && state.permissions.some(item => item.requestId === message.requestId && item.submitting)) return false
+    const key = approvalKey(message)
+    if (this.#seen[kind].get(message.requestId)?.key !== key || this.#session[kind].settled.has(key)) return false
+    const decision = this.#session[kind].requests.get(key)?.decision
+    if (kind === 'tool' && state.permissions.some(item => approvalKey(item) === key && item.submitting)) return false
     if (message.type === 'ask_user_question_activity') {
       return !decision && state.permissions.some(request =>
-        request.requestId === message.requestId && request.toolName === 'AskUserQuestion')
+        approvalKey(request) === key && request.toolName === 'AskUserQuestion')
     }
     const requests = kind === 'tool' ? state.permissions : state.computerUsePermissions
-    if (!requests.some(request => request.requestId === message.requestId)) return false
+    if (!requests.some(request => approvalKey(request) === key)) return false
     if (message.type === 'permission_response') {
-      const request = state.permissions.find(item => item.requestId === message.requestId)
+      const request = state.permissions.find(item => approvalKey(item) === key)
       if (request && isRuntimeRequest(request) && !acceptsRuntimeResponse(state, request, message)) return false
     }
     if (replaySeq === undefined) return !decision && unresolved.size < MAX_UNRESOLVED
@@ -206,15 +220,24 @@ export class ApprovalHandoff {
       case 'permission_request':
       case 'computer_use_permission_request': {
         const kind = event.type === 'permission_request' ? 'tool' : 'computer_use'
-        if (this.#session[kind].settled.has(event.requestId)) return false
-        this.#remember(kind, event.requestId)
+        const key = approvalKey(event)
+        if (this.#session[kind].settled.has(key)) return false
+        const previous = this.#seen[kind].get(event.requestId)
+        if (previous && previous.key !== key) {
+          // A partial legacy projection cannot replace a known SDK instance.
+          if (event.type !== 'permission_request' || !event.requestInstanceId) return false
+          this.#settle(kind, event.requestId)
+          this.#notify(kind)
+        }
+        this.#remember(kind, event.requestId, key)
         if (event.type === 'permission_request' && event.submitting &&
-            !this.#session.tool.requests.get(event.requestId)?.decision) {
+            !this.#session.tool.requests.get(key)?.decision) {
           this.#record('tool', event.requestId, 'submitting')
         }
         break
       }
       case 'permission_resolved':
+        if (event.requestInstanceId && this.#seen[event.permissionType].get(event.requestId)?.key !== approvalKey(event)) return false
         this.#settle(event.permissionType, event.requestId)
         this.#notify(event.permissionType)
         break
@@ -227,7 +250,8 @@ export class ApprovalHandoff {
         if (!event.requestId || !event.permissionType) break
         const { permissionType: kind, requestId: id } = event
         const seen = this.#seen[kind].get(id)
-        if (seen === undefined || this.#session[kind].settled.has(id)) return false
+        if (!seen || this.#session[kind].settled.has(seen.key) ||
+            (event.requestInstanceId && seen.key !== approvalKey({ requestId: id, requestInstanceId: event.requestInstanceId }))) return false
         if (event.approvalOutcome !== 'rejected') {
           this.#record(kind, id, 'uncertain')
           return true
@@ -240,8 +264,7 @@ export class ApprovalHandoff {
         } else {
           // Count broadcasts even before our first submission. Another device
           // may have tried first and a second page can still be behind.
-          const generation = seen + 1
-          this.#seen[kind].set(id, generation)
+          const generation = ++seen.generation
           if (generation <= attempt.generation) {
             return !attempt.decision && generation === attempt.generation && !!attempt.releasedByBroadcast
           }
@@ -261,17 +284,18 @@ export class ApprovalHandoff {
     return true
   }
 
-  #remember(kind: Kind, id: string) {
-    if (!this.#seen[kind].has(id)) this.#seen[kind].set(id, 0)
+  #remember(kind: Kind, id: string, key = approvalKey({ requestId: id })) {
+    if (!this.#seen[kind].has(id)) this.#seen[kind].set(id, { key, generation: 0 })
   }
 
   #settle(kind: Kind, id: string) {
+    const key = this.#seen[kind].get(id)?.key ?? approvalKey({ requestId: id })
     this.#seen[kind].delete(id)
     const { requests, settled } = this.#session[kind]
-    const attempt = requests.get(id)
+    const attempt = requests.get(key)
     if (attempt) unresolved.delete(attempt)
-    requests.delete(id)
-    settled.add(id)
+    requests.delete(key)
+    settled.add(key)
     if (settled.size > MAX_SETTLED) settled.delete(settled.values().next().value!)
   }
 

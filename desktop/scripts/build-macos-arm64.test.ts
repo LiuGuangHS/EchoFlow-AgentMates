@@ -64,6 +64,7 @@ fi
 set -euo pipefail
 
 if [[ "\${1:-}" == "install" ]]; then
+  [[ "\${2:-}" == "--frozen-lockfile" ]] || exit 43
   mkdir -p "\${PWD}/node_modules"
   exit 0
 fi

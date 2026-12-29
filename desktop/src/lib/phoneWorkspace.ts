@@ -1,15 +1,16 @@
 import {
-  phonePreferenceScope,
-  type PhoneDraft, type PhoneMethod, type PhonePage, type PhonePreferences,
+  isPhoneWorkspaceFile, phonePreferenceScope,
+  type PhoneDraft, type PhoneImage, type PhoneImageSource, type PhoneMethod, type PhonePage, type PhonePreferences,
   type PhoneWorkspaceTarget, type WorkspaceEvent, type WorkspaceRequest,
 } from '../../../src/shared/phoneWorkspace'
 import { normalizePathKey } from '../../../src/shared/projectPath'
+import type { BrowserWindowTarget } from './desktopHost/types'
 import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from './legacyPreferenceMigration'
 import type { ComposerDraftState } from '../stores/chatStore'
 import type { SettingsTab } from '../stores/uiStore'
 
 type NativePort = { postMessage(data: string): void }
-type Request = Extract<WorkspaceRequest, { type: 'request' }>
+type Request = Extract<WorkspaceRequest, { type: 'request' | 'pickImages' }>
 type HostResponse = Extract<WorkspaceEvent, { type: 'response' }>
 type SessionDraft = ComposerDraftState & { pendingFirstSend?: true | string }
 type NewDraft = ComposerDraftState & { workDir: string; team: boolean; origin?: string }
@@ -96,6 +97,8 @@ export class PhoneWorkspace {
   name = ''
   remote = false
   voice = false
+  browserViewer = false
+  photoPicker = false
   projectRoot?: string
   newDraft?: NewDraft
   // A failed first turn is edited in its session until this view is replaced.
@@ -107,9 +110,11 @@ export class PhoneWorkspace {
   private sequence = 0
   private menuHandler?: (target: string) => void
   private targetHandler?: (target: PhoneWorkspaceTarget) => void
+  private readonly importListeners = new Set<(sessionId: string, path: string) => void>()
   private projectDrafts = new Map<string, NewDraft>()
   private legacyDraftKey?: string
   private sessionDrafts = new Map<string, SessionDraft>()
+  private readonly preparingFirstDrafts = new Set<string>()
   private preferences: PhonePreferences = {}
   private readonly pending = new Map<number, (event: HostResponse) => void>()
   private readonly sockets = new Map<number, PhoneSocket>()
@@ -179,6 +184,8 @@ export class PhoneWorkspace {
           this.name = event.name
           this.remote = event.remote === true
           this.voice = event.voice === true && event.projectRoot === undefined
+          this.browserViewer = event.browserViewer === true && event.projectRoot === undefined
+          this.photoPicker = event.photoPicker === true
           this.projectRoot = this.remote ? undefined : event.projectRoot
           this.connected = true
           resolve()
@@ -196,6 +203,12 @@ export class PhoneWorkspace {
         }
         if (event.type === 'target') {
           if (validTarget(event.target)) this.targetHandler?.(event.target)
+          return
+        }
+        if (event.type === 'workspaceImported') {
+          if (this.projectRoot && isPhoneWorkspaceFile(event.sessionId, event.path)) {
+            for (const listener of this.importListeners) listener(event.sessionId, event.path)
+          }
           return
         }
         const { id } = event
@@ -221,6 +234,7 @@ export class PhoneWorkspace {
         for (const id of this.pending.keys()) this.cancel(id)
         for (const socket of this.sockets.values()) socket.close()
         this.sockets.clear()
+        this.importListeners.clear()
         this.disposed = true
       }
       window.addEventListener('message', receive)
@@ -245,6 +259,11 @@ export class PhoneWorkspace {
     return () => {
       if (this.targetHandler === handler) this.targetHandler = undefined
     }
+  }
+
+  onWorkspaceImported(listener: (sessionId: string, path: string) => void) {
+    this.importListeners.add(listener)
+    return () => { this.importListeners.delete(listener) }
   }
 
   /** Preserve desktop codecs and migrations on the document's private, in-memory Storage. */
@@ -272,6 +291,26 @@ export class PhoneWorkspace {
     }
   }
 
+  // The project owns the bytes until dispatch. Hold the new session during the handshake.
+  holdFirstDraft(sessionId: string) {
+    this.preparingFirstDrafts.add(sessionId)
+    return () => { this.preparingFirstDrafts.delete(sessionId) }
+  }
+
+  hasSessionDraft(sessionId: string) {
+    return this.sessionDrafts.has(sessionId) || this.preparingFirstDrafts.has(sessionId) ||
+      (this.draftSessionId === sessionId && !!this.newDraft)
+  }
+
+  firstDraftSessionIds() {
+    const ids = new Set(this.preparingFirstDrafts)
+    if (this.newDraft && this.draftSessionId) ids.add(this.draftSessionId)
+    for (const [id, draft] of this.sessionDrafts) {
+      if (draft.pendingFirstSend !== undefined || draft.phoneFirstTurn) ids.add(id)
+    }
+    return [...ids]
+  }
+
   getSessionDraft(sessionId: string) {
     const draft = this.sessionDrafts.get(sessionId)
     return draft?.pendingFirstSend === undefined ? draft : undefined
@@ -280,7 +319,8 @@ export class PhoneWorkspace {
   // Keep the submitted snapshot on its new session until the transcript confirms it.
   // An edit made during creation keeps its own project entry.
   transferFirstDraft(
-    sessionId: string, draft: NewDraft, origin?: string, content = draft.input, send?: () => boolean | void,
+    sessionId: string, draft: NewDraft, origin?: string, content = draft.input,
+    send?: (() => boolean | void) | false, firstTurn?: ComposerDraftState['phoneFirstTurn'],
   ) {
     if (this.disposed || !/^[\w-]{1,64}$/.test(sessionId)) return false
     const { team, workDir: _workDir, origin: _origin, ...editor } = draft
@@ -288,22 +328,29 @@ export class PhoneWorkspace {
     const fromProject = key !== undefined && this.projectDrafts.get(key) === draft ? key : undefined
     // A legacy draft's files live in the unkeyed slot, outside the project map.
     const legacy = fromProject !== undefined && fromProject === this.legacyDraftKey
+    // A cancelled handshake never dispatched. Older hosts keep their single editable slot.
+    if (send === false && legacy && this.newDraft === draft) {
+      this.saveNewDraft(draft, fromProject, sessionId)
+      return false
+    }
     // Store the serialized prompt only when it differs (mentions, teams, agent commands).
     const pendingFirstSend = content === draft.input.trim() ? true : content
-    const sessionDraft = { ...editor, agentTeam: team }
-    this.saveSessionDraft(sessionId, { ...sessionDraft, pendingFirstSend }, legacy ? undefined : fromProject)
+    const sessionDraft = { ...editor, agentTeam: team, phoneFirstTurn: firstTurn ?? editor.phoneFirstTurn }
+    this.saveSessionDraft(sessionId, send === false ? sessionDraft : { ...sessionDraft, pendingFirstSend },
+      legacy ? undefined : fromProject)
     // The native manifest already moved keyed files. Keep the legacy slot until acceptance.
     if (fromProject !== undefined && !legacy) this.projectDrafts.delete(fromProject)
     let restoreProject = false
     try {
+      if (send === false) return false
       if (send?.() !== false) return true
-      if (fromProject !== undefined && this.newDraft === draft) {
+      if (fromProject !== undefined && this.newDraft === draft && (legacy || !firstTurn)) {
         // Restore the project and its files before discarding the refused handoff.
         restoreProject = true
         this.saveNewDraft(draft, fromProject, sessionId)
         this.saveSessionDraft(sessionId)
       } else {
-        // A detached attempt must leave the current project editor alone.
+        // A session-owned retry stays with the session, including detached attempts.
         this.saveSessionDraft(sessionId, sessionDraft)
       }
       return false
@@ -325,6 +372,17 @@ export class PhoneWorkspace {
     return draft?.pendingFirstSend === undefined ? undefined : draft
   }
 
+  restoreFirstDraft(sessionId: string) {
+    const draft = this.getPendingFirstDraft(sessionId)
+    if (!draft) return
+    this.saveSessionDraft(sessionId, {
+      ...draft,
+      pendingFirstSend: undefined,
+      phoneFirstTurn: { ...draft.phoneFirstTurn, team: draft.agentTeam ?? draft.phoneFirstTurn?.team ?? false },
+    })
+    return this.getSessionDraft(sessionId)
+  }
+
   saveSessionDraft(sessionId: string, draft?: SessionDraft, fromProject?: string) {
     if (!/^[\w-]{1,64}$/.test(sessionId)) return
     const previous = this.sessionDrafts.get(sessionId)
@@ -334,7 +392,7 @@ export class PhoneWorkspace {
       this.post({ type: 'sessionDraft', sessionId, composer: null })
       return
     }
-    const next = { ...previous, pendingFirstSend: undefined, ...draft }
+    const next = { ...previous, pendingFirstSend: undefined, phoneFirstTurn: undefined, ...draft }
     this.sessionDrafts.set(sessionId, next)
     const { attachments, ...composer } = next
     this.post({
@@ -387,6 +445,17 @@ export class PhoneWorkspace {
     if (this.connected) this.post({ type: 'file', sessionId, path })
   }
 
+  openBrowser(sessionId: string, target?: BrowserWindowTarget): boolean {
+    if (!this.connected || !this.browserViewer) return false
+    if (target && (target.hostId !== 'local' || target.sessionId !== sessionId)) return false
+    for (const [id, socket] of this.sockets) {
+      if (socket.browserSessionId !== sessionId || socket.readyState !== WebSocket.OPEN) continue
+      this.post({ type: 'browser', id, target: target && { runId: target.runId, tabId: target.tabId } })
+      return true
+    }
+    return false
+  }
+
   navigate(page: PhonePage) {
     this.post({ type: 'navigate', page })
   }
@@ -399,10 +468,9 @@ export class PhoneWorkspace {
     this.post({ type: 'backEnabled', enabled })
   }
 
-  async request(method: PhoneMethod, path: string, signal: AbortSignal, body?: unknown, image?: boolean) {
+  private async exchange(request: Request, signal: AbortSignal) {
     if (!this.connected) throw new Error('Android workspace unavailable')
-    const id = ++this.sequence
-    const request: Request = { type: 'request', id, path, method, body, image }
+    const { id } = request
     if (signal.aborted) throw new DOMException('Request aborted', 'AbortError')
     const cancel = () => this.cancel(id)
     signal.addEventListener('abort', cancel, { once: true })
@@ -413,23 +481,40 @@ export class PhoneWorkspace {
       })
       if (signal.aborted) throw new DOMException('Request aborted', 'AbortError')
       if (!this.connected || !result.status) throw new Error('Host unavailable')
-      if (result.status === 204) return new Response(null, { status: 204 })
-      if (image && result.status === 200) {
-        if (typeof result.body !== 'string') throw new Error('Invalid image')
-        const [metadata, encoded, extra] = result.body.split(',')
-        const mime = /^data:(image\/[\w.+-]+);base64$/.exec(metadata ?? '')?.[1]
-        if (!mime || mime.toLowerCase() === 'image/svg+xml' || !encoded || extra !== undefined) throw new Error('Invalid image')
-        const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0))
-        return new Response(bytes, { headers: { 'Content-Type': mime } })
-      }
-      return new Response(JSON.stringify(result.body), {
-        status: result.status,
-        headers: { 'Content-Type': 'application/json' },
-      })
+      return result
     } finally {
       signal.removeEventListener('abort', cancel)
       this.pending.delete(id)
     }
+  }
+
+  async pickImages(source: PhoneImageSource, signal: AbortSignal): Promise<PhoneImage[]> {
+    if (!this.photoPicker) throw new Error('Photo picker unavailable')
+    const { status, body } = await this.exchange({ type: 'pickImages', id: ++this.sequence, source }, signal)
+    if (status === 403) throw new DOMException('Camera permission denied', 'NotAllowedError')
+    if (status === 413) throw new DOMException('Images too large', 'QuotaExceededError')
+    if (status !== 200 || !Array.isArray(body) || !body.every(item =>
+      typeof item?.name === 'string' && typeof item.data === 'string' && item.data.length)) {
+      throw new Error('Invalid photos')
+    }
+    return body
+  }
+
+  async request(method: PhoneMethod, path: string, signal: AbortSignal, body?: unknown, image?: boolean) {
+    const result = await this.exchange({ type: 'request', id: ++this.sequence, path, method, body, image }, signal)
+    if (result.status === 204) return new Response(null, { status: 204 })
+    if (image && result.status === 200) {
+      if (typeof result.body !== 'string') throw new Error('Invalid image')
+      const [metadata, encoded, extra] = result.body.split(',')
+      const mime = /^data:(image\/[\w.+-]+);base64$/.exec(metadata ?? '')?.[1]
+      if (!mime || mime.toLowerCase() === 'image/svg+xml' || !encoded || extra !== undefined) throw new Error('Invalid image')
+      const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0))
+      return new Response(bytes, { headers: { 'Content-Type': mime } })
+    }
+    return new Response(JSON.stringify(result.body), {
+      status: result.status,
+      headers: { 'Content-Type': 'application/json' },
+    })
   }
 
   connect(sessionId: string): SessionSocket {
@@ -442,6 +527,13 @@ export class PhoneWorkspace {
         this.post({ type: 'send', id, data })
       }
     })
+    if (this.browserViewer) {
+      // A retiring socket can still owe a close receipt, but it no longer owns the viewer.
+      for (const previous of this.sockets.values()) {
+        if (previous.browserSessionId === sessionId) previous.browserSessionId = undefined
+      }
+      socket.browserSessionId = sessionId
+    }
     this.sockets.set(id, socket)
     this.post({ type: 'connect', id, sessionId })
     return socket
@@ -449,6 +541,7 @@ export class PhoneWorkspace {
 }
 
 class PhoneSocket implements SessionSocket {
+  browserSessionId?: string
   readyState: number = WebSocket.CONNECTING
   onopen: SessionSocket['onopen'] = null
   onmessage: SessionSocket['onmessage'] = null

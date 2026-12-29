@@ -1664,6 +1664,73 @@ describe('Models API', () => {
     }
   })
 
+  it.each([true, false])('PUT /api/models/current rechecks the index before publishing (custom=%s)', async custom => {
+    const service = new ProviderService()
+    const selected = await service.addProvider({
+      presetId: 'custom', name: 'Fixture', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main: 'first', haiku: '', sonnet: '', opus: '' },
+    })
+    if (custom) await service.activateProvider(selected.id)
+    const dir = getEchoFlowInternalDir(tmpDir)
+    const index = path.join(dir, 'providers.json')
+    const settings = path.join(custom ? dir : tmpDir, 'settings.json')
+    const write = fs.writeFile
+    const before = JSON.parse(await fs.readFile(index, 'utf8'))
+    const changed = { ...before, activeId: custom ? null : selected.id }
+    const trap = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await write(...args)
+      if (String(args[0]).startsWith(settings + '.tmp.')) await write(index, JSON.stringify(changed))
+    })
+    try {
+      const { req, url, segments } = makeRequest('PUT', '/api/models/current', { modelId: 'stale-selection:1m' })
+      expect((await handleModelsApi(req, url, segments)).status).toBe(409)
+    } finally { trap.mockRestore() }
+    expect((await service.listProviders()).activeId).toBe(changed.activeId)
+    expect((await service.getManagedSettings()).model).not.toBe('stale-selection')
+    expect((await new SettingsService().getUserSettings()).model).not.toBe('stale-selection')
+  })
+
+  it.each(['index', 'user', 'managed'])('PUT /api/models/current confirms publication despite a failed %s unlock', async kind => {
+    const service = new ProviderService()
+    if (kind === 'managed') await service.activateProvider('openai-official')
+    const dir = getEchoFlowInternalDir(tmpDir)
+    const file = path.join(kind === 'managed' ? dir : tmpDir, 'settings.json')
+    const lease = (kind === 'index' ? path.join(dir, 'providers.json') : file) + '.lock'
+    const rename = fs.rename
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === file) await fs.writeFile(path.join(lease, 'unexpected'), 'preserved')
+    })
+    try {
+      const { req, url, segments } = makeRequest('PUT', '/api/models/current', { modelId: 'confirmed:1m' })
+      const result = await handleModelsApi(req, url, segments)
+      expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject({ model: 'confirmed', modelContext: '1m' })
+      expect(await fs.readFile(path.join(lease, 'unexpected'), 'utf8')).toBe('preserved')
+      expect(result.status).toBe(200)
+    } finally { trap.mockRestore() }
+  })
+
+  it('GET /api/models/current follows the newly activated provider without a prior providers context tier', async () => {
+    const service = new ProviderService()
+    const create = (main: string) => service.addProvider({
+      presetId: 'custom', name: main, apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main, haiku: '', sonnet: '', opus: '' },
+    })
+    const first = await create('first')
+    const second = await create('second')
+    await service.activateProvider(first.id)
+    const put = makeRequest('PUT', '/api/models/current', { modelId: 'custom:1m' })
+    expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(200)
+    await service.activateProvider(first.id)
+    expect(await service.getManagedSettings()).toMatchObject({ model: 'custom', modelContext: '1m' })
+    await service.activateProvider(second.id)
+    const get = makeRequest('GET', '/api/models/current')
+    const result = await handleModelsApi(get.req, get.url, get.segments)
+    expect(result.status).toBe(200)
+    expect((await result.json()).model.id).toBe('second')
+    expect((await service.getManagedSettings()).modelContext).toBeUndefined()
+  })
+
   it('PUT /api/models/current retains provider environment updates already queued by another window', async () => {
     const provider = new ProviderService()
     const selected = await provider.addProvider({

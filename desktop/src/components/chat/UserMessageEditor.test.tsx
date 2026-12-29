@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { agentsApi } from '@/api/agents'
@@ -5,7 +6,7 @@ import { composerReferencesApi } from '@/api/composerReferences'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
-import { getComposerElement, getComposerText, setComposerText } from './composerTestUtils'
+import { getComposerElement, getComposerText, getComposerView, setComposerText } from './composerTestUtils'
 import { UserMessageEditor } from './UserMessageEditor'
 import type { UserMessageEditDraft } from './userMessageEdit'
 
@@ -132,6 +133,35 @@ describe('UserMessageEditor', () => {
 
     fireEvent.keyDown(screen.getByRole('textbox', { name: 'Edited message' }), { key: 'ArrowUp' })
     expect(listKeyDown).not.toHaveBeenCalled()
+  })
+
+  it.each(['ready', 'disabled', 'hidden', 'taken'])('guards last image focus when the edit becomes %s', async state => {
+    useSettingsStore.setState({ locale: 'en' })
+    const image = { id: 'a', type: 'image' as const, name: 'edit.png', data: 'data:image/png;base64,AAAA', sendable: true }
+    function Edit() {
+      const [removed, setRemoved] = useState(false)
+      return <div aria-hidden={removed && state === 'hidden' ? true : undefined}>
+        <UserMessageEditor initialDraft={{ ...DRAFT, attachments: [image] }} submitting={false}
+          disabled={removed && state === 'disabled'} onCancel={vi.fn()} onSubmit={vi.fn()}
+          onDraftChange={() => {
+            setRemoved(true)
+            if (state === 'taken') screen.getByRole('button', { name: 'Next' }).focus()
+          }} />
+        <button type="button">Next</button>
+      </div>
+    }
+    render(<Edit />)
+    const editor = getComposerView()
+    const focus = vi.spyOn(editor, 'focus')
+    const remove = screen.getByRole('button', { name: 'Remove edit.png' })
+    remove.focus()
+    fireEvent.click(remove)
+    await Promise.resolve()
+    expect(remove.isConnected).toBe(false)
+    expect(focus).toHaveBeenCalledTimes(state === 'ready' ? 1 : 0)
+    if (state === 'ready') expect(document.activeElement).toBe(editor.dom)
+    else expect(document.activeElement).not.toBe(editor.dom)
+    if (state === 'taken') expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next' }))
   })
 
   it('removes an attachment chip from the draft', () => {

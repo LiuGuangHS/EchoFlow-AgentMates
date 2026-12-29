@@ -854,6 +854,60 @@ describe('Workflows API', () => {
     expect(list.runs.find(run => run.runId === 'wf_queued1')?.status).toBe('stopped')
   })
 
+  it('keeps exact member outcomes and the run stop reason separate on cold recovery', async () => {
+    const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    const session = 'workflow-outcomes'
+    const runId = 'wf_outcomes'
+    const subagents = path.join(project, session, 'subagents')
+    const scripts = path.join(project, session, 'workflows')
+    await fs.mkdir(scripts, { recursive: true })
+    await fs.writeFile(path.join(scripts, 'review.wf_outcomes.js'), VALID_SCRIPT)
+    const output = path.join(taskOutputRoot!, session, 'tasks', 'task-outcomes.output')
+    await fs.mkdir(subagents, { recursive: true })
+    await fs.mkdir(path.dirname(output), { recursive: true })
+    for (const agentIndex of [1, 2, 3, 4]) {
+      await fs.writeFile(path.join(subagents, `agent-member-${agentIndex}.meta.json`), JSON.stringify({
+        workflow: { runId, agentIndex, name: 'review' },
+      }))
+    }
+    const row = { type: 'workflow_agent', label: 'Review', state: 'error' }
+    await fs.writeFile(output, JSON.stringify({
+      workflowRunId: runId,
+      workflowProgress: [
+        { ...row, index: 1, agentId: 'member-1', state: 'done', cached: true },
+        { ...row, index: 2, agentId: 'member-2', error: 'compile error' },
+        { ...row, index: 2, agentId: 'member-2', state: 'progress' },
+        { ...row, index: 3, agentId: 'member-3', error: 'skipped by user', skipped: true },
+        { ...row, index: 4, agentId: 'different', error: 'other member' },
+        { ...row, index: 5, state: 'progress', startedAt: 20 },
+        { ...row, index: 5, state: 'start', queuedAt: 10 },
+      ],
+    }))
+    await fs.writeFile(path.join(project, session + '.jsonl'), JSON.stringify({
+      type: 'agentmates-task-notification',
+      taskNotification: {
+        taskId: 'task-outcomes', toolUseId: 'tool-outcomes', workflowRunId: runId, outputFile: output,
+        status: 'stopped', summary: 'review stopped', timestamp: '2026-08-10T01:01:00.000Z',
+      },
+    }) + '\n')
+    const data = await (await call('/api/workflows/session-runs/' + session)).json() as {
+      runs: Awaited<ReturnType<typeof workflowService.reconstructSessionRuns>>
+    }
+    const run = data.runs[0]!
+    expect(run).toMatchObject({ status: 'stopped', error: 'review stopped' })
+    expect(run.progress).toMatchObject([
+      { state: 'done', cached: true }, { state: 'error', error: 'compile error' },
+      { skipped: true, error: 'skipped by user' }, { error: 'other member' },
+      { state: 'error', skipped: true, startedAt: 20 },
+    ])
+    expect(run.agents).toMatchObject([
+      { state: 'done' }, { state: 'error', error: 'compile error' },
+      { state: 'error', skipped: true, error: 'skipped by user' },
+      { state: 'error', skipped: true },
+    ])
+    expect(run.agents[3]).not.toHaveProperty('error')
+  })
+
   it('restores root and agent-owned run status from persisted lifecycle transitions', async () => {
     const sessionId = '77777777-2222-3333-4444-555555555555'
     const configProjectDir = path.join(tmpHome, 'claude', 'projects', '-tmp-project')

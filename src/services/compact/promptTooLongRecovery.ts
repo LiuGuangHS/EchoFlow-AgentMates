@@ -12,6 +12,7 @@ import {
   tokenCountWithEstimation,
 } from '../../utils/tokens.js'
 import {
+  didRejectedRequestContainMedia,
   isPromptTooLongMessage,
   parsePromptTooLongTokenCounts,
 } from '../api/errors.js'
@@ -46,9 +47,7 @@ import { runPostCompactCleanup } from './postCompactCleanup.js'
  * summaries, memory extraction) are short-lived and share the main thread's
  * module state, so they keep surfacing the error.
  */
-export function canRecoverFromPromptTooLong(
-  querySource: QuerySource | 'repl_main_thread:outputStyle',
-): boolean {
+export function canRecoverFromPromptTooLong(querySource: QuerySource): boolean {
   const isAgentLoop =
     querySource === 'sdk' ||
     querySource.startsWith('repl_main_thread') ||
@@ -81,15 +80,20 @@ export function isRecoverableContextRejection(
   messages: readonly Message[],
 ): boolean {
   if (isPromptTooLongApiError(message)) return true
-  return (
-    message?.type === 'assistant' &&
-    message.isApiErrorMessage === true &&
-    message.businessErrorCode === BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE &&
-    !messages.some(
+  if (
+    message?.type !== 'assistant' ||
+    message.isApiErrorMessage !== true ||
+    message.businessErrorCode !== BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE
+  ) return false
+
+  // Normalization can expand an @-file into an image or replace earlier
+  // screenshots with placeholders. Only fall back to raw history for old errors.
+  const hasMedia = didRejectedRequestContainMedia(message) ??
+    messages.some(
       candidate =>
         candidate.type === 'user' && hasMediaBlocks(candidate.message.content),
     )
-  )
+  return !hasMedia
 }
 
 /**

@@ -198,6 +198,19 @@ describe('workflowStore', () => {
     expect(rootRun()).toBe(before)
   })
 
+  it('keeps a granted slot and a real member error through delayed queue frames', () => {
+    const queued = agentRow(1, 'start', { queuedAt: 10 })
+    const active = agentRow(1, 'progress', { queuedAt: 10, startedAt: 20, agentId: 'current' })
+    const failed = agentRow(1, 'error', { agentId: 'current', error: 'compile error' })
+    store().handleTaskEvent(SESSION, 'task_progress', progress([queued, active, queued]))
+    expect(rootRun()?.progress).toEqual([active])
+    store().handleTaskEvent(SESSION, 'task_progress', progress([failed, active]))
+    store().handleTaskEvent(SESSION, 'task_notification', {
+      task_id: TASK, status: 'stopped', workflow_progress: [agentRow(1, 'error', { skipped: true })],
+    })
+    expect(rootRun()?.progress).toEqual([failed])
+  })
+
   it('ignores repeated snapshots and settles unfinished rows only once', () => {
     const snapshot = progress([agentRow(1, 'done', { cached: true }), agentRow(2, 'progress')])
     store().handleTaskEvent(SESSION, 'task_progress', snapshot)
@@ -474,6 +487,35 @@ describe('hydrateSession', () => {
   beforeEach(() => {
     sessionRunsMock.mockReset()
     useWorkflowStore.setState({ runs: {}, openRunId: null })
+  })
+
+  it('uses the current sidecar to resolve conflicting member ids before committing a terminal row', async () => {
+    const current = agentRow(1, 'error', { agentId: 'a1', error: 'current failure' })
+    const stale = agentRow(1, 'error', { agentId: 'retired', error: 'stale failure' })
+    for (const progress of [[stale, current], [current, stale]]) {
+      useWorkflowStore.setState({ runs: {} })
+      sessionRunsMock.mockResolvedValue({ runs: [{ ...RECONSTRUCTED, progress }] })
+      await useWorkflowStore.getState().hydrateSession(SESSION)
+      expect(runsForSession(useWorkflowStore.getState(), SESSION)[0]?.progress).toEqual([current])
+    }
+  })
+
+  it('fills an interrupted live member from the same terminal output without losing a cached result', async () => {
+    const store = useWorkflowStore.getState()
+    store.handleTaskEvent(SESSION, 'task_started', taskStarted({ workflow_run_id: RECONSTRUCTED.runId }))
+    store.handleTaskEvent(SESSION, 'task_progress', progress([
+      agentRow(1, 'done', { cached: true }), agentRow(2, 'progress', { agentId: 'a2' }),
+    ]))
+    store.handleTaskEvent(SESSION, 'task_notification', { task_id: TASK, status: 'stopped' })
+    const failure = agentRow(2, 'error', { agentId: 'a2', error: 'compile error' })
+    sessionRunsMock.mockResolvedValue({ runs: [{
+      ...RECONSTRUCTED, taskId: TASK, status: 'stopped',
+      progress: [agentRow(1, 'error', { skipped: true }), failure],
+    }] })
+    await store.hydrateSession(SESSION)
+    expect(runsForSession(useWorkflowStore.getState(), SESSION)[0]?.progress).toMatchObject([
+      { state: 'done', cached: true }, failure,
+    ])
   })
 
   it('recovers a missed terminal on the exact live task and retains its usage and cached rows', async () => {

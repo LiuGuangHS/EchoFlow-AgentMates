@@ -204,6 +204,36 @@ describe('workspace writer lifecycle', () => {
     expect(localStorage.getItem(WORKSPACE_STORAGE_KEY)).toBe(final)
   })
 
+  it('sends the final layout to the phone before its earlier pagehide listener closes the port', async () => {
+    const { PhoneWorkspace } = await import('../phoneWorkspace')
+    const postMessage = vi.fn<(data: string) => void>()
+    const workspace = new PhoneWorkspace({ postMessage })
+    const started = workspace.start()
+    window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'welcome', name: 'Fixture' }) }))
+    await started
+    try {
+      const { initWorkspacePersistence } = await import('./persistenceBridge')
+      const { useWorkspaceStore } = await import('../../stores/workspaceStore')
+      const stop = initWorkspacePersistence(workspace.preferenceStorage(localStorage))
+      stops.push(stop)
+      postMessage.mockClear()
+      useWorkspaceStore.getState().openTarget('s1', { kind: 'file', path: 'last.ts' })
+      vi.advanceTimersByTime(249)
+      useWorkspaceStore.getState().setSideWidth(800)
+      expect(postMessage).not.toHaveBeenCalled()
+      window.dispatchEvent(new Event('pagehide'))
+      expect(workspace.connected).toBe(false)
+      expect(postMessage).toHaveBeenCalledOnce()
+      const saved = JSON.parse(postMessage.mock.calls[0]![0])
+      expect(saved).toMatchObject({ type: 'preference', key: WORKSPACE_STORAGE_KEY })
+      expect(JSON.parse(saved.value)).toMatchObject({ sideWidth: 800, sessions: { s1: { tabs: [{ path: 'last.ts' }] } } })
+      vi.advanceTimersByTime(250)
+      expect(postMessage).toHaveBeenCalledOnce()
+    } finally {
+      if (workspace.connected) window.dispatchEvent(new Event('pagehide'))
+    }
+  })
+
   it('preserves root/session/tab extensions by identity without reviving deleted entries', async () => {
     const fixture = supported()
     localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({

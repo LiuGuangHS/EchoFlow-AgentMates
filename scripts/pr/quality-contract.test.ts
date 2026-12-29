@@ -2,9 +2,10 @@ import { describe, expect, test } from 'bun:test'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildChangePlan } from './change-policy'
+import { buildChangePlan, evaluateChangePolicy } from './change-policy'
 import { contractSuites, runContractTests } from './contract-tests'
 import { localCheckCommands } from './local-checks'
+import { buildModuleGraph, dependentsOf } from './module-graph'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const oauthFile = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
@@ -22,7 +23,10 @@ test('the base contract exposes the required behaviors for the next change', () 
 })
 
 test('ExitPlanMode changes select the cross-device approval contract with all three delivery outcomes', () => {
-  for (const file of [approvalFile, 'mobile/src/ui/approvalData.ts', 'src/server/ws/handler.ts', 'desktop/src/stores/chatStore.ts']) {
+  for (const file of [
+    approvalFile, 'mobile/src/ui/approvalData.ts', 'mobile/src/core/sessionTransport.ts',
+    'src/server/ws/handler.ts', 'src/server/services/conversationService.ts', 'desktop/src/stores/chatStore.ts',
+  ]) {
     const { result, selectedBy } = buildChangePlan([file], [], { dependencyGraph: false })
     expect(selectedBy.chatContract, file).toBe('path')
     expect(localCheckCommands(result.checks), file).toContainEqual(['bun', 'run', 'check:chat-contract'])
@@ -33,6 +37,15 @@ test('ExitPlanMode changes select the cross-device approval contract with all th
         `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`,
       )
     }
+  }
+})
+
+test('the ExitPlanMode approval screens select the handoff through their importers', () => {
+  const screens = ['mobile/src/ui/Approval.tsx', 'mobile/src/ui/decision/PlanDecision.tsx']
+  const graph = buildModuleGraph(process.cwd(), [approvalFile, ...screens])
+  for (const file of screens) {
+    const result = evaluateChangePolicy([file], [], dependentsOf([file], graph))
+    expect(localCheckCommands(result.checks), file).toContainEqual(['bun', 'run', 'check:chat-contract'])
   }
 })
 

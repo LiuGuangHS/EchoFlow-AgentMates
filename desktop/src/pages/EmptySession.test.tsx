@@ -32,6 +32,8 @@ const mocks = vi.hoisted(() => ({
   getProviderAuthStatus: vi.fn(),
   wsClearHandlers: vi.fn(),
   wsConnect: vi.fn(),
+  firstOpen: vi.fn(async (_id: string, _signal?: AbortSignal) => true),
+  synchronized: vi.fn(() => true),
   wsOnMessage: vi.fn(),
   wsSend: vi.fn(),
   wsDisconnect: vi.fn(),
@@ -142,8 +144,9 @@ vi.mock('../api/websocket', async importOriginal => {
   const stub = {
     clearHandlers: mocks.wsClearHandlers,
     connect: mocks.wsConnect,
-    waitForInitialOpen: async () => true,
     isConnected: () => true,
+    waitForInitialOpen: mocks.firstOpen,
+    isSynchronized: mocks.synchronized,
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
       handler('connecting')
       return () => {}
@@ -917,7 +920,7 @@ describe('EmptySession', () => {
     })
 
     it('keeps a manual first-turn retry editable until reconnect sync and sends it only on a fresh click', async () => {
-      const { receive, connects, frames, clears, showRetry, id } = await run(true)
+      const { workspace, receive, connects, frames, clears, showRetry, id } = await run(true)
       await act(async () => { receive({ type: 'closed', id }) })
       await showRetry()
       const retry = () => fireEvent.click(screen.getByRole('button', { name: 'Run' }))
@@ -940,6 +943,7 @@ describe('EmptySession', () => {
       ])
       expect(clears()).toHaveLength(1)
       expect(mocks.createSession).toHaveBeenCalledTimes(1)
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('review this')
     })
 
     it('never clears a newer native draft when the old attempt completes', async () => {
@@ -1252,6 +1256,61 @@ describe('EmptySession', () => {
       expect(clears()).toHaveLength(1)
     })
   })
+
+  it.each(['closed', 'offline', 'replaced', 'ready', 'refused', 'unknown'] as const)(
+    'keeps the original Android session through the first socket handshake (%s)', async outcome => {
+      const workspace = phoneDrafts('/projects')
+      const sessionId = 'first-session'
+      mocks.createSession.mockResolvedValueOnce({ sessionId })
+      await openDraft('/projects/A')
+      render(<ContentRouter />)
+      setComposerText('first attempt')
+      const opened = Promise.withResolvers<boolean>()
+      mocks.firstOpen.mockImplementationOnce(() => opened.promise)
+      const run = screen.getByRole('button', { name: 'Run' })
+      fireEvent.click(run)
+      fireEvent.click(run)
+      await waitFor(() => expect(mocks.firstOpen).toHaveBeenCalledOnce())
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(true)
+      const sent = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(sent()).toEqual([])
+      expect(workspace.hasSessionDraft(sessionId)).toBe(true)
+      if (outcome === 'offline') {
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+      }
+      if (outcome === 'replaced') mocks.synchronized.mockReturnValueOnce(false)
+      if (outcome === 'refused') {
+        useChatStore.setState(state => ({ sessions: {
+          [sessionId]: { ...state.sessions[sessionId]!, antigravity: { state: 'pending' } },
+        } }))
+      }
+      if (outcome === 'unknown') {
+        mocks.wsSend.mockImplementation((_id, frame) => {
+          if (frame.type === 'user_message') throw Error('write interrupted')
+        })
+        onTestFinished(() => { mocks.wsSend.mockReset() })
+      }
+      await act(async () => opened.resolve(outcome !== 'closed'))
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(false)
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(workspace.getProjectDraft('/projects/A')).toBeUndefined()
+      expect(workspace.firstDraftSessionIds()).toEqual([sessionId])
+      if (outcome === 'ready' || outcome === 'unknown') {
+        expect(sent()).toHaveLength(1)
+        expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('first attempt')
+      } else {
+        expect(sent()).toEqual([])
+        expect(workspace.getSessionDraft(sessionId)?.input).toBe('first attempt')
+        expect(workspace.getSessionDraft(sessionId)?.phoneFirstTurn?.team).toBe(false)
+        expect(useChatStore.getState().sessions[sessionId]?.composerDraft?.input).toBe('first attempt')
+        expect(workspace.getPendingFirstDraft(sessionId)).toBeUndefined()
+      }
+      workspace.saveSessionDraft(sessionId)
+      expect(workspace.hasSessionDraft(sessionId)).toBe(false)
+    },
+  )
 
   it.each([true, false])('keeps desktop starters and the actual composer in the Android workspace (local=%s)', async local => {
     mocks.isMobile = true
@@ -2358,9 +2417,8 @@ describe('EmptySession', () => {
     mocks.workspace = workspace
     useUIStore.getState().startNewSessionDraft()
     const revision = useUIStore.getState().newSessionDraft!.revision
-    const view = render(<EmptySession draftRevision={revision} />)
+    render(<EmptySession draftRevision={revision} visible={visible} />)
     const remove = await screen.findByRole('button', { name: 'Remove draft.png' })
-    view.rerender(<EmptySession draftRevision={revision} visible={visible} />)
     const editor = getComposerView()
     const focus = vi.spyOn(editor, 'focus')
     onTestFinished(() => { focus.mockRestore() })
@@ -2372,6 +2430,27 @@ describe('EmptySession', () => {
     if (visible) expect(editor.dom).toHaveFocus()
     else expect(editor.dom).not.toHaveFocus()
     expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('adds the phone camera result to the same project draft without creating a session', async () => {
+    const workspace = phoneDrafts('/projects')
+    workspace.photoPicker = true
+    const pick = vi.fn().mockResolvedValue([{ name: 'photo.jpg', data: 'cGl4ZWxz' }])
+    workspace.pickImages = pick
+    await openDraft('/projects/Alpha')
+    render(<ContentRouter />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    fireEvent.click(screen.getByText('Add files or photos'))
+    fireEvent.click(screen.getByText('Take photo'))
+    await waitFor(() => expect(workspace.getProjectDraft('/projects/Alpha')?.attachments).toMatchObject([
+      { type: 'image', name: 'photo.jpg', mimeType: 'image/jpeg', data: 'data:image/jpeg;base64,cGl4ZWxz' },
+    ]))
+    expect(pick).toHaveBeenCalledExactlyOnceWith('camera', expect.any(AbortSignal))
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    await openDraft('/projects/Beta')
+    expect(screen.queryByRole('button', { name: 'Remove photo.jpg' })).toBeNull()
+    await openDraft('/projects/Alpha')
+    expect(screen.getByRole('button', { name: 'Remove photo.jpg' })).toBeVisible()
   })
 
   it('uses native desktop file paths for draft attachments', async () => {

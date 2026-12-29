@@ -32,9 +32,10 @@ beforeAll(async () => {
   originalEnv = { ...process.env }
   root = await mkdtemp(join(tmpdir(), 'query-prompt-too-long-'))
   const env = createSandboxedTestEnvironment(root, {
-    // Every model call and compaction here is faked; a real one must fail locally.
+    // HTTP 413 cases inject the transport and keep SDK recordings in the sandbox.
     ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
     ANTHROPIC_API_KEY: 'sk-ant-test-fake',
+    VCR_RECORD: '1',
     // The app believes in a 200K window; the fake provider rejects at 80K.
     CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify({ 'custom-200k': 200_000 }),
     CLAUDE_CODE_SIMPLE: '1',
@@ -147,18 +148,36 @@ function historyMessages(options: { answered?: boolean, image?: boolean }) {
 }
 
 async function run(options: {
-  responses: Outcome[]
+  responses: Array<Outcome | 'http_413'>
   compaction?: 'succeeds' | 'fails' | 'stopped'
   querySource?: QueryParams['querySource']
   history?: import('../types/message.js').Message[]
 }) {
   const responses = [...options.responses]
   const sentToModel: number[] = []
+  const rejectedBodies: string[] = []
   const compactedInputs: number[] = []
   const callModel: NonNullable<QueryParams['deps']>['callModel'] = async function* (request) {
     sentToModel.push(request.messages.length)
     const next = responses.shift()
     if (!next) throw new Error('unexpected model call')
+    if (next === 'http_413') {
+      const { queryModelWithStreaming } = await import('../services/api/claude.js')
+      yield* queryModelWithStreaming({
+        ...request,
+        options: {
+          ...request.options,
+          fetchOverride: async (input, init) => {
+            rejectedBodies.push(await new Request(input, init).text())
+            return Response.json(
+              { type: 'error', error: { type: 'request_too_large', message: 'Request body too large' } },
+              { status: 413 },
+            )
+          },
+        },
+      })
+      return
+    }
     yield OUTCOMES[next]()
   }
   const compactAfterPromptTooLong: NonNullable<QueryParams['deps']>['compactAfterPromptTooLong'] = async ({ messages, toolUseContext }) => {
@@ -200,7 +219,7 @@ async function run(options: {
   const tooLongErrors = output.filter(message => message.type === 'assistant' && ['prompt_too_long', 'request_too_large'].includes((message as { businessErrorCode?: string }).businessErrorCode ?? ''))
   const boundaries = output.filter(message => message.type === 'system' && (message as { subtype?: string }).subtype === 'compact_boundary')
   const interruptions = output.filter(message => message.type === 'user' && JSON.stringify((message as { message?: unknown }).message).includes('interrupted'))
-  return { terminal, sentToModel, compactedInputs, tooLongErrors, boundaries, interruptions }
+  return { terminal, sentToModel, rejectedBodies, compactedInputs, tooLongErrors, boundaries, interruptions }
 }
 
 describe('query recovery from a provider prompt-too-long rejection', () => {
@@ -299,6 +318,55 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
 
     expect(result.compactedInputs).toEqual([])
     expect(result.tooLongErrors).toHaveLength(1)
+  })
+
+  test('surfaces a 413 once when an @-mentioned file adds an image to a text prompt', async () => {
+    const { createAttachmentMessage } = await import('../utils/attachments.js')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+    const history = historyMessages({ answered: true })
+    history.push(
+      messagesModule.createUserMessage({ content: 'describe @shot.png' }),
+      createAttachmentMessage({
+        type: 'file',
+        filename: join(root, 'shot.png'),
+        displayPath: 'shot.png',
+        content: {
+          type: 'image',
+          file: { type: 'image/png', base64: png, originalSize: Buffer.byteLength(png, 'base64') },
+        },
+      }),
+    )
+
+    const result = await run({ history, responses: ['http_413', 'reply'] })
+
+    expect(result.rejectedBodies).toHaveLength(1)
+    expect(result.rejectedBodies[0]).toContain('"type":"image"')
+    expect(result.compactedInputs).toEqual([])
+    expect(result.sentToModel).toEqual([history.length])
+    expect(result.tooLongErrors).toHaveLength(1)
+    expect(result.boundaries).toHaveLength(0)
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
+  })
+
+  test('recovers once from a text-only 413 after an older rejection stripped the screenshot', async () => {
+    const history = historyMessages({ answered: true, image: true })
+    history.push(
+      messagesModule.createAssistantAPIErrorMessage({
+        content: 'Request too large (max 20MB). Try with a smaller file.',
+      }),
+      messagesModule.createUserMessage({ content: 'continue with the text' }),
+    )
+
+    const result = await run({ history, responses: ['http_413', 'reply'] })
+
+    expect(result.rejectedBodies).toHaveLength(1)
+    expect(result.rejectedBodies[0]).toContain('[image]')
+    expect(result.rejectedBodies[0]).not.toContain('"type":"image"')
+    expect(result.compactedInputs).toEqual([history.length])
+    expect(result.sentToModel).toEqual([history.length, 2])
+    expect(result.tooLongErrors).toHaveLength(0)
+    expect(result.boundaries).toHaveLength(1)
+    expect(result.terminal).toEqual({ reason: 'completed' })
   })
 
   test('leaves forked side queries alone', async () => {

@@ -68,6 +68,7 @@ beforeEach(() => {
   for (const key of [
     'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_BRIDGE_OAUTH_TOKEN',
     'CLAUDE_TRUSTED_DEVICE_TOKEN', 'CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
+    'CLAUDE_CODE_OAUTH_SCOPES',
   ]) {
     const previous = process.env[key]
     restoreEnv.push(() => {
@@ -335,6 +336,54 @@ test('a transient credential verification failure restores the previous login', 
   })
   await expect(installOAuthTokens(exchange('user:inference', 'new-refresh'))).rejects.toThrow(/verify/i)
   expectPreviousLogin()
+})
+
+test('a new login waits for a slow renewal of the old grant before taking its snapshot', async () => {
+  useOnDiskConfig()
+  const old = { ...previousStorage.claudeAiOauth, refreshToken: 'old-refresh', expiresAt: 1 }
+  expect(plainTextStorage.update({ ...previousStorage, claudeAiOauth: old }).success).toBe(true)
+  clearOAuthTokenCache()
+  const exchanging = Promise.withResolvers<void>()
+  spyOn(oauth, 'refreshOAuthToken').mockImplementation(async () => {
+    exchanging.resolve()
+    await Bun.sleep(5200)
+    return {
+      ...old, accessToken: 'renewed', expiresAt: Date.now() + 3600_000,
+      subscriptionType: null, rateLimitTier: null,
+    }
+  })
+  const renewal = auth.checkAndRefreshOAuthTokenIfNeeded()
+  await Promise.race([exchanging.promise, renewal])
+  try {
+    expect(await lockfile.check(configDir)).toBe(true)
+    await installOAuthTokens(exchange('user:inference', 'new-refresh'), 'cli')
+  } finally {
+    await renewal
+  }
+  expect(await renewal).toBe(true)
+  expect(getBridgeAccessToken()).toBe('new-token')
+  expect(config.getGlobalConfig().oauthAccount?.accountUuid).toBe('next')
+  expect(await lockfile.check(configDir)).toBe(false)
+})
+
+test('a cancelled SDK login stops waiting for the refresh lock', async () => {
+  const release = await lockfile.lock(configDir)
+  const acquire = lockfile.lock
+  let active = true
+  spyOn(lockfile, 'lock').mockImplementationOnce((path, options) => {
+    active = false
+    return acquire(path, options)
+  })
+  try {
+    const attempt = installOAuthTokens(exchange('user:inference', 'new-refresh'), () => {
+      if (!active) throw new Error('Login cancelled')
+    })
+    await expect(attempt).rejects.toThrow('cancelled')
+    expect(await lockfile.check(configDir)).toBe(true)
+    expectPreviousLogin()
+  } finally {
+    await release()
+  }
 })
 
 test('a new login can finish when it supersedes a pending Keychain write', async () => {
@@ -759,6 +808,42 @@ test.each([null, '2020-01-01'])('a failed flush restores the previous account an
     claudeCodeFirstTokenDate: previous, futureSetting: { edited: true },
   })
   expectPreviousLogin()
+})
+
+test.each(['roles', 'org validation'])('CLI login reports replacement during %s without announcing success', async phase => {
+  const file = useOnDiskConfig()
+  const peer = { accountUuid: 'peer', emailAddress: 'peer@example.test' }
+  function replaceLogin() {
+    const configOnDisk = { ...config.getGlobalConfig(), oauthAccount: peer, primaryApiKey: 'peer-key' }
+    fs.writeFileSync(file, JSON.stringify(configOnDisk))
+    expect(plainTextStorage.update({}).success).toBe(true)
+  }
+  spyOn(settings, 'getInitialSettings').mockReturnValue({})
+  if (phase === 'roles') {
+    spyOn(OAuthService.prototype, 'startOAuthFlow').mockResolvedValue(exchange(CONSOLE_OAUTH_SCOPES.join(' ')))
+    spyOn(oauth, 'requestConsoleApiKey').mockResolvedValue('console-key')
+    spyOn(oauth, 'fetchAndStoreUserRoles').mockImplementation(async () => replaceLogin())
+  } else {
+    process.env.CLAUDE_CODE_OAUTH_REFRESH_TOKEN = 'new-refresh'
+    process.env.CLAUDE_CODE_OAUTH_SCOPES = 'user:inference'
+    spyOn(oauth, 'refreshOAuthToken').mockResolvedValue(exchange('user:inference', 'new-refresh'))
+    spyOn(auth, 'validateForceLoginOrg').mockImplementation(async () => {
+      replaceLogin()
+      return { valid: true }
+    })
+  }
+  spyOn(log, 'logError').mockImplementation(() => {})
+  const out = spyOn(process.stdout, 'write').mockReturnValue(true)
+  const err = spyOn(process.stderr, 'write').mockReturnValue(true)
+  const exit = spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
+  await expect(authLogin({ console: phase === 'roles' })).rejects.toThrow('exit 1')
+  expect(exit.mock.calls).toEqual([[1]])
+  expect(out).not.toHaveBeenCalledWith('Login successful.\n')
+  expect(err.mock.calls[0]?.[0]).toContain('OAuth login changed')
+  expect(safeParseJSONWithoutCache(fs.readFileSync(file, 'utf8'))).toMatchObject({
+    oauthAccount: peer, primaryApiKey: 'peer-key',
+  })
+  expect(plainTextStorage.read()?.claudeAiOauth).toBeUndefined()
 })
 
 test('SDK completion rejects a Console key replaced by another process during role lookup', async () => {

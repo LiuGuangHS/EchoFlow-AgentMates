@@ -210,15 +210,19 @@ export class HostRepository {
             : current.selectedId,
       }
       const credential = await this.credential(id)
-      await this.secrets.removeItem(credentialKey(id))
-      this.legacySecretReads.delete(id)
-      await this.secrets.removeItem(legacyCredentialKey(id))
       try {
+        // credential() reads outside the registry queue. Retire both legacy
+        // fallbacks before a reader can observe the current key as missing.
+        await this.secrets.removeItem(legacyCredentialKey(id))
+        this.legacySecretReads.delete(id)
+        await this.secrets.removeItem(credentialKey(id))
         await this.metadata.setItem(key, JSON.stringify(next))
       } catch (error) {
         if (credential !== null)
           await this.secrets.setItem(credentialKey(id), credential)
         throw error
+      } finally {
+        this.legacySecretReads.delete(id)
       }
       this.pairings.get(id)?.abort()
       this.pairings.delete(id)

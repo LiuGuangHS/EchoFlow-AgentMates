@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
-import * as fs from 'node:fs'
+import * as nativeFs from 'node:fs'
 import { lstatSync, readdirSync, realpathSync, statSync, type BigIntStats } from 'node:fs'
 import { homedir } from 'node:os'
-import * as path from 'node:path'
+import * as nativePath from 'node:path'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { isMobileSidecar } from '../utils/desktopBundledCli.js'
 import { getClaudeConfigHomeDir } from '../utils/envUtils.js'
 import { findNativeGitRoot, resolveCanonicalNativeGitRoot } from '../utils/git/projectRoot.js'
 import { resolveManagedStoragePath } from '../utils/managedStoragePath.js'
@@ -19,9 +20,14 @@ export function getMemoryBaseDir(): string {
 function projectRoot(cwd: string): string {
   try {
     const physical = realpathSync.native(cwd)
-    // Revalidate both the Git root and its backlink when a worktree is replaced.
-    const { root } = findNativeGitRoot(physical, fs, path)
-    return root ? realpathSync.native(resolveCanonicalNativeGitRoot(root, fs, path)) : physical
+    // Named phone projects own separate memories even when their parent is a repository.
+    if (isMobileSidecar()) return physical
+    // A worktree can be replaced in a running desktop process. Revalidate
+    // the backlink before using another directory as the memory root.
+    const { root } = findNativeGitRoot(physical, nativeFs, nativePath)
+    if (!root) return physical
+    if (!statSync(join(root, '.git')).isFile()) return root
+    return realpathSync.native(resolveCanonicalNativeGitRoot(root, nativeFs, nativePath))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return resolve(cwd)

@@ -25,7 +25,8 @@ import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImP
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, restoreStoredSessionBinding, sessionRestoreNotice,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
@@ -804,16 +805,15 @@ async function openSessionForChat(
     bridge.resetSession(chatId)
     clearTransientChatState(chatId)
     const sessionId = await httpClient.createSession(workDir)
-    sessionStore.set(chatId, sessionId, workDir, previous)
-    bridge.connectSession(chatId, sessionId)
-    bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
-    const target = captureSessionBinding(chatId, bridge, sessionStore)
+    const target = connectCreatedSession(
+      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
+    )
     const opened = await bridge.waitForOpen(chatId)
-    if (opened) target.assertReady(sessionId)
     if (!opened) {
       await sendText(chatId, '连接服务器超时，请重试。')
       return false
     }
+    target.assertReady()
     return target
   } catch (err) {
     await sendText(chatId, `无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
@@ -855,10 +855,14 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 }
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
-  if (bridge.getSessionSignal(chatId)?.aborted) return
+  const signal = bridge.getSessionSignal(chatId)
+  if (signal?.aborted) return
   const snapshot = msg.type === 'permission_requests_snapshot'
   const owner = bridge.getSessionId(chatId)
-  if (owner && owner !== sessionId(chatId)) return
+  if (owner) {
+    const binding = sessionStore.get(chatId)
+    if (owner !== binding?.sessionId || !matchesSocketBinding(signal, binding)) return
+  }
   const runtime = getRuntimeState(chatId)
   const interrupted = runtime.interrupted
   // Only connection metadata and replayed approvals can precede the turn snapshot.
@@ -1079,11 +1083,11 @@ async function routeUserMessage(
     }
     if (!hasAttachments && (text === '/clear' || text === '清空')) {
       const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, sessionRestoreNotice(result))
+      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
+      if (notice) {
+        await sendText(chatId, notice)
         return
       }
-      captureSessionBinding(chatId, bridge, sessionStore, result).assertReady()
       clearTransientChatState(chatId)
       const sent = bridge.sendUserMessage(chatId, '/clear')
       if (sent) getRuntimeState(chatId).state = 'thinking'

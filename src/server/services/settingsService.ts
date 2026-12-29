@@ -12,7 +12,7 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
+import { assertJsonFileUnchanged, normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
 import { ensurePersistentStorageUpgraded, ensureSettingsFileUpgraded } from './persistentStorageMigrations.js'
 import { assertProviderSettingsReady } from './providerSettingsCommit.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
@@ -93,19 +93,23 @@ export class SettingsService {
   private async readJsonFile(filePath: string, snapshot?: JsonFileSnapshot): Promise<Record<string, unknown>> {
     if (!snapshot) await ensurePersistentStorageUpgraded()
     const root = this.getConfigDir()
-    if (filePath === path.join(getEchoFlowInternalDir(root), 'settings.json')) {
-      await ensureSettingsFileUpgraded('settings.json')
-      await assertProviderSettingsReady(root)
-    } else if (filePath === this.getUserSettingsPath()) {
-      await assertProviderSettingsReady(root)
-    }
-    return readRecoverableJsonFile({
+    const managed = filePath === path.join(getEchoFlowInternalDir(root), 'settings.json')
+    const providerSettings = managed || filePath === this.getUserSettingsPath()
+    if (managed) await ensureSettingsFileUpgraded('settings.json')
+    if (providerSettings) await assertProviderSettingsReady(root)
+    const source = snapshot ?? {}
+    const value = await readRecoverableJsonFile({
       filePath,
       label: 'settings',
-      snapshot,
+      snapshot: source,
       defaultValue: {},
       normalize: normalizeJsonObject,
     })
+    if (providerSettings && !snapshot) {
+      await assertProviderSettingsReady(root)
+      await assertJsonFileUnchanged(filePath, source.raw)
+    }
+    return value
   }
 
   /** 获取合并后的设置（user + project） */

@@ -1,7 +1,8 @@
 import { feature } from 'bun:bundle'
-import type {
-  ElicitResult,
-  JSONRPCMessage,
+import {
+  type ElicitResult,
+  isJSONRPCNotification,
+  type JSONRPCMessage,
 } from '@modelcontextprotocol/sdk/types.js'
 import { randomUUID } from 'crypto'
 import type { AssistantMessage } from 'src//types/message.js'
@@ -33,6 +34,7 @@ import type { HookCallback } from 'src/types/hooks.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
 import { AbortError } from 'src/utils/errors.js'
+import { lazySchema } from 'src/utils/lazySchema.js'
 import {
   type Output as PermissionToolOutput,
   permissionPromptToolResultToPermissionDecision,
@@ -45,7 +47,7 @@ import type {
 import { hasPermissionsToUseTool } from 'src/utils/permissions/permissions.js'
 import { writeToStdout } from 'src/utils/process.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
-import type { z } from 'zod/v4'
+import { z } from 'zod/v4'
 import { notifyCommandLifecycle } from '../utils/commandLifecycle.js'
 import { executePermissionRequestHooks } from '../utils/hooks.js'
 import {
@@ -78,6 +80,16 @@ const NETWORK_RUNTIME_ENV_KEYS = new Set([
   'ALL_PROXY',
   'NO_PROXY',
 ])
+
+// A control acknowledgement can omit the body or leave either wrapper empty.
+// A nonempty message still goes through the SDK's JSON-RPC validator.
+const mcpNotificationResponseSchema = lazySchema(() =>
+  SDKControlMcpMessageResponseSchema().or(
+    z.strictObject({ mcp_response: z.strictObject({}).optional() })
+      .optional()
+      .transform<undefined>(() => undefined),
+  ),
+)
 
 function parsePermissionSuggestions(value: unknown): PermissionUpdate[] | undefined {
   const parsed = permissionSuggestionsSchema().safeParse(value)
@@ -831,16 +843,26 @@ export class StructuredIO {
   async sendMcpMessage(
     serverName: string,
     message: JSONRPCMessage,
-  ): Promise<JSONRPCMessage> {
+  ): Promise<JSONRPCMessage | undefined> {
     const response = await this.sendRequest(
       {
         subtype: 'mcp_message',
         server_name: serverName,
         message,
       },
-      SDKControlMcpMessageResponseSchema(),
+      isJSONRPCNotification(message)
+        ? mcpNotificationResponseSchema()
+        : SDKControlMcpMessageResponseSchema(),
     )
-    return response.mcp_response
+    const reply = response?.mcp_response
+    if (
+      'method' in message &&
+      'id' in message &&
+      (!reply || 'method' in reply || reply.id !== message.id)
+    ) {
+      throw new Error('MCP response does not match the request')
+    }
+    return reply
   }
 }
 

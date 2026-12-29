@@ -4,8 +4,7 @@ import { CircleAlert } from 'lucide-react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { buildOpenWithMenuItemsForHref } from '../../lib/openWithMenuItems'
-import { assistantFileMenu } from './assistantFileMenu'
-import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { assistantFileMenu, watchAssistantMenu } from './assistantFileMenu'
 import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { fileRefFromElement } from '../../lib/markdownAutolink'
 import type { OpenWithItem } from '../../lib/openWithItems'
@@ -67,17 +66,14 @@ export const AssistantMessage = memo(function AssistantMessage({
   const t = useTranslation()
   const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
 
-  const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect; link: HTMLAnchorElement } | null>(null)
-  const pendingMenu = useRef<AbortController | null>(null)
-  useEffect(() => () => pendingMenu.current?.abort(), [sessionId, workDir])
-  useEffect(() => {
-    if (!openWith) return
-    if (!openWith.link.isConnected) {
-      setOpenWith(null)
-      return
-    }
-    return subscribeConnection(() => setOpenWith(null))
-  }, [openWith, sessionId, workDir, content])
+  const [openWith, setOpenWith] = useState<{
+    items: OpenWithItem[]
+    anchor: DOMRect
+    link: HTMLAnchorElement
+    onClose: () => void
+  } | null>(null)
+  const cancelMenu = useRef<(() => void) | null>(null)
+  useEffect(() => () => cancelMenu.current?.(), [sessionId, workDir, content, isStreaming])
 
   const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
 
@@ -125,35 +121,58 @@ export const AssistantMessage = memo(function AssistantMessage({
       if (!href) return
 
       event.preventDefault()
-      const anchor = link.getBoundingClientRect()
+      cancelMenu.current?.()
+      const owner = watchAssistantMenu(link)
+      if (!owner.current()) return owner.cancel()
+      cancelMenu.current = owner.cancel
+      let phase: 'loading' | 'open' | 'selected' = 'loading'
 
       // The menu takes focus on mount. Watch only while targets load, including
       // interactions in other messages and keystrokes with no change of focus.
-      pendingMenu.current?.abort()
       const request = new window.AbortController()
-      pendingMenu.current = request
-      const cancel = () => request.abort()
-      for (const type of ['pointerdown', 'contextmenu', 'keydown', 'input', 'focusin']) {
-        window.addEventListener(type, cancel, { capture: true, signal: request.signal })
+      owner.signal.addEventListener('abort', () => {
+        request.abort()
+        cancelMenu.current = null
+        if (phase === 'open') setOpenWith(null)
+      }, { once: true })
+      for (const type of ['pointerdown', 'contextmenu', 'keydown', 'input', 'focusin', 'scroll', 'resize']) {
+        window.addEventListener(type, owner.cancel, { capture: true, signal: request.signal })
       }
-      window.addEventListener('blur', cancel, { signal: request.signal })
-      connectionSignal().addEventListener('abort', cancel, { signal: request.signal })
+      window.addEventListener('blur', owner.cancel, { signal: request.signal })
+
+      // OpenWithMenu closes immediately after selection. Keep the panel
+      // checks alive until the action finishes its host/file checks.
+      const select = (action: () => void | Promise<void>) => async () => {
+        if (phase !== 'open' || !owner.current()) return
+        phase = 'selected'
+        try {
+          await action()
+        } finally {
+          owner.cancel()
+        }
+      }
 
       void (async () => {
         try {
           const resolved = resolveAssistantFileHref(href, content)
           const items = restricted && typeof resolved !== 'string'
-            ? await assistantFileMenu(resolved.path, { sessionId, workDir, link, signal: request.signal, t })
+            ? await assistantFileMenu(resolved.path, { sessionId, workDir, owner, t })
             : await buildOpenWithMenuItemsForHref(resolved, {
                 sessionId, workDir,
                 t: (key, vars) => t(key as TranslationKey, vars),
               })
-          if (!request.signal.aborted && items.length > 0 && link.isConnected) {
-            setOpenWith({ items, anchor, link })
-          }
+          if (!items.length || !owner.current()) return
+
+          phase = 'open'
+          setOpenWith({
+            items: items.map(item => ({ ...item, onSelect: select(item.onSelect) })),
+            anchor: link.getBoundingClientRect(),
+            link,
+            onClose: () => phase === 'selected' ? setOpenWith(null) : owner.cancel(),
+          })
         } finally {
           request.abort()
-          if (pendingMenu.current === request) pendingMenu.current = null
+          if (phase === 'loading') owner.cancel()
         }
       })()
     },
@@ -298,7 +317,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             items={openWith.items}
             anchor={openWith.anchor}
             returnFocusEl={openWith.link}
-            onClose={() => setOpenWith(null)}
+            onClose={openWith.onClose}
           />
         )}
 

@@ -52,6 +52,40 @@ const setup = `
   const image = () => find(show(), 'Image')?.props.source.uri
 `
 
+test('a workspace viewer keeps page controls separate from stopping or reconnecting the chat', () => {
+  phoneScreen(setup + `
+    delete input.onStop
+    delete input.onSync
+    try {
+      show()
+      select()
+      streams[0].send(history)
+      await tick()
+      assert.equal(button('停止整个任务…'), undefined)
+      assert.ok(button('取消本页操作'))
+      const stale = button('接管此标签页')
+      input.ready = false
+      input.tabs = undefined
+      show()
+      assert.ok(streams[0].signal.aborted)
+      stale.onPress()
+      assert.equal(posts.length, 0)
+      input.syncEpoch = 2
+      input.ready = true
+      input.tabs = [{ ...tab, tabId: 'other' }, tab]
+      show()
+      assert.match(streams[1].path, /tabId=one/)
+      input.tabs = undefined
+      show()
+      assert.equal(button('同步会话'), undefined)
+      assert.ok(streams[1].signal.aborted)
+    } finally {
+      child?.dispose()
+      sheet.dispose()
+    }
+  `)
+})
+
 test('cancel belongs to one live operation and a read-only connection offers no remote actions', () => {
   phoneScreen(setup + `
     show()
@@ -280,6 +314,9 @@ test('a message opens its own browser, live controls respect SSE, replay is read
     assert.equal(streams.length, 2)
     streams[1].send(history)
     await tick()
+    button('停止整个任务…').onPress()
+    assert.equal(stops, 1)
+    assert.equal(posts.length, 3)
     const stale = button('接管此标签页')
     listeners.get('change')('background')
     assert.equal(image(), undefined)

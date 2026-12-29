@@ -263,13 +263,14 @@ export async function handleSessionsApi(
     if (subResource === 'discard-placeholder') {
       if (segments.length !== 4) throw ApiError.notFound('Placeholder route not found')
       if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      const mappings = new SessionStore()
       await sessionService.discardPlaceholder(sessionId, () => {
         assertSessionRequestCurrent(req, context)
         assertSessionCanDiscardPlaceholder(sessionId)
       })
       // Marking a deletion stops the runtime and side chats. Only do it after a successful discard.
       conversationService.markSessionDeleted(sessionId)
-      return await finishSessionDeletion(sessionId, context)
+      return await finishSessionDeletion(sessionId, context, mappings)
     }
 
     if (subResource === 'archive') {
@@ -1454,20 +1455,20 @@ function isSessionNotFoundError(error: unknown): error is Error {
   return error instanceof Error && error.message.startsWith('Session not found:')
 }
 
-async function deleteSession(sessionId: string, context: ApiRequestContext): Promise<Response> {
+function reserveSessionDeletion(sessionId: string) {
   conversationService.markSessionDeleted(sessionId)
-  try {
-    await sessionService.deleteSession(sessionId)
-  } catch (error) {
-    conversationService.unmarkSessionDeleted(sessionId)
-    throw error
-  }
-  return finishSessionDeletion(sessionId, context)
+  return () => conversationService.unmarkSessionDeleted(sessionId)
+}
+
+async function deleteSession(sessionId: string, context: ApiRequestContext): Promise<Response> {
+  const mappings = new SessionStore()
+  await sessionService.deleteSession(sessionId, reserveSessionDeletion)
+  return finishSessionDeletion(sessionId, context, mappings)
 }
 
 // The transcript is gone. A failed observer must not turn this into a
 // retryable DELETE or prevent the other owners from retiring their state.
-async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestContext) {
+async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestContext, mappings: SessionStore) {
   const cleanupFailures: Array<{ sessionId: string; stage: string }> = []
   if (!sessionIds.length) return {}
   recentProjectsCache = null
@@ -1479,19 +1480,20 @@ async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestC
     try { closeSessionConnection(sessionId, 'session deleted') } catch { report('socket') }
     try { await context.retireSession?.(sessionId) } catch { report('runtime') }
     try { emitSessionTurnEvent({ type: 'deleted', sessionId }) } catch { report('observer') }
-    try { cleanupAdapterSessionMappings(sessionId) } catch { report('adapter') }
+    try { cleanupAdapterSessionMappings(sessionId, mappings) } catch { report('adapter') }
     // A deleted lead ends its reviewed team for good; Stop and lead restarts only pause it.
     void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
   }
   return cleanupFailures.length ? { cleanupFailures } : {}
 }
 
-async function finishSessionDeletion(sessionId: string, context: ApiRequestContext): Promise<Response> {
-  const cleanup = await cleanupDeletedSessions([sessionId], context)
+async function finishSessionDeletion(sessionId: string, context: ApiRequestContext, mappings: SessionStore): Promise<Response> {
+  const cleanup = await cleanupDeletedSessions([sessionId], context, mappings)
   return Response.json({ ok: true, ...cleanup })
 }
 
 async function batchDeleteSessions(req: Request, context: ApiRequestContext): Promise<Response> {
+  const scope = activeStorageRoot()
   let body: { sessionIds?: unknown }
   try {
     body = (await req.json()) as { sessionIds?: unknown }
@@ -1500,14 +1502,10 @@ async function batchDeleteSessions(req: Request, context: ApiRequestContext): Pr
   }
 
   const sessionIds = normalizeSessionIds(body.sessionIds)
-  conversationService.markSessionsDeleted(sessionIds)
-  const result = await sessionService.deleteSessions(sessionIds)
-
-  if (result.failures.length > 0) {
-    conversationService.unmarkSessionsDeleted(result.failures.map((failure) => failure.sessionId))
-  }
-
-  const cleanup = await cleanupDeletedSessions(result.successes, context)
+  if (scope !== activeStorageRoot()) throw ApiError.conflict('Session storage changed; retry')
+  const mappings = new SessionStore()
+  const result = await sessionService.deleteSessions(sessionIds, reserveSessionDeletion)
+  const cleanup = await cleanupDeletedSessions(result.successes, context, mappings)
 
   return Response.json({
     ok: result.failures.length === 0,
@@ -1537,8 +1535,8 @@ function normalizeSessionIds(value: unknown): string[] {
   return [...new Set(sessionIds)]
 }
 
-function cleanupAdapterSessionMappings(sessionId: string): void {
-  const removedChatIds = new SessionStore().deleteBySessionId(sessionId)
+function cleanupAdapterSessionMappings(sessionId: string, mappings: SessionStore): void {
+  const removedChatIds = mappings.deleteBySessionId(sessionId, { strict: true })
   if (removedChatIds.length > 0) {
     console.log(`[Sessions API] Removed ${removedChatIds.length} adapter session mapping(s) for ${sessionId}`)
   }
@@ -2148,9 +2146,13 @@ async function branchSession(req: Request, sessionId: string, context: ApiReques
       sourceTranscriptPath: launchInfo.filePath,
       targetMessageId: body.targetMessageId.trim(),
       title: typeof body.title === 'string' ? body.title.trim() || undefined : undefined,
-      sourceWorkDir: launchInfo.workDir,
-      sourceRepository: launchInfo.repository,
-      sourceWorktreeSession: launchInfo.worktreeSession,
+      // A CLI fork uses the directory at the selected message. Launch info
+      // may already describe a different checkout or a later settings edit.
+      ...(antigravity && {
+        sourceWorkDir: launchInfo.workDir,
+        sourceRepository: launchInfo.repository,
+        sourceWorktreeSession: launchInfo.worktreeSession,
+      }),
     })
 
     recentProjectsCache = null

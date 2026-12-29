@@ -539,6 +539,7 @@ class WorkflowService {
 
     for (const run of byRunId.values()) {
       const terminal = terminals.get(run.runId)
+      const outcomes = new Map<number, WorkflowAgentEvent>()
       if (terminal && (!run.ownerAgentId || terminal.ownerAgentId === run.ownerAgentId)) {
         run.taskId = terminal.taskId
         if (terminal.ownerAgentId) run.ownerAgentId = terminal.ownerAgentId
@@ -550,8 +551,19 @@ class WorkflowService {
         }
         if (terminal.result) run.result = terminal.result
         if (terminal.outputFile) {
-          const progress = await this.readTaskOutputProgress(sessionId, run.runId, terminal)
+          const progress = await this.readTaskOutputProgress(sessionId, run, terminal)
           if (progress.some(row => row.type === 'workflow_agent')) {
+            // Only the member's own receipt can override a journal fallback.
+            // Settling unfinished rows below records the run outcome instead.
+            for (const row of progress) {
+              if (row.type !== 'workflow_agent') continue
+              if (row.state === 'done' && !row.skipped) outcomes.set(row.index, row)
+              if (row.state !== 'error') continue
+              // Old snapshots can already contain settleWorkflowProgress's
+              // synthetic errors. A bare skip in a completed run is explicit.
+              const inferred = row.skipped ? terminal.status === 'stopped' : terminal.status === 'failed'
+              if (!inferred || row.error || row.blocked) outcomes.set(row.index, row)
+            }
             run.progress = settleWorkflowProgress(progress, terminal.status)
           }
         }
@@ -562,6 +574,13 @@ class WorkflowService {
 
       const journal = journalAgents.get(run.runId)!
       for (const agent of run.agents) {
+        const outcome = outcomes.get(agent.agentIndex)
+        if (outcome?.agentId === agent.agentId) {
+          agent.state = outcome.state
+          if (outcome.skipped) agent.skipped = true
+          if (outcome.error) agent.error = outcome.error
+          continue
+        }
         const state = journal.get(agent.agentId)
         if (state === 'done') {
           agent.state = 'done'
@@ -581,7 +600,6 @@ class WorkflowService {
           continue
         }
         agent.state = 'error'
-        agent.error = run.error
         if (run.status === 'stopped') agent.skipped = true
       }
       run.agents.sort((a, b) => a.agentIndex - b.agentIndex)
@@ -618,7 +636,7 @@ class WorkflowService {
    */
   private async readTaskOutputProgress(
     sessionId: string,
-    runId: string,
+    run: ReconstructedRun,
     notification: PersistedWorkflowTerminal,
   ): Promise<WorkflowProgressEvent[]> {
     if (!notification.outputFile) return []
@@ -643,8 +661,8 @@ class WorkflowService {
       const openedStats = await handle.stat()
       if (!openedStats.isFile() || openedStats.size > 8 * 1024 * 1024) return []
       const parsed = JSON.parse(await handle.readFile('utf8')) as unknown
-      if (!isRecord(parsed) || parsed.workflowRunId !== runId) return []
-      return sanitizeWorkflowProgress(parsed.workflowProgress)
+      if (!isRecord(parsed) || parsed.workflowRunId !== run.runId) return []
+      return sanitizeWorkflowProgress(parsed.workflowProgress, run.agents)
     } catch {
       return []
     } finally {
@@ -1239,9 +1257,13 @@ function safeInteger(value: unknown): number | undefined {
     : undefined
 }
 
-function sanitizeWorkflowProgress(value: unknown): WorkflowProgressEvent[] {
+function sanitizeWorkflowProgress(
+  value: unknown,
+  agents: ReconstructedRun['agents'],
+): WorkflowProgressEvent[] {
   if (!Array.isArray(value)) return []
   const events = new Map<string, WorkflowProgressEvent>()
+  const members = new Map(agents.map(agent => [agent.agentIndex, agent.agentId]))
 
   for (const raw of value) {
     if (!isRecord(raw)) continue
@@ -1268,6 +1290,17 @@ function sanitizeWorkflowProgress(value: unknown): WorkflowProgressEvent[] {
     ) {
       continue
     }
+    const key = `workflow_agent:${index}`
+    const previous = events.get(key)
+    if (previous?.type === 'workflow_agent') {
+      // A resumed step can reuse the index. Resolve conflicting identities
+      // against this attempt's surviving sidecar before comparing states.
+      const member = members.get(index)
+      if (member && previous.agentId && raw.agentId && previous.agentId !== raw.agentId) {
+        if (raw.agentId !== member) continue
+      } else if (previous.state === 'done' || previous.state === 'error' ||
+        (previous.state === 'progress' && raw.state === 'start')) continue
+    }
     const event: Record<string, unknown> = {
       type: 'workflow_agent',
       index,
@@ -1287,7 +1320,7 @@ function sanitizeWorkflowProgress(value: unknown): WorkflowProgressEvent[] {
     if (raw.isolation === 'worktree' || raw.isolation === 'remote') {
       event.isolation = raw.isolation
     }
-    events.set(`workflow_agent:${index}`, event as WorkflowAgentEvent)
+    events.set(key, event as WorkflowAgentEvent)
   }
 
   return [...events.values()].slice(-WORKFLOW_MAX_PROGRESS_ROWS)

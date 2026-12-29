@@ -115,7 +115,7 @@ it.each(['same host', 'changed host'])('binds a targeted stop to the preview and
     code: { available: true, filesChanged: ['page.ts'], insertions: 1, deletions: 0 },
   }
   const rewind = vi.spyOn(sessionsApi, 'rewind')
-    .mockResolvedValueOnce({ ...receipt, previewToken: 'verified' })
+    .mockResolvedValueOnce({ ...receipt, previewToken: 'verified', restoreRevision: 'reviewed-files' })
     .mockResolvedValueOnce({ ...receipt, mode: 'both' })
   const prune = vi.spyOn(useWorkspaceStore.getState(), 'pruneTurnReviewTabs')
   useChatStore.setState({ sessions: { lead: {
@@ -129,7 +129,9 @@ it.each(['same host', 'changed host'])('binds a targeted stop to the preview and
     targetUserMessageId: 'prompt', userMessageIndex: 0, expectedContent: request.expectedContent, expectedUserMessageCount: 2,
   }
   expect(rewind).toHaveBeenCalledExactlyOnceWith('lead', { ...selector, dryRun: true })
-  const commit = rewindToTurnCheckpoint('lead', { ...request, previewToken: preview.previewToken }, 'both')
+  const commit = rewindToTurnCheckpoint('lead', {
+    ...request, previewToken: preview.previewToken, restoreRevision: preview.restoreRevision,
+  }, 'both')
   expect(send).toHaveBeenCalledExactlyOnceWith('lead', {
     type: 'stop_generation', target: { sessionId: 'lead', turnId: 'turn-A', forRewind: true },
   })
@@ -145,7 +147,8 @@ it.each(['same host', 'changed host'])('binds a targeted stop to the preview and
   await commit
   expect(rewind).toHaveBeenCalledTimes(2)
   expect(rewind).toHaveBeenLastCalledWith('lead', {
-    ...selector, expectedLastUserMessageId: 'tail', previewToken: 'verified', stoppedTurnId: 'turn-A', mode: 'both',
+    ...selector, expectedLastUserMessageId: 'tail', previewToken: 'verified',
+    expectedRestoreRevision: 'reviewed-files', stoppedTurnId: 'turn-A', mode: 'both',
   })
   expect(prune).toHaveBeenCalledExactlyOnceWith('lead', 0)
 })
@@ -176,13 +179,17 @@ it.each(['accepted', 'refused', 'disconnected'] as const)('waits for a targeted 
   useChatStore.setState({ sessions: { lead: {
     ...createDefaultSessionState(), connectionState: 'connected', chatState: 'thinking', stopTurnId: 'A',
   } } })
-  const result = rewindToTurnCheckpoint('lead', { checkpointTarget, expectedContent: 'Review this' }, 'both')
+  const result = rewindToTurnCheckpoint('lead', {
+    checkpointTarget, expectedContent: 'Review this', restoreRevision: 'preview-before-stop',
+  }, 'both')
   expect(rewind).not.toHaveBeenCalled()
   if (outcome === 'accepted') {
     useChatStore.getState().handleServerMessage('lead', { type: 'stop_accepted' })
     await result
     expect(rewind).toHaveBeenCalledTimes(1)
-    expect(rewind).toHaveBeenCalledWith('lead', expect.objectContaining({ stoppedTurnId: 'A' }))
+    expect(rewind).toHaveBeenCalledWith('lead', expect.objectContaining({
+      stoppedTurnId: 'A', expectedRestoreRevision: 'preview-before-stop',
+    }))
   } else {
     if (outcome === 'disconnected') useChatStore.getState().disconnectSession('lead')
     else useChatStore.getState().handleServerMessage('lead', {

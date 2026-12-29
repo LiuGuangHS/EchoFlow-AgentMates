@@ -167,7 +167,7 @@ export class SessionStore {
     })
   }
 
-  deleteBySessionId(sessionId: string): string[] {
+  deleteBySessionId(sessionId: string, options?: { strict: boolean }): string[] {
     const removed: string[] = []
     const prefix = this.prefix()
     try {
@@ -180,9 +180,9 @@ export class SessionStore {
         return removed.length > 0
       })
     } catch (error) {
-      // The server already deleted the transcript. Report only published
-      // removals and let the next successful lookup verify any stale binding.
-      if (!(error instanceof SessionStoreError)) throw error
+      // The API reports a cleanup failure separately from a committed deletion.
+      // Best-effort callers still get only successfully published removals.
+      if (options?.strict || !(error instanceof SessionStoreError)) throw error
       console.warn('[SessionStore] Could not clean up IM bindings:', error.message)
       return []
     }

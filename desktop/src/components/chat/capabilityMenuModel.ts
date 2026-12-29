@@ -1,9 +1,11 @@
 import {
   Box,
   Bot,
+  Camera,
   Compass,
   Feather,
   Globe,
+  Images,
   MonitorSmartphone,
   List,
   Paperclip,
@@ -40,7 +42,7 @@ import type { AgentProfile } from '@/types/session'
  */
 
 export type CapabilityAction =
-  | { type: 'attachment' }
+  | { type: 'attachment'; source?: 'camera' | 'photos' }
   | { type: 'slashTrigger' }
   /** Insert a mention badge (skill or plugin) into the composer. */
   | { type: 'insertMention', reference: ComposerReferenceCandidate }
@@ -126,7 +128,8 @@ export type CapabilityMenuInput = {
   installingSkillIds: ReadonlySet<string>
   agents: AgentDefinition[]
   connectors: ConnectorDto[]
-  readOnlyConnectors?: boolean
+  readOnlyCatalog?: boolean
+  photoPicker?: boolean
   workflows: WorkflowDefinition[]
   agentTeam: { enabled: boolean, armed: boolean, disabledReason?: string }
   computerUse: CapabilityMenuComputerUse
@@ -192,7 +195,7 @@ function buildSkillChildren(input: CapabilityMenuInput): CapabilityMenuItem[] {
       ...input.skills.map(skill => mentionItem(skill)),
       {
         key: 'skills:manage',
-        label: t('chat.capabilities.manageSkills'),
+        label: t(input.readOnlyCatalog ? 'chat.capabilities.viewSkills' : 'chat.capabilities.manageSkills'),
         icon: { kind: 'lucide', icon: Settings2 },
         action: { type: 'settings', tab: 'skills' },
       },
@@ -264,7 +267,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
       status: 'attention',
       group: attentionGroup,
       action: open,
-      button: { label: t(needsAuth && !input.readOnlyConnectors ? 'chat.capabilities.connectorAuthorize' : 'chat.capabilities.connectorView'), action: open },
+      button: { label: t(needsAuth && !input.readOnlyCatalog ? 'chat.capabilities.connectorAuthorize' : 'chat.capabilities.connectorView'), action: open },
     }
   })
 
@@ -277,7 +280,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
       icon: connectorIcon(connector),
       group: suggestedGroup,
       action: open,
-      button: { label: t(input.readOnlyConnectors ? 'chat.capabilities.connectorView' : 'chat.capabilities.connectorConnect'), action: open },
+      button: { label: t(input.readOnlyCatalog ? 'chat.capabilities.connectorView' : 'chat.capabilities.connectorConnect'), action: open },
     }
   })
 
@@ -403,7 +406,7 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
     }))
   agentChildren.push({
     key: 'agents:manage',
-    label: t('chat.capabilities.manageAgents'),
+    label: t(input.readOnlyCatalog ? 'chat.capabilities.viewAgents' : 'chat.capabilities.manageAgents'),
     icon: { kind: 'lucide', icon: Settings2 },
     action: { type: 'settings', tab: 'agents' },
   })
@@ -446,7 +449,13 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
           key: 'add-files',
           label: t('chat.addFiles'),
           icon: { kind: 'lucide', icon: Paperclip },
-          action: { type: 'attachment' },
+          ...(input.photoPicker ? {
+            children: [
+              { key: 'photos', label: t('chat.choosePhotos'), icon: { kind: 'lucide', icon: Images }, action: { type: 'attachment', source: 'photos' } },
+              { key: 'camera', label: t('chat.takePhoto'), icon: { kind: 'lucide', icon: Camera }, action: { type: 'attachment', source: 'camera' } },
+              { key: 'files', label: t('chat.chooseFiles'), icon: { kind: 'lucide', icon: Paperclip }, action: { type: 'attachment' } },
+            ] satisfies CapabilityMenuItem[],
+          } : { action: { type: 'attachment' as const } }),
         },
       ],
     },

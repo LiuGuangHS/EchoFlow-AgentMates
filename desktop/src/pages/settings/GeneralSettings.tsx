@@ -8,12 +8,11 @@ import {
   UI_ZOOM_STEP,
   DEFAULT_CLEANUP_PERIOD_DAYS,
   MAX_CLEANUP_PERIOD_DAYS,
-  NETWORK_TIMEOUT_MAX_SECONDS,
 } from '../../stores/settingsStore'
 import { settingsApi } from '../../api/settings'
 import { useTranslation } from '../../i18n'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
-import { AgentAutomationSettings } from '@/components/settings/AgentAutomationSettings'
+import { AgentAutomationSettings, type PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { cx } from '@/lib/cx'
@@ -42,7 +41,9 @@ import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
-import { isValidHttpProxyUrl, webSearchModeItems } from '../settings/shared'
+import { NetworkTimeoutField } from './NetworkTimeoutField'
+import { useNetworkDraft } from './useNetworkDraft'
+import { webSearchModeItems } from '../settings/shared'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { RemoteBrowserSettings } from '../BrowserUseSettings'
 import { ChatAppearanceSettings } from './ChatAppearanceSettings'
@@ -52,13 +53,10 @@ import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
 
-const NETWORK_TIMEOUT_MIN_SECONDS = 30
-const NETWORK_TIMEOUT_STEP_SECONDS = 30
-
 // An OS prompt can outlive this panel and the connection that started it.
 let pendingNotificationPrompt: Promise<DesktopNotificationPermission> | undefined
 
-export function GeneralSettings() {
+export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAutomation }) {
   const workspace = getPhoneWorkspace()
   const {
     nextPromptSuggestionsEnabled,
@@ -80,8 +78,6 @@ export function GeneralSettings() {
     setDesktopNotificationsEnabled,
     webSearch,
     setWebSearch,
-    network,
-    setNetwork,
     cleanupPeriodDays,
     setCleanupPeriodDays,
     traceCapture,
@@ -102,10 +98,7 @@ export function GeneralSettings() {
   const darkTheme = useUIStore((s) => s.darkTheme)
   const t = useTranslation()
   const [webSearchDraft, setWebSearchDraft] = useState(webSearch)
-  const [networkDraft, setNetworkDraft] = useState(network)
-  const [networkTimeoutInput, setNetworkTimeoutInput] = useState(String(Math.round(network.aiRequestTimeoutMs / 1000)))
-  const [networkSaveError, setNetworkSaveError] = useState<string | null>(null)
-  const [isSavingNetwork, setIsSavingNetwork] = useState(false)
+  const network = useNetworkDraft()
   const [notificationPermission, setNotificationPermission] = useState<DesktopNotificationPermission>('default')
   const [notificationActionRunning, setNotificationActionRunning] = useState(false)
   const notificationIntent = useRef(0)
@@ -160,12 +153,6 @@ export function GeneralSettings() {
   useEffect(() => {
     if (!workspace) void ensureOpenTargets()
   }, [ensureOpenTargets, workspace])
-
-  useEffect(() => {
-    setNetworkDraft(network)
-    setNetworkTimeoutInput(String(Math.round(network.aiRequestTimeoutMs / 1000)))
-    setNetworkSaveError(null)
-  }, [network])
 
   useEffect(() => {
     setRetentionInput(String(cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS))
@@ -424,35 +411,6 @@ export function GeneralSettings() {
     }
   }
 
-  const networkProxyUrl = networkDraft.proxy.url.trim()
-  const networkProxyError =
-    networkDraft.proxy.mode === 'manual' && !networkProxyUrl
-      ? t('settings.general.networkProxyUrlRequired')
-      : networkDraft.proxy.mode === 'manual' && !isValidHttpProxyUrl(networkProxyUrl, true)
-        ? t('settings.general.networkProxyUrlInvalid')
-        : null
-  const timeoutSeconds = Math.round(networkDraft.aiRequestTimeoutMs / 1000)
-  const parsedNetworkTimeoutSeconds = (() => {
-    const trimmed = networkTimeoutInput.trim()
-    if (!/^\d+$/.test(trimmed)) return null
-    const seconds = Number(trimmed)
-    if (!Number.isFinite(seconds) || seconds < NETWORK_TIMEOUT_MIN_SECONDS || seconds > NETWORK_TIMEOUT_MAX_SECONDS) return null
-    return seconds
-  })()
-  const networkTimeoutError =
-    networkTimeoutInput.trim().length === 0
-      ? t('settings.general.networkTimeoutRequired')
-      : parsedNetworkTimeoutSeconds === null
-        ? t('settings.general.networkTimeoutRange', {
-            min: String(NETWORK_TIMEOUT_MIN_SECONDS),
-            max: String(NETWORK_TIMEOUT_MAX_SECONDS),
-          })
-        : null
-  const networkDirty =
-    networkDraft.aiRequestTimeoutMs !== network.aiRequestTimeoutMs ||
-    networkDraft.proxy.mode !== network.proxy.mode ||
-    networkDraft.proxy.url.trim() !== network.proxy.url.trim()
-
   const effectiveRetentionDays = cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
   const parsedRetentionDays = (() => {
     const trimmed = retentionInput.trim()
@@ -469,50 +427,6 @@ export function GeneralSettings() {
         : null
   const retentionDirty =
     parsedRetentionDays !== null && parsedRetentionDays !== effectiveRetentionDays
-
-  const setNetworkTimeoutSeconds = (seconds: number) => {
-    const nextSeconds = Math.min(Math.max(Math.round(seconds), NETWORK_TIMEOUT_MIN_SECONDS), NETWORK_TIMEOUT_MAX_SECONDS)
-    setNetworkTimeoutInput(String(nextSeconds))
-    setNetworkDraft((current) => ({
-      ...current,
-      aiRequestTimeoutMs: nextSeconds * 1000,
-    }))
-    setNetworkSaveError(null)
-  }
-
-  const saveNetworkSettings = async () => {
-    if (networkProxyError) {
-      setNetworkSaveError(networkProxyError)
-      return
-    }
-    if (networkTimeoutError || parsedNetworkTimeoutSeconds === null) {
-      setNetworkSaveError(networkTimeoutError ?? t('settings.general.networkTimeoutRange', {
-        min: String(NETWORK_TIMEOUT_MIN_SECONDS),
-        max: String(NETWORK_TIMEOUT_MAX_SECONDS),
-      }))
-      return
-    }
-
-    setIsSavingNetwork(true)
-    setNetworkSaveError(null)
-    try {
-      await setNetwork({
-        aiRequestTimeoutMs: parsedNetworkTimeoutSeconds * 1000,
-        proxy: {
-          mode: networkDraft.proxy.mode,
-          url: networkDraft.proxy.mode === 'manual' ? networkProxyUrl : '',
-        },
-      })
-      addToast({
-        type: 'success',
-        message: t('settings.general.networkSaved'),
-      })
-    } catch (error) {
-      setNetworkSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setIsSavingNetwork(false)
-    }
-  }
 
   /**
    * Changing the retention period deletes transcripts immediately, so the save
@@ -712,7 +626,7 @@ export function GeneralSettings() {
     </SettingsSection>
   )
 
-  const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === networkDraft.proxy.mode)
+  const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === network.proxy.mode)
   const selectedSendBehavior = CHAT_SEND_BEHAVIORS.find((option) => option.value === chatSendBehavior)
   const reportSaveError = () => addToast({ type: 'error', message: t('publicAccess.genericError') })
 
@@ -948,7 +862,7 @@ export function GeneralSettings() {
           </SettingsRow>
         )}
         {!workspace && <LeanModeSettings />}
-        <AgentAutomationSettings inline>
+        <AgentAutomationSettings inline phoneAutomation={phoneAutomation}>
           {!workspace && <SettingsRow
             title={t('settings.general.subagentConcurrencyTitle')}
             description={t('settings.general.subagentConcurrencyDescription')}
@@ -1034,24 +948,18 @@ export function GeneralSettings() {
           <SettingsBlock>
             <SegmentedControl<NetworkProxyMode>
               label={t('settings.general.networkTitle')}
-              layout="fill"
+              className="w-full [&>button]:flex-1"
               size="sm"
-              value={networkDraft.proxy.mode}
-              onChange={(mode) => {
-                setNetworkDraft((current) => ({
-                  ...current,
-                  proxy: { ...current.proxy, mode },
-                }))
-                setNetworkSaveError(null)
-              }}
-              items={NETWORK_PROXY_MODES.map(({ value, label }) => ({ value, label }))}
+              value={network.proxy.mode}
+              onChange={mode => network.changeProxy({ mode })}
+              items={NETWORK_PROXY_MODES.map(({ value, label }) => ({ value, label, disabled: network.pending }))}
             />
             {selectedProxyMode && (
               <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{selectedProxyMode.description}</p>
             )}
           </SettingsBlock>
 
-          {networkDraft.proxy.mode === 'manual' && (
+          {network.proxy.mode === 'manual' && (
             <SettingsRow
               title={t('settings.general.networkProxyUrl')}
               htmlFor="network-proxy-url"
@@ -1061,87 +969,33 @@ export function GeneralSettings() {
                 size="md"
                 containerClassName="w-full sm:w-[260px]"
                 className="font-mono text-xs"
-                value={networkDraft.proxy.url}
+                value={network.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
                 hint={t('settings.general.networkProxyUrlHint')}
-                error={networkProxyError ?? undefined}
-                onChange={(event) => {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    proxy: { ...current.proxy, url: event.target.value },
-                  }))
-                  setNetworkSaveError(null)
-                }}
+                error={network.proxyError}
+                onChange={event => network.changeProxy({ url: event.currentTarget.value })}
               />
             </SettingsRow>
           )}
 
-          <SettingsRow
-            title={t('settings.general.networkTimeout')}
-            htmlFor="network-timeout-seconds"
-            descriptionId="network-timeout-help"
-            description={networkTimeoutError
-              ? <span className="text-[var(--color-error)]">{networkTimeoutError}</span>
-              : t('settings.general.networkTimeoutHint')}
-          >
-            <Button
-              type="button"
-              size="base"
-              variant="secondary"
-              className="px-2.5 font-mono tabular-nums"
-              aria-label={t('settings.general.networkTimeoutDecrease')}
-              onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) - NETWORK_TIMEOUT_STEP_SECONDS)}
-            >
-              -30
-            </Button>
-            <NumberField
-              id="network-timeout-seconds"
-              unit={t('settings.general.networkTimeoutUnit')}
-              min={NETWORK_TIMEOUT_MIN_SECONDS}
-              max={NETWORK_TIMEOUT_MAX_SECONDS}
-              value={networkTimeoutInput}
-              invalid={!!networkTimeoutError}
-              describedBy="network-timeout-help"
-              onChange={(nextValue) => {
-                if (!/^\d*$/.test(nextValue)) return
-                setNetworkTimeoutInput(nextValue)
-                const seconds = Number(nextValue)
-                if (nextValue.length > 0 && seconds >= NETWORK_TIMEOUT_MIN_SECONDS && seconds <= NETWORK_TIMEOUT_MAX_SECONDS) {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    aiRequestTimeoutMs: seconds * 1000,
-                  }))
-                }
-                setNetworkSaveError(null)
-              }}
-            />
-            <Button
-              type="button"
-              size="base"
-              variant="secondary"
-              className="px-2.5 font-mono tabular-nums"
-              aria-label={t('settings.general.networkTimeoutIncrease')}
-              onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) + NETWORK_TIMEOUT_STEP_SECONDS)}
-            >
-              +30
-            </Button>
-          </SettingsRow>
+          <NetworkTimeoutField layout="row" timeout={network.timeout} disabled={network.pending} />
 
           <SettingsBlock className="flex items-center justify-between gap-4">
             <div className="min-w-0 text-xs leading-[1.5]">
               <p className="text-[var(--color-text-tertiary)]">{t('settings.general.networkScopeHint')}</p>
-              {networkSaveError && (
-                <p className="mt-1 text-[var(--color-error)]">{networkSaveError}</p>
+              {network.saveError && (
+                <p id={network.saveErrorId} role="alert" className="mt-1 break-words text-[var(--color-error)]">{network.saveError}</p>
               )}
             </div>
             <Button
               size="base"
               variant="secondary"
               className="shrink-0 whitespace-nowrap"
-              disabled={!networkDirty || !!networkProxyError || !!networkTimeoutError || isSavingNetwork}
-              loading={isSavingNetwork}
-              onClick={() => void saveNetworkSettings()}
+              disabled={!network.canSave}
+              aria-describedby={network.saveErrorId}
+              loading={network.saving}
+              onClick={network.save}
             >
               {t('settings.general.networkSave')}
             </Button>

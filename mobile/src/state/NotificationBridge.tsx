@@ -294,6 +294,7 @@ export function NotificationBridge() {
                 hostId: snapshot.hostId,
                 sessionId: event.sessionId,
                 requestId: event.requestId ?? '',
+                ...(event.requestInstanceId && { requestInstanceId: event.requestInstanceId }),
                 eventType: event.kind,
               },
             },

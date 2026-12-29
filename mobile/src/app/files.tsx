@@ -13,7 +13,7 @@ import { useFocusedResource } from '../core/useFocusedResource'
 import { latestCheckpoint, translateReason } from '../core/changesView'
 import { EmptyState, FloatingButton, Icon, InlineError, Loading, TextButton, useColors } from '../ui/kit'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
-import { openWorkspaceFile } from '../ui/navigation'
+import { notifyWorkspaceImported, openWorkspaceFile } from '../ui/navigation'
 import { useCheckpointFileSummaries } from '../ui/results/hooks'
 import { checkpointLists, sessionKey } from '../ui/results/resultsCache'
 import {
@@ -54,6 +54,8 @@ const sheetOptions = {
   animation: 'none',
   contentStyle: { backgroundColor: 'transparent' },
 } as const
+
+const fileActionStyle = { minWidth: 44, minHeight: 44, alignItems: 'center' } as const
 
 function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; initialTab: FilesTab }) {
   const colors = useColors()
@@ -164,6 +166,7 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
         if (!copy) return
         setImported(copy)
         tree.retry(path)
+        notifyWorkspaceImported(hostId, id, copy)
       })
     }
     return (
@@ -176,6 +179,7 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
           onPress={importFile}
           hitSlop={0}
           fontSize={15}
+          style={fileActionStyle}
         />
       </View>
     )
@@ -349,7 +353,8 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
                 {project.busy ? '正在导入…' : `已导入 ${imported}`}
               </Text>
               {imported ? (
-                <TextButton title="打开" accessibilityLabel={`打开 ${imported}`} onPress={() => openFile(imported)} />
+                <TextButton title="打开" accessibilityLabel={`打开 ${imported}`} style={fileActionStyle}
+                  hitSlop={0} onPress={() => openFile(imported)} />
               ) : null}
             </View>
           ) : null}

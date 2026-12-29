@@ -23,6 +23,9 @@ on:
       release_sha:
         required: false
         type: string
+      release_id:
+        required: false
+        type: string
       draft:
         required: false
         default: true
@@ -108,6 +111,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_SHA: ${{ inputs.release_sha }}
+          CANDIDATE_DRAFT_ID: ${{ inputs.release_id }}
           OFFICIAL_RELEASE: ${{ inputs.official_release }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
@@ -117,6 +121,7 @@ jobs:
           release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp |
             jq -er '[.[][] | select(.tag_name == env.RELEASE_TAG)] | select(length == 1) |
               .[0] | select(.draft == true and .assets == []) | .id | select(type == "number" and . > 0 and floor == .)')
+          [[ "$release_id" == "$CANDIDATE_DRAFT_ID" ]]
           printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
 
       - name: Validate release tag input
@@ -203,6 +208,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ steps.checkout.outputs.commit }}
+          OFFICIAL_RELEASE: ${{ inputs.official_release }}
+          CANDIDATE_DRAFT_ID: ${{ inputs.release_id }}
         run: |
           VERSION=$(node -p "require('./desktop/package.json').version")
           bun --no-env-file release-tools/scripts/quality-gate/package-smoke/previous.ts --freeze "$VERSION"
@@ -1734,6 +1741,7 @@ jobs:
           APP_VERSION: ${{ steps.version.outputs.value }}
           MACOS_SIGNED: ${{ needs.signing-preflight.outputs.macos_signed }}
           OFFICIAL_RELEASE: ${{ inputs.official_release }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
           RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
           PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
           COVERAGE_BASE_SHA: ${{ needs.release-verify-gate.outputs.coverage_base_sha }}
@@ -1768,6 +1776,8 @@ jobs:
           printf '%s  %s\n' "${ANDROID_DIGEST#sha256:}" "$archive" | sha256sum --check --status
           python3 -I scripts/joint-release-archive.py android "$archive" artifacts/android
           bun --no-env-file scripts/joint-release.ts --stage artifacts > "$RUNNER_TEMP/android-assets.json"
+          sha256sum artifacts/android/android-build.json artifacts/mobile-release-receipt.json \
+            artifacts/evidence/mobile-release-android.json > "$RUNNER_TEMP/android-reports.sha256"
 
       - name: Upload verified desktop draft
         shell: bash
@@ -1789,6 +1799,13 @@ jobs:
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]]
           releases="repos/${GITHUB_REPOSITORY}/releases"
           draft_filter='select(.id == $id and .tag_name == env.RELEASE_TAG and .draft == true)'
+          read_draft() {
+            gh api "$release_path" | jq -ce --argjson id "$RELEASE_ID" "$draft_filter"' | {name, body, prerelease, target_commitish}'
+          }
+          require_absent() {
+            gh api "$releases?per_page=100" --paginate --slurp |
+              jq -e 'length > 0 and all(.[]; type == "array") and all(.[][]; .tag_name != env.RELEASE_TAG)' >/dev/null
+          }
           read_assets() {
             gh api "$releases/$RELEASE_ID/assets?per_page=100" --paginate --slurp |
               jq -ce 'select(length > 0 and all(.[]; type == "array")) | [.[][] | {name, digest, state}] | sort_by(.name)'
@@ -1796,54 +1813,87 @@ jobs:
           existing='[]'
           if [[ -n "$RELEASE_ID" ]]; then
             release_path="$releases/$RELEASE_ID"
-            gh api "$release_path" | jq -e --argjson id "$RELEASE_ID" "$draft_filter" >/dev/null
+            original=$(read_draft)
             existing=$(read_assets)
             method=PATCH
           else
             [[ "$OFFICIAL_RELEASE" != true ]]
-            gh api "$releases?per_page=100" --paginate --slurp |
-              jq -e 'length > 0 and all(.[][]; .tag_name != env.RELEASE_TAG)' >/dev/null
+            require_absent
             release_path="$releases"
             method=POST
           fi
           expected=$(cat "$RUNNER_TEMP/desktop-assets.json")
-          current=$(bun --no-env-file -e '
-            import { stagingAssets } from "./desktop/scripts/verify-desktop-upgrade"
-            console.log(JSON.stringify(await stagingAssets("artifacts", process.env)))
-          ')
-          if [[ "$current" != "$expected" ]]; then
-            echo '::error::Desktop assets changed after verification.'
-            exit 1
-          fi
-          desktop_expected=$expected
-          if [[ "${JOINT_ANDROID:-false}" == true ]]; then
-            [[ "$OFFICIAL_RELEASE" == true && "$GITHUB_SHA" == "$RELEASE_SHA" ]]
-            android=$(bun --no-env-file scripts/joint-release.ts --check artifacts)
-            [[ "$android" == "$(cat "$RUNNER_TEMP/android-assets.json")" ]]
-            expected=$(jq -ce --argjson android "$android" '. + $android | sort_by(.name) | map({name, digest, state})' <<< "$desktop_expected")
-          else
-            [[ ! -e artifacts/mobile-release-receipt.json && ! -e artifacts/joint-release-receipt.json && ! -e artifacts/evidence/mobile-release-android.json ]]
-          fi
           ref="refs/tags/$RELEASE_TAG"
           tags=$(git ls-remote --tags origin "$ref" "$ref^{}")
+          target_filter=''
           if [[ -z "$tags" ]]; then
             [[ "$OFFICIAL_RELEASE" != true && -z "$REQUESTED_TAG" ]]
-            draft_filter+=' | select(.target_commitish == env.RELEASE_SHA)'
+            target_filter=' | select(.target_commitish == env.RELEASE_SHA)'
           else
             target=$(awk -v ref="$ref" '$2 == ref { commit=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : commit }' <<< "$tags")
             [[ "$target" == "$RELEASE_SHA" ]]
           fi
-          verify_reports() {
+          # The matrix files may be hard links. Verify and upload the same private copies.
+          temp=$(mktemp -d "$RUNNER_TEMP/desktop-upload.XXXXXXXX")
+          trap 'rm -rf "$temp"' EXIT
+          snapshot="$temp/artifacts"
+          mkdir "$snapshot"
+          [[ -d artifacts/evidence && ! -L artifacts/evidence ]]
+          cp -R --reflink=auto -- artifacts/{release-assets,update-metadata-standard,evidence} "$snapshot/"
+          if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+            [[ "$OFFICIAL_RELEASE" == true && "$GITHUB_SHA" == "$RELEASE_SHA" ]]
+            [[ -d artifacts/android && ! -L artifacts/android && ! -e artifacts/joint-release-receipt.json ]]
+            for file in artifacts/android/*; do [[ -f "$file" && ! -L "$file" && $(stat -c %h "$file") == 1 ]]; done
+            cp -R --reflink=auto -- artifacts/{android,mobile-release-receipt.json} "$snapshot/"
+          else
+            [[ ! -e artifacts/mobile-release-receipt.json && ! -e artifacts/joint-release-receipt.json && ! -e artifacts/evidence/mobile-release-android.json ]]
+          fi
+          find "$snapshot" -type f -exec chmod a-w {} +
+          current=$(bun --no-env-file -e '
+            import { stagingAssets } from "./desktop/scripts/verify-desktop-upgrade"
+            console.log(JSON.stringify(await stagingAssets(process.argv[1], process.env)))
+          ' "$snapshot")
+          if [[ "$current" != "$expected" ]]; then
+            echo '::error::Desktop assets changed after verification.'
+            exit 1
+          fi
+          verify_reports() (
+            cd "$1"
             local reports=(artifacts/evidence/upgrade-*.json artifacts/evidence/previous.json artifacts/evidence/comparison.json)
             for report in "${reports[@]}"; do [[ -f "$report" && ! -L "$report" ]]; done
             sha256sum "${reports[@]}" | diff -u "$RUNNER_TEMP/desktop-reports.sha256" -
+            if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+              local mobile=(artifacts/android/android-build.json artifacts/mobile-release-receipt.json artifacts/evidence/mobile-release-android.json)
+              for report in "${mobile[@]}"; do [[ -f "$report" && ! -L "$report" ]]; done
+              sha256sum "${mobile[@]}" | diff -u "$RUNNER_TEMP/android-reports.sha256" -
+            fi
+          )
+          verify_previous() {
+            if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+              gh api "$releases/latest" | bun --no-env-file scripts/joint-release.ts --previous "$snapshot"
+            fi
           }
-          verify_reports
+          verify_reports "$temp"
+          desktop_expected=$expected
+          if [[ "${JOINT_ANDROID:-false}" == true ]]; then
+            android=$(bun --no-env-file scripts/joint-release.ts --check "$snapshot")
+            [[ "$android" == "$(cat "$RUNNER_TEMP/android-assets.json")" ]]
+            expected=$(jq -ce --argjson android "$android" '. + $android | sort_by(.name) | map({name, digest, state})' <<< "$desktop_expected")
+          fi
           verified_metadata() {
-            jq -ce --argjson id "$RELEASE_ID" "$draft_filter"' |
+            jq -ce --argjson id "$RELEASE_ID" "$draft_filter$target_filter"' |
               select(.name == env.RELEASE_NAME and .body == env.RELEASE_BODY and .prerelease == false) | {name, body, prerelease}'
           }
           if [[ "$existing" == '[]' ]]; then
+            verify_previous
+            if [[ -n "$RELEASE_ID" ]]; then
+              current_draft=$(read_draft)
+              current_assets=$(read_assets)
+              [[ "$current_draft" == "$original" && "$current_assets" == '[]' ]]
+            else
+              require_absent
+            fi
+            verify_reports .
             staged=$(gh api --method "$method" "$release_path" \
               -f "tag_name=${RELEASE_TAG}" -f "target_commitish=${RELEASE_SHA}" \
               -f "name=${RELEASE_NAME}" -f "body=${RELEASE_BODY}" -F draft=true -F prerelease=false)
@@ -1851,6 +1901,9 @@ jobs:
               RELEASE_ID=$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' <<< "$staged")
             fi
             verified_metadata <<< "$staged" >/dev/null
+            gh api "$releases/$RELEASE_ID" | verified_metadata >/dev/null
+            current_assets=$(read_assets)
+            [[ "$current_assets" == '[]' ]]
             while IFS= read -r asset_name; do
               directory=release-assets
               case "$asset_name" in
@@ -1858,7 +1911,7 @@ jobs:
                 *.apk|mobile-release-android.json) directory=android ;;
               esac
               gh api --method POST \
-                -H 'Content-Type: application/octet-stream' --input "artifacts/$directory/$asset_name" \
+                -H 'Content-Type: application/octet-stream' --input "$snapshot/$directory/$asset_name" \
                 "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${asset_name}" >/dev/null
             done < <(jq -r '.[].name' <<< "$expected")
           elif [[ "$OFFICIAL_RELEASE" != true || "$GITHUB_RUN_ATTEMPT" -le 1 || "$existing" != "$expected" ||
@@ -1866,23 +1919,28 @@ jobs:
             echo '::error::Review existing draft assets. Only an exact official retry can recover a receipt.'
             exit 1
           fi
+          verify_previous
+          metadata=$(gh api "$releases/$RELEASE_ID" | verified_metadata)
           actual=$(read_assets)
           if [[ "$actual" != "$expected" ]]; then
             echo '::error::Draft assets do not match the local release files and SHA-256 digests.'
             exit 1
           fi
-          metadata=$(gh api "$releases/$RELEASE_ID" | verified_metadata)
           if [ "$OFFICIAL_RELEASE" = 'true' ]; then
-            verify_reports
+            verify_reports .
             jq -n --arg tag "$RELEASE_TAG" --arg release_sha "$RELEASE_SHA" --arg workflow_sha "$GITHUB_SHA" \
               --argjson release_id "$RELEASE_ID" --argjson run_id "$GITHUB_RUN_ID" --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
               --argjson assets "$desktop_expected" --argjson metadata "$metadata" \
-              '{tag: $tag, release_sha: $release_sha, workflow_sha: $workflow_sha,
+              --slurpfile comparison "$snapshot/evidence/comparison.json" \
+              '{schema_version: 1, comparison: $comparison[0], tag: $tag, release_sha: $release_sha, workflow_sha: $workflow_sha,
                 release_id: $release_id, run_id: $run_id, run_attempt: $run_attempt, assets: $assets, metadata: $metadata}' \
-              > artifacts/desktop-release-receipt.json
+              > "$snapshot/desktop-release-receipt.json"
             if [[ "${JOINT_ANDROID:-false}" == true ]]; then
-              bun --no-env-file scripts/joint-release.ts --seal artifacts > /dev/null
+              bun --no-env-file scripts/joint-release.ts --seal "$snapshot" > /dev/null
+              verify_reports .
+              cp -- "$snapshot/joint-release-receipt.json" artifacts/
             fi
+            cp -- "$snapshot/desktop-release-receipt.json" artifacts/
           fi
 
       - name: Upload official draft checksum receipt

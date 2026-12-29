@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { NewTaskModal } from './NewTaskModal'
 import { TaskEditorHost } from './TaskEditorHost'
+import { ScheduledTasks } from '@/pages/ScheduledTasks'
+import { useUIStore } from '@/stores/uiStore'
 import { tasksApi } from '@/api/tasks'
 import { api, ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
@@ -33,6 +35,9 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+  useUIStore.setState(useUIStore.getInitialState(), true)
   invalidateRecentProjectsCache()
   useAdapterStore.setState(useAdapterStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
@@ -423,6 +428,157 @@ describe('scheduled tasks in the Android workspace', () => {
     fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Review' } })
     fireEvent.change(screen.getByLabelText(translate('en', 'scheduledChat.prompt')), { target: { value: 'Review notes' } })
   }
+
+  it('opens the same localized phone editor from both 44px page actions and returns focus', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    useSettingsStore.setState({ locale: 'zh' })
+    useTaskStore.setState({ fetchTasks: vi.fn(async () => {}), tasks: [], loaded: true })
+    await act(async () => { render(<ScheduledTasks />) })
+    const triggers = screen.getAllByRole('button', { name: translate('zh', 'tasks.newTask') })
+    expect(triggers).toHaveLength(2)
+    for (const trigger of triggers) {
+      expect(trigger).toHaveClass('min-h-11')
+      trigger.focus()
+      fireEvent.click(trigger)
+      const dialog = screen.getByRole('dialog', { name: translate('zh', 'newTask.title') })
+      const close = within(dialog).getByRole('button', { name: translate('zh', 'common.close') })
+      expect(dialog).toHaveAttribute('aria-modal', 'true')
+      expect(dialog).toHaveClass('[&>div:first-child_button]:min-h-11', '[&>div:first-child_button]:min-w-11')
+      for (const key of ['common.cancel', 'newTask.create'] as const) {
+        expect(within(dialog).getByRole('button', { name: translate('zh', key) })).toHaveClass('min-h-11')
+      }
+      fireEvent.click(close)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(trigger).toHaveFocus()
+    }
+  })
+
+  it('fits the phone schedule fields and weekday targets across all frequency changes', () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    render(<NewTaskModal open onClose={vi.fn()} />)
+    const dialog = screen.getByRole('dialog')
+    const frequency = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Frequency' })
+    for (const option of frequency.options) {
+      fireEvent.change(frequency, { target: { value: option.value } })
+      for (const control of dialog.querySelectorAll('input, select')) {
+        expect(control).toHaveClass('h-11')
+      }
+    }
+    fireEvent.change(frequency, { target: { value: 'specificDays' } })
+    const days = screen.getByRole('group', { name: 'Specific days of week' })
+    const buttons = within(days).getAllByRole('button')
+    expect(buttons).toHaveLength(7)
+    for (const button of buttons) expect(button).toHaveClass('size-11')
+    fireEvent.click(buttons[1]!)
+    expect(buttons[1]).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(buttons[0]!)
+    fireEvent.click(buttons[1]!)
+    expect(buttons[1]).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('keeps a focused phone field and the actions reachable when the keyboard pans and shrinks', () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const viewport = Object.assign(new EventTarget(), { width: 360, height: 800, offsetTop: 0, scale: 1 })
+    vi.stubGlobal('visualViewport', viewport)
+    setup()
+    const view = render(<NewTaskModal open onClose={vi.fn()} />)
+    const panel = screen.getByRole('dialog')
+    const zone = screen.getByLabelText(translate('en', 'scheduledChat.zone'))
+    const body = zone.closest<HTMLElement>('.overflow-y-auto')!
+    const create = screen.getByRole('button', { name: 'Create task' })
+    const footer = create.closest('footer')!
+    expect(body).toHaveClass('overscroll-contain')
+    expect(body).toContainElement(footer)
+    expect(footer.style.position).toBe('sticky')
+    zone.focus()
+    vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 110, 360, 154))
+    vi.spyOn(zone, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 275, 328, 44))
+    Object.assign(viewport, { offsetTop: 32, height: 360 })
+    viewport.dispatchEvent(new Event('resize'))
+    expect(panel.style.bottom).toBe('calc(100% - 392px)')
+    expect(body.scrollTop).toBeGreaterThanOrEqual(55)
+    expect(zone).toHaveFocus()
+    Object.assign(viewport, { offsetTop: 48, height: 208 })
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(panel.style.bottom).toBe('calc(100% - 256px)')
+    expect(footer.style.position).toBe('static')
+    expect(body).toContainElement(create)
+    expect(zone).toHaveFocus()
+    view.unmount()
+    viewport.offsetTop = 0
+    viewport.dispatchEvent(new Event('resize'))
+    expect(panel.style.bottom).toBe('calc(100% - 256px)')
+  })
+
+  it('keeps a failed phone edit reachable with its draft and retry actions', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const { updateTask } = setup()
+    updateTask.mockRejectedValueOnce(new Error('Edit conflict'))
+    const task = {
+      id: '1234abcd', revision: 3, enabled: true, createdAt: 1, name: 'Review',
+      prompt: 'Review notes', cron: '0 9 * * *', execution: { kind: 'new-session' as const },
+    }
+    useTaskStore.setState({ tasks: [task], editorTaskId: task.id, fetchTasks: vi.fn(async () => {}) })
+    await act(async () => { render(<TaskEditorHost />) })
+    expect(screen.getByRole('dialog', { name: 'Edit scheduled task' })).toBeVisible()
+    const save = screen.getByRole('button', { name: 'Save changes' })
+    expect(save).toHaveClass('min-h-11')
+    expect(screen.getByRole('button', { name: 'Pause' })).toHaveClass('min-h-11')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Updated review' } })
+    fireEvent.click(save)
+    expect(await screen.findByRole('alert')).toHaveFocus()
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Updated review')
+    expect(save).toBeEnabled()
+    fireEvent.click(save)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(updateTask).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the phone editor accessible while retrying an unavailable task', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    const fetchTasks = vi.fn(async () => {})
+    useTaskStore.setState({ editorTaskId: 'gone', tasks: [], loaded: true, fetchTasks, error: 'Offline' })
+    await act(async () => { render(<TaskEditorHost />) })
+    const dialog = screen.getByRole('dialog', { name: 'Edit scheduled task' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry' }))
+    expect(fetchTasks).toHaveBeenCalledTimes(2)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    expect(dialog).not.toBeInTheDocument()
+  })
+
+  it('keeps Tab inside the narrow paired editor and Escape inside its model sheet', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(max-width: 767px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }))
+    setup(false)
+    const close = vi.fn()
+    await act(async () => { render(<NewTaskModal open onClose={close} />) })
+    const dialog = screen.getByRole('dialog', { name: 'New scheduled task' })
+    const first = within(dialog).getByRole('button', { name: 'Close' })
+    const last = within(dialog).getByRole('button', { name: 'Cancel' })
+    first.focus()
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true })
+    expect(last).toHaveFocus()
+    fireEvent.keyDown(last, { key: 'Tab' })
+    expect(first).toHaveFocus()
+    const notify = screen.getByRole('checkbox', { name: /Push notification/ })
+    await act(async () => { fireEvent.click(notify) })
+    expect(screen.getByRole('combobox', { name: 'Notifications' })).toHaveClass('h-11')
+    for (const control of screen.getAllByRole('checkbox')) expect(control.closest('label')).toHaveClass('min-h-11')
+    const picker = screen.getByRole('button', { name: /saved-model/i })
+    picker.focus()
+    await act(async () => { fireEvent.click(picker) })
+    expect(screen.getAllByRole('dialog')).toHaveLength(2)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(close).not.toHaveBeenCalled()
+    expect(picker).toHaveFocus()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(close).toHaveBeenCalledOnce()
+  })
 
   it('creates a phone task with the visible saved model and an existing private project', async () => {
     const { createTask, fetchConfig, get } = setup()

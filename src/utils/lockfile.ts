@@ -12,7 +12,7 @@
 import type { CheckOptions, LockOptions, UnlockOptions } from 'proper-lockfile'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import { lstatSync, mkdir, mkdirSync, rmdirSync, utimesSync, type BigIntStats } from 'node:fs'
+import { lstatSync, mkdirSync, rmdirSync, utimesSync, type BigIntStats } from 'node:fs'
 import { rename, rm, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -54,26 +54,67 @@ export type LockLease = {
 
 const currentLease = new AsyncLocalStorage<LockLease>()
 
+// proper-lockfile 4.1.2 clamps every contender's stale threshold to at least 2s.
+const MIN_LOCK_STALE_MS = 2_000
+
 /** A suspended writer can outlive its lock. Bind publication, renewal and
  * cleanup to the acquired directory, including proper-lockfile's exit hook. */
 export function lockDirectoryGuard(lockfilePath: string) {
   let owner: BigIntStats | undefined
-  function inspect() {
+  let candidate: BigIntStats | undefined
+
+  function readDirectory() {
     const dir = lstatSync(lockfilePath, { bigint: true })
     if (!dir.isDirectory()) throw new Error('Invalid lock directory')
-    if (owner && (dir.dev !== owner.dev || dir.ino !== owner.ino || dir.birthtimeNs !== owner.birthtimeNs)) {
+    return dir
+  }
+
+  function create() {
+    // Record the directory before yielding to a callback or the mtime probe.
+    const started = Date.now()
+    mkdirSync(lockfilePath)
+    const dir = readDirectory()
+    // A process suspension between the two syscalls can still outlive a lease.
+    if (Date.now() - started >= MIN_LOCK_STALE_MS) {
+      throw Object.assign(new Error('Lock ownership could not be confirmed after creation'), { code: 'ECOMPROMISED' })
+    }
+    owner = dir
+  }
+
+  function verify(expected: BigIntStats | undefined) {
+    const dir = readDirectory()
+    if (!expected || dir.dev !== expected.dev || dir.ino !== expected.ino || dir.birthtimeNs !== expected.birthtimeNs) {
       throw Object.assign(new Error('Lock directory was replaced'), { code: 'ENOENT' })
     }
     return dir
   }
-  function remove() {
-    inspect()
-    rmdirSync(lockfilePath)
+
+  function inspect() {
+    return verify(owner)
   }
+
+  function stat() {
+    if (owner) return inspect()
+    // EEXIST: proper-lockfile uses this observation to decide on stale removal.
+    candidate = readDirectory()
+    return candidate
+  }
+
+  function remove() {
+    const current = verify(owner ?? candidate)
+    if (!owner && current.mtimeNs !== candidate?.mtimeNs) {
+      throw Object.assign(new Error('Lock was renewed during takeover'), { code: 'ELOCKED' })
+    }
+    rmdirSync(lockfilePath)
+    owner = undefined
+    candidate = undefined
+  }
+
   function touch(_path: string, atime: Date, mtime: Date) {
     inspect()
     utimesSync(lockfilePath, atime, mtime)
   }
+
   function guarded<T>(action: () => T, done: (error: unknown, result?: T) => void) {
     let result: T
     try { result = action() } catch (error) { done(error); return }
@@ -81,10 +122,11 @@ export function lockDirectoryGuard(lockfilePath: string) {
   }
   return {
     inspect,
-    claim() { owner = inspect() },
+    claim() { inspect() },
     fs: {
-      mkdir, mkdirSync, statSync: inspect, rmdirSync: remove, utimesSync: touch,
-      stat(_path: string, done: (error: unknown, result?: BigIntStats) => void) { guarded(inspect, done) },
+      mkdirSync: create, statSync: stat, rmdirSync: remove, utimesSync: touch,
+      mkdir(_path: string, done: (error: unknown) => void) { guarded(create, done) },
+      stat(_path: string, done: (error: unknown, result?: BigIntStats) => void) { guarded(stat, done) },
       rmdir(_path: string, done: (error: unknown) => void) { guarded(remove, done) },
       utimes(file: string, atime: Date, mtime: Date, done: (error: unknown) => void) {
         guarded(() => touch(file, atime, mtime), done)

@@ -687,6 +687,27 @@ $cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $
     expect(recoveryHelper).toContain('SUBST alias did not fail closed')
   })
 
+  function installTargetResolution(installer: string) {
+    const recovery = installer.match(/!macro AgentMatesRunLegacyRecovery\b[\s\S]*?!macroend/)![0]
+    return recovery.match(/Push "\$INSTDIR"\s+\$\{IfNot\} \$\{Silent\}\s+Call AgentMatesFinalInstallDir\s+\$\{EndIf\}\s+Pop \$9/)?.[0] ?? ''
+  }
+
+  test('a registered install changing directories checks the actual /D or assisted target before recovery', () => {
+    const installer = readFileSync('desktop/build/installer.nsh', 'utf8')
+    const recovery = installer.match(/!macro AgentMatesRunLegacyRecovery\b[\s\S]*?!macroend/)![0]
+    const target = installTargetResolution(installer)
+    expect(target).not.toBe('')
+    expect(recovery.indexOf(target)).toBeLessThan(recovery.indexOf('${If} $agentMatesPerUserInstallLocation == ""'))
+    expect(recovery).toMatch(/Call AgentMatesCanSkipLegacyRecovery\s+Pop \$R0\s+\$\{If\} \$R0 == "1"\s+\$\{AndIf\} \$agentMatesPerUserInstallLocation == \$9/)
+    expect(recovery).toMatch(/UAC_AsUser_Call Function AgentMatesRecoverLegacy \$\{UAC_SYNCREGISTERS\}[\s\S]*?\$\{If\} \$0 != "0"[\s\S]*?SetErrorLevel 20\s+Quit/)
+    const helper = installer.match(/Function AgentMatesRecoverLegacy\b[\s\S]*?FunctionEnd/)![0]
+    expect(helper).not.toContain('Call AgentMatesFinalInstallDir')
+    expect(helper).toMatch(/Call AgentMatesUninstallerParent\s+Pop \$4[\s\S]*?Call AgentMatesUninstallerParent\s+Pop \$5[\s\S]*?Call AgentMatesCheckInstallTarget\s+\$\{If\} \$0 != "0"\s+Return[\s\S]*?InitPluginsDir[\s\S]*?-CandidateInstallDir "\$9"/)
+    const guard = installer.match(/Function AgentMatesCheckInstallTarget\b[\s\S]*?FunctionEnd/)![0]
+    expect(guard).toMatch(/\$9 != ""[\s\S]*?\$9 == \$4\s+\$\{OrIf\} \$9 == \$5\s+Return/)
+    expect(guard).toMatch(/Push "\$9"\s+Push ""\s+Call AgentMatesIsAbsentOrEmptyDirectory\s+Pop \$R0\s+\$\{If\} \$R0 == "1"\s+Return[\s\S]*?StrCpy \$0 "20"/)
+  })
+
   function freshInstallBranch(installer: string) {
     const recovery = installer.match(/!macro AgentMatesRunLegacyRecovery\b[\s\S]*?!macroend/)![0]
     return recovery.match(/\$\{AndIf\} \$agentMatesPerMachineUninstallString == ""([\s\S]*?)\$\{Else\}/)![1]!
@@ -697,21 +718,26 @@ $cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $
     const fresh = freshInstallBranch(installer)
     // Silent /D uses the exact path. The elevated directory page runs before
     // electron-builder can append its product subdirectory in instFilesPre.
-    expect(fresh).toMatch(/Push "\$INSTDIR"\s+\$\{IfNot\} \$\{Silent\}\s+Call AgentMatesFinalInstallDir\s+\$\{EndIf\}\s+Push ""\s+Call AgentMatesIsAbsentOrEmptyDirectory/)
-    expect(fresh).toMatch(/Pop \$R0\s+\$\{If\} \$R0 != "1"[\s\S]*SetErrorLevel 20\s+Quit\s+\$\{EndIf\}\s+StrCpy \$agentMatesRecoveryDone "1"/)
+    expect(installTargetResolution(installer)).not.toBe('')
+    expect(fresh).toMatch(/StrCpy \$4 ""\s+StrCpy \$5 ""\s+Call AgentMatesCheckInstallTarget\s+\$\{If\} \$0 != "0"[\s\S]*SetErrorLevel 20\s+Quit\s+\$\{EndIf\}\s+StrCpy \$agentMatesRecoveryDone "1"/)
     expect(installer).toMatch(/!macro customCheckAppRunning\b[\s\S]*?!ifndef BUILD_UNINSTALLER\s+!insertmacro AgentMatesRunLegacyRecovery/)
     expect(installer).toMatch(/Function AgentMatesRecoveryBeforeInstall\s+\$\{If\} \$\{UAC_IsInnerInstance\}\s+!insertmacro AgentMatesRunLegacyRecovery/)
     expect(installer).toMatch(/\$\{If\} \$\{UAC_IsInnerInstance\}\s+\$\{AndIf\} \$\{Silent\}\s+!insertmacro AgentMatesRunLegacyRecovery/)
   })
 
-  test.skipIf(process.platform !== 'win32')('native fresh install refuses occupied paths and junctions without touching their contents', () => {
+  test.skipIf(process.platform !== 'win32')('native fresh install and registered upgrades reject occupied new targets and junctions', () => {
     const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
       process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
       'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
     )
     const installer = readFileSync('desktop/build/installer.nsh', 'utf8')
-    const functions = ['AgentMatesFinalInstallDir', 'AgentMatesIsAbsentOrEmptyDirectory']
+    const functions = ['AgentMatesFinalInstallDir', 'AgentMatesIsAbsentOrEmptyDirectory', 'AgentMatesCheckInstallTarget', 'AgentMatesUninstallerParent']
       .map(name => installer.match(new RegExp(`Function ${name}\\r?\\n[\\s\\S]*?FunctionEnd`))![0])
+    // Keep the production fallback and early returns. Supply only synthetic
+    // registration data and stop before the real recovery program is extracted.
+    const registered = installer.match(/Function AgentMatesRecoverLegacy\b[\s\S]*?(?=  InitPluginsDir)/)![0]
+      .replace(/ReadRegStr (\$\w+) (HKCU|HKLM) "[^"]+" (\w+)/g, 'ReadEnvStr $1 PROBE_$2_$3')
+    expect(registered).not.toContain('ReadRegStr')
     const root = mkdtempSync(path.join(tmpdir(), 'nsis-fresh-'))
     try {
       const executable = path.join(root, 'probe.exe')
@@ -728,8 +754,18 @@ OutFile "${executable}"
 !define APP_FILENAME "${product}"
 Var agentMatesRecoveryDone
 ${functions.join('\n')}
+${registered}
+  StrCpy $0 "0"
+FunctionEnd
 Section
   ReadEnvStr $INSTDIR PROBE_TARGET
+  ${installTargetResolution(installer)}
+  ReadEnvStr $R0 PROBE_REGISTERED
+  StrCmp $R0 "1" 0 fresh
+    Call AgentMatesRecoverLegacy
+    SetErrorLevel $0
+    Quit
+  fresh:
   ${freshInstallBranch(installer)}
   StrCmp $agentMatesRecoveryDone "1" +2
     SetErrorLevel 99
@@ -740,14 +776,35 @@ SectionEnd
       const occupied = path.join(root, product + ' 资料')
       const empty = path.join(root, 'empty')
       const junction = path.join(root, 'junction')
+      const previous = path.join(root, 'old installation')
+      const moved = path.join(root, 'user documents')
       mkdirSync(occupied)
       mkdirSync(empty)
+      mkdirSync(previous)
+      mkdirSync(moved)
+      writeFileSync(path.join(previous, 'old.exe'), 'previous version')
+      writeFileSync(path.join(moved, 'keep.txt'), 'keep me')
       writeFileSync(path.join(occupied, 'keep.txt'), 'original')
       symlinkSync(empty, junction, 'junction')
       for (const [target, status] of [[occupied, 20], [junction, 20], [empty, 0], [path.join(root, 'new'), 0]] as const) {
         const run = spawnSync(executable, ['/S'], { env: { ...env, PROBE_TARGET: target }, timeout: 10_000, windowsHide: true })
         expect(run.status, target).toBe(status)
       }
+      for (const registration of [
+        { PROBE_HKCU_InstallLocation: previous },
+        { PROBE_HKLM_InstallLocation: previous },
+        { PROBE_HKCU_UninstallString: `"${path.join(previous, 'Uninstall.exe')}" /S` },
+      ]) {
+        for (const [target, status] of [[previous, 0], [moved, 20], [junction, 20], [empty, 0], [path.join(root, 'new'), 0]] as const) {
+          const run = spawnSync(executable, ['/S'], {
+            env: { ...env, ...registration, PROBE_REGISTERED: '1', PROBE_TARGET: target },
+            timeout: 10_000, windowsHide: true,
+          })
+          expect(run.status, target).toBe(status)
+        }
+      }
+      expect(readFileSync(path.join(previous, 'old.exe'), 'utf8')).toBe('previous version')
+      expect(readFileSync(path.join(moved, 'keep.txt'), 'utf8')).toBe('keep me')
       expect(readFileSync(path.join(occupied, 'keep.txt'), 'utf8')).toBe('original')
       expect(existsSync(path.join(root, 'new'))).toBe(false)
     } finally {

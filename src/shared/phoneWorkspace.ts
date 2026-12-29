@@ -7,6 +7,8 @@ export type PhoneWorkspaceTarget =
   | { type: 'scheduled' }
   | { type: 'new'; workDir?: string }
 export type PhoneDraft = { composer: string; attachments?: string }
+export type PhoneImage = { name: string; data: string }
+export type PhoneImageSource = 'camera' | 'photos'
 export type PhonePreferences = Record<string, string>
 
 // The WebView has a single origin. Mirror only desktop UI preferences and keep
@@ -39,6 +41,9 @@ export type WorkspaceRequest =
   | { type: 'preference'; key: string; value: string | null }
   | { type: 'files'; sessionId: string }
   | { type: 'file'; sessionId: string; path: string }
+  | { type: 'pickImages'; id: number; source: PhoneImageSource }
+  // The existing socket id identifies the session. Expo owns the viewer and all controls.
+  | { type: 'browser'; id: number; target?: { runId: string; tabId: string } }
   | { type: 'navigate'; page: PhonePage }
   | { type: 'external'; url: string }
   | { type: 'backEnabled'; enabled: boolean }
@@ -49,13 +54,14 @@ export type WorkspaceRequest =
 
 export type WorkspaceEvent =
   | {
-    type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; voice?: boolean
+    type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; voice?: boolean; browserViewer?: boolean; photoPicker?: boolean
     composer?: string; attachments?: string; drafts?: Record<string, PhoneDraft>; activeDraft?: string
     sessionDrafts?: Record<string, PhoneDraft>; preferences?: PhonePreferences
   }
   | { type: 'back' }
   | { type: 'settings'; tab: PhoneSettingsTab }
   | { type: 'target'; target: PhoneWorkspaceTarget }
+  | { type: 'workspaceImported'; sessionId: string; path: string }
   | { type: 'response'; id: number; status: number; body?: unknown }
   | { type: 'open' | 'closed'; id: number }
   | { type: 'message'; id: number; data: string }
@@ -130,7 +136,7 @@ export function isPhoneWorkspaceRoute(method: string, path: string, local = true
     if (provider) return idPattern.test(provider[1]!)
   }
   if (method !== 'GET') return false
-  if (/^\/api\/scheduled-tasks\/(?:[a-f0-9]{8}\/runs|runs\/[a-f0-9]{24})$/.test(path)) return true
+  if (/^\/api\/scheduled-tasks\/(?:[a-f0-9]{8}\/runs|runs\/(?:[a-f0-9]{12}){1,2})$/.test(path)) return true
   const team = /^\/api\/teams\/session\/([^/]+)\/(?:plan|workbench)$/.exec(path)
   if (team) return idPattern.test(team[1]!)
   const member = /^\/api\/teams\/([^/]+)\/members\/([^/]+)\/transcript$/.exec(path)

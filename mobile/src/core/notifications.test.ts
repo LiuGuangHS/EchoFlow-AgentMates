@@ -62,6 +62,19 @@ test('local and FCM content data retain the same routing and exact action', () =
     })
   }
 })
+test('an SDK instance binds a tap even when the OS reuses its notification identifier', () => {
+  const handled = new Set<string>()
+  const opened: NotificationTarget[] = []
+  for (const requestInstanceId of ['a', 'a', 'b', null, '', 9]) {
+    routeNotificationResponse({
+      actionIdentifier: 'allow',
+      notification: { request: { identifier: 'same', content: { data: { ...planPayload, requestInstanceId } } } },
+    }, { ready: true, hostIds: new Set(['known-host']), handled, open: target => { opened.push(target) } })
+  }
+  expect(opened.filter(target => target.action).map(target => target.requestInstanceId)).toEqual(['a', 'b'])
+  expect(opened.every(target => target.sessionId === 'plan-session')).toBe(true)
+})
+
 test('raw payload fallback cannot override explicit data or mix routing fields', () => {
   for (const data of [
     { ...planPayload, hostId: 'removed-host' },

@@ -1,5 +1,4 @@
 import { isWindowsPathLike, normalizePathKey } from '../../../src/shared/projectPath'
-import { phoneId } from './localRuntime'
 import type { CreateSessionInput } from './types'
 
 export type RecentProject = {
@@ -65,9 +64,9 @@ export function projectKey(path: string) {
   return dir.length > 2 && isWindowsPathLike(dir) ? normalizePathKey(dir) : dir
 }
 
-/** 本机的项目名随稿保存，配对电脑的草稿按项目隔离。 */
+/** 只折叠草稿的比较键，提交时仍用用户选择的原路径。 */
 export function newTaskDraftKey(hostId: string, path = '') {
-  const directory = hostId === phoneId ? '' : projectKey(path.trim())
+  const directory = projectKey(path.trim())
   return directory ? `${hostId}:new:${directory}` : `${hostId}:new`
 }
 

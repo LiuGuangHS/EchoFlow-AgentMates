@@ -467,7 +467,7 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
     }
     const selection = { selectedId: id, detailError: null, activeFilePath: null, installError: null }
     // Reopen a token-bearing installation only after inspecting its current files.
-    const reusable = cached?.installState === 'installable' ||
+    const reusable = (cached?.installState === 'installable' && (!card || card.installState === cached.installState)) ||
       (refresh === false && cached?.installState === 'not-installable')
     if (!refresh && reusable && cached.id === id && (!selectedOwner || marketOwnerOf(cached) === selectedOwner) &&
         (!card || sameMarketRelease(card, cached))) {
@@ -483,9 +483,15 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
     const seq = get().detailRequestId + 1
     // Only the open detail has a known owner; a refresh of anything else is unpinned.
     const owner = get().selectedId === id ? get().selectedOwner : null
-    const isCurrent = () =>
-      seq === get().detailRequestId && get().selectedId === id && get().selectedOwner === owner
-    set({ detailRequestId: seq, isDetailLoading: get().detail?.id !== id, detailError: null })
+    // Installation changes replace the affected detail without changing the
+    // selection id used by the confirmation dialog and the operation receipt.
+    const original = get().detail
+    const isCurrent = () => {
+      const state = get()
+      return seq === state.detailRequestId && state.selectedId === id && state.selectedOwner === owner &&
+        state.detail === original
+    }
+    set({ detailRequestId: seq, isDetailLoading: original?.id !== id, detailError: null })
     try {
       const detail = await readMarketDetail(id, owner)
       if (!isCurrent()) return

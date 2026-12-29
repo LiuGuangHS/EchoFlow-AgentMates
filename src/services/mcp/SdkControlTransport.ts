@@ -40,12 +40,12 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
 
 /**
- * Callback function to send an MCP message and get the response
+ * A notification may receive only a control acknowledgement.
  */
 export type SendMcpMessageCallback = (
   serverName: string,
   message: JSONRPCMessage,
-) => Promise<JSONRPCMessage>
+) => Promise<JSONRPCMessage | undefined>
 
 /**
  * CLI-side transport for SDK MCP servers.
@@ -76,12 +76,11 @@ export class SdkControlClientTransport implements Transport {
       throw new Error('Transport is closed')
     }
 
-    // Send the message and wait for the response
     const response = await this.sendMcpMessage(this.serverName, message)
-
-    // Pass the response back to the MCP client
-    if (this.onmessage) {
-      this.onmessage(response)
+    if (response !== undefined) {
+      this.onmessage?.(response)
+    } else if ('id' in message) {
+      throw new Error('Missing MCP response')
     }
   }
 

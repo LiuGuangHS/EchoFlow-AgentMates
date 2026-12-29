@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
-import { ArrowUpRight, X } from 'lucide-react'
+import { X } from 'lucide-react'
 import { subscribeConnection } from '@/api/connectionLifetime'
 import type { RunsPageInfo } from '@/api/tasks'
 import { useTaskStore } from '../../stores/taskStore'
-import { useChatStore } from '../../stores/chatStore'
-import { useTabStore } from '../../stores/tabStore'
+import { TaskRunSessionButton } from '@/components/tasks/ScheduledTaskCard'
+import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { useTranslation } from '../../i18n'
 import { parseRunOutput } from '../../lib/parseRunOutput'
 import type { TaskRun } from '../../types/task'
@@ -30,7 +30,7 @@ function RunOutput({ run }: { run: TaskRun }) {
         className="mt-2.5"
         title={t('common.error')}
         detail={
-          <span className="block max-h-40 overflow-y-auto whitespace-pre-wrap break-words">{run.error}</span>
+          <span className="block max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{run.error}</span>
         }
       />
     )
@@ -41,7 +41,7 @@ function RunOutput({ run }: { run: TaskRun }) {
   if (!text) {
     return (
       <Card radius="lg" surface="lowest" padding="none" className="mt-2.5 px-4 py-3 text-xs text-[var(--color-text-tertiary)]">
-        {run.sessionId ? t('tasks.outputHintSession') : t('tasks.noOutputText')}
+        {run.sessionId?.trim() ? t('tasks.outputHintSession') : t('tasks.noOutputText')}
       </Card>
     )
   }
@@ -54,23 +54,28 @@ function RunOutput({ run }: { run: TaskRun }) {
       <MarkdownRenderer
         content={text}
         variant="compact"
-        className="break-words"
+        className="min-w-0 [overflow-wrap:anywhere]"
       />
     </Card>
   )
 }
 
 type Props = {
+  id?: string
   taskId: string
   onClose: () => void
   refreshKey?: number
 }
 
-// A newer summary owns the row. Only fill missing body fields that it still advertises.
+// A poll can omit an already resolved session. Only reuse the body fields
+// the latest summary still advertises, and never combine two different rows.
 function withRunDetail(summary: TaskRun, detail?: TaskRun): TaskRun {
-  if (!detail || summary.output !== undefined || summary.error !== undefined) return summary
+  if (!detail || detail.id !== summary.id || detail.taskId !== summary.taskId) return summary
+  const sessionId = summary.sessionId?.trim() ? summary.sessionId : detail.sessionId
+  if (summary.output !== undefined || summary.error !== undefined) return { ...summary, sessionId }
   return {
     ...summary,
+    sessionId,
     output: summary.hasOutput === false ? undefined : detail.output,
     error: summary.hasError === false ? undefined : detail.error,
   }
@@ -82,11 +87,11 @@ export function TaskRunsPanel(props: Props) {
   return <RunHistory key={`${connection}:${props.taskId}`} {...props} />
 }
 
-function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
+function RunHistory({ id, taskId, onClose, refreshKey = 0 }: Props) {
   const t = useTranslation()
   const { fetchTaskRuns, fetchTaskRunDetail } = useTaskStore()
-  const connectToSession = useChatStore((s) => s.connectToSession)
-  const openTab = useTabStore((s) => s.openTab)
+  const phone = useTaskTouchLayout()
+  const outputId = useId()
   const [runs, setRuns] = useState<TaskRun[]>([])
   const [listStatus, setListStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [nextPage, setNextPage] = useState<{ cursor?: string; error?: boolean }>({})
@@ -104,11 +109,6 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
   const selectedRunId = useRef<string | null>(null)
   const mounted = useRef(true)
   const detailAbortController = useRef<AbortController | null>(null)
-
-  const openSession = (sessionId: string, taskName?: string) => {
-    openTab(sessionId, taskName || 'Task Run')
-    connectToSession(sessionId)
-  }
 
   const cancelDetailRequest = useCallback(() => {
     detailAbortController.current?.abort()
@@ -201,7 +201,8 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
       }
       setRuns((current) => current.map((item) => {
         if (item.id !== run.id || item.taskId !== taskId) return item
-        return item === run ? detail : withRunDetail(item, detail)
+        if (item !== run) return withRunDetail(item, detail)
+        return { ...item, ...detail, sessionId: item.sessionId?.trim() ? item.sessionId : detail.sessionId }
       }))
       setDetailState(null)
     } catch {
@@ -233,7 +234,7 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
     selectedRunId.current = run.id
     setDetailState(null)
     setExpandedId(run.id)
-    if (!run.output && !run.error && (run.hasOutput || run.hasError)) {
+    if (!run.output && !run.error) {
       void loadDetail(run)
     }
   }
@@ -284,25 +285,25 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
   return (
     // A drawer under its row, not a card inside it: the border-top continues
     // the list's own separator and the fill is the next surface layer down.
-    <div className="border-t border-[var(--color-border)] bg-[var(--color-surface-sidebar)]">
+    <section id={id} aria-label={t('tasks.logsTitle')} className="min-w-0 border-t border-[var(--color-border)] bg-[var(--color-surface-sidebar)]">
       {/* Header */}
       <div className="flex items-center justify-between px-4 pb-1 pt-2.5">
         <span className="text-[13px] font-semibold text-[var(--color-text-secondary)]">{t('tasks.logsTitle')}</span>
         <IconButton
           icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}
           label={t('tasks.close')}
-          size="xs"
+          size={phone ? '2xl' : 'xs'}
           tone="muted"
           onClick={onClose}
         />
       </div>
 
       {/* Content */}
-      <div ref={list} className="max-h-64 overflow-y-auto px-4 pb-3">
+      <div ref={list} className="max-h-[min(16rem,60dvh)] overflow-y-auto px-4 pb-3">
         {listStatus === 'error' && (
           <ErrorState
             size="sm"
-            className="@max-xl:[&>button]:min-h-11"
+            className={phone ? '[&>button]:min-h-11' : '@max-xl:[&>button]:min-h-11'}
             title={runs.length ? t('tasks.logsRefreshFailed') : t('tasks.logsLoadFailed')}
             onRetry={() => {
               if (listRequest.current) return
@@ -323,6 +324,7 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
           <div className="divide-y divide-[var(--color-border)]">
             {runs.map((run) => {
               const isExpanded = expandedId === run.id
+              const legacySummary = !run.sessionId?.trim() && run.hasOutput === undefined && run.hasError === undefined
               return (
                 <div key={run.id} className="py-2">
                   <div className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -340,26 +342,16 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
                       </span>
                     )}
 
-                    <div className="ml-auto flex flex-wrap items-center justify-end gap-1 @max-xl:[&>button]:min-h-11">
-                      {/* Open session — only after run completes (session is empty while running) */}
-                      {run.sessionId && run.status !== 'running' && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          icon={<ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />}
-                          iconPosition="end"
-                          onClick={() => openSession(run.sessionId!, run.taskName)}
-                        >
-                          {t('tasks.openSession')}
-                        </Button>
-                      )}
+                    <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1 @max-xl:[&>button]:min-h-11">
+                      <TaskRunSessionButton run={run} />
 
-                      {/* Summary toggle */}
-                      {(run.output || run.error || run.hasOutput || run.hasError) && (
+                      {(isExpanded || legacySummary || run.output || run.error || run.hasOutput || run.hasError) && (
                         <Button
                           variant="ghost"
                           size="sm"
+                          className={phone ? 'min-h-11 min-w-11' : undefined}
                           aria-expanded={isExpanded}
+                          aria-controls={isExpanded ? outputId : undefined}
                           onClick={() => { void toggleOutput(run) }}
                         >
                           {isExpanded ? t('tasks.hideOutput') : t('tasks.viewOutput')}
@@ -369,23 +361,25 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
                   </div>
 
                   {/* Expanded output */}
-                  {isExpanded && (run.output || run.error) ? (
-                    <RunOutput run={run} />
-                  ) : isExpanded && detailState?.runId === run.id && detailState.status === 'loading' ? (
-                    <Card radius="lg" surface="lowest" padding="none" className="mt-2.5 px-4 py-3">
-                      <LoadingState variant="inline" size="sm" label={t('common.loading')} />
-                    </Card>
-                  ) : isExpanded && detailState?.runId === run.id && detailState.status === 'error' ? (
-                    <ErrorState
-                      size="sm"
-                      className="mt-2.5"
-                      title={t('common.error')}
-                      onRetry={() => { void loadDetail(run) }}
-                      retryLabel={t('common.retry')}
-                    />
-                  ) : isExpanded ? (
-                    <RunOutput run={run} />
-                  ) : null}
+                  {isExpanded && (
+                    <div id={outputId}>
+                      {run.output || run.error || detailState?.runId !== run.id ? (
+                        <RunOutput run={run} />
+                      ) : detailState.status === 'loading' ? (
+                        <Card radius="lg" surface="lowest" padding="none" className="mt-2.5 px-4 py-3">
+                          <LoadingState variant="inline" size="sm" label={t('common.loading')} />
+                        </Card>
+                      ) : (
+                        <ErrorState
+                          size="sm"
+                          className={phone ? 'mt-2.5 [&>button]:min-h-11' : 'mt-2.5'}
+                          title={t('common.error')}
+                          onRetry={() => { void loadDetail(run) }}
+                          retryLabel={t('common.retry')}
+                        />
+                      )}
+                    </div>
+                  )}
                 </div>
               )
             })}
@@ -402,7 +396,7 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
               block={!nextPage.error}
               variant={nextPage.error ? 'danger-outline' : 'ghost'}
               size="sm"
-              className="@max-xl:min-h-11"
+              className={phone ? 'min-h-11' : '@max-xl:min-h-11'}
               aria-describedby={nextPage.error ? pageErrorId : undefined}
               disabled={pending === 'head'}
               loading={pending === 'more'}
@@ -413,6 +407,6 @@ function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
           </div>
         )}
       </div>
-    </div>
+    </section>
   )
 }

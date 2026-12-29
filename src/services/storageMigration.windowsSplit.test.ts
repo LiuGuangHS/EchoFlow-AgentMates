@@ -4,6 +4,8 @@ import fs from 'node:fs/promises'
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
 import { original, seedWindowsSplitProfile, session, transcript } from '../../scripts/quality-gate/package-smoke/windowsSplit'
+import { captureSourceFingerprint, serializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
+import { LEGACY_FINGERPRINT_PREFIXES } from '../shared/brandCompatibility'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
@@ -57,6 +59,62 @@ test('recognizes the nested product index using a private WAL snapshot', async (
 const child = join('projects', 'example', session, 'subagents', 'agent-1.jsonl')
 const late = join('projects', 'example', session, 'subagents', 'agent-late.jsonl')
 const history = (local: string) => join(local, 'migration-history', 'windows-split-v1')
+
+async function indexTranscript(directory: string, file: string, indexedBytes: number, legacy = false) {
+  const fingerprint = await captureSourceFingerprint({ path: file, indexedBytes, parserVersion: 1 })
+  const encoded = serializeSourceFingerprint(fingerprint)
+  const db = new Database(join(directory, 'db', 'index-v1.sqlite'))
+  try {
+    db.run(`UPDATE source_files SET size_bytes = ?, mtime_ms = ?, prefix_hash = ?, indexed_bytes = ?
+      WHERE path = ?`, [
+      fingerprint.size, fingerprint.mtimeMs,
+      legacy ? encoded.replace(/^.*:v2:/, LEGACY_FINGERPRINT_PREFIXES.source) : encoded,
+      indexedBytes, file,
+    ])
+  } finally { db.close() }
+}
+
+test('a matching byte count cannot override a changed indexed transcript fingerprint', async () => {
+  const f = await fixture()
+  const source = join(f.shared, transcript)
+  const run = () => migrateStartupStorage({ ...f, hooks })
+  const providers = await fs.readFile(join(f.local, 'providers.json'))
+  const rewritten = original.replace('offline', 'altered')
+  expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(original))
+  // A size-only sibling cannot override a known mismatch.
+  await indexTranscript(f.old, source, Buffer.byteLength(original), true)
+  await fs.writeFile(source, rewritten)
+  await expect(run()).rejects.toThrow(/changed.*fingerprint/i)
+  expect(await fs.readFile(source, 'utf8')).toBe(rewritten)
+  expect(await fs.readFile(join(f.local, 'providers.json'))).toEqual(providers)
+  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  expect(await fs.exists(join(f.root, 'projects/example/memory'))).toBe(false)
+  expect(await fs.exists(join(history(f.local), 'pending.json'))).toBe(false)
+  expect(await fs.exists(join(history(f.local), 'accepted.json'))).toBe(false)
+
+  // Either historical namespace can supply a matching fingerprint on retry.
+  await indexTranscript(f.sibling, source, Buffer.byteLength(rewritten))
+  expect((await run()).state).toBe('ready')
+  expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(rewritten)
+  expect(await fs.readFile(join(history(f.local), 'sources', transcript), 'utf8')).toBe(rewritten)
+  expect(JSON.parse(await fs.readFile(join(history(f.local), 'accepted.json'), 'utf8')).version).toBe(2)
+})
+
+test('split import checks the indexed boundary even when the first and last windows match', async () => {
+  const f = await fixture()
+  const source = join(f.shared, transcript)
+  const padding = ' '.repeat(64 * 1024)
+  const indexed = padding + original
+  const contents = indexed + padding
+  await fs.writeFile(source, contents)
+  await indexTranscript(f.sibling, source, Buffer.byteLength(indexed))
+  await fs.writeFile(source, contents.replace('offline', 'altered'))
+  await expect(migrateStartupStorage({ ...f, hooks })).rejects.toThrow(/changed.*fingerprint/i)
+  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  await fs.writeFile(source, contents)
+  expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
+  expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(contents)
+})
 
 test('split admission requires a bounded read snapshot, never a shared profile move', async () => {
   const fixtureData = await fixture()

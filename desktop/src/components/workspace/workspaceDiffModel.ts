@@ -1,3 +1,5 @@
+import { parseReviewHunkHeader } from '@/lib/workspace/reviewHunks'
+
 export type WorkspaceDiffSide = 'old' | 'new'
 
 export type WorkspaceDiffRowKind = 'metadata' | 'hunk' | 'context' | 'deletion' | 'addition'
@@ -32,10 +34,8 @@ export interface WorkspaceDiffSelection {
   quote: string
 }
 
-const hunkHeaderPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
-
 function pathFromHeader(line: string, prefix: '--- ' | '+++ '): string | null {
-  const path = line.slice(prefix.length).split('\t', 1)[0] ?? ''
+  const path = line.slice(prefix.length).replace(/\r$/, '').split('\t', 1)[0] ?? ''
   if (path === '/dev/null') return null
   if (path.startsWith('a/') || path.startsWith('b/')) return path.slice(2)
   return path
@@ -87,7 +87,7 @@ export function parseWorkspaceDiff(value: string): WorkspaceDiffFile[] {
   }
 
   for (const line of value.split('\n')) {
-    const fileHeader = /^diff --git a\/(.+) b\/(.+)$/.exec(line)
+    const fileHeader = /^diff --git a\/(.+) b\/(.+)\r?$/.exec(line)
     if (fileHeader) {
       startFile(fileHeader[1], fileHeader[2])
       continue
@@ -107,12 +107,12 @@ export function parseWorkspaceDiff(value: string): WorkspaceDiffFile[] {
       continue
     }
 
-    const hunkHeader = hunkHeaderPattern.exec(line)
+    const hunkHeader = parseReviewHunkHeader(line)
     if (hunkHeader) {
       hunkId = `${currentFile.id}-hunk-${hunkIndex}`
       hunkIndex += 1
-      oldLine = Number(hunkHeader[1])
-      newLine = Number(hunkHeader[3])
+      oldLine = hunkHeader.oldStart
+      newLine = hunkHeader.newStart
       addRow('hunk', line)
       continue
     }

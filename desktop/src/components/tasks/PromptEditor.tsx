@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/Badge'
 import { SelectField, type SelectOption } from '@/components/ui/SelectField'
 
 type Props = {
+  touch: boolean
   value: string
   onChange: (value: string) => void
   label: string
@@ -29,6 +30,7 @@ type Props = {
 }
 
 export function PromptEditor({
+  touch,
   value,
   onChange,
   label,
@@ -73,7 +75,7 @@ export function PromptEditor({
           WebView drops entirely — the toolbar then floated with no seam. */}
       <div className="flex flex-col gap-2 rounded-b-[var(--radius-xl)] border-t border-[var(--color-border)] bg-[var(--color-surface-sidebar)] px-3 py-2.5">
         {/* Row 1: Permission + Model selectors */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
           {!phoneProjects && <Badge
             tone={bypass ? 'danger' : 'neutral'}
             wrap
@@ -83,6 +85,7 @@ export function PromptEditor({
             {permissionLabel()}
           </Badge>}
           <ModelSelector
+            fluid={touch}
             runtimeSelection={modelId ? { providerId: providerId ?? null, modelId } : undefined}
             onRuntimeSelectionChange={(selection) => {
               onProviderIdChange(selection.providerId)
@@ -93,9 +96,9 @@ export function PromptEditor({
 
         {/* Row 2: Folder picker */}
         {phoneProjects ? (
-          <SelectField label={t('mobile.workspace.localProject')} options={phoneProjects} value={folderPath} onChange={onFolderPathChange} />
+          <SelectField size={touch ? 'xl' : 'lg'} label={t('mobile.workspace.localProject')} options={phoneProjects} value={folderPath} onChange={onFolderPathChange} />
         ) : (
-          <div className="flex items-center justify-between">
+          <div className="flex min-w-0 items-center justify-between [&>div]:min-w-0">
             <DirectoryPicker value={folderPath} onChange={onFolderPathChange} />
           </div>
         )}

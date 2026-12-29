@@ -7,9 +7,7 @@ import {
 } from '../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { getClaudeConfigHomeDir, isEnvDefinedFalsy, isEnvTruthy } from '../utils/envUtils.js'
-import { findCanonicalGitRoot } from '../utils/git.js'
 import { resolveManagedStoragePath } from '../utils/managedStoragePath.js'
-import { sanitizePath } from '../utils/path.js'
 import {
   getInitialSettings,
   getSettingsForSource,
@@ -187,16 +185,16 @@ export function hasAutoMemPathOverride(): boolean {
   return getAutoMemPathOverride() !== undefined
 }
 
-// Older desktop launchers pin their computed default in the Cowork variable.
-// Only reinterpret that exact host-generated path. Keep the SDK override signal
-// for prompt injection and the normal permission flow.
+// The desktop host always supplies a legacy absolute-path slug. Its cached
+// Git root can predate a worktree replacement, so recalculate from CALLER_DIR.
+// Custom paths and SDK calls still take precedence over local settings.
 function desktopProjectForOverride(override: string): string | undefined {
   const entry = process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT
   const cwd = process.env.CALLER_DIR
-  if (!cwd || (entry !== 'claude-desktop' && entry !== 'claude-desktop-team-worker')) return
-  const legacy = join(
-    getClaudeConfigHomeDir(), 'projects', sanitizePath(findCanonicalGitRoot(cwd) ?? cwd), AUTO_MEM_DIRNAME,
-  )
+  if (!cwd || !isAbsolute(cwd) || (entry !== 'claude-desktop' && entry !== 'claude-desktop-team-worker')) return
+  const slug = basename(dirname(override))
+  if (!/^(?:-|[a-z]--)[a-z0-9-]*$/i.test(slug)) return
+  const legacy = join(getClaudeConfigHomeDir(), 'projects', slug, AUTO_MEM_DIRNAME)
   return override === legacy.normalize('NFC') + sep ? cwd : undefined
 }
 

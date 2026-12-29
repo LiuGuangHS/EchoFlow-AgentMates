@@ -47,7 +47,7 @@ function BrowserScreen({ client, tab, hold, replay, endedLive, onReplay, onRefre
   endedLive: boolean
   onReplay(replay: boolean): void
   onRefresh(): void
-  onStop(): void
+  onStop?(): void
 }) {
   const colors = useColors()
   const [view, setView] = useState(initialBrowserView)
@@ -204,7 +204,7 @@ function BrowserScreen({ client, tab, hold, replay, endedLive, onReplay, onRefre
                   onPress={() => void viewer.current?.control('cancel', current.revision)}
                 />
               ) : null}
-              {view.canControl ? <Button variant="danger" title="停止整个任务…" onPress={onStop} /> : null}
+              {view.canControl && onStop ? <Button variant="danger" title="停止整个任务…" onPress={onStop} /> : null}
             </>
           ) : (
             <View style={{ gap: 8 }}>
@@ -240,8 +240,8 @@ export function BrowserSheet({ client, tabs, ready, syncEpoch, initialKey, onClo
   ready: boolean
   syncEpoch?: number
   onClose(): void
-  onStop(): void
-  onSync(): void
+  onStop?(): void
+  onSync?(): void
 }) {
   const colors = useColors()
   const [focused, setFocused] = useState(false)
@@ -267,7 +267,8 @@ export function BrowserSheet({ client, tabs, ready, syncEpoch, initialKey, onClo
   }, []))
   const current = selected?.client === client ? selected : undefined
   const tab = current && tabs?.find(item => browserKey(item) === current.key)
-  if (selected && !tab) setSelected(undefined)
+  // A lost session socket drops the picture. Keep the same viewer's hold until the next snapshot.
+  if (selected && (!current || (ready && !tab))) setSelected(undefined)
   const replay = !!current?.replay || tab?.state === 'closed'
   return (
     <Sheet
@@ -290,7 +291,7 @@ export function BrowserSheet({ client, tabs, ready, syncEpoch, initialKey, onClo
       ) : !tabs ? (
         <View style={{ gap: 8 }}>
           <Callout>当前电脑尚未提供浏览器活动。请同步会话或更新电脑端。</Callout>
-          <Button title="同步会话" variant="secondary" onPress={onSync} />
+          {onSync ? <Button title="同步会话" variant="secondary" onPress={onSync} /> : null}
         </View>
       ) : !tabs.length ? (
         <Callout>在电脑上启用浏览器操作后，可在消息中让助手打开网页。标签页和回放会显示在这里。</Callout>

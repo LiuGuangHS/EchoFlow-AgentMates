@@ -51,6 +51,7 @@ import {
   checkStsCallerIdentity,
   clearAwsIniCache,
   isValidAwsStsOutput,
+  loadStsClient,
 } from './aws.js'
 import { AwsAuthStatusManager } from './awsAuthStatusManager.js'
 import { clearBetasCaches } from './betas.js'
@@ -1046,9 +1047,9 @@ export function prefetchGcpCredentialsIfSafe(): void {
  * This allows us to start the potentially slow AWS commands early for trusted workspaces
  * while maintaining security for untrusted ones.
  *
- * Returns void to prevent misuse - use refreshAndGetAwsCredentials() to actually retrieve credentials.
+ * Use refreshAndGetAwsCredentials() to actually retrieve credentials.
  */
-export function prefetchAwsCredentialsAndBedRockInfoIfSafe(): void {
+export async function prefetchAwsCredentialsAndBedRockInfoIfSafe(): Promise<void> {
   if (isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)) return
   // Check if either AWS command is configured
   const awsAuthRefresh = getConfiguredAwsAuthRefresh()
@@ -1071,9 +1072,17 @@ export function prefetchAwsCredentialsAndBedRockInfoIfSafe(): void {
     }
   }
 
-  // Safe to prefetch - either not from project settings or trust already established
-  if (!process.env.AWS_BEARER_TOKEN_BEDROCK) void refreshAndGetAwsCredentials()
-  getModelStrings()
+  try {
+    if (!process.env.AWS_BEARER_TOKEN_BEDROCK) {
+      // A missing optional SDK says nothing about the user's credentials.
+      // Do not launch a configured sign-in command just to warm the cache.
+      await loadStsClient()
+      await refreshAndGetAwsCredentials()
+    }
+    getModelStrings()
+  } catch (error) {
+    logForDebugging(`Skipping Bedrock prefetch: ${errorMessage(error)}`)
+  }
 }
 
 /** @private Use {@link getAnthropicApiKey} or {@link getAnthropicApiKeyWithSource} */
@@ -1541,7 +1550,7 @@ export function captureOAuthRequest(opts?: {
   const { accessToken, refreshToken } = tokens
   const desktopGrant = opts?.allowDesktopRotation && desktopGrantId(accessToken)
   const remoteSource = !refreshToken && remoteOAuthSource(accessToken)
-  const remoteHeaders = remoteSource && customAuthHeaders()
+  const originalHeaders = customAuthHeaders()
   const injectedUuid = process.env.CLAUDE_CODE_ACCOUNT_UUID ?? ''
   const account = refreshToken ? getGlobalConfig().oauthAccount : undefined
   const sender = account && { ...account }
@@ -1557,6 +1566,7 @@ export function captureOAuthRequest(opts?: {
   // Rebuilding a socket doesn't reject the bearer. Accept a peer rotation
   // only when the original login can still be identified.
   function isCurrentLogin() {
+    if (!mcpProxy && originalHeaders !== customAuthHeaders()) return false
     const current = getClaudeAIOAuthTokens()
     if (!current) return false
     if (desktopGrant) {
@@ -1567,7 +1577,6 @@ export function captureOAuthRequest(opts?: {
     if (remoteSource) {
       return !current.refreshToken && current.accessToken === accessToken &&
         remoteOAuthSource(accessToken) === remoteSource &&
-        customAuthHeaders() === remoteHeaders &&
         (process.env.CLAUDE_CODE_ACCOUNT_UUID ?? '') === injectedUuid &&
         isClaudeAISubscriber()
     }

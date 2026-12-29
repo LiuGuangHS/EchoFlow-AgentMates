@@ -133,6 +133,24 @@ describe('CodeSurface', () => {
     expect(screen.getByTestId('workspace-code').textContent).not.toContain('const line23 = 23')
   })
 
+  it('keeps the preview toggle reachable outside wide lines and submits the final expanded line', () => {
+    const onAddLineComment = vi.fn()
+    renderSurface({ value: `${'x'.repeat(500)}\n${makeFile(previewLineLimit)}`, onAddLineComment })
+    const scroller = screen.getByTestId('workspace-code').closest('[data-workspace-scroll-surface]')
+    const toggle = screen.getByRole('button', { name: 'Show all loaded lines' })
+    expect(scroller).not.toContainElement(toggle)
+    toggle.focus()
+    fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: 'Collapse preview' })).toHaveFocus()
+    const last = screen.getByRole('button', { name: 'Comment line 21' })
+    fireEvent.click(last)
+    const editor = screen.getByRole('textbox', { name: 'Review comment' })
+    fireEvent.change(editor, { target: { value: 'last line' } })
+    fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
+    expect(onAddLineComment).toHaveBeenCalledWith(21, 21, 'last line', 'const line20 = 20')
+    expect(last).toHaveFocus()
+  })
+
   it('leaves the expand control off a preview that fits', () => {
     renderSurface({ value: makeFile(previewLineLimit) })
 
@@ -303,6 +321,43 @@ describe('CodeSurface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add comment' }))
 
     expect(onAddLineComment).toHaveBeenCalledWith(2, 2, 'rename this', 'const b = 2')
+  })
+
+  it('keeps a reverse Shift draft through composition and restores gutter focus after submit', () => {
+    const onAddLineComment = vi.fn()
+    renderSurface({ onAddLineComment })
+    const anchor = screen.getByRole('button', { name: 'Comment line 3' })
+    fireEvent.click(anchor)
+    const editor = screen.getByRole('textbox')
+    fireEvent.change(editor, { target: { value: '  修改  ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comment line 1' }), { shiftKey: true })
+    fireEvent.compositionStart(editor)
+    fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true })
+    fireEvent.keyDown(editor, { key: 'Escape', isComposing: true })
+    fireEvent.compositionEnd(editor)
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(onAddLineComment).not.toHaveBeenCalled()
+    expect(editor).toHaveValue('  修改  ')
+    fireEvent.keyDown(editor, { key: 'Enter', metaKey: true })
+    expect(onAddLineComment).toHaveBeenCalledWith(1, 3, '修改', 'const a = 1\nconst b = 2\nconst c = 3')
+    expect(anchor).toHaveFocus()
+  })
+
+  it('clears the code draft on Escape or Cancel and returns to the original line', () => {
+    const onAddLineComment = vi.fn()
+    renderSurface({ onAddLineComment })
+    const anchor = screen.getByRole('button', { name: 'Comment line 2' })
+    fireEvent.click(anchor)
+    const editor = screen.getByRole('textbox')
+    fireEvent.change(editor, { target: { value: 'discard' } })
+    fireEvent.keyDown(editor, { key: 'Escape' })
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(anchor).toHaveFocus()
+    fireEvent.click(anchor)
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(anchor).toHaveFocus()
+    expect(onAddLineComment).not.toHaveBeenCalled()
   })
 
   it('renders shiki tokens with their colour and weight, never a synthetic italic', async () => {

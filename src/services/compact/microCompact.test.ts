@@ -6,9 +6,13 @@ import {
   createSandboxedTestEnvironment,
   removeTestSandbox,
 } from '../../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { runWithAgentContext } from '../../utils/agentContext.js'
 import { createAssistantMessage, createUserMessage } from '../../utils/messages.js'
 import { TOOL_RESULT_CLEARED_MESSAGE } from '../../utils/toolResultStorage.js'
-import { compactWarningStore } from './compactWarningState.js'
+import { createAgentId } from '../../utils/uuid.js'
+import { compactWarningStore, suppressCompactWarning } from './compactWarningState.js'
 import { microcompactMessages } from './microCompact.js'
 import * as timeBased from './timeBasedMCConfig.js'
 
@@ -46,6 +50,41 @@ test('the cached MC flag alone cannot activate a missing implementation', () => 
   }
 }, 15_000)
 
+test('auxiliary queries cannot release the foreground compact warning', async () => {
+  const previous = compactWarningStore.getState()
+  try {
+    suppressCompactWarning()
+    for (const source of ['agent:custom', 'session_memory', 'prompt_suggestion', 'side_question'] as const) {
+      await microcompactMessages([], undefined, source)
+      expect(compactWarningStore.getState(), source).toBe(true)
+    }
+  } finally {
+    compactWarningStore.setState(() => previous)
+  }
+})
+
+test('only foreground REPL and SDK turns release suppression, even when agents inherit the source', async () => {
+  const previous = compactWarningStore.getState()
+  const child = createToolUseContext(getDefaultAppState())
+  child.agentId = createAgentId()
+  try {
+    for (const source of ['repl_main_thread', 'repl_main_thread:outputStyle:Learning', 'sdk'] as const) {
+      suppressCompactWarning()
+      await runWithAgentContext(
+        { agentType: 'subagent', agentId: 'background', subagentName: 'main-session' },
+        () => microcompactMessages([], undefined, source),
+      )
+      expect(compactWarningStore.getState(), source).toBe(true)
+      await microcompactMessages([], child, source)
+      expect(compactWarningStore.getState(), source).toBe(true)
+      await microcompactMessages([], undefined, source)
+      expect(compactWarningStore.getState(), source).toBe(false)
+    }
+  } finally {
+    compactWarningStore.setState(() => previous)
+  }
+})
+
 test('time-based compaction clears only older eligible results on the main thread', async () => {
   using config = spyOn(timeBased, 'getTimeBasedMCConfig').mockReturnValue({
     enabled: true,
@@ -71,6 +110,12 @@ test('time-based compaction clears only older eligible results on the main threa
   const source = 'repl_main_thread:outputStyle:custom'
   const suppressed = compactWarningStore.getState()
   try {
+    const background = await runWithAgentContext(
+      { agentType: 'subagent', agentId: 'background', subagentName: 'main-session' },
+      () => microcompactMessages(messages, undefined, source),
+    )
+    expect(background.messages).toBe(messages)
+    expect(compactWarningStore.getState()).toBe(suppressed)
     const analysis = await microcompactMessages(messages)
     const agent = await microcompactMessages(messages, undefined, 'agent:custom')
     expect(analysis.messages).toBe(messages)

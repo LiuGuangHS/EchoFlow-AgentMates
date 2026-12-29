@@ -158,7 +158,9 @@ Every skill available on this machine, grouped by source, with the prose and sou
 
 ## Memory
 
-View and edit the Markdown memory files Claude keeps per project. Pick a project on the left, a file in the middle, then edit or preview the rendered output. The files live in `<data-root>/projects/<project>/memory/` and are loaded by the CLI at runtime. See [Environment Variables](../cli/env.md#local-runtime-and-privacy) for the data root location.
+Pick a project on the left, then a Markdown memory file in the middle to edit or preview it. The default directory is `<data-root>/projects/<memory-id>/memory/`. Linked worktrees of one Git repository share memory by default. See [Environment Variables](../cli/env.md#local-runtime-and-privacy) for the data root location.
+
+After an upgrade or a move to another disk, older notes may appear separately. Select a directory and check that its files belong to this project. To keep using that directory, open the interactive CLI from the project's launch directory, run `/memory recover`, confirm the path and restart. To restore the previous selection, confirm `/memory reset` and restart. Both folders keep their files.
 
 `/memory` in any session jumps straight here. For how memory is written and recalled, see [Memory system](../internals/memory.md).
 

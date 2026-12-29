@@ -401,22 +401,38 @@ describe('background task cleanup boundaries', () => {
     },
   )
 
+  function mockRewindHistory(duringRead?: () => Promise<void>) {
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionMessagesSignature').mockResolvedValue('original-history')
+    spyOn(sessionService, 'getSessionFileHistorySnapshots').mockResolvedValue([])
+    spyOn(sessionService, 'getSessionMessagesWithEvidence').mockImplementation(async () => {
+      await duringRead?.()
+      return {
+        messages: [{ id: 'A', type: 'user', content: 'Original', timestamp: '2026-01-01T00:00:00Z' }],
+        transcriptEvidenceComplete: true,
+      }
+    })
+  }
+
   it('refuses a stale rewind without interrupting a replacement turn or cancelling its approval', async () => {
     const s = setup()
     const stop = spyOn(conversationService, 'stopSessionAndWait').mockResolvedValue()
     const cancel = spyOn(computerUseApprovalService, 'cancelSession').mockImplementation(() => {})
     const trim = spyOn(sessionService, 'trimSessionMessagesFrom')
-    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
-    spyOn(sessionService, 'getSessionMessages').mockImplementation(async () => {
+    mockRewindHistory(async () => {
       handleWebSocket.message(s.ws, JSON.stringify({ type: 'user_message', content: 'Replacement B' }))
       await flushMicrotasks()
+      // New input is refused under the rewind lock. Already accepted work
+      // can still surface with a pending approval while history is loading.
+      __markActiveTurnForTests(s.sessionId)
       s.computerPermissions.mockReturnValue([{
         requestId: 'approval-B', reason: 'Check', apps: [], requestedFlags: {}, screenshotFiltering: 'none',
       }])
-      return [{ id: 'A', type: 'user', content: 'Original', timestamp: '2026-01-01T00:00:00Z' }]
     })
     await expect(executeSessionRewind(s.sessionId, { targetUserMessageId: 'A' }, 'conversation'))
       .rejects.toMatchObject({ statusCode: 409 })
+    expect(s.ws.sent).toContainEqual(expect.objectContaining({ type: 'error', code: 'USER_TURN_FAILED', retryable: true }))
+    expect(conversationService.sendMessage).not.toHaveBeenCalled()
     expect(getSessionTurnState(s.sessionId)).toBe('blocked')
     expect(stop).not.toHaveBeenCalled()
     expect(trim).not.toHaveBeenCalled()
@@ -459,10 +475,7 @@ describe('background task cleanup boundaries', () => {
     const { sessionId, ws } = setup()
     spyOn(plans, 'findTeamPlanForSession').mockResolvedValue(null)
     spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValue([])
-    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
-    spyOn(sessionService, 'getSessionMessages').mockResolvedValue([
-      { id: 'A', type: 'user', content: 'Original', timestamp: '2026-01-01T00:00:00Z' },
-    ])
+    mockRewindHistory()
     const stop = spyOn(conversationService, 'stopSessionAndWait').mockRejectedValue(new Error('reached drain'))
     handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Original' }))
     await flushMicrotasks()
@@ -483,10 +496,7 @@ describe('background task cleanup boundaries', () => {
 
   it('refuses a concurrent rewind and returns a retryable refusal for input during drain, releasing on failure', async () => {
     const { sessionId, ws } = setup()
-    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
-    spyOn(sessionService, 'getSessionMessages').mockResolvedValue([
-      { id: 'A', type: 'user', content: 'Original', timestamp: '2026-01-01T00:00:00Z' },
-    ])
+    mockRewindHistory()
     const rewind = () => executeSessionRewind(sessionId, { targetUserMessageId: 'A' }, 'conversation')
     const send = () => handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'New input' }))
     const stop = spyOn(conversationService, 'stopSessionAndWait').mockRejectedValue(new Error('duplicate stop'))

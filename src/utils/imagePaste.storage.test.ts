@@ -101,6 +101,7 @@ const nativeFixture = `
 import assert from 'node:assert/strict'
 import { mock, spyOn } from 'bun:test'
 import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { IMAGE_MAX_HEIGHT, IMAGE_MAX_WIDTH } from './src/constants/apiLimits.ts'
 import * as bundled from './src/utils/bundledMode.ts'
@@ -111,6 +112,7 @@ bindStorageRoot(binding)
 const temporary = join(binding.internalDir, 'tmp')
 const root = process.env.TMPDIR
 const project = join(root, 'project')
+const executable = join(root, 'install', 'bin', 'agentmates-sidecar')
 const modules = join(root, 'install', 'node_modules')
 const plugin = join(modules, 'image-processor-napi')
 const projectPlugin = join(project, 'node_modules', 'image-processor-napi')
@@ -121,8 +123,9 @@ writeFileSync(join(plugin, 'index.js'), 'const clipboard = {}; exports.getNative
 symlinkSync(dirname(require.resolve('sharp/package.json')), join(modules, 'sharp'), 'junction')
 const installed = require(plugin)
 const clipboard = installed.getNativeModule()
-// Load the same CommonJS entry as the packaged fallback before simulating macOS.
-const sharp = require('sharp')
+// Load the bundled fallback's CJS entry on the host before simulating Darwin.
+// An ESM import initializes a separate sharp binary loader.
+const sharp = createRequire(executable)('sharp')
 const png = await sharp({ create: { width: 2, height: 1, channels: 3, background: '#369' } }).png().toBuffer()
 const native = { png, width: 2, height: 1, originalWidth: 4, originalHeight: 2 }
 const commands = []
@@ -140,7 +143,7 @@ mock.module('execa', () => ({ ...actualExeca, execa: async command => {
 const { getImageFromClipboard, hasImageInClipboard } = await import('./src/utils/imagePaste.ts')
 spyOn(bundled, 'isInBundledMode').mockReturnValue(true)
 Object.defineProperty(process, 'platform', { value: 'darwin' })
-process.execPath = join(root, 'install', 'bin', 'agentmates-sidecar')
+process.execPath = executable
 process.chdir(project)
 
 clipboard.hasClipboardImage = () => true

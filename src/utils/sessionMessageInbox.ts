@@ -13,6 +13,7 @@ export const sessionMessageInputSchema = z.strictObject({
 })
 
 type Receipt = { message_id: string; status: 'queued' | 'consumed'; duplicate: boolean }
+type DeliveryResult = Receipt | { message_id: string; status: 'unknown'; duplicate?: never }
 const consumers = new Map<string, () => void>()
 const scheduledMessages = new Map<string, ScheduledTaskMetadata>()
 
@@ -67,16 +68,18 @@ export function createSessionMessageInbox(
   const messages = new Map<string, { sender: string; text: string; status: Receipt['status']; uuid: string }>()
   return {
     restore,
-    accept(raw: unknown, persisted = false): Receipt {
+    accept(raw: unknown, persisted: boolean | 'unknown' = false): DeliveryResult {
       const input = z.union([sessionMessageInputSchema, scheduledTaskMessageInputSchema]).parse(raw)
       const scheduled = input.subtype === 'enqueue_scheduled_task' ? input.scheduled_task : undefined
       const sender = input.subtype === 'enqueue_session_message' ? input.sender_session_id : JSON.stringify(scheduled)
       const uuid = sessionMessageUuid(input.message_id)
       const prior = deliveryHistory.get(uuid)
+      if (persisted === 'unknown' || (!persisted && prior === 'unknown')) {
+        return { message_id: input.message_id, status: 'unknown' }
+      }
       if (persisted || prior === 'consumed') {
         return { message_id: input.message_id, status: 'consumed', duplicate: true }
       }
-      if (prior === 'unknown') throw new Error('Prior session message consumption is unknown')
       const existing = messages.get(input.message_id)
       if (existing) {
         if (existing.sender !== sender || existing.text !== input.text) {

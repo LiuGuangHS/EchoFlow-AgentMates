@@ -39,7 +39,8 @@ import {
   projectMatchNotice,
 } from '../common/project-selection-router.js'
 import {
-  captureSessionBinding, checkSessionBinding, restoreStoredSessionBinding, sessionRestoreNotice,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
@@ -98,7 +99,7 @@ const streamingCards = new Map<string, StreamingCard>()
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
-  sessionStore,
+  beforeSelection: chatId => SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId)),
   httpClient,
   defaultWorkDir,
   prepareNewSession,
@@ -715,18 +716,17 @@ async function openSessionForChat(
     rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
     if (rebuild && !rebuild.isCurrent()) return false
-    sessionStore.set(chatId, sessionId, workDir, previous)
-    bridge.connectSession(chatId, sessionId)
-    bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
-    const target = captureSessionBinding(chatId, bridge, sessionStore)
+    const target = connectCreatedSession(
+      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
+    )
     rebuild?.expectBinding(target.session)
     const opened = await bridge.waitForOpen(chatId)
     if (rebuild && !rebuild.isCurrent()) return false
-    if (opened) target.assertReady(sessionId)
     if (!opened) {
       await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
+    target.assertReady()
     return target
   } catch (err) {
     if (rebuild && !rebuild.isCurrent()) return false
@@ -928,7 +928,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
           streamingCards.delete(chatId)
           void card.abort(new Error('session reset')).catch(() => {})
         }
-        const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId) === runtime)
+        const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId))
         if (!rebuild.isCurrent()) return
         const workDir = rebuild.workDir
         if (workDir) {
@@ -1068,11 +1068,11 @@ async function handleMessage(data: any): Promise<void> {
     }
     if (!hasAttachments && (msgText === '/clear' || msgText === '清空')) {
       const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, sessionRestoreNotice(result))
+      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
+      if (notice) {
+        await sendText(chatId, notice)
         return
       }
-      captureSessionBinding(chatId, bridge, sessionStore, result).assertReady()
       clearTransientChatState(chatId)
       const sent = bridge.sendUserMessage(chatId, '/clear')
       if (sent) getRuntimeState(chatId).state = 'thinking'
@@ -1242,7 +1242,7 @@ async function handleCardAction(data: any): Promise<any> {
     let toast = { type: 'warning', content: '该项目不可用，请发送 /projects 刷新列表。' }
     await enqueue(chatId, async () => {
       if (!isAllowedUser('feishu', event.operator!.open_id!)) return
-      const previous = sessionStore.get(chatId)
+      const expected = SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId))
       const match = await httpClient.matchProjectWithScope(realPath)
       if (!match.project || match.project.realPath !== realPath) {
         toast.content = projectMatchNotice(match)
@@ -1251,7 +1251,7 @@ async function handleCardAction(data: any): Promise<any> {
       const listed = await httpClient.listRecentProjects()
       const selected = listed.find(project => project.realPath === realPath)
       if (!selected) return
-      checkSessionBinding(chatId, sessionStore, previous)
+      const previous = checkSessionBinding(chatId, sessionStore, expected())
       projectSelectionController.clear(chatId)
       runtimeStates.delete(chatId)
       const ok = await openSessionForChat(chatId, selected.realPath, previous)

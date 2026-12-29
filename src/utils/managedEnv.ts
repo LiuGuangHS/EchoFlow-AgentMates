@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isRemoteManagedSettingsEligible } from '../services/remoteManagedSettings/syncCache.js'
 import {
@@ -9,6 +9,7 @@ import { ensureStandaloneProviderProxy } from '../server/proxy/standaloneProvide
 import { clearCACertsCache } from './caCerts.js'
 import { getGlobalConfig } from './config.js'
 import { isEnvTruthy } from './envUtils.js'
+import { decodeJsonText } from './jsonRead.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import {
   isProviderManagedEnvVar,
@@ -143,12 +144,18 @@ function filterSettingsEnv(
   )
 }
 
-/**
- * Read env vars from <EchoFlow config root>/echoflow-code/settings.json (Haha-specific provider
- * config). This file is written by ProviderService.syncToSettings() and
- * contains ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, model defaults, etc.
- * Returns an empty object if the file doesn't exist or is invalid.
- */
+// Synchronous CLI settings readers cannot wait for the provider writer or
+// perform recovery here. Startup owns recovery of interrupted transactions.
+function assertProviderReady(): void {
+  try {
+    lstatSync(join(getEchoFlowInternalDir(getEchoFlowConfigDir()), 'providers.json.pending'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  throw new Error('Provider settings update pending. Reload before starting a new session.')
+}
+
 function getEchoFlowSettingsEnv(): Record<string, string> {
   const configDir = getEchoFlowConfigDir()
   const serverPort =
@@ -156,15 +163,18 @@ function getEchoFlowSettingsEnv(): Record<string, string> {
     activeProviderNeedsProxy(configDir)
       ? ensureStandaloneProviderProxy()
       : undefined
+  let settingsEnv: Record<string, string> = {}
   try {
     const internalSettings = join(getEchoFlowInternalDir(configDir), 'settings.json')
-    const raw = readFileSync(internalSettings, 'utf-8')
+    const raw = decodeJsonText(readFileSync(internalSettings))
     const parsed = JSON.parse(raw) as { env?: Record<string, string> }
-    const settingsEnv = normalizeLegacyDeepSeekManagedEnv(parsed.env ?? {}).env
-    return mergeActiveProviderManagedEnv(settingsEnv, configDir, { serverPort })
+    settingsEnv = normalizeLegacyDeepSeekManagedEnv(parsed.env ?? {}).env
   } catch {
-    return mergeActiveProviderManagedEnv({}, configDir, { serverPort })
+    // A missing or unreadable settings file can still have a valid saved provider.
   }
+  const merged = mergeActiveProviderManagedEnv(settingsEnv, configDir, { serverPort })
+  assertProviderReady()
+  return merged
 }
 
 /**
@@ -199,6 +209,7 @@ const TRUSTED_SETTING_SOURCES = [
  * fully established via applyConfigEnvironmentVariables().
  */
 export function applySafeConfigEnvironmentVariables(): void {
+  assertProviderReady()
   // Capture CCD spawn-env keys before any settings.env is applied (once).
   if (ccdSpawnEnvKeys === undefined) {
     ccdSpawnEnvKeys =
@@ -268,6 +279,7 @@ export function applySafeConfigEnvironmentVariables(): void {
  * dangerous environment variables such as LD_PRELOAD, PATH, etc.
  */
 export function applyConfigEnvironmentVariables(): void {
+  assertProviderReady()
   Object.assign(process.env, filterSettingsEnv(getGlobalConfig().env))
 
   Object.assign(process.env, filterSettingsEnv(getSettings_DEPRECATED()?.env))

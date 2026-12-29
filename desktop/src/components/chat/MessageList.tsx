@@ -173,7 +173,9 @@ type TurnChangeCardModel = {
 type TurnUndo = {
   source: RewindState
   card: TurnChangeCardModel
+  controller?: AbortController
   preview?: SessionRewindResponse
+  previewError?: string
 }
 
 const EMPTY_TURN_CHANGE_CARDS: TurnChangeCardModel[] = []
@@ -2748,6 +2750,7 @@ export function MessageList({
   const pendingUndo = useRef<TurnUndo | null>(null)
   const activeUndoRef = useRef<RewindState | null>(null)
   useLayoutEffect(() => () => {
+    pendingUndo.current?.controller?.abort()
     pendingUndo.current = null
     activeUndoRef.current = null
   }, [resolvedSessionId])
@@ -3530,44 +3533,56 @@ export function MessageList({
     visibleTurnChangeCards.includes(turnUndo.card) ? turnUndo.card : null
   useLayoutEffect(() => {
     if (turnUndo && !confirmTurnCard && !rewindingTurnId) {
+      turnUndo.controller?.abort()
       if (pendingUndo.current === turnUndo) pendingUndo.current = null
       setTurnUndo(null)
     }
   }, [confirmTurnCard, rewindingTurnId, turnUndo])
 
   const undoPreview = turnUndo?.preview
+  const previewPending = !!turnUndo && !undoPreview && turnUndo.previewError === undefined
   const confirmLatest = confirmTurnCard?.isLatest && (!undoPreview ||
     undoPreview.target.userMessageIndex + 1 === undoPreview.target.userMessageCount)
   const phoneWorkspace = getPhoneWorkspace()
   const localConversationOnly = Boolean(phoneWorkspace?.projectRoot)
   const confirmUnverifiedSources = undoPreview?.unverifiedChangeSources ?? confirmTurnCard?.checkpoint.unverifiedChangeSources ?? []
-  const restoreUnavailable = confirmTurnCard?.checkpoint.restoreAvailable === false || undoPreview?.restoreAvailable === false
-  const confirmHasCodeCheckpoint = !turnUndo?.source.projectRoot &&
-    confirmTurnCard?.checkpoint.code.available && undoPreview?.code.available
-  const confirmCanRestoreCode = confirmHasCodeCheckpoint && !restoreUnavailable &&
-    Boolean(undoPreview?.code.filesChanged.length)
+  const hasFileChanges = !turnUndo?.source.projectRoot && confirmTurnCard?.checkpoint.code.available &&
+    undoPreview?.code.available && undoPreview.code.filesChanged.length > 0
+  const restoreUnavailable = confirmTurnCard?.checkpoint.restoreAvailable === false || undoPreview?.restoreAvailable === false ||
+    (hasFileChanges && !undoPreview?.restoreRevision)
+  const confirmCanRestoreCode = hasFileChanges && !restoreUnavailable
   const confirmBodyText = confirmLatest
     ? t('chat.turnChangesLatestConfirmBody')
     : t('chat.turnChangesHistoricalConfirmBody')
-  const confirmBody = !undoPreview
-    ? t('chat.editMessageCheckingCheckpoints')
-    : confirmCanRestoreCode
-      ? (
-        <div className="space-y-2 text-sm leading-6 text-[var(--color-text-secondary)]">
-          <p>{confirmBodyText}</p>
-          <ul className="max-h-40 overflow-y-auto break-all font-mono text-xs">
-            {undoPreview.code.filesChanged.map(path => <li key={path}>{path}</li>)}
-          </ul>
-          {confirmUnverifiedSources.length > 0 && (
-            <p className="text-[var(--color-warning)]">
-              {t('chat.turnChangesPartialCoverageConfirmBody', { sources: confirmUnverifiedSources.join(', ') })}
-            </p>
-          )}
-        </div>
-      )
-      : !localConversationOnly && restoreUnavailable
-        ? t('chat.turnChangesConversationOnlyConfirmBody')
-        : t('chat.conversationRewindConfirmBody')
+  let confirmBody: ReactNode
+  if (previewPending) {
+    confirmBody = <p role="status">{t('chat.editMessageCheckingCheckpoints')}</p>
+  } else if (turnUndo?.previewError !== undefined) {
+    confirmBody = (
+      <div className="space-y-2 text-sm leading-6">
+        <p role="alert" className="text-[var(--color-error)]">{turnUndo.previewError}</p>
+        <p>{t('chat.conversationRewindConfirmBody')}</p>
+      </div>
+    )
+  } else if (confirmCanRestoreCode && undoPreview) {
+    confirmBody = (
+      <div className="space-y-2 text-sm leading-6 text-[var(--color-text-secondary)]">
+        <p>{confirmBodyText}</p>
+        <ul className="max-h-40 overflow-y-auto break-all font-mono text-xs">
+          {undoPreview.code.filesChanged.map(path => <li key={path}>{path}</li>)}
+        </ul>
+        {confirmUnverifiedSources.length > 0 && (
+          <p className="text-[var(--color-warning)]">
+            {t('chat.turnChangesPartialCoverageConfirmBody', { sources: confirmUnverifiedSources.join(', ') })}
+          </p>
+        )}
+      </div>
+    )
+  } else {
+    confirmBody = !localConversationOnly && restoreUnavailable
+      ? t('chat.turnChangesConversationOnlyConfirmBody')
+      : t('chat.conversationRewindConfirmBody')
+  }
 
   useEffect(() => {
     const liveKeys = new Set(renderItemKeys)
@@ -3685,7 +3700,10 @@ export function MessageList({
   const openTurnUndo = useCallback(async (card: TurnChangeCardModel) => {
     if (!resolvedSessionId || pendingUndo.current || activeUndoRef.current || rewindingTurnId || hasRunningBackgroundTasks) return
     const source = captureRewindState(resolvedSessionId, card.lastUserMessageId)
-    const request = { source, card }
+    const controller = !source.projectRoot && card.checkpoint.code.available && card.checkpoint.restoreAvailable !== false
+      ? new AbortController()
+      : undefined
+    const request = { source, card, controller }
     pendingUndo.current = request
     setTurnUndo(request)
     try {
@@ -3695,13 +3713,19 @@ export function MessageList({
         checkpointTarget: card.checkpoint.target,
         expectedContent: card.target.expectedContent,
         source,
-      })
+      }, controller?.signal)
       if (pendingUndo.current !== request) return
-      const ready = { ...request, preview }
+      const ready = { source, card, preview }
       pendingUndo.current = ready
       setTurnUndo(ready)
     } catch (error) {
       if (pendingUndo.current !== request) return
+      if (controller && isRewindHostCurrent(source)) {
+        const failed = { source, card, previewError: getApiErrorMessage(error) }
+        pendingUndo.current = failed
+        setTurnUndo(failed)
+        return
+      }
       pendingUndo.current = null
       setTurnUndo(null)
       if (isRewindHostCurrent(source)) {
@@ -3712,16 +3736,18 @@ export function MessageList({
 
   const cancelTurnUndo = () => {
     if (rewindingTurnId || pendingUndo.current !== turnUndo) return
+    turnUndo?.controller?.abort()
     pendingUndo.current = null
     setTurnUndo(null)
   }
 
   const handleUndoCurrentTurn = useCallback(async (mode: SessionRewindMode) => {
-    if (!resolvedSessionId || !turnUndo || !confirmTurnCard || !undoPreview || pendingUndo.current !== turnUndo ||
+    if (!resolvedSessionId || !turnUndo || !confirmTurnCard || previewPending || pendingUndo.current !== turnUndo ||
         activeUndoRef.current || rewindingTurnId || hasRunningBackgroundTasks || (mode === 'both' && !confirmCanRestoreCode)) return
 
     const { source } = turnUndo
     const target = confirmTurnCard.target
+    const checkpointTarget = undoPreview?.target ?? confirmTurnCard.checkpoint.target
     pendingUndo.current = null
     const session = useChatStore.getState().sessions[resolvedSessionId]
     const prompt = session?.messages.find(message => message.id === target.messageId)
@@ -3729,7 +3755,7 @@ export function MessageList({
         hasPendingPermissionRequests(session) || hasAnyRunningBackgroundTasks(session.backgroundAgentTasks) ||
         !isCurrentRewind(resolvedSessionId, source) || !isRewindHostCurrent(source) ||
         prompt?.type !== 'user_text' || (prompt.modelContent ?? prompt.content) !== target.expectedContent ||
-        (prompt.transcriptMessageId && prompt.transcriptMessageId !== undoPreview.target.targetUserMessageId)) {
+        (prompt.transcriptMessageId && prompt.transcriptMessageId !== checkpointTarget.targetUserMessageId)) {
       setTurnUndo(null)
       if (isRewindHostCurrent(source)) addToast({ type: 'warning', message: t('chat.rewindTargetChanged') })
       return
@@ -3745,10 +3771,16 @@ export function MessageList({
     })
 
     try {
+      // An explicit conversation-only choice after a failed file preview
+      // must validate the original target again before sending Stop.
+      const preview = undoPreview ?? await previewTurnRewind(resolvedSessionId, {
+        checkpointTarget, expectedContent: target.expectedContent, source,
+      })
       const result = await rewindToTurnCheckpoint(resolvedSessionId, {
-        checkpointTarget: undoPreview.target,
+        checkpointTarget: preview.target,
         expectedContent: target.expectedContent,
-        previewToken: undoPreview.previewToken,
+        previewToken: preview.previewToken,
+        restoreRevision: preview.restoreRevision,
         source,
         isCurrent: () => activeUndoRef.current === source,
       }, mode)
@@ -3777,6 +3809,7 @@ export function MessageList({
     addToast,
     confirmCanRestoreCode,
     confirmTurnCard,
+    previewPending,
     hasRunningBackgroundTasks,
     resolvedSessionId,
     rewindingTurnId,
@@ -3796,8 +3829,8 @@ export function MessageList({
     },
     {
       label: t('chat.turnChangesUndoConversationOnly'),
-      disabled: !undoPreview,
       onClick: () => { void handleUndoCurrentTurn('conversation') },
+      disabled: previewPending,
       variant: confirmCanRestoreCode ? 'secondary' : 'danger',
       loading: Boolean(rewindingTurnId),
     },

@@ -1816,6 +1816,7 @@ describe('settingsStore connection-bound saves', () => {
 
   const writes = [
     ['desktopTerminal', (s: Preferences) => s.setDesktopTerminal({ startupShell: 'pwsh' })],
+    ['network', (s: Preferences) => s.setNetwork({ aiRequestTimeoutMs: 90_000, proxy: { mode: 'direct', url: '' } })],
     ['localRedaction', (s: Preferences) => s.setLocalRedaction({ enabled: true, personalInfo: true, customWords: ['fixture'] })],
     ['autoQuestion', (s: Preferences) => s.setAutoQuestion({ enabled: true, timeoutMinutes: 10 })],
     ['autoUpdateEnabled', (s: Preferences) => s.setAutoUpdateEnabled(false)],
@@ -1942,6 +1943,70 @@ describe('settingsStore connection-bound saves', () => {
     expect(updateUser).toHaveBeenCalledTimes(3)
     expect(updateUser.mock.calls[2]?.[0].desktopTerminal).toMatchObject({ fontFamily: 'Alpha', startupShell: 'pwsh' })
     expect(store.getState().outputLimitRetry).toBe('off')
+  })
+
+  it.each(['before', 'during'])('ignores stale network reads started %s a save', async timing => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setNetwork, fetchAll, network } = store.getState()
+    const next = { ...network, aiRequestTimeoutMs: 90_000 }
+    const old = createDeferred<object>()
+    getUser.mockReturnValueOnce(old.promise)
+    const refresh = timing === 'before' ? fetchAll() : null
+    const saving = setNetwork(next)
+    const loading = refresh ?? fetchAll()
+    await saving
+    old.resolve({ network, language: 'fr' })
+    await loading
+    expect(store.getState()).toMatchObject({ network: next, responseLanguage: 'fr' })
+    getUser.mockResolvedValueOnce({ network })
+    await fetchAll()
+    expect(store.getState().network).toEqual(network)
+  })
+
+  it.each([true, false])('orders network writes from both panels and rolls back only unconfirmed changes (second ok: %s)', async ok => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setNetwork, network } = store.getState()
+    const first = createDeferred<void>()
+    const next = { ...network, aiRequestTimeoutMs: 120_000 }
+    updateUser.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ ok })
+    const writes = Promise.allSettled([
+      setNetwork({ ...network, aiRequestTimeoutMs: 90_000 }),
+      setNetwork(next),
+    ])
+    await Promise.resolve()
+    const dispatched = updateUser.mock.calls.length
+    expect(store.getState().network).toEqual(next)
+    first.reject(new Error('earlier save failed'))
+    const [earlier, latest] = await writes
+    expect(dispatched).toBe(1)
+    expect(updateUser.mock.calls.map(([patch]) => patch.network.aiRequestTimeoutMs)).toEqual([90_000, 120_000])
+    expect(earlier.status).toBe('rejected')
+    expect(latest.status).toBe(ok ? 'fulfilled' : 'rejected')
+    expect(store.getState().network).toEqual(ok ? next : network)
+  })
+
+  it('drops a previous network proxy and ignores a late failure after returning to the same host', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setApiConnection } = await import('../api/client')
+    const alpha = { aiRequestTimeoutMs: 60_000, proxy: { mode: 'manual' as const, url: 'http://alpha.invalid:8000' } }
+    setApiConnection('https://alpha.invalid', null)
+    getUser.mockResolvedValueOnce({ network: alpha })
+    await store.getState().fetchAll()
+    const old = createDeferred<void>()
+    updateUser.mockReturnValueOnce(old.promise)
+    const saving = Promise.allSettled([store.getState().setNetwork({ ...alpha, aiRequestTimeoutMs: 90_000 })])
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    setApiConnection('https://beta.invalid', null)
+    const reset = store.getState().network
+    setApiConnection('https://alpha.invalid', null)
+    await store.getState().fetchAll()
+    const next = { aiRequestTimeoutMs: 132_000, proxy: { mode: 'direct' as const, url: '' } }
+    await store.getState().setNetwork(next)
+    old.reject(new Error('retired request'))
+    expect((await saving)[0]).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+    expect(reset).toEqual(store.getInitialState().network)
+    expect(store.getState().network).toEqual(next)
+    expect(updateUser).toHaveBeenCalledTimes(2)
   })
 
   it('suspends automatic updates and drops the old proxy until the current connection loads', async () => {

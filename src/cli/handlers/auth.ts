@@ -55,7 +55,7 @@ import {
 } from '../../utils/config.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { getClaudeConfigHomeDir, isRunningOnHomespace } from '../../utils/envUtils.js'
-import { errorMessage } from '../../utils/errors.js'
+import { errorMessage, getErrnoCode } from '../../utils/errors.js'
 import * as lockfile from '../../utils/lockfile.js'
 import { logError } from '../../utils/log.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
@@ -63,6 +63,7 @@ import { PRODUCT_CLI_COMMAND } from '../../utils/productIdentity.generated.js'
 import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import type { SecureStorageData } from '../../utils/secureStorage/types.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
+import { sleep } from '../../utils/sleep.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
   buildAccountProperties,
@@ -72,18 +73,6 @@ import {
 function sameLoginFields(current: SecureStorageData | null, expected: SecureStorageData | null) {
   return isDeepStrictEqual(current?.claudeAiOauth, expected?.claudeAiOauth) &&
     current?.trustedDeviceToken === expected?.trustedDeviceToken
-}
-
-// Share the CLI refresh lock for the initial snapshot and publication. Keep
-// profile and Console requests outside it so another sign-in can supersede us.
-function withLoginLock<T>(directory: string, run: (lease: lockfile.LockLease) => Promise<T>) {
-  return lockfile.withLease(
-    onCompromised => lockfile.lock(directory, {
-      onCompromised,
-      retries: { retries: 8, minTimeout: 50, maxTimeout: 1000 },
-    }),
-    run,
-  )
 }
 
 // A login changes accounts. Replace the grant and retire the previous Bridge
@@ -168,8 +157,9 @@ function replaceLoginGrant(
 
 export async function installOAuthTokens(
   tokens: OAuthTokens,
-  assertCurrentLogin?: () => void,
+  completion?: 'cli' | (() => void),
 ): Promise<void> {
+  const assertCurrentLogin = typeof completion === 'function' ? completion : undefined
   assertCurrentLogin?.()
   const { profile: prefetchedProfile, tokenAccount, ...grant } = tokens
   const loginWithClaudeAi = shouldUseClaudeAIAuth(grant.scopes)
@@ -181,7 +171,21 @@ export async function installOAuthTokens(
 
   const directory = getClaudeConfigHomeDir()
   await mkdir(directory, { recursive: true, mode: 0o700 })
-  const initial = await withLoginLock(directory, async () => {
+  // A refresh can hold this lock through both exchange (15s) and profile
+  // lookup (10s). Recheck SDK ownership between retries, before any writes.
+  async function acquireLoginLock(onCompromised: (error: Error) => void) {
+    for (let attempt = 0; ; attempt++) {
+      assertCurrentLogin?.()
+      try {
+        return await lockfile.lock(directory, { onCompromised })
+      } catch (error) {
+        if (getErrnoCode(error) !== 'ELOCKED' || attempt >= 30) throw error
+        await sleep(Math.min(50 * 2 ** attempt, 1000))
+      }
+    }
+  }
+
+  const initial = await lockfile.withLease(acquireLoginLock, async () => {
     assertCurrentLogin?.()
     const keychainKey = await readApiKeyFromMacOSKeychain()
     assertCurrentLogin?.()
@@ -255,7 +259,7 @@ export async function installOAuthTokens(
     return installed ? sameOAuthGrant(parseStoredOAuthTokens(current), installed) : !current
   }
 
-  const { published, roles } = await withLoginLock(directory, async lease => {
+  const { published, roles } = await lockfile.withLease(acquireLoginLock, async lease => {
     assertCurrentLogin?.()
     refreshGlobalConfigFromDisk()
     const sameIdentity = account
@@ -315,12 +319,19 @@ export async function installOAuthTokens(
     )
   }
 
-  // SDK completion reports the active account. The listener can still be
-  // current after a different process has replaced a profile-less login.
-  if (assertCurrentLogin) {
+  if (completion === 'cli') {
+    const orgResult = await validateForceLoginOrg()
+    if (!orgResult.valid) {
+      process.stderr.write(orgResult.message + '\n')
+      process.exit(1)
+    }
+  }
+
+  // A peer may have replaced this login during roles, metadata or org validation.
+  if (completion) {
     const expectedKeychainKey = published.primaryApiKey ? null : consoleKey
     const keychainKey = await readApiKeyFromMacOSKeychain()
-    assertCurrentLogin()
+    assertCurrentLogin?.()
     if (!ownsInstalledLogin(published) || keychainKey !== expectedKeychainKey) {
       throw new Error('OAuth login changed before completion.')
     }
@@ -431,13 +442,7 @@ export async function authLogin({
       logEvent('tengu_login_from_refresh_token', {})
 
       const tokens = await refreshOAuthToken(envRefreshToken, { scopes })
-      await installOAuthTokens(tokens)
-
-      const orgResult = await validateForceLoginOrg()
-      if (!orgResult.valid) {
-        process.stderr.write(orgResult.message + '\n')
-        process.exit(1)
-      }
+      await installOAuthTokens(tokens, 'cli')
 
       // Mark onboarding complete — interactive paths handle this via
       // the Onboarding component, but the env var path skips it.
@@ -481,13 +486,7 @@ export async function authLogin({
       },
     )
 
-    await installOAuthTokens(result)
-
-    const orgResult = await validateForceLoginOrg()
-    if (!orgResult.valid) {
-      process.stderr.write(orgResult.message + '\n')
-      process.exit(1)
-    }
+    await installOAuthTokens(result, 'cli')
 
     logEvent('tengu_oauth_success', { loginWithClaudeAi })
 

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { parse } from 'yaml'
 import { z } from 'zod/v4'
+import { verifyMacosBlockmap } from '../../scripts/macos-blockmap'
 import { upgradePackages } from '../../scripts/quality-gate/package-smoke/previous'
 import { isSupportedPrevious } from '../../scripts/quality-gate/package-smoke/upgrade'
 import { validateWindowsInventory } from '../../src/server/migrationInventoryWindows'
@@ -22,8 +23,9 @@ const previousRelease = z.object({
 })
 const frozenRelease = previousRelease.extend({
   id: positive, previous_release_sha: sha, candidate_sha: sha, candidate_version: version, run_id: positive,
+  candidate_draft_id: positive.optional(),
 })
-const comparison = z.object({
+const comparison = z.strictObject({
   coverage_base_sha: sha, previous_release_sha: sha, candidate_sha: sha,
 })
 const options = z.object({
@@ -31,11 +33,17 @@ const options = z.object({
   phase: z.enum(['artifacts', 'windows-inputs', 'smoke', 'candidate', 'published']), previous: version.optional(),
   arch: z.enum(['x64', 'arm64']).optional(),
 })
-export const desktopReleaseReceipt = z.object({
+export const releaseIdentity = z.object({
   tag: z.string(), release_sha: sha, workflow_sha: sha, release_id: positive, run_id: positive, run_attempt: positive,
+})
+export const desktopReleaseReceipt = releaseIdentity.extend({
+  schema_version: z.literal(1).optional(), comparison: comparison.optional(),
   metadata: z.object({ name: z.string(), body: z.string().min(1), prerelease: z.literal(false) }),
   assets,
-})
+}).refine(candidate => candidate.schema_version === undefined
+  ? candidate.comparison === undefined
+  : candidate.comparison?.candidate_sha === candidate.release_sha,
+{ path: ['comparison'], message: 'Expected the candidate comparison from the release receipt' })
 const metadata = z.object({
   version, path: z.string(), sha512: z.string(),
   files: z.array(z.object({ url: z.string(), sha512: z.string(), size: positive })).nonempty(),
@@ -169,10 +177,15 @@ function previousInstallers(release: z.infer<typeof previousRelease>, previous: 
 }
 
 // Select the release before looking at assets. A broken latest receipt must fail the run.
-function selectPreviousRelease(input: unknown, candidate: string) {
+function selectPreviousRelease(input: unknown, candidate: string, draftId?: number) {
   const releases = z.array(z.object({
     id: z.unknown().optional(), tag_name: z.string(), draft: z.boolean(), prerelease: z.boolean(), assets: z.unknown(),
   })).parse(input)
+  if (draftId !== undefined) {
+    const matches = releases.filter(release => release.tag_name === 'v' + candidate)
+    check(matches.length === 1 && matches[0]!.draft && matches[0]!.id === draftId,
+      'Expected the original candidate draft when freezing upgrade inputs')
+  }
   const eligible = releases.filter(release => !release.draft && !release.prerelease &&
     release.tag_name.startsWith('v') && isSupportedPrevious(release.tag_name.slice(1), candidate))
   eligible.sort((a, b) => Bun.semver.order(b.tag_name.slice(1), a.tag_name.slice(1)))
@@ -183,8 +196,8 @@ function selectPreviousRelease(input: unknown, candidate: string) {
 }
 
 export function freezeUpgradeRelease(input: unknown, candidate: string, candidateSha: string, runId: number,
-  peel: (tag: string) => string) {
-  const selected = selectPreviousRelease(input, candidate)
+  peel: (tag: string) => string, draftId?: number) {
+  const selected = selectPreviousRelease(input, candidate, draftId)
   const previous = selected.tag_name.slice(1)
   const matrix = targets(false)
   const names = new Set(matrix.map(row => previousPrefix(previous) + row.installer))
@@ -192,6 +205,7 @@ export function freezeUpgradeRelease(input: unknown, candidate: string, candidat
   const frozen = frozenRelease.parse({
     ...selected, assets: installers, previous_release_sha: peel(selected.tag_name),
     candidate_sha: candidateSha, candidate_version: candidate, run_id: runId,
+    ...(draftId !== undefined && { candidate_draft_id: draftId }),
   })
   previousInstallers(frozen, previous, matrix)
   return frozen
@@ -201,6 +215,7 @@ export function validateFrozenRelease(input: unknown, candidate: string, candida
   const frozen = frozenRelease.parse(input)
   check(frozen.candidate_sha === candidateSha && frozen.candidate_version === candidate && frozen.run_id === runId,
     'Frozen previous release candidate or run mismatch')
+  check(frozen.candidate_draft_id !== frozen.id, 'Candidate draft cannot be the previous release')
   const previous = frozen.tag_name.slice(1)
   check(isSupportedPrevious(previous, candidate), 'Invalid frozen previous version')
   const matrix = targets(false)
@@ -232,6 +247,9 @@ async function verifyReleaseAssets(bundle: string, version: string, signed: bool
   const { files, channels, matrix, prefix } = desktopAssetNames(version, signed)
   if (hashes) check(hashes.size === files.length + channels.length, 'Unexpected release receipt asset count')
   const payloads = await verifyDirectory(join(bundle, 'release-assets'), files, hashes)
+  for (const name of files) {
+    if (/\.(zip|dmg)$/.test(name)) await verifyMacosBlockmap(join(bundle, 'release-assets', name))
+  }
   const directory = join(bundle, 'update-metadata-standard')
   const manifests = await verifyDirectory(directory, channels, hashes)
   for (const channel of channels) {
@@ -299,6 +317,17 @@ function verifyComparison(root: string, candidateSha: string, previousSha: strin
   }
 }
 
+export function verifyReceiptComparison(root: string, candidate: z.infer<typeof desktopReleaseReceipt>,
+  frozen: z.infer<typeof frozenRelease>) {
+  if (candidate.comparison || frozen.candidate_draft_id !== undefined) {
+    check(candidate.comparison && frozen.candidate_draft_id === candidate.release_id,
+      'Release receipt does not match the frozen candidate draft')
+    check(candidate.comparison.previous_release_sha === frozen.previous_release_sha,
+      'Release receipt comparison does not match previous.json')
+  }
+  verifyComparison(root, candidate.release_sha, frozen.previous_release_sha, candidate.comparison?.coverage_base_sha)
+}
+
 export async function stagingAssets(bundle: string, env: NodeJS.ProcessEnv) {
   const signed = z.enum(['true', 'false']).parse(env.MACOS_SIGNED) === 'true'
   const appVersion = version.parse(env.APP_VERSION)
@@ -309,6 +338,10 @@ export async function stagingAssets(bundle: string, env: NodeJS.ProcessEnv) {
   const root = join(bundle, 'evidence')
   const frozen = validateFrozenRelease(read(root, 'previous.json', frozenRelease), appVersion, candidate.release_sha, candidate.run_id)
   check(env.PREVIOUS_RELEASE && isDeepStrictEqual(frozen, JSON.parse(env.PREVIOUS_RELEASE)), 'Frozen previous.json changed')
+  if (env.OFFICIAL_RELEASE === 'true') {
+    check(frozen.candidate_draft_id && String(frozen.candidate_draft_id) === env.RELEASE_ID,
+      'Release ID does not match the frozen candidate draft')
+  }
   verifyComparison(root, candidate.release_sha, frozen.previous_release_sha, sha.parse(env.COVERAGE_BASE_SHA))
   const { payloads, manifests } = await verifyReleaseAssets(bundle, appVersion, signed)
   const verified = new Map([...payloads, ...manifests])
@@ -343,12 +376,12 @@ export async function verifyDesktopUpgrade(input: unknown) {
   const original = read(root, 'previous.json', previousRelease.passthrough())
   // Legacy GitHub release records may include an id, but none of the
   // workflow-specific fields. A partial freeze must never select legacy rules.
-  const frozen = ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id']
+  const frozen = ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id', 'candidate_draft_id']
     .some(field => Object.hasOwn(original, field))
   const validated = frozen ? validateFrozenRelease(original, version, sha, candidate.run_id) : undefined
-  if (lstatSync(join(root, 'comparison.json'), { throwIfNoEntry: false })) {
+  if (validated || candidate.comparison || lstatSync(join(root, 'comparison.json'), { throwIfNoEntry: false })) {
     check(validated, 'comparison.json requires a frozen previous.json')
-    verifyComparison(root, sha, validated.previous_release_sha)
+    verifyReceiptComparison(root, candidate, validated)
   }
   if (phase === 'smoke') {
     verifySmokeReports(root, candidate, version, hashes, previous, original, frozen)
@@ -435,7 +468,7 @@ if (import.meta.main) {
         'DIR contains desktop-release-receipt.json, release-assets/ and update-metadata-standard/.',
         'windows-inputs requires --arch, --previous, evidence/previous.json, windows-<arch>-inputs/ (candidate EXE) and windows-<arch>-previous/ (old EXE).',
         'Use parameters only on an ephemeral native Windows runner after independently confirming both release receipts.',
-        'smoke requires --previous, evidence/previous.json and six evidence/upgrade-<target>.json reports. Include evidence/comparison.json when present in the same official receipt archive.',
+        'smoke requires --previous, evidence/previous.json and six evidence/upgrade-<target>.json reports. Frozen releases also require evidence/comparison.json from the same receipt archive.',
         'The checksum receipt identifies the candidate bytes. The six smoke reports attest to the upgrade, relaunch and history read for those bytes.',
         'candidate and published require --previous and evidence/{previous.json,<target>/upgrade.json}.',
         'Windows also needs result.json and inventory.json per architecture. published checks recorded update feeds.',

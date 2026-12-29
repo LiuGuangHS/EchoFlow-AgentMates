@@ -28,7 +28,7 @@ type Receipt = {
 
 const sessions = new WeakMap<AbortSignal, Map<string, Receipt>>()
 const targetChecks = new WeakMap<AbortSignal, () => boolean>()
-const diskAdditions = new Set<WeakRef<Receipt>>()
+const diskWrites = new Set<WeakRef<Receipt>>()
 const receiptLifetime = 15 * 60_000
 
 // Keep the original extension grant as the lifetime ceiling. A new target must
@@ -77,8 +77,8 @@ function fileRevision() {
   if (stat) return `${file}:${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}`
 }
 
-function matchesAddition(entry: Receipt, revision: string | undefined) {
-  if (entry.before || entry.state !== 'added') return true
+function matchesWrite(entry: Receipt, revision: string | undefined) {
+  if (entry.state !== 'added') return true
   // In-memory stores retain the entry object. Equal values alone cannot prove ownership.
   return entry.revision !== undefined && entry.revision === (revision ?? current(entry.name))
 }
@@ -87,18 +87,18 @@ function matchesAddition(entry: Receipt, revision: string | undefined) {
 // version we observed under the write lock. An unaccounted-for rewrite breaks that chain.
 function recordWrite(entry: Receipt, previous: string | undefined) {
   const next = fileRevision()
-  for (const ref of diskAdditions) {
+  for (const ref of diskWrites) {
     const other = ref.deref()
     if (other && other.name !== entry.name && other.expires > Date.now() && other.revision === previous && next) {
       other.revision = next
     } else {
       if (other) other.revision = undefined
-      diskAdditions.delete(ref)
+      diskWrites.delete(ref)
     }
   }
-  if (!entry.before && entry.state === 'added') {
+  if (entry.state === 'added') {
     entry.revision = next ?? current(entry.name)
-    if (next) diskAdditions.add(new WeakRef(entry))
+    if (next) diskWrites.add(new WeakRef(entry))
   }
 }
 
@@ -118,7 +118,7 @@ async function preview(
   for (const [key, entry] of entries) {
     if (entry.name !== name) continue
     if (entry.state === 'pending' || (entry.state === 'added' &&
-        (!isDeepStrictEqual(entry.after, before) || !matchesAddition(entry, revision)))) {
+        (!isDeepStrictEqual(entry.after, before) || !matchesWrite(entry, revision)))) {
       entries.delete(key)
     } else if (entry.state === 'added' && (entry.before || (input.recoverAddition && entry.recoverAddition))) {
       undo = key
@@ -163,13 +163,16 @@ export async function syncRemoteMcp(
   const state = rollback ? 'restored' : 'added'
   if (entry.state === state) {
     refreshGlobalConfigFromDisk()
-    return { status: matchesAddition(entry, fileRevision()) && isDeepStrictEqual(current(name), desired) ? state : 'conflict' }
+    return { status: matchesWrite(entry, fileRevision()) && isDeepStrictEqual(current(name), desired) ? state : 'conflict' }
   }
+  const initialState = entry.state
   const { validateMcpConfigForWrite, isMcpServerDisabledForExecution } = await import('../../services/mcp/config.js')
   await validateMcpConfigForWrite(name, desired ?? entry.after)
   signal.throwIfAborted()
   if ((!rollback || !entry.before) && isMcpServerDisabledForExecution(name)) return { status: 'unsupported' }
   if (entries.get(input.receipt) !== entry || Date.now() >= entry.expires) return { status: 'unsupported' }
+  // Another request may have consumed this same receipt while validation waited.
+  if (entry.state !== initialState) return { status: 'conflict' }
   let matched = false
   let previousRevision: string | undefined
   saveGlobalConfig(config => {
@@ -178,7 +181,7 @@ export async function syncRemoteMcp(
       return config
     }
     previousRevision = fileRevision()
-    matched = validServers(config.mcpServers) && matchesAddition(entry, previousRevision) &&
+    matched = validServers(config.mcpServers) && matchesWrite(entry, previousRevision) &&
       isDeepStrictEqual(config.mcpServers?.[name], expected)
     if (!matched) return config
     const mcpServers = { ...config.mcpServers }
@@ -187,7 +190,7 @@ export async function syncRemoteMcp(
     return { ...config, mcpServers }
   })
   if (!matched) {
-    if (!entry.before) entries.delete(input.receipt)
+    if (rollback || !entry.before) entries.delete(input.receipt)
     return { status: 'conflict' }
   }
   if (!isDeepStrictEqual(current(name), desired)) return { status: 'failed' }

@@ -485,9 +485,7 @@ export async function getAnthropicClient({
   // Determine authentication method based on available tokens
   const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
     apiKey: transportKey ?? (isClaudeSubscriber ? null : resolveAnthropicClientApiKey({ explicitApiKey: apiKey })),
-    authToken: isClaudeSubscriber && !transportKey
-      ? getClaudeAIOAuthTokens()?.accessToken
-      : null,
+    authToken: transportKey ? null : isClaudeSubscriber ? getClaudeAIOAuthTokens()?.accessToken : undefined,
     // The SDK appends /v1 to every API path, including messages and token counts.
     ...(baseURL ? { baseURL: normalizeAnthropicBaseUrl(baseURL) } : {}),
     ...ARGS,

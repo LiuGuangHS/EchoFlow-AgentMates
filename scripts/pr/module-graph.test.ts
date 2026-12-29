@@ -31,6 +31,11 @@ describe('specifier extraction', () => {
       "const d = await import('../d/index')",
       "const e = require('./e.cjs')",
       "import alias from '@/lib/alias'",
+      "export type { Model } from 'src/types/model.js'",
+      "const load = () => import('src/cli/launch.js')",
+      "require('src/cli/launch.js')",
+      "import 'src'",
+      "import 'src-tools/launch.js'",
       "import react from 'react'",
       "import node from 'node:fs'",
       "import scoped from '@anthropic-ai/sdk'",
@@ -44,6 +49,8 @@ describe('specifier extraction', () => {
       './e.cjs',
       './side-effect',
       '@/lib/alias',
+      'src/cli/launch.js',
+      'src/types/model.js',
     ])
   })
 })
@@ -53,7 +60,11 @@ describe('specifier resolution', () => {
     'src/a.ts': '',
     'src/nested/index.ts': '',
     'src/service.ts': '',
+    'src/view.tsx': '',
+    'src/module.mts': '',
+    'src/common.cts': '',
     'src/data.json': '',
+    'src/lib/alias.ts': '',
     'desktop/src/lib/alias.ts': '',
   })
   const files = new Set(listGraphSourceFiles(root, ['src', 'desktop/src']))
@@ -66,8 +77,24 @@ describe('specifier resolution', () => {
     expect(resolveSpecifier(root, 'src/entry.ts', './service.js', files)).toBe('src/service.ts')
   })
 
+  test.each([
+    ['src/service', 'src/service.ts'],
+    ['src/service.js', 'src/service.ts'],
+    ['src//view.js', 'src/view.tsx'],
+    ['src/view.tsx', 'src/view.tsx'],
+    ['src/module.mjs', 'src/module.mts'],
+    ['src/common.cjs', 'src/common.cts'],
+    ['src/nested', 'src/nested/index.ts'],
+    ['src/data.json', 'src/data.json'],
+    ['src/lib/alias.js?worker', 'src/lib/alias.ts'],
+  ])('resolves %s from the project root', (specifier, target) => {
+    expect(resolveSpecifier(root, 'src/cli/entry.ts', specifier, files)).toBe(target)
+  })
+
   test('resolves the desktop @/ alias and refuses to escape the repository', () => {
     expect(resolveSpecifier(root, 'desktop/src/pages/Page.tsx', '@/lib/alias', files)).toBe('desktop/src/lib/alias.ts')
+    expect(resolveSpecifier(root, 'src/entry.ts', '@/lib/alias.js', files)).toBe('desktop/src/lib/alias.ts')
+    expect(resolveSpecifier(root, 'src/entry.ts', 'src/../../outside/thing', files)).toBeNull()
     expect(resolveSpecifier(root, 'src/entry.ts', '../../../outside/thing', files)).toBeNull()
   })
 
@@ -88,6 +115,29 @@ describe('specifier resolution', () => {
 })
 
 describe('reverse dependency closure', () => {
+  test('keeps root aliases separate from same-named paths in independent projects', () => {
+    const root = fixtureRepo({
+      'src/shared.ts': '',
+      'src/consumer.ts': "import 'src/shared.js'",
+      'desktop/src/shared.ts': '',
+      'desktop/src/consumer.ts': "import 'src/shared.js'\nimport '@/shared'",
+      'desktop/electron/main.ts': "import 'src/shared.js'\nimport '@/shared'",
+      'adapters/consumer.ts': "import 'src/shared.js'",
+      'mobile/src/consumer.ts': "import 'src/shared.js'",
+      'site/src/lib/consumer.ts': "import 'src/shared.js'",
+    })
+    try {
+      const graph = buildModuleGraph(root)
+      expect(graph.unresolved).toEqual([])
+      expect(dependentsOf(['src/shared.ts'], graph)).toEqual(['src/consumer.ts'])
+      expect(dependentsOf(['desktop/src/shared.ts'], graph)).toEqual([
+        'desktop/electron/main.ts', 'desktop/src/consumer.ts',
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('walks transitively, excludes the seeds, and terminates on cycles', () => {
     const root = fixtureRepo({
       'src/leaf.ts': 'export const leaf = 1',
@@ -117,6 +167,21 @@ describe('reverse dependency closure', () => {
 })
 
 describe('degraded resolution', () => {
+  test('follows a deleted root alias through a re-export to a script entry point', () => {
+    const root = fixtureRepo({
+      'src/bridge.ts': "export * from 'src/removed.js'",
+      'scripts/launch.ts': "await import('src/bridge')",
+    })
+    try {
+      expect(dependentFilesForChangeSet(root, ['src/removed.tsx'])).toEqual({
+        degraded: false,
+        dependents: ['scripts/launch.ts', 'src/bridge.ts'],
+      })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('retains importers of a deleted or renamed source', () => {
     const root = fixtureRepo({
       'desktop/src/consumer.ts': "import '../../src/removed.js'",
@@ -147,6 +212,18 @@ describe('degraded resolution', () => {
 
 describe('this repository', () => {
   const graph = buildModuleGraph(process.cwd())
+
+  test('links the CLI remote transport to both launchers and the phone client to its smoke', () => {
+    expect(graph.imports.get('src/main.tsx')?.has('src/cli/print.ts')).toBe(true)
+    expect(graph.imports.get('src/cli/print.ts')?.has('src/cli/remoteIO.ts')).toBe(true)
+    for (const source of ['src/cli/remoteIO.ts', 'src/utils/desktopBundledCli.ts']) {
+      const consumers = dependentsOf([source], graph, graph.fileCount)
+      expect(consumers).toContain('scripts/mobile-runtime.ts')
+      expect(consumers).toContain('desktop/sidecars/agentmates-sidecar.ts')
+    }
+    expect(dependentsOf(['mobile/src/core/localRuntime.ts'], graph))
+      .toContain('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts')
+  })
 
   test('links the cross-package couplings that prefix routing cannot see', () => {
     expect(dependentsOf(['desktop/scripts/verify-desktop-upgrade.ts'], graph))

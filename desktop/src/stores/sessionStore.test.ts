@@ -41,6 +41,7 @@ import { useTabStore } from './tabStore'
 import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
+import * as phone from '../lib/phoneWorkspace'
 
 const initialState = useSessionStore.getState()
 
@@ -244,6 +245,23 @@ describe('sessionStore', () => {
     expect(useSessionStore.getState().projectHistory[root]?.hasMore).toBe(false)
   })
 
+  it.each(['summary', 'mutation'])('stops a project archive restore after switching connections during the %s', async stage => {
+    const row = { ...makeSession('shared', '2020-01-01T00:00:00.000Z'), archived: true }
+    summaryMock.mockResolvedValue(row)
+    archiveMock.mockResolvedValue({ success: true })
+    listMock.mockResolvedValue({ sessions: [] })
+    const restoring = useSessionStore.getState().setSessionsArchived([row.id, 'second'], false)
+    if (stage === 'mutation') await Promise.resolve()
+    endConnection()
+    useSessionStore.setState({ sessions: [row] })
+    const result = await restoring
+    expect(archiveMock).toHaveBeenCalledTimes(stage === 'summary' ? 0 : 1)
+    expect(summaryMock).toHaveBeenCalledOnce()
+    expect(listMock).not.toHaveBeenCalled()
+    expect(result.failures[0]?.error).toMatchObject({ name: 'AbortError' })
+    expect(useSessionStore.getState().sessions).toEqual([row])
+  })
+
   it('returns a new session id before the background refresh completes', async () => {
     createMock.mockResolvedValue({ sessionId: 'session-optimistic-1' })
     listMock.mockImplementation(() => new Promise(() => {}))
@@ -295,6 +313,24 @@ describe('sessionStore', () => {
       .toEqual([existing.id])
   })
 
+  it.each(['create', 'branch'])('ignores a late %s result after switching away and back to the same id', async kind => {
+    const result = createDeferred<{ sessionId: string; workDir: string }>()
+    createMock.mockReturnValue(result.promise)
+    branchMock.mockReturnValue(result.promise)
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const store = useSessionStore.getState()
+    const creating = kind === 'create' ? store.createSession('/old') : store.branchSession('source', 'turn')
+    endConnection()
+    endConnection()
+    const current = makeSession('reused', '2026-10-01T00:00:00Z')
+    useSessionStore.setState({ activeSessionId: 'selected', sessions: [current] })
+    result.resolve({ sessionId: current.id, workDir: '/old' })
+    await expect(creating).rejects.toMatchObject({ name: 'AbortError' })
+    expect(useSessionStore.getState()).toMatchObject({ activeSessionId: 'selected', sessions: [current] })
+    expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+    expect(listMock).not.toHaveBeenCalled()
+  })
+
   it.each(['single', 'batch', 'placeholder'] as const)('ignores a late %s delete after a host change', async mode => {
     const item = makeSession('other-host-' + mode, '2026-05-07T00:00:00.000Z')
     const response = createDeferred<{ ok: true; successes: string[]; failures: [] }>()
@@ -343,6 +379,39 @@ describe('sessionStore', () => {
     } finally {
       signal.mockRestore()
     }
+  })
+
+  it('cancels placeholder cleanup when a phone draft arrives during socket close', async ({ onTestFinished }) => {
+    const pending = createDeferred<boolean>()
+    const signal = vi.spyOn(wsManager, 'getDisconnectSignal').mockReturnValueOnce(pending.promise)
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => {
+      signal.mockRestore()
+      host.mockRestore()
+    })
+    const id = 'late-phone-draft'
+    const deleting = useSessionStore.getState().deleteSession(id, 'placeholder')
+    workspace.saveSessionDraft(id, { input: 'last edit', attachments: [] })
+    pending.resolve(true)
+    await expect(deleting).rejects.toMatchObject({ name: 'AbortError' })
+    expect(discardMock).not.toHaveBeenCalled()
+    expect(workspace.getSessionDraft(id)?.input).toBe('last edit')
+  })
+
+  it('keeps a newer phone draft when a placeholder deletion receipt arrives late', async ({ onTestFinished }) => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    const response = createDeferred<{ ok: true }>()
+    discardMock.mockReturnValue(response.promise)
+    const id = 'newer-draft'
+    const deleting = useSessionStore.getState().deleteSession(id, 'placeholder')
+    expect(discardMock).toHaveBeenCalledWith(id)
+    workspace.saveSessionDraft(id, { input: 'late edit', attachments: [] })
+    response.resolve({ ok: true })
+    await deleting
+    expect(workspace.getSessionDraft(id)?.input).toBe('late edit')
   })
 
   it('does not query a replacement host after losing a placeholder response', async () => {
@@ -803,6 +872,104 @@ describe('sessionStore', () => {
     expect(useSessionStore.getState().sessions).toEqual([other])
     expect(useSessionStore.getState().projectHistory[firstRoot]).toBeUndefined()
     expect(useSessionStore.getState().projectHistory[secondRoot]?.initialized).toBe(true)
+  })
+
+  it.each(['page', 'expired cursor'])('ignores a late project %s on a replacement connection', async outcome => {
+    const root = '/workspace/project'
+    const item = makeSession('same-id', '2025-01-01T00:00:00.000Z', 'Current')
+    const stale = { ...item, title: 'Old', modifiedAt: '2026-01-01T00:00:00.000Z' }
+    const store = useSessionStore.getState()
+    projectHistoryMock.mockResolvedValueOnce({ sessions: [], nextCursor: 'old-cursor' })
+    await store.loadMoreProjectSessions(root)
+    if (outcome === 'page') projectHistoryMock.mockResolvedValueOnce({ sessions: [stale], nextCursor: null })
+    else projectHistoryMock.mockRejectedValueOnce(new ApiError(409, 'Expired'))
+    const old = store.loadMoreProjectSessions(root)
+    const signal = projectHistoryMock.mock.calls[1]![1].signal as AbortSignal
+    endConnection()
+    useSessionStore.setState({ sessions: [item] })
+    useTabStore.getState().openTab(item.id, item.title)
+    await old
+    expect(projectHistoryMock).toHaveBeenCalledTimes(2)
+    expect(useSessionStore.getState().sessions).toEqual([item])
+    expect(useTabStore.getState().tabs[0]?.title).toBe(item.title)
+    expect(useSessionStore.getState().projectHistory[root]).toBeUndefined()
+    expect(signal.aborted).toBe(true)
+  })
+
+  it('starts project history immediately on a replacement connection without the previous recent boundary', async () => {
+    const root = '/workspace/project'
+    const recent = makeSession('old-recent', '2025-01-01T00:00:00.000Z')
+    const fresh = makeSession('fresh', '2025-02-01T00:00:00.000Z')
+    const store = useSessionStore.getState()
+    listMock.mockResolvedValueOnce({ sessions: [recent] })
+    await store.fetchSessions()
+    const pending = createDeferred<{ sessions: typeof recent[]; nextCursor: null }>()
+    projectHistoryMock.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ sessions: [fresh], nextCursor: null })
+    const first = store.loadMoreProjectSessions(root)
+    endConnection()
+    const next = store.loadMoreProjectSessions(root)
+    pending.resolve({ sessions: [recent], nextCursor: null })
+    await Promise.all([first, next])
+    expect(projectHistoryMock).toHaveBeenCalledTimes(2)
+    expect(projectHistoryMock).toHaveBeenLastCalledWith({ projectRoot: root, limit: 50 }, expect.anything())
+    expect(useSessionStore.getState().projectHistory[root]?.sessionIds).toEqual(new Set([fresh.id]))
+  })
+
+  it('keeps previous project metadata out of a restored tab with the same ID', async () => {
+    const old = makeSession('same-project', '2026-01-01T00:00:00.000Z')
+    const fresh = makeSession(old.id, '2025-01-01T00:00:00.000Z', 'Current')
+    const store = useSessionStore.getState()
+    listMock.mockResolvedValueOnce({ sessions: [old] })
+    await store.fetchSessions()
+    store.updateSessionTitle(old.id, 'Old title')
+    store.updateSessionWorkDir(old.id, '/old')
+    endConnection()
+    store.openHistoricalSession(fresh)
+    expect(useSessionStore.getState().sessions).toEqual([fresh])
+    expect(useTabStore.getState().tabs[0]?.title).toBe(fresh.title)
+  })
+
+  it('drops a project selection before a replacement connection reuses the same ID', async () => {
+    const item = makeSession('selected', '2026-01-01T00:00:00.000Z')
+    const store = useSessionStore.getState()
+    store.openHistoricalSession(item)
+    store.enterBatchMode()
+    store.selectSessions([item.id])
+    endConnection()
+    listMock.mockResolvedValueOnce({ sessions: [{ ...item, title: 'Other host' }] })
+    await store.fetchSessions()
+    expect(useSessionStore.getState()).toMatchObject({
+      activeSessionId: null, selectedSessionIds: new Set(), isBatchMode: false,
+    })
+  })
+
+  it('releases an interrupted sidebar refresh on a replacement connection', async () => {
+    listMock.mockResolvedValueOnce({ sessions: [makeSession('old', '2026-01-01T00:00:00.000Z')] })
+    const loading = useSessionStore.getState().fetchSessions()
+    endConnection()
+    await loading
+    expect(useSessionStore.getState()).toMatchObject({ isLoading: false, sessions: [] })
+  })
+
+  it('retains the expanded project and cursor when Electron rediscovers its sidecar', async () => {
+    vi.stubGlobal('desktopHost', { isDesktop: true })
+    try {
+      const item = makeSession('old-page', '2025-01-01T00:00:00.000Z')
+      projectHistoryMock.mockResolvedValueOnce({ sessions: [item], nextCursor: 'older' })
+        .mockResolvedValue({ sessions: [], nextCursor: null })
+      const store = useSessionStore.getState()
+      await store.loadMoreProjectSessions(item.projectRoot)
+      const loading = store.loadMoreProjectSessions(item.projectRoot)
+      endConnection()
+      await loading
+      expect(useSessionStore.getState().sessions).toEqual([item])
+      expect(useSessionStore.getState().projectHistory[item.projectRoot]).toMatchObject({ nextCursor: 'older', isLoading: false })
+      await store.loadMoreProjectSessions(item.projectRoot)
+      expect(projectHistoryMock).toHaveBeenCalledTimes(3)
+      expect(projectHistoryMock).toHaveBeenLastCalledWith({ projectRoot: item.projectRoot, limit: 50, cursor: 'older' }, expect.anything())
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('keeps a reopened project request current when the canceled request finishes late', async () => {

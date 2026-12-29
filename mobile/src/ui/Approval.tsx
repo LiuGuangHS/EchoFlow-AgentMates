@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { approvalKey } from '../core/approvalHandoff'
 import type { ApiClient } from '../core/client'
 import type {
   ChatState,
@@ -60,7 +61,7 @@ export function Approval({
   workDir,
 }: {
   request: PermissionRequest
-  /** Local draft scope only. Replies continue to identify the request by requestId. */
+  /** Local draft scope only. Replies use the server's request identity. */
   ownerKey?: string
   send(message: ClientMessage): boolean
   ready: boolean
@@ -75,35 +76,32 @@ export function Approval({
   workDir?: string
 }) {
   const input = requestInput(request)
+  const key = approvalKey(request)
+  const instance = request.requestInstanceId ? { requestInstanceId: request.requestInstanceId } : {}
   const rejection = serverError?.requestId === request.requestId &&
+    (!serverError.requestInstanceId || serverError.requestInstanceId === request.requestInstanceId) &&
     serverError.permissionType === 'tool' && serverError.approvalOutcome === 'rejected'
     ? serverError : undefined
   const [submission, setSubmission] = useState({
-    requestId: request.requestId,
+    key,
     rejection,
     sent: false,
   })
-  const reset = submission.requestId !== request.requestId ||
+  const reset = submission.key !== key ||
     (rejection !== undefined && submission.rejection !== rejection)
   const sent = !reset && submission.sent
-  if (reset) setSubmission({ requestId: request.requestId, rejection, sent: false })
+  if (reset) setSubmission({ key, rejection, sent: false })
   const enabled = ready && !sent && !request.submitting && validApprovalIdentity(request)
   // Reset local drafts on a source change without releasing the request's submission lock.
-  const draftKey = JSON.stringify([request.requestId, request.agentId, ownerKey])
+  const draftKey = JSON.stringify([key, request.agentId, ownerKey])
 
   function respond(
     options: Omit<Parameters<typeof decisionResponse>[0], 'requestId' | 'toolName' | 'input'>
   ) {
     if (!enabled) return false
-    const accepted = send(
-      decisionResponse({
-        requestId: request.requestId,
-        toolName: request.toolName,
-        input,
-        ...options,
-      })
-    )
-    if (accepted) setSubmission({ requestId: request.requestId, rejection, sent: true })
+    const response = decisionResponse({ requestId: request.requestId, toolName: request.toolName, input, ...options })
+    const accepted = send({ ...response, ...instance })
+    if (accepted) setSubmission({ key, rejection, sent: true })
     return accepted
   }
 
@@ -116,7 +114,7 @@ export function Approval({
         ready={enabled}
         sent={sent}
         signalActivity={() =>
-          enabled && send({ type: 'ask_user_question_activity', requestId: request.requestId })
+          enabled && send({ type: 'ask_user_question_activity', requestId: request.requestId, ...instance })
         }
         submit={(answers) => respond({ allowed: true, answers })}
         discuss={(note) => respond({ allowed: false, note })}

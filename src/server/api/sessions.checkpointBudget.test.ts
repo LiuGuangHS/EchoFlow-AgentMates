@@ -205,6 +205,64 @@ function rewindConversation(sessionId: string, selector: object) {
   }), url, url.pathname.split('/').filter(Boolean))
 }
 
+async function previewAndRewind(sessionId: string, targetUserMessageId: string) {
+  const preview = await rewindConversation(sessionId, { targetUserMessageId, dryRun: true })
+  expect(preview.status).toBe(200)
+  const { previewToken } = await preview.json() as { previewToken: string }
+  expect(previewToken).toBeString()
+  const result = await rewindConversation(sessionId, { targetUserMessageId, previewToken })
+  expect(result.status).toBe(200)
+}
+
+test.each(['snip', 'compact'] as const)('rewind removes a later %s boundary before CLI resume', async kind => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const first = crypto.randomUUID()
+  const reply = crypto.randomUUID()
+  const target = crypto.randomUUID()
+  const boundary = crypto.randomUUID()
+  const prior = JSON.stringify({
+    type: 'system', sessionId, uuid: crypto.randomUUID(), parentUuid: null,
+    snipMetadata: { removedUuids: [crypto.randomUUID()] }, timestamp: '2026-10-01T07:59:00Z',
+  }) + '\n'
+  const kept = prior + row('user', 'first', { sessionId, uuid: first, parentUuid: null }) +
+    row('assistant', 'reply', { sessionId, uuid: reply, parentUuid: first })
+  const control = kind === 'snip'
+    ? { parentUuid: target, snipMetadata: { removedUuids: [first] } }
+    : { subtype: 'compact_boundary', parentUuid: null, logicalParentUuid: target,
+        compactMetadata: { preservedSegment: { headUuid: reply, tailUuid: reply, anchorUuid: boundary } } }
+  const extension = '  ' + JSON.stringify({ type: 'future-extension', sessionId, data: 'keep' }) + '\r\n'
+  await writeFile(file, kept + row('user', 'remove', { sessionId, uuid: target, parentUuid: reply }) +
+    JSON.stringify({ type: 'system', sessionId, uuid: boundary, ...control, timestamp: '2026-10-01T08:01:00Z' }) +
+    '\n' + extension)
+  await previewAndRewind(sessionId, target)
+  expect((await sessionService.getSessionMessages(sessionId)).map(message => message.id)).toEqual([first, reply])
+  const { loadMessagesFromJsonlPath } = await import('../../utils/conversationRecovery.js')
+  const reopened = await loadMessagesFromJsonlPath(file)
+  expect(reopened.messages.map(message => message.uuid)).toEqual([first, reply])
+  expect(await readFile(file, 'utf8')).toBe(kept + extension)
+})
+
+test('rewind keeps earlier context state and session settings without advertising the removed prompt', async () => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const first = crypto.randomUUID()
+  const target = crypto.randomUUID()
+  const record = (type: string, extra: object) => JSON.stringify({ type, sessionId, ...extra }) + '\n'
+  const state = (uuid: string, text: string) => record('last-prompt', { lastPrompt: text }) +
+    record('task-summary', { summary: text }) + record('marble-origami-snapshot', { staged: [], armed: false }) +
+    record('marble-origami-commit', { summaryUuid: uuid, summary: text })
+  const evidence = (uuid: string) => record('attribution-snapshot', { messageId: uuid }) +
+    record('summary', { leafUuid: uuid, summary: uuid })
+  const kept = row('user', 'first', { sessionId, uuid: first }) + state(first, 'first')
+  const tail = record('custom-title', { customTitle: 'renamed' }) + record('session-meta', { workDir }) + evidence(first)
+  await writeFile(file, kept + row('user', 'remove', { sessionId, uuid: target }) +
+    state(target, 'removed') + evidence(target) + tail)
+  await previewAndRewind(sessionId, target)
+  expect(await readFile(file, 'utf8')).toBe(kept + tail)
+  expect(await sessionService.getCustomTitle(sessionId)).toBe('renamed')
+})
+
 test('rewind preview and confirmation enforce the same retained budget before stopping the writer', async () => {
   const { sessionId } = await createTranscript('too large\n', 0, retainedBudget + 1024 * 1024)
   const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')

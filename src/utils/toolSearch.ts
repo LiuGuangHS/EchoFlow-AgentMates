@@ -6,7 +6,6 @@
  * loaded upfront.
  */
 
-import memoize from 'lodash-es/memoize.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -34,6 +33,7 @@ import { getMergedBetas } from './betas.js'
 import { getContextWindowForModel } from './context.js'
 import { logForDebugging } from './debug.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
+import { memoizeWithLRU } from './memoize.js'
 import { readProviderEnv } from './model/providerEnvScope.js'
 import {
   getAPIProvider,
@@ -117,12 +117,22 @@ export function getAutoToolSearchCharThreshold(model: string): number {
   return Math.floor(getAutoToolSearchTokenThreshold(model) * CHARS_PER_TOKEN)
 }
 
-/**
- * Get the total token count for all deferred tools using the token counting API.
- * Memoized by deferred tool names — cache is invalidated when MCP servers connect/disconnect.
- * Returns null if the API is unavailable (caller should fall back to char heuristic).
- */
-const getDeferredToolTokenCount = memoize(
+// A list change can replace a definition without renaming it. Give MCP tools
+// weak identities and bound the cached counts across repeated refreshes.
+const mcpDefinitionIds = new WeakMap<Tool, number>()
+let nextDefinitionId = 0
+
+function deferredDefinitionKey(tool: Tool): string | number {
+  if (!tool.isMcp && !tool.mcpInfo) return tool.name
+  let id = mcpDefinitionIds.get(tool)
+  if (id === undefined) {
+    id = ++nextDefinitionId
+    mcpDefinitionIds.set(tool, id)
+  }
+  return id
+}
+
+const getDeferredToolTokenCount = memoizeWithLRU(
   async (
     tools: Tools,
     getToolPermissionContext: () => Promise<ToolPermissionContext>,
@@ -145,11 +155,7 @@ const getDeferredToolTokenCount = memoize(
       return null // Fall back to char heuristic
     }
   },
-  (tools: Tools) =>
-    tools
-      .filter(t => isDeferredTool(t))
-      .map(t => t.name)
-      .join(','),
+  (tools: Tools) => jsonStringify(tools.filter(isDeferredTool).map(deferredDefinitionKey)),
 )
 
 /**

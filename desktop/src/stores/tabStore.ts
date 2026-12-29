@@ -13,8 +13,7 @@ import { useUIStore } from './uiStore'
 
 const TAB_STORAGE_KEY = 'agentmates-open-tabs'
 const MAX_CLOSED_SESSION_TABS = 10
-// Session ids are never reused, so a deleted one can be kept out of the closed
-// list for the life of the page. Delete flows close the tab after deleting.
+// Delete flows close the tab after deleting. A different host can reuse the ID.
 const deletedSessionIds = new Set<string>()
 
 export const SETTINGS_TAB_ID = '__settings__'
@@ -551,12 +550,12 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   restoreTabs: async () => {
-    const owner = connectionSignal()
+    const signal = connectionSignal()
     try {
       const restoreStartedWith = get()
       const runtimeSelections = useSessionRuntimeStore.getState().selections
       const restoreStillCurrent = () => {
-        if (owner.aborted) return false
+        if (signal.aborted) return false
         const current = get()
         // An explicit retry merges with live edits. Initial launch still yields to navigation.
         if (restoreStartedWith.pendingRestore) return current.pendingRestore !== null
@@ -596,7 +595,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
       }
 
       set({ pendingRestore: data })
-      const { sessions } = await sessionsApi.list({ limit: 200 })
+      const { sessions } = await sessionsApi.list({ limit: 200 }, { signal })
       if (!restoreStillCurrent()) return
       const sessionsById = new Map(sessions.map((session) => [session.id, session]))
       const missingIds = new Set<string>()
@@ -611,9 +610,10 @@ export const useTabStore = create<TabStore>((set, get) => ({
         if (!sessionId || sessionsById.has(sessionId) || missingIds.has(sessionId)) continue
         if (!stillPending(sessionId)) continue
         try {
-          const session = await sessionsApi.getSummary(sessionId)
+          const session = await sessionsApi.getSummary(sessionId, { signal })
           if (!restoreStillCurrent()) return
           if (!stillPending(sessionId)) continue
+          if (session.id !== sessionId) throw new Error('Mismatched session summary')
           sessionsById.set(sessionId, session)
         } catch (error) {
           if (!restoreStillCurrent()) return
@@ -693,14 +693,14 @@ export const useTabStore = create<TabStore>((set, get) => ({
         pendingRestore: null,
       })
     } catch (error) {
-      if (owner.aborted) return
+      if (signal.aborted) return
       console.error('[tabs] Restoring tabs failed:', error)
       useUIStore.getState().addToast({
         type: 'error',
         message: t('tabs.restoreFailed'),
         action: {
           label: t('common.retry'),
-          onClick: () => { if (!owner.aborted) void get().restoreTabs() },
+          onClick: () => { if (!signal.aborted) void get().restoreTabs() },
         },
       })
     }
@@ -710,6 +710,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
 // A pending layout is merged with live tabs on save or retry. Only the
 // connection that supplied its session metadata can complete that merge.
 subscribeConnection(() => {
+  deletedSessionIds.clear()
   if (useTabStore.getState().pendingRestore) useTabStore.setState({ pendingRestore: null })
 })
 

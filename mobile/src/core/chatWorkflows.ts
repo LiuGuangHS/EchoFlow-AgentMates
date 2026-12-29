@@ -4,12 +4,18 @@ import { sessionPath } from './operations'
 type RunStatus = 'running' | 'completed' | 'failed' | 'stopped'
 type WorkflowAgent = {
   type: 'workflow_agent'
+  /** Only an unambiguous sidecar can supply a transcript link. */
   agentId?: string
+  reportedAgentId?: string | null
   index: number
   label: string
   state: 'start' | 'progress' | 'done' | 'error'
   phaseIndex?: number
   phaseTitle?: string
+  queuedAt?: number
+  startedAt?: number
+  cached?: boolean
+  blocked?: boolean
   skipped?: boolean
   error?: string
 }
@@ -66,7 +72,22 @@ function status(value: unknown): RunStatus | undefined {
   if (value === 'running' || value === 'completed' || value === 'failed' || value === 'stopped') return value
 }
 
-function progressRow(value: unknown, sidecar: boolean): Progress | undefined {
+// A run receipt can settle a slot without supplying the member's own outcome.
+export function workflowMemberStatus(agent: WorkflowAgent, run: RunStatus) {
+  if (agent.blocked) return 'failed'
+  if (agent.state === 'done' && !agent.skipped) return agent.cached ? 'cached' : 'completed'
+  const queued = !!agent.queuedAt && !agent.startedAt
+  if (agent.state === 'error') {
+    if (agent.skipped && (agent.error === 'skipped by user' || (!agent.error && run !== 'stopped'))) return 'skipped'
+    if (agent.error || (!agent.skipped && run !== 'failed')) return 'failed'
+  } else if (run === 'running' && agent.state !== 'done') {
+    if (agent.state === 'progress' || agent.startedAt) return 'running'
+    return queued ? 'queued' : 'pending'
+  }
+  return queued ? 'notStarted' : 'interrupted'
+}
+
+function progressRow(value: unknown, sidecar: boolean, identities?: Map<number, string | null>): Progress | undefined {
   const row = record(value)
   if (!row) return
   const position = sidecar ? row.agentIndex : row.index
@@ -79,27 +100,65 @@ function progressRow(value: unknown, sidecar: boolean): Progress | undefined {
   const { state } = row
   const label = text(row.label)
   if (!label || !(state === 'start' || state === 'progress' || state === 'done' || state === 'error')) return
+  const owner = identities?.get(position)
+  const id = row.agentId
+  const invalid = id !== undefined && (typeof id !== 'string' || !/^[\w-]{1,256}$/.test(id) || (owner && id !== owner))
   return {
     type: 'workflow_agent', index: position, label: label.slice(0, 256), state,
+    reportedAgentId: invalid ? null : text(id),
+    ...(owner && !invalid && !row.skipped && !row.cached && !row.blocked && { agentId: owner }),
     phaseIndex: index(row.phaseIndex) ? row.phaseIndex : undefined,
     phaseTitle: text(row.phaseTitle)?.slice(0, 256),
+    queuedAt: launchTime(row.queuedAt),
+    startedAt: launchTime(row.startedAt),
+    cached: row.cached === true,
+    blocked: row.blocked === true,
     skipped: row.skipped === true,
     error: text(row.error)?.slice(0, 512),
   }
 }
 
-function mergeProgress(previous: Progress[], updates: unknown, sidecar = false): Progress[] {
-  if (!Array.isArray(updates) || !updates.length) return previous
-  const rows = new Map(previous.map(row => [row.type + ':' + row.index, row]))
+function* readProgress(updates: unknown, identities?: Map<number, string | null>, sidecar = false) {
+  if (!Array.isArray(updates)) return
   for (const item of updates) {
-    const row = progressRow(item, sidecar)
-    if (!row) continue
+    const row = progressRow(item, sidecar, identities)
+    if (row) yield row
+  }
+}
+
+function mergeAgent(before: WorkflowAgent, next: WorkflowAgent, run: RunStatus, fromHistory: boolean) {
+  // Reused indexes can leave a snapshot for an older member in either order.
+  if (next.reportedAgentId === null) return before
+  if (before.reportedAgentId === null) return next
+  const previousId = before.agentId ?? before.reportedAgentId
+  const nextId = next.agentId ?? next.reportedAgentId
+  if (previousId && nextId && previousId !== nextId) return before
+  const outcome = workflowMemberStatus(before, run)
+  const incoming = workflowMemberStatus(next, run)
+  const terminal = before.state === 'done' || before.state === 'error'
+  const inferred = outcome === 'interrupted' || outcome === 'notStarted'
+  const keep = terminal
+    ? !inferred || next.state === 'start' || next.state === 'progress' || incoming === 'interrupted' || incoming === 'notStarted'
+    : (before.state === 'progress' && next.state === 'start') || (fromHistory && before.state === next.state)
+  const chosen = keep ? before : next
+  const link = before.agentId ?? next.agentId
+  return {
+    ...chosen,
+    reportedAgentId: previousId ?? nextId,
+    queuedAt: before.queuedAt ?? next.queuedAt,
+    startedAt: before.startedAt ?? next.startedAt,
+    ...(link && !chosen.skipped && !chosen.cached && !chosen.blocked && { agentId: link }),
+  }
+}
+
+function mergeProgress(previous: Progress[], updates: Iterable<Progress>, run: RunStatus, fromHistory = false): Progress[] {
+  const rows = new Map(previous.map(row => [row.type + ':' + row.index, row]))
+  for (const row of updates) {
     const key = row.type + ':' + row.index
     const before = rows.get(key)
-    if (before?.type === 'workflow_agent' && (before.state === 'done' || before.state === 'error') &&
-        row.type === 'workflow_agent' && (row.state === 'start' || row.state === 'progress')) continue
-    if (before?.type === 'workflow_agent' && before.agentId && row.type === 'workflow_agent') row.agentId = before.agentId
-    rows.set(key, row)
+    if (fromHistory && before?.type === 'workflow_phase') continue
+    rows.set(key, before?.type === 'workflow_agent' && row.type === 'workflow_agent'
+      ? mergeAgent(before, row, run, fromHistory) : row)
     if (rows.size > MAX_ROWS) rows.delete(rows.keys().next().value!)
   }
   return [...rows.values()]
@@ -148,7 +207,7 @@ export function workflowEvent(
     name: name?.slice(0, 256) ?? previous?.name ?? '工作流',
     status: nextStatus,
     startedAt: current?.startedAt ?? startedAt,
-    progress: settleProgress(mergeProgress(current?.progress ?? [], updates), nextStatus),
+    progress: settleProgress(mergeProgress(current?.progress ?? [], readProgress(updates), nextStatus), nextStatus),
     result: text(data.result)?.slice(0, 4096),
     error: (text(data.error) ?? (nextStatus === 'failed' || nextStatus === 'stopped' ? text(data.summary) : undefined))?.slice(0, 1024),
     previousTasks: resumed ? retiredTasks(previous) : current?.previousTasks,
@@ -173,9 +232,6 @@ export function parseWorkflowHistory(raw: unknown): ChatWorkflow[] {
     const key = JSON.stringify([ownerAgentId, runId])
     if (seen.has(key)) continue
     seen.add(key)
-    const persisted = mergeProgress([], row.progress)
-    const progress = persisted.some(entry => entry.type === 'workflow_agent')
-      ? persisted : mergeProgress(persisted, row.agents, true)
     // A transcript has no parent tool call. Match the sidecar within this attempt only.
     const identities = new Map<number, string | null>()
     for (const agent of Array.isArray(row.agents) ? row.agents : []) {
@@ -185,9 +241,14 @@ export function parseWorkflowHistory(raw: unknown): ChatWorkflow[] {
       const previous = identities.get(agent.agentIndex)
       identities.set(agent.agentIndex, valid && (previous === undefined || previous === id) ? id : null)
     }
-    for (const step of progress) {
-      const id = identities.get(step.index)
-      if (step.type === 'workflow_agent' && id && !step.skipped) step.agentId = id
+    const persisted = mergeProgress([], readProgress(row.progress, identities), state)
+    const progress = persisted.some(entry => entry.type === 'workflow_agent')
+      ? persisted : mergeProgress(persisted, readProgress(row.agents, identities, true), state)
+    if (progress !== persisted) {
+      // Older hosts copied the run summary onto every unfinished sidecar.
+      for (const step of progress) {
+        if (step.type === 'workflow_agent' && step.error === text(row.error)?.slice(0, 512)) delete step.error
+      }
     }
     results.push({
       taskId, runId, ownerAgentId, name: text(row.workflowName)?.slice(0, 256) ?? '工作流',
@@ -257,7 +318,7 @@ export function mergeWorkflowHistory(live: ChatWorkflow[], history: ChatWorkflow
       ...last, runId: saved.runId, startedAt: run.startedAt ?? saved.startedAt, previousTasks: run.previousTasks,
       name: saved.name === '工作流' ? run.name : saved.name,
       result: last.result ?? saved.result, error: last.error ?? saved.error,
-      progress: settleProgress(mergeProgress(saved.progress, run.progress), last.status),
+      progress: settleProgress(mergeProgress(run.progress, saved.progress, last.status, true), last.status),
     })
   }
   for (const item of remaining) {

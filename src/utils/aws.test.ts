@@ -1,9 +1,57 @@
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime'
-import { expect, test } from 'bun:test'
+import { expect, mock, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { clearAwsIniCache, isAwsCredentialsProviderError, isValidAwsStsOutput } from './aws.js'
+import {
+  checkStsCallerIdentity,
+  clearAwsIniCache,
+  isAwsCredentialsProviderError,
+  isValidAwsStsOutput,
+  loadStsClient,
+} from './aws.js'
+
+class GetCallerIdentityCommand {
+  constructor(readonly input: unknown) {}
+}
+
+test.each(['success', 'failure'])('STS releases its client after caller identity %s', async outcome => {
+  const failure = new Error('STS unavailable')
+  const events: string[] = []
+  const STSClient = mock(function () {
+    return {
+      async send(command: GetCallerIdentityCommand) {
+        expect(command).toBeInstanceOf(GetCallerIdentityCommand)
+        expect(command.input).toEqual({})
+        await Promise.resolve()
+        events.push('settled')
+        if (outcome === 'failure') throw failure
+        return { Account: '123456789012' }
+      },
+      destroy() {
+        events.push('destroyed')
+      },
+    }
+  })
+  mock.module('@aws-sdk/client-sts', () => ({ STSClient, GetCallerIdentityCommand }))
+
+  if (outcome === 'failure') {
+    await expect(checkStsCallerIdentity()).rejects.toBe(failure)
+  } else {
+    expect(await checkStsCallerIdentity()).toBeUndefined()
+  }
+  expect(STSClient).toHaveBeenCalledTimes(1)
+  expect(events).toEqual(['settled', 'destroyed'])
+})
+
+test('STS preflight only loads the SDK', async () => {
+  const STSClient = mock(function () {
+    throw new Error('Unexpected STS client construction')
+  })
+  mock.module('@aws-sdk/client-sts', () => ({ STSClient, GetCallerIdentityCommand }))
+  expect(await loadStsClient()).toMatchObject({ STSClient, GetCallerIdentityCommand })
+  expect(STSClient).not.toHaveBeenCalled()
+})
 
 test('the provider boundary discriminates credential errors and validates exported STS fields', () => {
   expect(isAwsCredentialsProviderError({ name: 'CredentialsProviderError' })).toBe(true)

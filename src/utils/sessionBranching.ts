@@ -1,6 +1,7 @@
 import { randomUUID, type UUID } from 'crypto'
-import { linkSync, statSync } from 'node:fs'
-import { open, readFile, readdir, stat, unlink } from 'node:fs/promises'
+import { LRUCache } from 'lru-cache'
+import { linkSync, statSync, type BigIntStats } from 'node:fs'
+import { open, readdir, stat, unlink, type FileHandle } from 'node:fs/promises'
 import * as path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type {
@@ -14,9 +15,11 @@ import type { SystemCompactBoundaryMessage } from '../types/message.js'
 import type { ContentReplacementRecord } from './toolResultStorage.js'
 import { parseJSONL } from './json.js'
 import { isCompactBoundaryMessage } from './messages.js'
-import { buildConversationChain, isTranscriptMessage, loadTranscriptFile } from './sessionStorage.js'
+import { buildConversationChain, isTranscriptMessage, loadTranscriptFile, snippedUuids } from './sessionStorage.js'
+import { sanitizePath } from './sessionStoragePortable.js'
 import { jsonStringify } from './slowOperations.js'
 import { escapeRegExp } from './stringUtils.js'
+import { withResolvers } from './withResolvers.js'
 
 type SessionMetaEntry = {
   type: 'session-meta'
@@ -101,6 +104,7 @@ export type CreateSessionBranchOptions = {
   sourceTranscriptPath: string
   title?: string
   targetMessageId?: string
+  /** An independently known directory, never a latest-session projection for an older target. */
   sourceWorkDir?: string | null
   sourceRepository?: unknown
   sourceWorktreeSession?: PersistedWorktreeSession | null
@@ -132,6 +136,7 @@ type BranchHistory = {
   chain: TranscriptMessage[]
   replacements: ContentReplacementRecord[]
   cutoff?: number
+  compacted?: { workDir?: string; resumeDir?: string }
 }
 
 function isTranscriptEntry(entry: RawEntry): entry is TranscriptEntry & { isSynthetic?: boolean } {
@@ -264,9 +269,7 @@ function restoreBranchSegment(
 function bridgeSnippedRows(messages: Map<UUID, TranscriptMessage>) {
   const skipped = new Map<UUID, UUID | null>()
   for (const row of messages.values()) {
-    const snip = (row as { snipMetadata?: { removedUuids?: UUID[] } }).snipMetadata
-    if (!Array.isArray(snip?.removedUuids)) continue
-    for (const uuid of snip.removedUuids) {
+    for (const uuid of snippedUuids(row)) {
       const removed = messages.get(uuid)
       if (removed) skipped.set(uuid, removed.parentUuid)
     }
@@ -321,7 +324,52 @@ function buildTargetChain(messages: Map<UUID, TranscriptMessage>, target: Transc
   return buildConversationChain(messages, target)
 }
 
-function historyAtTarget(entries: RawEntry[], sourceId: string, targetId: string): BranchHistory {
+function recordedDirectory(value: unknown): value is string {
+  return typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0')
+}
+
+// A compact cuts the physical chain. Follow its logical parent before
+// relinking retained rows. Older boundaries without a link need one consistent
+// main history and a recorded path that maps back to this transcript folder.
+function directoriesBeforeCompact(
+  entries: RawEntry[],
+  sourceId: string,
+  boundary: TranscriptEntry & SystemCompactBoundaryMessage,
+  projectDir: string,
+) {
+  let parent: UUID | null | undefined = boundary.logicalParentUuid
+  const linked = parent !== undefined
+  const removed = new Set<UUID>()
+  let directory: string | undefined
+  let resumeDir: string | undefined
+  let moved = false
+  for (let index = entries.indexOf(boundary) - 1; index >= 0; index--) {
+    const row = entries[index]!
+    if (!isSourceEntry(row, sourceId) || !isTranscriptEntry(row)) continue
+    if (parent !== undefined && row.uuid !== parent) {
+      if (linked) continue
+      return
+    }
+    if ((row.type === 'user' || row.type === 'assistant') && !row.message) return
+    for (const uuid of snippedUuids(row)) removed.add(uuid)
+    if (!removed.has(row.uuid) && recordedDirectory(row.cwd) && directory !== row.cwd) {
+      if (directory) moved = true
+      directory = row.cwd
+      if (sanitizePath(directory.normalize('NFC')) === projectDir) {
+        if (resumeDir && resumeDir !== directory) return
+        resumeDir = directory
+      }
+    }
+    parent = isCompactBoundaryMessage(row) ? row.logicalParentUuid ?? null : row.parentUuid
+    if (!parent && linked) break
+  }
+  if (parent !== null || (!linked && !resumeDir)) return
+  // The CLI can start in one project and enter a checkout. Only the former
+  // identifies its storage folder; a change alone cannot establish workDir.
+  return { workDir: moved ? undefined : directory, resumeDir }
+}
+
+function historyAtTarget(entries: RawEntry[], sourceId: string, targetId: string, projectDir: string): BranchHistory {
   const messages = new Map<UUID, TranscriptMessage>()
   const progress = new Map<UUID, UUID | null>()
   const replacements: ContentReplacementRecord[] = []
@@ -356,6 +404,7 @@ function historyAtTarget(entries: RawEntry[], sourceId: string, targetId: string
     }
   }
 
+  const compacted = boundary && directoriesBeforeCompact(entries, sourceId, boundary, projectDir)
   if (boundary) restoreBranchSegment(messages, boundary)
   bridgeSnippedRows(messages)
   const target = messages.get(targetId as UUID)
@@ -371,15 +420,120 @@ function historyAtTarget(entries: RawEntry[], sourceId: string, targetId: string
     const ids = new Set(extractToolResultIds(target))
     replacements.push(...next.replacements.filter(record => ids.has(record.toolUseId)))
   }
-  return { chain, cutoff, replacements }
+  return { chain, cutoff, replacements, compacted: chain[0] === boundary ? compacted : undefined }
 }
 
-async function readRawEntries(filePath: string): Promise<RawEntry[]> {
-  const content = await readFile(filePath)
-  return parseJSONL<RawEntry>(content).filter(entry => !!entry && typeof entry === 'object')
+// Split only at LF bytes so a long record or a split UTF-8 character survives
+// intact. Keep fragments until the line ends, then concatenate them once.
+async function* readBatches(file: FileHandle, size: number, assertCurrent?: () => void) {
+  const fragments: Buffer[] = []
+  for (let offset = 0; offset < size;) {
+    assertCurrent?.()
+    const chunk = Buffer.allocUnsafe(Math.min(size - offset, 256 * 1024))
+    const { bytesRead } = await file.read(chunk, 0, chunk.length, offset)
+    if (!bytesRead) throw new SessionBranchingError('SOURCE_CHANGED', 'Session changed while branching. Reload the conversation and try again.')
+    offset += bytesRead
+    const bytes = chunk.subarray(0, bytesRead)
+    const end = offset === size ? bytesRead : bytes.lastIndexOf(10) + 1
+    if (end) {
+      const complete = bytes.subarray(0, end)
+      const data = fragments.length ? Buffer.concat([...fragments, complete]) : complete
+      fragments.length = 0
+      yield parseJSONL<RawEntry>(data)
+    }
+    if (end < bytesRead) fragments.push(bytes.subarray(end))
+  }
 }
 
-async function listExistingTitles(projectDirPath: string, assertCurrent?: () => void): Promise<string[]> {
+async function readBranchSource(options: CreateSessionBranchOptions, size: number): Promise<RawEntry[]> {
+  const { sourceTranscriptPath, sourceSessionId, assertCurrent } = options
+  const target = options.antigravity ? undefined : options.targetMessageId
+  const file = await open(sourceTranscriptPath, 'r')
+  const entries: RawEntry[] = []
+  let pastTarget = false
+  let adjacent = false
+  try {
+    for await (const batch of readBatches(file, size, assertCurrent)) {
+      for (const entry of batch) {
+        if (!entry || typeof entry !== 'object') continue
+        // Beyond the target only the adjacent replacement, ownership and
+        // naming still matter. Never retain the remainder of a long chat.
+        if (pastTarget) {
+          if (isSessionMetaEntry(entry) || isWorktreeStateEntry(entry) || entry.type === 'custom-title' ||
+              (adjacent && isMainReplacement(entry, sourceSessionId))) {
+            entries.push(entry)
+          }
+          adjacent = false
+          continue
+        }
+        entries.push(entry)
+        if (target && (entry.type === 'user' || entry.type === 'assistant') &&
+            entry.uuid === target && entry.message && isSourceEntry(entry, sourceSessionId)) {
+          pastTarget = true
+          adjacent = true
+        }
+      }
+    }
+    return entries
+  } finally {
+    await file.close()
+  }
+}
+
+function lastCustomTitle(entries: RawEntry[]): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (entry?.type === 'custom-title' && typeof entry.customTitle === 'string') return entry.customTitle
+  }
+}
+
+function transcriptVersion(file: BigIntStats): string {
+  return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}`
+}
+
+// Cache absence too: an untitled transcript has no tail marker to stop at.
+const siblingTitles = new LRUCache<string, { version: string; title?: string }>({ max: 2048 })
+
+async function readSiblingTitle(filePath: string, assertCurrent?: () => void): Promise<string | undefined> {
+  const version = transcriptVersion(await stat(filePath, { bigint: true }))
+  const cached = siblingTitles.get(filePath)
+  if (cached?.version === version) return cached.title
+  const title = await scanSiblingTitle(filePath, assertCurrent)
+  if ((!title || title.length <= 4096) && version === transcriptVersion(await stat(filePath, { bigint: true }))) {
+    siblingTitles.set(filePath, { version, title })
+  }
+  return title
+}
+
+async function scanSiblingTitle(filePath: string, assertCurrent?: () => void): Promise<string | undefined> {
+  const file = await open(filePath, 'r')
+  try {
+    let { size } = await file.stat()
+    const tail = Buffer.allocUnsafe(Math.min(size, 8192))
+    const start = size - tail.length
+    const { bytesRead } = await file.read(tail, 0, tail.length, start)
+    if (bytesRead === tail.length) {
+      // Ignore the partial first line. An empty custom title clears an older one.
+      const first = start ? tail.indexOf(10) + 1 : 0
+      if (!start || first) {
+        const title = lastCustomTitle(parseJSONL<RawEntry>(tail.subarray(first)))
+        if (title !== undefined || !start) return title
+        size = start + first
+      }
+    }
+    let last: string | undefined
+    for await (const batch of readBatches(file, size, assertCurrent)) {
+      last = lastCustomTitle(batch) ?? last
+    }
+    return last
+  } finally {
+    await file.close()
+  }
+}
+
+type SourceTitle = { name: string; title: string | undefined }
+
+async function listExistingTitles(projectDirPath: string, assertCurrent?: () => void, source?: SourceTitle): Promise<string[]> {
   let dirents: import('fs').Dirent[]
   try {
     dirents = await readdir(projectDirPath, { withFileTypes: true })
@@ -392,18 +546,12 @@ async function listExistingTitles(projectDirPath: string, assertCurrent?: () => 
     if (!dirent.isFile() || !dirent.name.endsWith('.jsonl')) continue
     assertCurrent?.()
     try {
-      const entries = await readRawEntries(path.join(projectDirPath, dirent.name))
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const entry = entries[i]
-        if (
-          entry?.type === 'custom-title' &&
-          typeof (entry as Record<string, unknown>).customTitle === 'string'
-        ) {
-          titles.push((entry as Record<string, unknown>).customTitle as string)
-          break
-        }
-      }
+      const title = dirent.name === source?.name
+        ? source.title
+        : await readSiblingTitle(path.join(projectDirPath, dirent.name), assertCurrent)
+      if (title) titles.push(title)
     } catch {
+      assertCurrent?.()
       continue
     }
   }
@@ -433,9 +581,10 @@ export async function getUniqueForkName(
   baseName: string,
   projectDirPath: string,
   assertCurrent?: () => void,
+  source?: SourceTitle,
 ): Promise<string> {
   const existingTitles = new Set(
-    (await listExistingTitles(projectDirPath, assertCurrent))
+    (await listExistingTitles(projectDirPath, assertCurrent, source))
       .map((title) => title.trim())
       .filter(Boolean),
   )
@@ -461,6 +610,22 @@ export async function getUniqueForkName(
     nextNumber++
   }
   return `${baseName} (Branch ${nextNumber})`
+}
+
+// Other requests may already have scanned this directory when the new file
+// becomes visible. Serialize naming through publication for each title family.
+const titleQueues = new Map<string, Promise<void>>()
+
+async function acquireForkTitle(projectDir: string, baseName: string) {
+  const key = path.resolve(projectDir) + '\0' + baseName
+  const previous = titleQueues.get(key)
+  const turn = withResolvers<void>()
+  titleQueues.set(key, turn.promise)
+  if (previous) await previous
+  return () => {
+    if (titleQueues.get(key) === turn.promise) titleQueues.delete(key)
+    turn.resolve()
+  }
 }
 
 function buildBranchEntries(
@@ -520,7 +685,7 @@ function buildBranchEntries(
     }
 
     if (!include) return []
-    if (cutoff !== undefined && isWorktreeStateEntry(entry) && entry.worktreeSession === null) {
+    if (!antigravity && isWorktreeStateEntry(entry) && entry.worktreeSession === null) {
       return [{ ...entry, sessionId: forkSessionId }]
     }
     if (isWorktreeStateEntry(entry) && entry.worktreeSession) {
@@ -556,23 +721,112 @@ function buildBranchEntries(
   return entries
 }
 
-function ensureSyntheticSessionMeta(
-  preservedMetadataEntries: RawEntry[],
-  sourceWorkDir: string | null | undefined,
-  sourceRepository: unknown,
-): RawEntry[] {
-  const hasSessionMeta = preservedMetadataEntries.some(isSessionMetaEntry)
-  if (hasSessionMeta || (!sourceWorkDir && sourceRepository === undefined)) {
-    return preservedMetadataEntries
+// Enter/ExitWorktree records the transition before the server can append
+// its next workDir patch. Ordinary message cwd changes do not move a project.
+function applyBranchDirectory(
+  entries: RawEntry[],
+  { sourceWorkDir, sourceRepository, sourceWorktreeSession, targetMessageId }: CreateSessionBranchOptions,
+  { cutoff, compacted }: BranchHistory,
+  useLaunchMeta: boolean,
+): string | null {
+  const historical = cutoff !== undefined
+  let priorCwd = compacted?.workDir
+  let messageCwd: string | undefined
+  let conflictingAncestors = false
+  let hasMeta = false
+  let recorded: string | undefined
+  let workDir: string | undefined
+  let active: PersistedWorktreeSession | undefined
+  let beforeWorktree: string | undefined
+  for (const entry of entries) {
+    if (isSessionMetaEntry(entry)) {
+      hasMeta = true
+      if (typeof entry.workDir === 'string') {
+        recorded = entry.workDir
+        if (recorded.trim()) workDir = recorded
+      }
+    }
+    if (isTranscriptEntry(entry)) {
+      // Keep the discarded prefix's cwd on the copied boundary. A later cwd
+      // can then win at its own turn without moving an earlier nested fork.
+      if (priorCwd && !workDir && isCompactBoundaryMessage(entry) && !entry.cwd) entry.cwd = priorCwd
+      if (typeof entry.cwd !== 'string' || !entry.cwd.trim()) continue
+      if (messageCwd && messageCwd !== entry.cwd) conflictingAncestors = true
+      messageCwd = entry.cwd
+      if (entry.uuid === targetMessageId) conflictingAncestors = false
+      continue
+    }
+    if (!isWorktreeStateEntry(entry)) continue
+    if (entry.worktreeSession === null) {
+      if (active && workDir === active.worktreePath) {
+        // A missing cwd after an exit must not resurrect the last message
+        // inside the checkout (which may itself be in a subdirectory).
+        priorCwd = active.originalCwd
+        workDir = beforeWorktree
+        if (!historical) workDir ??= sourceWorkDir && sourceWorkDir !== active.worktreePath ? sourceWorkDir : priorCwd
+        messageCwd = undefined
+        conflictingAncestors = false
+      }
+      active = undefined
+    } else if (typeof entry.worktreeSession?.worktreePath === 'string' && entry.worktreeSession.worktreePath) {
+      // The CLI may re-stamp the same state when flushing metadata.
+      if (!active) beforeWorktree = workDir !== entry.worktreeSession.worktreePath ? workDir : undefined
+      active = entry.worktreeSession
+      workDir = active.worktreePath
+    }
   }
+  if (historical) {
+    if (active && workDir !== active.worktreePath) {
+      throw new SessionBranchingError('INVALID_TARGET', 'Working directory conflicts with the active checkout at the selected message')
+    }
+    // An internal caller can provide a known launch directory and checkout
+    // separately, before the first message in that checkout was recorded.
+    if (active && sourceWorktreeSession?.worktreePath === active.worktreePath &&
+        sourceWorkDir && sourceWorkDir === recorded && messageCwd === recorded) {
+      workDir = recorded
+    }
+    if (!workDir && conflictingAncestors) {
+      throw new SessionBranchingError('INVALID_TARGET', 'Conflicting working directories in the selected history')
+    }
+    workDir ??= messageCwd ?? priorCwd
+    if (!workDir && useLaunchMeta) workDir = sourceWorkDir ?? undefined
+    if (!recordedDirectory(workDir)) {
+      throw new SessionBranchingError('INVALID_TARGET', 'Cannot determine the working directory at the selected message')
+    }
+  } else if (!hasMeta) {
+    workDir ??= sourceWorkDir ?? messageCwd
+  }
+  const repository = hasMeta || !useLaunchMeta ? undefined : sourceRepository
+  if ((workDir && workDir !== recorded) || repository !== undefined) {
+    entries.push({
+      type: 'session-meta',
+      isMeta: true,
+      ...(workDir ? { workDir } : {}),
+      ...(repository !== undefined ? { repository } : {}),
+      timestamp: new Date().toISOString(),
+    })
+  }
+  return workDir ?? sourceWorkDir ?? messageCwd ?? null
+}
 
-  return [{
-    type: 'session-meta',
-    isMeta: true,
-    ...(sourceWorkDir ? { workDir: sourceWorkDir } : {}),
-    ...(sourceRepository !== undefined ? { repository: sourceRepository } : {}),
-    timestamp: new Date().toISOString(),
-  }, ...preservedMetadataEntries]
+// A compact can discard the only turn from the CLI's startup subdirectory.
+// Keep that recorded cwd for --resume <id>, separate from the active workDir.
+function preserveResumeDirectory(
+  entries: RawEntry[],
+  source: RawEntry[],
+  { sourceTranscriptPath, sourceSessionId }: CreateSessionBranchOptions,
+  { cutoff, compacted }: BranchHistory,
+) {
+  if (!compacted?.resumeDir && !entries.some(isWorktreeStateEntry)) return
+  const folder = path.basename(path.dirname(sourceTranscriptPath))
+  const matches = (cwd: unknown) => recordedDirectory(cwd) && sanitizePath(cwd.normalize('NFC')) === folder
+  if (entries.some(row => ('cwd' in row && matches(row.cwd)) || (isSessionMetaEntry(row) && matches(row.workDir)))) return
+  let cwd = compacted?.resumeDir
+  if (cutoff === undefined) {
+    const row = source.find(row => isSourceEntry(row, sourceSessionId) && 'cwd' in row && matches(row.cwd))
+    if (row && 'cwd' in row && typeof row.cwd === 'string') cwd = row.cwd
+  }
+  if (cwd) entries.unshift({ type: 'session-meta', isMeta: true, cwd, timestamp: new Date().toISOString() })
 }
 
 function ensureSyntheticWorktreeState(
@@ -616,7 +870,9 @@ async function selectBranchHistory(entries: RawEntry[], options: CreateSessionBr
   if (antigravity) {
     return { chain: antigravityHistory(entries, sourceSessionId, antigravity), replacements: [] }
   }
-  if (targetMessageId) return historyAtTarget(entries, sourceSessionId, targetMessageId)
+  if (targetMessageId) {
+    return historyAtTarget(entries, sourceSessionId, targetMessageId, path.basename(path.dirname(sourceTranscriptPath)))
+  }
 
   // CLI /branch follows the latest active leaf and copies its original records.
   const transcript = await loadTranscriptFile(sourceTranscriptPath, { keepAllLeaves: true })
@@ -641,8 +897,6 @@ export async function createSessionBranch(
     sourceTranscriptPath,
     title,
     targetMessageId,
-    sourceWorkDir,
-    sourceRepository,
     sourceWorktreeSession,
     assertCurrent,
   } = options
@@ -653,7 +907,7 @@ export async function createSessionBranch(
   let sourceEntries
   try {
     source = await stat(sourceTranscriptPath, { bigint: true })
-    sourceEntries = await readRawEntries(sourceTranscriptPath)
+    sourceEntries = await readBranchSource(options, Number(source.size))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new SessionBranchingError(
@@ -665,7 +919,8 @@ export async function createSessionBranch(
   }
   assertCurrent?.()
 
-  const { chain, cutoff, replacements } = await selectBranchHistory(sourceEntries, options)
+  const history = await selectBranchHistory(sourceEntries, options)
+  const { chain, cutoff, replacements } = history
   const historical = cutoff !== undefined
   if (chain.length === 0) {
     throw new SessionBranchingError(
@@ -712,10 +967,6 @@ export async function createSessionBranch(
     parentUuid = entry.uuid
   }
 
-  const firstPrompt = deriveFirstPrompt(forkedMessages.find(message => message.type === 'user'))
-  const effectiveTitle = await getUniqueForkName(title ?? firstPrompt, projectDirPath, assertCurrent)
-  assertCurrent?.()
-
   let entries = buildBranchEntries(
     sourceEntries,
     forkedMessages,
@@ -728,59 +979,55 @@ export async function createSessionBranch(
   // change must not reappear via synthetic metadata for an older fork.
   const useLaunchMeta = !historical || !sourceEntries.some(isSessionMetaEntry)
   const useLaunchWorktree = !options.antigravity && (!historical || !sourceEntries.some(isWorktreeStateEntry))
-  const messageCwd = branchMessageEntries.findLast(entry => typeof entry.cwd === 'string')?.cwd
-  const workDir = historical
-    ? messageCwd ?? (useLaunchMeta ? sourceWorkDir : undefined)
-    : sourceWorkDir
-  entries = ensureSyntheticSessionMeta(
-    entries,
-    workDir,
-    useLaunchMeta ? sourceRepository : undefined,
-  )
   entries = ensureSyntheticWorktreeState(
     entries,
     forkSessionId,
     useLaunchWorktree ? sourceWorktreeSession : undefined,
   )
+  const workDir = applyBranchDirectory(entries, options, history, useLaunchMeta)
+  preserveResumeDirectory(entries, sourceEntries, options, history)
 
-  entries.push({
-    type: 'custom-title',
-    sessionId: forkSessionId,
-    customTitle: effectiveTitle,
-  })
-
-  const content = `${entries.map(entry => jsonStringify(entry)).join('\n')}\n`
-  // Only complete transcripts may be discovered by another window or the index.
-  const temporary = path.join(projectDirPath, `.branch-${randomUUID()}.tmp`)
-  const file = await open(temporary, 'wx', 0o600)
+  const baseName = title ?? deriveFirstPrompt(forkedMessages.find(message => message.type === 'user'))
+  const release = await acquireForkTitle(projectDirPath, baseName)
+  let effectiveTitle: string
   try {
-    try {
-      await file.writeFile(content, 'utf8')
-      await file.sync()
-    } finally {
-      await file.close()
-    }
     assertCurrent?.()
-    const current = statSync(sourceTranscriptPath, { bigint: true, throwIfNoEntry: false })
-    if (!current || current.dev !== source.dev || current.ino !== source.ino ||
-        current.size !== source.size || current.mtimeNs !== source.mtimeNs || current.ctimeNs !== source.ctimeNs) {
-      throw new SessionBranchingError('SOURCE_CHANGED', 'Session changed while branching. Reload the conversation and try again.')
-    }
-    linkSync(temporary, forkPath)
-  } finally {
-    // A cleanup failure after publication must not make the caller create a second fork.
-    await unlink(temporary).catch(() => {})
-  }
+    effectiveTitle = await getUniqueForkName(baseName, projectDirPath, assertCurrent, {
+      name: path.basename(sourceTranscriptPath), title: lastCustomTitle(sourceEntries),
+    })
+    assertCurrent?.()
+    entries.push({ type: 'custom-title', sessionId: forkSessionId, customTitle: effectiveTitle })
 
-  const launchMeta = historical
-    ? entries.findLast((entry): entry is SessionMetaEntry => isSessionMetaEntry(entry) && typeof entry.workDir === 'string')
-    : entries.find(isSessionMetaEntry)
+    const content = `${entries.map(entry => jsonStringify(entry)).join('\n')}\n`
+    // Only complete transcripts may be discovered by another window or the index.
+    const temporary = path.join(projectDirPath, `.branch-${randomUUID()}.tmp`)
+    const file = await open(temporary, 'wx', 0o600)
+    try {
+      try {
+        await file.writeFile(content, 'utf8')
+        await file.sync()
+      } finally {
+        await file.close()
+      }
+      assertCurrent?.()
+      const current = statSync(sourceTranscriptPath, { bigint: true, throwIfNoEntry: false })
+      if (!current || transcriptVersion(current) !== transcriptVersion(source)) {
+        throw new SessionBranchingError('SOURCE_CHANGED', 'Session changed while branching. Reload the conversation and try again.')
+      }
+      linkSync(temporary, forkPath)
+    } finally {
+      // A cleanup failure after publication must not make the caller create a second fork.
+      await unlink(temporary).catch(() => {})
+    }
+  } finally {
+    release()
+  }
 
   return {
     sessionId: forkSessionId,
     title: effectiveTitle,
     forkPath,
-    workDir: launchMeta?.workDir ?? workDir ?? messageCwd ?? null,
+    workDir,
     serializedMessages: historical
       ? forkedMessages
       : branchMessageEntries.map(entry => ({ ...entry, sessionId: forkSessionId })),

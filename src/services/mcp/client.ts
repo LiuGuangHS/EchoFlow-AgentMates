@@ -26,7 +26,6 @@ import {
   type ElicitRequestURLParams,
   type ElicitResult,
   ErrorCode,
-  type JSONRPCMessage,
   type ListPromptsResult,
   ListPromptsResultSchema,
   ListResourcesResultSchema,
@@ -116,12 +115,26 @@ import { buildMcpToolName } from './mcpStringUtils.js'
 import { normalizeNameForMCP } from './normalization.js'
 import { getLoggingSafeMcpBaseUrl, isStdioConfig } from './utils.js'
 
+type McpSkillFetcher = {
+  (client: ConnectedMCPServer): Promise<readonly Command[]>
+  cache: { delete(name: string): void }
+}
+
+function resolveMcpSkillFetcher(
+  source: { __stubMissing: true } | { fetchMcpSkillsForClient: McpSkillFetcher },
+): McpSkillFetcher | null {
+  if ('__stubMissing' in source) return null
+  const fetchSkills = source.fetchMcpSkillsForClient
+  return typeof fetchSkills === 'function' && typeof fetchSkills.cache?.delete === 'function'
+    ? fetchSkills
+    : null
+}
+
 /* eslint-disable @typescript-eslint/no-require-imports */
-const fetchMcpSkillsForClient = feature('MCP_SKILLS')
-  ? (
-      require('../../skills/mcpSkills.js') as typeof import('../../skills/mcpSkills.js')
-    ).fetchMcpSkillsForClient
+const mcpSkillsModule: typeof import('../../skills/mcpSkills.js') | null = feature('MCP_SKILLS')
+  ? require('../../skills/mcpSkills.js')
   : null
+export const fetchMcpSkillsForClient = mcpSkillsModule && resolveMcpSkillFetcher(mcpSkillsModule)
 
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js'
 import type { AssistantMessage } from 'src/types/message.js'
@@ -145,7 +158,10 @@ import { connectorToolPolicy, managedConnectorId } from '../connectors/toolPolic
 import { jsonConnectorHeader } from '../connectors/customConnector.js'
 import { getCwd, runWithCwdOverride } from '../../utils/cwd.js'
 import { getMcpServerHeaders } from './headersHelper.js'
-import { SdkControlClientTransport } from './SdkControlTransport.js'
+import {
+  SdkControlClientTransport,
+  type SendMcpMessageCallback,
+} from './SdkControlTransport.js'
 import type {
   ConnectedMCPServer,
   MCPServerConnection,
@@ -667,9 +683,7 @@ function clearServerFetchCaches(name: string, connectionKey: string): void {
   fetchToolsForClient.cache.delete(key)
   fetchResourcesForClient.cache.delete(key)
   fetchCommandsForClient.cache.delete(key)
-  if (feature('MCP_SKILLS')) {
-    fetchMcpSkillsForClient!.cache.delete(name)
-  }
+  fetchMcpSkillsForClient?.cache.delete(name)
 }
 
 // Scope describes where the registration was found. A session reload can
@@ -2380,8 +2394,8 @@ export async function reconnectMcpServerImpl(
     const [tools, mcpCommands, mcpSkills, resources] = await Promise.all([
       fetchToolsForClient(client),
       fetchCommandsForClient(client),
-      feature('MCP_SKILLS') && supportsResources
-        ? fetchMcpSkillsForClient!(client)
+      supportsResources && fetchMcpSkillsForClient
+        ? fetchMcpSkillsForClient(client)
         : Promise.resolve([]),
       supportsResources ? fetchResourcesForClient(client) : Promise.resolve([]),
     ])
@@ -2562,8 +2576,8 @@ export async function getMcpToolsCommandsAndResources(
         fetchToolsForClient(client),
         fetchCommandsForClient(client),
         // Discover skills from skill:// resources
-        feature('MCP_SKILLS') && supportsResources
-          ? fetchMcpSkillsForClient!(client)
+        supportsResources && fetchMcpSkillsForClient
+          ? fetchMcpSkillsForClient(client)
           : Promise.resolve([]),
         // Fetch resources if supported
         supportsResources
@@ -3660,10 +3674,7 @@ function extractToolUseId(
  */
 export async function setupSdkMcpClients(
   sdkMcpConfigs: Record<string, McpSdkServerConfig>,
-  sendMcpMessage: (
-    serverName: string,
-    message: JSONRPCMessage,
-  ) => Promise<JSONRPCMessage>,
+  sendMcpMessage: SendMcpMessageCallback,
 ): Promise<{
   clients: MCPServerConnection[]
   tools: Tool[]

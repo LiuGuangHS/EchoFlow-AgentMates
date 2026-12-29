@@ -1,4 +1,4 @@
-import { clearParkedComposer, composerLifetime, parkedComposer, saveNewTaskDraft } from '../chat/queue'
+import { taskDraftStore } from './taskDraft'
 import { ChatComposer } from '../ChatComposer'
 import { RunSheet } from '../compose/RunSheet'
 import { modeChange, runCapsule } from '../compose/runLogic'
@@ -18,14 +18,12 @@ import { Text } from '../Text'
 import { openDeviceSettings } from '../navigation'
 import { type } from '../palette'
 import { useApp, useConnection } from '../../state/AppContext'
-import type { Drafts } from '../../state/storage'
 import type { PermissionMode, RuntimeConfig } from '../../core/types'
 import { FocusedRequests } from '../../core/focusedRequests'
 import { ApiError, type ApiClient } from '../../core/client'
 import {
   newTaskRepository,
   projectChoices,
-  newTaskDraftKey,
   projectNameFromPath,
   targetSummary,
   type RecentProject,
@@ -71,22 +69,6 @@ function phoneTarget(root: string | undefined, name: string) {
   }
 }
 
-function readTaskDraft(drafts: Drafts, hostId: string, path: string, phoneProject?: string) {
-  const local = hostId === phoneId
-  const key = newTaskDraftKey(hostId, path)
-  const parked = parkedComposer(key)
-  let project = parked?.project ?? ''
-  if (local && path)
-    project = phoneProject && path.startsWith(phoneProject + '/') ? path.slice(phoneProject.length + 1) : ''
-  return {
-    key, path, project, parked, editor: 0,
-    draft: drafts.get(key) ?? '',
-    references: parked?.references ?? [],
-    attachments: parked?.attachments ?? [],
-    team: parked?.team ?? false,
-  }
-}
-
 export function NewTask({ hostId, initialDir, onPosting, children }: {
   hostId: string
   initialDir: string
@@ -98,12 +80,30 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const { drafts, phoneProject } = useApp()
   const local = hostId === phoneId
   const colors = useColors()
-  const [draftOwner] = useState(() => composerLifetime(hostId))
-  const [composer, setComposer] = useState(() => readTaskDraft(drafts, hostId, initialDir, phoneProject))
+  const [store] = useState(() => taskDraftStore(drafts, hostId))
+  const [composer, setComposer] = useState(() => ({
+    ...store.load(initialDir, phoneProject), path: initialDir, editor: 0,
+  }))
   const currentDraft = useRef(composer)
+  const { path, project, draft: content, references, attachments, team } = composer
+  const { workDir, error: projectError } = local
+    ? phoneTarget(phoneProject, project)
+    : { workDir: path.trim() || undefined, error: '' }
+  const directory = local ? workDir : composer.key
+  const destination = useMemo(() => ({ client, directory }), [client, directory])
   const [repoEpoch, setRepoEpoch] = useState(0)
   const [projects, setProjects] = useState<RecentProject[]>([])
   const [profile, setProfile] = useState<'standard' | 'lean'>('standard')
+  const [deviceMode, setDeviceMode] = useState<{ client: ApiClient; mode: PermissionMode }>()
+  const [selection, setSelection] = useState<{
+    base: PermissionMode
+    confirmed?: { destination: typeof destination; mode: PermissionMode }
+  }>()
+  const fallback = selection?.base ?? (deviceMode?.client === client ? deviceMode.mode : 'default')
+  const baseMode = profile === 'lean' && fallback === 'plan' ? 'default' : fallback
+  const mode = selection?.confirmed?.destination === destination ? selection.confirmed.mode : baseMode
+  const currentMode = useRef(mode)
+  useLayoutEffect(() => { currentMode.current = mode }, [mode])
   const [runtime, setRuntime] = useState<{ config: RuntimeConfig; name: string }>()
   const [worktree, setWorktree] = useState(false)
   const [repo, setRepo] = useState<RepositoryContext | null>(null)
@@ -114,69 +114,47 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const [runOpen, setRunOpen] = useState(false)
   const computer = useComputerUse(local ? null : client)
   const [creation] = useState(() => new FocusedRequests())
-  const { key: draftKey, path, project, draft: content, references, attachments, team } = composer
-  const { workDir, error: projectError } = local
-    ? phoneTarget(phoneProject, project)
-    : { workDir: path.trim() || undefined, error: '' }
-  // 本机改名时草稿跟随输入，提权确认仍须绑定到实际目录。换回原目录也是一次新选择。
-  const targetKey = local ? workDir : draftKey
-  const target = useMemo(() => ({ client, targetKey }), [client, targetKey])
-  const [deviceMode, setDeviceMode] = useState<{ client: ApiClient; mode: PermissionMode }>()
-  const [selection, setSelection] = useState<{
-    base: PermissionMode
-    confirmed?: { target: typeof target; mode: PermissionMode }
-  }>()
-  const fallback = selection?.base ?? (deviceMode?.client === client ? deviceMode.mode : 'default')
-  const baseMode = profile === 'lean' && fallback === 'plan' ? 'default' : fallback
-  const mode = selection?.confirmed?.target === target ? selection.confirmed.mode : baseMode
-  const currentMode = useRef(mode)
-  useLayoutEffect(() => { currentMode.current = mode }, [mode])
-  const owner = useRef<typeof target | null>(null)
+  const owner = useRef<typeof destination | null>(null)
   const creating = useRef<'checking' | 'posting' | 'unknown' | undefined>(undefined)
   const submitted = useRef(false)
-  const touchedPath = useRef(Boolean(initialDir || content || attachments.length || references.length || team))
+  const touchedPath = useRef(Boolean(initialDir || content || composer.parked))
+  const openingPhoneProject = useRef(local && !!initialDir)
   const touchedRuntime = useRef(false)
-  const saveDraft = useCallback((value: typeof composer) => {
-    const next = { ...value, parked: saveNewTaskDraft(value.key, value, drafts) }
+  const replaceDraft = useCallback((next: typeof composer) => {
     currentDraft.current = next
-    setComposer(next)
-  }, [drafts])
-  const loadDraft = useCallback((value: string) => {
-    const current = currentDraft.current
-    const next = readTaskDraft(drafts, hostId, value)
-    // 换稿时一并作废旧输入框的选材、还原原稿等回调。本页连续编辑复用同一输入框。
-    const same = current.key === next.key && current.draft === next.draft && current.parked === next.parked
-    next.editor = same ? current.editor : current.editor + 1
     touchedPath.current = true
-    currentDraft.current = next
     setComposer(next)
-  }, [drafts, hostId])
-  const ensureCurrentDraft = useCallback(() => {
-    if (draftOwner.aborted || submitted.current) return false
-    const current = currentDraft.current
-    if (parkedComposer(current.key) === current.parked && (drafts.get(current.key) ?? '') === current.draft) return true
-    // 本机的启动目录只在首次选项目时生效，回焦时项目名随稿恢复。
-    loadDraft(local ? '' : current.path)
+  }, [])
+  useLayoutEffect(() => {
+    // 冷启动可能晚于路由恢复。启动目录只应用一次，重连时保留用户已经改过的项目名。
+    if (!openingPhoneProject.current || !phoneProject || store.owner.aborted) return
+    openingPhoneProject.current = false
+    const value = store.openPhone(initialDir, phoneProject)
+    replaceDraft({ ...value, path: initialDir, editor: 0 })
+  }, [phoneProject, initialDir, replaceDraft, store])
+  const ensureCurrent = useCallback(() => {
+    if (store.owner.aborted || submitted.current) return false
+    const value = currentDraft.current
+    if (store.current(value)) return true
+    // 另一页已经编辑或清空同一稿。先恢复完整快照，旧回调不得再写回。
+    replaceDraft({ ...store.read(value.key), path: value.path, editor: value.editor + 1 })
     return false
-  }, [draftOwner, drafts, loadDraft, local])
-  useEffect(() => {
-    // 从首页选完本机项目后，用户可能还没输入文字就先去配置模型。
-    if (!local || !initialDir || !ensureCurrentDraft()) return
-    const current = currentDraft.current
-    if (current.project !== (current.parked?.project ?? '')) saveDraft(current)
-  }, [local, initialDir, ensureCurrentDraft, saveDraft])
-  const changePath = useCallback((value: string) => {
-    if (draftOwner.aborted || submitted.current) return
-    loadDraft(value)
+  }, [store, replaceDraft])
+  const changePath = useCallback((path: string) => {
+    if (store.owner.aborted || submitted.current) return
+    const previous = currentDraft.current
+    const next = store.load(path)
+    const same = previous.key === next.key && store.current(previous)
+    replaceDraft({ ...next, path, editor: same ? previous.editor : previous.editor + 1 })
     setRepo(null)
     setBranch(null)
     setWorktree(false)
-  }, [draftOwner, loadDraft])
+  }, [store, replaceDraft])
   useFocusEffect(
     useCallback(() => {
-      owner.current = target
+      owner.current = destination
       creation.focus()
-      ensureCurrentDraft()
+      ensureCurrent()
       if (creating.current === 'unknown') setError(unconfirmed)
       creating.current = undefined
       setBusy(false)
@@ -185,7 +163,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         creation.blur()
         if (creating.current === 'posting' && !submitted.current) creating.current = 'unknown'
       }
-    }, [creation, target, ensureCurrentDraft])
+    }, [creation, destination, ensureCurrent])
   )
   useFocusEffect(useCallback(() => {
     if (!client) return
@@ -199,7 +177,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       .then((data) => {
         if (signal.aborted) return
         setProjects(data.projects)
-        if (!local && !touchedPath.current && data.projects[0])
+        if (!local && !touchedPath.current && data.projects[0] && ensureCurrent())
           changePath(data.projects[0].realPath)
       })
       .catch((e) => {
@@ -241,7 +219,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         if (!signal.aborted) setError(errorText(e))
       })
     return () => controller.abort()
-  }, [client, local, changePath]))
+  }, [client, local, changePath, ensureCurrent]))
   useEffect(() => {
     if (local) return
     const controller = new AbortController()
@@ -270,25 +248,26 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   }, [client, path, repoEpoch, local])
   const lean = profile === 'lean'
   const teamOn = team && !lean
-  function ownsDraft() {
-    return owner.current === target && currentDraft.current.key === draftKey &&
-      currentDraft.current.editor === composer.editor && !draftOwner.aborted && !submitted.current
+  function ownsEditor() {
+    return owner.current === destination && currentDraft.current.key === composer.key &&
+      currentDraft.current.editor === composer.editor && !store.owner.aborted && !submitted.current
   }
-  function changeDraft(changes: Partial<Omit<typeof composer, 'key' | 'path' | 'parked' | 'editor'>>) {
-    if (!ownsDraft() || creating.current || !ensureCurrentDraft()) return
-    touchedPath.current = true
-    saveDraft({ ...currentDraft.current, ...changes })
+  function changeDraft(changes: Partial<Pick<typeof composer, 'draft' | 'project' | 'attachments' | 'references' | 'team'>>) {
+    if (!ownsEditor() || creating.current || !ensureCurrent()) return
+    if (changes.project !== undefined) openingPhoneProject.current = false
+    replaceDraft(store.save({ ...currentDraft.current, ...changes }))
   }
   function changeMode(value: PermissionMode) {
-    if (!ownsDraft() || creating.current) return
+    if (!ownsEditor() || creating.current) return
     currentMode.current = value
     if (modeChange(value) === 'confirm') {
+      // 本次显式确认仅对当前目录和连接有效。
       const base = modeChange(baseMode) === 'confirm' ? 'default' : baseMode
-      setSelection({ base, confirmed: { target, mode: value } })
+      setSelection({ base, confirmed: { destination, mode: value } })
     } else setSelection({ base: value })
   }
   function changeProfile(value: 'standard' | 'lean') {
-    if (!ownsDraft() || creating.current) return
+    if (!ownsEditor() || creating.current) return
     setProfile(value)
     if (value !== 'lean') return
     changeDraft({ team: false })
@@ -301,19 +280,18 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       !client ||
       (local && !workDir) ||
       client.host.id !== hostId ||
-      !ownsDraft() ||
+      !ownsEditor() ||
       currentDraft.current !== composer ||
       currentMode.current !== mode ||
       creating.current ||
       busy ||
-      !ensureCurrentDraft() ||
+      !ensureCurrent() ||
       (!content.trim() && !attachments.length && !references.length)
     )
       return
     const request = creation.begin()
     if (!request) return
-    const isCurrent = () => request.isCurrent() && ownsDraft() &&
-      currentDraft.current === composer && ensureCurrentDraft()
+    const isCurrent = () => request.isCurrent() && ownsEditor() && currentDraft.current === composer && ensureCurrent()
     creating.current = 'checking'
     setBusy(true)
     onPosting?.(true)
@@ -345,7 +323,10 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         permissionMode: mode,
         ...(repository ? { repository } : {}),
       })
-      if (!isCurrent()) return
+      if (!isCurrent()) {
+        if (request.isCurrent() && !store.owner.aborted) setError(unconfirmed)
+        return
+      }
       if (typeof result?.sessionId !== 'string' || !result.sessionId.trim()) throw new Error(unconfirmed)
       // The team block travels inside the content; the chat page sends it unchanged.
       putPendingTask(client.host.id, result.sessionId, {
@@ -356,8 +337,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         runtime: runtime?.config,
       })
       submitted.current = true
-      clearParkedComposer(draftKey)
-      drafts.delete(draftKey)
+      store.clear(composer.key)
       const chat = {
         pathname: '/chat/[id]' as const,
         params: { id: result.sessionId, host: client.host.id },
@@ -365,8 +345,8 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       if (onPosting) router.push(chat)
       else router.replace(chat)
     } catch (e) {
-      if (!request.isCurrent() || draftOwner.aborted) return
-      ensureCurrentDraft()
+      if (!request.isCurrent() || store.owner.aborted) return
+      ensureCurrent()
       const unknown = creating.current === 'posting' && (!(e instanceof ApiError) || !e.status || e.status >= 500)
       setError(unknown ? unconfirmed : errorText(e))
     } finally {
@@ -474,7 +454,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
           )}
         </ScrollView>
         <ChatComposer
-          key={`${draftKey}:${composer.editor}`}
+          key={`${composer.key}:${composer.editor}`}
           client={client}
           workDir={workDir}
           runtime={runtime?.config}
@@ -500,6 +480,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       </KeyboardViewport>
 
       <RunSheet
+        key={directory}
         visible={runOpen}
         onClose={() => setRunOpen(false)}
         client={client}
@@ -524,7 +505,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         onClose={() => setWhereOpen(false)}
         projects={choices}
         path={path}
-        onPath={value => { if (ownsDraft()) changePath(value) }}
+        onPath={value => { if (ownsEditor()) changePath(value) }}
         repo={repo}
         branch={branch}
         onBranch={setBranch}

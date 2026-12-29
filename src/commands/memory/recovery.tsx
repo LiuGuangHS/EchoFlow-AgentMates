@@ -16,6 +16,7 @@ import type { LocalJSXCommandOnDone } from '../../types/command.js'
 import { safeParseJSONWithoutCache } from '../../utils/json.js'
 import { lockSync } from '../../utils/lockfile.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
+import { sanitizePath } from '../../utils/path.js'
 import { getSettingsFilePathForSource, parseSettingsFile, updateSettingsForSource } from '../../utils/settings/settings.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 
@@ -62,17 +63,22 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
     const local = localDirectory(file)
     const projects = resolveManagedStoragePath(join(getMemoryBaseDir(), 'projects'), 'auto-memory projects')
     const project = projectMemoryIdentity(launch)
-    const matchesProject = (id: string) => id === project.legacyId ||
+    // Older desktop launches without a Git root kept the native spelling.
+    const nativeId = sanitizePath(project.root)
+    const matchesProject = (id: string) => id === project.legacyId || id === nativeId ||
       ((id === project.prefix || id.startsWith(project.prefix + '~')) && !!memoryProjectLabel(id))
     const candidates = new Map<string, string>()
     const options = [{ label: 'Keep current settings', value: 'cancel' }]
+    const recovered = action === 'reset' && local
+      ? resolveManagedStoragePath(local, 'auto-memory directory')
+      : undefined
     if (action === 'reset') {
-      const id = local && basename(dirname(local))
-      if (!id || !matchesProject(id) || local !== join(projects, id, 'memory')) {
+      const id = recovered && basename(dirname(recovered))
+      if (!id || !matchesProject(id) || recovered !== join(projects, id, 'memory')) {
         finish('No recovered memory directory is configured for this launch directory.')
         return null
       }
-      options.push({ label: 'Remove the local memory override for ' + local, value: 'reset' })
+      options.push({ label: 'Remove the local memory override for ' + recovered, value: 'reset' })
     } else {
       if (override || local !== undefined) {
         finish('A memory override is already configured. Use /memory reset to undo a previous recovery.')
@@ -95,7 +101,8 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
         }
       }
       if (!candidates.size) {
-        finish('No readable older memory folders found for ' + project.root)
+        finish('No older memory folders found for ' + project.root +
+          '. For a moved project, locate the folder in Memory settings and set autoMemoryDirectory in ' + file + '.')
         return null
       }
     }
@@ -111,7 +118,9 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
         const release = lockSync(file, { realpath: false })
         try {
           resetSettingsCache()
-          if (localDirectory(file) !== local || getMemoryLaunchOptions().override !== override) {
+          if (localDirectory(file) !== local || getMemoryLaunchOptions().override !== override ||
+              resolveManagedStoragePath(join(getMemoryBaseDir(), 'projects'), 'auto-memory projects') !== projects ||
+              (local && recovered && resolveManagedStoragePath(local, 'auto-memory directory') !== recovered)) {
             throw new Error('Memory settings changed. Reopen /memory.')
           }
           if (action === 'recover' && (!candidates.has(value) || candidateIdentity(value) !== candidates.get(value))) {
@@ -133,7 +142,7 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
     }
     return (
       <Dialog title="Project memory" onCancel={cancel} color="remember">
-        <Text>Local settings for {launch} · applies after restart</Text>
+        <Text>Applies after restart from {launch} · {file}</Text>
         <Text>{action === 'recover'
           ? 'Older folders may contain other projects’ notes. Choose one to read and write in place. Existing notes stay in their folders.'
           : 'Remove only the local memory setting. All notes stay in their folders.'}</Text>

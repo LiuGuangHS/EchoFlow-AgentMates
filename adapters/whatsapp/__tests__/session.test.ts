@@ -23,7 +23,273 @@ function makeTempAuthDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'wa-session-test-'))
 }
 
+const account = '15550100001@s.whatsapp.net'
+const device = '15550100001:7@c.us'
+const otherAccount = '15550100002@s.whatsapp.net'
+
+function linkedCredentials(id = device) {
+  const creds = baileys.initAuthCreds()
+  creds.me = { id }
+  return JSON.stringify(creds, baileys.BufferJSON.replacer)
+}
+
+// Exercise the installed SDK's disk reader and writer. Stub the two network boundaries.
+function localTransport() {
+  const events = new EventEmitter()
+  const version = spyOn(baileys, 'fetchLatestBaileysVersion').mockResolvedValue({ version: [2, 3, 4], isLatest: true })
+  const socket = spyOn(baileys, 'makeWASocket').mockImplementation(({ auth }) => ({
+    user: auth.creds.me, ev: events, ws: new EventEmitter(),
+  }) as unknown as WhatsAppSocket)
+  return {
+    events, version, socket,
+    restore() {
+      socket.mockRestore()
+      version.mockRestore()
+    },
+  }
+}
+
 describe('whatsapp session helpers', () => {
+  it('uses the configured account only for the matching desktop sidecar backup path', () => {
+    const root = makeTempAuthDir()
+    const original = process.env.CLAUDE_CONFIG_DIR
+    const originalDirectory = process.env.WHATSAPP_AUTH_DIR
+    const originalAccount = process.env.WHATSAPP_ACCOUNT_JID
+    try {
+      process.env.CLAUDE_CONFIG_DIR = root
+      delete process.env.WHATSAPP_AUTH_DIR
+      delete process.env.WHATSAPP_ACCOUNT_JID
+      const authDir = path.join(root, 'whatsapp-auth', 'default')
+      const other = path.join(root, 'other')
+      fs.writeFileSync(path.join(root, 'adapters.json'), JSON.stringify({ whatsapp: { accountJid: account } }))
+      for (const directory of [authDir, other]) {
+        fs.mkdirSync(directory, { recursive: true })
+        fs.writeFileSync(path.join(directory, 'creds.json.bak'), linkedCredentials())
+      }
+      expect(hasWhatsAppAuth(authDir)).toBe(true)
+      expect(hasWhatsAppAuth(other)).toBe(false)
+      expect(hasWhatsAppAuth(authDir, '')).toBe(false)
+      expect(hasWhatsAppAuth(authDir, otherAccount)).toBe(false)
+      expect(fs.readdirSync(authDir)).toEqual(['creds.json.bak'])
+      process.env.WHATSAPP_AUTH_DIR = other
+      expect(hasWhatsAppAuth(other)).toBe(false)
+      expect(hasWhatsAppAuth(authDir)).toBe(false)
+      process.env.WHATSAPP_ACCOUNT_JID = account
+      expect(hasWhatsAppAuth(other)).toBe(true)
+    } finally {
+      if (originalDirectory === undefined) delete process.env.WHATSAPP_AUTH_DIR
+      else process.env.WHATSAPP_AUTH_DIR = originalDirectory
+      if (originalAccount === undefined) delete process.env.WHATSAPP_ACCOUNT_JID
+      else process.env.WHATSAPP_ACCOUNT_JID = originalAccount
+      if (original === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = original
+      clearWhatsAppAuth(root)
+    }
+  })
+
+  it.each([
+    ['another account', account, () => linkedCredentials(otherAccount)],
+    ['no established account', undefined, () => linkedCredentials()],
+    ['a malformed expected account', 'invalid', () => linkedCredentials()],
+    ['an incomplete backup', account, () => JSON.stringify({ me: { id: device } })],
+    ['a missing referenced key', account, () => JSON.stringify({ ...JSON.parse(linkedCredentials()), myAppStateKeyId: '/+8=' })],
+  ] as const)('rejects credential fallback with %s before connecting and preserves both files', async (_, expectedAccountJid, fixture) => {
+    const authDir = makeTempAuthDir()
+    const transport = localTransport()
+    try {
+      const primary = path.join(authDir, 'creds.json')
+      const backup = fixture()
+      fs.writeFileSync(primary, '{"torn":')
+      fs.writeFileSync(`${primary}.bak`, backup)
+      await expect(createWhatsAppSocket({ authDir, expectedAccountJid })).rejects.toThrow()
+      expect(transport.version).not.toHaveBeenCalled()
+      expect(transport.socket).not.toHaveBeenCalled()
+      expect(fs.readFileSync(primary, 'utf8')).toBe('{"torn":')
+      expect(fs.readFileSync(`${primary}.bak`, 'utf8') === backup).toBe(true)
+    } finally {
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
+  it.each(['missing', 'torn'])('restores a %s primary for the configured account and keeps the original through SDK rotation', async condition => {
+    const root = makeTempAuthDir()
+    const authDir = path.join(root, 'whatsapp-auth', 'default')
+    const primary = path.join(authDir, 'creds.json')
+    const backup = linkedCredentials()
+    const transport = localTransport()
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    try {
+      process.env.CLAUDE_CONFIG_DIR = root
+      fs.mkdirSync(authDir, { recursive: true })
+      if (condition === 'torn') fs.writeFileSync(primary, '{"torn":')
+      fs.writeFileSync(`${primary}.bak`, backup)
+      expect(hasWhatsAppAuth(authDir, account)).toBe(true)
+      const socket = await createWhatsAppSocket({ authDir, expectedAccountJid: account })
+      expect(socket.user?.id).toBe(device)
+      expect(fs.readFileSync(primary, 'utf8') === backup).toBe(true)
+      expect(fs.readFileSync(`${primary}.bak`, 'utf8') === backup).toBe(true)
+      if (process.platform !== 'win32') expect(fs.statSync(primary).mode & 0o777).toBe(0o600)
+      transport.events.emit('creds.update', {})
+      await waitForWhatsAppCredsSave(authDir)
+      expect(fs.readFileSync(`${primary}.bak`, 'utf8') === backup).toBe(true)
+      expect((await baileys.useMultiFileAuthState(authDir)).state.creds.me?.id).toBe(device)
+      const retained = fs.readdirSync(path.dirname(authDir)).filter(name => name.startsWith('.backup-'))
+      expect(retained).toHaveLength(condition === 'torn' ? 1 : 0)
+      if (condition === 'torn') {
+        expect(fs.readFileSync(path.join(authDir, '..', retained[0]!, 'creds.json'), 'utf8')).toBe('{"torn":')
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+      transport.restore()
+      clearWhatsAppAuth(root)
+    }
+  })
+
+  it('leaves both files untouched if the primary is replaced during SDK credential loading', async () => {
+    const authDir = makeTempAuthDir()
+    const primary = path.join(authDir, 'creds.json')
+    const backup = linkedCredentials()
+    const replacement = linkedCredentials(otherAccount)
+    const transport = localTransport()
+    const load = baileys.useMultiFileAuthState
+    const reader = spyOn(baileys, 'useMultiFileAuthState').mockImplementation(async directory => {
+      const auth = await load(directory)
+      fs.writeFileSync(primary, replacement)
+      return auth
+    })
+    try {
+      fs.writeFileSync(primary, '{"torn":')
+      fs.writeFileSync(`${primary}.bak`, backup)
+      await expect(createWhatsAppSocket({ authDir, expectedAccountJid: account })).rejects.toThrow()
+      expect(transport.version).not.toHaveBeenCalled()
+      expect(fs.readFileSync(primary, 'utf8') === replacement).toBe(true)
+      expect(fs.readFileSync(`${primary}.bak`, 'utf8') === backup).toBe(true)
+    } finally {
+      reader.mockRestore()
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
+  it.each(['primary', 'backup', 'staging failure', 'live account'])('preserves credentials on a late or failed save: %s', async reason => {
+    const authDir = makeTempAuthDir()
+    const primary = path.join(authDir, 'creds.json')
+    const backup = `${primary}.bak`
+    const transport = localTransport()
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      fs.writeFileSync(primary, linkedCredentials())
+      fs.writeFileSync(backup, linkedCredentials(account))
+      const socket = await createWhatsAppSocket({ authDir, expectedAccountJid: account })
+      if (reason === 'primary') fs.writeFileSync(primary, linkedCredentials(otherAccount))
+      if (reason === 'backup') fs.writeFileSync(backup, linkedCredentials(otherAccount))
+      if (reason === 'staging failure') fs.mkdirSync(`${primary}.tmp`)
+      if (reason === 'live account') socket.user!.id = otherAccount
+      const before = [primary, backup].map(file => fs.readFileSync(file))
+      transport.events.emit('creds.update', {})
+      await waitForWhatsAppCredsSave(authDir)
+      expect(fs.readFileSync(primary).equals(before[0]!)).toBe(true)
+      expect(fs.readFileSync(backup).equals(before[1]!)).toBe(true)
+      expect(warn).toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
+  it.each([
+    ['another linked account', () => linkedCredentials(otherAccount)],
+    ['an unrecognized object', () => '{}'],
+    ['another unfinished login', () => JSON.stringify(baileys.initAuthCreds(), baileys.BufferJSON.replacer)],
+  ] as const)('rejects %s in the backup before ordinary saves can rotate it away', async (_, makeBackup) => {
+    const authDir = makeTempAuthDir()
+    const transport = localTransport()
+    try {
+      const primary = path.join(authDir, 'creds.json')
+      const backup = makeBackup()
+      fs.writeFileSync(primary, linkedCredentials())
+      fs.writeFileSync(`${primary}.bak`, backup)
+      await expect(createWhatsAppSocket({ authDir, expectedAccountJid: account })).rejects.toThrow()
+      expect(transport.socket).not.toHaveBeenCalled()
+      expect(fs.readFileSync(`${primary}.bak`, 'utf8') === backup).toBe(true)
+    } finally {
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
+  it('allows a QR restart after Baileys rotates the same pre-link credentials without me.id', async () => {
+    const authDir = makeTempAuthDir()
+    const transport = localTransport()
+    try {
+      const auth = await baileys.useMultiFileAuthState(authDir)
+      await auth.saveCreds()
+      auth.state.creds.me = { id: device }
+      await auth.saveCreds()
+      const socket = await createWhatsAppSocket({ authDir, onQr: () => {} })
+      expect(socket.user?.id).toBe(device)
+      transport.events.emit('creds.update', {})
+      await waitForWhatsAppCredsSave(authDir)
+      expect(JSON.parse(fs.readFileSync(path.join(authDir, 'creds.json.bak'), 'utf8')).me.id).toBe(device)
+    } finally {
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
+  it('retires a running bridge if the linked account changes on disk before reconnect', async () => {
+    const root = makeTempAuthDir()
+    const authDir = path.join(root, 'whatsapp-auth', 'default')
+    const primary = path.join(authDir, 'creds.json')
+    const env = createSandboxedTestEnvironment(root, {
+      CLAUDE_CONFIG_DIR: root, WHATSAPP_AUTH_DIR: authDir, WHATSAPP_ACCOUNT_JID: account,
+      ADAPTER_SERVER_URL: 'ws://127.0.0.1:1', ECHOFLOW_LOCAL_ACCESS_TOKEN: 'fixture-token',
+    })
+    const saved = new Map(Object.keys(env).map(key => [key, process.env[key]]))
+    const transport = localTransport()
+    const lifecycle = new AdapterMigrationLifecycle()
+    const shutdown = spyOn(migration, 'registerAdapterShutdown').mockImplementation(lifecycle.registerShutdown.bind(lifecycle))
+    const exit = spyOn(process, 'exit').mockImplementation((() => {}) as never)
+    const chat = '101@s.whatsapp.net'
+    let runtime: typeof import('../runtime.js') | undefined
+    try {
+      Object.assign(process.env, env)
+      fs.mkdirSync(authDir, { recursive: true })
+      fs.writeFileSync(`${primary}.bak`, linkedCredentials())
+      runtime = await import(`../runtime.ts?fixture=${encodeURIComponent(root)}`) as typeof import('../runtime.js')
+      await runtime.startWhatsAppAdapter()
+      expect(exit).not.toHaveBeenCalled()
+      expect(transport.socket).toHaveBeenCalledTimes(1)
+      runtime.sessionStore.set(chat, 'original', root)
+      runtime.bridge.onServerMessage(chat, () => {})
+      expect(runtime.bridge.hasSession(chat)).toBe(true)
+      const replacement = linkedCredentials(otherAccount)
+      fs.writeFileSync(primary, replacement)
+      transport.events.emit('connection.update', { connection: 'close', lastDisconnect: { error: { statusCode: 408 } } })
+      await Bun.sleep(0)
+      await Bun.sleep(1100)
+      expect(runtime.bridge.hasSession(chat)).toBe(false)
+      expect(() => runtime!.sessionStore.get(chat)).toThrow()
+      expect(transport.socket).toHaveBeenCalledTimes(1)
+      expect(fs.readFileSync(primary, 'utf8') === replacement).toBe(true)
+    } finally {
+      await lifecycle.quiesce()
+      runtime?.bridge.destroy()
+      runtime?.dedup.destroy()
+      transport.restore()
+      shutdown.mockRestore()
+      exit.mockRestore()
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      clearWhatsAppAuth(root)
+    }
+  })
+
   it('ignores a directory or alias in place of the credentials file', () => {
     const authDir = makeTempAuthDir()
     try {
@@ -233,12 +499,14 @@ describe('whatsapp session helpers', () => {
     const pendingKeys = new Promise<void>(resolve => { releaseKeys = resolve })
     let saves = 0
     let authKeys: any
-    fs.writeFileSync(path.join(authDir, 'creds.json'), '{"old":true}')
+    fs.writeFileSync(path.join(authDir, 'creds.json'), '{"saves":0}')
+    const disk = await baileys.useMultiFileAuthState(authDir)
     const auth = spyOn(baileys, 'useMultiFileAuthState').mockResolvedValue({
-      state: { creds: {} as any, keys: { get: async () => ({}), set: async () => { await pendingKeys } } },
+      state: { creds: disk.state.creds, keys: { get: async () => ({}), set: async () => { await pendingKeys } } },
       saveCreds: async () => {
         if (++saves === 1) await pendingCreds
-        fs.writeFileSync(path.join(authDir, 'creds.json'), JSON.stringify({ saves }))
+        Object.assign(disk.state.creds, { saves })
+        await disk.saveCreds()
       },
     })
     const version = spyOn(baileys, 'fetchLatestBaileysVersion').mockResolvedValue({ version: [2, 3, 4], isLatest: true })
@@ -265,6 +533,7 @@ describe('whatsapp session helpers', () => {
       await Promise.all([keys, stopping])
       expect(JSON.parse(fs.readFileSync(path.join(authDir, 'creds.json'), 'utf8'))).toEqual({ saves: 2 })
       expect(fs.existsSync(path.join(authDir, 'creds.json.bak'))).toBe(true)
+      expect(JSON.parse(fs.readFileSync(path.join(authDir, 'creds.json.bak'), 'utf8'))).toEqual({ saves: 1 })
     } finally {
       releaseCreds()
       releaseKeys()

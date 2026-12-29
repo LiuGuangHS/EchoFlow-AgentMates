@@ -25,6 +25,7 @@ export type ElectronHostBridge = {
 
 type ElectronUpdateMetadata = {
   version: string
+  selectionId?: string
   body?: string | null
 }
 
@@ -46,19 +47,20 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
     bridge.subscribe(channel, handler)
   const createUpdate = (metadata: ElectronUpdateMetadata): DesktopUpdate => ({
     version: metadata.version,
+    selectionId: metadata.selectionId,
     body: metadata.body ?? null,
     async download(onEvent) {
       const unlisten = onEvent
         ? await subscribe<DesktopUpdateDownloadEvent>(ELECTRON_EVENT_CHANNELS.updateDownloadEvent, onEvent)
         : null
       try {
-        await invoke(ELECTRON_IPC_CHANNELS.updateDownload)
+        await invoke(ELECTRON_IPC_CHANNELS.updateDownload, metadata.selectionId)
       } finally {
         unlisten?.()
       }
     },
-    install: () => invoke(ELECTRON_IPC_CHANNELS.updateInstall),
-    close: () => invoke(ELECTRON_IPC_CHANNELS.updateCancelInstall),
+    install: () => invoke(ELECTRON_IPC_CHANNELS.updateInstall, metadata.selectionId),
+    close: () => invoke(ELECTRON_IPC_CHANNELS.updateCancelInstall, metadata.selectionId),
   })
 
   return {
@@ -68,7 +70,8 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
     },
     configImport: {
       take: () => invoke(ELECTRON_IPC_CHANNELS.configImportTake),
-      ack: () => invoke(ELECTRON_IPC_CHANNELS.configImportAck),
+      takeWithReceipt: () => invoke(ELECTRON_IPC_CHANNELS.configImportTake, 'withReceipt'),
+      ack: receipt => invoke(ELECTRON_IPC_CHANNELS.configImportAck, receipt),
       onPending: handler => subscribe(ELECTRON_EVENT_CHANNELS.deepLink, () => handler()),
     },
     publicAccess: {
@@ -211,9 +214,9 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
         const update = await invoke<ElectronUpdateMetadata | null>(ELECTRON_IPC_CHANNELS.updateCheck, options)
         return update ? createUpdate(update) : null
       },
-      prepareInstall: () => invoke(ELECTRON_IPC_CHANNELS.updatePrepareInstall),
-      cancelInstall: () => invoke(ELECTRON_IPC_CHANNELS.updateCancelInstall),
-      relaunch: () => invoke(ELECTRON_IPC_CHANNELS.updateRelaunch),
+      prepareInstall: selectionId => invoke(ELECTRON_IPC_CHANNELS.updatePrepareInstall, selectionId),
+      cancelInstall: selectionId => invoke(ELECTRON_IPC_CHANNELS.updateCancelInstall, selectionId),
+      relaunch: selectionId => invoke(ELECTRON_IPC_CHANNELS.updateRelaunch, selectionId),
     },
     notifications: {
       setBadgeCount: count => invoke(ELECTRON_IPC_CHANNELS.notificationSetBadgeCount, count),

@@ -8,36 +8,31 @@ import { getAWSClientProxyConfig } from '../proxy.js'
 export const getBedrockInferenceProfiles = memoize(async function (): Promise<
   string[]
 > {
-  const [client, { ListInferenceProfilesCommand }] = await Promise.all([
-    createBedrockClient(),
-    import('@aws-sdk/client-bedrock'),
-  ])
-  const allProfiles = []
+  const { client, sdk } = await createBedrockClient()
+  const profiles: string[] = []
   let nextToken: string | undefined
 
   try {
     do {
-      const command = new ListInferenceProfilesCommand({
+      const command = new sdk.ListInferenceProfilesCommand({
         ...(nextToken && { nextToken }),
         typeEquals: 'SYSTEM_DEFINED',
       })
       const response = await client.send(command)
 
-      if (response.inferenceProfileSummaries) {
-        allProfiles.push(...response.inferenceProfileSummaries)
+      for (const { inferenceProfileId } of response.inferenceProfileSummaries ?? []) {
+        if (inferenceProfileId?.includes('anthropic')) profiles.push(inferenceProfileId)
       }
 
       nextToken = response.nextToken
     } while (nextToken)
 
-    // Filter for Anthropic models (SYSTEM_DEFINED filtering handled in query)
-    return allProfiles
-      .filter(profile => profile.inferenceProfileId?.includes('anthropic'))
-      .map(profile => profile.inferenceProfileId)
-      .filter(Boolean) as string[]
+    return profiles
   } catch (error) {
-    logError(error as Error)
+    logError(error)
     throw error
+  } finally {
+    client.destroy()
   }
 })
 
@@ -93,8 +88,9 @@ async function getBedrockClientConfig() {
 }
 
 async function createBedrockClient() {
-  const { BedrockClient } = await import('@aws-sdk/client-bedrock')
-  return new BedrockClient(await getBedrockClientConfig())
+  const sdk = await import('@aws-sdk/client-bedrock')
+  const client = new sdk.BedrockClient(await getBedrockClientConfig())
+  return { client, sdk }
 }
 
 export async function createBedrockRuntimeClient() {
@@ -108,35 +104,21 @@ export const getInferenceProfileBackingModel = memoize(async function (
   profileId: string,
 ): Promise<string | null> {
   try {
-    const [client, { GetInferenceProfileCommand }] = await Promise.all([
-      createBedrockClient(),
-      import('@aws-sdk/client-bedrock'),
-    ])
-    const command = new GetInferenceProfileCommand({
-      inferenceProfileIdentifier: profileId,
-    })
-    const response = await client.send(command)
-
-    if (!response.models || response.models.length === 0) {
-      return null
+    const { client, sdk } = await createBedrockClient()
+    try {
+      const command = new sdk.GetInferenceProfileCommand({
+        inferenceProfileIdentifier: profileId,
+      })
+      const response = await client.send(command)
+      // Use the first backing model for cost calculation.
+      const modelArn = response.models?.[0]?.modelArn
+      if (!modelArn) return null
+      return modelArn.substring(modelArn.lastIndexOf('/') + 1)
+    } finally {
+      client.destroy()
     }
-
-    // Use the first model as the primary backing model for cost calculation
-    // In practice, application inference profiles typically load balance between
-    // similar models with the same cost structure
-    const primaryModel = response.models[0]
-    if (!primaryModel?.modelArn) {
-      return null
-    }
-
-    // Extract model name from ARN
-    // ARN format: arn:aws:bedrock:region:account:foundation-model/model-name
-    const lastSlashIndex = primaryModel.modelArn.lastIndexOf('/')
-    return lastSlashIndex >= 0
-      ? primaryModel.modelArn.substring(lastSlashIndex + 1)
-      : primaryModel.modelArn
   } catch (error) {
-    logError(error as Error)
+    logError(error)
     return null
   }
 })

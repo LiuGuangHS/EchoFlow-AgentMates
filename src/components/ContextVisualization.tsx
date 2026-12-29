@@ -1,5 +1,5 @@
 import { c as _c } from "react/compiler-runtime";
-import { feature } from 'bun:bundle';
+import { getContextCollapse } from '../services/compact/optional.js';
 import * as React from 'react';
 import { Box, Text } from '../ink.js';
 import type { ContextData } from '../utils/analyzeContext.js';
@@ -20,21 +20,18 @@ const RESERVED_CATEGORY_NAME = 'Autocompact buffer';
  */
 function CollapseStatus() {
   const $ = _c(2);
-  if (feature("CONTEXT_COLLAPSE")) {
+  const collapse = getContextCollapse();
+  if (collapse) {
     let t0;
     let t1;
     if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
       t1 = Symbol.for("react.early_return_sentinel");
       bb0: {
-        const {
-          getStats,
-          isContextCollapseEnabled
-        } = require("../services/contextCollapse/index.js") as typeof import('../services/contextCollapse/index.js');
-        if (!isContextCollapseEnabled()) {
+        if (!collapse.isContextCollapseEnabled()) {
           t1 = null;
           break bb0;
         }
-        const s = getStats();
+        const s = collapse.getStats();
         const {
           health: h
         } = s;

@@ -45,6 +45,7 @@ export const NOTIFICATION_COPY = {
 export type NotificationEvent = {
   sessionId: string
   requestId?: string
+  requestInstanceId?: string
   kind: 'decision' | 'completed' | 'error'
   toolName?: string
   preview: string
@@ -70,6 +71,8 @@ function enteredFailure(before: MobileActivity | undefined, item: MobileActivity
 /** Only a stable identity can authorize another attempt after a refusal. */
 export function notificationIdentity(item: MobileActivity): string | undefined {
   if (item.activityState === 'waiting' && typeof item.requestId === 'string' && item.requestId.trim()) {
+    // One worker request can span several turns of its parent.
+    if (item.requestInstanceId) return `${item.id}:decision-instance:${item.requestInstanceId}`
     const turn = validTime(item.startedAt) ? `:turn:${item.startedAt}` : ''
     return `${item.id}${turn}:decision:${item.requestId}`
   }
@@ -98,17 +101,20 @@ export function notificationEvents(
     const before = prior.get(item.id)
     const identity = notificationIdentity(item)
     const attempt = identity ? pending?.get(identity) : undefined
-    const continuing = attempt && attempt.startedAt === item.startedAt
+    const continuing = attempt && (item.startedAt === attempt.startedAt ||
+      (item.activityState === 'waiting' && !!item.requestInstanceId))
     if (
       item.activityState === 'waiting' &&
       preferences.notifications.decisions &&
       (continuing || before?.activityState !== 'waiting' ||
-        before.requestId !== item.requestId)
+        before.requestId !== item.requestId ||
+        (item.requestInstanceId && before.requestInstanceId !== item.requestInstanceId))
     ) {
       return [
         {
           sessionId: item.id,
           requestId: item.requestId,
+          ...(item.requestInstanceId && { requestInstanceId: item.requestInstanceId }),
           kind: 'decision',
           toolName: item.toolName,
           // 「锁屏上显示命令」关掉后，本机兜底通知也不露出 Bash 命令原文。
@@ -178,6 +184,7 @@ export type NotificationTarget = {
   hostId: string
   sessionId: string
   requestId?: string
+  requestInstanceId?: string
   action?: 'allow' | 'deny'
 }
 export type NotificationRequestData = {
@@ -231,7 +238,7 @@ type NotificationResponse = {
 export function notificationResponseKey(response: NotificationResponse) {
   const { request } = response.notification
   const data = notificationData(request)
-  return JSON.stringify([request.identifier, response.actionIdentifier, data?.hostId, data?.sessionId, data?.requestId])
+  return JSON.stringify([request.identifier, response.actionIdentifier, data?.hostId, data?.sessionId, data?.requestId, data?.requestInstanceId])
 }
 
 /** Returns whether chat opened. The handled set also records discarded decisions. */
@@ -287,12 +294,15 @@ function parseNotificationTarget(data: Record<string, unknown>, action: string):
     typeof data.requestId === 'string' && data.requestId.length <= 200
       ? data.requestId
       : undefined
-  const decision =
-    (action === 'allow' || action === 'deny') && requestId ? action : undefined
+  const instance = data.requestInstanceId
+  const validInstance = typeof instance === 'string' && instance.length <= 200 && !!instance.trim()
+  const decision = (action === 'allow' || action === 'deny') && requestId &&
+    (instance === undefined || validInstance) ? action : undefined
   return {
     hostId: data.hostId,
     sessionId: data.sessionId,
     requestId,
+    ...(decision && validInstance && { requestInstanceId: instance }),
     action: decision,
   }
 }

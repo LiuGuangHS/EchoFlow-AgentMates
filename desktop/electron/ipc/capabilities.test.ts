@@ -9,6 +9,21 @@ import {
 } from './capabilities'
 
 describe('Electron IPC capabilities', () => {
+  it('limits config import to the receipt opt-in, positive receipt ids and legacy calls', () => {
+    const { configImportTake: take, configImportAck: ack } = ELECTRON_IPC_CHANNELS
+    for (const channel of [take, ack]) {
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+      expect(validateElectronIpcPayload(channel, undefined)).toBe(true)
+      for (const value of [null, false, {}, [], { receipt: 1 }, -1, 0, 1.5, NaN, Infinity, 2 ** 53, '1']) {
+        expect(validateElectronIpcPayload(channel, value)).toBe(false)
+      }
+    }
+    expect(validateElectronIpcPayload(take, 'withReceipt')).toBe(true)
+    expect(validateElectronIpcPayload(take, 1)).toBe(false)
+    expect(validateElectronIpcPayload(ack, 'withReceipt')).toBe(false)
+    expect(validateElectronIpcPayload(ack, 1)).toBe(true)
+  })
+
   it('accepts exactly one known IM platform on the dedicated reconnect channel', () => {
     const channel = ELECTRON_IPC_CHANNELS.adaptersReconnectSidecar
     for (const platform of ['telegram', 'feishu', 'wechat', 'dingtalk', 'whatsapp', 'wecom', 'qq', 'slack']) {

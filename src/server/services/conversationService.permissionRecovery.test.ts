@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as questionDecision from './autoQuestionDecisionService.js'
-import { ConversationService } from './conversationService.js'
+import { ConversationService, ControlRequestNotSentError, ControlRequestOutcomeUnknownError } from './conversationService.js'
 import { sessionService } from './sessionService.js'
 import { SettingsService } from './settingsService.js'
 
@@ -39,6 +39,33 @@ function createPendingService(send?: (line: string) => number | void) {
 const permissionPayload = JSON.stringify({
   type: 'control_request', request_id: 'req-1',
   request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: '/fixture' } },
+})
+
+test('a model change cannot cross an SDK reattachment while waiting to write', async () => {
+  const sent: string[] = []
+  const { service, session } = createPendingService(line => sent.push(line))
+  const change = service.setModel('session-1', 'next', 1000, new AbortController().signal)
+  expect(service.attachSdkConnection('session-1', { send: line => sent.push(line) })).toBe(true)
+  await expect(change).rejects.toBeInstanceOf(ControlRequestNotSentError)
+  expect(sent).toEqual([])
+  expect(session.pendingOutbound).toEqual([])
+  expect(session.outputCallbacks).toHaveLength(0)
+})
+
+test('a matching control ID alone cannot confirm a model change before approval', async () => {
+  const sent: string[] = []
+  const { service, session } = createPendingService(line => {
+    sent.push(line)
+    service.handleSdkPayload('session-1', JSON.stringify({
+      type: 'control_response', response: { request_id: JSON.parse(line).request_id },
+    }))
+  })
+  Object.assign(session, { runtimeSelection: { modelId: 'previous' } })
+  await expect(service.setModel('session-1', 'next', 1000, new AbortController().signal))
+    .rejects.toBeInstanceOf(ControlRequestOutcomeUnknownError)
+  expect(sent).toHaveLength(1)
+  expect(service.getSessionRuntimeSelection('session-1')?.modelId).toBe('previous')
+  expect(session.outputCallbacks).toHaveLength(0)
 })
 
 for (const received of [false, true]) {

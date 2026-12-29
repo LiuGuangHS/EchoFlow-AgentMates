@@ -193,13 +193,7 @@ const getCoordinatorUserContext: (
   ? require('./coordinator/coordinatorMode.js').getCoordinatorUserContext
   : () => ({})
 
-const snipModule = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipCompact.js') as typeof import('./services/compact/snipCompact.js'))
-  : null
-
-const snipProjection = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipProjection.js') as typeof import('./services/compact/snipProjection.js'))
-  : null
+import { getHistorySnip, getSnipProjection } from './services/compact/optional.js'
 
 export type QueryEngineConfig = {
   cwd: string
@@ -1614,6 +1608,8 @@ export async function* ask({
   orphanedPermission?: OrphanedPermission
   requiredComputerUse?: QueryEngineConfig['requiredComputerUse']
 }): AsyncGenerator<SDKMessage, void, unknown> {
+  const snipModule = getHistorySnip()
+  const snipProjection = getSnipProjection()
   const engine = new QueryEngine({
     cwd,
     tools,
@@ -1642,12 +1638,12 @@ export async function* ask({
     abortController,
     orphanedPermission,
     requiredComputerUse,
-    ...(feature('HISTORY_SNIP')
+    ...(snipModule && snipProjection
       ? {
           snipReplay: (yielded: Message, store: Message[]) => {
-            if (!snipProjection!.isSnipBoundaryMessage(yielded))
+            if (!snipProjection.isSnipBoundaryMessage(yielded))
               return undefined
-            return snipModule!.snipCompactIfNeeded(store, { force: true })
+            return snipModule.snipCompactIfNeeded(store, { force: true })
           },
         }
       : {}),

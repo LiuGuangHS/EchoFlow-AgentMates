@@ -109,6 +109,31 @@ describe('managedEnv', () => {
     restoreEnv('CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS')
   })
 
+  test.each([applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables])(
+    'loads a PowerShell managed file and rejects damaged UTF-8 in %p', async apply => {
+      const file = path.join(tmpDir, 'echoflow-code', 'settings.json')
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      const bytes = Buffer.concat([Buffer.from('{"env":{"ANTHROPIC_MODEL":"'), Buffer.from([0xff]), Buffer.from('"}}')])
+      await fs.writeFile(file, bytes)
+      apply()
+      expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+      expect(await fs.readFile(file)).toEqual(bytes)
+      await fs.writeFile(file, '\uFEFF{"env":{"ANTHROPIC_MODEL":"real-model"}}')
+      apply()
+      expect(process.env.ANTHROPIC_MODEL).toBe('real-model')
+    },
+  )
+
+  test.each([applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables])(
+    'blocks an uncommitted provider route before applying process settings in %p', async apply => {
+      const file = path.join(tmpDir, 'echoflow-code', 'settings.json')
+      await writeJson(file, { env: { ANTHROPIC_MODEL: 'uncommitted' } })
+      await writeJson(path.join(path.dirname(file), 'providers.json.pending'), { version: 2 })
+      expect(() => apply()).toThrow(/pending/i)
+      expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+    },
+  )
+
   test.each(['0', '1', undefined])('protects the General team preference %j through settings application', async (enabled) => {
     await writeJson(path.join(tmpDir, 'echoflow-code', 'settings.json'), {
       env: {

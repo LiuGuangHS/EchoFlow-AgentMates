@@ -92,7 +92,9 @@ To update a skill with the same name later, select it again and compare the vers
 
 **Run preflight** sends the restricted configuration to the host and runs the command or connects to the service there. STDIO permits selected non-sensitive environment variables such as `LANG` and `LOG_LEVEL`. HTTP/SSE permits specific `Accept-Language` values. Set up any credentials directly on the destination host.
 
-Check the command, dependencies, network and connection results. After the checks pass, add the configuration. For a conflict, review the changed fields before confirming **Replace configuration**. Run preflight again if confirmation expires or the configuration changes. Within 15 minutes, **Undo sync** can restore the previous configuration or remove an addition while access and versions still match.
+Check the command, dependencies, network and connection results. After the checks pass, add the configuration. For a conflict, review the changed fields before confirming **Replace configuration**. Run preflight again if confirmation expires or the configuration changes.
+
+Within 15 minutes of syncing, **Undo sync** can restore the previous configuration or remove an addition. If the connection drops, reconnect to the same host from the same device and click **Select** again. Hosts that support recovery show any undo actions still available. If the host service restarts, extension access is revoked or the configuration version changes, review the current configuration on the host.
 
 ## Sign in to model providers on the remote host
 

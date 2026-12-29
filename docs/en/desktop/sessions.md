@@ -33,6 +33,7 @@ Several kinds of cards appear as the agent works:
 - **Thinking blocks** — the reasoning before it acts, labelled **Thinking** while it runs and **Thought** once done. Collapsed by default.
 - **Parallel agents** — when the agents in a group have different statuses, the collapsed header shows counts such as “1 failed · 1 running”. Expand the group to see each task and result.
 - **File edits** — shown as an inline diff right in the conversation, so you don't have to look anywhere else.
+- **File links** — Right-click a Markdown link to a workspace file in a reply, or focus it and press `Shift+F10`. Even for formats without a preview, such as `.parquet`, you can **Copy path** once the workspace confirms the file. On the local desktop, **Reveal in File Manager** takes you to the file.
 - **Input request** — when it's genuinely unsure it asks, with buttons for the likely answers plus a free-text box.
 - **Images** — a local image a reply references with Markdown image syntax is shown right in the conversation, and it doesn't have to be inside the project: an absolute path, one starting with `~/`, a Windows `C:\...` path or a `file:///...` URL all work (for images under your home directory or the temporary directories). Pictures the agent looked at with a tool such as Read also appear as thumbnails under that tool call, without expanding it. Click any of them to zoom and drag; in the desktop app the viewer has **Open in system app** at the bottom right, which opens the original file. When you use the app from a browser (H5), pictures referenced by path don't load yet; the thumbnails of pictures the agent read with a tool are not affected.
 
@@ -85,7 +86,7 @@ For a text-only turn, or a failed turn that made no file changes, no empty file 
 
 Checkpoints capture the files the agent changed through its editing tools. **Files written by shell commands are not checkpointed** — `npm install`, `rm`, or a command redirecting into a file cannot be undone. On such a turn the card and the confirmation name the tools that went unrecorded; undo still works, but it only restores the files it lists. Use git for anything you need a guaranteed way back from.
 
-When a turn's file checkpoint is itself incomplete (a damaged session log, an unsafe path), the code cannot be restored and the confirmation offers only **Roll back conversation only** — the conversation can always be rewound.
+If the file checkpoint is incomplete and the original message can still be verified, choose **Roll back conversation only**. A large history, a changed target, or a session still shutting down can block a rewind. Wait for the session to stop, reopen the preview and check the affected turns and files. Save any edits made since the preview before deciding whether to restore files.
 
 ### Editing a message and running it again
 
@@ -99,7 +100,7 @@ Sending rewinds the session to before that message and then sends the edited tex
 - For an older message, the confirmation says how many later turns will be deleted.
 - When files changed from that turn on and can be restored, choose **Roll back code and conversation and send** or **Roll back conversation only and send** (files on disk stay as they are). With an incomplete file checkpoint, only the second is offered.
 
-If the rollback fails, neither the conversation nor the files change, and the editor keeps your text. If the rollback succeeds but the message cannot be sent automatically, your edited text goes back into the composer instead of being lost.
+If the preview expires, the editor keeps your draft. If the rollback succeeded but sending failed, refresh the history and check the draft in the composer before sending manually. If a file restore fails, check the workspace and any backup locations shown in the error.
 
 Editing a message from before a context compaction rewinds past the compaction, so the rerun works from the full original context.
 
@@ -139,7 +140,7 @@ With Agent Trace enabled in **Settings → General**, assistant lines also get a
 - **`/` slash commands** — type `/` for the command panel. `/status` for session state and usage, `/context` for context breakdown, `/compact` to compress, `/review` to review changes, `/commit`, `/memory` to open project memory, `/doctor` to open the diagnostics check.
 - **`@` file and session references** — type `@` to search files and past sessions. Files are attached as paths; sessions appear as clickable references.
 - **Attachments** — click `+`, drag files in, or paste a screenshot. Images, PDFs, and directories all work.
-- **Context usage ring** — the small ring shows how much of the context window is used; hover it for used, free, and window size. When it fills up, run `/compact`.
+- **Context usage ring** — Click the ring to check the context window and session usage. The details show the amount and currency when the runtime reports a charge. Calculations using known rates are labeled as estimates. Missing prices appear as unknown. Your model provider's bill determines the actual charge.
 - **Model and effort** — switch models at any time. Effort has five levels — low, medium, high, xhigh, max — and models that don't support a level ignore it.
 - **Location** — shows the current project and branch. In a Git project you can switch branches here, or turn on **Isolated worktree** to keep an experiment off your main branch. See [Workspace](./workspace.md).
 
@@ -179,4 +180,4 @@ Collaboration is limited to local sessions managed by this desktop app. It does 
 
 ## Forking a conversation
 
-Every past message has **Fork a new conversation**. It branches a new session from that point: everything before it is kept, everything after is up for grabs. Use it when you want to try a different approach without losing the thread you already have.
+Choose **Fork a new conversation** on an eligible message. The new session inherits the conversation through that message. Later replies and compaction summaries stay with the original. If the history changes during the fork, refresh it and select the message again. Forks share files with the original session. Use a [separate worktree](./workspace.md) to isolate edits.

@@ -182,6 +182,7 @@ const approvalLoopback = `
     const { handleWebSocket, __resetWebSocketHandlerStateForTests } = await import('../src/server/ws/handler')
     const { createResumableSocketHandler, parseResumeRequest } = await import('../src/server/ws/resumableStreams')
     const { redirectSystemPath } = require('./src/app/+native-intent')
+    const { queueNotificationApproval } = require('./src/core/approvalHandoff')
     const title = spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
     host.url = 'http://127.0.0.1:3456'
     initialConnection = 'connecting'
@@ -224,6 +225,18 @@ const approvalLoopback = `
       const sessionId = route.id = crypto.randomUUID()
       app.registry.selectedId = host.id
       const wire = [], serverCalls = [], attempts = [], received = []
+      const instances = []
+      const replace = () => {
+        pending.clear()
+        conversationService.sessions.set(sessionId, {
+          pendingPermissionRequests: pending, sdkMessages: [], sdkSocket, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+        })
+        conversationService.handleSdkPayload(sessionId, JSON.stringify({
+          type: 'control_request', request_id: requestId,
+          request: { subtype: 'can_use_tool', tool_name: 'Read', tool_use_id: 'tool', input: { file_path: 'fixture' } },
+        }))
+        return pending.get(requestId).requestInstanceId
+      }
       const pending = new Map([[requestId, { toolName: 'Read', input: { file_path: 'fixture' }, autoAnswerCancelled: true }]])
       const sdkSocket = {
         send(raw) {
@@ -248,6 +261,10 @@ const approvalLoopback = `
         ...handleWebSocket,
         message(peer, raw) {
           record(raw, serverCalls)
+          if (JSON.parse(raw).type === 'permission_response') {
+            instances.push(JSON.parse(raw).requestInstanceId)
+            if (scenario === 'instance in flight') replace()
+          }
           return handleWebSocket.message(peer, raw)
         },
       })
@@ -299,6 +316,16 @@ const approvalLoopback = `
       try {
         const action = ['deny', 'background', 'switch', 'return'].includes(scenario) ? 'deny' : 'allow'
         tap(action, scenario === 'deny' ? 'agentmates-standalone' : 'codemobile', scenario !== 'deny')
+        let instance
+        if (scenario.startsWith('instance ')) {
+          instance = scenario === 'instance old frame' ? 'new-host' : replace()
+          if (scenario !== 'instance old tap') {
+            route.notificationTap = queueNotificationApproval({
+              hostId: host.id, sessionId, requestId, action, requestInstanceId: instance,
+            })
+          }
+          if (scenario === 'instance before sync') replace()
+        }
         if (scenario === 'old') {
           delete route.notificationTap
           route.notificationAction = action
@@ -360,7 +387,15 @@ const approvalLoopback = `
           else focus()
           await enterChat()
         }
-        if (['allow', 'deny', 'cold', 'first focus', 'strict'].includes(scenario)) {
+        if (scenario === 'instance in flight') {
+          assert.deepEqual([wire, serverCalls, attempts, received], [['allow'], ['allow'], [], []])
+          assert.deepEqual(instances, [instance])
+          assert.notEqual(card().request.requestInstanceId, instance)
+          assert.equal(card().ready, true)
+        } else if (scenario === 'instance current') {
+          verify(['allow'])
+          assert.deepEqual(instances, [instance])
+        } else if (['allow', 'deny', 'cold', 'first focus', 'strict'].includes(scenario)) {
           verify([action])
           assert.equal(card(), undefined)
         } else if (scenario === 'shared request') {
@@ -419,6 +454,7 @@ const approvalLoopback = `
 
 for (const [name, scenarios] of [
   ['foreground and cold taps', ['allow', 'deny', 'cold', 'first focus', 'strict']],
+  ['SDK instance replacement', ['instance current', 'instance old tap', 'instance old frame', 'instance before sync', 'instance in flight']],
   ['focus, background and restored routes', ['blur', 'return', 'drawer', 'background', 'credentials', 'remount', 'old', 'hidden']],
   ['replacement taps and changed parameters', ['superseded', 'other request']],
   ['ambiguous member ownership', ['shared request']],
@@ -1084,6 +1120,16 @@ test('a background phone approval and completion refresh activity without sendin
     channel.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'write' })
     channel.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
     assert.equal(dashboardReads, 3)
+    const waiting = { ...request, requestId: 'first', requestInstanceId: 'old', submitting: true }
+    channel.receive(waiting)
+    channel.receive({ ...request, requestId: 'second' })
+    assert.equal(find(render(), 'Approval').props.request.requestId, 'second')
+    assert.equal(dashboardReads, 4)
+    channel.receive({ ...waiting, requestInstanceId: 'new' })
+    channel.receive({ ...waiting, requestInstanceId: 'new' })
+    assert.equal(dashboardReads, 5)
+    channel.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'first', requestInstanceId: 'new' })
+    assert.equal(dashboardReads, 6)
     assert.deepEqual(sends, [])
   `, 'android')
 })
@@ -1561,6 +1607,34 @@ test.each(['restored', 'sent', 'uncertain'])('Android skips the %s approval and 
     socket.receive({ ...resolved, requestId: 'b' })
     assert.equal(card(), undefined)
     assert.deepEqual(decisions(), [...(status === 'restored' ? [] : [answer]), second, { ...second, allowed: false }])
+  `, 'android')
+})
+
+test('a replacement SDK instance retires a card on another page and keeps the new submission locked', () => {
+  runChat(approvalChat + `
+    const other = new ApprovalHandoff(host.id, route.id)
+    try {
+      const first = { ...request, requestInstanceId: 'old' }
+      const fresh = { ...request, requestInstanceId: 'new' }
+      socket.receive(first)
+      socket.receive({ ...request, requestId: 'b' })
+      const old = card()
+      other.observe(first)
+      other.observe(fresh)
+      assert.equal(card().request.requestId, 'b')
+      assert.equal(old.send({ ...answer, requestInstanceId: 'old' }), false)
+      socket.receive(fresh)
+      assert.equal(card().request.requestInstanceId, 'new')
+      assert.equal(card().send({ ...answer, requestInstanceId: 'old' }), false)
+      const response = { ...answer, requestInstanceId: 'new' }
+      assert.equal(card().send(response), true)
+      socket.receive({ ...rejected, requestInstanceId: 'old' })
+      assert.equal(card().request.requestId, 'b')
+      assert.deepEqual(decisions(), [response])
+    } finally {
+      socket.receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false })
+      other.dispose()
+    }
   `, 'android')
 })
 

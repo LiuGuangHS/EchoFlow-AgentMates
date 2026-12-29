@@ -79,7 +79,7 @@ type PendingConfirm = {
   request: EditRequest
   preview: SessionRewindResponse
   laterTurns: number
-  canRestoreCode: boolean
+  hasFileChanges: boolean
 }
 
 type Options = {
@@ -327,6 +327,7 @@ export function useUserMessageEditResend({
         checkpointTarget: preview.target,
         expectedContent: card.target.expectedContent,
         previewToken: preview.previewToken,
+        restoreRevision: preview.restoreRevision,
         source,
       }, mode)
     } catch (error) {
@@ -447,18 +448,16 @@ export function useUserMessageEditResend({
       return
     }
 
-    const canRestoreCode = !source.projectRoot && !card.conversationOnly && card.checkpoint.restoreAvailable !== false &&
-      preview.code.available &&
-      preview.code.filesChanged.length > 0 &&
-      preview.restoreAvailable !== false
+    const hasFileChanges = !source.projectRoot && !card.conversationOnly &&
+      preview.code.available && preview.code.filesChanged.length > 0
     const laterTurns = Math.max(
       request.visibleLaterTurns,
       preview.target.userMessageCount - preview.target.userMessageIndex - 1,
     )
-    const confirmation = { request, preview, laterTurns, canRestoreCode }
+    const confirmation = { request, preview, laterTurns, hasFileChanges }
     // Nothing on disk to decide about and nothing beyond this turn to lose:
     // the edit is the whole consequence, so it goes straight through.
-    if (!canRestoreCode && preview.restoreAvailable !== false && card.checkpoint.restoreAvailable !== false && laterTurns === 0) {
+    if (!hasFileChanges && preview.restoreAvailable !== false && card.checkpoint.restoreAvailable !== false && laterTurns === 0) {
       await runResend(confirmation, 'conversation')
       return
     }
@@ -524,8 +523,10 @@ export function useUserMessageEditResend({
     if (!confirm || !isCurrentContext(confirm.request.context)) {
       return { open: false, title: '', body: null, actions: [], loading: false, onClose: close }
     }
-    const { preview, laterTurns, canRestoreCode } = confirm
-    const incomplete = preview.restoreAvailable === false || confirm.request.card.checkpoint.restoreAvailable === false
+    const { preview, laterTurns, hasFileChanges } = confirm
+    const incomplete = preview.restoreAvailable === false || confirm.request.card.checkpoint.restoreAvailable === false ||
+      (hasFileChanges && !preview.restoreRevision)
+    const canRestoreCode = hasFileChanges && !incomplete
     const unverified = preview.unverifiedChangeSources ?? []
     const lines = [
       laterTurns > 0

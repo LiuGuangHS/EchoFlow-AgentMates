@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { cleanupOldFileHistoryBackups, cleanupOldSessionEnvDirs, cleanupOldSessionFiles } from './cleanup.js'
@@ -57,6 +57,61 @@ async function legacyFixture(id: string, records: Record<string, unknown>[]) {
 }
 
 describe('archived session retention', () => {
+  it('preserves project memory and unrelated folders while cleaning expired session artifacts', async () => {
+    const projects = join(configDir, 'projects')
+    const legacy = join(projects, 'old-project')
+    const dedicated = join(projects, 'memory~' + 'a'.repeat(32) + '~v2-' + 'b'.repeat(24))
+    const preserved = [legacy, dedicated].flatMap(project => [
+      join(project, 'memory', 'subagents', 'guide.md'),
+      join(project, 'memory', 'tool-results', 'notes.md'),
+      join(project, 'agent-memory-local', 'subagents', 'MEMORY.md'),
+      join(project, 'agent-memory-local', 'tool-results', 'MEMORY.md'),
+      join(project, 'backups', 'tool-results', 'notes.txt'),
+    ])
+    const empty = join(projects, 'empty-project', 'memory')
+    await mkdir(empty, { recursive: true })
+    const expired = [
+      join(legacy, 'legacy-name.jsonl'),
+      join(legacy, 'legacy-name', 'subagents', 'workflows', 'wf', 'agent-1.jsonl'),
+      join(legacy, 'recording.cast'),
+      join(legacy, 'recording', 'tool-results', 'output.txt'),
+      join(legacy, ordinaryId, 'tool-results', 'pdf-scan', 'page.png'),
+      join(legacy, 'session-older', 'subagents', 'agent-2.jsonl'),
+    ]
+    for (const file of [...preserved, ...expired]) {
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, fixtureBytes)
+      await utimes(file, oldDate, oldDate)
+    }
+    const expected = { messages: expired.length, errors: 0 }
+    const preview = await cleanupOldSessionFiles(cutoff, { dryRun: true })
+    for (const file of expired) await access(file)
+    const actual = await cleanupOldSessionFiles(cutoff)
+    expect(preview).toEqual(expected)
+    expect(actual).toEqual(expected)
+    for (const file of preserved) expect(await readFile(file, 'utf8')).toBe(fixtureBytes)
+    await access(empty)
+    for (const file of expired) await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('skips linked session artifact directories during preview and deletion', async () => {
+    const project = join(configDir, 'projects', 'old-project')
+    const memory = join(project, 'memory')
+    const note = join(memory, 'MEMORY.md')
+    await mkdir(memory, { recursive: true })
+    await writeFile(note, 'keep')
+    await utimes(note, oldDate, oldDate)
+    const session = join(project, ordinaryId)
+    await mkdir(session)
+    for (const name of ['subagents', 'tool-results']) {
+      await symlink(memory, join(session, name), process.platform === 'win32' ? 'junction' : 'dir')
+    }
+    for (const dryRun of [true, false]) {
+      expect(await cleanupOldSessionFiles(cutoff, { dryRun })).toEqual({ messages: 0, errors: 0 })
+      expect(await readFile(note, 'utf8')).toBe('keep')
+    }
+  })
+
   it('previews legacy archives before the first cleanup without creating archive storage', async () => {
     const archived = await legacyFixture(archivedId, [{ type: 'session-archive', archived: true }])
     const ordinary = await fixture(ordinaryId)

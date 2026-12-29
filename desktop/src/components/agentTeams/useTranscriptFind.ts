@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import type { useProgressiveReveal } from './useProgressiveReveal'
 import {
   notifyConversationFindContentChanged,
   registerConversationFindController,
@@ -26,6 +27,66 @@ type TranscriptFindMatch =
   | { kind: 'row'; rowIndex: number; rowKey: string; occurrence: number }
 
 export type TranscriptFindPosition = { session: symbol; match: TranscriptFindMatch }
+
+export type TranscriptPosition = {
+  limit: number
+  scrollTop: number
+  anchor?: { id: string; offset: number }
+  find: TranscriptFindPosition | null
+}
+
+/** Newest-first inserts can push the first visible message onto the next page. */
+export function useTranscriptScroll(
+  rows: ReadonlyArray<{ message: { id: string } }>,
+  { limit, revealThrough, scrollRootRef }: ReturnType<typeof useProgressiveReveal>,
+  initial?: TranscriptPosition | null,
+  active = true,
+) {
+  const anchor = useRef(initial?.anchor)
+  const restoreTop = useRef(initial?.scrollTop)
+  useLayoutEffect(() => {
+    const list = scrollRootRef.current
+    if (!active || !list) return
+    const saved = anchor.current
+    if (saved) {
+      const index = rows.findIndex(row => row.message.id === saved.id)
+      if (index >= limit) {
+        revealThrough(index)
+        return
+      }
+      const row = index >= 0 ? list.querySelector(TRANSCRIPT_SELECTOR)?.children[index] : null
+      if (row) {
+        list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - saved.offset
+        restoreTop.current = undefined
+        return
+      }
+      anchor.current = undefined
+      restoreTop.current = undefined
+      list.scrollTop = 0
+    }
+    if (restoreTop.current !== undefined) {
+      list.scrollTop = restoreTop.current
+      restoreTop.current = undefined
+    }
+  }, [active, limit, revealThrough, rows, scrollRootRef])
+
+  function rememberScroll(list: HTMLElement) {
+    if (!active) return
+    anchor.current = undefined
+    if (list.scrollTop <= 0) return
+    const { left, top, width } = list.getBoundingClientRect()
+    // The inspector has an 8px gap between rows. Probe past it as well.
+    for (const inset of [1, 10]) {
+      const row = document.elementFromPoint?.(left + width / 2, top + inset)
+        ?.closest<HTMLElement>(`[${FIND_ROW_ATTRIBUTE}]`)
+      if (row?.dataset.findRow && list.contains(row)) {
+        anchor.current = { id: row.dataset.findRow, offset: row.getBoundingClientRect().top - top }
+        return
+      }
+    }
+  }
+  return { anchor, rememberScroll }
+}
 
 function findSurfaces(anchor: HTMLElement | null) {
   return {

@@ -31,11 +31,7 @@ import {
   type SystemPrompt,
 } from '../../utils/systemPrompt.js'
 
-/* eslint-disable @typescript-eslint/no-require-imports */
-const reactiveCompact = feature('REACTIVE_COMPACT')
-  ? (require('../../services/compact/reactiveCompact.js') as typeof import('../../services/compact/reactiveCompact.js'))
-  : null
-/* eslint-enable @typescript-eslint/no-require-imports */
+import { getReactiveCompact, type ReactiveCompact } from '../../services/compact/optional.js'
 
 export const call: LocalCommandCall = async (args, context) => {
   const { abortController } = context
@@ -84,6 +80,7 @@ export const call: LocalCommandCall = async (args, context) => {
 
     // Reactive-only mode: route /compact through the reactive path.
     // Checked after session-memory (that path is cheap and orthogonal).
+    const reactiveCompact = getReactiveCompact()
     if (reactiveCompact?.isReactiveOnlyMode()) {
       return await compactViaReactive(
         messages,
@@ -140,7 +137,7 @@ async function compactViaReactive(
   messages: Message[],
   context: ToolUseContext,
   customInstructions: string,
-  reactive: NonNullable<typeof reactiveCompact>,
+  reactive: ReactiveCompact,
 ): Promise<{
   type: 'compact'
   compactionResult: CompactionResult
@@ -178,7 +175,7 @@ async function compactViaReactive(
       { customInstructions: mergedInstructions, trigger: 'manual' },
     )
 
-    if (!outcome.ok) {
+    if (outcome.ok === false) {
       // The outer catch in `call` translates these: aborted → "Compaction
       // canceled." (via abortController.signal.aborted check), NOT_ENOUGH →
       // re-thrown as-is, everything else → "Error during compaction: …".

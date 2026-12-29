@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { ArrowUpRight, CloudOff, PackageSearch, RefreshCw, Store } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { cx } from '@/lib/cx'
@@ -10,6 +10,7 @@ import { SearchField } from '@/components/ui/SearchField'
 import { SkeletonCards } from '@/components/ui/Skeleton'
 import { EXTENSION_PAGE_COLUMN } from './pageLayout'
 import { marketKeyOf, marketOwnerOf, marketSecurityStatus, useMarketStore } from '../../stores/marketStore'
+import { useSkillStore } from '../../stores/skillStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import { CategoryBar } from './CategoryBar'
@@ -32,6 +33,27 @@ import {
 const PREFETCH_MARGIN = '400px'
 
 const CATALOG_GRID_STYLE = { gridTemplateColumns: CATALOG_GRID_TEMPLATE, gap: CATALOG_GAP }
+
+export function InstalledSkillsButton() {
+  const t = useTranslation()
+  return (
+    <Button
+      variant="ghost"
+      size="base"
+      data-testid="market-installed-entry"
+      title={t('market.installedSkillsHint')}
+      onClick={() => {
+        useSkillStore.getState().clearSelection()
+        useUIStore.getState().setPendingSettingsTab('skills')
+        useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+      }}
+      icon={<ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />}
+      iconPosition="end"
+    >
+      {t('market.installedSkills')}
+    </Button>
+  )
+}
 
 export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (id: string, owner?: string) => void, featured?: ReactNode }) {
   const t = useTranslation()
@@ -97,11 +119,6 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
     // observer only reports *changes*, so a sentinel that never left the
     // viewport would fire once and then stall with half a screen of content.
   }, [canAutoLoad, nextCursor, isLoading, isLoadingMore, loadMoreError, loadMore])
-
-  const openInstalledSkills = useCallback(() => {
-    useUIStore.getState().setPendingSettingsTab('skills')
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
-  }, [t])
 
   const catalog = scope === 'catalog'
   const hasActiveFilters =
@@ -188,17 +205,7 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
               containerClassName="min-w-[240px] flex-1"
             />
             <FilterBar />
-            <Button
-              variant="ghost"
-              size="base"
-              data-testid="market-installed-entry"
-              title={t('market.installedSkillsHint')}
-              onClick={openInstalledSkills}
-              icon={<ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />}
-              iconPosition="end"
-            >
-              {t('market.installedSkills')}
-            </Button>
+            <InstalledSkillsButton />
           </div>
 
           {/* Live results have no catalog categories to pick from. */}

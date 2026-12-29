@@ -6,6 +6,126 @@ import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environmen
 
 const repository = resolve(import.meta.dir, '../..')
 
+test('the phone CLI keeps auto-memory in each selected project even when the parent owns a repository', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'phone-project-memory-'))
+  try {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs/promises'
+      import path from 'node:path'
+      globalThis.fetch = async () => { throw new Error('Unexpected network request') }
+      const root = path.join(process.env.HOME, 'project')
+      await fs.mkdir(path.join(root, '.git'), { recursive: true })
+      const { setProjectRoot } = await import(${JSON.stringify(join(repository, 'src/bootstrap/state.ts'))})
+      const { getAutoMemEntrypoint, getAutoMemPath } = await import(${JSON.stringify(join(repository, 'src/memdir/paths.ts'))})
+      const projects = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects')
+      const entrypoint = dir => {
+        setProjectRoot(dir)
+        const entry = getAutoMemEntrypoint()
+        const id = path.basename(path.dirname(path.dirname(entry)))
+        assert.match(id, /^memory~[a-f0-9]{32}~v2-[a-f0-9]{24}(?:~[a-zA-Z0-9_-]+)?$/)
+        assert.equal(entry, path.join(projects, id, 'memory', 'MEMORY.md'))
+        return entry
+      }
+      const a = path.join(root, 'Alpha')
+      const b = path.join(root, 'Beta')
+      for (const dir of [a, b]) await fs.mkdir(dir)
+      const shared = entrypoint(root)
+      assert.equal(entrypoint(a), shared)
+      assert.equal(entrypoint(b), shared)
+      process.execPath = path.join(process.env.HOME, 'libagentmates-sidecar.so')
+      Object.assign(Bun, { embeddedFiles: [new Blob(['mobile fixture'])] })
+      getAutoMemPath.cache.clear()
+      const alpha = entrypoint(a)
+      const beta = entrypoint(b)
+      assert.equal(new Set([shared, alpha, beta]).size, 3)
+      for (const [entry, text] of [[alpha, 'Alpha'], [beta, 'Beta']]) {
+        await fs.mkdir(path.dirname(entry), { recursive: true })
+        await fs.writeFile(entry, text, { flag: 'wx' })
+      }
+      getAutoMemPath.cache.clear()
+      for (const dir of [a, b, a]) {
+        assert.equal(await fs.readFile(entrypoint(dir), 'utf8'), path.basename(dir))
+      }
+    `], { cwd: home, env: createSandboxedTestEnvironment(home), stdout: 'pipe', stderr: 'pipe', timeout: 15000 })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: '', stderr: '' })
+  } finally { await rm(home, { recursive: true, force: true }) }
+})
+
+test('phone session and team launches separate named memories while honoring custom directories', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'phone-session-memory-'))
+  try {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
+      import assert from 'node:assert/strict'
+      import fs from 'node:fs/promises'
+      import path from 'node:path'
+      globalThis.fetch = async () => { throw new Error('Unexpected network request') }
+      const root = path.join(process.env.HOME, 'project')
+      const a = path.join(root, 'Alpha')
+      const b = path.join(root, 'Beta')
+      await fs.mkdir(path.join(root, '.git'), { recursive: true })
+      await fs.mkdir(a)
+      await fs.mkdir(b)
+      const { ConversationService } = await import(${JSON.stringify(join(repository, 'src/server/services/conversationService.ts'))})
+      const { setProjectRoot } = await import(${JSON.stringify(join(repository, 'src/bootstrap/state.ts'))})
+      const { resetSettingsCache } = await import(${JSON.stringify(join(repository, 'src/utils/settings/settingsCache.ts'))})
+      const { getProjectDir } = await import(${JSON.stringify(join(repository, 'src/utils/sessionStoragePortable.ts'))})
+      const { getAutoMemPath, getAutoMemEntrypoint, hasAutoMemPathOverride, isAutoMemPath } =
+        await import(${JSON.stringify(join(repository, 'src/memdir/paths.ts'))})
+      const service = new ConversationService()
+      service.shouldMarkManagedOAuth = () => false
+      process.execPath = path.join(process.env.HOME, 'libagentmates-sidecar.so')
+      Object.assign(Bun, { embeddedFiles: [new Blob(['mobile fixture'])] })
+      const parent = path.join(getProjectDir(root), 'memory')
+      await fs.mkdir(parent, { recursive: true })
+      const oldFile = path.join(parent, 'MEMORY.md')
+      await fs.writeFile(oldFile, 'existing parent notes')
+      const direct = new Map()
+      for (const dir of [root, a, b]) {
+        setProjectRoot(dir)
+        direct.set(dir, getAutoMemEntrypoint())
+      }
+      assert.equal(new Set([...direct.values(), oldFile]).size, 4)
+      for (const dir of [a, b, a]) {
+        const env = await service.buildChildEnv(dir)
+        assert.equal(env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE, parent + path.sep)
+        Object.assign(process.env, env)
+        if (dir === b) process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT = 'claude-desktop-team-worker'
+        setProjectRoot(dir)
+        getAutoMemPath.cache.clear()
+        assert.equal(hasAutoMemPathOverride(), true)
+        assert.equal(getAutoMemEntrypoint(), direct.get(dir))
+        assert.equal(isAutoMemPath(oldFile), false)
+      }
+      const local = path.join(process.env.CLAUDE_CONFIG_DIR, 'custom-local')
+      await fs.mkdir(path.join(a, '.claude'), { recursive: true })
+      await fs.writeFile(path.join(a, '.claude', 'settings.local.json'), JSON.stringify({ autoMemoryDirectory: local }))
+      resetSettingsCache()
+      getAutoMemPath.cache.clear()
+      assert.equal(getAutoMemPath(), local + path.sep)
+      const explicit = path.join(process.env.CLAUDE_CONFIG_DIR, 'custom-sdk')
+      process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = explicit
+      getAutoMemPath.cache.clear()
+      assert.equal(getAutoMemPath(), explicit + path.sep)
+      delete process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT
+      process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = parent
+      getAutoMemPath.cache.clear()
+      assert.equal(getAutoMemPath(), parent + path.sep)
+      assert.equal(await fs.readFile(oldFile, 'utf8'), 'existing parent notes')
+    `], {
+      cwd: home, env: createSandboxedTestEnvironment(home, { CLAUDE_APP_ROOT: home }),
+      stdout: 'pipe', stderr: 'pipe', timeout: 15_000,
+    })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: '', stderr: '' })
+  } finally { await rm(home, { recursive: true, force: true }) }
+}, 20_000)
+
 test('unowned external memory and writable plugin overrides are refused without touching their data', async () => {
   const home = await mkdtemp(join(tmpdir(), 'external-storage-override-'))
   try {

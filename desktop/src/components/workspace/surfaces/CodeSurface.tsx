@@ -10,6 +10,7 @@ import {
   WORKSPACE_PREVIEW_LINE_LIMIT,
   workspacePrismTheme,
 } from '../WorkspaceCodeSurface'
+import { WorkspaceCommentInput } from '../WorkspaceDiffSurface'
 import type { WorkspaceDiffHighlightToken } from '../workspaceDiffHighlighter'
 import { FloatingSelectionMenu } from './FloatingSelectionMenu'
 import {
@@ -52,6 +53,7 @@ export function CodeSurface({
 }) {
   const t = useTranslation()
   const surfaceRef = useRef<HTMLDivElement>(null)
+  const commentAnchorRef = useRef<HTMLButtonElement>(null)
   const selectionMenuRef = useRef<HTMLButtonElement>(null)
   const [commentRange, setCommentRange] = useState<{ anchorLine: number; focusLine: number } | null>(null)
   const [commentDraft, setCommentDraft] = useState('')
@@ -136,11 +138,16 @@ export function CodeSurface({
     onDismiss: dismissSelectionMenu,
   })
 
+  const closeLineComment = () => {
+    commentAnchorRef.current?.focus()
+    setCommentRange(null)
+    setCommentDraft('')
+  }
+
   const submitLineComment = () => {
     if (!onAddLineComment || !commentLineStart || !commentLineEnd || !commentDraft.trim()) return
     onAddLineComment(commentLineStart, commentLineEnd, commentDraft.trim(), activeQuote)
-    setCommentRange(null)
-    setCommentDraft('')
+    closeLineComment()
   }
 
   const handleSelectionMouseUp = (event: MouseEvent<HTMLDivElement>) => {
@@ -175,10 +182,10 @@ export function CodeSurface({
     if (!commentLineStart || commentLineEnd !== lineNumber) return null
 
     return (
-      <div className="grid grid-cols-[32px_minmax(0,720px)] gap-4 bg-[var(--color-info-container)] px-3 py-2 font-body">
+      <div className="sticky left-0 grid max-w-[100cqi] grid-cols-[32px_minmax(0,720px)] gap-4 whitespace-normal bg-[var(--color-info-container)] px-3 py-2 font-body">
         <span aria-hidden="true" />
-        <div className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-card)]">
-          <div className="flex h-10 items-center gap-2 border-b border-[var(--color-border)] px-3">
+        <div className="min-w-0 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-card)]">
+          <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-3">
             <MessageSquare size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
             <span className="text-[13px] font-medium text-[var(--color-text-primary)]">{t('workspace.localComment')}</span>
             <span className="ml-auto text-[12px] text-[var(--color-text-tertiary)]">
@@ -187,22 +194,19 @@ export function CodeSurface({
                 : t('workspace.commentLineRangeTarget', { start: commentLineStart, end: commentLineEnd })}
             </span>
           </div>
-          <textarea
+          <WorkspaceCommentInput
             value={commentDraft}
-            onChange={(event) => setCommentDraft(event.target.value)}
+            onChange={setCommentDraft}
+            onCancel={closeLineComment}
+            onSubmit={submitLineComment}
             autoFocus
             rows={3}
-            placeholder={t('workspace.commentPlaceholder')}
-            className="block w-full resize-none bg-transparent px-3 py-3 text-[13px] leading-6 text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
           />
-          <div className="flex justify-end gap-2 px-3 pb-3">
+          <div className="flex flex-wrap justify-end gap-2 px-3 pb-3">
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setCommentRange(null)
-                setCommentDraft('')
-              }}
+              onClick={closeLineComment}
             >
               {t('common.cancel')}
             </Button>
@@ -246,6 +250,7 @@ export function CodeSurface({
     const selected = isCommentLineSelected(lineNumber)
     return (
       <button
+        ref={commentRange?.anchorLine === lineNumber ? commentAnchorRef : undefined}
         type="button"
         aria-label={t('workspace.commentLine', { line: lineNumber })}
         aria-pressed={selected}
@@ -267,10 +272,11 @@ export function CodeSurface({
     )
   }
 
-  return (
+  const scroller = (
     <div
       ref={surfaceRef}
       data-workspace-scroll-surface=""
+      style={{ containerType: 'inline-size' }}
       className="min-h-0 flex-1 overflow-auto bg-[var(--color-surface)]"
       onMouseUp={onAddSelection ? handleSelectionMouseUp : undefined}
       onKeyDown={(event) => {
@@ -376,25 +382,31 @@ export function CodeSurface({
             )}
           </Highlight>
         )}
-        {lines.length > WORKSPACE_PREVIEW_LINE_LIMIT && (
-          <div className="sticky bottom-0 flex items-center gap-3 border-t border-[var(--color-border)] bg-[var(--color-surface-glass)] px-3 py-2 text-xs text-[var(--color-text-tertiary)] backdrop-blur">
-            <span>
-              {showAllLines
-                ? t('workspace.previewAllLines', { total: lines.length })
-                : t('workspace.previewLineLimit', { count: visibleLines.length, total: lines.length })}
-            </span>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => setShowAllLines((current) => !current)}
-              className={onAddLineComment ? 'ml-auto' : 'ml-auto min-h-11'}
-            >
-              {showAllLines ? t('workspace.collapsePreview') : t('workspace.showAllLoadedLines')}
-            </Button>
-          </div>
-        )}
       </div>
       <FloatingSelectionMenu selection={selectionMenu} onAdd={addCurrentSelectionToChat} popoverRef={selectionMenuRef} />
     </div>
+  )
+
+  return (
+    <>
+      {scroller}
+      {lines.length > WORKSPACE_PREVIEW_LINE_LIMIT && (
+        <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-xs text-[var(--color-text-tertiary)]">
+          <span>
+            {showAllLines
+              ? t('workspace.previewAllLines', { total: lines.length })
+              : t('workspace.previewLineLimit', { count: visibleLines.length, total: lines.length })}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowAllLines((current) => !current)}
+            className={onAddLineComment ? 'ml-auto shrink-0' : 'ml-auto shrink-0 min-h-11'}
+          >
+            {showAllLines ? t('workspace.collapsePreview') : t('workspace.showAllLoadedLines')}
+          </Button>
+        </div>
+      )}
+    </>
   )
 }

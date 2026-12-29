@@ -23,7 +23,10 @@ const preview: SessionRewindResponse = {
   target, conversation: { messagesRemoved: 2 },
   code: { available: false, filesChanged: [], insertions: 0, deletions: 0 },
 }
-const codePreview: SessionRewindResponse = { ...preview, code: { available: true, filesChanged: ['app.ts'], insertions: 1, deletions: 0 } }
+const codePreview: SessionRewindResponse = {
+  ...preview, restoreRevision: 'reviewed-files',
+  code: { available: true, filesChanged: ['app.ts'], insertions: 1, deletions: 0 },
+}
 const translate = (key: TranslationKey) => key
 
 function makeSession(): PerSessionState {
@@ -281,7 +284,7 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
     expect(sessionsApi.rewind).toHaveBeenCalledTimes(2)
     expect(sessionsApi.rewind).toHaveBeenLastCalledWith('session-a', {
       targetUserMessageId: 'shared-user', userMessageIndex: 0, expectedContent: 'continue', mode: 'both',
-      expectedUserMessageCount: 1,
+      expectedUserMessageCount: 1, expectedRestoreRevision: 'reviewed-files',
     })
     expect(useChatStore.getState().sendMessage).toHaveBeenCalledTimes(1)
   })
@@ -383,7 +386,7 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
     const restore = result.current.dialog.actions.at(-1)!.onClick
     await act(async () => restore())
     expect(sessionsApi.rewind).toHaveBeenLastCalledWith('session-a', expect.objectContaining({
-      mode: 'both', previewToken: 'first-preview',
+      mode: 'both', previewToken: 'first-preview', expectedRestoreRevision: 'reviewed-files',
     }))
     expect(result.current.dialog.open).toBe(false)
     expect(action().editing).toBe(true)
@@ -431,6 +434,19 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
       mode: 'conversation', previewToken: 'text-preview',
     }))
     expect(useChatStore.getState().sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps an explicit conversation choice when a file preview lacks a revision', async () => {
+    vi.mocked(sessionsApi.rewind).mockResolvedValueOnce({ ...codePreview, restoreRevision: undefined })
+    vi.spyOn(useChatStore.getState(), 'reloadHistory').mockResolvedValue(undefined)
+    const { result } = setup()
+    await act(async () => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
+    expect(result.current.dialog.actions.map(a => a.label)).toEqual(['common.cancel', 'chat.editResendConversationOnly'])
+    expect(sessionsApi.rewind).toHaveBeenCalledOnce()
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    await act(async () => result.current.dialog.actions[1]!.onClick())
+    expect(sessionsApi.rewind).toHaveBeenLastCalledWith('session-a', expect.objectContaining({ mode: 'conversation' }))
+    expect(useChatStore.getState().sendMessage).toHaveBeenCalledOnce()
   })
 
   it.each([preview, codePreview])('ignores a pending preview after switching session instead of rewinding either session', async (response) => {
@@ -516,6 +532,7 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
       confirm()
     })
     expect(sessionsApi.rewind).toHaveBeenCalledTimes(3)
+    expect(vi.mocked(sessionsApi.rewind).mock.calls[2]![1]).not.toHaveProperty('expectedRestoreRevision')
     expect(useChatStore.getState().sendMessage).toHaveBeenCalledOnce()
   })
 

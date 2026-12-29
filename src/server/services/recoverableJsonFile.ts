@@ -55,16 +55,16 @@ export async function assertJsonFileUnchanged(filePath: string, previous: Buffer
 export async function replaceSnapshot(
   { filePath, previous, contents }: JsonFileUpdate,
   signal?: AbortSignal,
-  beforeRename?: () => Promise<void>,
+  verifyParticipants?: () => Promise<void>,
 ) {
   const tmpFile = `${filePath}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`
   signal?.throwIfAborted()
   let staged = false
   try {
-    await fs.writeFile(tmpFile, contents, { mode: 0o600, flag: 'wx' })
+    await fs.writeFile(tmpFile, contents, { mode: 0o600, flag: 'wx', flush: true })
     staged = true
+    await verifyParticipants?.()
     await assertJsonFileUnchanged(filePath, previous)
-    if (beforeRename) await beforeRename()
     signal?.throwIfAborted()
     await fs.rename(tmpFile, filePath)
   } catch (error) {

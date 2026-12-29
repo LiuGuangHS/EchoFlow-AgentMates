@@ -9,6 +9,7 @@ import { DIRECT_GITHUB_RELEASE_FEED_URL } from '../../desktop/electron/services/
 import { PRODUCT_IDENTITY } from '../../desktop/src/lib/productIdentity.generated'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
+import { releaseAssetBytes } from './release-asset-fixture'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const version = '1.10.0'
@@ -80,7 +81,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     'linux-x86_64.AppImage', 'linux-amd64.deb', 'linux-x86_64.rpm',
     'linux-arm64.AppImage', 'linux-arm64.deb', 'linux-aarch64.rpm',
   ]) {
-    writeFileSync(join(payloads, prefix + suffix), prefix + suffix)
+    writeFileSync(join(payloads, prefix + suffix), releaseAssetBytes(prefix + suffix))
   }
   expect(readdirSync(payloads)).toHaveLength(18)
   const oldAssets = []
@@ -94,13 +95,14 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     oldAssets.push({ name: oldName, state: 'uploaded', digest: 'sha256:' + previousSha256 })
     const url = prefix + update
     if (macos === 'signed' || !target.startsWith('macos')) {
-      const file = { url, size: url.length, sha512: createHash('sha512').update(url).digest('base64') }
+      const bytes = readFileSync(join(payloads, url))
+      const file = { url, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
       writeFileSync(join(raw, channel.slice(0, -4) + '-' + target + '.yml'), stringify({ version: candidate, files: [file] }))
     }
     const snapshot = Object.fromEntries(['settings', 'providers', 'sessions', 'skills', 'agents', 'memory',
       'pets', 'customRoot', 'attachments', 'subagents', 'tasks'].map(key => [key, hash(key)]))
     writeFileSync(join(directory, 'upgrade.json'), JSON.stringify({
-      schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, installerSha256: hash(prefix + installer),
+      schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, installerSha256: hash(readFileSync(join(payloads, prefix + installer))),
       previousSha256, previousVersion: previous, freshVersion: candidate, upgradedVersion: candidate,
       relaunchVersion: candidate, interrupted: true, retryVersion: candidate,
       before: snapshot, after: snapshot, relaunched: snapshot, recovered: snapshot,
@@ -136,7 +138,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
       const path = join(evidence, target, 'upgrade.json')
       const feed = {
         metadataUrl: DIRECT_GITHUB_RELEASE_FEED_URL + channel, metadataSha256: hash(readFileSync(join(metadata, channel))),
-        downloadUrl: DIRECT_GITHUB_RELEASE_FEED_URL + prefix + update, downloadedSha256: hash(prefix + update),
+        downloadUrl: DIRECT_GITHUB_RELEASE_FEED_URL + prefix + update, downloadedSha256: hash(readFileSync(join(payloads, prefix + update))),
         restartedVersion: candidate,
       }
       writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), feed }))
@@ -454,6 +456,19 @@ test.each(['signed', 'unsigned'] as const)('artifacts require the exact %s paylo
   await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Unexpected or missing')
 })
 
+test.each(['zip', 'dmg'])('rejects a cross-architecture macOS %s map even with its own matching receipt', async extension => {
+  const macos = extension === 'zip' ? 'signed' : 'unsigned'
+  fixture(macos)
+  const config = { bundle, version, sha, phase: 'artifacts', macos }
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ phase: 'artifacts' })
+  const path = join(payloads, prefix + 'mac-x64.' + extension + '.blockmap')
+  const other = readFileSync(join(payloads, prefix + 'mac-arm64.' + extension + '.blockmap'))
+  writeFileSync(path, other)
+  receipt()
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow(extension + '.blockmap')
+  expect(readFileSync(path)).toEqual(other)
+})
+
 test('checks the flat bundle through the offline CLI and rejects modified blockmaps', () => {
   fixture()
   rmSync(evidence, { recursive: true })
@@ -563,6 +578,8 @@ test('cross-checks the comparison report with the frozen release and keeps the c
   writeFileSync(path, JSON.stringify(frozen))
   writeFileSync(report, JSON.stringify(comparison))
   await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ previous: '0.8.0' })
+  rmSync(report)
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('comparison.json')
   for (const change of [{ candidate_sha: 'e'.repeat(40) }, { previous_release_sha: 'e'.repeat(40) }, { coverage_base_sha: null }]) {
     writeFileSync(report, JSON.stringify({ ...comparison, ...change }))
     await expect(verifyDesktopUpgrade(config)).rejects.toThrow('comparison.json')

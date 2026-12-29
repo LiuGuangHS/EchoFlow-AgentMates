@@ -53,7 +53,8 @@ export function runtimeMatches(
 export function notificationPermissionResponse(
   state: ChatState,
   action?: string,
-  requestId?: string
+  requestId?: string,
+  requestInstanceId?: string
 ): Extract<ClientMessage, { type: 'permission_response' }> | null {
   if (!requestId || (action !== 'allow' && action !== 'deny')) return null
   const request = state.permissions.find(
@@ -61,11 +62,12 @@ export function notificationPermissionResponse(
   )
   if (
     !request ||
+    request.requestInstanceId !== requestInstanceId ||
     request.submitting ||
     request.toolName === 'AskUserQuestion' ||
     request.toolName === 'ExitPlanMode'
   )
     return null
   if (isRuntimeRequest(request) && !runtimeChoices(state, request)?.[action]) return null
-  return { type: 'permission_response', requestId, allowed: action === 'allow' }
+  return { type: 'permission_response', requestId, ...(requestInstanceId && { requestInstanceId }), allowed: action === 'allow' }
 }

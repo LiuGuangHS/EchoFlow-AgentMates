@@ -127,8 +127,8 @@ async function discardClosedPlaceholder(sessionId: string, closed: PerSessionSta
   if (owner.aborted || useChatStore.getState().sessions[sessionId] ||
       tabs.some(tab => tab.sessionId === sessionId) || hasSessionDependents(sessionId, tabs)) return false
 
-  // A last model pick updates the runtime store without recreating the chat entry.
-  if (hasDeferredRuntimeChoice(sessionId, closed)) return false
+  // Phone drafts and model picks can both arrive without recreating the chat entry.
+  if (hasSessionDraft(sessionId, closed) || hasDeferredRuntimeChoice(sessionId, closed)) return false
   const store = useSessionStore.getState()
   const row = store.sessions.find(session => session.id === sessionId)
   if (row?.messageCount !== 0 || row.archived || !isPlaceholderSessionTitle(row.title)) return false
@@ -223,7 +223,7 @@ export function closeTabsWithPolicy(
           if (session?.isSwitchingProject) chat.setSwitchingProject(tab.sessionId, false)
           chat.disconnectSession(tab.sessionId, { keepTranscript: true })
         } else {
-          if (!isRunning && session?.historyStatus === 'ready' &&
+          if (!isRunning && session?.historyStatus === 'ready' && !session.historyWindowed &&
             session.messages.length === 0 && !session.streamingText && !session.isSwitchingProject &&
             !hasForegroundWork(session) && !isCliStillWorking(session) && !usesNativeAgent(session) &&
             (!session.antigravity || session.antigravity.state === 'available')) {

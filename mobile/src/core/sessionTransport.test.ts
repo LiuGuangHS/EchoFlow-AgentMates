@@ -372,6 +372,48 @@ describe('approval handoff', () => {
     } finally { h.transport.dispose() }
   })
 
+  test('a new SDK instance never inherits an older page decision or unlocks it on a late receipt', async () => {
+    const open = () => harness(undefined, undefined, undefined, { hostId: 'sdk-instance' })
+    const sender = open()
+    const peer = open()
+    const first = { ...toolRequest, requestInstanceId: 'first' }
+    const next = { ...toolRequest, requestInstanceId: 'next' }
+    const response = { ...allow, requestInstanceId: first.requestInstanceId }
+    const answer = { ...allow, requestInstanceId: next.requestInstanceId }
+    try {
+      const [a, b] = await Promise.all([sender.ready(), peer.ready()])
+      a.receive(first)
+      b.receive(first)
+      expect(notificationPermissionResponse(sender.transport.state, 'allow', 'same')).toBeNull()
+      expect(notificationPermissionResponse(sender.transport.state, 'allow', 'same', 'first')).toEqual(response)
+      expect(sender.transport.send(response)).toBe(true)
+      a.receive({ ...first, submitting: true })
+      a.receive(next)
+      expect(sender.transport.state.permissions).toEqual([next])
+      expect(sender.transport.send(response)).toBe(false)
+      expect(sender.transport.send(answer)).toBe(true)
+      b.receive({ ...rejected, requestInstanceId: 'first' })
+      b.receive(next)
+      a.receive({ ...rejected, requestInstanceId: 'first' })
+      a.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'same', requestInstanceId: 'first' })
+      expect(sender.transport.state.permissions).toEqual([next])
+      expect(peer.transport.send(answer)).toBe(false)
+      a.receive({ ...rejected, requestInstanceId: 'next' })
+      expect(sender.transport.send(answer)).toBe(true)
+      a.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'same', requestInstanceId: 'next' })
+      a.receive(next)
+      expect(sender.transport.send(answer)).toBe(false)
+      a.receive({ ...next, requestInstanceId: 'third', toolName: 'AskUserQuestion' })
+      expect(sender.transport.send({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'next' })).toBe(false)
+      expect(sender.transport.send({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'third' })).toBe(true)
+      expect(a.sent.filter(item => item.type === 'permission_response')).toEqual([response, answer, answer])
+      a.receive(emptyApprovals)
+    } finally {
+      sender.transport.dispose()
+      peer.transport.dispose()
+    }
+  })
+
   test('a pending question restored on another page blocks activity and answers until the owner rejects it', async () => {
     const first = harness()
     const second = harness()
@@ -2564,6 +2606,26 @@ describe('resumable streams', () => {
     expect(second.sent).toEqual([])
     expect(h.transport.state.permissions).toEqual([])
     h.transport.dispose()
+  })
+
+  test('a resumed stream discards an unacknowledged decision for a replaced SDK instance', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true, hostId: 'resume-instance' })
+    try {
+      const { socket, next } = await readyStream(h)
+      socket.frame(next, { ...toolRequest, requestInstanceId: 'previous' })
+      expect(h.transport.send({ ...allow, requestInstanceId: 'previous' })).toBe(true)
+      socket.drop(1001)
+      h.timers.advance(500)
+      await flush()
+      const second = h.sockets.at(-1)!
+      second.open()
+      second.attach({ resumed: true, next: next + 1, last: next + 1 })
+      second.frame(next + 1, { ...toolRequest, requestInstanceId: 'current' })
+      expect(second.sent).toEqual([])
+      expect(h.transport.send({ ...allow, requestInstanceId: 'current' })).toBe(true)
+      expect(second.sent).toEqual([{ ...allow, requestInstanceId: 'current', cseq: 2 }])
+      second.frame(next + 2, emptyApprovals)
+    } finally { h.transport.dispose() }
   })
 
   test('the replay is applied before an unexecuted decision is resent', async () => {

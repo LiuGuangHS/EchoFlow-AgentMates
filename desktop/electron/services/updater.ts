@@ -5,11 +5,12 @@ import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, lstatSync, type Stats } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { AppUpdater, DebUpdater, NsisUpdater, RpmUpdater } from 'electron-updater'
+import { AppImageUpdater, AppUpdater, DebUpdater, MacUpdater, NsisUpdater, RpmUpdater } from 'electron-updater'
 import { CancellationError } from 'builder-util-runtime'
 import type { DownloadExecutorResult, DownloadExecutorTask } from 'electron-updater/out/AppUpdater'
 import type { InstallOptions } from 'electron-updater/out/BaseUpdater'
 import type { DownloadedUpdateHelper } from 'electron-updater/out/DownloadedUpdateHelper'
+import { runningAppImage, stageAppImage } from './appImageUpdate'
 import { clearAppManagedPortableEnv } from './appMode'
 import { enableFullUpdateResume } from './fullUpdateDownload'
 import { isVerifiedDifferentialDownloadFeed, type UpdateFeedConfig } from './updateFeed'
@@ -17,6 +18,12 @@ import { isVerifiedDifferentialDownloadFeed, type UpdateFeedConfig } from './upd
 function matchesWindowsInstaller(name: string | undefined, version: string): boolean {
   return name === `EchoFlow-AgentMates-${version}-win-${process.arch}.exe` ||
     name === `EchoFlow-Code-${version}-win-${process.arch}.exe`
+}
+
+function matchesAppImage(name: string, version: string): boolean {
+  const arch = process.arch === 'x64' ? 'x86_64' : process.arch
+  return name === `EchoFlow-AgentMates-${version}-linux-${arch}.AppImage` ||
+    name === `EchoFlow-Code-${version}-linux-${arch}.AppImage`
 }
 
 async function verifyUpdateFile(file: string | null, info: ElectronUpdateFileInfo | undefined, signal: AbortSignal, label: string) {
@@ -34,9 +41,28 @@ async function verifyUpdateFile(file: string | null, info: ElectronUpdateFileInf
   }
 }
 
+// The disk cache checks the digest but may return a previous release's name.
+// Retire only the stale receipt so the updater can fetch the selected filename.
+async function checkCacheReceipt(updater: AppUpdater, files: ElectronUpdateFileInfo[]) {
+  const cache: DownloadedUpdateHelper = await updater['getOrCreateDownloadHelper']()
+  const receiptPath = join(cache.cacheDirForPendingUpdate, 'update-info.json')
+  let receipt
+  try {
+    receipt = JSON.parse(await readFile(receiptPath, 'utf8'))
+  } catch {
+    // electron-updater handles missing, unreadable and malformed receipts.
+    return
+  }
+  const matching = files.filter(file => file.sha512 === receipt?.sha512)
+  if (!receipt || (matching.length && !matching.some(file => updateFileName(file) === receipt.fileName))) {
+    await rm(receiptPath, { force: true })
+  }
+}
+
 export class DesktopNsisUpdater extends NsisUpdater {
   private readonly installEnvironment = new AsyncLocalStorage<NodeJS.ProcessEnv>()
   private installerInfo?: ElectronUpdateFileInfo
+  private installerStarted?: () => void
 
   protected override async executeDownload(task: DownloadExecutorTask): Promise<DownloadExecutorResult> {
     const name = basename(decodeURIComponent(task.fileInfo.url.pathname))
@@ -49,16 +75,7 @@ export class DesktopNsisUpdater extends NsisUpdater {
     // dependency rehashes any previous download, including after a feed change.
     this.downloadedUpdateHelper = null
     this.installerInfo = undefined
-    const cache: DownloadedUpdateHelper = await this['getOrCreateDownloadHelper']()
-    const receiptPath = join(cache.cacheDirForPendingUpdate, 'update-info.json')
-    let invalidReceipt = false
-    try {
-      const receipt = JSON.parse(await readFile(receiptPath, 'utf8'))
-      invalidReceipt = !receipt || (receipt.sha512 === task.fileInfo.info.sha512 && receipt.fileName !== name)
-    } catch {
-      // electron-updater handles missing, unreadable and malformed receipts.
-    }
-    if (invalidReceipt) await rm(receiptPath, { force: true })
+    await checkCacheReceipt(this, [{ url: name, sha512: task.fileInfo.info.sha512 }])
     const result = await super.executeDownload({
       ...task,
       task: async (...args) => {
@@ -74,6 +91,27 @@ export class DesktopNsisUpdater extends NsisUpdater {
     await verifyUpdateFile(this.installerPath, this.installerInfo, signal, 'Windows installer')
   }
 
+  // BaseUpdater.quitAndInstall schedules a quit as soon as doInstall returns
+  // true. NSIS returns true before spawnLog settles, including the elevation
+  // fallback. Wait for a child PID or the final error before letting Electron quit.
+  async launchInstaller(): Promise<void> {
+    let failed!: (error: Error) => void
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.installerStarted = resolve
+        failed = reject
+        this.once('error', failed)
+        if (!this.install(false, true)) reject(new Error('Could not start the Windows installer'))
+      })
+    } catch (error) {
+      this.quitAndInstallCalled = false
+      throw error
+    } finally {
+      this.off('error', failed)
+      this.installerStarted = undefined
+    }
+  }
+
   protected override doInstall(options: InstallOptions): boolean {
     // The elevation retry runs after the host has restored its own environment.
     return this.installEnvironment.run({ ...process.env }, () => super.doInstall(options))
@@ -81,7 +119,10 @@ export class DesktopNsisUpdater extends NsisUpdater {
 
   protected override async spawnLog(command: string, args?: string[], env?: NodeJS.ProcessEnv, stdio?: StdioOptions): Promise<boolean> {
     try {
-      return await super.spawnLog(command, args, env ?? this.installEnvironment.getStore(), stdio)
+      const started = await super.spawnLog(command, args, env ?? this.installEnvironment.getStore(), stdio)
+      if (!started) throw new Error('Could not start the Windows installer')
+      this.installerStarted?.()
+      return started
     } catch (error) {
       // The upstream shell fallback drops the installer arguments and environment.
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -135,10 +176,12 @@ export type ElectronUpdaterLike = {
 
 export type ElectronUpdateDownloadOptions = {
   subscriberKey?: string
+  selectionId?: string
 }
 
 export type ElectronUpdateMetadata = {
   version: string
+  selectionId?: string
   body: string | null
   feedUrl?: string | null
   feedAttempts?: ElectronUpdateFeedAttempt[]
@@ -160,6 +203,7 @@ export type ElectronUpdaterProxyController = {
 
 export type ElectronUpdaterRuntimeOptions = {
   updateConfigPath?: string
+  relaunchAppImage?: (execPath: string) => void
   log?: (message: string) => void
   feedUrl?: string
   feedUrls?: string[]
@@ -363,6 +407,9 @@ export class ElectronUpdaterService {
   private readonly updater: ElectronUpdaterLike
   private readonly proxyController?: ElectronUpdaterProxyController
   private readonly updateConfigPath?: string
+  private readonly relaunchAppImage?: (execPath: string) => void
+  private readonly runningImage?: ReturnType<typeof runningAppImage>
+  private stagedAppImage?: Awaited<ReturnType<typeof stageAppImage>>
   private readonly log?: (message: string) => void
   private readonly metadataFeedUrl?: string
   private readonly metadataFallbackUrls: string[]
@@ -373,7 +420,9 @@ export class ElectronUpdaterService {
   private pendingUpdate: ElectronUpdateMetadata | null = null
   private lastFeedAttempts: ElectronUpdateFeedAttempt[] = []
   private downloaded: { identity: string | null; file?: string; verified?: Stats } | null = null
-  private installState: 'idle' | 'staged' | 'handed-off' = 'idle'
+  private installState: 'idle' | 'staged' | 'waiting-for-mac' | 'handed-off' = 'idle'
+  private macDownloadPending = false
+  private windowsLaunch?: Promise<void>
   private installVerification?: AbortController
   private busy = false
   private proxyKey: string | null = null
@@ -388,6 +437,8 @@ export class ElectronUpdaterService {
     this.updater = updater
     this.proxyController = proxyController
     this.updateConfigPath = runtimeOptions.updateConfigPath
+    this.relaunchAppImage = runtimeOptions.relaunchAppImage
+    if (updater instanceof AppImageUpdater) this.runningImage = runningAppImage()
     this.log = runtimeOptions.log
     this.metadataFeedUrl = runtimeOptions.metadataFeedUrl?.trim() || undefined
     this.metadataFallbackUrls = dedupeFeedUrls(runtimeOptions.metadataFallbackUrls ?? [])
@@ -491,6 +542,10 @@ export class ElectronUpdaterService {
     const result = await this.updater.checkForUpdates()
     if (result?.isUpdateAvailable === false) return null
     const update = normalizeUpdateInfo(result?.updateInfo)
+    if (update && this.updater instanceof AppImageUpdater &&
+      !updateFiles(update).some(file => matchesAppImage(updateFileName(file), update.version))) {
+      throw new Error(`No compatible AppImage for version ${update.version} and architecture ${process.arch}`)
+    }
     // The Linux channels require AppImage only. electron-updater otherwise
     // offers the release and fails inside downloadUpdate on an absent package.
     if (update && (this.updater instanceof DebUpdater || this.updater instanceof RpmUpdater)) {
@@ -499,6 +554,9 @@ export class ElectronUpdaterService {
         throw new Error(`No ${extension} update in this feed. Use the system package manager to upgrade.`)
       }
     }
+    // Bind each renderer wrapper to the files it offered, even on a same-version reissue.
+    const fingerprint = update && updateMetadataFingerprint(update)
+    if (update && fingerprint) update.selectionId = createHash('sha256').update(fingerprint).digest('hex')
     return update
   }
 
@@ -518,6 +576,11 @@ export class ElectronUpdaterService {
   }
 
   checkForUpdates(options?: ElectronUpdateCheckOptions): Promise<ElectronUpdateMetadata | null> {
+    // Squirrel owns a single native ZIP, even after a renderer timeout.
+    if (this.installState === 'handed-off' || this.macDownloadPending ||
+      (this.updater instanceof MacUpdater && this.updater['squirrelDownloadedUpdate'])) {
+      return Promise.resolve(this.pendingUpdate)
+    }
     if (this.activeDownload && this.pendingUpdate && this.activeDownload.proxyKey === this.proxyKey) {
       this.writeLog(`check_reused_active_download version=${this.pendingUpdate.version}`)
       return Promise.resolve(this.pendingUpdate)
@@ -533,7 +596,7 @@ export class ElectronUpdaterService {
       if (previous.file && !existsSync(previous.file)) return null
       return previous.identity === cacheIdentity(update) ? previous : null
     }
-    this.installState = 'idle'
+    this.discardStage()
     this.pendingUpdate = null
     this.downloaded = null
     this.lastFeedAttempts = []
@@ -609,10 +672,20 @@ export class ElectronUpdaterService {
     return null
   }
 
+  assertSelection(selectionId?: string) {
+    if (selectionId !== undefined && selectionId !== this.pendingUpdate?.selectionId) {
+      throw new Error('[UPDATE_SELECTION_CHANGED] Electron update selection changed. Check for updates again.')
+    }
+  }
+
   async downloadUpdate(
     emit: (event: DesktopUpdateDownloadEvent) => void,
     options?: ElectronUpdateDownloadOptions,
   ): Promise<void> {
+    this.assertSelection(options?.selectionId)
+    if (this.installState === 'handed-off' || this.installState === 'waiting-for-mac') {
+      throw new Error('Electron update installation already in progress')
+    }
     if (!this.pendingUpdate) {
       throw new Error('No Electron update is available to download')
     }
@@ -620,7 +693,7 @@ export class ElectronUpdaterService {
     // differential/full download when corrupt; never skip it on a cached flag.
     if (this.downloaded?.file && !existsSync(this.downloaded.file)) {
       this.downloaded = null
-      this.installState = 'idle'
+      this.discardStage()
     }
     if (this.downloaded && !(this.updater instanceof DesktopNsisUpdater)) {
       this.writeLog(`download_cached version=${this.pendingUpdate.version}`)
@@ -628,28 +701,15 @@ export class ElectronUpdaterService {
       return
     }
 
+    // A timed-out renderer may reuse the cached ZIP, but must never switch
+    // the native feed while the previous Squirrel request can still complete.
+    if (this.macDownloadPending) throw new Error('Electron update installation already in progress')
     const subscriberKey = options?.subscriberKey ?? emit
     const version = this.pendingUpdate.version
     const proxyKey = this.proxyKey
 
-    if (this.activeDownload) {
-      const active = this.activeDownload
-      if (active.version === version && active.proxyKey === proxyKey) {
-        this.writeLog(`download_join version=${version} transferred=${active.transferred} total=${active.total ?? 'unknown'}`)
-        active.subscribers.set(subscriberKey, emit)
-        if (active.started) {
-          emit({ event: 'Started', data: { contentLength: active.total } })
-          if (active.transferred > 0) {
-            emit({ event: 'Progress', data: { chunkLength: active.transferred } })
-          }
-        }
-        try {
-          await active.promise
-        } finally {
-          if (active.subscribers.get(subscriberKey) === emit) active.subscribers.delete(subscriberKey)
-        }
-        return
-      }
+    const active = this.activeDownload
+    if (active && (active.version !== version || active.proxyKey !== proxyKey)) {
       // electron-updater shares one underlying download. Wait for the superseded
       // transfer before starting a fresh one for the new selection.
       this.writeLog(`download_wait_superseded previousVersion=${active.version} nextVersion=${version}`)
@@ -660,7 +720,33 @@ export class ElectronUpdaterService {
       return this.downloadUpdate(emit, options)
     }
 
-    return this.exclusive(() => this.runDownload(emit, subscriberKey, version, proxyKey))
+    // Each window owns its delivery failure. Never throw into the shared
+    // transfer, which would retry the mirror or reject healthy subscribers.
+    let progressError: Error | undefined
+    const notify = (event: DesktopUpdateDownloadEvent) => {
+      if (progressError) return
+      try {
+        emit(event)
+      } catch (error) {
+        progressError = error instanceof Error ? error : new Error(String(error))
+      }
+    }
+    if (active) {
+      this.writeLog(`download_join version=${version} transferred=${active.transferred} total=${active.total ?? 'unknown'}`)
+      active.subscribers.set(subscriberKey, notify)
+      if (active.started) {
+        notify({ event: 'Started', data: { contentLength: active.total } })
+        if (active.transferred > 0) notify({ event: 'Progress', data: { chunkLength: active.transferred } })
+      }
+      try {
+        await active.promise
+      } finally {
+        if (active.subscribers.get(subscriberKey) === notify) active.subscribers.delete(subscriberKey)
+      }
+    } else {
+      await this.exclusive(() => this.runDownload(notify, subscriberKey, version, proxyKey))
+    }
+    if (progressError) throw progressError
   }
 
   private async runDownload(
@@ -690,17 +776,8 @@ export class ElectronUpdaterService {
     let lastTransferred = 0
     let started = false
     const selectedUpdate = this.pendingUpdate
-    let progressError: Error | undefined
     const broadcast = (event: DesktopUpdateDownloadEvent) => {
-      for (const subscriber of activeState.subscribers.values()) {
-        if (progressError) return
-        try {
-          subscriber(event)
-        } catch (error) {
-          // Throwing into the executor would abort the transfer and retry it.
-          progressError = error instanceof Error ? error : new Error(String(error))
-        }
-      }
+      for (const subscriber of activeState.subscribers.values()) subscriber(event)
     }
     let nextMilestone = 25
     const onProgress = (progress: { transferred?: number, total?: number }) => {
@@ -741,6 +818,11 @@ export class ElectronUpdaterService {
         : null
       const attempts = this.lastFeedAttempts
       let lastError: unknown = null
+      if (selectedUpdate && (this.updater instanceof AppImageUpdater || this.updater instanceof MacUpdater ||
+          this.updater instanceof DebUpdater || this.updater instanceof RpmUpdater)) {
+        const files = updateFiles(selectedUpdate)
+        if (files.length) await checkCacheReceipt(this.updater, files)
+      }
       for (const feedUrl of feeds) {
         let paths: unknown
         try {
@@ -771,20 +853,22 @@ export class ElectronUpdaterService {
           })
           continue
         }
-        // Delivery to a closing window can fail after the updater committed
-        // the file. Keep the successful download available for a retry.
+        // findFile can fall back to the first entry. On Linux it also searches
+        // for "x64" while the published AppImage uses "x86_64".
+        const file = Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : undefined
+        if (this.updater instanceof AppImageUpdater && (!file || !matchesAppImage(basename(file), version))) {
+          throw new Error(`Downloaded file is not a compatible AppImage for ${process.arch}`)
+        }
         this.downloaded = {
           identity: selectedUpdate && cacheIdentity(selectedUpdate),
-          file: Array.isArray(paths) && typeof paths[0] === 'string' ? paths[0] : undefined,
+          file,
         }
-        if (progressError) throw progressError
         if (!started) {
           started = true
           activeState.started = true
           broadcast({ event: 'Started', data: { contentLength: null } })
         }
         broadcast({ event: 'Finished' })
-        if (progressError) throw progressError
         this.writeLog(`download_complete version=${version} transferred=${activeState.transferred} total=${activeState.total ?? 'unknown'} durationMs=${Date.now() - startedAt}`)
         return
       }
@@ -798,24 +882,34 @@ export class ElectronUpdaterService {
     }
   }
 
-  cancelInstall() {
+  private discardStage() {
+    this.installState = 'idle'
+    this.stagedAppImage?.dispose()
+    this.stagedAppImage = undefined
+  }
+
+  cancelInstall(selectionId?: string): false | void | Promise<false | void> {
+    if (this.windowsLaunch) return this.windowsLaunch.then(() => false as const, () => undefined)
+    if (this.installState === 'handed-off') return false
+    if (selectionId !== undefined && selectionId !== this.pendingUpdate?.selectionId) return
     // The renderer retains the downloaded update on an install/relaunch
     // failure. Revoke the install request, but keep the download retryable.
-    this.installState = 'idle'
+    this.discardStage()
     this.writeLog(`cancel_install version=${this.pendingUpdate?.version ?? 'none'}`)
     this.installVerification?.abort()
   }
 
   private invalidateDownload(error: unknown): never {
-    this.installState = 'idle'
+    this.discardStage()
     this.downloaded = null
     // A warm helper checks only existence. Reopen the disk cache on explicit retry.
     if (this.updater instanceof AppUpdater) this.updater['downloadedUpdateHelper'] = null
     throw new Error(`[UPDATE_CACHE_INVALID] ${getErrorMessage(error)}`, { cause: error })
   }
 
-  stageDownloadedUpdate() {
-    if (this.installState === 'handed-off') return
+  stageDownloadedUpdate(selectionId?: string) {
+    this.assertSelection(selectionId)
+    if (this.installState === 'handed-off' || this.installState === 'waiting-for-mac') return
     const update = this.pendingUpdate
     const download = this.downloaded
     if (!update) {
@@ -829,9 +923,10 @@ export class ElectronUpdaterService {
     const file = download.file
     if (updater instanceof DesktopNsisUpdater || file) {
       return this.exclusive(async () => {
-        this.installState = 'idle'
+        this.discardStage()
         const verification = new AbortController()
         this.installVerification = verification
+        let preparingDestination = false
         try {
           if (file) {
             download.verified = lstatSync(file)
@@ -841,13 +936,21 @@ export class ElectronUpdaterService {
             await updater.verifyInstaller(verification.signal)
           } else if (file) {
             const info = updateFiles(update).find(entry => updateFileName(entry) === basename(file))
-            await verifyUpdateFile(file, info, verification.signal, 'update file')
+            if (updater instanceof AppImageUpdater) {
+              // Disk space or permissions beside the running image do not invalidate the cache.
+              preparingDestination = true
+              this.stagedAppImage = await stageAppImage(file, this.runningImage)
+              preparingDestination = false
+              verification.signal.throwIfAborted()
+            }
+            await verifyUpdateFile(this.stagedAppImage?.file ?? file, info, verification.signal, 'update file')
           }
           verification.signal.throwIfAborted()
           this.installState = 'staged'
         } catch (error) {
-          if (verification.signal.aborted) throw error
-          this.invalidateDownload(error)
+          if (!verification.signal.aborted && !preparingDestination) this.invalidateDownload(error)
+          this.discardStage()
+          throw error
         } finally {
           this.installVerification = undefined
         }
@@ -864,14 +967,52 @@ export class ElectronUpdaterService {
     return this.hasDownloadedUpdate() && this.installState !== 'idle'
   }
 
-  quitAndInstallDownloadedUpdate(env: NodeJS.ProcessEnv = process.env) {
+  // MacUpdater registers a permanent quit listener on each call while
+  // Squirrel is fetching. Own the wait so cancellation can revoke consent
+  // without starting another native request or removing unrelated listeners.
+  private requestMacInstall(updater: MacUpdater) {
+    this.installState = 'waiting-for-mac'
+    if (this.macDownloadPending) return
+    const native = updater['nativeUpdater']
+    const cleanup = () => {
+      this.macDownloadPending = false
+      native.off('update-downloaded', downloaded)
+      native.off('update-not-available', failed)
+      native.off('error', failed)
+    }
+    const failed = () => {
+      cleanup()
+      this.installState = 'idle'
+    }
+    const downloaded = () => {
+      cleanup()
+      if (this.installState !== 'waiting-for-mac') return
+      this.installState = 'handed-off'
+      // The constructor's earlier listener has now marked the ZIP ready.
+      updater.quitAndInstall()
+    }
+    this.macDownloadPending = true
+    native.once('update-downloaded', downloaded)
+    native.once('update-not-available', failed)
+    native.once('error', failed)
+    try {
+      native.checkForUpdates()
+    } catch (error) {
+      if (this.macDownloadPending) failed()
+      throw error
+    }
+  }
+
+  quitAndInstallDownloadedUpdate(env: NodeJS.ProcessEnv = process.env, selectionId?: string) {
+    this.assertSelection(selectionId)
     // A duplicate relaunch must neither register another Squirrel callback
     // nor fall through to an ordinary restart while the first call is pending.
+    if (this.windowsLaunch) return 'pending'
     if (this.installState === 'handed-off') return
+    if (this.installState === 'waiting-for-mac') return 'pending'
     if (!this.hasStagedUpdate()) {
       throw new Error('Electron update installation has not been requested')
     }
-    // AppImageUpdater removes the running image before moving the pending file.
     // Check again at the synchronous handoff, after the renderer's install IPC.
     const download = this.downloaded
     if (download?.file) {
@@ -888,7 +1029,46 @@ export class ElectronUpdaterService {
     }
     this.writeLog(`quit_and_install version=${this.pendingUpdate?.version ?? 'unknown'} platform=${process.platform}`)
     clearAppManagedPortableEnv(env)
+    if (this.updater instanceof AppImageUpdater) {
+      try {
+        if (!this.stagedAppImage || !this.relaunchAppImage) throw new Error('AppImage relaunch is unavailable')
+        this.stagedAppImage.install(this.relaunchAppImage)
+      } finally {
+        this.discardStage()
+      }
+      this.installState = 'handed-off'
+      return 'appimage'
+    }
+    if (this.updater instanceof MacUpdater && !this.updater['squirrelDownloadedUpdate']) {
+      this.requestMacInstall(this.updater)
+      return 'pending'
+    }
     this.installState = 'handed-off'
+    if (this.updater instanceof DesktopNsisUpdater) {
+      this.windowsLaunch = this.updater.launchInstaller().catch(error => {
+        this.discardStage()
+        throw error
+      }).finally(() => { this.windowsLaunch = undefined })
+      return this.windowsLaunch
+    }
+    if (this.updater instanceof DebUpdater || this.updater instanceof RpmUpdater) {
+      // BaseUpdater returns void even when a package manager rejects installation.
+      // Only a synchronous refusal can revoke the handoff and let the renderer
+      // restart the sidecar. A later event cannot authorize another install.
+      let refusal: Error | undefined
+      const failed = (error: unknown) => { refusal = new Error(this.sanitize(getErrorMessage(error)), { cause: error }) }
+      this.updater.on('error', failed)
+      try {
+        this.updater.quitAndInstall(false, true)
+      } finally {
+        this.updater.off('error', failed)
+      }
+      if (refusal) {
+        this.discardStage()
+        throw refusal
+      }
+      return
+    }
     this.updater.quitAndInstall(false, true)
   }
 }

@@ -127,7 +127,7 @@ Type `/remember` to trigger the memory review skill, which will:
 ```
 <data-root>/
 └── projects/
-    └── {project-path-hash}/
+    └── <memory-id>/
         └── memory/                    <- Auto-memory directory
             ├── MEMORY.md              <- Index file (always loaded into context)
             ├── user_role.md           <- User profile memory
@@ -138,6 +138,15 @@ Type `/remember` to trigger the memory review skill, which will:
                 ├── MEMORY.md
                 └── ...
 ```
+
+The default `<memory-id>` identifies both the project's physical location and the directory instance. Linked worktrees of one Git repository share memory. Projects whose paths differ only by a hyphen and an underscore get separate directories. Recreating a repository at the same path or moving it to another disk can produce an empty directory.
+
+### Recover older notes
+
+1. Open the older directory in **Settings → Memory** on the desktop. Check that the files belong to this project. Older versions could group projects with similar paths together.
+2. Start the interactive CLI in the project's launch directory. Run `/memory recover`, select the folder to use and confirm. The default choice cancels. If you already have a custom directory, review that setting first.
+3. Restart the session. Sessions launched here read and write the chosen folder in place through `autoMemoryDirectory` in `.claude/settings.local.json`. If the project path changed, enter the verified absolute path manually in local settings, within the data root described below.
+4. To undo a recovery, run `/memory reset` in the same launch directory, confirm and restart. Both folders keep their original files.
 
 ### Memory File Format
 
@@ -188,7 +197,7 @@ Claude: [Does not use any memory content in this conversation]
 
 ### Manual Editing
 
-Directly edit files under `<data-root>/projects/{hash}/memory/`, or use the `/memory` command.
+Select a file with `/memory`, or edit the Markdown files directly in the active memory directory.
 
 ### Disable Automatic Memory
 
@@ -265,4 +274,4 @@ For a detailed technical analysis, see [AutoDream Memory Consolidation](./autodr
 | Disable auto-memory | `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` |
 | Disable AutoDream | Set `"autoDreamEnabled": false` in `settings.json` |
 | Manually consolidate memories | `/dream` command |
-| View memory directory | `<data-root>/projects/{hash}/memory/` |
+| View the default memory directory | `<data-root>/projects/<memory-id>/memory/` |

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as gracefulShutdownModule from '../utils/gracefulShutdown.js'
+import { getProcessOutputDrainTimeoutMs } from '../utils/process.js'
 import { PRODUCT_CLI_COMMAND } from '../utils/productIdentity.generated.js'
 
 // Copied before mocking: bun's mock.module is process-wide, so the real module
@@ -75,6 +76,12 @@ function load(resumeSessionAt: string | undefined, resume: string | boolean = tr
   })
 }
 
+const acceptWrite: typeof process.stdout.write = (_data, encodingOrCallback, callback?) => {
+  if (typeof encodingOrCallback === 'function') encodingOrCallback()
+  else callback?.()
+  return true
+}
+
 test('print resume forks at a tool call that has no result yet', async () => {
   const result = await load(ids.toolUse)
   expect(result.messages.map(message => message.uuid)).toEqual([ids.prompt, ids.plan])
@@ -85,7 +92,7 @@ test('print resume forks at a tool call that has no result yet', async () => {
 test('print resume reports an unknown boundary and shuts down with exit code 1', async () => {
   const missing = crypto.randomUUID()
   shutdowns.length = 0
-  const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true)
+  const stderr = spyOn(process.stderr, 'write').mockImplementation(acceptWrite)
   try {
     const result = await load(missing)
     expect(result.messages).toEqual([])
@@ -100,13 +107,14 @@ test('print resume reports an unknown boundary and shuts down with exit code 1',
 
 test.each(['text', 'stream-json'])('print resume uses the installed command in %s load errors', async format => {
   shutdowns.length = 0
-  const stdout = spyOn(process.stdout, 'write').mockImplementation(() => true)
-  const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true)
+  const stdout = spyOn(process.stdout, 'write').mockImplementation(acceptWrite)
+  const stderr = spyOn(process.stderr, 'write').mockImplementation(acceptWrite)
   try {
     const result = await load(undefined, 'invalid-session', format)
     expect(result.messages).toEqual([])
     expect(shutdowns).toEqual([1])
     const usage = `Usage: ${PRODUCT_CLI_COMMAND} -p --resume <session-id>`
+    expect(getProcessOutputDrainTimeoutMs()).toBe(0)
     const out = stdout.mock.calls.map(call => String(call[0])).join('')
     const err = stderr.mock.calls.map(call => String(call[0])).join('')
     if (format === 'stream-json') {

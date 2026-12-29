@@ -26,6 +26,7 @@ const setup = `
     useColors: () => ({}), Button: 'Button', Loading: 'Loading', ScreenView: 'ScreenView', NavBar: 'NavBar',
     ListRow: 'ListRow', Group: 'Group', SectionHeader: 'SectionHeader', Segmented: 'Segmented', Separator: 'Separator',
     Icon: 'Icon', Mono: 'Mono', LargeTitle: 'LargeTitle', InlineError: 'InlineError', Footnote: 'Footnote', Switch: 'Switch',
+    Sheet: 'Sheet', TextButton: 'TextButton', Spinner: 'Spinner', Callout: 'Callout', Card: 'Card', Input: 'TextInput',
   }))
   const back = new Set()
   const BackHandler = {
@@ -38,7 +39,7 @@ const setup = `
   const links = []
   const Linking = { async openURL(url) { links.push(url) } }
   mock.module('react-native', () => ({
-    AppState, BackHandler, Linking, Alert: { alert: text => alerts.push(text) },
+    BackHandler, Linking, AppState, Image: 'Image', Pressable: 'Pressable', Alert: { alert: text => alerts.push(text) },
     View: 'View', ScrollView: 'ScrollView', Platform: { OS: 'android' },
   }))
   mock.module('expo-router', () => ({
@@ -99,6 +100,42 @@ const setup = `
   }
 `
 
+test('the native photo picker is shared across devices and ignores a hidden document', () => {
+  phoneScreen(setup + `
+    const picked = []
+    mock.module('./src/ui/chatMaterials', () => ({
+      async pickChatMaterial(source) {
+        picked.push(source)
+        return [{ name: 'photo.jpg', uri: 'file:///cache', data: 'YQ==', type: 'image' }]
+      },
+    }))
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      assert.equal(page.posts[0].photoPicker, true)
+      page.send({ type: 'ready' })
+      page.send({ type: 'pickImages', source: 'camera', id: 1 })
+      await Bun.sleep(5)
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 1, status: 200, body: [{ name: 'photo.jpg', data: 'YQ==' }] })
+      focused = false
+      page.render()
+      page.send({ type: 'pickImages', source: 'photos', id: 2 })
+      await Bun.sleep(5)
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 2, status: 200, body: [] })
+      focused = true
+      page.render()
+      listeners.get('blur')?.()
+      page.send({ type: 'pickImages', source: 'camera', id: 3 })
+      await tick()
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 3, status: 200, body: [] })
+      page.dispose()
+    }
+    assert.deepEqual(picked, ['camera', 'camera'])
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
 test('only the ready document for the requested device receives navigation targets', () => {
   phoneScreen(setup + `
     const { openWorkspaceTarget } = require('./src/ui/navigation')
@@ -127,6 +164,144 @@ test('only the ready document for the requested device receives navigation targe
       focused = true
     }
     assert.equal(sockets.length, 0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test.each(['lan', 'remote'])('the paired document opens the native viewer on its original connection (%s)', auth => {
+  phoneScreen(setup + `
+    const { BrowserSheet } = require('./src/ui/chat/BrowserSheet')
+    const { ApiClient } = require('./src/core/client')
+    const host = '${auth}' === 'remote' ? desk : { ...desk, url: 'http://192.168.1.2:3456', auth: 'lan' }
+    select(host, 'fixture-desk')
+    const target = { runId: 'run', tabId: 'a+b' }
+    const tab = {
+      ...target, sessionId, hostId: 'local', turnId: 'turn', messageId: 'msg', driver: 'builtin',
+      state: 'active', action: 'open', revision: 1, sequence: 1, timestamp: 1,
+    }
+    const closed = { ...tab, state: 'closed', action: 'close', revision: 3, sequence: 3 }
+    const viewerId = '00000000-0000-4000-8000-000000000001'
+    const calls = []
+    connection.client = new ApiClient(host, connection.credential, {
+      async streamFetch(url, init) {
+        calls.push({ url, ...init })
+        const stream = new ReadableStream({
+          start(controller) {
+            const packet = { type: 'history', viewerId, canControl: true, events: [tab] }
+            controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(packet) + '\\n\\n'))
+          },
+        })
+        return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+      },
+      async fetch(url, init) {
+        calls.push({ url, ...init })
+        return Response.json(init.method === 'POST' ? { ok: true } : [closed])
+      },
+    })
+    const page = open(home.render())
+    const browser = () => find(page.render(), BrowserSheet)
+    const sheet = screen(BrowserSheet)
+    let child
+    try {
+      page.send({ type: 'ready' })
+      page.send({ type: 'connect', id: 1, sessionId })
+      const [socket] = sockets
+      socket.onopen()
+      const publish = item => socket.onmessage({ data: JSON.stringify({
+        type: 'browser_activity', sessionId, activities: [item, { ...tab, tabId: 'other' }],
+      }) })
+      const request = { type: 'browser', id: 1, target }
+      publish(tab)
+      assert.equal(browser(), undefined)
+      page.send(request)
+      const viewer = browser()
+      assert.ok(viewer, 'a paired card should present the existing native viewer')
+      assert.equal(viewer.props.client, connection.client)
+      assert.equal(viewer.props.onStop, undefined)
+      sheet.render(viewer.props)
+      const live = sheet.render(viewer.props).props.children
+      child = screen(live.type)
+      child.render(live.props)
+      await tick()
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].headers.Accept, 'text/event-stream')
+      const takeover = find(child.render(live.props), 'Button', '接管此标签页')
+      takeover.props.onPress()
+      takeover.props.onPress()
+      await tick()
+      assert.deepEqual(JSON.parse(calls[1].body), { action: 'takeover', viewerId, revision: 1 })
+      publish(closed)
+      const recording = sheet.render(browser().props).props.children
+      assert.notEqual(recording.key, live.key)
+      child.dispose()
+      assert.ok(calls[0].signal.aborted)
+      child = screen(recording.type)
+      child.render(recording.props)
+      await tick()
+      const endpoint = host.url + '/api/sessions/' + sessionId + '/workspace/browser?runId=run&tabId=a%2Bb'
+      assert.deepEqual(calls.map(call => [call.method, call.url]), [
+        ['GET', endpoint], ['POST', endpoint], ['GET', endpoint + '&replay=1'],
+      ])
+      assert.equal(find(child.render(recording.props), 'Button', '接管此标签页'), undefined)
+      for (const call of calls) {
+        assert.equal(call.headers.Authorization, 'Bearer fixture-desk')
+        assert.equal(call.headers.Origin, host.auth === 'remote' ? host.url : undefined)
+        assert.equal(call.redirect, 'error')
+      }
+      browser().props.onClose()
+      assert.equal(browser(), undefined)
+      page.send({ type: 'browser', id: 1 })
+      assert.equal(browser().props.initialKey, undefined)
+      assert.equal(browser().props.tabs.length, 2)
+      const { openWorkspaceTarget } = require('./src/ui/navigation')
+      assert.equal(openWorkspaceTarget(host.id, { type: 'session', sessionId: 'another' }), true)
+      assert.equal(browser(), undefined)
+      assert.deepEqual(navigation, ['/'])
+      page.send(request)
+      assert.ok(browser())
+      focused = false
+      page.render()
+      page.send(request)
+      assert.equal(browser(), undefined)
+      focused = true
+      page.render()
+      assert.equal(browser(), undefined)
+      assert.equal(sockets.length, 1)
+      assert.equal(socket.closes, 0)
+      assert.deepEqual(socket.sent, [])
+      assert.equal(find(page.render(), 'WorkspaceView').props.ref, page.view.props.ref)
+      assert.ok(!JSON.stringify(page.posts).includes('fixture-desk'))
+      assert.ok(!JSON.stringify(page.posts).includes(viewerId))
+    } finally {
+      child?.dispose()
+      sheet.dispose()
+      page.dispose()
+      home.dispose()
+      entry.dispose()
+    }
+  `)
+})
+
+test('imports refresh the live phone workspace only after the native picker saves a file', () => {
+  phoneScreen(setup + `
+    const { notifyWorkspaceImported } = require('./src/ui/navigation')
+    const page = open(home.render())
+    const path = 'notes/测试 %2F.md'
+    const notify = () => notifyWorkspaceImported(phone.id, sessionId, path)
+    notify()
+    page.send({ type: 'ready' })
+    notifyWorkspaceImported(desk.id, sessionId, path)
+    notify()
+    page.dispose()
+    notify()
+    assert.deepEqual(page.posts.slice(1), [{ type: 'workspaceImported', sessionId, path }])
+    select(desk, 'fixture')
+    const paired = open(home.render())
+    paired.send({ type: 'ready' })
+    notifyWorkspaceImported(desk.id, sessionId, path)
+    assert.deepEqual(paired.posts.slice(1), [])
+    paired.dispose()
     home.dispose()
     entry.dispose()
   `)

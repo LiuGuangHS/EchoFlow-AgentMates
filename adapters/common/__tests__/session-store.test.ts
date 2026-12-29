@@ -308,6 +308,7 @@ describe('SessionStore', () => {
     fs.writeFileSync(file, raw)
     expect(() => store.set('other', 'new', '/next')).toThrow()
     expect(store.deleteBySessionId('saved')).toEqual([])
+    expect(() => store.deleteBySessionId('saved', { strict: true })).toThrow(SessionStoreError)
     expect(fs.readFileSync(file, 'utf8')).toBe(raw)
   })
 

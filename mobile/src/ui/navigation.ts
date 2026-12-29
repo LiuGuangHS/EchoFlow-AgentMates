@@ -1,9 +1,9 @@
 import { router } from 'expo-router'
 import type { PhoneSettingsTab, PhoneWorkspaceTarget } from '../../../src/shared/phoneWorkspace'
-import { newTaskDraftKey } from '../core/newTask'
 import { peekPendingTask } from '../core/pendingTask'
 import type { Drafts } from '../state/storage'
 import { parkedComposer } from './chat/queue'
+import { findTaskDraft } from './newtask/taskDraft'
 import { workspaceFileRoute } from './files/filesModel'
 
 /** 新任务页用 useLocalSearchParams 读目录，保护二次解码时的字面百分号。 */
@@ -26,6 +26,7 @@ export function goHome() {
 type WorkspaceTargets = {
   drafts: Pick<Drafts, 'get'>
   open(target: PhoneWorkspaceTarget): void
+  imported?(sessionId: string, path: string): void
 }
 type Workspace = { host: string; open(tab: PhoneSettingsTab): void; targets?: WorkspaceTargets }
 let workspace: Workspace | undefined
@@ -43,26 +44,46 @@ export function hasWorkspace(host: string) {
   return workspace?.host === host
 }
 
-function workspaceForTarget(host: string, target: PhoneWorkspaceTarget) {
+export function hasWorkspaceTargets(host: string) {
+  return workspace?.host === host && !!workspace.targets
+}
+
+export function notifyWorkspaceImported(host: string, sessionId: string, path: string) {
+  if (workspace?.host === host) workspace.targets?.imported?.(sessionId, path)
+}
+
+/** 面板和搜索共用同一恢复入口。 */
+export function nativeNewTaskDraft(host: string, dir?: string, phoneRoot?: string) {
+  if (workspace?.host !== host || !workspace.targets) return
+  return findTaskDraft(workspace.targets.drafts, host, dir, phoneRoot)
+}
+
+function workspaceForTarget(host: string, target: PhoneWorkspaceTarget, phoneRoot?: string) {
   if (workspace?.host !== host || !workspace.targets) return
   if (target.type === 'session') {
     // Older IDs outside the renderer's socket format must stay on their native route.
     if (!/^[\w-]{1,64}$/.test(target.sessionId) || peekPendingTask(host, target.sessionId)) return
-  }
-  // Only the native editor can resume its text and parked materials.
-  if (target.type !== 'scheduled') {
-    const key = target.type === 'new' ? newTaskDraftKey(host, target.workDir) : host + ':' + target.sessionId
+    const key = host + ':' + target.sessionId
     if (workspace.targets.drafts.get(key) || parkedComposer(key)) return
+  }
+  if (target.type === 'new') {
+    const draft = nativeNewTaskDraft(host, target.workDir, phoneRoot)
+    // 搜索可以继续未指定目录的旧稿，项目行只恢复该目录的稿。
+    if (draft && (!phoneRoot || draft.dir === target.workDir)) return
   }
   return workspace.targets
 }
 
-export function canStartInWorkspace(host: string) {
-  return !!workspaceForTarget(host, { type: 'new' })
+export function canStartInWorkspace(host: string, workDir?: string) {
+  return !!workspaceForTarget(host, { type: 'new', workDir })
 }
 
-export function openWorkspaceTarget(host: string, target: PhoneWorkspaceTarget): boolean {
-  const targets = workspaceForTarget(host, target)
+export function canOpenSessionInWorkspace(host: string, sessionId: string) {
+  return !!workspaceForTarget(host, { type: 'session', sessionId })
+}
+
+export function openWorkspaceTarget(host: string, target: PhoneWorkspaceTarget, phoneRoot?: string): boolean {
+  const targets = workspaceForTarget(host, target, phoneRoot)
   if (!targets) return false
   targets.open(target)
   goHome()
@@ -71,7 +92,15 @@ export function openWorkspaceTarget(host: string, target: PhoneWorkspaceTarget):
 
 export function openSession(host: string, sessionId: string, title?: string) {
   if (openWorkspaceTarget(host, { type: 'session', sessionId, ...(title && { title }) })) return
+  openNativeSession(host, sessionId)
+}
+
+export function openNativeSession(host: string, sessionId: string) {
   router.push({ pathname: '/chat/[id]', params: { id: sessionId, host } })
+}
+
+export function openNativeNewTask(host: string, dir?: string) {
+  router.push({ pathname: '/new', params: { host, ...(dir ? { dir: routePathParam(dir) } : {}) } })
 }
 
 export function openWorkspaceSettings(host: string, tab: PhoneSettingsTab) {

@@ -35,12 +35,19 @@ export function isValidAwsStsOutput(obj: unknown): obj is AwsStsOutput {
   )
 }
 
+export function loadStsClient() {
+  return import('@aws-sdk/client-sts')
+}
+
 /** Throws if STS caller identity cannot be retrieved. */
 export async function checkStsCallerIdentity(): Promise<void> {
-  const { STSClient, GetCallerIdentityCommand } = await import(
-    '@aws-sdk/client-sts'
-  )
-  await new STSClient().send(new GetCallerIdentityCommand({}))
+  const { STSClient, GetCallerIdentityCommand } = await loadStsClient()
+  const client = new STSClient()
+  try {
+    await client.send(new GetCallerIdentityCommand({}))
+  } finally {
+    client.destroy()
+  }
 }
 
 /**

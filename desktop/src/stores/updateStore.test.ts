@@ -846,6 +846,66 @@ describe('updateStore', () => {
     expect(useUpdateStore.getState().shouldPrompt).toBe(false)
   })
 
+  it('keeps one install selection across shutdown, manual checks and a second click', async () => {
+    let finishShutdown!: () => void
+    const shutdown = new Promise<void>(resolve => { finishShutdown = resolve })
+    const first = { version: '0.2.0', selectionId: 'a'.repeat(64), download: vi.fn(), install: vi.fn(), close: vi.fn() }
+    const replacement = { ...first, selectionId: 'b'.repeat(64), download: vi.fn(), install: vi.fn() }
+    check.mockResolvedValueOnce(first).mockResolvedValue(replacement)
+    invoke.mockReturnValue(shutdown)
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+    const store = useUpdateStore.getState()
+    await store.checkForUpdates({ autoDownload: false })
+    await store.downloadUpdate()
+    vi.useFakeTimers()
+    try {
+      const installing = store.installUpdate()
+      expect(useUpdateStore.getState().status).toBe('installing')
+      const again = store.installUpdate()
+      await store.checkForUpdates()
+      await store.downloadUpdate()
+      finishShutdown()
+      await Promise.all([installing, again])
+      await store.checkForUpdates({ silent: true })
+      expect(useUpdateStore.getState().status).toBe('restarting')
+      expect(check).toHaveBeenCalledTimes(1)
+      expect(invoke).toHaveBeenCalledTimes(1)
+      expect(first.install).toHaveBeenCalledTimes(1)
+      expect(replacement.download).not.toHaveBeenCalled()
+      expect(replacement.install).not.toHaveBeenCalled()
+      expect(relaunch).toHaveBeenCalledExactlyOnceWith(first.selectionId)
+    } finally {
+      finishShutdown()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it('requires another action for changed bytes of the same version after a failed recheck', async () => {
+    const first = { version: '0.2.0', selectionId: 'a'.repeat(64), close: vi.fn() }
+    const replacement = { ...first, selectionId: 'b'.repeat(64), download: vi.fn(), install: vi.fn() }
+    check.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(replacement)
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+    const store = useUpdateStore.getState()
+    await store.checkForUpdates({ autoDownload: false })
+    await store.checkForUpdates({ silent: true })
+    vi.useFakeTimers()
+    try {
+      await store.installUpdate()
+      expect(useUpdateStore.getState().status).toBe('available')
+      expect(replacement.download).not.toHaveBeenCalled()
+      expect(invoke).not.toHaveBeenCalled()
+      await store.installUpdate()
+      expect(replacement.install).toHaveBeenCalledTimes(1)
+      expect(relaunch).toHaveBeenCalledExactlyOnceWith(replacement.selectionId)
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['rejected', 'watchdog'] as const)('retries a %s restart through the real Electron host and updater without losing its download', async (failure) => {
     vi.useFakeTimers()
     try {
@@ -1070,12 +1130,13 @@ describe('updateStore', () => {
     expect(relaunch).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['corrupt', 'cancelled'] as const)('retries a %s installer from the About button', async failure => {
-    const corrupt = failure === 'corrupt'
+  it.each(['corrupt', 'cancelled', 'replaced at relaunch'] as const)('retries a %s installer from the About button', async failure => {
+    const corrupt = failure !== 'cancelled'
+    const atRelaunch = failure === 'replaced at relaunch'
     const reason = corrupt ? '[UPDATE_CACHE_INVALID] Windows installer size or checksum mismatch' : 'AbortError: cancelled'
-    const install = vi.fn()
-      .mockRejectedValueOnce(new Error(`Error invoking remote method 'desktop:update:install': Error: ${reason}`))
-      .mockResolvedValueOnce(undefined)
+    const install = vi.fn().mockResolvedValue(undefined)
+    const failedCall = atRelaunch ? relaunch : install
+    failedCall.mockRejectedValueOnce(new Error(`Error invoking remote method 'desktop:update:${atRelaunch ? 'relaunch' : 'install'}': Error: ${reason}`))
     const download = vi.fn(async (emit: (event: DesktopUpdateDownloadEvent) => void) => {
       emit({ event: 'Started', data: { contentLength: 100 } })
       emit({ event: 'Progress', data: { chunkLength: 100 } })
@@ -1094,7 +1155,7 @@ describe('updateStore', () => {
     try {
       await act(async () => { fireEvent.click(view.getByRole('button', { name: '安装并重启' })) })
       const failed = useUpdateStore.getState()
-      expect(relaunch).not.toHaveBeenCalled()
+      expect(relaunch).toHaveBeenCalledTimes(atRelaunch ? 1 : 0)
       const retry = view.getByRole('button', { name: /立即更新|安装并重启/ })
       const retryLabel = retry.textContent
       await act(async () => { fireEvent.click(retry) })
@@ -1106,8 +1167,79 @@ describe('updateStore', () => {
         : { status: 'downloaded', progressPercent: 100, downloadedBytes: 100, totalBytes: 100 })
       expect(failed.error).toContain(corrupt ? 'checksum' : 'cancelled')
       expect(install).toHaveBeenCalledTimes(2)
-      expect(relaunch).toHaveBeenCalledTimes(1)
+      expect(relaunch).toHaveBeenCalledTimes(atRelaunch ? 2 : 1)
       expect(useUpdateStore.getState().status).toBe('restarting')
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores a late relaunch rejection after a watchdog recovery and manual retry', async () => {
+    let rejectFirst!: (error: Error) => void
+    const firstReply = new Promise<void>((_, reject) => { rejectFirst = reject })
+    relaunch.mockReturnValueOnce(firstReply).mockResolvedValue(undefined)
+    check.mockResolvedValue({ version: '0.4.0', selectionId: 'a'.repeat(64), download: vi.fn(), install: vi.fn(), close: vi.fn() })
+    const cancelInstall = vi.fn().mockResolvedValue(undefined)
+    const getServerUrl = vi.fn().mockResolvedValue('http://127.0.0.1:3456')
+    const host = window.desktopHost!
+    window.desktopHost = {
+      ...host,
+      runtime: { ...host.runtime, getServerUrl },
+      updates: { ...host.updates, cancelInstall },
+    }
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+    vi.useFakeTimers()
+    try {
+      const store = useUpdateStore.getState()
+      await store.checkForUpdates({ autoDownload: false })
+      const first = store.installUpdate()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(useUpdateStore.getState().status).toBe('downloaded')
+      await store.installUpdate()
+      expect(relaunch).toHaveBeenCalledTimes(2)
+      rejectFirst(new Error('late IPC failure'))
+      await first
+      expect(cancelInstall).toHaveBeenCalledTimes(1)
+      expect(getServerUrl).toHaveBeenCalledTimes(1)
+      expect(useUpdateStore.getState().status).toBe('restarting')
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(cancelInstall).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['after native acceptance', 'when the relaunch and cancellation replies are lost'])('does not offer a second install or restart the runtime %s', async outcome => {
+    const install = vi.fn()
+    check.mockResolvedValue({ version: '0.4.0', download: vi.fn(), install, close: vi.fn() })
+    const getServerUrl = vi.fn().mockResolvedValue('http://127.0.0.1:3456')
+    const host = window.desktopHost!
+    const cancelInstall = vi.fn().mockResolvedValue(false)
+    if (outcome !== 'after native acceptance') {
+      relaunch.mockRejectedValueOnce(new Error('reply lost'))
+      cancelInstall.mockRejectedValueOnce(new Error('host unavailable'))
+    }
+    window.desktopHost = {
+      ...host,
+      runtime: { ...host.runtime, getServerUrl },
+      updates: { ...host.updates, cancelInstall },
+    }
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+    vi.useFakeTimers()
+    try {
+      const store = useUpdateStore.getState()
+      await store.checkForUpdates({ autoDownload: false })
+      await store.installUpdate()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(useUpdateStore.getState()).toMatchObject({ status: 'restarting', shouldPrompt: false })
+      expect(getServerUrl).not.toHaveBeenCalled()
+      await store.installUpdate()
+      expect(install).toHaveBeenCalledTimes(1)
+      expect(relaunch).toHaveBeenCalledTimes(1)
     } finally {
       vi.clearAllTimers()
       vi.useRealTimers()

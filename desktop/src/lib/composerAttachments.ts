@@ -105,22 +105,25 @@ function getNativeFilePath(file: File): string | undefined {
   return path.length > 0 ? path : undefined
 }
 
+export function inlineComposerAttachment(name: string, mimeType: string, data: string): ComposerAttachment {
+  const isImage = mimeType.startsWith('image/')
+  return {
+    id: nextAttachmentId(),
+    name,
+    type: isImage ? 'image' : 'file',
+    mimeType: mimeType || undefined,
+    previewUrl: isImage ? data : undefined,
+    data,
+  }
+}
+
 async function fileToComposerAttachment(file: File, inline: boolean): Promise<ComposerAttachment | null> {
   const nativePath = !inline && isDesktopRuntime() ? getNativeFilePath(file) : undefined
   if (nativePath) {
     return pathToComposerAttachment(nativePath)
   }
 
-  const isImage = file.type.startsWith('image/')
-  const data = await readFileAsDataUrl(file)
-  return {
-    id: nextAttachmentId(),
-    name: file.name,
-    type: isImage ? 'image' : 'file',
-    mimeType: file.type || undefined,
-    previewUrl: isImage ? data : undefined,
-    data,
-  }
+  return inlineComposerAttachment(file.name, file.type, await readFileAsDataUrl(file))
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {

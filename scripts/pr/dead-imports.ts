@@ -82,7 +82,14 @@ function endsExpressionBeforeSlash(blanked: readonly string[], slashIndex: numbe
   cursor -= 1
   while (cursor >= 0 && /\s/.test(blanked[cursor]!)) cursor -= 1
   if (cursor < 0) return false
-  return /[\w$)\]'"`]/.test(blanked[cursor]!)
+  if (!/[\w$]/.test(blanked[cursor]!)) return /[)\]'"`]/.test(blanked[cursor]!)
+
+  // A keyword like `return` introduces an expression, but `obj.return` is an operand.
+  const end = cursor + 1
+  while (cursor >= 0 && /[\w$]/.test(blanked[cursor]!)) cursor -= 1
+  const word = blanked.slice(cursor + 1, end).join('')
+  while (cursor >= 0 && /\s/.test(blanked[cursor]!)) cursor -= 1
+  return blanked[cursor] === '.' || !REGEX_MAY_FOLLOW_KEYWORD.has(word)
 }
 
 /**

@@ -117,6 +117,11 @@ function filterSwarmFieldsFromSchema(
   return filtered
 }
 
+// A list refresh replaces MCP tool objects even when the wire name and schema
+// stay the same. Keep the shared cache key used by autoCompact, without keeping
+// a retired tool's client alive or reusing its description for an SDK override.
+const mcpSchemaOwners = new WeakMap<BetaTool, WeakRef<Tool>>()
+
 export async function toolToAPISchema(
   tool: Tool,
   options: {
@@ -143,15 +148,16 @@ export async function toolToAPISchema(
   // Cache key includes inputJSONSchema when present. StructuredOutput instances
   // share the name 'StructuredOutput' but carry different schemas per workflow
   // call — name-only keying returned a stale schema (5.4% → 51% err rate, see
-  // PR#25424). MCP tools also set inputJSONSchema but each has a stable schema,
-  // so including it preserves their GB-flip cache stability.
+  // PR#25424).
   const cacheKey =
     'inputJSONSchema' in tool && tool.inputJSONSchema
       ? `${tool.name}:${jsonStringify(tool.inputJSONSchema)}`
       : tool.name
   const cache = getToolSchemaCache()
   let base = cache.get(cacheKey)
-  if (!base) {
+  const owner = base && mcpSchemaOwners.get(base)
+  const isMcp = tool.isMcp || tool.mcpInfo !== undefined
+  if (!base || (isMcp ? owner?.deref() !== tool : owner !== undefined)) {
     const strictToolsEnabled =
       checkStatsigFeatureGate_CACHED_MAY_BE_STALE('tengu_tool_pear')
     // Use tool's JSON schema directly if provided, otherwise convert Zod schema
@@ -206,6 +212,7 @@ export async function toolToAPISchema(
       base.eager_input_streaming = true
     }
 
+    if (isMcp) mcpSchemaOwners.set(base, new WeakRef(tool))
     cache.set(cacheKey, base)
   }
 

@@ -1,3 +1,4 @@
+import { connectionSignal } from '../api/connectionLifetime'
 import { useSettingsStore } from '../stores/settingsStore'
 import { getDesktopHost } from './desktopHost'
 
@@ -224,9 +225,7 @@ function buildNativeNotificationPayload(options: {
   return payload
 }
 
-async function sendMacNotification(options: { title: string; body?: string; target?: DesktopNotificationTarget }): Promise<boolean | null> {
-  if (detectPlatform() !== 'darwin') return null
-
+async function sendMacNotification(options: NativeNotificationPayload): Promise<boolean> {
   try {
     const target = options.target ? JSON.stringify(options.target) : undefined
     const sent = await getDesktopHost().commands.invoke<boolean>('macos_send_notification', {
@@ -309,16 +308,35 @@ export async function openDesktopNotificationSettings(): Promise<boolean> {
   }
 }
 
-async function sendNativeNotification(options: { title: string; body?: string; target?: DesktopNotificationTarget }): Promise<boolean> {
-  const macSent = await sendMacNotification(options)
-  if (macSent !== null) return macSent
+async function sendNativeNotification(options: NativeNotificationPayload, releasePending: () => void): Promise<boolean> {
+  const platform = detectPlatform()
+  if (platform === 'darwin') return sendMacNotification(options)
 
-  const windowsPermission = await invokeWindowsNotificationPermissionState()
-  const permissionGranted = windowsPermission
-    ? windowsPermission === 'granted'
-    : await getDesktopHost().notifications.permissionState() === 'granted'
-  if (!permissionGranted) {
-    return false
+  // An off/on cycle or a replacement connection retires this permission check,
+  // even if the host never replies. Once submitted, the native result owns dedupe.
+  const owner = connectionSignal()
+  let revoked = false
+  let cancel!: () => void
+  const cancellation = new Promise<void>(resolve => {
+    cancel = () => {
+      revoked = true
+      releasePending()
+      resolve()
+    }
+  })
+  const unsubscribe = useSettingsStore.subscribe(state => {
+    if (!state.desktopNotificationsEnabled) cancel()
+  })
+  owner.addEventListener('abort', cancel)
+  try {
+    const permission = platform === 'win32'
+      ? invokeWindowsNotificationPermissionState()
+      : getDesktopHost().notifications.permissionState()
+    const result = await Promise.race([permission, cancellation])
+    if (revoked || result !== 'granted') return false
+  } finally {
+    owner.removeEventListener('abort', cancel)
+    unsubscribe()
   }
 
   const payload = buildNativeNotificationPayload(options)
@@ -396,11 +414,11 @@ export async function notifyDesktop(options: DesktopNotificationOptions): Promis
     return false
   }
 
-  if (options.dedupeKey && (notifiedKeys.has(options.dedupeKey) || pendingKeys.has(options.dedupeKey))) {
+  const { dedupeKey, cooldownScope } = options
+  if (dedupeKey && (notifiedKeys.has(dedupeKey) || pendingKeys.has(dedupeKey))) {
     return false
   }
 
-  const cooldownScope = options.cooldownScope
   if (cooldownScope) {
     const now = Date.now()
     const lastNotificationAt = lastNotificationAtByScope.get(cooldownScope) ?? 0
@@ -410,44 +428,49 @@ export async function notifyDesktop(options: DesktopNotificationOptions): Promis
     pendingCooldownScopes.add(cooldownScope)
   }
 
-  if (options.dedupeKey) {
-    pendingKeys.add(options.dedupeKey)
+  if (dedupeKey) pendingKeys.add(dedupeKey)
+
+  // A fresh notification can reuse both slots before the cancelled promise settles.
+  let pending = true
+  function releasePending() {
+    if (!pending) return
+    pending = false
+    if (dedupeKey) pendingKeys.delete(dedupeKey)
+    if (cooldownScope) pendingCooldownScopes.delete(cooldownScope)
   }
 
   if (options.requestAttention) {
     void requestWindowAttention()
   }
 
-  const sender = overrideNativeNotificationSender ?? sendNativeNotification
   try {
-    const sent = await Promise.resolve(sender({
+    const payload = {
       title: options.title,
       body: options.body,
       ...(options.target ? { target: options.target } : {}),
-    }))
-    if (options.dedupeKey) {
-      pendingKeys.delete(options.dedupeKey)
-      if (sent) {
-        notifiedKeys.add(options.dedupeKey)
-        trimNotificationHistory(notifiedKeys)
-      }
+    }
+    const sent = await (overrideNativeNotificationSender
+      ? overrideNativeNotificationSender(payload)
+      : sendNativeNotification(payload, releasePending))
+    if (sent && dedupeKey) {
+      notifiedKeys.add(dedupeKey)
+      trimNotificationHistory(notifiedKeys)
     }
     if (sent && cooldownScope) {
       lastNotificationAtByScope.set(cooldownScope, Date.now())
       trimNotificationHistory(lastNotificationAtByScope)
     }
-    if (cooldownScope) pendingCooldownScopes.delete(cooldownScope)
-    if (!sent && typeof console !== 'undefined') {
+    if (!sent && pending && typeof console !== 'undefined') {
       console.warn('[desktopNotifications] native notification permission was not granted')
     }
     return sent
   } catch (err) {
-    if (options.dedupeKey) pendingKeys.delete(options.dedupeKey)
-    if (cooldownScope) pendingCooldownScopes.delete(cooldownScope)
     if (typeof console !== 'undefined') {
       console.warn('[desktopNotifications] failed to send native notification:', err)
     }
     return false
+  } finally {
+    releasePending()
   }
 }
 

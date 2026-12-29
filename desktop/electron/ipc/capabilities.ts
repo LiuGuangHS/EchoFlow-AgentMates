@@ -390,6 +390,9 @@ const appliedAppearance: Validator = value =>
   && typeof value.lightBackground === 'string'
   && HEX_COLOR.test(value.lightBackground)
 
+const updateSelection: Validator = value =>
+  value === undefined || (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+
 const updateCheckOptions: Validator = value => {
   if (value === undefined) return true
   if (!isRecord(value) || !hasOnlyKeys(value, ['proxy'])) return false
@@ -405,8 +408,9 @@ const localePreference: Validator = value =>
 
 export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.remoteHost]: isRemoteHostRequest,
-  [ELECTRON_IPC_CHANNELS.configImportTake]: noPayload,
-  [ELECTRON_IPC_CHANNELS.configImportAck]: noPayload,
+  [ELECTRON_IPC_CHANNELS.configImportTake]: value => value === undefined || value === 'withReceipt',
+  [ELECTRON_IPC_CHANNELS.configImportAck]: value =>
+    value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0),
   [ELECTRON_IPC_CHANNELS.appGetVersion]: noPayload,
   [ELECTRON_IPC_CHANNELS.powerSetPreventSleepWhileRunning]: booleanPayload,
   [ELECTRON_IPC_CHANNELS.powerGetIdleActionState]: noPayload,
@@ -453,11 +457,11 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.dialogOpen]: optionalRecord,
   [ELECTRON_IPC_CHANNELS.dialogSave]: optionalRecord,
   [ELECTRON_IPC_CHANNELS.updateCheck]: updateCheckOptions,
-  [ELECTRON_IPC_CHANNELS.updateDownload]: noPayload,
-  [ELECTRON_IPC_CHANNELS.updateInstall]: noPayload,
-  [ELECTRON_IPC_CHANNELS.updatePrepareInstall]: noPayload,
-  [ELECTRON_IPC_CHANNELS.updateCancelInstall]: noPayload,
-  [ELECTRON_IPC_CHANNELS.updateRelaunch]: noPayload,
+  [ELECTRON_IPC_CHANNELS.updateDownload]: updateSelection,
+  [ELECTRON_IPC_CHANNELS.updateInstall]: updateSelection,
+  [ELECTRON_IPC_CHANNELS.updatePrepareInstall]: updateSelection,
+  [ELECTRON_IPC_CHANNELS.updateCancelInstall]: updateSelection,
+  [ELECTRON_IPC_CHANNELS.updateRelaunch]: updateSelection,
   [ELECTRON_IPC_CHANNELS.notificationPermissionState]: noPayload,
   [ELECTRON_IPC_CHANNELS.notificationRequestPermission]: noPayload,
   [ELECTRON_IPC_CHANNELS.notificationSend]: optionalRecord,

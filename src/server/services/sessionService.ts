@@ -252,6 +252,8 @@ export type DeleteSessionsResult = {
   failures: DeleteSessionFailure[]
 }
 
+type ReserveSessionDeletion = (sessionId: string) => () => void
+
 export type SessionDetail = SessionListItem & {
   messages: MessageEntry[]
 }
@@ -926,6 +928,12 @@ export class SessionService {
 
   private memorySessionKey(sessionId: string): string {
     return `${this.getConfigDir()}:${sessionId}`
+  }
+
+  /** Creation or a previous launch can outlive retention cleanup, but not explicit deletion. */
+  hasSessionLifetime(sessionId: string): boolean {
+    const key = this.memorySessionKey(sessionId)
+    return this.knownSessions.has(key) || this.memoryLaunchInfo.has(key)
   }
 
   private rememberPrivateTitle(sessionId: string, title: string): void {
@@ -2255,6 +2263,8 @@ export class SessionService {
     workDir: string | null
     fallbackProjectDir?: string
   }): Promise<string | null> {
+    // Named phone projects are separate workspaces, even under a shared .git.
+    if (isMobileSidecar()) return workDir || null
     const candidate = worktreeSession?.originalCwd ||
       repository?.repoRoot ||
       workDir ||
@@ -3266,13 +3276,14 @@ export class SessionService {
     }
 
     this.syncSharedMutationEpoch()
-    return this.findSessionFilesFromFiles(sessionId)
+    const matches = await this.findSessionFilesFromFiles(sessionId)
+    return matches.map(({ filePath, projectDir }) => ({ filePath, projectDir }))
   }
 
   private async findSessionFilesFromFiles(
     sessionId: string,
     strict = false,
-  ): Promise<Array<{ filePath: string; projectDir: string }>> {
+  ): Promise<Array<SessionFileMatch & { stat: Stats }>> {
     const onReadError = (error: unknown): 'drop' => {
       if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       return 'drop'
@@ -3287,7 +3298,7 @@ export class SessionService {
       return []
     }
 
-    const matches: Array<{ filePath: string; projectDir: string; mtimeMs: number }> = []
+    const matches: Array<SessionFileMatch & { mtimeMs: number; stat: Stats }> = []
     for (const dir of projectDirs) {
       const filePath = path.join(projectsDir, dir, `${sessionId}.jsonl`)
       try {
@@ -3296,15 +3307,16 @@ export class SessionService {
         if (strict && !(await fs.stat(path.join(projectsDir, dir))).isDirectory()) continue
         const stat = await fs.stat(filePath)
         if (strict && !stat.isFile()) throw Object.assign(new Error('Session transcript is not a regular file'), { code: 'INVALID_SESSION_TRANSCRIPT' })
-        matches.push({ filePath, projectDir: dir, mtimeMs: stat.mtimeMs })
+        matches.push({ filePath, projectDir: dir, mtimeMs: stat.mtimeMs, stat })
       } catch (error) {
         onReadError(error)
         continue
       }
     }
 
-    const ranked = await this.rankSessionFileMatches(matches, onReadError)
-    return ranked!.map(({ filePath, projectDir }) => ({ filePath, projectDir }))
+    // Strict callers need all candidates, never a content-based choice between originals.
+    if (strict) return matches
+    return (await this.rankSessionFileMatches(matches, onReadError))!
   }
 
   async findSessionFile(
@@ -3324,8 +3336,8 @@ export class SessionService {
     return (await this.findSessionFilesFromFiles(sessionId, true)).length > 0
   }
 
-  private isValidSessionId(id: string): boolean {
-    // UUID v4 format
+  /** Only UUIDs name product transcripts. Legacy named WebSocket channels have no file. */
+  isValidSessionId(id: string): boolean {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
   }
 
@@ -4072,7 +4084,9 @@ export class SessionService {
     for (const row of indexedRows) {
       // Thousands of sessions normally share a handful of workspaces. Resolve
       // each candidate once, preserving the same worktree/git boundary as list.
-      const candidate = row.worktreeSession?.originalCwd || row.repository?.repoRoot || row.workDir || this.desanitizePath(row.projectPath)
+      const candidate = isMobileSidecar()
+        ? row.workDir
+        : row.worktreeSession?.originalCwd || row.repository?.repoRoot || row.workDir || this.desanitizePath(row.projectPath)
       const key = JSON.stringify([candidate, Boolean(row.workDir)])
       let root = roots.get(key)
       if (!roots.has(key)) {
@@ -5438,22 +5452,41 @@ export class SessionService {
     return { sessionId, workDir: absWorkDir, agentProfile }
   }
 
-  /**
-   * Delete a session's JSONL file.
-   */
-  async deleteSession(sessionId: string): Promise<void> {
-    return this.withMetadataMutation(sessionId, () => this.deleteSessionUnderLock(sessionId))
+  private assertDeletionDirectory(filePath: string): void {
+    if (!lstatSync(this.getProjectsDir()).isDirectory() || !lstatSync(path.dirname(filePath)).isDirectory()) {
+      throw ApiError.conflict('Cannot delete a session through a linked project directory')
+    }
   }
 
-  private async deleteSessionUnderLock(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessions.has(this.memorySessionKey(sessionId))) {
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
-    }
+  async deleteSession(sessionId: string, reserve?: ReserveSessionDeletion): Promise<void> {
+    if (!this.isValidSessionId(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
+    const key = this.memorySessionKey(sessionId)
+    return this.withMetadataMutation(sessionId, async () => {
+      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
+      const matches = await this.findSessionFilesFromFiles(sessionId, true)
+      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
+      if (matches.length > 1) throw ApiError.conflict('Multiple transcripts share this session ID')
+      const file = matches[0]
+      if (!file && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
+      if (file) {
+        this.assertDeletionDirectory(file.filePath)
+        const current = lstatSync(file.filePath)
+        if (!current.isFile() || current.dev !== file.stat.dev || current.ino !== file.stat.ino) {
+          throw ApiError.conflict('Session transcript changed or is linked outside its project')
+        }
+      }
 
-    if (found) await fs.unlink(found.filePath)
-    this.forgetDeletedSession(sessionId, found?.filePath)
+      // Only a proven live target can acquire a rollback. Finish it under the
+      // same lock so a late batch failure cannot undo a later successful delete.
+      const rollback = reserve?.(sessionId)
+      try {
+        if (file) await fs.unlink(file.filePath)
+      } catch (error) {
+        rollback?.()
+        throw error
+      }
+      this.forgetDeletedSession(key, file?.filePath)
+    })
   }
 
   claimPlaceholder(sessionId: string): void {
@@ -5491,31 +5524,32 @@ export class SessionService {
         if (this.knownSessions.get(key) !== initial) throw claimed
         // No async gap between the last activity/version checks and unlink.
         if (file && version) {
+          this.assertDeletionDirectory(file.filePath)
           const stat = lstatSync(file.filePath, { bigint: true })
           if (!stat.isFile() || stat.dev !== version.dev || stat.ino !== version.ino ||
               stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) throw claimed
           unlinkSync(file.filePath)
         }
-        this.forgetDeletedSession(sessionId, file?.filePath)
+        this.forgetDeletedSession(key, file?.filePath)
       })
     })
   }
 
-  private forgetDeletedSession(sessionId: string, filePath?: string): void {
-    this.knownSessions.delete(this.memorySessionKey(sessionId))
-    this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-    this.privateTitles.delete(this.memorySessionKey(sessionId))
+  private forgetDeletedSession(key: string, filePath?: string): void {
+    this.knownSessions.delete(key)
+    this.memoryLaunchInfo.delete(key)
+    this.privateTitles.delete(key)
     if (filePath) this.sessionListSummaryCache.delete(filePath)
     this.invalidateSessionListCache()
   }
 
-  async deleteSessions(sessionIds: string[]): Promise<DeleteSessionsResult> {
+  async deleteSessions(sessionIds: string[], reserve?: ReserveSessionDeletion): Promise<DeleteSessionsResult> {
     const successes: string[] = []
     const failures: DeleteSessionFailure[] = []
 
     const results = await Promise.all(sessionIds.map(async (sessionId) => {
       try {
-        await this.deleteSession(sessionId)
+        await this.deleteSession(sessionId, reserve)
         return { type: 'success' as const, sessionId }
       } catch (error) {
         return {
@@ -5787,6 +5821,7 @@ export class SessionService {
       await Promise.allSettled(pendingWrites.map((pending) => pending.promise))
 
       const storedInfo = await this.getSessionLaunchInfo(sessionId)
+      if (!storedInfo && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
       const executionBinding = clearedExecutionBinding(storedInfo?.executionBinding)
       if (!persist || !this.shouldPersistSession()) {
         const workDir = fallbackWorkDir && normalizeDriveRootPathForPlatform(fallbackWorkDir)
@@ -6278,7 +6313,7 @@ export class SessionService {
       if (!prewarm) this.claimPlaceholder(sessionId)
       const receipt = this.knownSessions.get(key)
       const projectDir = this.sanitizePath(workDir)
-      const previousInfo = storedInfo ?? (!persist ? {
+      const previousInfo = storedInfo ?? (!persist && this.hasSessionLifetime(sessionId) ? {
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
         projectDir, workDir, transcriptMessageCount: 0, customTitle: null,
       } : null)
@@ -6525,8 +6560,9 @@ export class SessionService {
     const { entries } = await this.readJsonlFileWithDiagnostics(found.filePath, { signal, trimLineNumbers })
     const activeMessages = this.entriesToMessages(entries)
     const startIndex = activeMessages.findIndex((message) => message.id === startMessageId)
+    const targetRow = entries.findLastIndex(entry => entry.uuid === startMessageId)
 
-    if (startIndex < 0) {
+    if (startIndex < 0 || targetRow < 0) {
       throw ApiError.badRequest(`Message not found in active session chain: ${startMessageId}`)
     }
 
@@ -6563,7 +6599,16 @@ export class SessionService {
     }
 
     const removedIds = new Set(removedMessageIds)
-    const kept = (entry: RawEntry): boolean => {
+    const kept = (entry: RawEntry, index: number): boolean => {
+      // Resume replays these records even when their parent was removed.
+      // Session settings, titles and unrecognized extensions are independent.
+      if (index > targetRow && (
+        (entry.type === 'system' && (entry.subtype === 'compact_boundary' || entry.snipMetadata !== undefined)) ||
+        entry.type === 'marble-origami-commit' || entry.type === 'marble-origami-snapshot' ||
+        entry.type === 'last-prompt' || entry.type === 'task-summary'
+      )) return false
+      if (entry.type === 'attribution-snapshot') return !removedIds.has(entry.messageId ?? '')
+      if (entry.type === 'summary' && typeof entry.leafUuid === 'string') return !removedIds.has(entry.leafUuid)
       if (entry.type === 'file-history-snapshot') {
         // Updates may be keyed by a tool call while the nested snapshot
         // identifies the prompt. Neither may survive removal of its owner.
@@ -6581,7 +6626,7 @@ export class SessionService {
     }
     const removedLines = new Set<number>()
     entries.forEach((entry, index) => {
-      if (!kept(entry)) removedLines.add(trimLineNumbers[index]!)
+      if (!kept(entry, index)) removedLines.add(trimLineNumbers[index]!)
     })
     const tempFilePath = `${found.filePath}.rewind-${crypto.randomUUID()}.tmp`
     let staged = false

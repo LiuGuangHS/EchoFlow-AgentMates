@@ -483,20 +483,81 @@ test.each([
   expect(moved.output).toContain('TS2339')
 })
 
-test('unchanged listeners with identical callbacks do not cancel errors moved by an overload change', () => {
+test('listeners with identical callbacks keep errors tied to their event across edits and overload changes', () => {
   const api = join(candidate, 'api.ts')
+  const caller = join(candidate, 'caller.ts')
+  const listeners = 'on("left", x => x.toFixed())\non("right", x => x.toFixed())'
   const overloads = (left: string, right: string) => [
     'declare function on(event: "left", handler: (value: ' + left + ') => void): void',
     'declare function on(event: "right", handler: (value: ' + right + ') => void): void',
   ].join('\n')
   writeFileSync(api, overloads('string', 'number'))
-  writeFileSync(join(candidate, 'caller.ts'), 'on("left", x => x.toFixed())\non("right", x => x.toFixed())')
+  writeFileSync(caller, listeners)
   recordCandidate(['api.ts', 'caller.ts'])
+
+  const edited = listeners.replaceAll('"', "'") + '\nexport const extra = 1'
+  writeFileSync(caller, edited)
+  const unchanged = run(candidate)
+  expect(unchanged.code, unchanged.output).toBe(0)
+  expect(unchanged.output).toContain('4 diagnostics, 0 new')
+
   writeFileSync(api, overloads('number', 'string'))
+  for (const source of [listeners, listeners + '\n', edited]) {
+    writeFileSync(caller, source)
+    const moved = run(candidate)
+    expect(moved.code, moved.output).toBe(1)
+    expect(moved.output).toContain('4 diagnostics, 1 new')
+    expect(moved.output).toContain('caller.ts(2,20): error TS2339')
+  }
+})
+
+test('edited listeners count repeated errors per event for standard and overloaded callbacks', () => {
+  const caller = join(candidate, 'caller.ts')
+  writeFileSync(join(candidate, 'api.ts'), [
+    'type Handler = (event: { type: string }) => void',
+    'declare const socket: {',
+    '  once(name: string, handler: Handler): void',
+    '  addEventListener(name: string, handler: Handler): void',
+    '  subscribe(label: string, name: "open", handler: Handler): void',
+    '  subscribe(label: string, name: "error", handler: Handler): void',
+    '}',
+  ].join('\n'))
+  const open = [
+    'socket.once("open", event => event.data)',
+    'socket.addEventListener("open", event => event.data)',
+    'socket.subscribe("before", "open", event => event.data)',
+  ].join('\n')
+  writeFileSync(caller, [open, open].join('\n'))
+  recordCandidate(['api.ts', 'caller.ts'])
+
+  const quoted = open.replaceAll('"', "'").replace('before', 'after')
+  writeFileSync(caller, [quoted, open.replaceAll('"open"', '"error"')].join('\n'))
   const moved = run(candidate)
   expect(moved.code, moved.output).toBe(1)
-  expect(moved.output).toContain('4 diagnostics, 1 new')
-  expect(moved.output).toContain('caller.ts(2,')
+  expect(moved.output).toContain('9 diagnostics, 3 new')
+  for (const line of [4, 5, 6]) expect(moved.output).toContain('caller.ts(' + line + ',')
+
+  writeFileSync(caller, [quoted, open, open].join('\n'))
+  const duplicate = run(candidate)
+  expect(duplicate.code, duplicate.output).toBe(1)
+  expect(duplicate.output).toContain('12 diagnostics, 3 new')
+  for (const line of [7, 8, 9]) expect(duplicate.output).toContain('caller.ts(' + line + ',')
+})
+
+test('editing test descriptions and ordinary labels keeps callback errors in place', () => {
+  const caller = join(candidate, 'caller.ts')
+  const source = [
+    'declare function test(title: string, run: () => void): void',
+    'declare function wrap(label: string, run: (value: string) => void): void',
+    'test("before", () => consume(123))',
+    'wrap("before", value => value.toFixed())',
+  ].join('\n')
+  writeFileSync(caller, source)
+  recordCandidate(['caller.ts'])
+  writeFileSync(caller, source.replaceAll('before', 'after'))
+  const edited = run(candidate)
+  expect(edited.code, edited.output).toBe(0)
+  expect(edited.output).toContain('5 diagnostics, 0 new')
 })
 
 test('normalizes import quotes and redundant guard parentheses without losing the branch', () => {
@@ -550,6 +611,31 @@ test('TS2307 follows the module specifier across import aliases, re-exports and 
   expect(duplicate.code).toBe(1)
   expect(duplicate.output).toContain('4 diagnostics, 1 new')
   expect(duplicate.output).toContain('caller.ts(4,13): error TS2307')
+})
+
+test('TS2307 in import types ignores quotes but retains module names and duplicate counts', () => {
+  const caller = join(candidate, 'caller.ts')
+  const source = "type Model = import('./model').Model\ntype Module = typeof import('./module')"
+  writeFileSync(caller, source)
+  recordCandidate(['caller.ts'])
+
+  const edited = source.replaceAll("'", '"')
+  writeFileSync(caller, edited)
+  const unchanged = run(candidate)
+  expect(unchanged.code, unchanged.output).toBe(0)
+  expect(unchanged.output).toContain('5 diagnostics, 0 new')
+
+  writeFileSync(caller, edited.replace('./model', './renamed'))
+  const renamed = run(candidate)
+  expect(renamed.code, renamed.output).toBe(1)
+  expect(renamed.output).toContain('5 diagnostics, 1 new')
+  expect(renamed.output).toContain("TS2307: Cannot find module './renamed'")
+
+  writeFileSync(caller, edited + " | typeof import('./module')")
+  const duplicate = run(candidate)
+  expect(duplicate.code, duplicate.output).toBe(1)
+  expect(duplicate.output).toContain('6 diagnostics, 1 new')
+  expect(duplicate.output).toContain("TS2307: Cannot find module './module'")
 })
 
 test('signature diagnostics follow their method and parameter slot across edits to neighboring methods', () => {

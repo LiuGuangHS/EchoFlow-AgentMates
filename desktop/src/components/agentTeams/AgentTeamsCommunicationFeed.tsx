@@ -1,4 +1,4 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useState, type MutableRefObject } from 'react'
 import { ArrowRight, Megaphone, MessageSquare, Settings2 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
@@ -9,7 +9,7 @@ import type { TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapshot } from '..
 import { AgentTeamsRevealMore } from './AgentTeamsRevealMore'
 import { MEMBER_AVATARS, memberAccentColor } from './agentTeamsAvatars'
 import { useProgressiveReveal } from './useProgressiveReveal'
-import { useTranscriptFind, type TranscriptFindPosition } from './useTranscriptFind'
+import { useTranscriptFind, useTranscriptScroll, type TranscriptPosition } from './useTranscriptFind'
 import {
   formatWorkbenchMessageTime,
   getMemberAvatarKey,
@@ -21,22 +21,9 @@ import {
 type TranslationFn = ReturnType<typeof useTranslation>
 type FeedCategory = 'assignment' | 'peer' | 'report' | 'system'
 type FeedFilter = 'all' | FeedCategory
-export type FeedPosition = {
+export type FeedPosition = TranscriptPosition & {
   filter: FeedFilter
-  limit: number
-  scrollTop: number
-  anchor?: { id: string; offset: number }
   expanded: ReadonlySet<string>
-  find: TranscriptFindPosition | null
-}
-
-function readingAnchor(list: HTMLElement): FeedPosition['anchor'] {
-  if (list.scrollTop <= 0) return
-  const { left, top, width } = list.getBoundingClientRect()
-  const row = document.elementFromPoint?.(left + width / 2, top + 1)?.closest<HTMLElement>('[data-find-row]')
-  if (row?.dataset.findRow && list.contains(row)) {
-    return { id: row.dataset.findRow, offset: row.getBoundingClientRect().top - top }
-  }
 }
 
 /** Beyond this the body collapses behind a "show more" toggle. */
@@ -287,32 +274,7 @@ export function AgentTeamsCommunicationFeed({
 
   const reveal = useProgressiveReveal(visibleRows.length, filter, active, initial?.limit)
   const { limit, revealThrough, scrollRootRef } = reveal
-  const anchor = useRef(initial?.anchor)
-  const restoreTop = useRef(initial?.scrollTop)
-  useLayoutEffect(() => {
-    const list = scrollRootRef.current
-    if (!active || !list) return
-    // Newest-first inserts can push the first visible message onto the next page.
-    const saved = anchor.current
-    if (saved) {
-      const index = visibleRows.findIndex(row => row.message.id === saved.id)
-      if (index >= limit) {
-        revealThrough(index)
-        return
-      }
-      const row = index >= 0 ? list.querySelector('[data-find-transcript]')?.children[index] : null
-      if (row) {
-        list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - saved.offset
-        restoreTop.current = undefined
-        return
-      }
-      anchor.current = undefined
-    }
-    if (restoreTop.current !== undefined) {
-      list.scrollTop = restoreTop.current
-      restoreTop.current = undefined
-    }
-  }, [active, limit, revealThrough, scrollRootRef, visibleRows])
+  const { anchor, rememberScroll } = useTranscriptScroll(visibleRows, reveal, initial, active)
 
   const mountedRows = visibleRows.slice(0, limit)
   const findPosition = useTranscriptFind({
@@ -383,10 +345,10 @@ export function AgentTeamsCommunicationFeed({
 
       <div
         ref={scrollRootRef}
-        className="min-h-0 flex-1 overflow-y-auto"
-        onScroll={event => {
-          if (active) anchor.current = readingAnchor(event.currentTarget)
-        }}
+        className="min-h-0 flex-1 overflow-y-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--color-border-focus)]"
+        tabIndex={active ? 0 : -1}
+        aria-label={t('agentTeams.communication.title')}
+        onScroll={event => rememberScroll(event.currentTarget)}
       >
         {visibleRows.length === 0 ? (
           <div className="flex min-h-28 items-center justify-center px-6 text-center text-[11px] leading-5 text-[var(--color-text-tertiary)]">

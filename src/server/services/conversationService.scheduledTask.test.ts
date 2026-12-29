@@ -267,7 +267,10 @@ describe('scheduled turn network refresh', () => {
     expect(f.session.pendingControlRequests.size).toBe(0)
   })
 
-  test.each([{ status: 'consumed', message_id: 'other' }, { status: 'consumed' }, {}])('ignores an unrelated or incomplete delivery acknowledgment %j', async response => {
+  test.each([
+    { status: 'consumed', message_id: 'other' }, { status: 'consumed' }, {},
+    { status: 'unknown', message_id: 'ours' },
+  ])('ignores an unrelated or incomplete delivery acknowledgment %j', async response => {
     const f = fixture()
     f.session.sdkSocket.send = line => {
       const frame = JSON.parse(line)

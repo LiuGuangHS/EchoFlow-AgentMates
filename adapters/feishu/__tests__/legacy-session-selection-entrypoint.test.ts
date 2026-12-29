@@ -927,7 +927,65 @@ it.each(['', 'outsider'])('rejects Feishu permission cards without an authorized
 })
 
 for (const platform of ['feishu', 'whatsapp'] as const) {
+  it(`${platform} ignores an old socket error after another writer changes the project for the same ID`, async () => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const original = adapter.bridge.getSessionId(chatId)!
+    const before = newSessionCount
+    const owner = adapter.bridge.getSessionSignal(chatId)
+    adapter.sessionStore.set(chatId, original, path.join(temporaryRoot, 'other'))
+    const selected = adapter.sessionStore.get(chatId)
+    try {
+      await adapter.handleServerMessage(chatId, { type: 'error', message: 'Invalid signature in thinking block' })
+      expect(adapter.sessionStore.get(chatId)).toEqual(selected)
+      expect(adapter.bridge.getSessionSignal(chatId)).toBe(owner)
+      expect(newSessionCount).toBe(before)
+    } finally {
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
+    }
+  })
+
   const selections = platform === 'feishu' ? ['/new', 'project card'] : ['/new']
+  it.each(selections)(`${platform} gives %s priority while the requested project is being looked up`, async selection => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const creating = Promise.withResolvers<void>()
+    const automatic = Promise.withResolvers<string>()
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      .mockImplementationOnce(() => { creating.resolve(); return automatic.promise })
+      .mockResolvedValueOnce('manual')
+    const match = AdapterHttpClient.prototype.matchProjectWithScope
+    const error = adapter.handleServerMessage(chatId, { type: 'error', message: 'Invalid signature in thinking block' })
+    const lookup = spyOn(AdapterHttpClient.prototype, 'matchProjectWithScope')
+      .mockImplementationOnce(async function (this: AdapterHttpClient, query) {
+        automatic.resolve('auto')
+        await error
+        return match.call(this, query)
+      })
+    try {
+      await creating.promise
+      if (selection === '/new') await send(platform, '/new Fixture')
+      else await feishu.handleCardAction({
+        operator: { open_id: 'fixture-user' }, context: { open_chat_id: chatId },
+        action: { value: { action: 'pick_project', realPath: temporaryRoot } },
+      })
+      expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('manual')
+      expect(adapter.bridge.getSessionId(chatId)).toBe('manual')
+    } finally {
+      automatic.resolve('auto')
+      await error
+      lookup.mockRestore()
+      create.mockRestore()
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
+    }
+  })
+
   it.each(selections)(`${platform} gives %s priority when the stale rebuild finishes creating first`, async selection => {
     const adapter = adapterFor(platform)
     const chatId = chatFor(platform)
@@ -1049,6 +1107,26 @@ it('holds a lease before each legacy media download starts and refuses unpaired 
 })
 
 
+it('rejects WeChat output when the same socket ID is now bound to another project', async () => {
+  const chatId = chatFor('wechat')
+  expect(await wechat.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+  const id = wechat.bridge.getSessionId(chatId)!
+  const other = fs.mkdtempSync(path.join(temporaryRoot, 'other-'))
+  wechat.sessionStore.set(chatId, id, other)
+  const before = notices.length
+  try {
+    await wechat.handleServerMessage(chatId, { type: 'content_delta', text: 'late output' })
+    await wechat.handleServerMessage(chatId, { type: 'message_complete' })
+    await wechat.handleServerMessage(chatId, { type: 'permission_request', requestId: 'late', toolName: 'Read', input: {} })
+    expect(notices).toHaveLength(before)
+    expect(wechat.getRuntimeState(chatId).pendingPermissionCount).toBe(0)
+  } finally {
+    wechat.bridge.resetSession(chatId)
+    wechat.clearTransientChatState(chatId)
+    wechat.sessionStore.delete(chatId)
+  }
+})
+
 it('rejects a Feishu project card outside the current scope without resetting its chat', async () => {
   const chatId = chatFor('feishu')
   const previous = feishu.sessionStore.get(chatId)
@@ -1092,7 +1170,9 @@ it('protects a selection made during a Feishu project card lookup', async () => 
 it('serializes Feishu project cards after an in-flight history selection', async () => {
   const chatId = chatFor('feishu')
   feishu.clearTransientChatState(chatId)
-  await send('feishu', '/sessions Fixture')
+  // Start in a project even if the preceding test left the chat unbound.
+  feishu.sessionStore.set(chatId, 'before-card', temporaryRoot)
+  await send('feishu', '/sessions')
   let release!: () => void
   const started = new Promise<void>((resolve) => { preflightStarted = resolve })
   preflightGate = new Promise<void>((resolve) => { release = resolve })

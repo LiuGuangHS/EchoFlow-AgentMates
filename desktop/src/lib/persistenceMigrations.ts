@@ -148,7 +148,15 @@ export function readSessionRuntimePreference(storage: Pick<Storage, 'getItem'>) 
 }
 
 export function readTabLayoutPreference(storage: Pick<Storage, 'getItem'>) {
-  return readDesktopPreference(storage, TAB_STORAGE_KEY, readLegacySessionPreference)
+  try {
+    return readDesktopPreference(storage, TAB_STORAGE_KEY, readLegacySessionPreference)
+  } catch (error) {
+    // A newer legacy layout is read-only here. Startup migration still reports the unsupported key.
+    if (error instanceof UnsupportedSessionPreference) {
+      return { current: null, legacy: null, writable: false }
+    }
+    throw error
+  }
 }
 
 function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void {

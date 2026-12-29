@@ -12,9 +12,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
  * `desktop/src/**` while being excluded from `desktop/tsconfig.json`. A prefix-only
  * router keeps those PRs green and ships the break.
  *
- * The graph is intentionally lexical: it resolves relative and `@/`-aliased
- * specifiers only. Bare package specifiers cannot create an intra-repository edge,
- * and a full type-aware resolver would add a dependency and a per-run compile.
+ * The graph is intentionally lexical: it resolves relative paths and the
+ * repository's `@/` and `src/` aliases without loading a compiler or dependencies.
  */
 
 const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'] as const
@@ -40,7 +39,7 @@ export type ModuleGraph = {
   imports: Map<string, Set<string>>
   /** Repo-relative file -> repo-relative files that import it. */
   importedBy: Map<string, Set<string>>
-  /** Relative specifiers the lexical resolver could not map to a file in the repo. */
+  /** Local specifiers the lexical resolver could not map to a file in the repo. */
   unresolved: Array<{ file: string; specifier: string }>
   fileCount: number
 }
@@ -81,13 +80,21 @@ export function listGraphSourceFiles(rootDir: string, roots: readonly string[] =
   return files.sort()
 }
 
-export function extractRelativeSpecifiers(source: string): string[] {
+function isLocalSpecifier(specifier: string, fromFile: string) {
+  if (specifier.startsWith('src/')) {
+    // These projects have their own tsconfig and do not inherit the root src/* alias.
+    return !/^(?:adapters|desktop|mobile|site)\//.test(fromFile)
+  }
+  return specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('@/')
+}
+
+export function extractRelativeSpecifiers(source: string, fromFile = ''): string[] {
   const specifiers = new Set<string>()
   SPECIFIER_PATTERN.lastIndex = 0
   let match: RegExpExecArray | null
   while ((match = SPECIFIER_PATTERN.exec(source)) !== null) {
     const specifier = match[1]
-    if (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('@/')) {
+    if (isLocalSpecifier(specifier, fromFile)) {
       specifiers.add(specifier)
     }
   }
@@ -106,12 +113,14 @@ export function resolveSpecifier(
   specifier: string,
   fileSet: ReadonlySet<string>,
 ): string | null {
+  if (!isLocalSpecifier(specifier, fromFile)) return null
   // A Vite query (`./pdf.worker?worker`, `./chunk?url`) names the same module as the
   // bare path: a change to that module must still select its importer's checks.
   const bare = specifier.replace(/\?.*$/, '')
-  const base = bare.startsWith('@/')
-    ? join(rootDir, 'desktop', 'src', bare.slice(2))
-    : resolve(join(rootDir, dirname(fromFile)), bare)
+  let base: string
+  if (bare.startsWith('@/')) base = join(rootDir, 'desktop', 'src', bare.slice(2))
+  else if (bare.startsWith('src/')) base = join(rootDir, bare)
+  else base = resolve(join(rootDir, dirname(fromFile)), bare)
 
   const candidates: string[] = [base]
   for (const extension of RESOLUTION_EXTENSIONS) {
@@ -154,7 +163,7 @@ export function buildModuleGraph(
     if (file.endsWith('.json')) continue
     const source = readFileSync(join(rootDir, file), 'utf8')
 
-    for (const specifier of extractRelativeSpecifiers(source)) {
+    for (const specifier of extractRelativeSpecifiers(source, file)) {
       const target = resolveSpecifier(rootDir, file, specifier, fileSet)
       if (!target) {
         unresolved.push({ file, specifier })

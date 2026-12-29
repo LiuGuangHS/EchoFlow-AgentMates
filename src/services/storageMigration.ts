@@ -5,6 +5,7 @@ import { homedir, hostname } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 
 import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
+import { captureSourceFingerprint, deserializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
 
@@ -2336,28 +2337,52 @@ function assertSplitTranscripts(paths: unknown): void {
   }
 }
 
-async function indexedSessionPaths(binding: StorageBinding, shared: string): Promise<Map<string, Set<number>>> {
-  const transcripts = new Map<string, Set<number>>()
+type SplitTranscriptIndex = { sizes: Set<number>; fingerprints: Set<string> }
+
+async function indexedSessionPaths(binding: StorageBinding, shared: string): Promise<Map<string, SplitTranscriptIndex>> {
+  const transcripts = new Map<string, SplitTranscriptIndex>()
   for (const name of [LEGACY_INTERNAL_DIR, INTERNAL_DIR]) {
     const directory = path.join(shared, name, 'db')
     const rows: Record<string, unknown>[] = []
     await assertLegacyIndex(directory, binding, undefined, database => {
-      rows.push(...database.prepare(`SELECT transcript_path, session_id, size_bytes FROM sessions
+      rows.push(...database.prepare(`SELECT transcript_path, session_id, size_bytes, prefix_hash FROM sessions
         JOIN source_files ON source_files.path = sessions.transcript_path WHERE kind = 'transcript'`).all())
     })
-    for (const { transcript_path: file, session_id: id, size_bytes: size } of rows) {
+    for (const { transcript_path: file, session_id: id, size_bytes: size, prefix_hash: encoded } of rows) {
       if (typeof file !== 'string' || typeof id !== 'string' || typeof size !== 'number' || !path.isAbsolute(file)) continue
       const relative = path.relative(shared, file)
       if (!splitTranscript(relative) || path.basename(relative) !== id + '.jsonl') continue
-      const sizes = transcripts.get(relative) ?? new Set<number>()
-      sizes.add(size)
-      transcripts.set(relative, sizes)
+      const entry = transcripts.get(relative) ?? { sizes: new Set<number>(), fingerprints: new Set<string>() }
+      entry.sizes.add(size)
+      if (typeof encoded === 'string' && encoded) entry.fingerprints.add(encoded)
+      transcripts.set(relative, entry)
     }
   }
   return transcripts
 }
 
-async function indexedSessionFiles(shared: string, paths: readonly string[], sizes?: Map<string, Set<number>>): Promise<SplitFile[]> {
+// The two legacy indexes may describe different revisions of one transcript.
+// A size-only row cannot override a mismatch in every usable fingerprint.
+async function assertSplitTranscriptFingerprint(file: string, size: number, fingerprints: Set<string>) {
+  let fingerprinted = false
+  for (const encoded of fingerprints) {
+    const expected = deserializeSourceFingerprint(encoded)
+    if (!expected || expected.size !== size) continue
+    fingerprinted = true
+    const actual = await captureSourceFingerprint({
+      path: file, indexedBytes: expected.indexedBytes, parserVersion: expected.parserVersion,
+    })
+    if (
+      actual.size === size &&
+      actual.firstWindowHash === expected.firstWindowHash &&
+      actual.lastWindowHash === expected.lastWindowHash &&
+      actual.boundaryWindowHash === expected.boundaryWindowHash
+    ) return
+  }
+  if (fingerprinted) throw new Error('Windows legacy storage changed: indexed session fingerprint mismatch')
+}
+
+async function indexedSessionFiles(shared: string, paths: readonly string[], indexed?: Map<string, SplitTranscriptIndex>): Promise<SplitFile[]> {
   const files: SplitFile[] = []
   for (const relative of paths) {
     if (!splitTranscript(relative)) throw new Error('Invalid Windows snapshot transcript')
@@ -2371,7 +2396,7 @@ async function indexedSessionFiles(shared: string, paths: readonly string[], siz
       continue
     }
     const identity = await regularIdentity(file)
-    if (sizes && !sizes.get(relative)?.has(identity.size)) throw new Error('Indexed session changed since the last legacy snapshot')
+    if (indexed && !indexed.get(relative)?.sizes.has(identity.size)) throw new Error('Indexed session changed since the last legacy snapshot')
     files.push({ relative, identity })
     if (!await present(children)) continue
     await assertUnlinkedDirectoryPath(children)
@@ -2498,6 +2523,16 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     }
     await held.check()
     await verifySource()
+    // Once an intent exists, its retained bytes or v2 digest govern recovery.
+    if (!previous) {
+      for (const { relative, identity } of sessions) {
+        const entry = indexed.get(relative)
+        if (!entry?.fingerprints.size) continue
+        signal.throwIfAborted()
+        await assertSplitTranscriptFingerprint(path.join(shared, relative), identity.size, entry.fingerprints)
+      }
+      signal.throwIfAborted()
+    }
     const providers = path.join(binding.internalDir, 'providers.json')
     await assertLegacyProviders(binding.internalDir)
     await assertLegacyProviders(path.join(shared, LEGACY_INTERNAL_DIR))

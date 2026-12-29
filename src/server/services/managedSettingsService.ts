@@ -2,7 +2,7 @@ import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import * as path from 'node:path'
 import { ApiError } from '../middleware/errorHandler.js'
-import { normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
+import { assertJsonFileUnchanged, normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
 import { assertSupportedSchema, CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION, ensureSettingsFileUpgraded } from './persistentStorageMigrations.js'
 import { assertProviderSettingsReady } from './providerSettingsCommit.js'
 
@@ -45,10 +45,14 @@ export class ManagedSettingsService {
 
   async readSettings(filePath = this.getSettingsPath()): Promise<Record<string, unknown>> {
     await ensureSettingsFileUpgraded('settings.json')
-    return this.readSnapshot(filePath)
+    const snapshot: JsonFileSnapshot = {}
+    const value = await this.readSnapshot(filePath, snapshot)
+    await assertProviderSettingsReady(this.getConfigDir())
+    await assertJsonFileUnchanged(filePath, snapshot.raw)
+    return value
   }
 
-  private async readSnapshot(filePath: string, snapshot?: JsonFileSnapshot): Promise<Record<string, unknown>> {
+  private async readSnapshot(filePath: string, snapshot: JsonFileSnapshot): Promise<Record<string, unknown>> {
     await assertProviderSettingsReady(this.getConfigDir())
     return readRecoverableJsonFile({
       filePath,

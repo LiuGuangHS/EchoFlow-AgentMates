@@ -12,7 +12,7 @@ export type { StopTarget } from '../../../src/server/ws/events'
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
+  | { type: 'user_message'; content: string; clientMessageId?: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
   | {
       type: 'permission_response'
       requestId: string
@@ -96,7 +96,7 @@ export type UIAttachment = {
 // ─── Server → Client ──────────────────────────────────────────────
 
 export type ServerMessage =
-  | Extract<WireServerMessage, { type: 'connected' | 'session_state' | 'stop_accepted' }>
+  | Extract<WireServerMessage, { type: 'connected' | 'session_state' | 'stop_accepted' | 'input_turn_start' | 'input_turn_snapshot' }>
   | {
       type: 'agent_run_event'
       runAgentId: string
@@ -136,6 +136,7 @@ export type ServerMessage =
       type: 'status'
       state: ChatState
       stopTurnId?: string | null
+      clientMessageId?: string
       verb?: string
       attemptStart?: boolean
       /** Re-sent about once a second while a compaction summary streams; absent on the first `compacting` status. */

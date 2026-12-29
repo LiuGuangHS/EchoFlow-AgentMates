@@ -5,7 +5,10 @@ import { TaskEditorHost } from './TaskEditorHost'
 import { useTaskStore } from '@/stores/taskStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 
-vi.mock('./NewTaskModal', () => ({ NewTaskModal: ({ editTask }: { editTask: { name: string } }) => <div role="dialog">{editTask.name}</div> }))
+vi.mock('./NewTaskModal', async importOriginal => ({
+  ...await importOriginal<typeof import('./NewTaskModal')>(),
+  NewTaskModal: ({ editTask }: { editTask: { name: string } }) => <div role="dialog">{editTask.name}</div>,
+}))
 afterEach(() => { cleanup(); useTaskStore.setState(useTaskStore.getInitialState(), true) })
 
 it('opens the editor by task ID regardless of the originating page', () => {

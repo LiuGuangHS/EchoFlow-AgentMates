@@ -83,6 +83,24 @@ describe('WorkspaceDiffSurface', () => {
     expect(screen.getByTestId('workspace-code').querySelectorAll('[role="grid"]')).toHaveLength(0)
   })
 
+  it('uses CRLF header coordinates and context for both compact ranges and comment lines', () => {
+    const value = '@@ -0,0 +1 @@\r\n+created\r\n@@ -8,2 +10 @@ section\r\n-old\r\n-removed\r\n+new'
+    const onApply = vi.fn()
+    const onAddComment = vi.fn()
+    render(<WorkspaceDiffSurface value={value} path="src/a.ts" compactHunks hideSingleFileHeader
+      onAddComment={onAddComment} hunkAction={{ label: 'Stage hunk', onApply }} />)
+    const action = screen.getByRole('button', { name: 'Stage hunk' })
+    expect(action.closest('[data-diff-hunk-separator]')).toHaveTextContent('8–9 → 10 section')
+    fireEvent.click(action)
+    expect(onApply).toHaveBeenCalledWith(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on src/a.ts new line 10' }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'note' } })
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', ctrlKey: true })
+    expect(onAddComment).toHaveBeenCalledWith(expect.objectContaining({
+      hunkId: 'file-0-hunk-1', lineStart: 10, lineEnd: 10, quote: 'new',
+    }), 'note')
+  })
+
   it('keeps one scroll surface while hiding redundant single-file patch chrome', () => {
     render(<WorkspaceDiffSurface value={diff} path="src/a.ts" hideSingleFileHeader />)
 
@@ -252,6 +270,45 @@ describe('WorkspaceDiffSurface', () => {
 
     expect(screen.queryByRole('textbox', { name: 'Review comment' })).not.toBeInTheDocument()
     expect(anchor).toHaveFocus()
+  })
+
+  it('keeps the diff draft while an IME handles submit and cancel keys', () => {
+    const onAddComment = vi.fn()
+    render(<WorkspaceDiffSurface value={diff} path="src/a.ts" onAddComment={onAddComment} />)
+    const anchor = screen.getByRole('button', { name: 'Comment on src/a.ts old line 11' })
+    fireEvent.click(anchor)
+    const editor = screen.getByRole('textbox', { name: 'Review comment' })
+    fireEvent.change(editor, { target: { value: '未提交' } })
+    fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true, isComposing: true })
+    fireEvent.keyDown(editor, { key: 'Escape', keyCode: 229 })
+    expect(onAddComment).not.toHaveBeenCalled()
+    expect(editor).toHaveFocus()
+    fireEvent.keyDown(editor, { key: 'Escape' })
+    expect(anchor).toHaveFocus()
+    fireEvent.click(anchor)
+    expect(screen.getByRole('textbox', { name: 'Review comment' })).toHaveValue('未提交')
+  })
+
+  it('restores an expanded reverse range only for the same snapshot and content', () => {
+    const drafts = new Map()
+    const surface = (snapshot: string) => (
+      <WorkspaceDiffSurface value={diff} path="src/a.ts" lineLimit={5} drafts={drafts} snapshot={snapshot} />
+    )
+    const { unmount } = render(surface('first'))
+    fireEvent.click(screen.getByRole('button', { name: 'Show all loaded lines' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on src/a.ts new line 12' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on src/a.ts new line 11' }), { shiftKey: true })
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'pending' } })
+    unmount()
+
+    const { rerender } = render(surface('first'))
+    expect(screen.getByText('new L11-L12')).toBeVisible()
+    expect(screen.getByRole('textbox')).toHaveValue('pending')
+    rerender(surface('second'))
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent('Diff changed')
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on src/a.ts old line 11' }))
+    expect(screen.getByRole('textbox')).toHaveValue('pending')
   })
 
   it('resets an incompatible Shift range and announces why', () => {

@@ -307,6 +307,28 @@ test('tokens are encrypted at rest and ownership requires the verified remote de
   expect(f.service.unregister(registered.id!, input().token, { remoteDeviceId: 'device-a' })).toBe(true)
 })
 
+test('push and activity actions bind the SDK instance across same-ID replacements', async () => {
+  const f = fixture()
+  f.service.register(input(), {})
+  f.service.register(input({ token: 'c'.repeat(64), kind: 'liveActivity', deviceToken: 'b'.repeat(64),
+    sessionId: 's', activityId: 'activity-a', name: 'AgentMatesTaskActivity' }), {})
+  for (const [requestInstanceId, startedAt] of [['first', 100], ['first', 200], ['second', 200]] as const) {
+    f.state([{ id: 's', activityState: 'waiting', requestId: 'same', toolName: 'Read', requestInstanceId, startedAt }])
+    await f.service.tick()
+  }
+  const notifications = f.sent.filter(item => item.kind === 'notification')
+  expect(notifications.map(item => item.payload.requestInstanceId)).toEqual(['first', 'second'])
+  const activities = f.sent.filter(item => item.kind === 'liveActivity')
+  expect(activities).toHaveLength(2)
+  for (const [index, item] of activities.entries()) {
+    const aps = item.payload.aps as { 'content-state': { props: string } }
+    const props = JSON.parse(aps['content-state'].props)
+    for (const url of [props.allowUrl, props.denyUrl]) {
+      expect(new URL(url).searchParams.get('requestInstanceId')).toBe(index ? 'second' : 'first')
+    }
+  }
+})
+
 test('pushes authoritative transitions once and limits quick actions to ordinary pending tools', async () => {
   const f = fixture()
   f.service.register(input(), {})

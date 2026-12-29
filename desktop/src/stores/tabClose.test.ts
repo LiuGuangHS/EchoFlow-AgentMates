@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 const sessionsApiMock = vi.hoisted(() => ({
   delete: vi.fn(() => Promise.resolve()),
@@ -12,6 +12,7 @@ vi.mock('../api/sessions', () => ({ sessionsApi: sessionsApiMock }))
 import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
+import * as phone from '../lib/phoneWorkspace'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
@@ -197,6 +198,23 @@ describe('Stop & Close', () => {
       toast.mockRestore()
       send.mockRestore()
     }
+  })
+
+  it('does not close a new turn that starts before the previous Stop callback', async () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const id = 'new-turn'
+    onTestFinished(() => {
+      const timer = useChatStore.getState().sessions[id]?.elapsedTimer
+      if (timer) clearInterval(timer)
+      send.mockRestore()
+    })
+    openPlaceholder(id, { connectionState: 'connected', chatState: 'thinking', stopTurnId: 'A' })
+    closeTabsWithPolicy(useTabStore.getState().tabs, [id], true)
+    useChatStore.getState().handleServerMessage(id, { type: 'stop_accepted' })
+    useChatStore.getState().handleServerMessage(id, { type: 'status', state: 'thinking', stopTurnId: 'B' })
+    await Promise.resolve()
+    expect(useTabStore.getState().activeTabId).toBe(id)
+    expect(disconnectSession).not.toHaveBeenCalled()
   })
 
   it.each([false, true])('retires Stop & Close when Keep Running closes the original tab (reopened=%s)', async reopened => {
@@ -508,6 +526,24 @@ describe('deleted sessions are not offered back', () => {
     await expect(reopenClosedSessionTab()).resolves.toBe(false)
   })
 
+  it.each(['before', 'during'])('keeps a phone-only draft saved %s close until explicit deletion', async timing => {
+    const id = 'phone-' + timing
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    openPlaceholder(id)
+    const draft = { input: 'first', attachments: [], pendingFirstSend: true as const }
+    if (timing === 'before') workspace.saveSessionDraft(id, draft)
+    closeTabsWithPolicy(useTabStore.getState().tabs, [], false)
+    if (timing === 'during') workspace.saveSessionDraft(id, draft)
+    expect(useTabStore.getState().tabs).toEqual([])
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(sessionsApiMock.discardPlaceholder).not.toHaveBeenCalled()
+    expect(workspace.getPendingFirstDraft(id)?.input).toBe('first')
+    await useSessionStore.getState().deleteSession(id)
+    expect(workspace.getPendingFirstDraft(id)).toBeUndefined()
+  })
+
   it.each(['before', 'during'] as const)('keeps a deferred model picked %s tab close until explicit deletion', async timing => {
     const id = 'desktop-choice-' + timing
     const choice = { providerId: 'local-provider', modelId: 'chosen-model' }
@@ -550,6 +586,7 @@ describe('deleted sessions are not offered back', () => {
 
   it.each<[string, Partial<PerSessionState>]>([
     ['draft', { composerDraft: { input: 'unfinished', attachments: [] } }],
+    ['team only', { composerDraft: { input: '', attachments: [], agentTeam: true } }],
     ['attachment', { composerDraft: { input: '', attachments: [{ id: 'a', name: 'a.txt', type: 'file' }] } }],
     ['queue', { queuedUserMessages: [{ id: 'q', content: 'next', displayContent: 'next', createdAt: 1 }] }],
     ['branch', { repositoryLaunchDraft: { workDir: '/repo', branch: 'feature', useWorktree: false } }],
@@ -577,6 +614,7 @@ describe('deleted sessions are not offered back', () => {
 
   it.each<[string, Partial<PerSessionState>]>([
     ['incomplete history', { historyStatus: 'error' }],
+    ['windowed history', { historyWindowed: true }],
     ['switching project', { isSwitchingProject: true }],
     ['runtime startup', { antigravity: { state: 'pending' } }],
     ['native session', { nativeAgent: { state: 'active' } }],

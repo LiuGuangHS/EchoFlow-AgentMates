@@ -41,6 +41,7 @@ vi.mock('../components/layout/WindowControls', () => ({ WindowControls: () => nu
 
 import { endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
+import * as phone from '../lib/phoneWorkspace'
 import { useChatStore } from './chatStore'
 import { installHiddenSessionRelease } from './hiddenSessionRelease'
 import { useTabStore, type Tab } from './tabStore'
@@ -264,6 +265,23 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     const reopened = connect(id)
     expect(useChatStore.getState().sessions[id]?.composerDraft).toEqual(draft)
     expect(reopened.sent).not.toContainEqual(expect.objectContaining({ type: 'user_message' }))
+  })
+
+  it('keeps an unseen first handshake alive and releases only its socket once idle', async ({ onTestFinished }) => {
+    const id = 'phone-first'
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    const socket = connect(id)
+    useChatStore.getState().setPreparingTurn(id, true)
+    await settle()
+    expect(isHeld(id)).toBe(true)
+    workspace.saveSessionDraft(id, { input: 'run', attachments: [], pendingFirstSend: true })
+    useChatStore.getState().setPreparingTurn(id, false)
+    await settle()
+    expect(socket.closedByClient).toBe(true)
+    expect(useChatStore.getState().sessions[id]?.connectionState).toBe('disconnected')
+    expect(workspace.getPendingFirstDraft(id)?.input).toBe('run')
   })
 
   it('ignores a queued release after the connection changes', async () => {

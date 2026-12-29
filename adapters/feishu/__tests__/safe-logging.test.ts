@@ -20,8 +20,11 @@ describe('Feishu safe logger', () => {
     })
     try {
       logger.error([['request failed', error]])
-      logger.error([[{ message: error.message, config, request: error.request, response: error.response }, error.response.data]])
+      const summary = { message: error.message, config, request: error.request, response: error.response }
+      logger.error([[summary, error.response.data]])
+      logger.error([summary, 'retry scheduled'])
       const output = capture.mock.calls.flat().join('\n')
+      expect(output).toContain('retry scheduled')
       expect(output).toContain('AxiosError')
       expect(output).toContain('ERR_BAD_REQUEST')
       expect(output).toContain('POST')
@@ -104,16 +107,18 @@ describe('Feishu logging at the production startup boundary', () => {
       expect({ exitCode, stderr: exitCode === 0 ? '' : stderr }).toEqual({ exitCode: 0, stderr: '' })
       const output = stdout + stderr
       for (const secret of Object.values(secrets)) expect(output).not.toContain(secret)
-      for (const secret of ['fixture-authorization', 'fixture-response-body', 'fixture-request-body', 'fixture-url-query']) {
+      for (const secret of ['fixture-authorization', 'fixture-response-body', 'fixture-text-response-body', 'fixture-request-body', 'fixture-url-query']) {
         expect(output).not.toContain(secret)
       }
       expect(output).toContain('/open-apis/auth/v3/tenant_access_token/internal')
+      expect(output.match(/\/open-apis\/im\/v1\/messages/g)).toHaveLength(2)
+      expect(output).toContain('POST')
       expect(output).toContain('400')
       expect(output).toContain('ERR_BAD_REQUEST')
       expect(output).toContain('ws fixture')
       expect(output).toContain('dispatcher fixture')
       expect(output).toContain('Send text error')
-      expect(output).toContain('TOKEN_REQUESTS=1')
+      expect(stdout).toMatch(/^TOKEN_REQUESTS=1$/m)
     } finally {
       await rm(directory, { recursive: true, force: true })
     }

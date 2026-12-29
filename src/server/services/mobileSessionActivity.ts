@@ -11,6 +11,7 @@ export type MobileSessionActivity = {
   lastProgressAt?: number
   stalled?: boolean
   requestId?: string
+  requestInstanceId?: string
   toolName?: string
   preview?: string
   autoAnswerDeadline?: number | null

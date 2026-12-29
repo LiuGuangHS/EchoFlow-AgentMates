@@ -48,6 +48,21 @@ describe('parseWorkspaceDiff', () => {
     expect(file.rows.every((row) => row.kind === 'metadata' && !row.selectable)).toBe(true)
   })
 
+  it('keeps file boundaries and source coordinates on CRLF metadata without stripping content CR', () => {
+    const files = parseWorkspaceDiff([
+      'diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt',
+      '@@ -2 +3 @@', '-before', '+after',
+      'diff --git a/b.txt b/b.txt', '--- /dev/null', '+++ b/b.txt',
+      '@@ -0,0 +5,2 @@', '+one', '+two',
+    ].join('\r\n'))
+    expect(files).toHaveLength(2)
+    expect(files[0]).toMatchObject({ oldPath: 'a.txt', newPath: 'a.txt' })
+    expect(files[1]).toMatchObject({ oldPath: null, newPath: 'b.txt' })
+    const lines = files[1]!.rows.filter(row => row.selectable)
+    expect(lines.map(row => [row.newLine, row.text])).toEqual([[5, 'one\r'], [6, 'two']])
+    expect(lines[0]?.hunkId).toBe('file-1-hunk-0')
+  })
+
   it('keeps parsing a hunk after a no-newline marker', () => {
     const file = parseWorkspaceDiff([
       'diff --git a/a.txt b/a.txt',

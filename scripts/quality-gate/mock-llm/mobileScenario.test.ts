@@ -148,6 +148,24 @@ test('another model or file never receives the test message or an approval', asy
   }
 })
 
+test.each([false, true])('mobile smoke binds Write to its original SDK instance (replaced=%s)', async replaced => {
+  const { run, states, sent, receive, ready } = fixture(null)
+  try {
+    await ready()
+    receive({ type: 'runtime_config_applied', ...model })
+    receive({ ...approval, requestInstanceId: 'first' })
+    expect(states.at(-1)?.phase).toBe('approval')
+    receive({ ...approval, requestInstanceId: replaced ? 'second' : 'first' })
+    expect(states.at(-1)?.phase).toBe(replaced ? 'failed' : 'approval')
+    expect(run.decide('allow')).toBe(!replaced)
+    expect(sent.filter(frame => frame.type === 'permission_response').map(frame => frame.requestInstanceId))
+      .toEqual(replaced ? [] : ['first'])
+    if (!replaced) receive({ type: 'permission_resolved', requestId: 'write', requestInstanceId: 'first', permissionType: 'tool' })
+  } finally {
+    run.dispose()
+  }
+})
+
 test('a replacement Write cannot inherit the first approval even for the same file and content', async () => {
   const { run, states, sent, receive, ready } = fixture(null)
   try {

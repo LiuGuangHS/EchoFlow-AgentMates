@@ -72,6 +72,20 @@ test('Approval unlocks only its definite rejection, not unrelated errors or unce
     assert.equal(render().signalActivity(), false)
     assert.equal(render().submit({ answer: 'no' }), false)
     assert.equal(sends, 3)
+    const outbound = []
+    props.send = message => { outbound.push(message); return true }
+    props.request = { ...props.request, requestInstanceId: 'new-question' }
+    assert.equal(render().signalActivity(), true)
+    assert.equal(render().submit({ answer: 'fresh' }), true)
+    props.request = { ...props.request, autoAnswerDeadline: null }
+    assert.equal(render().sent, true)
+    props.request = { ...props.request, toolName: 'Read', requestInstanceId: 'new-tool' }
+    assert.equal(render().respond({ allowed: true }), true)
+    assert.deepEqual(outbound.map(message => [message.type, message.requestInstanceId]), [
+      ['ask_user_question_activity', 'new-question'],
+      ['permission_response', 'new-question'],
+      ['permission_response', 'new-tool'],
+    ])
   `
   const file = join(dir, 'render.ts')
   writeFileSync(file, script)

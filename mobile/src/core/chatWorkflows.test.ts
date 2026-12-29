@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { loadWorkflowHistory, mergeWorkflowHistory, parseWorkflowHistory, workflowEvent, workflowNotifications, type ChatWorkflow } from './chatWorkflows'
+import { loadWorkflowHistory, mergeWorkflowHistory, parseWorkflowHistory, workflowEvent, workflowMemberStatus, workflowNotifications, type ChatWorkflow } from './chatWorkflows'
 import { chatReducer, createChatState } from './chat'
 import { ApiClient } from './client'
 
@@ -7,6 +7,72 @@ const first = {
   taskId: 't1', runId: 'wf_1', workflowName: 'Review', status: 'completed', startedAt: 120,
   agents: [{ agentId: 'a', agentIndex: 1, state: 'done', label: 'Sidecar', phaseIndex: 2, phaseTitle: 'Map' }],
 }
+
+test('queued and granted slots survive stale frames and only matching history enriches a stopped step', () => {
+  const queued = { type: 'workflow_agent', label: 'Check', index: 1, state: 'start', queuedAt: 10 }
+  const active = { ...queued, state: 'progress', startedAt: 20 }
+  const task = { taskId: 't1', workflowRunId: 'wf_1' }
+  let runs = workflowEvent([], 'task_progress', { ...task, workflowProgress: [queued] })
+  expect(runs[0].progress[0]).toMatchObject(queued)
+  runs = workflowEvent(runs, 'task_progress', { ...task, workflowProgress: [active, queued] })
+  expect(runs[0].progress[0]).toMatchObject(active)
+  runs = workflowEvent(runs, 'task_notification', { ...task, status: 'stopped' })
+  const failure = { ...active, state: 'error', error: 'compile error', agentId: 'a' }
+  const history = parseWorkflowHistory({ runs: [{ ...first, status: 'stopped', progress: [failure] }] })
+  expect(mergeWorkflowHistory(runs, history)[0].progress[0]).toMatchObject(failure)
+  const stale = { ...failure, agentId: 'other', error: 'old error' }
+  for (const progress of [[stale], [stale, failure], [failure, stale]]) {
+    const [saved] = parseWorkflowHistory({ runs: [{ ...first, status: 'stopped', progress }] })
+    if (progress.length === 1) {
+      expect(saved.progress[0]).not.toHaveProperty('agentId')
+      expect(mergeWorkflowHistory(runs, [saved])[0].progress).toEqual(runs[0].progress)
+    } else expect(saved.progress[0]).toMatchObject(failure)
+  }
+})
+
+test('history links a running member without rolling back live details or borrowing a reused index', () => {
+  const phase = { type: 'workflow_phase', index: 0, title: 'Live phase' }
+  const active = { type: 'workflow_agent', index: 1, label: 'Live step', state: 'progress', startedAt: 20, agentId: 'a' }
+  const runs = workflowEvent([], 'task_progress', {
+    taskId: first.taskId, workflowRunId: first.runId, workflowProgress: [phase, active],
+  })
+  expect(runs[0].progress[1]).not.toHaveProperty('agentId')
+  const history = parseWorkflowHistory({ runs: [{
+    ...first, status: 'running', progress: [{ ...phase, title: 'Earlier phase' }, { ...active, label: 'Earlier step' }],
+  }] })
+  expect(mergeWorkflowHistory(runs, history)[0].progress).toMatchObject([phase, active])
+  const other = parseWorkflowHistory({ runs: [{
+    ...first, status: 'stopped', agents: [{ ...first.agents[0], agentId: 'b' }],
+    progress: [{ ...active, agentId: 'b', state: 'error', error: 'other member' }],
+  }] })
+  const stopped = workflowEvent(runs, 'task_notification', { taskId: first.taskId, status: 'stopped' })
+  expect(mergeWorkflowHistory(stopped, other)[0].progress).toEqual(stopped[0].progress)
+})
+
+test('an invalid or conflicting reported member cannot borrow the sidecar at the same index', () => {
+  for (const id of ['bad/id', '', 'other']) {
+    const progress = [{ type: 'workflow_agent', index: 1, agentId: id, reportedId: 'a', label: 'Verify', state: 'done' }]
+    const [history] = parseWorkflowHistory({ runs: [{ ...first, progress }] })
+    expect(history.progress[0]).not.toHaveProperty('agentId')
+  }
+})
+
+test('legacy sidecars keep bare skips separate from synthetic member failures', () => {
+  for (const [status, skipped, error, expected] of [
+    ['stopped', true, 'run ended', 'interrupted'],
+    ['failed', false, 'run ended', 'interrupted'],
+    ['failed', true, undefined, 'skipped'],
+    ['completed', true, undefined, 'skipped'],
+    ['completed', false, 'compile error', 'failed'],
+    ['stopped', true, 'skipped by user', 'skipped'],
+  ] as const) {
+    const agents = [{ ...first.agents[0], state: 'error', skipped, error }]
+    const [history] = parseWorkflowHistory({ runs: [{ ...first, error: 'run ended', status, agents }] })
+    const [step] = history.progress
+    if (step.type !== 'workflow_agent') throw new Error('missing member')
+    expect(workflowMemberStatus(step, history.status)).toBe(expected)
+  }
+})
 
 test('durable workflow steps link to the exact sidecar transcript, rejecting ambiguous indexes or invalid ids', () => {
   const progress = [{ type: 'workflow_agent', index: 1, label: 'Verify', state: 'done' }]

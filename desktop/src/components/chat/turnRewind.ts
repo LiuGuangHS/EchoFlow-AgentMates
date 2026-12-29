@@ -97,12 +97,15 @@ function matchesTarget(result: SessionRewindResponse, targetUserMessageId: strin
     Number.isSafeInteger(result.conversation?.messagesRemoved) && result.conversation.messagesRemoved > 0
 }
 
-export async function previewTurnRewind(sessionId: string, request: TurnRewindRequest) {
+export async function previewTurnRewind(sessionId: string, request: TurnRewindRequest, signal?: AbortSignal) {
   const { checkpointTarget } = request
   const source = request.source ?? captureRewindState(sessionId)
   if (source.sessionId !== sessionId || !isRewindHostCurrent(source)) throw new RewindTargetChangedError()
   const { body } = rewindRequest(request)
-  const result = await sessionsApi.rewind(sessionId, body)
+  const result = signal
+    ? await sessionsApi.rewind(sessionId, body, signal)
+    : await sessionsApi.rewind(sessionId, body)
+  signal?.throwIfAborted()
   if (!matchesTarget(result, body.targetUserMessageId) ||
       (checkpointTarget.userMessageCount !== undefined && result.target.userMessageCount !== checkpointTarget.userMessageCount) ||
       !isRewindHostCurrent(source) || source.lifecycle !== currentHistoryLifecycle(sessionId) ||
@@ -163,7 +166,11 @@ export function isRewindIdle(source: RewindState, options?: { historyReplaced: b
  */
 export async function rewindToTurnCheckpoint(
   sessionId: string,
-  request: TurnRewindRequest & { previewToken?: string; isCurrent?: () => boolean },
+  request: TurnRewindRequest & {
+    previewToken?: string
+    restoreRevision?: string
+    isCurrent?: () => boolean
+  },
   mode: SessionRewindMode,
 ): Promise<SessionRewindResponse> {
   const chatStore = useChatStore.getState()
@@ -207,6 +214,7 @@ export async function rewindToTurnCheckpoint(
   const result = await sessionsApi.rewind(sessionId, {
     ...body,
     ...(request.previewToken !== undefined && { previewToken: request.previewToken }),
+    ...(body.mode === 'both' && request.restoreRevision && { expectedRestoreRevision: request.restoreRevision }),
     ...(running && original.stopTurnId && { stoppedTurnId: original.stopTurnId }),
   })
   if (!isRewindHostCurrent(source) || !matchesTarget(result, body.targetUserMessageId) ||

@@ -1,9 +1,9 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { setImmediate } from 'node:timers/promises'
 import { getModelStrings, resetModelStringsForTestingOnly, setModelStrings } from '../bootstrap/state.js'
 import {
   clearAwsCredentialsCache,
   prefetchAwsCredentialsAndBedRockInfoIfSafe,
+  refreshAndGetAwsCredentials,
   refreshAwsAuth,
   refreshGcpAuth,
 } from './auth.js'
@@ -12,10 +12,11 @@ import * as bedrock from './model/bedrock.js'
 import * as settings from './settings/settings.js'
 
 test.each([
-  { bearer: 'fixture-token', skip: '0', checks: 0 },
-  { bearer: '', skip: '1', checks: 0 },
-  { bearer: '', skip: '0', checks: 2 },
-])('Bedrock startup performs $checks STS checks with skip=$skip and bearer=$bearer', async ({ bearer, skip, checks }) => {
+  { bearer: 'fixture-token', skip: '0', available: false, checks: 0 },
+  { bearer: '', skip: '1', available: false, checks: 0 },
+  { bearer: '', skip: '0', available: true, checks: 2 },
+  { bearer: '', skip: '0', available: false, checks: 0 },
+])('Bedrock startup performs $checks STS checks with skip=$skip, bearer=$bearer, available=$available', async ({ bearer, skip, available, checks }) => {
   const env = {
     CLAUDE_CODE_USE_BEDROCK: '1',
     CLAUDE_CODE_SKIP_BEDROCK_AUTH: skip,
@@ -27,15 +28,22 @@ test.each([
   using merged = spyOn(settings, 'getSettings_DEPRECATED').mockReturnValue(commands)
   using source = spyOn(settings, 'getSettingsForSource').mockReturnValue(null)
   using profiles = spyOn(bedrock, 'getBedrockInferenceProfiles').mockResolvedValue([])
+  using load = spyOn(aws, 'loadStsClient')
+  if (available) load.mockResolvedValue({})
+  else load.mockRejectedValue(new Error('fixture: STS unavailable'))
   using sts = spyOn(aws, 'checkStsCallerIdentity').mockResolvedValue(undefined)
   try {
     Object.assign(process.env, env)
     clearAwsCredentialsCache()
     resetModelStringsForTestingOnly()
-    prefetchAwsCredentialsAndBedRockInfoIfSafe()
-    // The export check runs after the async refresh check.
-    await setImmediate()
+    await prefetchAwsCredentialsAndBedRockInfoIfSafe()
     expect(sts).toHaveBeenCalledTimes(checks)
+    expect(load).toHaveBeenCalledTimes(skip === '1' || bearer ? 0 : 1)
+    // A failed speculative import must not prime the explicit credential cache.
+    if (!available && !bearer && skip !== '1') {
+      await refreshAndGetAwsCredentials()
+      expect(sts).toHaveBeenCalledTimes(2)
+    }
   } finally {
     clearAwsCredentialsCache()
     if (models) setModelStrings(models)

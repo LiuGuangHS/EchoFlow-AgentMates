@@ -12,9 +12,12 @@ import {
 } from '../../constants/oauth.js'
 import {
   checkAndRefreshOAuthTokenIfNeeded,
+  clearOAuthTokenCache,
   getClaudeAIOAuthTokens,
   hasProfileScope,
   isClaudeAISubscriber,
+  type LoginConfig,
+  sameConfiguredLogin,
 } from '../../utils/auth.js'
 import type { AccountInfo } from '../../utils/config.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
@@ -22,7 +25,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { getAxiosProxyOptions } from '../../utils/proxy.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import { getOauthProfileFromOauthToken } from './getOauthProfile.js'
-import { parseOAuthTokenResponse } from './types.js'
+import { parseOAuthTokenResponse, sameOAuthGrant } from './types.js'
 import type {
   BillingType,
   OAuthLoginProfile,
@@ -496,70 +499,52 @@ export async function populateOAuthAccountInfoIfNeeded(): Promise<boolean> {
   }
 
   const tokens = getClaudeAIOAuthTokens()
-  if (tokens?.accessToken) {
-    const account = config.oauthAccount
-    const profile = await getOauthProfileFromOauthToken(tokens.accessToken)
-    if (
-      getClaudeAIOAuthTokens()?.accessToken !== tokens.accessToken ||
-      !sameOAuthAccount(getGlobalConfig().oauthAccount, account)
-    ) return false
-    if (profile) {
-      if (hasEnvVars) {
-        logForDebugging(
-          'OAuth profile fetch succeeded, overriding env var account info',
-          { level: 'info' },
-        )
-      }
-      storeOAuthAccountInfo({
-        accountUuid: profile.account.uuid,
-        emailAddress: profile.account.email,
-        organizationUuid: profile.organization.uuid,
-        displayName: profile.account.display_name || undefined,
-        hasExtraUsageEnabled:
-          profile.organization.has_extra_usage_enabled ?? false,
-        billingType: profile.organization.billing_type ?? undefined,
-        accountCreatedAt: profile.account.created_at,
-        subscriptionCreatedAt:
-          profile.organization.subscription_created_at ?? undefined,
-      })
-      return true
-    }
+  if (!tokens?.accessToken) return false
+  const login = {
+    oauthAccount: config.oauthAccount && { ...config.oauthAccount },
+    primaryApiKey: config.primaryApiKey,
+    tokens,
   }
-  return false
+  const profile = await getOauthProfileFromOauthToken(tokens.accessToken)
+  if (
+    !profile ||
+    !sameOAuthGrant(getClaudeAIOAuthTokens(), tokens) ||
+    !sameConfiguredLogin(getGlobalConfig(), login)
+  ) return false
+  if (hasEnvVars) {
+    logForDebugging(
+      'OAuth profile fetch succeeded, overriding env var account info',
+      { level: 'info' },
+    )
+  }
+  return storeOAuthAccountInfo({
+    accountUuid: profile.account.uuid,
+    emailAddress: profile.account.email,
+    organizationUuid: profile.organization.uuid,
+    displayName: profile.account.display_name || undefined,
+    hasExtraUsageEnabled: profile.organization.has_extra_usage_enabled ?? false,
+    billingType: profile.organization.billing_type ?? undefined,
+    accountCreatedAt: profile.account.created_at,
+    subscriptionCreatedAt: profile.organization.subscription_created_at ?? undefined,
+  }, login)
 }
 
-export function storeOAuthAccountInfo({
-  accountUuid,
-  emailAddress,
-  organizationUuid,
-  displayName,
-  hasExtraUsageEnabled,
-  billingType,
-  accountCreatedAt,
-  subscriptionCreatedAt,
-}: {
-  accountUuid: string
-  emailAddress: string
-  organizationUuid: string | undefined
-  displayName?: string
-  hasExtraUsageEnabled?: boolean
-  billingType?: BillingType
-  accountCreatedAt?: string
-  subscriptionCreatedAt?: string
-}): void {
-  const accountInfo: AccountInfo = {
-    accountUuid,
-    emailAddress,
-    organizationUuid,
-    hasExtraUsageEnabled,
-    billingType,
-    accountCreatedAt,
-    subscriptionCreatedAt,
+export function storeOAuthAccountInfo(
+  accountInfo: AccountInfo,
+  expected?: LoginConfig & { tokens: OAuthTokens },
+): boolean {
+  function ownsLogin(current: LoginConfig) {
+    if (!expected) return true
+    if (!sameConfiguredLogin(current, expected)) return false
+    // Two profile-less logins look identical in config. Re-read the grant
+    // inside the updater, including when saveGlobalConfig retries a write.
+    clearOAuthTokenCache()
+    return sameOAuthGrant(getClaudeAIOAuthTokens(), expected.tokens)
   }
-  if (displayName) {
-    accountInfo.displayName = displayName
-  }
+  let accepted = false
   saveGlobalConfig(current => {
+    accepted = ownsLogin(current)
+    if (!accepted) return current
     // For oauthAccount we need to compare content since it's an object
     if (
       current.oauthAccount?.accountUuid === accountInfo.accountUuid &&
@@ -577,4 +562,5 @@ export function storeOAuthAccountInfo({
     }
     return { ...current, oauthAccount: accountInfo }
   })
+  return accepted
 }

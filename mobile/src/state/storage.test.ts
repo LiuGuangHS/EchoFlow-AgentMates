@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
+import { buildSocketOptions } from '../core/connection'
 import type { Host } from '../core/types'
 import {
   HostRepository,
@@ -464,6 +466,99 @@ describe('host repository isolation and transactions', () => {
     expect(await repository.credential(hostA.id)).toBe(tokenA)
     expect((await repository.remove(hostB.id)).hosts).toEqual([hostA])
   })
+
+  test('reading during removal never falls back to a superseded credential', async () => {
+    const { repository, secrets } = setup()
+    await repository.add(hostB, tokenB)
+    secrets.values.set(LEGACY_MOBILE_STORAGE_KEYS.hostCredential(hostB.id), 'stale-token')
+    const pause = secrets.pauseAfterNext('removeItem')
+    const removal = repository.remove(hostB.id)
+    await pause.reached
+    const during = await repository.credential(hostB.id)
+    pause.release()
+    await removal
+    expect(during).toBe(tokenB)
+    expect(await repository.credential(hostB.id)).toBeNull()
+  })
+
+  test('a cached legacy credential stays retired while the registry write is pending', async () => {
+    const { repository, secrets, metadata } = setup(
+      JSON.stringify({ version: 1, hosts: [hostB], selectedId: hostB.id })
+    )
+    secrets.values.set(LEGACY_MOBILE_STORAGE_KEYS.hostCredential(hostB.id), 'stale-token')
+    expect(await repository.credential(hostB.id)).toBe('stale-token')
+    secrets.values.set(credentialKey(hostB.id), tokenB)
+    expect(await repository.credential(hostB.id)).toBe(tokenB)
+
+    const pause = metadata.pauseAfterNext('setItem')
+    const removal = repository.remove(hostB.id)
+    await pause.reached
+    const during = await repository.credential(hostB.id)
+    pause.release()
+    await removal
+    expect(during).toBeNull()
+    expect(await repository.credential(hostB.id)).toBeNull()
+  })
+
+  for (const source of ['current', 'legacy', 'current with stale legacy']) {
+    for (const failure of ['first delete', 'second delete', 'registry write']) {
+      test(`${source} pairing survives restart after failed ${failure} and can be removed on retry`, async () => {
+        const legacy = source === 'legacy'
+        const first = { ...hostB, id: hostA.id, url: 'https://desk.fixture.invalid:8443' }
+        const second = { ...hostB, url: 'https://desk.fixture.invalid:8444' }
+        const registry: Registry = { version: 1, hosts: [first, second], selectedId: second.id }
+        const metadata = new MemoryStorage({
+          [legacy ? LEGACY_MOBILE_STORAGE_KEYS.hosts : registryKey]: JSON.stringify({
+            ...registry, version: legacy ? 0 : 1,
+          }),
+        })
+        const secretKey = legacy ? LEGACY_MOBILE_STORAGE_KEYS.hostCredential : credentialKey
+        const secrets = new MemoryStorage({
+          [secretKey(hostA.id)]: tokenA,
+          [secretKey(hostB.id)]: tokenB,
+        })
+        if (source === 'current with stale legacy')
+          secrets.values.set(LEGACY_MOBILE_STORAGE_KEYS.hostCredential(hostB.id), 'stale-token')
+        const repository = new HostRepository(metadata, secrets)
+        expect(await repository.load()).toEqual(registry)
+        const pairing = repository.pairingSignal(hostB.id)
+        const pause = failure === 'second delete' ? secrets.pauseAfterNext('removeItem') : null
+        if (failure === 'first delete') secrets.failNext('removeItem', failure)
+        if (failure === 'registry write') metadata.failNext('setItem', failure)
+        const removal = repository.remove(hostB.id)
+        if (pause) {
+          await pause.reached
+          secrets.failNext('removeItem', failure)
+          pause.release()
+        }
+        await expect(removal).rejects.toThrow(failure)
+        expect(pairing.aborted).toBe(false)
+
+        const restarted = new HostRepository(metadata, secrets)
+        const restored = await restarted.load()
+        expect(restored).toEqual(registry)
+        for (const host of restored.hosts) {
+          const credential = await restarted.credential(host.id)
+          const expected = host.id === first.id ? tokenA : tokenB
+          expect(credential).toBe(expected)
+          const socket = buildSocketOptions(host, credential!, 'session', 'native')
+          expect(new URL(socket.url).host).toBe(new URL(host.url).host)
+          expect(socket.headers?.Authorization).toBe(`Bearer ${expected}`)
+        }
+        expect(await repository.credential(hostB.id)).toBe(tokenB)
+        const target = restarted.pairingSignal(hostB.id)
+        const other = restarted.pairingSignal(hostA.id)
+        await restarted.remove(hostB.id)
+        expect(target.aborted).toBe(true)
+        expect(other.aborted).toBe(false)
+        expect(await restarted.credential(hostB.id)).toBeNull()
+        const reloaded = new HostRepository(metadata, secrets)
+        expect(await reloaded.load()).toEqual({ version: 1, hosts: [first], selectedId: first.id })
+        expect(await reloaded.credential(hostA.id)).toBe(tokenA)
+        expect(await reloaded.credential(hostB.id)).toBeNull()
+      })
+    }
+  }
 
   test('cancelling an add while queued never writes that host or its credential', async () => {
     const { repository, metadata, secrets } = setup()

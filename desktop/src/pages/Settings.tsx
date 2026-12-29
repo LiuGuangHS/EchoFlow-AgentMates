@@ -1,5 +1,6 @@
 import { H5Settings } from './settings/H5Settings'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { api } from '@/api/client'
+import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { cx } from '@/lib/cx'
 import { getServerBaseUrl, isLoopbackServerUrl } from '@/lib/desktopRuntime'
@@ -11,6 +12,7 @@ import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { useTranslation } from '../i18n'
 import { InstalledReferences } from './ExtensionMarket'
 import { settingsNavigation, type SettingsNavEntry } from './settings/settingsNavigation'
+import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { AdapterSettings } from './AdapterSettings'
 import { useSkillStore } from '../stores/skillStore'
@@ -61,8 +63,31 @@ function locateSetting(content: HTMLElement, title: string) {
   return row?.querySelector('[data-setting-controls]') ?? target
 }
 
+// The store fills absent flags with desktop defaults. Only show values the
+// current host actually returned, sharing one read across both settings tabs.
+function usePhoneAutomation(workspace: PhoneWorkspace | null) {
+  const [result, setResult] = useState<{ host: PhoneWorkspace; values: PhoneAutomation }>()
+  useEffect(() => {
+    if (!workspace?.connected) return
+    const controller = new AbortController()
+    const { signal } = controller
+    void api.get<PhoneAutomation>('/api/settings/user', { signal }).then(settings => {
+      if (signal.aborted || !workspace.connected) return
+      const values: PhoneAutomation = {}
+      if (typeof settings?.agentTeamsEnabled === 'boolean') values.agentTeamsEnabled = settings.agentTeamsEnabled
+      if (typeof settings?.autoDreamEnabled === 'boolean') values.autoDreamEnabled = settings.autoDreamEnabled
+      setResult({ host: workspace, values })
+    }).catch(() => {
+      if (!signal.aborted) setResult(undefined)
+    })
+    return () => controller.abort()
+  }, [workspace])
+  return workspace?.connected && result?.host === workspace ? result.values : undefined
+}
+
 export function DesktopSettings({ compact = false }: { compact?: boolean }) {
   const workspace = getPhoneWorkspace()
+  const phoneAutomation = usePhoneAutomation(workspace)
   const selectedTab = useUIStore((s) => s.activeSettingsTab)
   const groups = settingsNavigation(workspace)
   const pages = groups.flatMap(group => group.entries)
@@ -175,7 +200,8 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
         >
           <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)] max-md:sr-only">{t('settings.title')}</div>
           <div className={compact ? 'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2' : 'mb-3 shrink-0 max-md:mb-1'}>
-            <SettingsSearch activeTab={activeTab} onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
+            <SettingsSearch activeTab={activeTab} phoneAutomation={phoneAutomation}
+              onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
               onLocate={(tab, title) => {
                 setTarget({ tab, title })
                 useUIStore.getState().setPendingSettingsTab(tab)
@@ -214,9 +240,9 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
               workspace && '[overflow-wrap:anywhere] [&_[data-setting-controls]_:is(button,select,label,input[type=range])]:min-h-11 [&_[data-setting-controls]>label]:min-w-11',
             )}>
               {activeTab === 'providers' && <ProviderSettings loginPaneHost={loginPaneHost} onLoginActive={setLoginActive} />}
-              {activeTab === 'runtime' && <RuntimeSettings />}
+              {activeTab === 'runtime' && <RuntimeSettings phoneAutomation={phoneAutomation} />}
               {activeTab === 'activity' && <ActivitySettings browserMode={!!workspace} />}
-              {activeTab === 'general' && <GeneralSettings />}
+              {activeTab === 'general' && <GeneralSettings phoneAutomation={phoneAutomation} />}
               {activeTab === 'network' && <NetworkSettings />}
               {activeTab === 'data' && <DataSettings />}
               {activeTab === 'voice' && <VoiceInputSettings />}

@@ -206,12 +206,12 @@ test('revoking access while preflight is waiting closes the pending transport an
   }
 })
 
-function remoteClient(identity = () => 'host') {
-  const handler = createRemoteHostApi({
+function remoteClient(identity = () => 'host', deviceId = 'device', api?: ReturnType<typeof createRemoteHostApi>) {
+  const handler = api ?? createRemoteHostApi({
     identity, diagnostics: async () => ({ headless: true, systemBrowser: false, chineseFonts: 'missing' }),
   })
   const context = {
-    remoteBrowser: true, remoteDeviceId: 'device', remoteDeviceExpiresAt: Date.now() + 60 * 60_000,
+    remoteBrowser: true, remoteDeviceId: deviceId, remoteDeviceExpiresAt: Date.now() + 60 * 60_000,
     remoteHostAccess: { signal: grant.signal },
   }
   const call = (path: string, body?: unknown) => {
@@ -230,8 +230,8 @@ function remoteClient(identity = () => 'host') {
   const submit = (receipt: string, action = 'apply', target = name) => call('/sync/apply', {
     kind: 'mcp', name: target, data: { action, scope: 'user', receipt },
   })
-  const allow = (enabled: boolean) => call('/grants', { deviceId: 'device', grant: 'extensions', enabled })
-  return { call, preview, allow, recover, submit }
+  const allow = (enabled: boolean) => call('/grants', { deviceId, grant: 'extensions', enabled })
+  return { call, preview, allow, recover, submit, handler }
 }
 
 test('remote host requires live extension authorization and user scope', async () => {
@@ -427,6 +427,65 @@ test('a later same-name write cannot be undone by the original addition, even af
   expect(stored()).toEqual(config)
 })
 
+test('a replacement cannot undo an identical addition by another device after local deletion', async () => {
+  seedOldConfig()
+  const first = await authorizedClient()
+  const second = remoteClient(undefined, 'second', first.handler)
+  await second.call('')
+  expect((await second.allow(true)).ok).toBe(true)
+  const replacement = await (await first.recover()).json()
+  expect(replacement.status).toBe('conflict')
+  expect((await (await first.submit(replacement.receipt, 'replace')).json()).status).toBe('added')
+  const url = new URL('http://localhost/api/mcp/' + name + '?scope=user')
+  const removed = await handleMcpApi(new Request(url, { method: 'DELETE' }), url, ['api', 'mcp', name])
+  expect(removed.status).toBe(200)
+  expect(stored()).toBeUndefined()
+  const addition = await (await second.recover()).json()
+  expect(addition.status).toBe('ready')
+  expect((await (await second.submit(addition.receipt)).json()).status).toBe('added')
+
+  expect((await (await first.submit(replacement.receipt, 'rollback')).json()).status).toBe('conflict')
+  expect(stored()).toEqual(config)
+  expect(await (await first.recover()).json()).not.toHaveProperty('receipt')
+  expect((await (await second.recover()).json()).receipt).toBe(addition.receipt)
+  expect((await (await second.submit(addition.receipt, 'rollback')).json()).status).toBe('restored')
+  expect(stored()).toBeUndefined()
+})
+
+test('a rollback waiting for validation cannot undo a different grant after the receipt was consumed', async () => {
+  seedOldConfig()
+  const owner = await authorizedClient()
+  const other = await authorizedClient()
+  const first = await (await owner.recover()).json()
+  expect((await (await owner.submit(first.receipt, 'replace')).json()).status).toBe('added')
+  const policy = await import('../../services/mcp/config.js')
+  const validate = policy.validateMcpConfigForWrite
+  let start!: () => void
+  let resume!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const waiting = new Promise<void>(resolve => { resume = resolve })
+  const checking = spyOn(policy, 'validateMcpConfigForWrite').mockImplementationOnce(async (...args) => {
+    start()
+    await waiting
+    return validate(...args)
+  })
+  const delayed = owner.submit(first.receipt, 'rollback')
+  try {
+    await started
+    expect((await (await owner.submit(first.receipt, 'rollback')).json()).status).toBe('restored')
+    const next = await (await other.recover()).json()
+    expect((await (await other.submit(next.receipt, 'replace')).json()).status).toBe('added')
+    resume()
+    expect((await (await delayed).json()).status).toBe('conflict')
+    expect(stored()).toEqual(config)
+    expect((await (await other.recover()).json()).receipt).toBe(next.receipt)
+  } finally {
+    resume()
+    checking.mockRestore()
+    await delayed
+  }
+}, 15_000)
+
 test('concurrent same-name additions give rollback only to the writer and never replay a stale apply', async () => {
   const a = await authorizedClient()
   const b = await authorizedClient()
@@ -487,6 +546,23 @@ test('disk-backed additions remain independently reversible and reject an identi
     assert.equal(getGlobalConfigWriteCount(), writes + 1)
     assert.equal(read().extra, 'preserved')
     assert.deepEqual(readFileSync(file), replacement)
+    const overwrite = await run('other', 'preflight')
+    assert.equal(overwrite.status, 'conflict')
+    assert.equal((await run('other', 'replace', overwrite.receipt)).status, 'added')
+    await add('another')
+    assert.equal((await run('other', 'preflight')).receipt, overwrite.receipt)
+    const afterReplace = readFileSync(file)
+    const withoutOther = read()
+    delete withoutOther.mcpServers.other
+    writeFileSync(file, JSON.stringify(withoutOther))
+    writeFileSync(file + '.new', afterReplace)
+    renameSync(file + '.new', file)
+    const beforeRetry = getGlobalConfigWriteCount()
+    assert.equal((await run('other', 'replace', overwrite.receipt)).status, 'conflict')
+    assert.equal((await run('other', 'preflight')).receipt, undefined)
+    assert.equal((await run('other', 'rollback', overwrite.receipt)).status, 'unsupported')
+    assert.equal(getGlobalConfigWriteCount(), beforeRetry)
+    assert.deepEqual(readFileSync(file), afterReplace)
     const c = await add('third')
     const manual = read()
     manual.mcpServers.third.env = { TOKEN: 'private-fixture' }
@@ -576,6 +652,7 @@ test('a paired desktop recovers a new MCP after a lost apply response and reconn
     expect((await run(original, 'preflight')).mcpChoice?.operation).toBe('apply')
     const lost = await run(original, 'apply')
     expect(lost.mcpChoice?.status).toBe('failed')
+    expect(lost.mcpChoice).toMatchObject({ unconfirmed: true, operation: 'preflight' })
     expect(stored()).toEqual(config)
     const candidate = await reconnect()
     expect((await run(original, 'rollback')).error).toBe('failed')

@@ -1,7 +1,9 @@
 import {
   Fragment,
+  forwardRef,
   memo,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,6 +16,9 @@ import { Highlight } from 'prism-react-renderer'
 import { codePrismTheme } from '@/theme/codePrismTheme'
 import { layoutWorkspaceDiff, type WorkspaceDiffMode } from './workspaceDiffLayout'
 import { Button } from '@/components/ui/Button'
+import { TextArea } from '@/components/ui/TextArea'
+import { isImeComposing } from '@/lib/ime'
+import { parseReviewHunkHeader } from '@/lib/workspace/reviewHunks'
 import { useTranslation } from '../../i18n'
 import {
   getCompatibleDiffRange,
@@ -169,6 +174,8 @@ export interface WorkspaceDiffCommentSelection {
 export interface WorkspaceDiffSurfaceProps {
   value: string
   path: string
+  snapshot?: string
+  drafts?: Map<string, WorkspaceDiffDraft>
   className?: string
   lineLimit?: number
   hideSingleFileHeader?: boolean
@@ -187,6 +194,55 @@ interface ReviewState {
 }
 
 type ReviewStatus = 'selectionReset' | 'diffChanged' | 'collapsedSelection' | null
+
+export interface WorkspaceDiffDraft {
+  review: ReviewState
+  status: ReviewStatus
+  value: string
+  mode: WorkspaceDiffMode
+  snapshot?: string
+  showAllRows: boolean
+}
+
+interface WorkspaceCommentInputProps {
+  value: string
+  onChange: (value: string) => void
+  onCancel: () => void
+  onSubmit: () => void
+  autoFocus?: boolean
+  rows?: number
+}
+
+export const WorkspaceCommentInput = forwardRef<HTMLTextAreaElement, WorkspaceCommentInputProps>(
+  function WorkspaceCommentInput({ value, onChange, onCancel, onSubmit, autoFocus, rows = 2 }, ref) {
+    const t = useTranslation()
+    return (
+      <TextArea
+        ref={ref}
+        autoFocus={autoFocus}
+        rows={rows}
+        aria-label={t('workspace.diffReview.editorLabel')}
+        placeholder={t('workspace.commentPlaceholder')}
+        value={value}
+        onChange={event => onChange(event.currentTarget.value)}
+        onCompositionStart={event => { event.currentTarget.dataset.imeComposing = 'true' }}
+        onCompositionEnd={event => { delete event.currentTarget.dataset.imeComposing }}
+        onBlur={event => { delete event.currentTarget.dataset.imeComposing }}
+        onKeyDown={event => {
+          const submit = event.key === 'Enter' && (event.metaKey || event.ctrlKey)
+          if (!submit && event.key !== 'Escape') return
+          event.stopPropagation()
+          if (isImeComposing(event.nativeEvent)) return
+          event.preventDefault()
+          if (submit) onSubmit()
+          else onCancel()
+        }}
+        containerClassName="mx-3 my-2"
+        className="min-h-0 resize-y font-body"
+      />
+    )
+  },
+)
 
 const plainHighlightResult: WorkspaceDiffHighlightResult = {
   engine: 'plain',
@@ -228,6 +284,10 @@ function codeTone(row: WorkspaceDiffRow) {
   return ''
 }
 
+function hunkRange(start: number, count: number) {
+  return count > 1 ? `${start}–${start + count - 1}` : String(start)
+}
+
 function isStructuralMetadata(row: WorkspaceDiffRow, compact = false) {
   if (row.kind !== 'metadata') return false
   return row.text.startsWith('diff --') || row.text.startsWith('--- ') || row.text.startsWith('+++ ')
@@ -237,6 +297,8 @@ function isStructuralMetadata(row: WorkspaceDiffRow, compact = false) {
 export function WorkspaceDiffSurface({
   value,
   path,
+  snapshot,
+  drafts,
   className = 'min-h-0 flex-1 overflow-auto bg-[var(--color-surface)]',
   lineLimit = WORKSPACE_PREVIEW_LINE_LIMIT,
   hideSingleFileHeader = false,
@@ -273,9 +335,11 @@ export function WorkspaceDiffSurface({
     ]),
     [files, showFileHeaders, compactHunks],
   )
-  const [review, setReview] = useState<ReviewState>(emptyReviewState)
-  const [status, setStatus] = useState<ReviewStatus>(null)
-  const [showAllRows, setShowAllRows] = useState(false)
+  const saved = drafts?.get(path)
+  const [review, setReview] = useState<ReviewState>(saved?.review ?? emptyReviewState)
+  const [status, setStatus] = useState<ReviewStatus>(saved?.status ?? null)
+  const [showAllRows, setShowAllRows] = useState(() => !!saved?.showAllRows
+    && saved.snapshot === snapshot && saved.value === value && saved.mode === mode)
   const visibleItemIds = useMemo(
     () => new Set(showAllRows ? displayItemIds : displayItemIds.slice(0, lineLimit)),
     [displayItemIds, lineLimit, showAllRows],
@@ -297,14 +361,15 @@ export function WorkspaceDiffSurface({
   const highlightResult = !usePlainLargePreview && highlightState.cacheKey === highlightCacheKey
     ? highlightState.result
     : plainHighlightResult
-  const [rovingId, setRovingId] = useState<string | null>(() => rows.find((row) => row.selectable)?.id ?? null)
+  const [rovingId, setRovingId] = useState<string | null>(() => review.focusId ?? selectableRows[0]?.id ?? null)
   const buttonRefs = useRef(new Map<string, HTMLButtonElement>())
   const editorRef = useRef<HTMLTextAreaElement>(null)
   const shouldFocusEditor = useRef(false)
   const pendingRovingFocus = useRef<string | null>(null)
   const previousPath = useRef(path)
-  const previousValue = useRef(value)
-  const previousMode = useRef(mode)
+  const previousValue = useRef(saved?.value ?? value)
+  const previousMode = useRef(saved?.mode ?? mode)
+  const previousSnapshot = useRef(saved ? saved.snapshot : snapshot)
   const selectedIds = new Set(review.selection?.rowIds ?? [])
   const sideLabel = (side: 'old' | 'new') => t(`workspace.diffReview.side.${side}`)
 
@@ -324,9 +389,10 @@ export function WorkspaceDiffSurface({
     }
   }, [files, highlightCacheKey, path, usePlainLargePreview])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pathChanged = previousPath.current !== path
-    const valueChanged = previousValue.current !== value || previousMode.current !== mode
+    const valueChanged = previousValue.current !== value || previousMode.current !== mode || previousSnapshot.current !== snapshot
+    previousSnapshot.current = snapshot
     previousMode.current = mode
     previousPath.current = path
     previousValue.current = value
@@ -340,16 +406,15 @@ export function WorkspaceDiffSurface({
     }
 
     if (valueChanged) {
-      setReview((current) => ({
-        ...current,
-        anchorId: null,
-        focusId: null,
-        selection: null,
-      }))
+      setReview({ ...emptyReviewState, draft: review.draft })
       setStatus(review.draft ? 'diffChanged' : null)
       setRovingId(selectableRows[0]?.id ?? null)
+      return
     }
-  }, [path, review.draft, selectableRows, value, mode])
+
+    if (review.draft) drafts?.set(path, { review, status, value, mode, snapshot, showAllRows })
+    else drafts?.delete(path)
+  }, [drafts, mode, path, review, selectableRows, showAllRows, snapshot, status, value])
 
   useEffect(() => {
     if (!rovingId || !selectableRows.some((row) => row.id === rovingId)) {
@@ -505,18 +570,6 @@ export function WorkspaceDiffSurface({
     focusButton(restoreId)
   }
 
-  const handleEditorKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      closeEditor()
-      return
-    }
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault()
-      submitComment()
-    }
-  }
-
   const toggleRows = () => {
     if (!showAllRows) {
       setShowAllRows(true)
@@ -545,13 +598,13 @@ export function WorkspaceDiffSurface({
   const renderEditor = () => review.selection && (
     <div
       data-diff-editor=""
-      className="sticky z-[var(--z-raised)] my-1.5 min-w-[280px] max-w-3xl overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-card)]"
+      className="sticky z-[var(--z-raised)] my-1.5 min-w-0 max-w-3xl overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-card)]"
       style={{
         left: 'var(--workspace-diff-gutter-width)',
         width: 'min(48rem, calc(100cqi - var(--workspace-diff-gutter-width) - 0.75rem))',
       }}
     >
-      <div className="flex min-h-10 items-center gap-2 px-3 pt-2.5">
+      <div className="flex min-h-10 flex-wrap items-center gap-2 px-3 pt-2.5">
         <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]">
           <MessageSquare aria-hidden="true" size={14} strokeWidth={1.75} />
         </span>
@@ -565,17 +618,14 @@ export function WorkspaceDiffSurface({
           {t(`workspace.diffReview.${status}`)}
         </div>
       )}
-      <textarea
+      <WorkspaceCommentInput
         ref={editorRef}
-        aria-label={t('workspace.diffReview.editorLabel')}
         value={review.draft}
-        placeholder={t('workspace.commentPlaceholder')}
-        onChange={(event) => setReview((current) => ({ ...current, draft: event.target.value }))}
-        onKeyDown={handleEditorKeyDown}
-        rows={2}
-        className="block min-h-0 w-full resize-y bg-transparent px-3 py-2 font-body text-[13px] leading-5 text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
+        onChange={draft => setReview(current => ({ ...current, draft }))}
+        onCancel={closeEditor}
+        onSubmit={submitComment}
       />
-      <div className="flex items-center justify-end gap-2 px-2 pb-2">
+      <div className="flex flex-wrap items-center justify-end gap-2 px-2 pb-2">
         <Button variant="ghost" size="base" onClick={closeEditor}>
           {t('common.cancel')}
         </Button>
@@ -646,11 +696,13 @@ export function WorkspaceDiffSurface({
                 <div data-diff-mode={mode} style={mode === 'split' ? { display: 'grid', gridTemplateColumns: wrapLines ? 'repeat(2, minmax(0, 1fr))' : 'repeat(2, minmax(max-content, 1fr))' } : undefined}>
                 {fileRows.map((row) => {
                   if (row.kind === 'hunk' && compactHunks) {
-                    const coordinates = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(row.text)
-                    const range = (start: string, count = '1') => Number(count) > 1 ? `${start}–${Number(start) + Number(count) - 1}` : start
+                    const header = parseReviewHunkHeader(row.text)
                     const hunkIndex = hunkIds.indexOf(row.hunkId)
                     // A complete new file needs no artificial separator before line 1.
-                    if (coordinates?.[1] === '0' && coordinates[2] === '0' && hunkIndex === 0) return null
+                    if (header?.oldStart === 0 && header.oldCount === 0 && hunkIndex === 0) return null
+                    const label = header
+                      ? `${hunkRange(header.oldStart, header.oldCount)} → ${hunkRange(header.newStart, header.newCount)}${header.context}`
+                      : row.text
                     return <div
                       key={row.id}
                       role="row"
@@ -658,7 +710,7 @@ export function WorkspaceDiffSurface({
                       className="group/hunk flex min-h-6 min-w-0 items-center gap-2 border-y border-[var(--color-border)] bg-[var(--color-surface-container)] px-3 text-[11px] text-[var(--color-text-tertiary)]"
                       style={mode === 'split' ? { gridColumn: '1 / -1', gridRow: row.displayRow! + (editorRow && row.displayRow! > editorRow ? 1 : 0) } : undefined}
                     >
-                      <span className="min-w-0 truncate">{coordinates ? `${range(coordinates[1]!, coordinates[2])} → ${range(coordinates[3]!, coordinates[4])}${coordinates[5] ?? ''}` : row.text}</span>
+                      <span className="min-w-0 truncate">{label}</span>
                       {hunkAction && <Button
                         size="sm"
                         variant="ghost"

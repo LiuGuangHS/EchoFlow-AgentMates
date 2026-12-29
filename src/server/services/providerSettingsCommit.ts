@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto'
 import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { decodeJsonText } from '../../utils/jsonRead.js'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import {
-  assertJsonFileUnchanged, readOptionalBytes, replaceSnapshot, withJsonFileLease, type JsonFileUpdate,
+  assertJsonFileUnchanged, normalizeJsonObject, readOptionalBytes, replaceSnapshot, withJsonFileLease, type JsonFileUpdate,
 } from './recoverableJsonFile.js'
 
 // The index rename is the commit point. An interrupted operation may restore
@@ -47,6 +48,18 @@ function backup(update?: JsonFileUpdate) {
   }
 }
 
+function decodeBackup(saved: z.infer<typeof settingsBackup>) {
+  const before = saved.before === null ? undefined : Buffer.from(saved.before, 'base64')
+  if (hash(before) !== saved.beforeHash || (before && before.toString('base64') !== saved.before)) {
+    throw new Error('Invalid provider recovery snapshot')
+  }
+  if (before) {
+    const text = decodeJsonText(before)
+    if (text.trim() && !normalizeJsonObject(JSON.parse(text))) throw new Error('Invalid provider settings snapshot')
+  }
+  return before
+}
+
 async function removeSnapshot(filePath: string, expected: Buffer) {
   await assertJsonFileUnchanged(filePath, expected)
   await unlink(filePath)
@@ -63,21 +76,19 @@ export async function recoverProviderSettings(root: string): Promise<void> {
   await withJsonFileLease(files.index, async () => {
     const raw = await readOptionalBytes(files.receipt)
     if (!raw) return
-    const receipt = receiptSchema.parse(JSON.parse(raw.toString('utf8')))
+    const receipt = receiptSchema.parse(JSON.parse(decodeJsonText(raw)))
     if (!receipt.managed && !receipt.user) throw new Error('Missing provider settings recovery data')
     const index = await readOptionalBytes(files.index)
     const current = hash(index)
     if (current !== receipt.beforeIndex && current !== receipt.afterIndex) {
       throw ApiError.conflict('Provider index changed during recovery. Preserve the pending update for inspection.')
     }
-    if (current !== receipt.beforeIndex) return removeSnapshot(files.receipt, raw)
-    await withJsonFileLease(files.managed, () => withJsonFileLease(files.user, async () => {
+    const recover = async () => {
       const changes = []
       for (const key of ['managed', 'user'] as const) {
         const saved = receipt[key]
         if (!saved) continue
-        const before = saved.before === null ? undefined : Buffer.from(saved.before, 'base64')
-        if (hash(before) !== saved.beforeHash) throw new Error('Invalid provider recovery snapshot')
+        const before = decodeBackup(saved)
         const filePath = files[key]
         const data = await readOptionalBytes(filePath)
         const actual = hash(data)
@@ -87,6 +98,9 @@ export async function recoverProviderSettings(root: string): Promise<void> {
       // Re-selecting the same index can still change the current model. All
       // requested files already published means that update also completed.
       const published = changes.length === Number(!!receipt.managed) + Number(!!receipt.user)
+      if (current !== receipt.beforeIndex && !published) {
+        throw ApiError.conflict('Committed provider settings changed during recovery.')
+      }
       if (current !== receipt.afterIndex || !published) {
         for (const change of changes.reverse()) {
           await assertJsonFileUnchanged(files.receipt, raw)
@@ -94,8 +108,11 @@ export async function recoverProviderSettings(root: string): Promise<void> {
           await restore(change.filePath, change.data, change.before)
         }
       }
+      await assertJsonFileUnchanged(files.index, index)
       await removeSnapshot(files.receipt, raw)
-    }))
+    }
+    const recoverUser = () => receipt.user ? withJsonFileLease(files.user, recover) : recover()
+    await (receipt.managed ? withJsonFileLease(files.managed, recoverUser) : recoverUser())
   })
 }
 
@@ -103,6 +120,13 @@ export async function assertProviderSettingsReady(root: string): Promise<void> {
   if (await readOptionalBytes(paths(root).receipt)) {
     throw ApiError.conflict('A provider update is pending. Reload before retrying.')
   }
+}
+
+// An older editor can write an unrelated replacement, or preserve part of a
+// staged route in its own edit. Only the latter requires further reconciliation.
+function hasProviderFields(data: Buffer) {
+  const value = normalizeJsonObject(JSON.parse(decodeJsonText(data)))
+  return !value || ['env', 'model', 'modelContext', 'schemaVersion'].some(key => Object.hasOwn(value, key))
 }
 
 /** Called with leases held in index → managed → user order. */
@@ -134,16 +158,21 @@ export async function commitProviderSettings(
       await replaceSnapshot(update, signal)
       published.push(update)
     }
-    for (const update of published) await assertJsonFileUnchanged(update.filePath, update.contents)
-    await assertJsonFileUnchanged(files.receipt, receipt)
-    await replaceSnapshot(index, signal)
+    await replaceSnapshot(index, signal, async () => {
+      for (const update of published) await assertJsonFileUnchanged(update.filePath, update.contents)
+      await assertJsonFileUnchanged(files.receipt, receipt)
+    })
   } catch (error) {
+    let unresolved = false
     for (const update of published.reverse()) {
       // A newer edit belongs to another writer, even if it ignored our lease.
+      await assertJsonFileUnchanged(files.receipt, receipt)
+      await assertJsonFileUnchanged(files.index, index.previous)
       const data = await readOptionalBytes(update.filePath)
       if (data?.equals(update.contents)) await restore(update.filePath, data, update.previous)
+      else if (data && !update.previous?.equals(data) && hasProviderFields(data)) unresolved = true
     }
-    await removeSnapshot(files.receipt, receipt)
+    if (!unresolved) await removeSnapshot(files.receipt, receipt)
     throw error
   }
   // Cleanup errors cannot undo a committed change or suppress revocations.

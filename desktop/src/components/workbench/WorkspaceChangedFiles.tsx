@@ -1,12 +1,13 @@
 import { useEffect, useId, useState } from 'react'
 import { ChevronRight, FileDiff } from 'lucide-react'
+import { isPhoneWorkspaceFile } from '../../../../src/shared/phoneWorkspace'
 import { sessionsApi, type WorkspaceChangedFile, type WorkspaceDiffResult } from '@/api/sessions'
 import { Button } from '@/components/ui/Button'
 import { FileTypeIcon } from '@/components/ui/FileTypeIcon'
 import { WorkspaceDiffSurface } from '@/components/workspace/WorkspaceDiffSurface'
 import { PanelMessage } from '@/components/workspace/surfaces/PanelMessage'
 import { useTranslation } from '@/i18n'
-import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { openPhoneWorkspaceFile, phoneFileTarget } from '@/lib/systemFileOpen'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
 
@@ -19,7 +20,9 @@ function WorkspaceFilePatch({ sessionId, path }: { sessionId: string; path: stri
   useEffect(() => {
     let current = true
     void sessionsApi.getWorkspaceDiff(sessionId, path).then(response => {
-      if (current) setResult(response.path === path ? response : { state: 'error', path })
+      if (!current) return
+      const valid = response?.path === path && (response.state !== 'ok' || typeof response.diff === 'string')
+      setResult(valid ? response : { state: 'error', path })
     }).catch(() => {
       if (current) setResult({ state: 'error', path })
     })
@@ -62,14 +65,14 @@ export function WorkspaceChangedFiles({ sessionId, files }: {
   const panelId = useId()
   const [expandedPath, setExpandedPath] = useState<string | null>(null)
   const phone = isPhoneWorkspaceMode()
-  const local = phone && !!getPhoneWorkspace()?.projectRoot
   const openFile = phone ? openPhoneWorkspaceFile : workspaceOpen.file
 
   return (
     <ul className="border-t border-[var(--color-border)] px-1.5 py-1">
       {files.map(file => {
         const { path } = file
-        const canCompare = local && phoneFileTarget(sessionId, path)?.relPath === path
+        const canCompare = phone && phoneFileTarget(sessionId, path)?.relPath === path &&
+          (!file.oldPath || isPhoneWorkspaceFile(sessionId, file.oldPath))
         const expanded = canCompare && expandedPath === path
         return (
           <li key={path}>

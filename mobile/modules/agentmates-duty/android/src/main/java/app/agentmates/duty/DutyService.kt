@@ -258,7 +258,9 @@ class DutyService : Service() {
     val sessionId = data.optString("sessionId").ifEmpty { null }
     val requestId = data.optString("requestId").ifEmpty { null }
     val scheme = if (packageName.endsWith(".standalone")) "agentmates-standalone" else "codemobile"
-    val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" + (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") }
+    val instance = if (data.has("requestInstanceId")) "&requestInstanceId=" + enc(data.opt("requestInstanceId") as? String ?: "") else ""
+    val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" +
+      (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance }
     val requested = item.optString("channelId")
     val channel = if (requested.isNotEmpty() && (Build.VERSION.SDK_INT < 26 || getSystemService(NotificationManager::class.java).getNotificationChannel(requested) != null)) requested else FALLBACK_CHANNEL
     val body = item.optString("body")
@@ -277,7 +279,7 @@ class DutyService : Service() {
       .setContentIntent(launchIntent(base))
       .setSilent(appActive && !test)
     // Like the iOS category: the app opens, re-checks the exact pending request, then answers it.
-    if (item.optString("category") == "agentmatesTool" || item.optString("category") == "cchahaTool" && base != null && requestId != null) {
+    if ((item.optString("category") == "agentmatesTool" || item.optString("category") == "cchahaTool") && base != null && requestId != null) {
       builder.addAction(0, "拒绝", launchIntent("$base&notificationAction=deny"))
       builder.addAction(0, "允许", launchIntent("$base&notificationAction=allow"))
     }

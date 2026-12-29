@@ -1071,6 +1071,7 @@ describe('evaluateChangePolicy dependent-file widening', () => {
   test.each([
     'scripts/mobile-runtime.ts',
     'scripts/build-mobile-runtime.ts',
+    'scripts/whatsapp-runtime.ts',
     'scripts/quality-gate/compiled-cli-zip.ts',
     'scripts/whatsapp-runtime.ts',
     'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts',
@@ -1084,6 +1085,17 @@ describe('evaluateChangePolicy dependent-file widening', () => {
     'bun.lock',
   ])('exercises the compiled mobile runtime for %s', file => {
     const plan = buildChangePlan([file], [], { dependencyGraph: false })
+    expect(plan.result.checks.mobile).toBe(true)
+    expect(plan.mobileRuntimeSmoke).toBe(true)
+  })
+
+  test.each([
+    'src/cli/remoteIO.ts',
+    'src/utils/desktopBundledCli.ts',
+    'mobile/src/core/localRuntime.ts',
+  ])('runs the compiled mobile runtime for production imports of %s', file => {
+    const plan = buildChangePlan([file], [])
+    expect(plan.dependency.degraded).toBe(false)
     expect(plan.result.checks.mobile).toBe(true)
     expect(plan.mobileRuntimeSmoke).toBe(true)
   })

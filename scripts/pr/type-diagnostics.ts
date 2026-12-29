@@ -8,8 +8,8 @@ import {
   findAncestor, getTokenAtPosition, isArrayBindingPattern, isArrayLiteralExpression, isBinaryExpression,
   isBindingElement, isBindingPattern, isCallExpression, isCaseClause, isClassLikeDeclaration,
   isConditionalExpression, isExportDeclaration, isExpressionStatement, isFunctionLike, isFunctionLikeDeclaration,
-  isIfStatement, isImportDeclaration, isImportExpression, isImportSpecifier, isInterfaceDeclaration,
-  isJsxAttribute, isJsxExpression, isJsxOpeningLikeElement, isJsxText, isNewExpression, isPropertyAccessExpression,
+  isIfStatement, isImportDeclaration, isImportExpression, isImportSpecifier, isImportTypeNode, isInterfaceDeclaration,
+  isJsxAttribute, isJsxExpression, isJsxOpeningLikeElement, isJsxText, isLiteralTypeNode, isNewExpression, isPropertyAccessExpression,
   isParameterDeclaration, isParenthesizedExpression, isPropertyAssignment, isPropertyDeclaration, isPropertySignatureDeclaration,
   isReturnStatement, isSignatureDeclaration, isStatement, isStringLiteralLikeNode,
   isSwitchStatement, isToken, isTypeAliasDeclaration, isTypeNode, isVariableDeclaration,
@@ -170,8 +170,11 @@ function guardTokens(file: SourceFile, guard: Node) {
   return tokens(file, guard.getStart(file), guard.end)
 }
 
+// Standard listener APIs can also declare their event parameter as a broad string.
+const listenerMethods = new Set(['on', 'once', 'addListener', 'addEventListener'])
+
 // After an edit the same expression can occur in multiple branches or members.
-function bindingPath(file: SourceFile, token: Node) {
+function bindingPath(program: Program, file: SourceFile, token: Node) {
   const path: string[][] = []
   for (let node = token; node.parent; node = node.parent) {
     const parent = node.parent
@@ -187,7 +190,18 @@ function bindingPath(file: SourceFile, token: Node) {
     if (isFunctionLikeDeclaration(node) && (isCallExpression(parent) || isNewExpression(parent))) {
       const position = parent.arguments?.findIndex(arg => arg === node)
       if (position !== undefined && position >= 0) {
-        path.push(['callback', String(position), ...tokens(file, parent.getStart(file), parent.expression.end)])
+        const callee = tokens(file, parent.getStart(file), parent.expression.end)
+        path.push(['callback', String(position), ...callee])
+        // A preceding literal can select the callback overload. Ordinary labels
+        // such as test descriptions have a broad contextual type.
+        for (let i = 0; i < position; i++) {
+          const arg = parent.arguments?.[i]
+          if (!arg || !isStringLiteralLikeNode(arg)) continue
+          const eventName = i === 0 && isCallExpression(parent) && listenerMethods.has(callee[callee.length - 1])
+          if (eventName || program.getProject().checker.getContextualType(arg)?.isStringLiteralType()) {
+            path.push(['callbackKey', String(i), arg.text])
+          }
+        }
       }
     }
     if (isArrayLiteralExpression(parent) || isArrayBindingPattern(parent)) {
@@ -207,6 +221,7 @@ function bindingPath(file: SourceFile, token: Node) {
 function isModuleSpecifier(node: Node) {
   const parent = node.parent
   if (isImportDeclaration(parent) || isExportDeclaration(parent)) return parent.moduleSpecifier === node
+  if (isLiteralTypeNode(parent)) return isImportTypeNode(parent.parent) && parent.parent.argument === parent
   return isCallExpression(parent) && isImportExpression(parent.expression) && parent.arguments[0] === node
 }
 
@@ -249,7 +264,7 @@ function fingerprint(program: Program, diagnostic: Diagnostic) {
       tokens(file, anchor?.getStart(file) ?? lines[index], pos),
       missingModule ? [token.text] : tokens(file, pos, end),
       tokens(file, end, anchor?.end ?? lines[index + 1] ?? file.end),
-      ...bindingPath(file, token),
+      ...bindingPath(program, file, token),
     ]
     const call = argument?.parent
     if (call && (isCallExpression(call) || isNewExpression(call))) {

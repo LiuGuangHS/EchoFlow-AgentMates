@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
@@ -67,19 +67,25 @@ test.each([
 })
 
 test('a different cwd in the middle of a real transcript never grants either project the old memory', async () => {
-  const a = await project('demo-a')
-  const b = await project('demo_a')
+  // Exercise a full memory ID beginning with a digit, even on a random temp root.
+  const physical = await realpath(home)
+  const name = Array.from({ length: 100 }, (_, index) => 'demo_' + index)
+    .find(dir => /^\d/.test(createHash('sha256').update(join(physical, dir)).digest('hex')))
+  if (!name) throw new Error('Missing fixture with a numeric memory ID')
+  const a = await project(name.replace('_', '-'))
+  const b = await project(name)
   const legacy = await legacyMemory(a)
   const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
     import assert from 'node:assert/strict'
     import fs from 'node:fs'
     import path from 'node:path'
     import { spyOn } from 'bun:test'
+    globalThis.MACRO = { VERSION: 'test' }
     globalThis.fetch = async () => { throw new Error('Unexpected network request') }
     const src = ${JSON.stringify(dirname(import.meta.dir))}
     const load = file => import(path.join(src, file + '.ts'))
     const b = process.cwd()
-    const a = path.join(process.env.HOME, 'demo-a')
+    const a = ${JSON.stringify(a)}
     const oldFile = ${JSON.stringify(join(legacy, 'MEMORY.md'))}
     const config = await load('utils/config')
     config.enableConfigs()
@@ -106,10 +112,39 @@ test('a different cwd in the middle of a real transcript never grants either pro
     assert.notEqual(getAutoMemEntrypoint(), oldFile)
     assert.equal(isAutoMemPath(oldFile), false)
     const { getEmptyToolPermissionContext } = await load('Tool')
+    const { FileReadTool } = await load('tools/FileReadTool/FileReadTool')
     const { FileWriteTool } = await load('tools/FileWriteTool/FileWriteTool')
-    const context = { getAppState: () => ({ toolPermissionContext: getEmptyToolPermissionContext() }) }
+    const { GrepTool } = await load('tools/GrepTool/GrepTool')
+    const { GlobTool } = await load('tools/GlobTool/GlobTool')
+    const permissions = getEmptyToolPermissionContext()
+    const context = { getAppState: () => ({ toolPermissionContext: permissions }) }
+    const read = async file_path => (await FileReadTool.checkPermissions({ file_path }, context)).behavior
+    const project = path.dirname(getTranscriptPath())
+    assert.equal(await read(getTranscriptPath()), 'allow')
+    const history = path.relative(b, getTranscriptPath())
+    assert.equal((await GrepTool.checkPermissions({ path: history, pattern: 'first' }, context)).behavior, 'allow')
+    assert.equal(await read(oldFile), 'ask')
+    assert.equal(await read(path.join(project, 'agent-memory-local', 'tester', 'MEMORY.md')), 'ask')
+    assert.equal(await read(path.join(project, 'MEMORY', 'topic.md')), 'ask')
+    assert.equal(await read(path.join(project, 'session-one', 'tool-results', 'data.txt')), 'allow')
+    assert.equal((await GrepTool.checkPermissions({ path: project, pattern: 'legacy' }, context)).behavior, 'ask')
+    assert.equal((await GlobTool.checkPermissions({ path: project, pattern: '**/*.md' }, context)).behavior, 'ask')
+    const alias = path.join(project, 'previous')
+    fs.symlinkSync(path.dirname(oldFile), alias, 'junction')
+    assert.equal(await read(path.join(alias, 'MEMORY.md')), 'ask')
     const result = await FileWriteTool.checkPermissions({ file_path: oldFile, content: 'B' }, context)
     assert.notEqual(result.behavior, 'allow')
+    const current = getAutoMemEntrypoint()
+    assert.match(path.basename(path.dirname(path.dirname(current))), /^memory~[0-9]/)
+    assert.equal(await read(current), 'allow')
+    assert.equal(await read(path.join(path.dirname(current), 'GIT~1', 'config')), 'ask')
+    assert.equal(await read(path.join(b, 'memory~1', 'MEMORY.md')), 'ask')
+    assert.equal(await read(path.join(b, path.basename(path.dirname(path.dirname(current))), 'memory', 'test.md')), 'ask')
+    permissions.alwaysDenyRules = { localSettings: ['Read(~/data/**/MEMORY.md)'] }
+    assert.equal(await read(current), 'deny')
+    permissions.alwaysDenyRules = {}
+    permissions.additionalWorkingDirectories = new Map([[path.dirname(oldFile), { path: path.dirname(oldFile), source: 'session' }]])
+    assert.equal(await read(oldFile), 'allow')
     assert.deepEqual(fs.readdirSync(projects), before)
   `], {
     cwd: b,
@@ -259,6 +294,18 @@ test('opening the colliding project first leaves the original available for manu
   expect(await readFile(getAutoMemEntrypoint(), 'utf8')).toBe('only B')
 })
 
+async function launch(cwd: string, env: Record<string, string>) {
+  const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
+    globalThis.fetch = async () => { throw new Error('Unexpected network request') }
+    const { getAutoMemPath } = await import(${JSON.stringify(join(import.meta.dir, 'paths.ts'))})
+    console.log(getAutoMemPath())
+  `], { cwd, env, stdout: 'pipe', stderr: 'pipe', timeout: 15000 })
+  const [out, err, code] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ])
+  return { out: out.trimEnd(), err, code }
+}
+
 test('concurrent cold starts agree without writing ownership records across a mixed-history restart', async () => {
   const a = await project('demo-a')
   const b = await project('demo_a')
@@ -266,27 +313,16 @@ test('concurrent cold starts agree without writing ownership records across a mi
   const sessions = getProjectDir(a)
   await writeFile(join(sessions, 'a.jsonl'), JSON.stringify({ type: 'user', cwd: a }))
   const env = createSandboxedTestEnvironment(home, { CLAUDE_CONFIG_DIR: join(home, 'data') })
-  async function launch(cwd: string) {
-    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
-      globalThis.fetch = async () => { throw new Error('Unexpected network request') }
-      const { getAutoMemPath } = await import(${JSON.stringify(join(import.meta.dir, 'paths.ts'))})
-      console.log(getAutoMemPath())
-    `], { cwd, env, stdout: 'pipe', stderr: 'pipe', timeout: 15000 })
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-    ])
-    return { out: out.trimEnd(), err, code }
-  }
   setProjectRoot(a)
   const original = { code: 0, out: getAutoMemPath(), err: '' }
   expect(original.out).not.toBe(legacy)
-  const results = await Promise.all([launch(a), launch(a), launch(b)])
+  const results = await Promise.all([launch(a, env), launch(a, env), launch(b, env)])
   expect(results.slice(0, 2)).toEqual([original, original])
   expect(results[2]).toMatchObject({ code: 0, err: '' })
   expect(results[2]?.out).not.toBe(legacy)
   expect(results[2]?.out).not.toBe(original.out)
   await writeFile(join(sessions, 'b.jsonl'), JSON.stringify({ type: 'user', cwd: b }))
-  expect(await Promise.all([launch(a), launch(b)])).toEqual([original, results[2]])
+  expect(await Promise.all([launch(a, env), launch(b, env)])).toEqual([original, results[2]])
   expect(await readdir(dirname(sessions))).toEqual([basename(sessions)])
   expect(await readdir(legacy)).toEqual(['MEMORY.md'])
   expect(await readFile(join(legacy, 'MEMORY.md'), 'utf8')).toBe('legacy')
@@ -487,18 +523,29 @@ test.skipIf(process.platform !== 'linux')('a recovered local setting never trans
   await writeFile(join(a, '.claude', 'settings.local.json'), JSON.stringify({ autoMemoryDirectory: chosen }))
   const env = createSandboxedTestEnvironment(home, { CLAUDE_CONFIG_DIR: join(home, 'data') })
   for (const cwd of [a, b]) {
-    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', `
-      globalThis.fetch = async () => { throw new Error('Unexpected network request') }
-      const { getAutoMemPath } = await import(${JSON.stringify(join(import.meta.dir, 'paths.ts'))})
-      console.log(getAutoMemPath())
-    `], { cwd, env, stdout: 'pipe', stderr: 'pipe', timeout: 15000 })
-    const [out, err, code] = await Promise.all([
-      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
-    ])
+    const { out, err, code } = await launch(cwd, env)
     expect({ code, err }).toEqual({ code: 0, err: '' })
-    expect(out.trimEnd() === chosen).toBe(cwd === a)
+    expect(out === chosen).toBe(cwd === a)
   }
 }, 35000)
+
+test('a cached desktop slug from a former worktree is not an explicit SDK override', async () => {
+  const former = await project('previous-main')
+  const current = await project('replaced-worktree')
+  const old = await legacyMemory(former)
+  const env = createSandboxedTestEnvironment(home, {
+    CLAUDE_CONFIG_DIR: join(home, 'data'), CLAUDE_COWORK_MEMORY_PATH_OVERRIDE: old,
+  })
+  setProjectRoot(current)
+  const dedicated = getAutoMemPath()
+  for (const entry of ['claude-desktop', 'claude-desktop-team-worker', 'sdk-cli']) {
+    const result = await launch(current, {
+      ...env, CALLER_DIR: current, ECHOFLOW_TRANSCRIPT_ENTRYPOINT: entry,
+    })
+    expect(result).toMatchObject({ code: 0, err: '' })
+    expect(result.out).toBe(entry === 'sdk-cli' ? old : dedicated)
+  }
+}, 50000)
 
 test('a trusted override in a desktop process keeps precedence when it is a custom path', async () => {
   const cwd = await project('custom')

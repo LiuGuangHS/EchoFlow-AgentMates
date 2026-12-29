@@ -15,6 +15,8 @@ export type DesktopConfigImport =
   | { config: ShareableConfig; apiKey?: string }
   | { invalid: true }
 
+export type DesktopConfigImportDelivery = DesktopConfigImport & { receipt: number }
+
 export type DesktopHostKind = 'browser' | 'electron'
 
 export type DesktopHostCapability =
@@ -115,6 +117,7 @@ export type DesktopUpdateFeedAttempt = {
 
 export type DesktopUpdate = {
   version: string
+  selectionId?: string
   body?: string | null
   feedUrl?: string | null
   feedAttempts?: DesktopUpdateFeedAttempt[]
@@ -512,7 +515,8 @@ export type DesktopHost = {
   remoteHosts?: import('./remoteHosts').RemoteHostsBridge
   configImport: {
     take(): Promise<DesktopConfigImport | null>
-    ack(): Promise<void>
+    takeWithReceipt?(): Promise<DesktopConfigImportDelivery | null>
+    ack(receipt?: number): Promise<void>
     onPending(handler: () => void): Promise<DesktopHostUnlisten>
   }
   publicAccess: {
@@ -633,9 +637,10 @@ export type DesktopHost = {
   }
   updates: {
     check(options?: DesktopUpdateCheckOptions): Promise<DesktopUpdate | null>
-    prepareInstall(): Promise<void>
-    cancelInstall(): Promise<void>
-    relaunch(): Promise<void>
+    prepareInstall(selectionId?: string): Promise<void>
+    // False means the native installer already owns this request.
+    cancelInstall(selectionId?: string): Promise<void | false>
+    relaunch(selectionId?: string): Promise<void>
   }
   notifications: {
     setBadgeCount?(count: number): Promise<void>

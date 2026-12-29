@@ -32,7 +32,7 @@ import {
   setHasUnknownModelCost,
 } from './bootstrap/state.js'
 import type { ModelUsage } from './entrypoints/agentSdkTypes.js'
-import { cacheCreationTokens } from './services/api/emptyUsage.js'
+import { cacheCreationTokens, usageCount } from './services/api/emptyUsage.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -40,6 +40,7 @@ import {
 import { getAdvisorUsage } from './utils/advisor.js'
 import {
   getCurrentProjectConfig,
+  type ProjectConfig,
   saveCurrentProjectConfig,
 } from './utils/config.js'
 import {
@@ -49,8 +50,11 @@ import {
 import { isFastModeEnabled } from './utils/fastMode.js'
 import { formatDuration, formatNumber } from './utils/format.js'
 import type { FpsMetrics } from './utils/fpsTracker.js'
-import { getCanonicalName } from './utils/model/model.js'
-import { calculateUSDCost } from './utils/modelCost.js'
+import {
+  calculateUSDCost,
+  getPricingModelName,
+  knownModelCosts,
+} from './utils/modelCost.js'
 export {
   getTotalCostUSD as getTotalCost,
   getTotalDuration,
@@ -109,6 +113,7 @@ export type SessionUsageSnapshot = {
 
 type StoredCostState = {
   totalCostUSD: number
+  hasUnknownModelCost: boolean
   totalAPIDuration: number
   totalAPIDurationWithoutRetries: number
   totalDecodeDuration: number
@@ -120,6 +125,59 @@ type StoredCostState = {
   totalLinesRemoved: number
   lastDuration: number | undefined
   modelUsage: { [modelName: string]: ModelUsage } | undefined
+}
+
+function hasUsage(usage: ModelUsage): boolean {
+  return usage.inputTokens > 0 || usage.outputTokens > 0 ||
+    usage.cacheReadInputTokens > 0 || usage.cacheCreationInputTokens > 0 ||
+    usage.webSearchRequests > 0
+}
+
+// Retain which old rows lack a usable estimate when new turns use the same
+// model. Budget totals remain numeric for the SDK even for unpriced rows.
+type CostAvailability = { costUnavailable?: true }
+type SessionModelUsage = ModelUsage & CostAvailability
+
+function canEstimate(shortName: string, usage: SessionModelUsage): boolean {
+  return !usage.costUnavailable && knownModelCosts(shortName) !== undefined &&
+    Number.isFinite(usage.costUSD) && usage.costUSD >= 0
+}
+
+function restoreModelUsage(config: ProjectConfig): Record<string, SessionModelUsage> {
+  const models: Record<string, SessionModelUsage> = Object.create(null)
+  for (const [model, usage] of Object.entries(config.lastModelUsage ?? {})) {
+    if (!usage || typeof usage !== 'object') continue
+    const validCost = Number.isFinite(usage.costUSD) && usage.costUSD >= 0
+    const unavailable = !validCost || ('costUnavailable' in usage && usage.costUnavailable === true)
+    models[model] = {
+      inputTokens: usageCount(usage.inputTokens),
+      outputTokens: usageCount(usage.outputTokens),
+      cacheReadInputTokens: usageCount(usage.cacheReadInputTokens),
+      cacheCreationInputTokens: usageCount(usage.cacheCreationInputTokens),
+      webSearchRequests: usageCount(usage.webSearchRequests),
+      costUSD: validCost ? usage.costUSD : 0,
+      ...(unavailable && { costUnavailable: true }),
+      contextWindow: getEffectiveModelContextWindow(model, getSdkBetas()),
+      maxOutputTokens: getModelMaxOutputTokens(model).default,
+    }
+  }
+
+  // Older sessions stored only the counters. Keep them separate from any
+  // model selected after resume, without inferring a price from that selection.
+  if (Object.keys(models).length === 0) {
+    const legacy = {
+      inputTokens: usageCount(config.lastTotalInputTokens),
+      outputTokens: usageCount(config.lastTotalOutputTokens),
+      cacheReadInputTokens: usageCount(config.lastTotalCacheReadInputTokens),
+      cacheCreationInputTokens: usageCount(config.lastTotalCacheCreationInputTokens),
+      webSearchRequests: usageCount(config.lastTotalWebSearchRequests),
+      costUSD: 0,
+      contextWindow: 0,
+      maxOutputTokens: 0,
+    }
+    if (hasUsage(legacy)) models.unknown = legacy
+  }
+  return models
 }
 
 /**
@@ -137,23 +195,22 @@ export function getStoredSessionCosts(
     return undefined
   }
 
-  // Build model usage with context windows
-  let modelUsage: { [modelName: string]: ModelUsage } | undefined
-  if (projectConfig.lastModelUsage) {
-    modelUsage = Object.fromEntries(
-      Object.entries(projectConfig.lastModelUsage).map(([model, usage]) => [
-        model,
-        {
-          ...usage,
-          contextWindow: getEffectiveModelContextWindow(model, getSdkBetas()),
-          maxOutputTokens: getModelMaxOutputTokens(model).default,
-        },
-      ]),
-    )
+  const modelUsage = restoreModelUsage(projectConfig)
+  const savedCost = projectConfig.lastCost ?? 0
+  const validCost = Number.isFinite(savedCost) && savedCost >= 0
+  const totalCostUSD = validCost ? savedCost : 0
+  let pricedTotal = 0
+  let unknown = !validCost
+  for (const [model, usage] of Object.entries(modelUsage)) {
+    if (!canEstimate(getPricingModelName(model), usage)) unknown = true
+    pricedTotal += usage.costUSD
   }
-
+  // A legacy balance can outlive its missing breakdown across multiple saves.
+  // Allow floating point roundoff when the same requests were grouped by model.
+  const incomplete = Math.abs(totalCostUSD - pricedTotal) > 1e-9 * Math.max(1, pricedTotal)
   return {
-    totalCostUSD: projectConfig.lastCost ?? 0,
+    totalCostUSD,
+    hasUnknownModelCost: unknown || incomplete,
     totalAPIDuration: projectConfig.lastAPIDuration ?? 0,
     totalAPIDurationWithoutRetries:
       projectConfig.lastAPIDurationWithoutRetries ?? 0,
@@ -212,12 +269,14 @@ export function saveCurrentSessionCosts(fpsMetrics?: FpsMetrics): void {
       Object.entries(getModelUsage()).map(([model, usage]) => [
         model,
         {
+          ...(current.lastSessionId === getSessionId() && current.lastModelUsage?.[model]),
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
           cacheReadInputTokens: usage.cacheReadInputTokens,
           cacheCreationInputTokens: usage.cacheCreationInputTokens,
           webSearchRequests: usage.webSearchRequests,
           costUSD: usage.costUSD,
+          costUnavailable: canEstimate(getPricingModelName(model), usage) ? undefined : true,
         },
       ]),
     ),
@@ -236,9 +295,9 @@ function formatModelUsage(): string {
   }
 
   // Accumulate usage by short name
-  const usageByShortName: { [shortName: string]: ModelUsage } = {}
+  const usageByShortName: Record<string, SessionModelUsage> = Object.create(null)
   for (const [model, usage] of Object.entries(modelUsageMap)) {
-    const shortName = getCanonicalName(model)
+    const shortName = getPricingModelName(model)
     if (!usageByShortName[shortName]) {
       usageByShortName[shortName] = {
         inputTokens: 0,
@@ -258,6 +317,7 @@ function formatModelUsage(): string {
     accumulated.cacheCreationInputTokens += usage.cacheCreationInputTokens
     accumulated.webSearchRequests += usage.webSearchRequests
     accumulated.costUSD += usage.costUSD
+    if (!canEstimate(shortName, usage)) accumulated.costUnavailable = true
   }
 
   let result = 'Usage by model:'
@@ -270,18 +330,18 @@ function formatModelUsage(): string {
       (usage.webSearchRequests > 0
         ? `, ${formatNumber(usage.webSearchRequests)} web search`
         : '') +
-      ` (${formatCost(usage.costUSD)})`
+      (canEstimate(shortName, usage)
+        ? ` (${formatCost(usage.costUSD)} estimated)`
+        : ' (price unavailable)')
     result += `\n` + `${shortName}:`.padStart(21) + usageString
   }
   return result
 }
 
 export function formatTotalCost(): string {
-  const costDisplay =
-    formatCost(getTotalCostUSD()) +
-    (hasUnknownModelCost()
-      ? ' (costs may be inaccurate due to usage of unknown models)'
-      : '')
+  const costDisplay = hasUnknownModelCost()
+    ? 'n/a (price unavailable)'
+    : formatCost(getTotalCostUSD()) + (Object.keys(getModelUsage()).length ? ' (estimated)' : '')
 
   const modelUsageDisplay = formatModelUsage()
 
@@ -297,7 +357,7 @@ ${modelUsageDisplay}`,
 export function getSessionUsageSnapshot(): SessionUsageSnapshot {
   return {
     totalCostUSD: getTotalCostUSD(),
-    costDisplay: formatCost(getTotalCostUSD()),
+    costDisplay: hasUnknownModelCost() ? 'n/a' : formatCost(getTotalCostUSD()),
     hasUnknownModelCost: hasUnknownModelCost(),
     totalAPIDuration: getTotalAPIDuration(),
     totalDecodeDuration: getTotalDecodeDuration(),
@@ -312,19 +372,22 @@ export function getSessionUsageSnapshot(): SessionUsageSnapshot {
     totalCacheReadInputTokens: getTotalCacheReadInputTokens(),
     totalCacheCreationInputTokens: getTotalCacheCreationInputTokens(),
     totalWebSearchRequests: getTotalWebSearchRequests(),
-    models: Object.entries(getModelUsage()).map(([model, usage]) => ({
-      model,
-      displayName: getCanonicalName(model),
-      inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      cacheReadInputTokens: usage.cacheReadInputTokens,
-      cacheCreationInputTokens: usage.cacheCreationInputTokens,
-      webSearchRequests: usage.webSearchRequests,
-      costUSD: usage.costUSD,
-      costDisplay: formatCost(usage.costUSD),
-      contextWindow: usage.contextWindow,
-      maxOutputTokens: usage.maxOutputTokens,
-    })),
+    models: Object.entries(getModelUsage()).map(([model, usage]) => {
+      const displayName = getPricingModelName(model)
+      return {
+        model,
+        displayName,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadInputTokens: usage.cacheReadInputTokens,
+        cacheCreationInputTokens: usage.cacheCreationInputTokens,
+        webSearchRequests: usage.webSearchRequests,
+        costUSD: usage.costUSD,
+        costDisplay: canEstimate(displayName, usage) ? formatCost(usage.costUSD) : 'n/a',
+        contextWindow: usage.contextWindow,
+        maxOutputTokens: usage.maxOutputTokens,
+      }
+    }),
   }
 }
 
@@ -366,6 +429,7 @@ export function addToTotalSessionCost(
   model: string,
 ): number {
   const modelUsage = addToTotalModelUsage(cost, usage, model)
+  if (!canEstimate(getPricingModelName(model), modelUsage)) setHasUnknownModelCost()
   addToTotalCostState(cost, modelUsage, model)
 
   const attrs =

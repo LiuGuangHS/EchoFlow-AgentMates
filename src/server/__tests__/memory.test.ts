@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { handleMemoryApi } from '../api/memory.js'
+import * as bundledCli from '../../utils/desktopBundledCli.js'
 import { sanitizePath } from '../../utils/path.js'
 import { getProjectRoot, setProjectRoot } from '../../bootstrap/state.js'
 import { getAutoMemPath } from '../../memdir/paths.js'
@@ -51,6 +52,42 @@ async function listProjects(cwd: string) {
 }
 
 describe('memory API', () => {
+  it('selects only the phone project that wrote the memory, including after a checkout replacement', async () => {
+    const original = getProjectRoot()
+    const appRoot = process.env.CLAUDE_APP_ROOT
+    const root = path.join(await fs.realpath(tmpDir), 'project')
+    const alpha = path.join(root, 'Alpha')
+    const beta = path.join(root, 'Beta')
+    const phone = spyOn(bundledCli, 'isMobileSidecar').mockReturnValue(true)
+    try {
+      process.env.CLAUDE_APP_ROOT = path.dirname(root)
+      await fs.mkdir(path.join(root, '.git'), { recursive: true })
+      for (const dir of [alpha, beta]) {
+        await fs.mkdir(dir)
+        setProjectRoot(dir)
+        const memory = getAutoMemPath()
+        await fs.mkdir(memory, { recursive: true })
+        await fs.writeFile(path.join(memory, 'MEMORY.md'), path.basename(dir), { flag: 'wx' })
+      }
+      for (const dir of [alpha, beta, alpha]) {
+        const current = (await listProjects(dir)).filter(project => project.isCurrent)
+        expect(current).toMatchObject([{ label: dir }])
+        const read = await request('GET', '/api/memory/file?projectId=' + current[0]!.id + '&path=MEMORY.md')
+        expect(await read.json()).toMatchObject({ file: { content: path.basename(dir) } })
+      }
+      await fs.rename(alpha, path.join(root, 'Retired'))
+      await fs.mkdir(alpha)
+      expect((await listProjects(alpha)).filter(project => project.isCurrent)).toEqual([])
+      expect((await listProjects(beta)).filter(project => project.isCurrent)).toMatchObject([{ label: beta }])
+    } finally {
+      phone.mockRestore()
+      if (appRoot === undefined) delete process.env.CLAUDE_APP_ROOT
+      else process.env.CLAUDE_APP_ROOT = appRoot
+      getAutoMemPath.cache.clear?.()
+      setProjectRoot(original)
+    }
+  })
+
   it.each([
     ['demo-a', 'demo_a'],
     ['甲方', '乙方'],

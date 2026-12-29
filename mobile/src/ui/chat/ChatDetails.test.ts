@@ -287,6 +287,44 @@ test('context detail uses matching successful trajectory requests when an older 
   `)
 })
 
+test('workflow details show the slot, skip, interruption and actual failure independently', () => {
+  phoneScreen(`
+    mock.module('expo-clipboard', () => ({}))
+    const { WorkflowSheet } = require('./src/ui/chat/ChatDetails')
+    const { workflowEvent } = require('./src/core/chatWorkflows')
+    const sheet = screen(WorkflowSheet)
+    const task = { taskId: 'task', workflowRunId: 'wf_1', workflowName: '检查' }
+    const agent = { type: 'workflow_agent', state: 'start', queuedAt: 10 }
+    const progress = [
+      { ...agent, index: 1, label: '格式' },
+      { ...agent, index: 2, label: '清单', state: 'progress', startedAt: 20 },
+      { ...agent, index: 3, label: '跳读', state: 'error', skipped: true, error: 'skipped by user' },
+      { ...agent, index: 4, label: '编译', state: 'error', error: 'compile error' },
+      { ...agent, index: 5, label: '上次', state: 'done', cached: true },
+    ]
+    const live = workflowEvent([], 'task_progress', { ...task, workflowProgress: progress })
+    const render = runs => {
+      const node = sheet.render({ sessionId: 's', runs, backgroundKey: '', syncEpoch: 1 })
+      const item = node.props.children.flat().find(child => child?.props?.run)
+      const card = screen(item.type)
+      const output = card.render(item.props)
+      card.dispose()
+      return output
+    }
+    const waiting = JSON.stringify(render(live))
+    assert.match(waiting, /格式 · 排队中/)
+    assert.match(waiting, /清单 · 运行中/)
+    const stopped = render(workflowEvent(live, 'task_notification', { ...task, status: 'stopped', summary: '整轮停止' }))
+    const output = JSON.stringify(stopped)
+    for (const label of ['格式 · 未启动', '清单 · 已中断', '跳读 · 已跳过', '编译 · 失败', 'compile error', '上次 · 已缓存']) {
+      assert.ok(output.includes(label), label)
+    }
+    assert.doesNotMatch(output, /skipped by user|查看成员记录/)
+    assert.equal(find(stopped, 'Callout').props.tone, 'info')
+    sheet.dispose()
+  `)
+})
+
 test('the chat hooks ignore late results across hosts, recover after refresh and dispose in-flight reads', () => {
   const script = `
     import { mock } from 'bun:test'

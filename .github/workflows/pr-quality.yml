@@ -533,6 +533,12 @@ jobs:
       # dependency preparation, before the offline directory-packaging check.
       - name: Prepare Electron distribution
         run: node desktop/node_modules/electron/install.js
+      # The regular Vitest shards already run these when desktop is selected.
+      # The macOS fixture uses /bin/bash, unavailable in Windows release jobs.
+      - name: Verify frozen dependencies in local packaging scripts
+        if: needs.scope-plan.outputs.desktop_checks != 'true'
+        working-directory: desktop
+        run: bun run test -- --run scripts/build-macos-arm64.test.ts scripts/build-windows-x64.test.ts
       - name: Run desktop native checks
         run: bun run check:native
 

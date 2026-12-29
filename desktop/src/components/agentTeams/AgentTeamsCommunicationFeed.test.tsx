@@ -575,6 +575,32 @@ describe('AgentTeamsCommunicationFeed', () => {
       expect(list().scrollTop).toBe(0)
     })
 
+    it('releases the feed bookmark when its row disappears and only exposes the active keyboard scroller', () => {
+      const rows = longHistory(20)
+      const feed = (messages: TeamWorkbenchMessage[], active = true) => (
+        <AgentTeamsCommunicationFeed snapshot={snapshot(messages)} active={active} />
+      )
+      const view = render(feed(rows))
+      const scroller = screen.getByTestId('agent-teams-message-m-5').closest<HTMLElement>('.overflow-y-auto')!
+      const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+      Object.defineProperty(document, 'elementFromPoint', {
+        configurable: true, value: () => screen.getByTestId('agent-teams-message-m-5'),
+      })
+      onTestFinished(() => {
+        if (hit) Object.defineProperty(document, 'elementFromPoint', hit)
+        else Reflect.deleteProperty(document, 'elementFromPoint')
+      })
+      scroller.focus()
+      expect(document.activeElement).toBe(scroller)
+      scroller.scrollTop = 420
+      fireEvent.scroll(scroller)
+      view.rerender(feed(rows, false))
+      expect(scroller.tabIndex).toBe(-1)
+      view.rerender(feed(rows.slice(6)))
+      expect(scroller.scrollTop).toBe(0)
+      expect(scroller.tabIndex).toBe(0)
+    })
+
     it('leaves mounted rows alone when re-rendered with the same snapshot', () => {
       const history = snapshot(longHistory(553))
       const onFocusTask = vi.fn()

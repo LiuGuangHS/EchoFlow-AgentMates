@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, mkdir, rm, appendFile, readFile, readdir, rename, symlink, unlink } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, mkdir, rm, appendFile, readFile, readdir, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../../scripts/pr/test-environment.js'
 
@@ -179,6 +180,13 @@ test('temporary side chat forks a fixed boundary, supports independent multi-tur
     const siblingClient = await connect(sibling.sessionId)
     siblingClient.socket.send(JSON.stringify({ type: 'user_message', content: 'MOCK_SIDE_CONTEXT sibling' }))
     await eventually(() => siblingClient.events.some(event => event.type === 'message_complete'), 'sibling running')
+    const delayed = await api(endpoint, {})
+    await sessionService.appendSessionMetadata(parent.sessionId, { workDir, permissionMode: 'plan' })
+    const stale = await connect(delayed.sessionId)
+    stale.socket.send(JSON.stringify({ type: 'user_message', content: 'MOCK_SIDE_CONTEXT stale permissions' }))
+    await eventually(() => stale.events.some(event => event.type === 'error'), 'parent permission change rejected')
+    expect(conversationService.hasSession(delayed.sessionId)).toBe(false)
+    expect(stale.events.some(event => event.type === 'message_complete')).toBe(false)
     await api(`/api/sessions/${parent.sessionId}`, undefined, 'DELETE')
     expect(conversationService.hasSession(sibling.sessionId)).toBe(false)
     await expect(conversationService.startSession(unopened.sessionId, workDir, 'ws://127.0.0.1:1/sdk/no')).rejects.toThrow('expired')
@@ -191,4 +199,141 @@ test('temporary side chat forks a fixed boundary, supports independent multi-tur
     Object.assign(process.env, original)
     await rm(home, { recursive: true, force: true })
   }
+}, 30_000)
+
+async function delayedParent(workDir: string) {
+  const { sessionService } = await import('../../services/sessionService.js')
+  const { handleSideChatsRoute } = await import('../../api/sideChats.js')
+  const registry = await import('../../services/sideChatRegistry.js')
+  const { emitSessionTurnEvent } = await import('../../services/sessionTurnEvents.js')
+  const { sessionId } = await sessionService.createSession(workDir)
+  const { filePath } = (await sessionService.getSessionLaunchInfo(sessionId))!
+  const url = `http://127.0.0.1/api/sessions/${sessionId}/side-chats`
+  function post(sideChatId: string, signal?: AbortSignal) {
+    return handleSideChatsRoute(new Request(url, { method: 'POST', body: JSON.stringify({ sideChatId }), signal }), sessionId)
+  }
+  async function open(sideChatId = crypto.randomUUID()) {
+    const response = await post(sideChatId)
+    expect(response.status).toBe(200)
+    const child = await response.json() as { sessionId: string }
+    return registry.getSideChat(child.sessionId)!
+  }
+  let tick = Date.now()
+  function row(type: string, parentUuid: string | null) {
+    return { type, parentUuid, uuid: crypto.randomUUID(), sessionId, cwd: workDir, isSidechain: false, timestamp: new Date(tick++).toISOString() }
+  }
+  function turn(role: 'user' | 'assistant', parentUuid: string | null, text: string) {
+    const item = row(role, parentUuid)
+    const message = role === 'user' ? { role, content: text } : {
+      role, id: 'msg_' + item.uuid, content: [{ type: 'text', text }], stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }
+    return { ...item, message }
+  }
+  const append = (...rows: object[]) => appendFile(filePath, rows.map(item => JSON.stringify(item) + '\n').join(''))
+  const first = turn('user', null, 'original question')
+  const reply = turn('assistant', first.uuid, 'original answer')
+  const kept = turn('user', reply.uuid, 'kept question')
+  const tail = turn('assistant', kept.uuid, 'kept answer')
+  await append(first, reply, kept, tail)
+  async function compact(preserve: boolean) {
+    const boundary = { ...row('system', null), subtype: 'compact_boundary' }
+    const summary = { ...turn('user', boundary.uuid, 'later summary'), isCompactSummary: true }
+    const preservedSegment = preserve ? { headUuid: kept.uuid, tailUuid: tail.uuid, anchorUuid: summary.uuid } : undefined
+    await append({ ...boundary, compactMetadata: { trigger: 'auto', preservedSegment } }, summary)
+    return [boundary.uuid, summary.uuid, kept.uuid, tail.uuid]
+  }
+  return { ...registry, sessionId, filePath, open, post, compact, emitSessionTurnEvent, original: [first.uuid, reply.uuid, kept.uuid, tail.uuid] }
+}
+
+async function withDelayedParent(run: (parent: Awaited<ReturnType<typeof delayedParent>>) => Promise<void>) {
+  const home = await mkdtemp(join(tmpdir(), 'delayed-side-chat-'))
+  const original = { ...process.env }
+  try {
+    const env = createSandboxedTestEnvironment(home, {
+      CLAUDE_CODE_SIMPLE: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+    })
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, env)
+    const parent = await delayedParent(home)
+    try {
+      await run(parent)
+    } finally {
+      for (const id of parent.closeSideChatsForParent(parent.sessionId)) await parent.closeSideChat(parent.getSideChat(id)!)
+    }
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, original)
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+test('delayed CLI side chats resume the chain at open, including an already compacted prefix with the same leaf', async () => {
+  await withDelayedParent(async parent => {
+    const { loadConversationForResume } = await import('../../../utils/conversationRecovery.js')
+    const id = crypto.randomUUID()
+    const early = await parent.open(id)
+    const preserved = await parent.compact(true)
+    const later = await parent.open()
+    expect(later.resumeAt).toBe(early.resumeAt)
+    expect(await parent.open(id)).toBe(early)
+    const cancelled = new AbortController()
+    cancelled.abort()
+    expect((await parent.post(id, cancelled.signal)).status).toBe(499)
+    expect(early.closed).toBe(false)
+    await parent.compact(false)
+    const source = await readFile(parent.filePath)
+    for (const [entry, expected] of [[early, parent.original], [later, preserved]] as const) {
+      await Promise.all([parent.verifySideChatRoots(entry), parent.verifySideChatRoots(entry)])
+      const input = entry.resumePath
+      // The mock CLI slices raw rows. The real CLI rebuilds the live chain before applying resumeAt.
+      const resumed = await loadConversationForResume(entry.cliSessionId, input, { resumeSessionAt: entry.resumeAt })
+      expect(resumed?.messages.map(message => message.uuid)).toEqual(expected)
+      expect(input).not.toBe(parent.filePath)
+      if (process.platform !== 'win32') {
+        expect((await stat(dirname(input))).mode & 0o777).toBe(0o700)
+        expect((await stat(input)).mode & 0o777).toBe(0o600)
+      }
+      entry.started = true
+      parent.emitSessionTurnEvent({ sessionId: entry.sessionId, type: 'input-committed' })
+      expect(existsSync(input)).toBe(true)
+      parent.emitSessionTurnEvent({ sessionId: entry.sessionId, type: 'output', message: { type: 'system', subtype: 'init' } })
+      await eventually(() => !existsSync(dirname(input)), 'release consumed resume input')
+    }
+    expect(await readFile(parent.filePath)).toEqual(source)
+    await unlink(parent.filePath)
+    await parent.verifySideChatRoots(early)
+  })
+}, 30_000)
+
+test('delayed CLI side chats reject an in-place rewrite and a replacement with equal bytes', async () => {
+  await withDelayedParent(async parent => {
+    const rewritten = await parent.open()
+    const source = await readFile(parent.filePath, 'utf8')
+    await writeFile(parent.filePath, source.replace('original question', 'a different and longer question'))
+    await expect(parent.verifySideChatRoots(rewritten)).rejects.toMatchObject({ statusCode: 409 })
+    const replaced = await parent.open()
+    await rename(parent.filePath, parent.filePath + '.old')
+    await writeFile(parent.filePath, await readFile(parent.filePath + '.old'))
+    await expect(parent.verifySideChatRoots(replaced)).rejects.toMatchObject({ statusCode: 409 })
+  })
+}, 30_000)
+
+test('pending CLI side chat inputs are released on startup failure, stop and parent or child closure', async () => {
+  await withDelayedParent(async parent => {
+    for (const reason of ['failure', 'stop', 'child', 'parent']) {
+      const entry = await parent.open()
+      await parent.verifySideChatRoots(entry)
+      const input = entry.resumePath
+      expect(input).not.toBe(parent.filePath)
+      expect(existsSync(input)).toBe(true)
+      const sessionId = entry.sessionId
+      if (reason === 'failure') parent.emitSessionTurnEvent({ sessionId, type: 'output', message: { type: 'result', is_error: true } })
+      if (reason === 'stop') parent.emitSessionTurnEvent({ sessionId, type: 'stopped' })
+      if (reason === 'child') await parent.closeSideChat(entry)
+      if (reason === 'parent') expect(parent.closeSideChatsForParent(parent.sessionId)).toContain(sessionId)
+      await eventually(() => !existsSync(dirname(input)), 'release input on ' + reason)
+      expect(existsSync(parent.filePath)).toBe(true)
+    }
+  })
 }, 30_000)

@@ -25,8 +25,7 @@ function cleanupCommand(command: string, args: string[], env: Record<string, str
 function sandboxImageDevices(sandboxHome: string, env: Record<string, string>) {
   const plist = cleanupCommand('/usr/bin/hdiutil', ['info', '-plist'], env)
   // hdiutil includes data/date values which plutil cannot convert to JSON.
-  // plistlib seeks when detecting the format. macOS supplies a non-seekable
-  // pipe, so parse the bounded hdiutil output from bytes.
+  // Python's isolated stdlib parser extracts only the mounted-device metadata.
   const parser = [
     'import json, plistlib, sys',
     'images = plistlib.loads(sys.stdin.buffer.read())["images"]',
@@ -118,7 +117,7 @@ export async function runSwiftChecks(options: {
         const devices = sandboxImageDevices(sandboxHome, env)
         if (devices.length === 0) throw new Error('no owned disk image found; retaining sandbox')
         for (const [index, device] of devices.entries()) {
-          // Device numbers can be reused as soon as an image is detached.
+          // macOS may reuse a device number immediately after a detach.
           if (index > 0) {
             assertOwnedSandbox()
             if (!sandboxImageDevices(sandboxHome, env).includes(device)) {

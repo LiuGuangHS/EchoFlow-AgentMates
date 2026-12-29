@@ -329,6 +329,11 @@ function reconstructedToRun(
 ): WorkflowRun {
   const phases = new Map<number, string | undefined>()
   const progress: WorkflowProgressEvent[] = run.progress?.length ? [...run.progress] : []
+  const memberIds = new Map<number, string | null>()
+  for (const agent of run.agents) {
+    const previous = memberIds.get(agent.agentIndex)
+    memberIds.set(agent.agentIndex, previous === undefined || previous === agent.agentId ? agent.agentId : null)
+  }
 
   if (progress.length === 0) {
     for (const agent of run.agents) {
@@ -355,7 +360,8 @@ function reconstructedToRun(
         phaseIndex: agent.phaseIndex,
         ...(agent.phaseTitle ? { phaseTitle: agent.phaseTitle } : {}),
         agentId: agent.agentId,
-        ...(agent.error ? { error: agent.error } : {}),
+        // Legacy sidecars copied the workflow summary to every unfinished row.
+        ...(agent.error && agent.error !== run.error ? { error: agent.error } : {}),
         ...(agent.skipped ? { skipped: true } : {}),
       })
     }
@@ -381,7 +387,7 @@ function reconstructedToRun(
     agentCount,
     totalTokens: 0,
     toolCalls: 0,
-    progress: mergeProgress([], progress, run.status),
+    progress: mergeProgress([], progress, run.status, memberIds),
     ...(run.result ? { result: run.result } : {}),
     ...(run.error ? { error: run.error } : {}),
   }
@@ -455,14 +461,20 @@ function upsertReconstructedRun(
     const learnedStart = exact.estimatedStart && run.taskId !== run.runId && launchTime(run.startedAt)
     const live = learnedStart ? { ...exact, startedAt: run.startedAt, estimatedStart: false } : exact
     if (exact.status !== 'running' || run.status === 'running') {
-      if (live === exact) return unchanged
-      rememberAttempts(live, [[key, exact]])
-      next[key] = live
+      // A notification can precede the exact output on disk. Only fill gaps
+      // for this same terminal attempt, never revive it or replay a task.
+      const progress = live.status !== 'running' && hasAuthoritativeProgress(run)
+        ? mergeProgress(live.progress, reconstructed.progress, live.status)
+        : live.progress
+      if (live === exact && progress === exact.progress) return unchanged
+      const updated = { ...live, progress }
+      rememberAttempts(updated, [[key, exact]])
+      next[key] = updated
       return { changed: true, replacedTaskIds: [] }
     }
-    const progress = hasAuthoritativeProgress(run) || !exact.progress.length
+    const progress = !exact.progress.length
       ? reconstructed.progress
-      : mergeProgress(exact.progress, [], run.status)
+      : mergeProgress(exact.progress, hasAuthoritativeProgress(run) ? reconstructed.progress : [], run.status)
     const settled = {
       ...live,
       status: run.status,
@@ -545,8 +557,28 @@ function sameProgress(
 
 // ── Selectors ────────────────────────────────────────────────────────────────
 
-function visibleAttempt(run: TrackedRun) {
+export function visibleAttempt(run: TrackedRun) {
   return run.status !== 'running' || !run.activeTaskIds?.length || run.activeTaskIds.includes(run.taskId)
+}
+
+export type WorkflowMemberStatus = 'pending' | 'queued' | 'running' | 'completed' | 'failed'
+  | 'skipped' | 'interrupted' | 'notStarted'
+
+/** The run receipt also settles unfinished slots, without a member result. */
+export function workflowMemberStatus(agent: WorkflowAgentEvent, status: WorkflowRunStatus): WorkflowMemberStatus {
+  if (agent.blocked === true) return 'failed'
+  if (agent.state === 'done' && agent.skipped !== true) return 'completed'
+  const started = launchTime(agent.startedAt)
+  const queued = launchTime(agent.queuedAt) && !started
+  if (agent.state === 'error') {
+    const error = readString(agent.error)
+    if (agent.skipped === true && (error === 'skipped by user' || (!error && status !== 'stopped'))) return 'skipped'
+    if (error || (agent.skipped !== true && status !== 'failed')) return 'failed'
+  } else if (status === 'running' && agent.state !== 'done') {
+    if (agent.state === 'progress' || started) return 'running'
+    return queued ? 'queued' : 'pending'
+  }
+  return queued ? 'notStarted' : 'interrupted'
 }
 
 /** Check legacy root receipts against the same attempts used by the panel. */
@@ -807,14 +839,26 @@ function mergeProgress(
   before: WorkflowProgressEvent[],
   incoming: WorkflowProgressEvent[],
   status: WorkflowRunStatus,
+  memberIds?: Map<number, string | null>,
 ): WorkflowProgressEvent[] {
   if (!incoming.length && status === 'running') return before
   const rows = new Map<string, WorkflowProgressEvent>()
   for (const row of [...before, ...incoming]) {
     const key = row.type + ':' + row.index
     const previous = rows.get(key)
-    if (previous?.type === 'workflow_agent' && (previous.state === 'done' || previous.state === 'error') &&
-        row.type === 'workflow_agent' && (row.state === 'start' || row.state === 'progress')) continue
+    if (previous?.type === 'workflow_agent' && row.type === 'workflow_agent') {
+      if (previous.agentId && row.agentId && previous.agentId !== row.agentId) {
+        if (memberIds?.get(row.index) !== row.agentId) continue
+      } else if (previous.state === 'progress' && row.state === 'start') {
+        continue
+      } else if (previous.state === 'done' || previous.state === 'error') {
+        if (row.state === 'start' || row.state === 'progress') continue
+        const outcome = workflowMemberStatus(previous, status)
+        if (outcome !== 'interrupted' && outcome !== 'notStarted') continue
+        const incomingStatus = workflowMemberStatus(row, status)
+        if (incomingStatus === 'interrupted' || incomingStatus === 'notStarted') continue
+      }
+    }
     rows.set(key, row)
   }
   const next = [...rows.values()].slice(-MAX_PROGRESS_ROWS)

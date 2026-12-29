@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { Trash2 } from 'lucide-react'
 import { useSkillStore } from '../../stores/skillStore'
 import { useTranslation } from '../../i18n'
@@ -10,11 +10,17 @@ import { SkillDetailView, type SkillDetailMetaItem } from '../market/SkillDetail
 import type { PreviewFileContent } from '../market/FilePreview'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { CopyButton } from '@/components/ui/CopyButton'
 import { LoadingState } from '@/components/ui/LoadingState'
 
 export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
-  const { selectedSkill, selectedSkillReturnTab, selectedSkillContext, isDetailLoading, clearSelection, fetchSkills } = useSkillStore()
+  const {
+    selectedSkill, selectedSkillReturnTab, selectedSkillContext,
+    isDetailLoading, clearSelection, fetchSkills, fetchSkillDetail, error,
+  } = useSkillStore()
   const t = useTranslation()
+  const checkHintId = useId()
+  const [unverified, setUnverified] = useState<typeof selectedSkill>(null)
   const [target, setTarget] = useState<typeof selectedSkill>(null)
   const [removing, setRemoving] = useState<typeof selectedSkill>(null)
 
@@ -96,9 +102,12 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
     (marketMeta.source === 'skillhub' || marketMeta.source === 'clawhub')
   // The host-local instance binds both the directory and its files, and expires on restart.
   const confirmation = localUninstall ?? marketUninstallToken
-  const canUninstall = localMarketSkill && confirmation && (!localUninstall || localUninstall.dirName === skillMeta.name) &&
+  const canUninstall = localMarketSkill && unverified !== selectedSkill && confirmation &&
+    (!localUninstall || localUninstall.dirName === skillMeta.name) &&
     /^[a-f0-9]{64}$/.test(typeof confirmation === 'string' ? confirmation : confirmation.instanceId)
-  const hint = localMarketSkill && !canUninstall ? (
+  const needsCheck = localMarketSkill && !canUninstall
+  const hint = needsCheck ? (
+    error ? t('market.detail.loadError') : unverified === selectedSkill ? t('remoteHost.skillChanged') :
     <>
       <strong className="mr-2 font-medium text-[var(--color-text-primary)]">{t('market.uninstall.confirmTitle')}</strong>
       <span>{t('remoteHost.incompatible')}</span>
@@ -135,7 +144,11 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
       setTarget(null)
       let message = err instanceof Error ? err.message : String(err)
       if (err instanceof ApiError) {
-        if (err.status === 409) message = t('remoteHost.skillChanged')
+        if (err.status === 409) {
+          message = t('remoteHost.skillChanged')
+          const code = err.body && typeof err.body === 'object' && 'error' in err.body ? err.body.error : undefined
+          if (code === 'CONFLICT' || code === 'MARKET_NOT_MANAGED') setUnverified(selectedSkill)
+        }
         if (err.status === 404 || err.status === 405) message = t('remoteHost.incompatible')
       }
       useUIStore.getState().addToast({ type: 'error', message })
@@ -144,7 +157,24 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
     }
   }
 
-  const actions = canUninstall ? (
+  const actions = needsCheck ? (
+    <div className="flex min-w-0 flex-col gap-2 text-xs text-[var(--color-text-secondary)]">
+      <code className="select-text break-all">{selectedSkill.skillRoot}</code>
+      <CopyButton
+        text={selectedSkill.skillRoot}
+        label={t('openWith.copyPath')}
+        copiedLabel={t('common.copied')}
+        className="min-h-6 self-start underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+      />
+      <Button
+        variant="secondary"
+        aria-describedby={checkHintId}
+        onClick={() => void fetchSkillDetail(skillMeta.source, skillMeta.name, selectedSkillContext || undefined, selectedSkillReturnTab)}
+      >
+        {t('settings.runtime.discovery.refresh')}
+      </Button>
+    </div>
+  ) : canUninstall ? (
     <Button
       variant="danger-outline"
       size="base"
@@ -163,7 +193,11 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
         key={localUninstall?.instanceId ?? marketUninstallToken ?? selectedSkill.skillRoot}
         framed={!embedded}
         banner={hint ? (
-          <p className="mt-4 text-xs leading-5 text-[var(--color-text-tertiary)]">
+          <p
+            id={needsCheck ? checkHintId : undefined}
+            role={needsCheck && (error || unverified === selectedSkill) ? 'alert' : undefined}
+            className="mt-4 text-xs leading-5 text-[var(--color-text-tertiary)]"
+          >
             {hint}
           </p>
         ) : undefined}

@@ -15,11 +15,6 @@ import { BUNDLED_PROVIDER_PRESETS } from '../../config/providerPresets'
 import type { SavedProvider } from '../../types/provider'
 import { ProviderSettings } from './ProviderSettings'
 
-afterEach(() => {
-  // Refreshes copy the current actions into new Zustand snapshots, including spies.
-  useSettingsStore.setState(useSettingsStore.getInitialState(), true)
-})
-
 vi.mock('../../components/settings/EchoFlowAPIOfficialLogin', () => ({ EchoFlowAPIOfficialLogin: () => null }))
 vi.mock('../../components/settings/ClaudeOfficialLogin', () => ({ ClaudeOfficialLogin: () => null }))
 vi.mock('../../components/settings/ChatGPTOfficialLogin', () => ({ ChatGPTOfficialLogin: () => null }))
@@ -56,6 +51,10 @@ function mockActiveModels() {
     model: { id: 'fixture', name: 'fixture', description: '', context: '' },
   })
 }
+
+afterEach(() => {
+  useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+})
 
 describe('DeepSeek preset defaults', () => {
   const originalState = useProviderStore.getState()

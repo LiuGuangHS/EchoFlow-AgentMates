@@ -82,10 +82,14 @@ vi.mock('../api/agents', () => ({
 }))
 
 vi.mock('../stores/providerStore', () => ({
-  useProviderStore: Object.assign(() => providerStoreState, {
-    getState: () => providerStoreState,
-    subscribe: () => () => {},
-  }),
+  useProviderStore: Object.assign(
+    (selector?: (state: typeof providerStoreState) => unknown) =>
+      selector ? selector(providerStoreState) : providerStoreState,
+    {
+      getState: () => providerStoreState,
+      subscribe: () => () => {},
+    },
+  ),
 }))
 
 vi.mock('../api/providers', () => ({
@@ -246,6 +250,7 @@ describe('Settings > General tab', () => {
       proxyManagedSettingsWarning: false,
       uiZoom: 1,
       webSearch: { mode: 'auto', tavilyApiKey: '', braveApiKey: '' },
+      networkPending: false,
       network: {
         aiRequestTimeoutMs: 120_000,
         proxy: { mode: 'direct', url: '' },

@@ -22,6 +22,52 @@ export function checkSessionBinding(chatId: string, store: SessionStore, expecte
 
 export type SessionBinding = ReturnType<typeof captureSessionBinding>
 
+type SessionSource = Pick<SessionEntry, 'sessionId' | 'workDir'> & { updatedAt?: number }
+const socketBindings = new WeakMap<AbortSignal, SessionSource>()
+
+/** The bridge preserves the handler across automatic reconnects to the same session. */
+export function bindSessionHandler(
+  chatId: string,
+  bridge: Pick<WsBridge, 'onServerMessage'> & Partial<Pick<WsBridge, 'getSessionSignal' | 'getSessionId'>>,
+  source: SessionSource,
+  handler: (message: ServerMessage) => void | Promise<void>,
+) {
+  const record = () => {
+    // A chat can select a different session while the previous socket reconnects.
+    if (bridge.getSessionId && bridge.getSessionId(chatId) !== source.sessionId) return false
+    const owner = bridge.getSessionSignal?.(chatId)
+    if (owner && !socketBindings.has(owner)) socketBindings.set(owner, source)
+    return true
+  }
+  record()
+  bridge.onServerMessage(chatId, message => {
+    if (record()) return handler(message)
+  })
+}
+
+export function matchesSocketBinding(owner: AbortSignal | undefined, session: SessionEntry | null): boolean {
+  const source = owner && socketBindings.get(owner)
+  return !source || (session?.sessionId === source.sessionId && session.workDir === source.workDir &&
+    (source.updatedAt === undefined || session.updatedAt === source.updatedAt))
+}
+
+/** Publish against the pre-create snapshot, then pin the same record to the new socket. */
+export function connectCreatedSession(
+  chatId: string,
+  bridge: WsBridge,
+  store: SessionStore,
+  previous: SessionEntry | null,
+  { sessionId, workDir }: Pick<SessionEntry, 'sessionId' | 'workDir'>,
+  handler: (message: ServerMessage) => void | Promise<void>,
+): SessionBinding {
+  store.set(chatId, sessionId, workDir, previous)
+  const session = store.get(chatId)
+  if (session?.sessionId !== sessionId || session.workDir !== workDir) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
+  bridge.connectSession(chatId, sessionId)
+  bindSessionHandler(chatId, bridge, session, handler)
+  return captureSessionBinding(chatId, bridge, store, { session, owner: bridge.getSessionSignal(chatId) })
+}
+
 /** Keep the session and socket verified by recovery across the await back to the sender. */
 export function captureSessionBinding(
   chatId: string,
@@ -35,15 +81,31 @@ export function captureSessionBinding(
     if (bridge.getSessionSignal(chatId) !== owner) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
     checkSessionBinding(chatId, store, session)
   }
-  function assertReady(expectedId = session?.sessionId) {
+  function assertReady() {
     assertUnchanged()
     const connected = bridge.getSessionId(chatId)
-    if (!session || session.sessionId !== expectedId || owner?.aborted ||
-        (connected ? connected !== expectedId : !bridge.isSessionOpen(chatId, expectedId))) {
+    if (!session || owner?.aborted || !matchesSocketBinding(owner, session) ||
+        (connected ? connected !== session.sessionId : !bridge.isSessionOpen(chatId, session.sessionId))) {
       throw new SessionStoreError(BINDING_CHANGED_NOTICE)
     }
   }
   return { session, assertUnchanged, assertReady }
+}
+
+/** /stop and /clear must act on the same socket the command restored. */
+export function sessionCommandNotice(
+  chatId: string,
+  bridge: WsBridge,
+  store: SessionStore,
+  result: SessionRestoreResult,
+): string | undefined {
+  if (result.status !== 'restored') return sessionRestoreNotice(result)
+  try {
+    captureSessionBinding(chatId, bridge, store, result).assertReady()
+  } catch (error) {
+    if (error instanceof SessionStoreError) return error.message
+    throw error
+  }
 }
 
 type BridgeSessionOps = Pick<
@@ -105,11 +167,11 @@ async function restoreBinding({
 
   const connection = () => bridge.getSessionSignal?.(chatId) ?? bridge.getSessionId(chatId)
   const changed = { status: 'unavailable', notice: BINDING_CHANGED_NOTICE } as const
-  const restored = (): SessionRestoreResult => {
-    const owner = bridge.getSessionSignal?.(chatId)
-    return { status: 'restored', session: stored, owner }
-  }
+  const restored = (): SessionRestoreResult => ({
+    status: 'restored', session: stored, owner: bridge.getSessionSignal?.(chatId),
+  })
   const reuse = (): SessionRestoreResult => {
+    if (!matchesSocketBinding(bridge.getSessionSignal?.(chatId), stored)) return changed
     // The caller is about to use this socket; an idle sweep in between (an
     // attachment download, say) would close it under the send.
     bridge.markActive?.(chatId)
@@ -155,7 +217,7 @@ async function restoreBinding({
   try {
     bridge.connectSession(chatId, stored.sessionId)
     const owner = connection()
-    bridge.onServerMessage(chatId, onServerMessage)
+    bindSessionHandler(chatId, bridge, stored, onServerMessage)
     if (await bridge.waitForOpen(chatId)) {
       if (connection() !== owner) return changed
       if (!sameSessionBinding(sessionStore.get(chatId), stored)) {

@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type MouseEvent } from 'react'
+import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { SearchField } from '@/components/ui/SearchField'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '@/i18n'
@@ -7,8 +8,9 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import type { SettingsTab } from '@/stores/uiStore'
 import { settingsNavigation } from './settingsNavigation'
 
-export function SettingsSearch({ activeTab, onSelect, onLocate }: {
+export function SettingsSearch({ activeTab, phoneAutomation, onSelect, onLocate }: {
   activeTab?: SettingsTab
+  phoneAutomation?: PhoneAutomation
   onSelect: (tab: SettingsTab) => void
   onLocate?: (tab: SettingsTab, title: string) => void
 }) {
@@ -23,7 +25,7 @@ export function SettingsSearch({ activeTab, onSelect, onLocate }: {
   const terms = query.toLocaleLowerCase().trim().split(/\s+/)
   const workspace = getPhoneWorkspace()
   const autoQuestionEnabled = useSettingsStore(state => state.autoQuestion.enabled)
-  const results = open ? settingsNavigation(workspace).flatMap(group => {
+  const results = open ? settingsNavigation(workspace, phoneAutomation).flatMap(group => {
     const heading = t(group.label)
     return group.entries.flatMap(({ tab, label, controls = [], desktopControls = [] }) => {
       const title = t(label)

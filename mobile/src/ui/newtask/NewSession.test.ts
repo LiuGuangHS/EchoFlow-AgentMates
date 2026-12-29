@@ -35,7 +35,11 @@ const fixture = `
   })
   let client = connection()
   mock.module('./src/state/AppContext', () => ({
-    useConnection: () => ({ host, client }), useApp: () => ({ ready: true, registry: {}, drafts, phoneProject: host.id === '@phone' ? '/private/project' : undefined }),
+    useConnection: () => ({ host, client }),
+    useApp: () => ({
+      ready: true, registry: {}, drafts,
+      phoneProject: host.id === '@phone' && !route.starting ? '/private/project' : undefined,
+    }),
   }))
   mock.module('react-native', () => ({
     BackHandler: AppState,
@@ -519,6 +523,273 @@ test('removal clears all projects on one device and its late edits and receipt c
   `)
 })
 
+const materialDraft = `
+  const refs = [{ kind: 'session', id: 'source', hostId: host.id, displayName: '原会话' }]
+  const fill = item => {
+    item.onDraft('A')
+    item.onAttachments([file])
+    item.onReferences(refs)
+    item.onTeam(true)
+  }
+  function check(draft, attachments = [], references = [], team = false) {
+    const item = box()
+    assert.deepEqual([item.draft, item.attachments, item.references, item.team], [draft, attachments, references, team])
+  }
+`
+
+test('paired project changes restore the whole draft and hand off only the selected directory', () => {
+  phoneScreen(mounted + materialDraft + `
+    fill(box())
+    const old = box()
+    where().onPath('/project/')
+    check('A', [file], refs, true)
+    where().onPath('/Project')
+    check('')
+    old.onAttachments([file])
+    old.onDraft('late')
+    old.onSend()
+    check('')
+    assert.equal(reads.length, 0)
+    box().onDraft('B')
+    where().onPath('/project')
+    check('A', [file], refs, true)
+    old.onSend()
+    assert.equal(reads.length, 0)
+    reopen('/Project')
+    check('B')
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates[0].input.workDir, '/Project')
+    creates[0].resolve({ sessionId: 'created' })
+    await tick()
+    const pending = peekPendingTask('h', 'created')
+    assert.equal(pending.content, 'B')
+    assert.deepEqual(pending.attachments, [])
+    assert.equal(pending.references, undefined)
+    reopen('/Project')
+    check('')
+    where().onPath('/project')
+    check('A', [file], refs, true)
+    page.dispose()
+  `)
+})
+
+test('Windows directory aliases recover one draft but submit the path selected by the user', () => {
+  phoneScreen("route.dir = 'C:/Work/App'\n" + setup + `
+    const alias = 'c:\\\\work\\\\APP\\\\'
+    where().onPath(alias)
+    assert.equal(box().draft, 'start')
+    where().onPath('C:/Work/Other')
+    assert.equal(box().draft, '')
+    where().onPath(alias)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates[0].input.workDir, alias)
+    creates[0].reject(new ApiError('rejected', 400))
+    await tick()
+    reopen('C:/Work/App')
+    assert.equal(box().draft, 'start')
+    page.dispose()
+  `)
+})
+
+test('a suggestion loads its own draft but cannot move an unassigned old draft or a new attachment', () => {
+  phoneScreen(mounted + materialDraft + `
+    fill(box())
+    route.projects = [{ realPath: '/project', projectName: 'A' }]
+    reopen('')
+    check('')
+    await tick()
+    check('A', [file], refs, true)
+    assert.equal(box().workDir, '/project')
+    drafts.set('h:new', '旧稿')
+    reopen('')
+    check('旧稿')
+    await tick()
+    assert.equal(box().workDir, undefined)
+    box().onDraft('')
+    reopen('')
+    box().onAttachments([file])
+    await tick()
+    assert.equal(box().workDir, undefined)
+    check('', [file])
+    where().onPath('/project')
+    check('A', [file], refs, true)
+    where().onPath('')
+    check('', [file])
+    page.dispose()
+  `)
+})
+
+test('explicit phone projects never adopt another first draft, while editing its name keeps the message', () => {
+  phoneScreen("route.host = '@phone'; route.dir = '/private/project/甲'\n" + mounted + materialDraft + `
+    fill(box())
+    reopen('/private/project/乙')
+    check('')
+    assert.equal(box().workDir, '/private/project/乙')
+    box().onDraft('B')
+    reopen('/private/project/甲')
+    check('A', [file], refs, true)
+    assert.equal(box().workDir, '/private/project/甲')
+    reopen('/private/project/乙')
+    check('B')
+    view('FieldRow').onChangeText('新项目')
+    check('B')
+    reopen('')
+    check('B')
+    assert.equal(box().workDir, '/private/project/新项目')
+    page.dispose()
+  `)
+})
+
+test('an invalid phone project name survives opening another project without blocking it', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    view('FieldRow').onChangeText('未完成/项目')
+    reopen('/private/project/笔记')
+    assert.equal(box().draft, '')
+    assert.equal(box().workDir, '/private/project/笔记')
+    box().onDraft('新稿')
+    box().onSend()
+    await tick()
+    creates[0].resolve({ sessionId: 'notes' })
+    await tick()
+    reopen('')
+    assert.equal(box().draft, 'start')
+    assert.equal(view('FieldRow').value, '未完成/项目')
+    assert.equal(box().disabled, true)
+    page.dispose()
+  `)
+})
+
+test('renaming a phone target cannot overwrite a different draft started from that project', () => {
+  phoneScreen("route.host = '@phone'; route.dir = '/private/project/甲'\n" + setup + `
+    reopen('/private/project/乙')
+    box().onDraft('B')
+    view('FieldRow').onChangeText('甲')
+    assert.equal(box().draft, 'B')
+    reopen('/private/project/丙')
+    assert.equal(box().draft, '')
+    reopen('/private/project/甲')
+    assert.equal(box().draft, 'start')
+    reopen('/private/project/乙')
+    assert.equal(box().draft, 'B')
+    page.dispose()
+  `)
+})
+
+test('switching the draft drops the previous project’s explicit permission and rejects a stale mode callback', () => {
+  phoneScreen("route.mode = 'acceptEdits'\n" + setup + `
+    const initial = view(RunSheet)
+    initial.onMode('bypassPermissions')
+    assert.equal(view(RunSheet).mode, 'bypassPermissions')
+    where().onPath('/project/')
+    assert.equal(view(RunSheet).mode, 'bypassPermissions')
+    where().onPath('/other')
+    assert.equal(view(RunSheet).mode, 'acceptEdits')
+    initial.onMode('auto')
+    box().onDraft('B')
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.deepEqual(creates[0].input, { workDir: '/other', permissionMode: 'acceptEdits' })
+    creates[0].reject(new ApiError('rejected', 400))
+    await tick()
+    where().onPath('/project')
+    assert.equal(view(RunSheet).mode, 'acceptEdits')
+    page.dispose()
+  `)
+})
+
+test('a cold native launch waits for the phone root before applying an explicit project', () => {
+  phoneScreen("route.host = '@phone'; route.dir = '/private/project/笔记'; route.starting = true\n" + mounted + `
+    assert.equal(box().disabled, true)
+    route.starting = false
+    page.render()
+    assert.equal(box().workDir, '/private/project/笔记')
+    reopen('')
+    assert.equal(box().workDir, '/private/project/笔记')
+    page.dispose()
+  `)
+})
+
+test('removing the paired device invalidates every project and all earlier callbacks', () => {
+  phoneScreen(mounted + materialDraft + `
+    const { clearHostComposers } = require('./src/ui/chat/queue')
+    fill(box())
+    where().onPath('/other')
+    fill(box())
+    const late = box()
+    late.onSend()
+    reads[0].resolve(repo)
+    await tick()
+    drafts.set('other:new:/project', '另一台电脑')
+    await drafts.removeHost(host.id)
+    clearHostComposers(host.id)
+    late.onDraft('late')
+    late.onAttachments([file])
+    creates[0].resolve({ sessionId: 'removed' })
+    await tick()
+    assert.deepEqual(navigation, [])
+    assert.equal(peekPendingTask(host.id, 'removed'), undefined)
+    assert.equal(drafts.get('other:new:/project'), '另一台电脑')
+    reopen('/other')
+    check('')
+    where().onPath('/project')
+    check('')
+    page.dispose()
+  `)
+})
+
+test('changing the paired project invalidates both preflight and a delayed creation receipt', () => {
+  phoneScreen(setup + `
+    box().onSend()
+    where().onPath('/second')
+    box()
+    assert.ok(reads[0].signal.aborted)
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 0)
+    box().onDraft('B')
+    box().onSend()
+    reads[1].resolve(repo)
+    await tick()
+    where().onPath('/project')
+    assert.equal(box().draft, 'start')
+    creates[0].resolve({ sessionId: 'stale' })
+    await tick()
+    assert.equal(peekPendingTask('h', 'stale'), undefined)
+    assert.deepEqual(navigation, [])
+    assert.match(view('InlineError').text, /核对/)
+    reopen('/second')
+    assert.equal(box().draft, 'B')
+    page.dispose()
+  `)
+})
+
+test.each(['changed', 'undone'])('a late receipt cannot consume a same-text draft edited on another page (%s)', action => {
+  phoneScreen(setup + materialDraft + `
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    const old = page
+    page = open()
+    const edit = box()
+    edit.onAttachments([file])
+    const undo = ${action === 'undone'}
+    if (undo) edit.onAttachments([])
+    creates[0].resolve({ sessionId: 'stale' })
+    await tick()
+    assert.deepEqual(navigation, [])
+    assert.equal(peekPendingTask('h', 'stale'), undefined)
+    old.dispose()
+    reopen('/project')
+    check('start', undo ? [] : [file])
+    page.dispose()
+  `)
+})
+
 test('new task confirms a checkout once per tap sequence and hands the exact draft to the created session', () => {
   phoneScreen(setup + `
     where().onBranch('release')
@@ -541,6 +812,7 @@ test('new task confirms a checkout once per tap sequence and hands the exact dra
     assert.equal(peekPendingTask('h', 'fresh').content, 'start')
     assert.equal(peekPendingTask('h', 'fresh').references[0].id, 'source')
     assert.equal(drafts.get('h:new'), undefined)
+    assert.equal(drafts.get('h:new:/project'), undefined)
     reopen()
     assert.equal(box().draft, '')
     assert.deepEqual(box().references, [])

@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { ConversationService } from '../services/conversationService.js'
+import { sessionService } from '../services/sessionService.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
 const SDK_URL = 'ws://127.0.0.1:1/sdk/process-lifecycle?token=test-token'
@@ -349,6 +350,36 @@ describe('ConversationService process lifecycle', () => {
       expect(service.hasSession(sessionId)).toBe(phase === 'after replacement')
       expect(successor.signals).toEqual([])
     }, 10_000)
+
+    test('a cancelled plan restart retires its attached CLI even when metadata fails', async () => {
+      const service = track(new ConversationService({ platform: 'darwin' }))
+      const sessionId = crypto.randomUUID()
+      const spawned = stubSpawn()
+      const controller = new AbortController()
+      const writing = deferred()
+      const finish = deferred()
+      spyOn(sessionService, 'appendSessionMetadata').mockImplementation(async () => {
+        writing.resolve()
+        await finish.promise
+        throw new Error('metadata unavailable')
+      })
+      const startup = service.startSession(sessionId, tmpDir, SDK_URL, {
+        startupSignal: controller.signal, model: 'claude-sonnet-5',
+      })
+      try {
+        await waitUntil(() => service.hasSession(sessionId))
+        expect(service.attachSdkConnection(sessionId, { send: () => 1 })).toBe(true)
+        await writing.promise
+        controller.abort()
+        finish.resolve()
+        await expect(startup).rejects.toMatchObject({ name: 'AbortError' })
+        expect(service.hasSession(sessionId)).toBe(false)
+        expect(spawned[0]!.signals).toEqual(['default'])
+      } finally {
+        finish.resolve()
+        await startup.catch(() => {})
+      }
+    })
 
     test('a newer start retires the CLI another start registered meanwhile instead of orphaning it (F6)', async () => {
       const service = track(new ConversationService({ platform: 'darwin' }) as any)

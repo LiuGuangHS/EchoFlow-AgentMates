@@ -6,49 +6,32 @@ import { Checkbox } from '@/components/ui/Checkbox'
 import { Input } from '@/components/ui/Input'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
-import { NETWORK_TIMEOUT_MAX_SECONDS, useSettingsStore } from '@/stores/settingsStore'
-import { useUIStore } from '@/stores/uiStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import type { NetworkProxyMode } from '@/types/settings'
-import { isValidHttpProxyUrl, webSearchModeItems } from './shared'
-
-const NETWORK_TIMEOUT_MIN_SECONDS = 30
-const NETWORK_TIMEOUT_STEP_SECONDS = 30
+import { NetworkTimeoutField } from './NetworkTimeoutField'
+import { useNetworkDraft } from './useNetworkDraft'
+import { webSearchModeItems } from './shared'
 
 /**
  * The Network settings panel — outbound access for the desktop runtime.
  *
- * Moved verbatim out of `GeneralSettings.tsx`: the proxy mode, the AI request
- * timeout, the WebFetch preflight toggle and the WebSearch provider keys. It
- * was split out because the voice page links straight here to change the
- * proxy, and because a proxy mistake is worth isolating from the settings a
- * user edits once.
+ * Voice settings link here to change the proxy. General settings also
+ * exposes this network preference, with the same explicit save action.
  */
 export function NetworkSettings() {
   const t = useTranslation()
-  const addToast = useUIStore((s) => s.addToast)
   const {
     skipWebFetchPreflight,
     setSkipWebFetchPreflight,
     webSearch,
     setWebSearch,
-    network,
-    setNetwork,
   } = useSettingsStore()
   const [webSearchDraft, setWebSearchDraft] = useState(webSearch)
-  const [networkDraft, setNetworkDraft] = useState(network)
-  const [networkTimeoutInput, setNetworkTimeoutInput] = useState(String(Math.round(network.aiRequestTimeoutMs / 1000)))
-  const [networkSaveError, setNetworkSaveError] = useState<string | null>(null)
-  const [isSavingNetwork, setIsSavingNetwork] = useState(false)
+  const network = useNetworkDraft()
 
   useEffect(() => {
     setWebSearchDraft(webSearch)
   }, [webSearch])
-
-  useEffect(() => {
-    setNetworkDraft(network)
-    setNetworkTimeoutInput(String(Math.round(network.aiRequestTimeoutMs / 1000)))
-    setNetworkSaveError(null)
-  }, [network])
 
   const webSearchDirty = JSON.stringify(webSearchDraft) !== JSON.stringify(webSearch)
 
@@ -70,79 +53,6 @@ export function NetworkSettings() {
     },
   ]
 
-  const networkProxyUrl = networkDraft.proxy.url.trim()
-  const networkProxyError =
-    networkDraft.proxy.mode === 'manual' && !networkProxyUrl
-      ? t('settings.general.networkProxyUrlRequired')
-      : networkDraft.proxy.mode === 'manual' && !isValidHttpProxyUrl(networkProxyUrl, true)
-        ? t('settings.general.networkProxyUrlInvalid')
-        : null
-  const timeoutSeconds = Math.round(networkDraft.aiRequestTimeoutMs / 1000)
-  const parsedNetworkTimeoutSeconds = (() => {
-    const trimmed = networkTimeoutInput.trim()
-    if (!/^\d+$/.test(trimmed)) return null
-    const seconds = Number(trimmed)
-    if (!Number.isFinite(seconds) || seconds < NETWORK_TIMEOUT_MIN_SECONDS || seconds > NETWORK_TIMEOUT_MAX_SECONDS) return null
-    return seconds
-  })()
-  const networkTimeoutError =
-    networkTimeoutInput.trim().length === 0
-      ? t('settings.general.networkTimeoutRequired')
-      : parsedNetworkTimeoutSeconds === null
-        ? t('settings.general.networkTimeoutRange', {
-            min: String(NETWORK_TIMEOUT_MIN_SECONDS),
-            max: String(NETWORK_TIMEOUT_MAX_SECONDS),
-          })
-        : null
-  const networkDirty =
-    networkDraft.aiRequestTimeoutMs !== network.aiRequestTimeoutMs ||
-    networkDraft.proxy.mode !== network.proxy.mode ||
-    networkDraft.proxy.url.trim() !== network.proxy.url.trim()
-
-  const setNetworkTimeoutSeconds = (seconds: number) => {
-    const nextSeconds = Math.min(Math.max(Math.round(seconds), NETWORK_TIMEOUT_MIN_SECONDS), NETWORK_TIMEOUT_MAX_SECONDS)
-    setNetworkTimeoutInput(String(nextSeconds))
-    setNetworkDraft((current) => ({
-      ...current,
-      aiRequestTimeoutMs: nextSeconds * 1000,
-    }))
-    setNetworkSaveError(null)
-  }
-
-  const saveNetworkSettings = async () => {
-    if (networkProxyError) {
-      setNetworkSaveError(networkProxyError)
-      return
-    }
-    if (networkTimeoutError || parsedNetworkTimeoutSeconds === null) {
-      setNetworkSaveError(networkTimeoutError ?? t('settings.general.networkTimeoutRange', {
-        min: String(NETWORK_TIMEOUT_MIN_SECONDS),
-        max: String(NETWORK_TIMEOUT_MAX_SECONDS),
-      }))
-      return
-    }
-
-    setIsSavingNetwork(true)
-    setNetworkSaveError(null)
-    try {
-      await setNetwork({
-        aiRequestTimeoutMs: parsedNetworkTimeoutSeconds * 1000,
-        proxy: {
-          mode: networkDraft.proxy.mode,
-          url: networkDraft.proxy.mode === 'manual' ? networkProxyUrl : '',
-        },
-      })
-      addToast({
-        type: 'success',
-        message: t('settings.general.networkSaved'),
-      })
-    } catch (error) {
-      setNetworkSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setIsSavingNetwork(false)
-    }
-  }
-
   return (
     <div className="w-full min-w-0">
       <SettingsPageHeader title={t('settings.tab.network')} />
@@ -150,22 +60,17 @@ export function NetworkSettings() {
       <div>
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.networkTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.networkDescription')}</p>
-        <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="grid grid-cols-2 gap-2">
+        <Card radius="xl" surface="low" padding="none" className="@container px-4 py-4">
+          <div className="grid grid-cols-1 gap-2 @xs:grid-cols-2">
             {NETWORK_PROXY_MODES.map((mode) => (
               <button
                 key={mode.value}
                 type="button"
-                onClick={() => {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    proxy: { ...current.proxy, mode: mode.value },
-                  }))
-                  setNetworkSaveError(null)
-                }}
-                aria-pressed={networkDraft.proxy.mode === mode.value}
+                disabled={network.pending}
+                onClick={() => network.changeProxy({ mode: mode.value })}
+                aria-pressed={network.proxy.mode === mode.value}
                 className={`rounded-[var(--radius-lg)] border px-3 py-2 text-left transition-colors ${
-                  networkDraft.proxy.mode === mode.value
+                  network.proxy.mode === mode.value
                     ? 'border-[var(--color-brand)] bg-[var(--color-surface-selected)] text-[var(--color-text-primary)]'
                     : 'border-[var(--color-border)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]'
                 }`}
@@ -178,87 +83,22 @@ export function NetworkSettings() {
             ))}
           </div>
 
-          {networkDraft.proxy.mode === 'manual' && (
+          {network.proxy.mode === 'manual' && (
             <div className="mt-4">
               <Input
                 id="network-proxy-url"
                 label={t('settings.general.networkProxyUrl')}
                 hint={t('settings.general.networkProxyUrlHint')}
-                error={networkProxyError ?? undefined}
-                value={networkDraft.proxy.url}
+                error={network.proxyError}
+                value={network.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
-                onChange={(event) => {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    proxy: { ...current.proxy, url: event.target.value },
-                  }))
-                  setNetworkSaveError(null)
-                }}
+                onChange={event => network.changeProxy({ url: event.currentTarget.value })}
               />
             </div>
           )}
 
-          <div className="mt-4">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-              <label htmlFor="network-timeout-seconds" className="text-sm font-medium text-[var(--color-text-primary)]">
-                {t('settings.general.networkTimeout')}
-              </label>
-              <span className="rounded-[var(--radius-md)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-text-secondary)]">
-                {t('settings.general.networkTimeoutValue', { seconds: String(timeoutSeconds) })}
-              </span>
-            </div>
-            <Input
-              id="network-timeout-seconds"
-              hint={t('settings.general.networkTimeoutHint')}
-              error={networkTimeoutError ?? undefined}
-              type="number"
-              min={NETWORK_TIMEOUT_MIN_SECONDS}
-              max={NETWORK_TIMEOUT_MAX_SECONDS}
-              step={1}
-              inputMode="numeric"
-              value={networkTimeoutInput}
-              onChange={(event) => {
-                const nextValue = event.currentTarget.value
-                if (!/^\d*$/.test(nextValue)) return
-                setNetworkTimeoutInput(nextValue)
-                const seconds = Number(nextValue)
-                if (nextValue.length > 0 && seconds >= NETWORK_TIMEOUT_MIN_SECONDS && seconds <= NETWORK_TIMEOUT_MAX_SECONDS) {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    aiRequestTimeoutMs: seconds * 1000,
-                  }))
-                }
-                setNetworkSaveError(null)
-              }}
-              className="min-w-0 tabular-nums"
-              unit={t('settings.general.networkTimeoutUnit')}
-              actions={(
-                <>
-                  <Button
-                    type="button"
-                    size="lg"
-                    variant="secondary"
-                    className="w-10 shrink-0 px-0!"
-                    aria-label={t('settings.general.networkTimeoutDecrease')}
-                    onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) - NETWORK_TIMEOUT_STEP_SECONDS)}
-                  >
-                    -30
-                  </Button>
-                  <Button
-                    type="button"
-                    size="lg"
-                    variant="secondary"
-                    className="w-10 shrink-0 px-0!"
-                    aria-label={t('settings.general.networkTimeoutIncrease')}
-                    onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) + NETWORK_TIMEOUT_STEP_SECONDS)}
-                  >
-                    +30
-                  </Button>
-                </>
-              )}
-            />
-          </div>
+          <NetworkTimeoutField layout="block" timeout={network.timeout} disabled={network.pending} />
 
           <div className="mt-4 flex items-center justify-between gap-3">
             <p className="min-w-0 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
@@ -268,17 +108,18 @@ export function NetworkSettings() {
               size="sm"
               variant="secondary"
               className="min-w-[72px] px-4 whitespace-nowrap"
-              disabled={!networkDirty || !!networkProxyError || !!networkTimeoutError || isSavingNetwork}
-              loading={isSavingNetwork}
-              onClick={() => void saveNetworkSettings()}
+              disabled={!network.canSave}
+              aria-describedby={network.saveErrorId}
+              loading={network.saving}
+              onClick={network.save}
             >
               {t('settings.general.networkSave')}
             </Button>
           </div>
 
-          {networkSaveError && (
-            <p className="mt-2 text-[11px] leading-4 text-[var(--color-error)]">
-              {networkSaveError}
+          {network.saveError && (
+            <p id={network.saveErrorId} role="alert" className="mt-2 text-[11px] leading-4 break-words text-[var(--color-error)]">
+              {network.saveError}
             </p>
           )}
         </Card>

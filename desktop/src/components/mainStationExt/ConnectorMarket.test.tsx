@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import { mainStationExtApi, type ConnectorDetail, type ConnectorInstallResult } from '@/api/mainStationExt'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -54,6 +55,55 @@ afterEach(() => {
 })
 
 describe('ConnectorMarket selection', () => {
+  it('keeps the latest catalog when the previous locale loads last', async () => {
+    const previous = Promise.withResolvers<Awaited<ReturnType<typeof api.listConnectors>>>()
+    api.listConnectors.mockReturnValueOnce(previous.promise)
+    render(<ConnectorMarket />)
+    await act(async () => useSettingsStore.setState({ locale: 'zh' }))
+    await screen.findByRole('heading', { name: 'GitHub' })
+    await act(async () => previous.resolve({ items: [], stale: true }))
+    expect(screen.queryByRole('heading', { name: 'GitHub' })).toBeInTheDocument()
+    expect(api.installConnector).not.toHaveBeenCalled()
+  })
+
+  it('never installs a direct target from a previous connection, even at the same address', async () => {
+    const previous = Promise.withResolvers<ConnectorDetail>()
+    api.getConnector.mockReturnValueOnce(previous.promise)
+    await openMarket()
+    fireEvent.click(installButton('github'))
+    await act(async () => {
+      endConnection()
+      previous.resolve(detail('github', 'none'))
+    })
+    expect(api.installConnector).not.toHaveBeenCalled()
+    expect(addToast).not.toHaveBeenCalled()
+  })
+
+  it('ignores a catalog failure from the previous connection', async () => {
+    const previous = Promise.withResolvers<Awaited<ReturnType<typeof api.listConnectors>>>()
+    api.listConnectors.mockReturnValueOnce(previous.promise)
+    render(<ConnectorMarket />)
+    await act(async () => endConnection())
+    await screen.findByRole('heading', { name: 'GitHub' })
+    await act(async () => previous.reject(new Error('offline')))
+    expect(api.listConnectors).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(installButton('github')).toBeEnabled()
+  })
+
+  it('ignores the old catalog button while the next connection is loading', async () => {
+    await openMarket()
+    const install = installButton('github')
+    api.listConnectors.mockResolvedValueOnce({ items: [], stale: false })
+    await act(async () => {
+      endConnection()
+      install.click()
+    })
+    expect(screen.queryByRole('heading', { name: 'GitHub' })).toBeNull()
+    expect(api.getConnector).not.toHaveBeenCalled()
+    expect(api.installConnector).not.toHaveBeenCalled()
+  })
+
   it('installs a direct target once when its card is clicked twice before details return', async () => {
     const first = Promise.withResolvers<ConnectorDetail>()
     api.getConnector.mockReturnValueOnce(first.promise)
@@ -161,6 +211,44 @@ describe('ConnectorMarket install receipts', () => {
     fireEvent.change(input, { target: { value } })
     return input
   }
+
+  it('discards a token when the connection changes and requires a fresh selection', async () => {
+    await openMarket()
+    await enterToken()
+    const submit = screen.getByRole('button', { name: 'Install connector' })
+    await act(async () => {
+      endConnection()
+      submit.click()
+    })
+    expect(api.installConnector).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(installButton('notion'))
+    expect(await screen.findByLabelText('Access token')).toHaveValue('')
+  })
+
+  it('does not echo the submitted token in an installation error', async () => {
+    api.installConnector.mockRejectedValueOnce(new Error('refused fake-notion'))
+    await openMarket()
+    const input = await enterToken()
+    fireEvent.click(screen.getByRole('button', { name: 'Install connector' }))
+    await screen.findByText(/Installation failed/)
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('fake-notion')
+    expect(input).toHaveValue('fake-notion')
+    expect(input).toBeEnabled()
+  })
+
+  it.each(['success', 'failure'])('releases a pending install without reporting its %s to another connection', async outcome => {
+    const github = await startDirectInstall()
+    await act(async () => endConnection())
+    expect(installButton('github')).toBeDisabled()
+    await act(async () => {
+      if (outcome === 'success') github.resolve(success('github-mcp'))
+      else github.reject(new Error('offline'))
+    })
+    expect(installButton('github')).toBeEnabled()
+    expect(api.installConnector).toHaveBeenCalledTimes(1)
+    expect(addToast).not.toHaveBeenCalled()
+  })
 
   it.each(['success', 'failure'])('reports the original %s without changing the new form', async outcome => {
     const github = await startDirectInstall()

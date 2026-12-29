@@ -3,7 +3,15 @@ import { BackHandler, Pressable, RefreshControl, ScrollView, View } from 'react-
 import { router, useFocusEffect } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../Text'
-import { canStartInWorkspace, goHome, openDeviceSettings, openSession, openWorkspaceTarget, routePathParam } from '../navigation'
+import {
+  canStartInWorkspace,
+  goHome,
+  hasWorkspaceTargets,
+  openDeviceSettings,
+  openNativeNewTask,
+  openSession,
+  openWorkspaceTarget,
+} from '../navigation'
 import { useApp, useConnection } from '../../state/AppContext'
 import { useDashboard } from '../../state/DashboardContext'
 import { isH5, reconnectH5 } from '../../state/h5'
@@ -132,15 +140,12 @@ export function Dashboard() {
   // dir 是新任务页已有的参数：带上就把工作目录预选为这个项目。
   const newTask = (dir?: string) => {
     if (!host) return
-    if (openWorkspaceTarget(host.id, { type: 'new', ...(dir && { workDir: dir }) })) return
-    router.push({
-      pathname: '/new',
-      params: { host: host.id, ...(dir ? { dir: routePathParam(dir) } : {}) },
-    })
+    if (openWorkspaceTarget(host.id, { type: 'new', ...(dir && { workDir: dir }) }, phoneRoot)) return
+    openNativeNewTask(host.id, dir)
   }
   const disconnected = link === 'offline' || link === 'unauthorized'
   const canStart = canStartTask(link)
-  // NewTask 挂载后会取走暂存的附件。面板按设备挂载，刷新时继续使用同一个编辑器。
+  // 面板按设备挂载，刷新和输入期间继续使用同一个首发编辑器。
   const [inlineFirstTask] = useState(() => !canStartInWorkspace(phoneId))
   const firstTask = local && (posting || (inlineFirstTask && snapshot && !all.length && canStart && !phoneError))
 
@@ -158,6 +163,7 @@ export function Dashboard() {
           rows={searchRows}
           projects={projects}
           phoneProject={phoneRoot}
+          nativeHost={canStart && hasWorkspaceTargets(host.id) ? host.id : undefined}
           initialProject={null}
           onArchived={() => setMode('archived')}
           onCancel={() => setMode('home')}

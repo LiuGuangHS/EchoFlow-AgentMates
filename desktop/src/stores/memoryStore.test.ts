@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { endConnection } from '../api/connectionLifetime'
 import { useMemoryStore } from './memoryStore'
+import { useUIStore } from './uiStore'
 
 const { memoryApiMock } = vi.hoisted(() => ({
   memoryApiMock: {
@@ -48,6 +50,7 @@ beforeEach(() => {
   useMemoryStore.setState({
     projects: [],
     projectCwd: undefined,
+    selectedAutomatically: false,
     files: [],
     selectedProjectId: null,
     selectedFile: null,
@@ -62,8 +65,9 @@ beforeEach(() => {
 })
 
 describe('memoryStore request ownership', () => {
-  it.each(['-workspace-demo', 'C--workspace-demo', 'memory~' + 'a'.repeat(32)])(
-    'treats the current flag for %s as metadata until the user selects the memory', async id => {
+  it.each([
+    '-workspace-demo', 'C--workspace-demo', 'memory~' + 'a'.repeat(32),
+  ])('treats the current flag for %s as metadata until the user selects the memory', async id => {
     const legacy = project(id, true)
     memoryApiMock.listProjects.mockResolvedValue({ projects: [legacy] })
     const store = useMemoryStore.getState()
@@ -130,6 +134,101 @@ describe('memoryStore request ownership', () => {
     store.updateDraft(previous.content)
     await store.fetchProjects('/workspace/b')
     expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: 'b', selectedFile: null })
+  })
+
+  it('follows the current project only on request and invalidates the previous file read', async () => {
+    const oldRead = deferred<{ file: ReturnType<typeof file> & { content: string } }>()
+    const previous = { ...file('MEMORY.md'), content: 'first' }
+    useMemoryStore.setState({
+      projects: [project('first', true), project('second')],
+      selectedProjectId: 'first', files: [previous], selectedFile: previous, draftContent: 'first',
+    })
+    memoryApiMock.listProjects.mockResolvedValue({ projects: [project('second', true), project('first')] })
+    memoryApiMock.readFile.mockReturnValueOnce(oldRead.promise)
+    const store = useMemoryStore.getState()
+    await store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState().selectedProjectId).toBe('first')
+    const read = store.openFile('first', 'MEMORY.md')
+    await store.fetchProjects('/workspace/second', { followCurrent: true })
+    oldRead.resolve({ file: previous })
+    await expect(read).resolves.toBe(false)
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: 'second', files: [], selectedFile: null, draftContent: '', isLoadingFile: false,
+    })
+  })
+
+  it.each(['typing', 'saving'])('protects the file when %s starts during a project lookup', async mode => {
+    const lookup = deferred<{ projects: ReturnType<typeof project>[] }>()
+    const previous = { ...file('MEMORY.md'), content: 'first' }
+    useMemoryStore.setState({
+      projects: [project('first', true), project('second')],
+      selectedProjectId: 'first', selectedFile: previous, draftContent: 'first',
+    })
+    memoryApiMock.listProjects.mockReturnValueOnce(lookup.promise)
+    const request = useMemoryStore.getState().fetchProjects('/workspace/second', { followCurrent: true })
+    if (mode === 'typing') useMemoryStore.getState().updateDraft('unsaved')
+    else useMemoryStore.setState({ isSaving: true })
+    lookup.resolve({ projects: [project('second', true), project('first')] })
+    await request
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: 'first', selectedFile: previous,
+      draftContent: mode === 'typing' ? 'unsaved' : 'first', isSaving: mode === 'saving',
+      isLoadingProjects: false,
+    })
+  })
+
+  it('retires pending links, reads and saves across connections with identical project and file paths', async () => {
+    const store = useMemoryStore.getState()
+    const first = { ...file('MEMORY.md'), content: 'only A', revision: 'a' }
+    const second = { ...first, content: 'only B', revision: 'b' }
+    const read = deferred<{ file: typeof first }>()
+    const save = deferred<{ ok: true; file: typeof first }>()
+    const list = deferred<{ projects: ReturnType<typeof project>[] }>()
+    const current = project('same', true)
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [current] })
+      .mockReturnValueOnce(list.promise).mockResolvedValue({ projects: [current] })
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: first }).mockReturnValueOnce(read.promise)
+      .mockResolvedValue({ file: second })
+    memoryApiMock.saveFile.mockReturnValueOnce(save.promise)
+    await store.fetchProjects(current.label)
+    await store.openFile(current.id, first.path)
+    store.updateDraft('edit A')
+    const saving = store.saveFile()
+    const opening = store.openFile(current.id, first.path)
+    const lookup = store.fetchProjects(current.label)
+    useUIStore.getState().setPendingMemoryPath(current.memoryDir + '/MEMORY.md')
+    endConnection()
+    expect(useUIStore.getState().pendingMemoryPath).toBeNull()
+    expect(useMemoryStore.getState()).toMatchObject({
+      projects: [], files: [], selectedProjectId: null, selectedFile: null, draftContent: '',
+      isLoadingFile: false, isLoadingProjects: false, isSaving: false,
+    })
+    await expect(store.saveFile()).resolves.toBe(false)
+    await store.fetchProjects(current.label)
+    await store.openFile(current.id, second.path)
+    list.resolve({ projects: [project('only-a', true)] })
+    read.resolve({ file: first })
+    save.resolve({ ok: true, file: first })
+    await lookup
+    await expect(opening).resolves.toBe(false)
+    await expect(saving).resolves.toBe(false)
+    expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1)
+    expect(useMemoryStore.getState()).toMatchObject({
+      projects: [current], selectedFile: second, draftContent: 'only B', lastSavedAt: null,
+    })
+  })
+
+  it('holds a dirty automatic choice through replacement and retires it when editing ends', async () => {
+    const store = useMemoryStore.getState()
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [project('a', true)] })
+      .mockResolvedValue({ projects: [project('a'), project('replacement', true)] })
+    await store.fetchProjects('/workspace/same')
+    useMemoryStore.setState({ selectedFile: { ...file('MEMORY.md'), content: 'A' }, draftContent: 'unsaved' })
+    await store.fetchProjects('/workspace/same', { followCurrent: true })
+    expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: 'a', draftContent: 'unsaved' })
+    store.updateDraft('A')
+    await store.fetchProjects('/workspace/same')
+    expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: 'replacement', selectedFile: null })
   })
 
   it('keeps the newest cwd project response when requests finish out of order', async () => {

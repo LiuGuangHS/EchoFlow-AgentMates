@@ -32,6 +32,7 @@ const ONLINE_RECOVERY_HANDLER_KEY = '__echoflowUpdateNetworkRecoveryHandler__'
 type UpdateStore = {
   status: UpdateStatus
   availableVersion: string | null
+  availableSelectionId?: string
   releaseNotes: string | null
   progressPercent: number
   downloadedBytes: number
@@ -61,13 +62,14 @@ function clearRelaunchWatchdog() {
   relaunchWatchdog = null
 }
 
-function scheduleRelaunchWatchdog(host: DesktopHost) {
+function scheduleRelaunchWatchdog(host: DesktopHost, update: DesktopUpdate) {
   clearRelaunchWatchdog()
-  relaunchWatchdog = setTimeout(() => {
+  relaunchWatchdog = setTimeout(async () => {
     relaunchWatchdog = null
-    if (useUpdateStore.getState().status !== 'restarting') return
+    if (pendingUpdate !== update || useUpdateStore.getState().status !== 'restarting') return
 
-    void host.updates.cancelInstall().catch(() => undefined)
+    const cancelled = await host.updates.cancelInstall(update.selectionId).catch(() => false)
+    if (cancelled === false || pendingUpdate !== update || useUpdateStore.getState().status !== 'restarting') return
     void host.runtime.getServerUrl().catch(() => undefined)
     useUpdateStore.setState((state) => ({
       ...state,
@@ -77,6 +79,7 @@ function scheduleRelaunchWatchdog(host: DesktopHost) {
       progressPercent: 100,
     }))
   }, RELAUNCH_WATCHDOG_MS)
+  return relaunchWatchdog
 }
 
 function readDismissedUpdateVersion(): string | null {
@@ -132,6 +135,10 @@ function hasAcceptedUpdate(status: UpdateStatus) {
   return status === 'downloading' || status === 'downloaded' || status === 'installing' || status === 'restarting'
 }
 
+function isInstalling(status: UpdateStatus) {
+  return status === 'installing' || status === 'restarting'
+}
+
 async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | null) {
   const previous = pendingUpdate
   pendingUpdate = next
@@ -149,13 +156,13 @@ async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | n
 
 async function refreshUpdateForAction(store: UpdateStore, automatic = false) {
   const owner = connectionSignal()
-  const expectedVersion = store.availableVersion
+  const { availableVersion, availableSelectionId } = store
   if (pendingUpdate) await setPendingUpdate(null, null)
   if (owner.aborted) return null
   const update = await store.checkForUpdates({ autoDownload: false, silent: automatic })
   if (owner.aborted || update !== pendingUpdate || pendingUpdateProxyKey !== getUpdateProxyKey()) return null
   // A different release needs a new user action on its own version and notes.
-  if (expectedVersion && update?.version !== expectedVersion) return null
+  if (availableVersion && (update?.version !== availableVersion || update.selectionId !== availableSelectionId)) return null
   return update
 }
 
@@ -238,6 +245,7 @@ async function closeIgnoredUpdate(update: DesktopUpdate) {
 const initialUpdateState = {
   status: 'idle',
   availableVersion: null,
+  availableSelectionId: undefined,
   releaseNotes: null,
   progressPercent: 0,
   downloadedBytes: 0,
@@ -280,6 +288,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   checkForUpdates: async ({ silent = false, autoDownload = true, background = false } = {}) => {
     const host = getUpdateHost()
     if (!host) return null
+    if (isInstalling(get().status)) return pendingUpdate
     const owner = connectionSignal()
     const enabled = useSettingsStore.getState().autoUpdateEnabled
     if ((silent || background) && !enabled) return null
@@ -314,21 +323,24 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       // Electron wrappers share one native selection. Closing a late wrapper
       // can cancel the new connection's install, so discard it untouched.
       if (owner.aborted) return null
+      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
       const currentVersion = update ? await getCurrentAppVersion(host) : null
       if (owner.aborted) return null
 
       // A download that started while this check was in flight keeps its wrapper
       // and progress. Closing it would abort the transfer and reset the bar.
-      if (isDownloadInFlight()) return pendingUpdate
+      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
 
       if (update && !isUpdateNewerThanCurrent(update.version, currentVersion)) {
         await closeIgnoredUpdate(update)
         if (owner.aborted) return null
+        if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
         update = null
       }
 
       await setPendingUpdate(update, updateProxyKey)
       if (owner.aborted) return null
+      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
       const checkedAt = Date.now()
 
       if (!update) {
@@ -337,6 +349,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
           ...state,
           status: 'up-to-date',
           availableVersion: null,
+          availableSelectionId: undefined,
           releaseNotes: null,
           progressPercent: 0,
           downloadedBytes: 0,
@@ -355,6 +368,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
         ...state,
         status: 'available',
         availableVersion: update.version,
+        availableSelectionId: update.selectionId,
         releaseNotes: update.body ?? null,
         progressPercent: 0,
         downloadedBytes: 0,
@@ -372,6 +386,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       return update
     } catch (error) {
       if (owner.aborted) return null
+      if (isInstalling(get().status)) return pendingUpdate
       // A download that started while this check was in flight keeps its state.
       if (isDownloadInFlight()) {
         if (get().status !== 'downloading') {
@@ -382,6 +397,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       // Electron clears its selection before checking, including on failure.
       await setPendingUpdate(null, null)
       if (owner.aborted) return null
+      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
       set({ shouldPrompt: false, progressPercent: 0, downloadedBytes: 0, totalBytes: null })
       if (!silent) {
         set((state) => ({
@@ -402,7 +418,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   },
 
   downloadUpdate: async ({ automatic = false } = {}) => {
-    if (!getUpdateHost() || (automatic && !useSettingsStore.getState().autoUpdateEnabled)) return
+    if (!getUpdateHost() || isInstalling(get().status) || (automatic && !useSettingsStore.getState().autoUpdateEnabled)) return
     if (downloadPromise) return downloadPromise
     const owner = connectionSignal()
     clearRelaunchWatchdog()
@@ -410,7 +426,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     let update = pendingUpdate
     if (!update || pendingUpdateProxyKey !== getUpdateProxyKey()) {
       update = await refreshUpdateForAction(get(), automatic)
-      if (!update || owner.aborted || (automatic && !useSettingsStore.getState().autoUpdateEnabled)) return
+      if (!update || owner.aborted || isInstalling(get().status) || (automatic && !useSettingsStore.getState().autoUpdateEnabled)) return
       if (downloadPromise) return downloadPromise
     }
 
@@ -517,7 +533,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
 
   installUpdate: async () => {
     const host = getUpdateHost()
-    if (!host) return
+    if (!host || isInstalling(get().status) || get().status === 'checking') return
 
     let update = pendingUpdate
     if (!update || pendingUpdateProxyKey !== getUpdateProxyKey()) {
@@ -526,12 +542,13 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     }
 
     let prepareInstallAttempted = false
+    let watchdog: ReturnType<typeof setTimeout> | null = null
     try {
       writeDismissedUpdateVersion(null)
       if (!pendingUpdateDownloaded) {
         await get().downloadUpdate()
       }
-      if (!pendingUpdateDownloaded) return
+      if (!pendingUpdateDownloaded || update !== pendingUpdate || isInstalling(get().status)) return
 
       set((state) => ({
         ...state,
@@ -542,7 +559,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       }))
 
       prepareInstallAttempted = true
-      await host.updates.prepareInstall()
+      await host.updates.prepareInstall(update.selectionId)
       await update.install()
 
       set((state) => ({
@@ -551,15 +568,19 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
         progressPercent: 100,
       }))
 
-      scheduleRelaunchWatchdog(host)
-      await host.updates.relaunch()
+      watchdog = scheduleRelaunchWatchdog(host, update)
+      await host.updates.relaunch(update.selectionId)
     } catch (error) {
+      // A timeout owns recovery once it fires, including any later manual retry.
+      if (watchdog && watchdog !== relaunchWatchdog) return
       clearRelaunchWatchdog()
       if (prepareInstallAttempted) {
         try {
-          await host.updates.cancelInstall()
+          if (await host.updates.cancelInstall(update.selectionId) === false) return
         } catch {
-          // Best effort: keep the update prompt recoverable even if native reset fails.
+          // A lost relaunch reply plus a lost cancellation reply leaves native
+          // acceptance unknown. Only failures before relaunch are safe to retry.
+          if (get().status === 'restarting') return
         }
         // prepareInstall stopped the local runtime; the app stays open, so
         // bring it back the same way the relaunch watchdog does.
@@ -568,7 +589,12 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       const message = getErrorMessage(error)
       // Electron can prepend its remote method name to the install error.
       const cacheError = message.match(/\[UPDATE_CACHE_INVALID\] (.*)/s)?.[1]
-      if (cacheError !== undefined && pendingUpdate === update && get().status === 'installing') {
+      if (message.includes('[UPDATE_SELECTION_CHANGED]')) {
+        await setPendingUpdate(null, null)
+        set({ status: 'available', progressPercent: 0, downloadedBytes: 0, totalBytes: null, error: message, shouldPrompt: false })
+        return
+      }
+      if (cacheError !== undefined && pendingUpdate === update && isInstalling(get().status)) {
         pendingUpdateDownloaded = false
         set({
           status: 'available',

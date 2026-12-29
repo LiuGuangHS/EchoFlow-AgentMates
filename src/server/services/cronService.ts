@@ -5,19 +5,19 @@
  * 文件格式: { "tasks": [ CronTask, ... ] }
  */
 
-import * as fs from 'fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { replaceLockedFile } from '../../utils/lockfile.js'
-import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
+import {
+  readScheduledTaskSnapshot,
+  withScheduledTaskFileLock,
+  writeScheduledTaskSnapshot,
+  type ScheduledTaskSnapshot,
+} from './scheduledTaskFileLock.js'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from './echoFlowConfigRoot.js'
 import * as crypto from 'crypto'
-import { decodeJsonText } from '../../utils/jsonRead.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { isBlankFileContent } from './blankFileContent.js'
 import { parseCronExpression } from '../../utils/cron.js'
 import { withScheduledTaskExecution } from './scheduledTaskExecution.js'
-import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
 import { scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
 import { nextScheduledTime, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
 
@@ -105,7 +105,7 @@ export class CronService {
 
   /** 获取所有任务 */
   async listTasks(): Promise<CronTask[]> {
-    const data = await this.readTasksFile()
+    const { data } = await this.readTasksFile()
     return data.tasks.map(task => this.snapshot(task))
   }
 
@@ -120,7 +120,8 @@ export class CronService {
 
     this.validateTask(task)
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
-      const data = await this.readTasksFile(file)
+      const snapshot = await this.readTasksFile(file)
+      const { data } = snapshot
       const creationKey = options?.requestId ? `${options.sourceSessionId ?? task.sourceSessionId ?? ''}:${options.requestId}` : undefined
       // JSON drops named properties on arrays, which would lose the receipt on restart.
       if (creationKey && data.creations !== undefined &&
@@ -151,7 +152,7 @@ export class CronService {
       }
       data.tasks.push(newTask)
       if (creationKey) (data.creations ??= {})[creationKey] = { input, taskId: newTask.id }
-      await this.writeTasksFile(file, data)
+      await this.writeTasksFile(snapshot)
       return this.snapshot(newTask)
     })
   }
@@ -159,7 +160,8 @@ export class CronService {
   /** 更新已有任务 */
   async updateTask(id: string, updates: Partial<CronTask>, options?: { expectedRevision?: number; expectedSchedule?: CronTask }): Promise<CronTask> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
-      const data = await this.readTasksFile(file)
+      const snapshot = await this.readTasksFile(file)
+      const { data } = snapshot
       const index = data.tasks.findIndex((t) => t.id === id)
       if (index === -1) {
         throw ApiError.notFound(`Task not found: ${id}`)
@@ -211,12 +213,13 @@ export class CronService {
         ...(rearm ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), current.lastFiredAt ? Date.parse(current.lastFiredAt) + 1 : 0) } : {}),
         revision: (data.tasks[index].revision ?? 1) + 1,
       }
+      const save = () => this.writeTasksFile(snapshot, expected !== undefined)
       if (resumeClaimedOnce) {
         // A paused task may also have a previous manual run. Only an in-flight
         // owner should block resume here. The task lease fails fast if busy.
-        await withScheduledTaskExecution(scheduledTaskReceiptsDir(), { id }, () => this.writeTasksFile(file, data))
+        await withScheduledTaskExecution(scheduledTaskReceiptsDir(), { id }, save)
       } else {
-        await this.writeTasksFile(file, data)
+        await save()
       }
       return this.snapshot(data.tasks[index])
     })
@@ -225,14 +228,15 @@ export class CronService {
   /** 删除任务 */
   async deleteTask(id: string, options?: { expectedRevision?: number }): Promise<void> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
-      const data = await this.readTasksFile(file)
+      const snapshot = await this.readTasksFile(file)
+      const { data } = snapshot
       const index = data.tasks.findIndex((t) => t.id === id)
       if (index === -1) {
         throw ApiError.notFound(`Task not found: ${id}`)
       }
       if (options?.expectedRevision !== undefined && options.expectedRevision !== (data.tasks[index].revision ?? 1)) throw ApiError.conflict('Task was changed; reload before deleting')
       data.tasks.splice(index, 1)
-      await this.writeTasksFile(file, data)
+      await this.writeTasksFile(snapshot)
     })
   }
 
@@ -252,7 +256,8 @@ export class CronService {
 
   private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, scheduled?: CronTask): Promise<boolean> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
-      const data = await this.readTasksFile(file)
+      const snapshot = await this.readTasksFile(file)
+      const { data } = snapshot
       const task = data.tasks.find(t => t.id === taskId)
       if (!task || (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1))) return false
       // Another scheduler can advance the same revision during asynchronous preparation.
@@ -260,7 +265,7 @@ export class CronService {
       // Recovery may race a later occurrence; an older receipt must not rewind it.
       if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(timestamp)) return true
       task.lastFiredAt = timestamp
-      await this.writeTasksFile(file, data)
+      await this.writeTasksFile(snapshot)
       return true
     })
   }
@@ -269,12 +274,13 @@ export class CronService {
   // bookkeeping, so it must not invalidate the user's confirmed task revision.
   async releaseUnstartedRun(task: CronTask, startedAt: string): Promise<void> {
     await withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
-      const data = await this.readTasksFile(file)
+      const snapshot = await this.readTasksFile(file)
+      const { data } = snapshot
       const current = data.tasks.find(item => item.id === task.id)
       if (!current || current.createdAt !== task.createdAt || current.lastFiredAt !== startedAt ||
           (current.revision ?? 1) !== (task.revision ?? 1)) return
       current.lastFiredAt = task.lastFiredAt
-      await this.writeTasksFile(file, data)
+      await this.writeTasksFile(snapshot)
     })
   }
 
@@ -311,18 +317,11 @@ export class CronService {
    * 时返回空列表；带 UTF-8 BOM 的文件（PowerShell 5.x 默认写入）照常解析。
    * 有实际内容却无法解析时仍然抛错：此时文件可能还能人工恢复，绝不能让后续写入悄悄覆盖它。
    */
-  private async readTasksFile(file = this.getTasksFilePath()): Promise<TasksFile> {
+  private async readTasksFile(file = this.getTasksFilePath()) {
     try {
-      const raw = decodeJsonText(await fs.readFile(file))
-      if (isBlankFileContent(raw)) {
-        return { tasks: [] }
-      }
-      // A future version may store tasks in a different shape. Validate before any write.
-      return migrateScheduledTasks(JSON.parse(raw)) as TasksFile
+      const snapshot = await readScheduledTaskSnapshot(file)
+      return { ...snapshot, data: snapshot.data as TasksFile }
     } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { tasks: [] }
-      }
       throw ApiError.internal(
         `Failed to read scheduled tasks: ${(err as Error).message}`,
       )
@@ -330,29 +329,14 @@ export class CronService {
   }
 
   /** 原子写入任务 JSON 文件 */
-  private async writeTasksFile(file: string, data: TasksFile): Promise<void> {
-    const contents = JSON.stringify({ ...data, schemaVersion: 1 }, null, 2) + '\n'
-    let lastError: Error | undefined
-
-    for (let attempt = 0; attempt < TASKS_FILE_WRITE_ATTEMPTS; attempt++) {
-      try {
-        await replaceLockedFile(file, contents)
-        return
-      } catch (err) {
-        lastError = err as Error
-
-        // EPERM: Windows 上与其他进程同时 rename 到同一目标可能瞬时失败，
-        // 与 ENOENT 一样属于可重试的瞬时错误。
-        const code = (err as NodeJS.ErrnoException).code
-        const retryable = code === 'ENOENT' || code === 'EPERM'
-        if (!retryable || attempt === TASKS_FILE_WRITE_ATTEMPTS - 1) {
-          break
-        }
-      }
+  private async writeTasksFile(snapshot: ScheduledTaskSnapshot, completingSchedule = false): Promise<void> {
+    try {
+      await writeScheduledTaskSnapshot(snapshot, TASKS_FILE_WRITE_ATTEMPTS)
+    } catch (error) {
+      // The scheduler retires a receipt on a schedule-level 409. A file-wide
+      // conflict can be an unrelated edit, so keep completion pending for recovery.
+      if (error instanceof ApiError && !completingSchedule) throw error
+      throw ApiError.internal(`Failed to write scheduled tasks: ${(error as Error).message}`)
     }
-
-    throw ApiError.internal(
-      `Failed to write scheduled tasks: ${lastError?.message ?? 'unknown error'}`,
-    )
   }
 }

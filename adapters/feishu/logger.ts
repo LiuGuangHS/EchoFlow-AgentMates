@@ -54,8 +54,15 @@ export function createFeishuLogger(sensitiveValues: readonly string[] = []) {
         return value.cause === undefined ? stack : `${stack}\nCaused by: ${format(sanitize(value.cause, seen, depth + 1))}`
       }
       if (Array.isArray(value)) {
-        // Generated SDK methods append response.data beside the HTTP error.
-        // Retain context strings, but never serialize that response body.
+        // SDK formatErrors appends a flattened object or the original text
+        // body. Preserve unrelated context strings without invoking data getters.
+        const first = value[0]
+        if (value.length === 2 && isHttpError(first) && isRecord(first.response)) {
+          const body = Object.getOwnPropertyDescriptor(first.response, 'data')?.value
+          if (value[1] === body || (isRecord(value[1]) && !(first instanceof Error))) {
+            return [summarizeHttpError(first)]
+          }
+        }
         const entries = value.some(isHttpError)
           ? value.filter(entry => !isRecord(entry) || isHttpError(entry))
           : value

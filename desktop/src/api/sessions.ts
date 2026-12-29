@@ -154,6 +154,8 @@ export type SessionRewindResponse = {
   previewToken?: string
   /** The transcript tail selected by the dry run, including unanswered turns. */
   lastUserMessageId?: string
+  /** Opaque revision of the file writes offered by this dry run. */
+  restoreRevision?: string
   target: {
     targetUserMessageId: string
     userMessageIndex: number
@@ -469,11 +471,28 @@ export type BackgroundOutput = {
 
 // A transport can finish decoding a successful response after its connection
 // has closed. Never apply the old host's session or preview to its successor.
-async function postForCurrentHost<T>(path: string, body: unknown, timeout?: number): Promise<T> {
-  const signal = connectionSignal()
-  const result = await api.post<T>(path, body, { signal, timeout })
-  signal.throwIfAborted()
-  return result
+async function postForCurrentHost<T>(
+  path: string, body: unknown, timeout?: number, caller?: AbortSignal,
+): Promise<T> {
+  const connection = connectionSignal()
+  const post = async (signal: AbortSignal) => {
+    const result = await api.post<T>(path, body, { signal, timeout })
+    signal.throwIfAborted()
+    return result
+  }
+  if (!caller) return post(connection)
+
+  caller.throwIfAborted()
+  const controller = new AbortController()
+  const cancel = () => controller.abort(caller.reason ?? connection.reason)
+  connection.addEventListener('abort', cancel, { once: true })
+  caller.addEventListener('abort', cancel, { once: true })
+  try {
+    return await post(controller.signal)
+  } finally {
+    connection.removeEventListener('abort', cancel)
+    caller.removeEventListener('abort', cancel)
+  }
 }
 
 export const sessionsApi = {
@@ -795,11 +814,12 @@ export const sessionsApi = {
     expectedContent?: string
     expectedUserMessageCount?: number
     expectedLastUserMessageId?: string
+    expectedRestoreRevision?: string
     stoppedTurnId?: string
     dryRun?: boolean
     previewToken?: string
     mode?: SessionRewindMode
-  }) {
-    return postForCurrentHost<SessionRewindResponse>(`/api/sessions/${sessionId}/rewind`, body, 60_000)
+  }, signal?: AbortSignal) {
+    return postForCurrentHost<SessionRewindResponse>(`/api/sessions/${sessionId}/rewind`, body, 60_000, signal)
   },
 }
