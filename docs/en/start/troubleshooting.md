@@ -15,15 +15,15 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 
 ### macOS says the app is damaged and can't be opened
 
-**Why** — The file isn't damaged. macOS quarantines downloads and refuses to launch anything without an Apple signature, but words the error as "damaged", which sends everyone down the wrong path.
+**Why** — An incomplete download or a failed security check can cause this warning. macOS may block an unsigned, unnotarized app. The message alone cannot tell you whether the file is intact.
 
-**What to do** — The v0.8.0 macOS build is unsigned and not notarized. Put the `install-macos-unsigned.sh` that ships with the build in the same folder as the DMG, and run `bash install-macos-unsigned.sh`. Or, if the app is already in Applications, run `xattr -dr com.apple.quarantine "/Applications/EchoFlow AgentMates.app"`. Full details in [Download and install](./install.md).
+**What to do** — Follow [Download and install](./install.md) to check the official release, version, processor architecture and file digest. Download the DMG again if the download was incomplete. If macOS still blocks it, stop the installation and record the OS version, filename and full warning. Do not run third-party scripts to unblock it.
 
 ### Windows shows a SmartScreen warning
 
-**Why** — Unsigned installers get flagged by SmartScreen.
+**Why** — SmartScreen may warn you about an unsigned installer.
 
-**What to do** — Confirm the file came from this repository's Releases, then click "More info" → "Run anyway". If the filename or origin doesn't match, don't bypass it.
+**What to do** — Check the signing information, filename and digest on the official release page. Stop if you cannot verify the source, the digest differs or your system policy blocks installation.
 
 ### The Windows installer says the program is still running
 
@@ -57,18 +57,18 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 **What to do**
 
 1. Fully quit the app (not just close the window) and reopen it.
-2. Still blank? Reinstall the same version over the top. Sessions and configuration live under `~/.claude`, not in the application directory, so nothing is lost.
+2. Still blank? Quit the app completely. Check the [actual data location](../desktop/settings.md), including any custom or portable location. Back up important data before reinstalling the same version.
 3. Still blank after that, it's failing during startup. File an issue at [GitHub Issues](https://github.com/LiuGuangHS/EchoFlow-AgentMates/issues) with your OS version, CPU architecture, and installer filename.
 
 :::warning
-Never delete `~/.claude` while troubleshooting. Your sessions, provider configuration, skills, agents, and memory are all in there, and they don't come back.
+Keep the current data directory, legacy directories and migration records. Other apps may share `~/.claude`, and backing up only that directory may miss sessions and settings.
 :::
 
 ### My session list is empty after updating
 
-**Why** — Almost certainly not data loss. The sidebar list is served by a local SQLite index, which is derived data that can be rebuilt; the original sessions are still stored as JSON / JSONL files. While the index rebuilds, the list looks empty.
+**Why** — The local index may be rebuilding, or the app may have opened a different data directory. On Windows, another independent installation can delay the first import of sessions split across legacy directories. The app can still start.
 
-**What to do** — Open Settings → Diagnostics → Local index and check whether it's still building; let it finish. If there are degraded sources or an error code, click "Rebuild local index" — that only rebuilds the index and leaves conversations and settings untouched.
+**What to do** — Check the [actual data location](../desktop/settings.md), then open Settings → Diagnostics → Local index and let indexing finish. Rebuild the index if you see a degraded source or error code. This updates the current index; it does not import older directories. If history is still missing, keep both sets of directories and the migration records, and contact the maintainers. Do not merge or overwrite files manually.
 
 ## Model 401s and connection failures
 

@@ -64,7 +64,7 @@ const copy = {
     missing: '该版本暂无对应安装包。',
     releases: '前往 GitHub Releases',
     sources: '优先使用加速线路，连接失败时自动切换到 GitHub。',
-    updating: '更新前请保存工作。Windows 和 Linux AppImage 可在「设置 → 关于」检查更新。未签名的 macOS 包、deb 和 rpm 需要手动更新。',
+    updating: '更新前请保存工作。Windows 安装包目前未签名，可能触发 SmartScreen。Windows 和 Linux AppImage 可在「设置 → 关于」检查更新。未签名的 macOS 包、deb 和 rpm 需要手动更新。',
     macHint: 'Apple 芯片选 ARM64，Intel 芯片选 x64。',
   },
   en: {
@@ -87,7 +87,7 @@ const copy = {
     missing: 'This release has no installer for your selection.',
     releases: 'Open GitHub Releases',
     sources: 'If the mirrors are unavailable, the download switches to GitHub.',
-    updating: 'Save your work before updating. On Windows and Linux AppImage, check for updates in Settings → About. Update unsigned macOS builds, deb, and rpm packages manually.',
+    updating: 'Save your work before updating. Windows installers are currently unsigned and may trigger SmartScreen. On Windows and Linux AppImage, check for updates in Settings → About. Update unsigned macOS builds, deb and rpm packages manually.',
     macHint: 'Choose ARM64 for Apple silicon or x64 for Intel.',
   },
 } as const
