@@ -1293,7 +1293,22 @@ describe('Agent Teams workbench invalidation', () => {
     })
 
     expect(handleTeamWorkbenchUpdatedMock).toHaveBeenCalledOnce()
-    expect(handleTeamWorkbenchUpdatedMock).toHaveBeenCalledWith('visual-team', undefined)
+    expect(handleTeamWorkbenchUpdatedMock).toHaveBeenCalledWith('visual-team', undefined, 'lead-session')
+  })
+
+  it.each([undefined, 'lead-session'])('routes updates before creation to the lead (explicit id %s)', leadSessionId => {
+    handleTeamUpdateMock.mockClear()
+    handleTeamWorkbenchUpdatedMock.mockClear()
+    const identity = { incarnationId: 'run-1', createdAt: 2000 }
+    const update = { teamName: 'visual-team', leadSessionId, ...identity }
+    const members = [{ agentId: 'reader', role: 'reader', status: 'idle' as const }]
+    const chat = useChatStore.getState()
+    chat.handleServerMessage('socket-session', { type: 'team_update', ...update, members })
+    chat.handleServerMessage('socket-session', { type: 'team_workbench_updated', ...update })
+
+    const owner = leadSessionId ?? 'socket-session'
+    expect(handleTeamUpdateMock).toHaveBeenCalledExactlyOnceWith('visual-team', members, identity, owner)
+    expect(handleTeamWorkbenchUpdatedMock).toHaveBeenCalledExactlyOnceWith('visual-team', identity, owner)
   })
 
   it('forwards Team incarnation identity and force-reconciles on reconnect', () => {

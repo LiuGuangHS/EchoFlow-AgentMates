@@ -1804,6 +1804,11 @@ describe('Agents API built-in overrides', () => {
     return list.data.allAgents.find((agent: any) => agent.agentType === name)
   }
 
+  it('lists static built-in prompts without invoking those that require a live tool context', async () => {
+    expect((await getAgent('Explore')).systemPrompt).toBeTruthy()
+    expect((await getAgent('claude-code-guide')).systemPrompt).toBeUndefined()
+  })
+
   it('overrides a built-in model while the plain PUT route still refuses it', async () => {
     // Both halves target the same agent, in one test, on purpose. Split apart,
     // loosening assertMutableTarget would leave each of them green.

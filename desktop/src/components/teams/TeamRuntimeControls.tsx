@@ -4,8 +4,10 @@ import { Button } from '@/components/ui/Button'
 import { Checkbox } from '@/components/ui/Checkbox'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
-import { useTeamPlanStore } from '@/stores/teamPlanStore'
+import { useTeamPlanStore, type TeamPlanEntry } from '@/stores/teamPlanStore'
+import { useTeamStore } from '@/stores/teamStore'
 import { formatDurationMs } from '@/lib/backgroundTasks'
+import { captureTeamStop, isSessionTeamRunning, isTeamMemberHeld } from '@/lib/teamRunning'
 import type { TeamMemberChoice, TeamRuntimeControl } from '@/api/teamPlans'
 import type { RuntimeSelection } from '@/types/runtime'
 
@@ -29,44 +31,62 @@ function selection(runtime: Required<TeamMemberChoice>['runtime']): RuntimeSelec
   }
 }
 
+function selectionKey(entry: TeamPlanEntry) {
+  return JSON.stringify([entry.plan?.sessionId, captureTeamStop(entry), entry.plan?.revision])
+}
+
 /** Mounted alongside the plan card, which owns the session's plan refresh. */
 export function TeamRuntimeControls({ sessionId }: { sessionId: string }) {
   const entry = useTeamPlanStore(state => state.bySession[sessionId])
-  if (!entry?.control || entry.plan?.state !== 'running') return null
-  return <MemberSelection key={JSON.stringify([sessionId, entry.plan.incarnationId, entry.plan.planId, entry.control.revision])}
-    sessionId={sessionId} control={entry.control} busy={entry.busy} error={entry.error} />
+  const running = useTeamStore(state => isSessionTeamRunning(sessionId, entry, state.workbenchesBySession[sessionId]))
+  if (!entry?.control || entry.plan?.state !== 'running' || entry.plan.sessionId !== sessionId) return null
+  const key = selectionKey(entry)
+  const apply = (action: 'pause' | 'resume', members?: TeamMemberChoice[]) => {
+    // The store takes its target from the current entry, which may have been
+    // replaced between rendering this button and dispatching the click.
+    const store = useTeamPlanStore.getState()
+    const current = store.bySession[sessionId]
+    if (!current?.control || current.control.state !== entry.control?.state || selectionKey(current) !== key) return
+    if (action === 'pause' && !isSessionTeamRunning(sessionId, current, useTeamStore.getState().workbenchesBySession[sessionId])) return
+    void store.control(sessionId, action, members)
+  }
+  return <MemberSelection key={key} apply={apply} running={running}
+    control={entry.control} busy={entry.busy} error={entry.error} />
 }
 
-function MemberSelection({ sessionId, control, busy, error }: {
-  sessionId: string
+function MemberSelection({ apply, running, control, busy, error }: {
+  apply: (action: 'pause' | 'resume', members?: TeamMemberChoice[]) => void
+  running: boolean
   control: TeamRuntimeControl
   busy: boolean
   error: string | null
 }) {
   const t = useTranslation()
-  const apply = useTeamPlanStore(state => state.control)
   const [choices, setChoices] = useState<TeamMemberChoice[]>([])
   const selected = choices.filter(choice => control.members.some(member =>
     member.id === choice.id && member.sessionId === choice.sessionId && member.selectable))
   const disabled = busy || control.state === 'pausing' || control.state === 'resuming'
-  const canPause = control.state === 'running' || control.state === 'partial'
-  const held = control.members.filter(member => member.selectable || member.state === 'waiting_approval' || member.state === 'unknown')
-  const showRoster = held.length > 0 || control.state === 'paused' || control.state === 'partial' || control.state === 'resuming'
+  const partial = control.state === 'partial' || (control.state === 'paused' && running)
+  const canPause = running && (control.state === 'running' || partial)
+  const held = control.members.filter(isTeamMemberHeld)
+  const showRoster = !running || held.length > 0 || control.members.some(member => member.state === 'unknown') ||
+    partial || control.state === 'resuming'
   const canResume = control.members.some(member => member.selectable)
   return (
     <section className="@container min-w-0 rounded-[var(--radius-lg)] border border-[var(--color-border)] p-3"
       aria-label={t('teamPlan.roster')} aria-busy={disabled}>
       <div className="flex flex-wrap items-center gap-2">
         <span role="status" className="mr-auto text-xs text-[var(--color-text-secondary)]">
-          {control.state === 'partial' ? `${t('delegation.paused')} · ${held.length}/${control.members.length}`
+          {partial ? `${t('delegation.paused')} · ${held.length}/${control.members.length}`
             : control.state === 'paused' ? t('delegation.paused') : disabled ? t('common.loading')
+            : !running ? t('agentTeams.member.stopped')
             : t('teamPlan.memberCount', { count: control.members.length })}
         </span>
-        {canPause && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void apply(sessionId, 'pause')}>
+        {canPause && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => apply('pause')}>
           {t('agentTeams.replay.pause')}
         </Button>}
         {canResume && <Button size="sm" disabled={disabled || !selected.length}
-          onClick={() => void apply(sessionId, 'resume', selected)}>
+          onClick={() => apply('resume', selected)}>
           {t('scheduledChat.resume')} · {t('teamPlan.selectedCount', { count: selected.length })}
         </Button>}
       </div>

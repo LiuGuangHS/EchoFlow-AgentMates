@@ -1,6 +1,5 @@
 import { useCallback } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
-import { router } from 'expo-router'
 import type { ApiClient } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
 import { useFocusedResource } from '../../core/useFocusedResource'
@@ -18,6 +17,7 @@ import {
   useColors,
 } from '../kit'
 import { Text } from '../Text'
+import { openSession } from '../navigation'
 import { useHostActivityLoader } from './useHostActivityLoader'
 import { TaskRow } from './TaskRow'
 import { useNow } from './useNow'
@@ -50,8 +50,6 @@ export function HostActivity({ client }: { client: ApiClient }) {
   const groups = resource.value?.groups ?? []
   const missing = resource.value?.missing ?? 0
   const now = useNow(groups.some((group) => group.tasks.some((task) => task.status === 'running')))
-  const open = (sessionId: string) =>
-    router.push({ pathname: '/chat/[id]', params: { id: sessionId, host: host.id } })
   return (
     <ScreenView>
       <NavBar title="后台活动" subtitle={host.name} />
@@ -76,7 +74,7 @@ export function HostActivity({ client }: { client: ApiClient }) {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`进入 ${group.title} 的后台活动`}
-                  onPress={() => open(group.sessionId)}
+                  onPress={() => openSession(host.id, group.sessionId, group.title)}
                   style={({ pressed }) => ({
                     flexDirection: 'row',
                     alignItems: 'center',
@@ -98,7 +96,7 @@ export function HostActivity({ client }: { client: ApiClient }) {
                     <Pressable
                       key={task.taskId}
                       accessibilityRole="button"
-                      onPress={() => open(group.sessionId)}
+                      onPress={() => openSession(host.id, group.sessionId, group.title)}
                       style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
                     >
                       {index > 0 && <Separator inset={40} />}

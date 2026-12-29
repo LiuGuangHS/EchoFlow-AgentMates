@@ -1,7 +1,8 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import type { PerSessionState } from '../../stores/chatStore'
+import type { TeamPlanEntry } from '../../stores/teamPlanStore'
 import type { TeamMember, TeamWorkbenchTimeline } from '../../types/team'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 
@@ -10,6 +11,7 @@ import { browserHost } from '../../lib/desktopHost/browserHost'
 // to another tab hides that the team is still working.
 
 vi.mock('../../i18n', () => ({
+  t: (key: string) => key,
   useTranslation: () => (key: string) => (key === 'tabs.sessionRunning' ? 'Session running' : key),
 }))
 
@@ -91,13 +93,14 @@ describe('TabBar running dot for Agent Teams (#1524)', () => {
 
   afterEach(async () => {
     cleanup()
+    vi.restoreAllMocks()
     const { useTabStore } = await import('../../stores/tabStore')
     const { useChatStore } = await import('../../stores/chatStore')
     const { useTeamStore } = await import('../../stores/teamStore')
     const { useTeamPlanStore } = await import('../../stores/teamPlanStore')
     useTeamPlanStore.setState({ bySession: {} })
     useTabStore.setState({ tabs: [], activeTabId: null })
-    useChatStore.setState({ sessions: {} } as Partial<ReturnType<typeof useChatStore.getState>>)
+    useChatStore.setState({ sessions: {}, stopGeneration: useChatStore.getInitialState().stopGeneration })
     useTeamStore.setState(useTeamStore.getInitialState(), true)
   })
 
@@ -139,8 +142,94 @@ describe('TabBar running dot for Agent Teams (#1524)', () => {
     await act(async () => {
       render(<TabBar />)
     })
-    return { leadId }
+    const { TrajectoryStopButton } = await import('../trajectory/TrajectoryStopButton')
+    const { getRunningSessionIds } = await import('../../stores/tabClose')
+    function expectRunning(active: boolean, offer = active) {
+      expect(!!screen.queryByRole('status', { name: 'Session running' })).toBe(active)
+      expect(!!screen.queryByRole('button', { name: 'common.stop' })).toBe(offer)
+      expect(getRunningSessionIds(useTabStore.getState().tabs)).toEqual(active ? [leadId] : [])
+    }
+    return { leadId, useTeamStore, useTeamPlanStore, useChatStore, TrajectoryStopButton, expectRunning }
   }
+
+  function teamEntry(sessionId: string, incarnationId: string): TeamPlanEntry {
+    return {
+      plan: {
+        schemaVersion: 1, planId: 'plan', sessionId, teamName: 'review-team', incarnationId,
+        revision: 2, state: 'running', workDir: '/fixture', createdAt: 1, updatedAt: 2,
+        leaderRuntime: { providerId: 'fixture', modelId: 'test' }, members: [], tasks: [],
+      },
+      loading: false, busy: false, error: null, conflict: false,
+    }
+  }
+
+  it('keeps Stop, the dot and close guard on the same launch when only the plan changes', async () => {
+    const { leadId, useTeamStore, useTeamPlanStore, TrajectoryStopButton, expectRunning } = await renderWithTeam([])
+    const old = timeline(leadId, [{ agentId: 'a', role: 'Worker', status: 'idle', activity: 'stopped' }])
+    old.snapshots[0]!.team.incarnationId = 'old'
+    act(() => {
+      useTeamStore.setState({ workbenchesBySession: { [leadId]: old } })
+      useTeamPlanStore.setState({ bySession: { [leadId]: teamEntry(leadId, 'old') } })
+    })
+    render(<TrajectoryStopButton sessionId={leadId} />)
+    expectRunning(false)
+    act(() => useTeamPlanStore.setState({ bySession: { [leadId]: teamEntry(leadId, 'new') } }))
+    expectRunning(true)
+    act(() => useTeamPlanStore.setState({ bySession: { [leadId]: teamEntry('other-lead', 'new') } }))
+    expectRunning(false)
+  })
+
+  it.each(['revision', 'roster'])('keeps a cold paused approval frozen and follows a partial resume until the %s changes', async change => {
+    const { leadId, useTeamStore, useTeamPlanStore, useChatStore, TrajectoryStopButton, expectRunning } = await renderWithTeam([])
+    const entry = teamEntry(leadId, 'run')
+    const runtime = entry.plan!.leaderRuntime
+    const waiting = { id: 'a', name: 'Review', sessionId: 'a1', runtime, state: 'waiting_approval' as const,
+      selectable: false, requestIds: ['original'] }
+    const paused = { ...entry, control: { revision: 1, state: 'paused' as const, members: [waiting] } }
+    const stopGeneration = vi.fn(() => true)
+    const { useUIStore } = await import('../../stores/uiStore')
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    act(() => {
+      useChatStore.setState({ stopGeneration })
+      useTeamStore.setState({ workbenchesBySession: {} })
+      useTeamPlanStore.setState({ bySession: { [leadId]: paused } })
+    })
+    render(<TrajectoryStopButton sessionId={leadId} />)
+    expectRunning(false)
+    act(() => useTeamStore.setState({ workbenchesBySession: { [leadId]: timeline(leadId, [
+      { agentId: 'a', role: 'Worker', status: 'running', activity: 'active' },
+    ]) } }))
+    expectRunning(false)
+
+    const running = { ...entry, control: { revision: 2, state: 'partial' as const, members: [
+      waiting, { id: 'b', name: 'Build', sessionId: 'b1', runtime, state: 'idle' as const, selectable: false, requestIds: [] },
+    ] } }
+    act(() => useTeamPlanStore.setState({ bySession: { [leadId]: running } }))
+    expectRunning(true)
+    const stop = screen.getByRole('button', { name: 'common.stop' })
+    stop.addEventListener('click', () => {
+      const control = change === 'revision' ? { ...paused.control, revision: 3 } : { ...running.control, members: [waiting] }
+      useTeamPlanStore.setState({ bySession: { [leadId]: { ...entry, control } } })
+    }, { once: true })
+    fireEvent.click(stop)
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(toast).toHaveBeenCalledWith({ type: 'error', message: 'chat.stopTargetChanged' })
+    expectRunning(false)
+
+    const session = makeChatSession()
+    act(() => useChatStore.setState({ sessions: { [leadId]: { ...session, chatState: 'thinking', stopTurnId: 'turn' } } }))
+    expectRunning(true)
+    fireEvent.click(screen.getByRole('button', { name: 'common.stop' }))
+    expect(stopGeneration).toHaveBeenCalledExactlyOnceWith(leadId, {
+      turnId: 'turn', team: { planId: 'plan', incarnationId: 'run', approval: null },
+    })
+    for (const taskType of ['local_agent', 'remote_agent', 'local_bash', 'dream']) {
+      const task = { taskId: 'task', taskType, status: 'running' as const, startedAt: 1, updatedAt: 1 }
+      act(() => useChatStore.setState({ sessions: { [leadId]: { ...session, backgroundAgentTasks: { task } } } }))
+      expectRunning(taskType !== 'dream', taskType.endsWith('_agent'))
+    }
+    expect(waiting.requestIds).toEqual(['original'])
+  })
 
   it('shows the running dot on the lead tab while a teammate is mid-turn', async () => {
     await renderWithTeam([{ agentId: 'worker', role: 'Worker', status: 'running', activity: 'active' }])

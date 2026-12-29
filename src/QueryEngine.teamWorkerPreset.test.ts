@@ -1,103 +1,204 @@
-import { afterAll, beforeEach, expect, mock, test } from 'bun:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { afterAll, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../scripts/pr/test-environment.js'
+import type { QueryEngineConfig } from './QueryEngine.js'
+import type { ScopedMcpServerConfig } from './services/mcp/types.js'
 import { deleteEnvWithLegacy } from './shared/brandCompatibility.js'
+import type { AppState } from './state/AppStateStore.js'
+import type { Command } from './types/command.js'
+import { createFileStateCacheWithSizeLimit } from './utils/fileStateCache.js'
 
 const home = mkdtempSync(join(tmpdir(), 'query-session-message-'))
 const originalEnv = { ...process.env }
-const previousMacro = (globalThis as any).MACRO
-;(globalThis as any).MACRO = { VERSION: 'fixture', BUILD_TIME: 'fixture' }
+const previousMacro = Object.getOwnPropertyDescriptor(globalThis, 'MACRO')
+Object.assign(globalThis, { MACRO: { VERSION: 'fixture', BUILD_TIME: 'fixture' } })
 for (const key of Object.keys(process.env)) delete process.env[key]
 Object.assign(process.env, createSandboxedTestEnvironment(home, { CLAUDE_CODE_SIMPLE: '1', DISABLE_TELEMETRY: '1' }, originalEnv))
-const originals = {
-  query: { ...await import('./query.js') },
-  input: { ...await import('./utils/processUserInput/processUserInput.js') },
-  storage: { ...await import('./utils/sessionStorage.js') },
-  context: { ...await import('./utils/queryContext.js') },
-}
-let inputOptions: any
-let queryOptions: any
-let mcpCalls = 0
+const queryModule = await import('./query.js')
+const input = await import('./utils/processUserInput/processUserInput.js')
+const storage = await import('./utils/sessionStorage.js')
+const context = await import('./utils/queryContext.js')
+const commands = await import('./commands.js')
+const runAgent = await import('./tools/AgentTool/runAgent.js')
+const { parseAgentFromJson } = await import('./tools/AgentTool/loadAgentsDir.js')
+const { createUserMessage } = await import('./utils/messages.js')
+const { getCwdState, setCwdState } = await import('./bootstrap/state.js')
+const originalCwd = getCwdState()
+const mcpConfig = await import('./services/mcp/config.js')
+const mcpClient = await import('./services/mcp/client.js')
+const policy = await import('./utils/settings/pluginOnlyPolicy.js')
+const client = new Client({ name: 'fixture', version: '1.0.0' })
+let inputOptions: Parameters<typeof input.processUserInput>[0] | undefined
+let queryOptions: Parameters<typeof queryModule.query>[0] | undefined
 let skillCalls = 0
 let missingMcp = false
 let skillName = 'review'
-const originalCommands = { ...await import('./commands.js') }
-const originalRunAgent = { ...await import('./tools/AgentTool/runAgent.js') }
-mock.module('./commands.js', () => ({ ...originalCommands, getSkillToolCommands: async () => [{ type: 'prompt', name: 'plugin:review', model: 'must-not-override', getPromptForCommand: async () => { skillCalls++; return [{ type: 'text', text: 'Frozen skill reference loaded' }] } }] }))
-mock.module('./tools/AgentTool/runAgent.js', () => ({ ...originalRunAgent, initializeAgentMcpServers: async (_agent: any, clients: any[]) => { mcpCalls++; return { clients: missingMcp ? clients : [...clients, { name: 'fixture', type: 'connected' }], tools: [], cleanup: async () => {} } } }))
-mock.module('./utils/queryContext.js', () => ({ ...originals.context, fetchSystemPromptParts: async () => ({ defaultSystemPrompt: [], userContext: { claudeMd: 'private project instructions', other: 'preserve' }, systemContext: {} }) }))
-mock.module('./utils/processUserInput/processUserInput.js', () => ({ ...originals.input, processUserInput: async (options: any) => {
+
+function skill(name: string, text: string): Command {
+  return {
+    type: 'prompt', name, source: 'plugin', model: 'must-not-override',
+    description: 'Review', progressMessage: 'Reviewing', contentLength: text.length,
+    async getPromptForCommand() {
+      skillCalls++
+      return [{ type: 'text', text }]
+    },
+  }
+}
+
+spyOn(commands, 'getSkillToolCommands').mockResolvedValue([
+  skill('other:review', 'Wrong plugin'),
+  skill('plugin:review', 'Frozen skill reference loaded'),
+])
+const initializeMcp = spyOn(runAgent, 'initializeAgentMcpServers')
+const server = { name: 'fixture', type: 'sdk', scope: 'dynamic' } satisfies ScopedMcpServerConfig
+spyOn(mcpConfig, 'getMcpConfigByName').mockImplementation(name =>
+  !missingMcp && name === server.name ? server : null,
+)
+const connect = spyOn(mcpClient, 'connectToServer').mockResolvedValue({
+  type: 'connected', name: server.name, config: server, client, capabilities: {}, cleanup: () => client.close(),
+})
+spyOn(mcpClient, 'fetchToolsForClient').mockResolvedValue([])
+spyOn(context, 'fetchSystemPromptParts').mockResolvedValue({
+  defaultSystemPrompt: [],
+  userContext: { claudeMd: 'private project instructions', other: 'preserve' },
+  systemContext: {},
+})
+spyOn(input, 'processUserInput').mockImplementation(async options => {
   inputOptions = options
-  return { messages: [{ type: 'user', uuid: crypto.randomUUID(), timestamp: new Date().toISOString(), message: { role: 'user', content: options.input } }], shouldQuery: true, allowedTools: [] }
-} }))
-mock.module('./utils/sessionStorage.js', () => ({ ...originals.storage, recordTranscript: async () => {}, flushSessionStorage: async () => {} }))
-mock.module('./query.js', () => ({ ...originals.query, query: async function* (options: any) { queryOptions = options; throw new Error('fixture boundary') } }))
+  return { messages: [createUserMessage({ content: options.input })], shouldQuery: true, allowedTools: [] }
+})
+spyOn(storage, 'recordTranscript').mockResolvedValue(null)
+spyOn(storage, 'flushSessionStorage').mockResolvedValue(undefined)
+spyOn(queryModule, 'query').mockImplementation(async function* (options) {
+  queryOptions = options
+  throw new Error('fixture boundary')
+})
 const { QueryEngine } = await import('./QueryEngine.js')
 const { getDefaultAppState } = await import('./state/AppStateStore.js')
 
 function engine() {
-  let state = getDefaultAppState()
-  state.agent = 'worker'
-  const agent = { agentType: 'worker', source: 'flagSettings', whenToUse: 'fixture', getSystemPrompt: () => 'preset', skills: [skillName], mcpServers: ['fixture'], hooks: { Stop: [{ hooks: [{ type: 'command', command: 'never execute fixture hook' }] }] } } as any
-  const config = { cwd: home, tools: [], commands: [], mcpClients: [], agents: [agent], readFileCache: new Map() as any,
+  let state: AppState = { ...getDefaultAppState(), agent: 'worker' }
+  const agent = parseAgentFromJson('worker', {
+    description: 'Approved team member', prompt: 'preset',
+    skills: [skillName], mcpServers: ['fixture'],
+    hooks: { Stop: [{ hooks: [{ type: 'command', command: 'never execute fixture hook' }] }] },
+  })
+  if (!agent) throw new Error('Invalid worker fixture')
+  const config: QueryEngineConfig = {
+    cwd: home, tools: [], commands: [], mcpClients: [],
+    agents: [agent],
+    readFileCache: createFileStateCacheWithSizeLimit(),
     customSystemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5', thinkingConfig: { type: 'disabled' },
-    canUseTool: async () => ({ behavior: 'allow', updatedInput: {} }),
-    getAppState: () => state, setAppState: (update: (value: typeof state) => typeof state) => { state = update(state) },
+    canUseTool: async (_tool, input) => ({ behavior: 'allow', updatedInput: input }),
+    getAppState: () => state,
+    setAppState: update => { state = update(state) },
   }
-  const instance = new QueryEngine(config as any)
-  return { instance, state: () => state, nextEngine: () => new QueryEngine(config as any) }
+  const instance = new QueryEngine(config)
+  return { instance, state: () => state, nextEngine: () => new QueryEngine(config) }
 }
-beforeEach(() => { inputOptions = undefined; queryOptions = undefined; mcpCalls = 0; skillCalls = 0; missingMcp = false; skillName = 'review'
+beforeEach(() => {
+  inputOptions = undefined
+  queryOptions = undefined
+  initializeMcp.mockClear()
+  connect.mockClear()
+  skillCalls = 0
+  missingMcp = false
+  skillName = 'review'
   process.env.ECHOFLOW_TEAM_WORKER = '1'
   process.env.ECHOFLOW_TEAM_WORKER_OMIT_CLAUDE_MD = '1'
   process.env.ECHOFLOW_TEAM_WORKER_PRESET_TYPE = 'plugin:reviewer'
   process.env.ECHOFLOW_TEAM_WORKER_PRESET_SOURCE = 'plugin'
 })
-afterAll(() => {
-  mock.module('./query.js', () => originals.query)
-  mock.module('./commands.js', () => originalCommands)
-  mock.module('./tools/AgentTool/runAgent.js', () => originalRunAgent)
-  mock.module('./utils/processUserInput/processUserInput.js', () => originals.input)
-  mock.module('./utils/sessionStorage.js', () => originals.storage)
-  mock.module('./utils/queryContext.js', () => originals.context)
+afterAll(async () => {
+  mock.restore()
+  setCwdState(originalCwd)
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, originalEnv)
-  if (previousMacro === undefined) delete (globalThis as any).MACRO
-  else (globalThis as any).MACRO = previousMacro
+  if (previousMacro) Object.defineProperty(globalThis, 'MACRO', previousMacro)
+  else Reflect.deleteProperty(globalThis, 'MACRO')
   rmSync(home, { recursive: true, force: true })
+  await client.close()
 })
 async function submit(instance: InstanceType<typeof QueryEngine>) {
-  try { for await (const _message of instance.submitMessage('released task')) {} } catch (error) { expect(String(error)).toContain('fixture boundary') }
+  await expect(Array.fromAsync(instance.submitMessage('released task'))).rejects.toThrow('fixture boundary')
 }
 test('approved worker initializes preset only on first released headless task and preserves human model', async () => {
   const worker = engine()
-  expect(mcpCalls).toBe(0)
+  expect(initializeMcp).not.toHaveBeenCalled()
   expect(skillCalls).toBe(0)
   expect(worker.state().sessionHooks.size).toBe(0)
   await submit(worker.instance)
-  expect(mcpCalls).toBe(1)
+  expect(initializeMcp).toHaveBeenCalledTimes(1)
+  expect(initializeMcp.mock.calls[0]?.[0]).toMatchObject({ source: 'plugin', agentType: 'plugin:reviewer' })
+  expect(connect).toHaveBeenCalledTimes(1)
+  expect(connect).toHaveBeenCalledWith('fixture', server)
   expect(skillCalls).toBe(1)
-  expect(inputOptions.messages[0].message.content).toEqual([{ type: 'text', text: 'Frozen skill reference loaded' }])
+  const preload = inputOptions?.messages?.[0]
+  if (preload?.type !== 'user') throw new Error('Missing worker skill preload')
+  expect(preload.isMeta).toBe(true)
+  expect(preload.message.content).toEqual([{ type: 'text', text: 'Frozen skill reference loaded' }])
   expect(queryOptions.userContext).toEqual({ other: 'preserve' })
   expect(inputOptions.context.options.mainLoopModel).toBe('claude-sonnet-4-5')
   const hooks = [...worker.state().sessionHooks.values()][0]?.hooks
   expect(hooks?.Stop).toHaveLength(1)
   expect(hooks?.SubagentStop).toBeUndefined()
   await submit(worker.nextEngine())
-  expect(mcpCalls).toBe(1)
+  expect(initializeMcp).toHaveBeenCalledTimes(1)
+  expect(connect).toHaveBeenCalledTimes(1)
   expect(skillCalls).toBe(1)
 })
 test('ordinary headless agents retain project context and do not activate worker presets', async () => {
   deleteEnvWithLegacy(process.env, 'TEAM_WORKER')
   const normal = engine()
   await submit(normal.instance)
-  expect(mcpCalls).toBe(0)
+  expect(initializeMcp).not.toHaveBeenCalled()
   expect(skillCalls).toBe(0)
   expect(queryOptions.userContext.claudeMd).toBe('private project instructions')
   expect(normal.state().sessionHooks.size).toBe(0)
 })
+
+test('older worker launches without preset metadata keep the --agents identity', async () => {
+  deleteEnvWithLegacy(process.env, 'TEAM_WORKER_PRESET_TYPE')
+  deleteEnvWithLegacy(process.env, 'TEAM_WORKER_PRESET_SOURCE')
+  skillName = 'plugin:review'
+  await submit(engine().instance)
+  expect(initializeMcp.mock.calls[0]?.[0]).toMatchObject({ source: 'flagSettings', agentType: 'worker' })
+})
+
+test.each(['plugin', 'built-in', 'policySettings'])('approved %s presets retain their source under plugin-only policy', async source => {
+  process.env.ECHOFLOW_TEAM_WORKER_PRESET_SOURCE = source
+  const policyCheck = spyOn(policy, 'isRestrictedToPluginOnly').mockReturnValue(true)
+  try {
+    const worker = engine()
+    await submit(worker.instance)
+    expect(initializeMcp.mock.calls[0]?.[0].source).toBe(source)
+    expect(connect).toHaveBeenCalledTimes(1)
+    expect(worker.state().sessionHooks.size).toBe(1)
+  } finally {
+    policyCheck.mockRestore()
+  }
+})
+
+test.each(['projectSettings', 'localSettings', 'userSettings', 'flagSettings', 'bundled', 'builtin'])(
+  'worker source %s cannot bypass the Agent MCP policy',
+  async source => {
+    process.env.ECHOFLOW_TEAM_WORKER_PRESET_SOURCE = source
+    const policyCheck = spyOn(policy, 'isRestrictedToPluginOnly').mockReturnValue(true)
+    try {
+      const worker = engine()
+      await expect(worker.instance.submitMessage('released').next()).rejects.toThrow('MCP server unavailable: fixture')
+      expect(connect).not.toHaveBeenCalled()
+      expect(skillCalls).toBe(0)
+      expect(worker.state().sessionHooks.size).toBe(0)
+      expect(queryOptions).toBeUndefined()
+    } finally {
+      policyCheck.mockRestore()
+    }
+  },
+)
 
 test('missing MCP or skill fails the released task before reaching the model', async () => {
   missingMcp = true

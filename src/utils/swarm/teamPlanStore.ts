@@ -1,8 +1,9 @@
+import { AsyncResource } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isValidTeamMemberName, teamPlanRecordSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanMember, type TeamPlanPatch, type TeamPlanRecord, type TeamPlanRequest, type TeamPlanRuntime } from '../../shared/teamPlan.js'
-import { lock, replaceLockedFile, withLease } from '../lockfile.js'
+import { assertHeld, lock, replaceLockedFile, withLease } from '../lockfile.js'
 import { getTeamsDir } from '../envUtils.js'
 import { assertTaskListLifecycleActive, getCanonicalTeamTaskListId, readTaskListLifecycleState, withTaskListLifecycleLock, type TaskListTerminalIdentity } from '../tasks.js'
 import { getTeamDir, readTeamFileAsync } from './teamHelpers.js'
@@ -409,7 +410,15 @@ export async function isTeamExecutionApproved(teamName: string, memberName?: str
   return false
 }
 
-export async function approveTeamPlan(teamName: string, identity: TeamPlanIdentity, requestId: string, validated: TeamPlanRecord): Promise<{ plan: TeamPlanRecord; committed: boolean }> {
+// Preparation, the actual lead start and the final commit must all make the
+// same decision about the current review, including replay of legacy approvals.
+function withPendingApproval(
+  teamName: string,
+  identity: TeamPlanIdentity,
+  requestId: string,
+  validated: TeamPlanRecord,
+  run: (plan: TeamPlanRecord, requestId: string, requestFingerprint: string) => TeamPlanMutationReceipt | Promise<TeamPlanMutationReceipt>,
+): Promise<TeamPlanMutationReceipt> {
   const normalizedRequestId = normalizeRequestId(requestId)
   return locked(teamName, async () => {
     const plan = await requireCurrent(teamName, identity)
@@ -428,6 +437,30 @@ export async function approveTeamPlan(teamName: string, identity: TeamPlanIdenti
     if (plan.revision !== identity.expectedRevision || validated.revision !== plan.revision) throw new TeamPlanError('Plan changed; review it again')
     if (plan.state !== 'review_pending') throw new TeamPlanError('Plan is not awaiting review')
     validateTeamPlanGraph(validated, true)
+    assertHeld()
+    return run(plan, normalizedRequestId, requestFingerprint)
+  })
+}
+
+export async function startIfTeamPlanPending(teamName: string, action: TeamPlanAction, validated: TeamPlanRecord, start: () => Promise<void>): Promise<void> {
+  // Invoke under the lock, but keep the async startup outside its reentrant
+  // lease. Returning or replacing the review must remain possible throughout.
+  const invoke = AsyncResource.bind(start)
+  let startup: Promise<void> | undefined
+  try {
+    await withPendingApproval(teamName, action, action.requestId, validated, plan => {
+      startup = Promise.resolve(invoke())
+      // The promise can reject before the lock has finished releasing.
+      void startup.catch(() => {})
+      return { plan, committed: false }
+    })
+  } finally {
+    await startup
+  }
+}
+
+export async function approveTeamPlan(teamName: string, identity: TeamPlanIdentity, requestId: string, validated: TeamPlanRecord): Promise<TeamPlanMutationReceipt> {
+  return withPendingApproval(teamName, identity, requestId, validated, async (plan, normalizedRequestId, requestFingerprint) => {
     const now = Date.now()
     const next: TeamPlanRecord = { ...plan, members: validated.members, state: 'launching', revision: plan.revision + 1, updatedAt: now, approvedSnapshot: { revision: plan.revision, members: structuredClone(validated.members), tasks: structuredClone(plan.tasks), leaderRuntime: structuredClone(plan.leaderRuntime), approvedAt: now, requestId: normalizedRequestId }, launch: { ...plan.launch, status: 'pending' } }
     next.requestHistory = appendRequest(next, requestResult(next, normalizedRequestId, requestFingerprint, 'approve', now))

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { approveTeamPlan, ensureTeamDraft, findTeamPlanForSession, listTeamPlansAwaitingReview, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, stageMember, submitTeamPlan, updateTeamPlanCleanup, verifyPendingEndReceipt } from './teamPlanStore.js'
+import { approveTeamPlan, ensureTeamDraft, findTeamPlanForSession, listTeamPlansAwaitingReview, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, stageMember, startIfTeamPlanPending, submitTeamPlan, updateTeamPlanCleanup, verifyPendingEndReceipt } from './teamPlanStore.js'
 import { getTeamDir, writeTeamFileAsync } from './teamHelpers.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 let root: string
@@ -76,6 +76,52 @@ test('approval request history survives a fresh read and rejects changed paramet
   changed.members[0]!.prompt = 'changed after approval'
   await expect(approveTeamPlan('review', identity(submitted), 'persistent-approval', changed)).rejects.toThrow('conflicts')
   expect((await readTeamPlan('review'))?.revision).toBe(first.plan.revision)
+})
+
+test('a legacy approval without request history still requires the frozen approval fingerprint', async () => {
+  const submitted = await submitTeamPlan('review', identity(await draft()))
+  const { plan } = await approveTeamPlan('review', identity(submitted), 'original', submitted)
+  const path = join(getTeamDir('review'), 'plan.json')
+  const legacy = { ...plan, requestHistory: undefined }
+  await writeFile(path, JSON.stringify(legacy))
+  const action = { ...identity(submitted), requestId: ' original ' }
+  let starts = 0
+  const start = async () => { starts++ }
+  await startIfTeamPlanPending('review', action, submitted, start)
+  const replay = await approveTeamPlan('review', identity(submitted), ' original ', submitted)
+  expect(replay.committed).toBe(false)
+  expect(replay.plan.approvedSnapshot).toEqual(plan.approvedSnapshot)
+  const changed = { ...submitted, tasks: [{ ...submitted.tasks[0]!, subject: 'Changed' }] }
+  await expect(startIfTeamPlanPending('review', action, changed, start)).rejects.toThrow('conflicts')
+  await expect(approveTeamPlan('review', identity(submitted), 'original', changed)).rejects.toThrow('conflicts')
+  expect(starts).toBe(0)
+  expect(await readFile(path, 'utf8')).toBe(JSON.stringify(legacy))
+})
+
+test('lead preparation can reenter the plan store without retaining approval or a stale lease', async () => {
+  const submitted = await submitTeamPlan('review', identity(await draft()))
+  const action = { ...identity(submitted), requestId: 'first' }
+  const prepared = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const preparing = startIfTeamPlanPending('review', action, submitted, async () => {
+    prepared.resolve()
+    await release.promise
+    // The roster writer checks the current lease before taking its own lock.
+    await writeTeamFileAsync('review', { name: 'review', createdAt: 2, leadAgentId: 'lead', leadSessionId: 'session', members: [] })
+  })
+  try {
+    await Promise.race([preparing, prepared.promise])
+    await replaceTeamPlan('review', action, { feedback: 'New review' }, { preserveReview: true })
+  } finally {
+    release.resolve()
+    await preparing
+  }
+  const current = (await readTeamPlan('review'))!
+  expect(current.revision).toBe(submitted.revision + 1)
+  await expect(startIfTeamPlanPending('review', action, submitted, async () => {
+    throw new Error('stale start')
+  })).rejects.toThrow('identity changed')
+  expect(await readTeamPlan('review')).toEqual(current)
 })
 
 test('plan action request history replays without calling the updater and detects conflicts', async () => {

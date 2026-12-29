@@ -25,6 +25,8 @@ type TranscriptFindMatch =
   | { kind: 'page'; index: number }
   | { kind: 'row'; rowIndex: number; rowKey: string; occurrence: number }
 
+export type TranscriptFindPosition = { session: symbol; match: TranscriptFindMatch }
+
 function findSurfaces(anchor: HTMLElement | null) {
   return {
     scope: anchor?.closest<HTMLElement>(`[${FIND_SCOPE_ATTRIBUTE}]`) ?? document.body,
@@ -43,6 +45,7 @@ function findSurfaces(anchor: HTMLElement | null) {
  */
 export function useTranscriptFind<Row>({
   enabled = true,
+  initialPosition,
   rows,
   rowKey,
   rowText,
@@ -50,6 +53,7 @@ export function useTranscriptFind<Row>({
   anchorRef,
 }: {
   enabled?: boolean
+  initialPosition?: TranscriptFindPosition | null
   rows: Row[]
   rowKey: (row: Row) => string
   /** What the row shows, in on-screen order, so occurrence N is the Nth one painted. */
@@ -61,7 +65,7 @@ export function useTranscriptFind<Row>({
   const latestRef = useRef({ rows, rowKey, rowText, revealThrough })
   latestRef.current = { rows, rowKey, rowText, revealThrough }
   const matchesRef = useRef<TranscriptFindMatch[]>([])
-  const positionRef = useRef<{ session: symbol; match: TranscriptFindMatch } | null>(null)
+  const positionRef = useRef<TranscriptFindPosition | null>(initialPosition ?? null)
   const controllerRef = useRef<ConversationFindController | null>(null)
   const [active, setActive] = useState<{ match: TranscriptFindMatch; query: string } | null>(null)
 
@@ -169,4 +173,6 @@ export function useTranscriptFind<Row>({
     }
     paintFindHighlights([...pageRanges, ...rowRanges], activeIndex)
   }, [active, anchorRef])
+
+  return positionRef
 }

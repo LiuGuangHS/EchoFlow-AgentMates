@@ -7186,12 +7186,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           msg.teamName,
           msg.members,
           teamLifecycleIdentity(msg.incarnationId, msg.createdAt),
+          msg.leadSessionId ?? sessionId,
         )
         break
       case 'team_workbench_updated':
         useTeamStore.getState().handleTeamWorkbenchUpdated(
           msg.teamName,
           teamLifecycleIdentity(msg.incarnationId, msg.createdAt),
+          msg.leadSessionId ?? sessionId,
         )
         break
       case 'team_deleted':

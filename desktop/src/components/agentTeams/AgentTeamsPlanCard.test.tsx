@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import * as phone from '@/lib/phoneWorkspace'
 import { endConnection } from '@/api/connectionLifetime'
 import { teamPlansApi, type TeamRuntimeControl } from '@/api/teamPlans'
 import { wsManager } from '@/api/websocket'
@@ -61,6 +62,66 @@ async function open() {
 }
 
 describe('AgentTeamsPlanCard', () => {
+  it.each(['local', 'LAN', 'public'])('offers only reachable Android plan actions on %s', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (device === 'local') workspace.projectRoot = '/projects'
+    workspace.remote = device === 'public'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { mock.mockRestore() })
+    const interrupted = { ...fixture(), state: 'interrupted' as const }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: interrupted })
+    await open()
+    const recover = screen.queryByRole('button', { name: 'Restore paused team' })
+    if (workspace.remote) expect(recover).toBeNull()
+    else expect(recover).toBeEnabled()
+    vi.mocked(teamPlansApi.act).mockResolvedValueOnce({ plan: { ...interrupted, revision: 2, state: 'cancelled' } })
+    fireEvent.click(screen.getByRole('button', { name: 'End team' }))
+    await waitFor(() => expect(useTeamPlanStore.getState().bySession.session?.plan?.state).toBe('cancelled'))
+    expect(teamPlansApi.act).toHaveBeenCalledExactlyOnceWith(interrupted, 'end', expect.any(String), undefined)
+    const plan = { ...fixture(), state: 'running' as const, planId: 'next' }
+    const control: TeamRuntimeControl = { revision: 2, state: 'partial', members: [
+      { ...plan.members[0]!, sessionId: 'worker', state: 'start_failed', requestIds: [], selectable: true },
+      { ...plan.members[1]!, sessionId: 'reviewer', state: 'running', requestIds: [], selectable: false },
+    ] }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan, control })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.getByRole('status')).toHaveTextContent('Paused · 1/2')
+    expect(Boolean(screen.queryByRole('button', { name: 'Pause' }))).toBe(!workspace.remote)
+    expect(Boolean(screen.queryByRole('button', { name: /Resume/ }))).toBe(!workspace.remote)
+    expect(teamPlansApi.control).not.toHaveBeenCalled()
+  })
+
+  it.each(['local', 'LAN'])('keeps Android team recovery on %s paused until the user resumes a selected member', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (device === 'local') workspace.projectRoot = '/projects'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { mock.mockRestore() })
+    const interrupted: TeamPlanRecord = { ...fixture(), state: 'interrupted' }
+    const plan: TeamPlanRecord = { ...interrupted, state: 'running', revision: 2 }
+    const control: TeamRuntimeControl = { revision: 1, state: 'paused', members: [
+      { ...plan.members[0]!, sessionId: 'worker', state: 'paused', requestIds: [], selectable: true },
+      { ...plan.members[1]!, sessionId: 'reviewer', state: 'unknown', requestIds: [], selectable: false },
+    ] }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: interrupted })
+    await open()
+    const recover = screen.getByRole('button', { name: 'Restore paused team' })
+    vi.mocked(teamPlansApi.act).mockResolvedValueOnce({ plan, control })
+    fireEvent.click(recover)
+    const resume = await screen.findByRole('button', { name: /Resume/ })
+    expect(teamPlansApi.act).toHaveBeenCalledExactlyOnceWith(interrupted, 'recover', expect.any(String), undefined)
+    expect(screen.getByRole('status')).toHaveTextContent('Paused')
+    expect(screen.getByRole('checkbox', { name: 'Reviewer' })).toBeDisabled()
+    expect(resume).toBeDisabled()
+    expect(teamPlansApi.control).not.toHaveBeenCalled()
+    vi.mocked(teamPlansApi.control).mockResolvedValueOnce({ plan, control: { ...control, state: 'partial', revision: 2 } })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Builder' }))
+    fireEvent.click(resume)
+    await waitFor(() => expect(useTeamPlanStore.getState().bySession.session?.control?.revision).toBe(2))
+    expect(teamPlansApi.control).toHaveBeenCalledExactlyOnceWith(plan, 'resume', 1, expect.any(String), [
+      { id: 'build', sessionId: 'worker' },
+    ])
+  })
+
   it('freezes a running roster and resumes only the failed member with the selected model', async () => {
     const plan: TeamPlanRecord = { ...fixture(), state: 'running' }
     const runtime = plan.members[0]!.runtime
@@ -276,6 +337,130 @@ describe('AgentTeamsPlanCard', () => {
     expect(screen.getByRole('button', { name: 'Builder · Provider and model' })).toHaveTextContent('economy / cheap')
     fireEvent.click(screen.getByRole('button', { name: 'Apply my edits to latest plan' }))
     expect(screen.getByRole('button', { name: 'Approve and launch' })).toBeEnabled()
+  })
+
+  it.each([
+    ['Builder · Agent preset', 'Replacement · Agent preset'],
+    ['Implement task · Assigned member', 'Replacement task · Assigned member'],
+  ])('retires %s when the refreshed draft reuses the row ID', async (before, after) => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: before }))
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    const option = screen.getByRole('option', { name: /^reviewer/i })
+    const refresh = () => act(async () => useTeamPlanStore.getState().refresh('session'))
+    await refresh()
+    expect(list).toHaveFocus()
+    expect(list).toHaveAttribute('aria-activedescendant', option.id)
+
+    const plan = fixture()
+    plan.revision++
+    plan.members[0]!.name = 'Replacement'
+    plan.tasks[0]!.subject = 'Replacement task'
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await refresh()
+    fireEvent.keyDown(list, { key: 'Enter' })
+    fireEvent.click(option)
+    expect(useTeamPlanStore.getState().bySession.session!.draft).toMatchObject({
+      revision: 2, dirty: false, members: plan.members, tasks: plan.tasks,
+    })
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement)
+    expect(screen.getByTestId('team-plan-save')).toBeDisabled()
+    expect(teamPlansApi.save).not.toHaveBeenCalled()
+
+    const trigger = screen.getByRole('button', { name: after })
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    const current = screen.getByRole('listbox')
+    fireEvent.keyDown(current, { key: 'ArrowDown' })
+    fireEvent.keyDown(current, { key: 'Enter' })
+    expect(trigger).toHaveFocus()
+    vi.mocked(teamPlansApi.save).mockResolvedValueOnce({ plan: { ...plan, revision: 3 } })
+    fireEvent.click(screen.getByTestId('team-plan-save'))
+    await waitFor(() => expect(teamPlansApi.save).toHaveBeenCalledOnce())
+    const [target, edits] = vi.mocked(teamPlansApi.save).mock.calls[0]!
+    expect(target).toEqual(plan)
+    if (after.includes('Agent preset')) expect(edits.members[0]!.agentType).toBe('reviewer')
+    else expect(edits.tasks[0]!.ownerId).toBe('review')
+  })
+
+  it('ignores a task confirmation between the store refresh and the editor render', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Implement task · Assigned member' }))
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    const plan = fixture()
+    plan.revision++
+    plan.tasks[0]!.subject = 'Replacement task'
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    const unsubscribe = useTeamPlanStore.subscribe((state, previous) => {
+      if (state.bySession.session?.draft?.revision !== previous.bySession.session?.draft?.revision) {
+        fireEvent.keyDown(list, { key: 'Enter' })
+      }
+    })
+    try {
+      await act(async () => useTeamPlanStore.getState().refresh('session'))
+    } finally {
+      unsubscribe()
+    }
+    expect(useTeamPlanStore.getState().bySession.session!.draft).toMatchObject({
+      revision: 2, dirty: false, tasks: plan.tasks,
+    })
+    expect(teamPlansApi.save).not.toHaveBeenCalled()
+  })
+
+  it('requires a fresh batch selection after a draft replacement with the same member IDs', async () => {
+    await open()
+    const selectAll = screen.getByRole('checkbox', { name: 'Select all members' })
+    fireEvent.click(selectAll)
+    const batch = screen.getByRole('button', { name: 'Set model for selected members' })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(selectAll).toBeChecked()
+    const plan = fixture()
+    plan.revision++
+    plan.members.reverse()
+    plan.members[0]!.name = 'Replacement'
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    fireEvent.click(batch)
+    expect(useTeamPlanStore.getState().bySession.session!.draft?.dirty).toBe(false)
+    expect(selectAll).not.toBeChecked()
+    expect(batch).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Replacement' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Set model for selected members' }))
+    expect(useTeamPlanStore.getState().bySession.session!.draft!.members.map(member => member.runtime.modelId))
+      .toEqual(['cheap', 'small'])
+  })
+
+  it('retires a member model choice when the draft reuses the member ID', async () => {
+    await open()
+    const model = screen.getByRole('button', { name: 'Builder · Provider and model' })
+    model.focus()
+    const plan = fixture()
+    plan.revision++
+    plan.members[0]!.name = 'Replacement'
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    fireEvent.click(model)
+    expect(useTeamPlanStore.getState().bySession.session!.draft?.dirty).toBe(false)
+    expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement)
+    fireEvent.click(screen.getByRole('button', { name: 'Replacement · Provider and model' }))
+    expect(useTeamPlanStore.getState().bySession.session!.draft!.members[0]!.runtime.modelId).toBe('cheap')
+  })
+
+  it('retires a batch model choice when the checked members change within a revision', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all members' }))
+    const batch = screen.getByRole('button', { name: 'Set model for selected members' })
+    const builder = screen.getByRole('checkbox', { name: 'Builder' })
+    builder.focus()
+    fireEvent.click(builder)
+    fireEvent.click(batch)
+    expect(useTeamPlanStore.getState().bySession.session!.draft?.dirty).toBe(false)
+    expect(builder).toHaveFocus()
+    fireEvent.click(screen.getByRole('button', { name: 'Set model for selected members' }))
+    expect(useTeamPlanStore.getState().bySession.session!.draft!.members.map(member => member.runtime.modelId))
+      .toEqual(['small', 'cheap'])
   })
 
   it('requires saving preset changes before approval and never retries interrupted execution', async () => {
@@ -518,6 +703,7 @@ describe('AgentTeamsPlanCard', () => {
     fireEvent.click(screen.getByTestId('team-plan-end'))
     await screen.findByText('end failed')
     await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.queryByRole('button', { name: 'Restore paused team' })).not.toBeInTheDocument()
     expect(screen.queryByTestId('team-plan-stop')).not.toBeInTheDocument()
     expect(teamPlansApi.act).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByRole('button', { name: t('teamPlan.retryEnd') }))

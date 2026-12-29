@@ -58,7 +58,7 @@ export async function handleTeamsApi(
       const action = segments[4]
       if (action === 'approve') {
         return Response.json({ plan: await teamPlanService.approve(teamName, parsed.data, {
-          startLeader: sessionId => ensureCliSessionStartedForControl(sessionId, requestUrl),
+          startLeader: (sessionId, startIfPending) => ensureCliSessionStartedForControl(sessionId, requestUrl, startIfPending),
         }) })
       }
       if (action === 'return' || action === 'cancel' || action === 'retry' || action === 'end') return Response.json({ plan: await teamPlanService.action(teamName, action, parsed.data) })

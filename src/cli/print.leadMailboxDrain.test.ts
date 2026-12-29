@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 
 const home = mkdtempSync(join(tmpdir(), 'lead-mailbox-drain-'))
 const originalEnv = { ...process.env }
@@ -109,14 +110,14 @@ test('delivers mail the last teammate left behind, with its summary, before the 
     [],
     [],
     [],
-    (() => undefined) as never,
+    unexpectedToolCall,
     {},
     () => state,
     update => {
       state = update(state)
     },
     [],
-    { outputFormat: 'stream-json' } as never,
+    streamJsonOptions,
   )
   const drained = (async () => {
     for await (const _ of output) {

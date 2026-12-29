@@ -18,6 +18,80 @@ afterEach(() => {
   useTeamPlanStore.setState({ bySession: {} })
 })
 
+function controlledTeam(control: TeamRuntimeControl, requestId = 'approve') {
+  const leaderRuntime = { providerId: 'fixture', modelId: 'old' }
+  const plan: TeamPlanRecord = {
+    schemaVersion: 1, sessionId: 'lead', planId: 'p', teamName: 'team', incarnationId: 'i',
+    revision: 3, state: 'running', workDir: '/fixture', createdAt: 1, updatedAt: 3,
+    leaderRuntime, members: [], tasks: [],
+    approvedSnapshot: { requestId, revision: 1, approvedAt: 2, leaderRuntime, members: [], tasks: [] },
+  }
+  return { plan, control, loading: false, busy: false, error: null, conflict: false }
+}
+
+it('counts confirmed holds separately from unknown exits and never resumes an approval', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const runtime = { providerId: 'fixture', modelId: 'old' }
+  const held: TeamRuntimeControl['members'] = [
+    { id: 'a', name: 'Build', sessionId: 'a1', state: 'paused', runtime, selectable: true, requestIds: [] },
+    { id: 'b', name: 'Review', sessionId: 'b1', state: 'waiting_approval', runtime, selectable: false, requestIds: ['req'] },
+  ]
+  const entry = controlledTeam({ revision: 3, state: 'partial', members: [
+    ...held, { id: 'c', name: 'Check', sessionId: 'c1', state: 'unknown', runtime, selectable: false, requestIds: [] },
+  ] })
+  useTeamPlanStore.setState({ bySession: { lead: entry } })
+  render(<TeamRuntimeControls sessionId="lead" />)
+  expect(screen.getByRole('status')).toHaveTextContent('Paused · 2/3')
+  expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
+  expect(screen.getByRole('checkbox', { name: 'Check' })).toBeDisabled()
+  act(() => useTeamPlanStore.setState({ bySession: { lead: controlledTeam({ revision: 4, state: 'partial', members: held }) } }))
+  expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull()
+  expect(screen.getByRole('checkbox', { name: 'Review' })).toBeDisabled()
+  expect(screen.getByRole('checkbox', { name: 'Build' })).toBeEnabled()
+})
+
+it('shows a live addition alongside the frozen parent and accepts an equivalent poll during Pause', async () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const runtime = { providerId: 'fixture', modelId: 'old' }
+  const entry = controlledTeam({ revision: 2, state: 'paused', members: [
+    { id: 'a', name: 'Review', sessionId: 'a1', state: 'waiting_approval', runtime, selectable: false, requestIds: ['req'] },
+    { id: 'b', name: 'Build', sessionId: 'b1', state: 'idle', runtime, selectable: false, requestIds: [] },
+  ] })
+  entry.plan.parentPlanId = 'parent'
+  entry.plan.launch = { status: 'running', memberIds: { b: 'b1' } }
+  const send = vi.spyOn(teamPlansApi, 'control').mockResolvedValue(entry)
+  useTeamPlanStore.setState({ bySession: { lead: entry } })
+  render(<TeamRuntimeControls sessionId="lead" />)
+  expect(screen.getByRole('status')).toHaveTextContent('Paused · 1/2')
+  expect(screen.getByRole('checkbox', { name: 'Review' })).toBeDisabled()
+  const pause = screen.getByRole('button', { name: 'Pause' })
+  pause.addEventListener('click', () => useTeamPlanStore.setState({ bySession: { lead: structuredClone(entry) } }), { once: true })
+  await act(async () => { fireEvent.click(pause) })
+  expect(send).toHaveBeenCalledExactlyOnceWith(entry.plan, 'pause', 2, expect.any(String), undefined)
+})
+
+it.each(['approval', 'control'])('retires a rendered resume and selection when the %s changes during click', change => {
+  useSettingsStore.setState({ locale: 'en' })
+  const runtime = { providerId: 'fixture', modelId: 'old' }
+  const entry = controlledTeam({ revision: 1, state: 'paused', members: [
+    { id: 'a', name: 'Build', sessionId: 'a1', state: 'paused', runtime, selectable: true, requestIds: [] },
+  ] })
+  const next = change === 'approval' ? controlledTeam(entry.control, 'retry')
+    : controlledTeam({ ...entry.control, revision: 2 })
+  const send = vi.spyOn(teamPlansApi, 'control').mockResolvedValue(next)
+  const approve = vi.spyOn(teamPlansApi, 'act').mockResolvedValue(next)
+  useTeamPlanStore.setState({ bySession: { lead: entry } })
+  render(<TeamRuntimeControls sessionId="lead" />)
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Build' }))
+  const resume = screen.getByRole('button', { name: /Resume/ })
+  resume.addEventListener('click', () => useTeamPlanStore.setState({ bySession: { lead: next } }), { once: true })
+  fireEvent.click(resume)
+  expect(send).not.toHaveBeenCalled()
+  expect(approve).not.toHaveBeenCalled()
+  expect(screen.getByRole('checkbox', { name: 'Build' })).not.toBeChecked()
+  expect(screen.getByRole('button', { name: /Resume/ })).toBeDisabled()
+})
+
 it('keeps running controls compact and shows individual durations after partial recovery', async () => {
   useSettingsStore.setState({ locale: 'en' })
   const plan = { sessionId: 'lead', planId: 'p', incarnationId: 'i', revision: 3, state: 'running', members: [], tasks: [] } as unknown as TeamPlanRecord

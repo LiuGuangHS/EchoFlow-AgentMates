@@ -93,6 +93,23 @@ const MEMBER_PITCH = 200
 const MEMBER_SLOT_WIDTH = 176
 const LANE_TOP = 410
 
+function revealOffset(start: number, size: number, available: number): number {
+  // Leave room for the focus ring. In very small panes keep the leading edge visible.
+  const margin = Math.min(8, Math.max(0, (available - size) / 2))
+  if (start < margin || size > available) return start - margin
+  return Math.max(0, start + size + margin - available)
+}
+
+function frameTask(left: number, width: number, memberCenters: number[]): number {
+  // A teammate and a task can fit even when centering either would clip the other.
+  for (const center of memberCenters) {
+    const start = Math.min(left, center - MEMBER_SLOT_WIDTH / 2)
+    const end = Math.max(left + TASK_WIDTH, center + MEMBER_SLOT_WIDTH / 2)
+    if (end - start <= width) return Math.max(0, Math.round((start + end - width) / 2))
+  }
+  return left + (TASK_WIDTH - width) / 2
+}
+
 function aliases(value: string | undefined): string[] {
   const normalized = value?.trim().toLowerCase()
   if (!normalized) return []
@@ -119,13 +136,13 @@ function isSelectedMember(member: TeamMember, selectedMemberId: string | null | 
 }
 
 function memberStatusColor(state: MemberWorkState): string {
-  if (state === 'error') return 'var(--color-error)'
-  if (state === 'working') return 'var(--color-text-primary)'
-  if (state === 'exited' || state === 'stopped') return 'var(--color-text-tertiary)'
+  if (state === 'working' || state === 'error') return 'var(--color-text-primary)'
   return 'var(--color-text-secondary)'
 }
 
 function memberDotColor(state: MemberWorkState): string {
+  if (state === 'error') return 'var(--color-error)'
+  if (state === 'exited' || state === 'stopped') return 'var(--color-text-tertiary)'
   if (state === 'working') return 'var(--color-info)'
   if (state === 'restarting') return 'var(--color-info)'
   // The raw warning accent is too light for label text, but reads as a fill.
@@ -158,7 +175,7 @@ function stalledColors(state: StalledTaskOwnerState) {
   if (state === 'retrying') {
     return { background: 'var(--color-warning-container)', foreground: 'var(--color-on-warning-container)', border: 'var(--color-warning)' }
   }
-  return { background: 'var(--color-surface-container-high)', foreground: 'var(--color-text-secondary)', border: 'var(--color-border-strong)' }
+  return { background: 'var(--color-surface-container-high)', foreground: 'var(--color-text-primary)', border: 'var(--color-border-strong)' }
 }
 
 function memberTaskChipStyle(task: TeamWorkbenchTask, next: boolean, accent: string) {
@@ -218,8 +235,8 @@ function taskStateColors(state: WorkbenchTaskState, accent: string) {
     background: 'var(--color-background)',
     border: 'var(--color-border)',
     pillBackground: 'var(--color-background)',
-    pillForeground: 'var(--color-text-tertiary)',
-    title: 'var(--color-text-tertiary)',
+    pillForeground: 'var(--color-text-secondary)',
+    title: 'var(--color-text-secondary)',
     progress: accent,
   }
 }
@@ -542,15 +559,15 @@ function MemberNode({
     <button
       type="button"
       data-testid={`agent-teams-canvas-member-${member.agentId}`}
+      data-member-id={member.agentId}
       data-member-state={state}
       data-avatar-key={getMemberAvatarKey(member, isLead)}
-      aria-label={memberName(member)}
       aria-pressed={selected}
       onClick={onSelect}
       className="agent-teams-person absolute z-[var(--z-sticky)] flex w-[176px] cursor-pointer flex-col items-center rounded-[var(--radius-lg)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-background)]"
       style={{ left: centerX - MEMBER_SLOT_WIDTH / 2, top }}
     >
-      <span className="relative block" style={{ width: avatarSize, height: avatarSize }}>
+      <span className="agent-teams-avatar relative block" style={{ width: avatarSize, height: avatarSize }}>
         <img
           aria-hidden="true"
           alt=""
@@ -620,7 +637,7 @@ function MemberNode({
           {stateLabel}
         </span>
         {isLead ? (
-          <span className="shrink-0 text-[var(--color-text-tertiary)]">
+          <span className="shrink-0">
             · {t('agentTeams.member.inbox', { count: position.inbox })}
           </span>
         ) : null}
@@ -660,7 +677,6 @@ function TaskCard({
   snapshot,
   members,
   focused,
-  dimmed,
   justUnlocked,
   onHover,
   onHoverEnd,
@@ -673,7 +689,6 @@ function TaskCard({
   snapshot: TeamWorkbenchSnapshot
   members: TeamMember[]
   focused: boolean
-  dimmed: boolean
   justUnlocked: boolean
   onHover: () => void
   onHoverEnd: () => void
@@ -710,23 +725,21 @@ function TaskCard({
       data-depth={depth}
       data-chain-active={focused ? 'true' : 'false'}
       data-stalled={stalled}
-      aria-label={`${task.subject}, ${stalled && owner ? memberStateLabel(stalled, owner.member, t) : taskStateLabel(state, t)}`}
       onClick={onSelect}
       onMouseEnter={onHover}
       onMouseLeave={onHoverEnd}
       onFocus={onFocus}
       onBlur={onBlur}
-      className="agent-teams-task absolute z-[var(--z-sticky)] flex h-[92px] w-[200px] cursor-pointer flex-col gap-[5px] rounded-[var(--radius-md)] border p-[9px_10px] text-left shadow-none outline-none transition-[opacity,border-color,box-shadow,transform] hover:-translate-y-px hover:border-[var(--color-border-strong)] hover:shadow-[var(--shadow-card)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-background)] active:translate-y-0"
+      className="agent-teams-task absolute z-[var(--z-sticky)] flex h-[92px] w-[200px] cursor-pointer flex-col gap-[5px] rounded-[var(--radius-md)] border p-[9px_10px] text-left shadow-none outline-none hover:-translate-y-px hover:shadow-[var(--shadow-card)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-background)] active:translate-y-0"
       style={{
         left: x,
         top: y,
-        backgroundColor: colors.background,
-        borderColor: justUnlocked ? 'var(--color-success)' : stall?.border ?? colors.border,
-        opacity: dimmed ? 0.34 : state === 'blocked' ? 0.72 : 1,
+        backgroundColor: focused ? 'var(--color-surface-container-lowest)' : colors.background,
+        borderColor: justUnlocked ? 'var(--color-success)' : stall?.border ?? (focused ? 'var(--color-border-focus)' : colors.border),
       }}
     >
       <span className="flex items-center justify-between gap-1.5">
-        <span data-task-id={task.id} className="shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-tertiary)]">
+        <span data-task-id={task.id} className="shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-secondary)]">
           #{task.id}
         </span>
         <span
@@ -758,7 +771,7 @@ function TaskCard({
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-[var(--color-text-secondary)]" title={owner?.inferred ? t('agentTeams.task.reconstructedOwner') : undefined}>
           {ownerLabel}
         </span>
-        <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-[var(--color-text-tertiary)]">
+        <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-[var(--color-text-secondary)]">
           {dependencies
             ? state === 'blocked'
               ? `${t('agentTeams.task.dependsOn')} ${dependencies}`
@@ -817,54 +830,72 @@ export function AgentTeamsCanvas({
     [naturalWidth, snapshot.tasks],
   )
   const viewportRef = useRef<HTMLDivElement>(null)
-  // Only reframe a split pane if the reader has not panned away from our last position.
-  const view = useRef({ left: 0, splitView, positioned: false, manual: false })
+  const view = useRef({ left: 0, top: 0, splitView, positioned: false, manual: false })
   // Layout orders tasks by lane. Parallel tasks may share a single off-screen lane.
   const firstTask = layout.tasks[0]
-  const rosterCenter = leadMember ? layout.width / 2 : undefined
+  const leadCenter = layout.width / 2
+  const workerStart = leadCenter - Math.max(0, workers.length - 1) * MEMBER_PITCH / 2
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current
-    if (!viewport || (!splitView && !view.current.splitView && view.current.positioned)) return
+    if (!viewport) return
 
     const positionInitialView = (width: number) => {
       // Widening the viewport can clamp the browser's scroll position.
-      const previous = view.current.left
-      const clamped = Math.min(previous, Math.max(0, layout.width - width))
-      if (view.current.manual) {
+      const previous = view.current
+      const clamped = Math.min(previous.left, Math.max(0, layout.width - width))
+      if (previous.manual) {
         if (viewport.scrollLeft !== clamped) viewport.scrollLeft = clamped
         return
       }
-      if (viewport.scrollTop !== 0 || (viewport.scrollLeft !== previous && viewport.scrollLeft !== clamped)) return
+      const height = viewport.clientHeight
+      const clampedTop = Math.min(previous.top, Math.max(0, layout.height - height))
+      if (viewport.scrollTop !== clampedTop || (viewport.scrollLeft !== previous.left && viewport.scrollLeft !== clamped)) return
 
-      const centerX = firstTask ? firstTask.x + TASK_WIDTH / 2 : rosterCenter
-      const nodeWidth = firstTask ? TASK_WIDTH : MEMBER_SLOT_WIDTH
+      // The playback toolbar can wrap onto another line. Follow its height
+      // until the reader pans, without recentering the lane on each frame.
+      if (firstTask && height > 0) {
+        const bottom = firstTask.y + TASK_HEIGHT
+        const top = bottom > height ? Math.max(LEAD_BUS_Y - 12, bottom + 6 - height) : 0
+        if (viewport.scrollTop !== top) viewport.scrollTop = top
+        previous.top = viewport.scrollTop
+      }
+      if (!splitView && !previous.splitView && previous.positioned) return
+
+      const active = firstTask?.state === 'completed' ? layout.tasks.find(item => item.state === 'running') : undefined
+      const entry = active ?? firstTask
       let left = 0
       if (splitView) {
         // Center small teams in the remaining space, keeping the first lane in reach.
         left = Math.max(0, Math.min((layout.width - width) / 2, layout.lanes[0]?.x ?? layout.width))
-      } else if (centerX !== undefined && centerX + nodeWidth / 2 > width) {
-        left = centerX - width / 2
+      } else if (entry && entry.x + TASK_WIDTH > width) {
+        const centers = workers.map((_, index) => workerStart + index * MEMBER_PITCH)
+        if (leadMember) centers.unshift(leadCenter)
+        left = frameTask(entry.x, width, centers)
+      } else if (!entry && leadMember && leadCenter + MEMBER_SLOT_WIDTH / 2 > width) {
+        left = leadCenter - width / 2
       }
       if (viewport.scrollLeft !== left) viewport.scrollLeft = left
-      view.current = { left: viewport.scrollLeft, splitView, positioned: !!firstTask, manual: false }
+      previous.left = viewport.scrollLeft
+      previous.splitView = splitView
+      previous.positioned = !!firstTask
     }
 
     const width = viewport.clientWidth
     if (width > 0) {
       positionInitialView(width)
-      if (!splitView) return
+      if (!splitView && !viewport.clientHeight) return
     }
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => {
       const measuredWidth = viewport.clientWidth
       if (measuredWidth === 0) return
-      if (!splitView) observer.disconnect()
+      if (!splitView && !viewport.clientHeight) observer.disconnect()
       positionInitialView(measuredWidth)
     })
     observer.observe(viewport)
     return () => observer.disconnect()
-  }, [firstTask, layout, rosterCenter, splitView])
+  }, [firstTask, layout, leadCenter, leadMember, splitView, workerStart, workers])
 
   const timeline = snapshots.length > 0 ? snapshots : [snapshot]
   const timelineIndex = snapshots.length > 0
@@ -872,8 +903,6 @@ export function AgentTeamsCanvas({
     : 0
   const membersByPosition = useMemo(() => {
     const result: MemberPosition[] = []
-    const leadCenter = layout.width / 2
-    const workerStart = leadCenter - Math.max(0, workers.length - 1) * MEMBER_PITCH / 2
     const addMember = (member: TeamMember, isLead: boolean, centerX: number, index: number) => {
       const ownedTasks = snapshot.tasks.filter(task => taskBelongsToMember(task, member, snapshot))
       const completed = ownedTasks.filter(task => task.status === 'completed').length
@@ -902,12 +931,14 @@ export function AgentTeamsCanvas({
     return result
   }, [
     layout,
+    leadCenter,
     leadIsStreaming,
     leadMember,
     snapshot,
     timeline,
     timelineIndex,
     uniqueMembers,
+    workerStart,
     workers,
   ])
   const leadPosition = membersByPosition.find(position => position.isLead)
@@ -964,6 +995,15 @@ export function AgentTeamsCanvas({
     <div
       ref={viewportRef}
       data-testid="agent-teams-canvas-viewport"
+      onFocus={({ target, currentTarget: viewport }) => {
+        // The browser can consider a few visible pixels enough for Tab. Only
+        // pan this canvas, keeping the surrounding workspace at its position.
+        if (!target.matches('button:is(:focus-visible)') || !viewport.clientWidth || !viewport.clientHeight) return
+        const frame = viewport.getBoundingClientRect()
+        const card = target.getBoundingClientRect()
+        viewport.scrollLeft += revealOffset(card.left - frame.left, card.width, viewport.clientWidth)
+        viewport.scrollTop += revealOffset(card.top - frame.top, card.height, viewport.clientHeight)
+      }}
       onScroll={({ currentTarget }) => {
         // Preserve the requested offset across a temporary clamp when the rail closes.
         const limit = Math.max(0, layout.width - currentTarget.clientWidth)
@@ -971,8 +1011,10 @@ export function AgentTeamsCanvas({
           view.current.left = currentTarget.scrollLeft
           view.current.manual = true
         }
+        const bottom = Math.max(0, layout.height - currentTarget.clientHeight)
+        if (currentTarget.scrollTop !== Math.min(view.current.top, bottom)) view.current.manual = true
       }}
-      className="@container h-full min-h-0 min-w-0 overflow-auto bg-[var(--color-background)] text-[var(--color-text-primary)]"
+      className="h-full min-h-0 min-w-0 overflow-auto bg-[var(--color-background)] text-[var(--color-text-primary)] [container-type:size]"
     >
       <div
         data-testid="agent-teams-canvas"
@@ -1168,7 +1210,7 @@ export function AgentTeamsCanvas({
               <span className="truncate text-[11px] font-semibold text-[var(--color-text-secondary)]">
                 {title}
               </span>
-              <span className="shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-tertiary)]">
+              <span className="shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-secondary)]">
                 {completed}/{lane.count}
               </span>
             </div>
@@ -1195,7 +1237,6 @@ export function AgentTeamsCanvas({
             snapshot={snapshot}
             members={uniqueMembers}
             focused={Boolean(focusedChain?.has(positioned.task.id))}
-            dimmed={Boolean(focusedChain && !focusedChain.has(positioned.task.id))}
             justUnlocked={justUnlockedIds.has(positioned.task.id)}
             onHover={() => setHoveredTaskId(positioned.task.id)}
             onHoverEnd={() => setHoveredTaskId(current => current === positioned.task.id ? null : current)}

@@ -211,6 +211,13 @@ function sameTeamMember(left: TeamMember, right: TeamMember): boolean {
   return leftAliases.some(alias => rightAliases.includes(alias))
 }
 
+function sameWorkbenchRun(left: TeamWorkbenchSnapshot['team'], right: TeamWorkbenchSnapshot['team']): boolean {
+  return left.name === right.name &&
+    left.leadSessionId === right.leadSessionId &&
+    left.incarnationId === right.incarnationId &&
+    (Boolean(left.incarnationId) || left.createdAt === right.createdAt)
+}
+
 /**
  * Team config is a mutable live roster, while the workbench is a run history.
  * Rebuild the roster by replaying snapshots so a teammate removed during
@@ -223,8 +230,10 @@ export function snapshotWithHistoricalMembers(
   const selected = snapshots[selectedIndex]
   if (!selected) return undefined
 
+  let first = selectedIndex
+  while (first > 0 && sameWorkbenchRun(snapshots[first - 1]!.team, selected.team)) first -= 1
   let members: TeamMember[] = []
-  for (const snapshot of snapshots.slice(0, selectedIndex + 1)) {
+  for (const snapshot of snapshots.slice(first, selectedIndex + 1)) {
     const remaining = [...snapshot.team.members]
     members = members.map((historicalMember) => {
       const currentIndex = remaining.findIndex(member => sameTeamMember(historicalMember, member))
@@ -234,21 +243,31 @@ export function snapshotWithHistoricalMembers(
           status: historicalMember.status === 'error' ? 'error' : 'completed',
         }
       }
-      const [currentMember] = remaining.splice(currentIndex, 1)
-      const merged = {
+      const currentMember = remaining.splice(currentIndex, 1)[0]!
+      // Name aliases locate a roster slot, but a replacement execution has
+      // its own model, provider and effort, even when some are still unknown.
+      if (currentMember.agentId !== historicalMember.agentId ||
+          currentMember.sessionId !== historicalMember.sessionId) return currentMember
+      const hasModel = typeof currentMember.model === 'string' && currentMember.model.trim() !== ''
+      const providerChanged = currentMember.providerId !== undefined &&
+        currentMember.providerId !== historicalMember.providerId
+      return {
         ...historicalMember,
-        ...currentMember!,
+        ...currentMember,
+        // A frame without a turn marker falls back to its own roster status.
+        activity: currentMember.activity,
         // A frame records its failure state by omission once it clears, so an
         // earlier frame's failure must not outlive the recovery.
-        lastError: currentMember!.lastError,
-        autoRetry: currentMember!.autoRetry,
+        lastError: currentMember.lastError,
+        autoRetry: currentMember.autoRetry,
+        model: hasModel ? currentMember.model : historicalMember.model,
+        providerId: currentMember.providerId === undefined ? historicalMember.providerId : currentMember.providerId,
+        providerName: currentMember.providerName ?? (providerChanged ? undefined : historicalMember.providerName),
+        // A full model/provider selection omits effort when reset to automatic.
+        effortLevel: providerChanged || (hasModel && currentMember.providerId !== undefined)
+          ? currentMember.effortLevel
+          : currentMember.effortLevel ?? historicalMember.effortLevel,
       }
-      // A later frame can land with `model: undefined`, which would clobber a
-      // model already learned from an earlier snapshot. Restore the historical
-      // model when the incoming member has no model of its own.
-      const currentModel = currentMember?.model
-      const hasCurrentModel = typeof currentModel === 'string' && currentModel.trim() !== ''
-      return hasCurrentModel ? merged : { ...merged, model: historicalMember.model }
     })
     members.push(...remaining)
   }
@@ -564,8 +583,8 @@ export function runningTaskForMember(
  * through the smaller tasks it created underneath. Picking the first owned task
  * therefore parked every member on its umbrella, because the task list is
  * ordered by id and the umbrella was created first. Reading the snapshot
- * history instead -- which task most recently *became* `in_progress` -- follows
- * the member through its actual work.
+ * history instead follows the most recent task to enter `in_progress` under
+ * this member, including transfers and reopened tasks.
  */
 export function currentTaskForMember(
   snapshots: TeamWorkbenchSnapshot[],
@@ -574,29 +593,36 @@ export function currentTaskForMember(
 ): TeamWorkbenchTask | undefined {
   const selected = snapshots[selectedIndex]
   if (!selected) return undefined
-  const running = selected.tasks.filter((task) => (
+  let running = selected.tasks.filter((task) => (
     task.status === 'in_progress' && taskOwnedByMember(task, member, selected)
   ))
   if (running.length <= 1) return running[0]
 
-  const startedBefore = new Set<string>()
-  let latest: TeamWorkbenchTask | undefined
-  for (const snapshot of snapshots.slice(0, selectedIndex + 1)) {
-    for (const task of snapshot.tasks) {
-      if (task.status !== 'in_progress') continue
-      if (!startedBefore.has(task.id)) {
-        startedBefore.add(task.id)
-        const match = running.find((candidate) => candidate.id === task.id)
-        if (match) latest = match
-      }
-    }
-  }
-  if (latest) return latest
+  // Walk back only while every candidate was continuously running for this
+  // member. The first gap identifies the latest start, even for a reused id.
+  const { team } = selected
+  for (let index = selectedIndex - 1; index >= 0; index -= 1) {
+    const previous = snapshots[index]!
+    if (!sameWorkbenchRun(previous.team, team)) break
 
-  // A timeline that starts mid-run (an archive opened cold) never witnessed the
-  // transitions. A task that blocks nothing is a leaf the member is doing now,
-  // whereas an umbrella task exists to hold others up.
-  return running.find((task) => task.blocks.length === 0) ??
+    const previousById = new Map(previous.tasks.map(task => [task.id, task]))
+    const started = running.filter(task => {
+      const before = previousById.get(task.id)
+      return before?.status !== 'in_progress' ||
+        before.taskListId !== task.taskListId ||
+        !taskOwnedByMember(before, member, previous)
+    })
+    if (started.length === 0) continue
+    if (started.length === 1) return started[0]
+    running = started
+    break
+  }
+
+  // A cold start or simultaneous starts have no finer time ordering. Prefer
+  // leaves, including in older lists that only recorded reverse edges.
+  const blockers = new Set(selected.tasks.flatMap(task => task.blockedBy))
+  running.sort((left, right) => compareTaskIds(left.id, right.id))
+  return running.find(task => task.blocks.length === 0 && !blockers.has(task.id)) ??
     running[running.length - 1]
 }
 

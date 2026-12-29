@@ -13,7 +13,7 @@ import {
   projectTeamWorkbenchesFromTranscript,
   teamIncarnationId,
 } from '../services/teamService.js'
-import type { TeamWorkbenchSnapshot } from '../services/teamService.js'
+import type { TeamMember, TeamWorkbenchSnapshot } from '../services/teamService.js'
 import { sessionService, type MessageEntry } from '../services/sessionService.js'
 import * as lockfile from '../../utils/lockfile.js'
 import { getSessionCreatedTeams } from '../../bootstrap/state.js'
@@ -1275,6 +1275,109 @@ describe('TeamService', () => {
     expect(archived?.source).toBe('archive')
     expect(archived?.snapshots.at(-1)?.team.members).toEqual(live.team.members)
     expect(archived?.snapshots.at(-1)?.team.members[1]).toMatchObject({ providerId: 'fixture-provider', providerName: 'Fixture Provider', effortLevel: 'high' })
+  })
+
+  describe('member execution snapshots', () => {
+    const leadSessionId = 'runtime-history-lead'
+    const config = makeTeamConfig({ name: 'runtime-history', leadSessionId })
+    const original = {
+      sessionId: 'cli-A', model: 'model-a', providerId: 'alpha', providerName: 'Alpha', effortLevel: 'high',
+    }
+
+    async function roster(runtime: Partial<TeamMember>) {
+      const worker = { ...config.members[1], model: undefined, sessionId: undefined, ...runtime }
+      await writeTeamConfig(config.name, { ...config, members: [config.members[0], worker] })
+    }
+
+    async function replay(...updates: Partial<TeamMember>[]) {
+      for (const [index, runtime] of updates.entries()) {
+        await roster(runtime)
+        const generatedAt = new Date(config.createdAt + 10_000 + index).toISOString()
+        await service.archiveWorkbenchSnapshot({
+          version: String(index), generatedAt, team: await service.getTeam(config.name), tasks: [],
+          messages: [{
+            id: String(index), from: 'lead', to: 'worker', recipients: ['worker'],
+            kind: 'direct', text: 'Update', timestamp: generatedAt,
+          }],
+        })
+      }
+      await fs.rm(path.join(tmpDir, 'teams', config.name), { recursive: true, force: true })
+      const history = await new TeamService().getWorkbenchForSession(leadSessionId)
+      return history!.snapshots.map(frame => frame.team.members[1]!)
+    }
+
+    it('isolates a replacement CLI and fills sparse records only within its own execution', async () => {
+      const next = { sessionId: 'cli-B', model: 'model-b', providerId: null, providerName: 'Claude', effortLevel: 'low' }
+      const [a, start, b, sparse] = await replay(original, { sessionId: 'cli-B', providerId: null }, next, { sessionId: 'cli-B' })
+      expect(a).toMatchObject(original)
+      expect(start).toMatchObject({ sessionId: 'cli-B', providerId: null })
+      expect([start.model, start.providerName, start.effortLevel]).toEqual([undefined, undefined, undefined])
+      expect(b).toMatchObject(next)
+      expect(sparse).toMatchObject(next)
+    })
+
+    it('keeps legacy members without borrowing a known CLI in either direction', async () => {
+      const legacy = { model: 'legacy', providerId: 'old', providerName: 'Old', effortLevel: 'medium' }
+      const [, old, sparse, current] = await replay(original, legacy, {}, { sessionId: 'cli-B' })
+      expect(old.sessionId).toBeUndefined()
+      expect(sparse.sessionId).toBeUndefined()
+      expect(sparse).toMatchObject(legacy)
+      expect([current.model, current.providerId, current.providerName, current.effortLevel])
+        .toEqual([undefined, undefined, undefined, undefined])
+    })
+
+    it.each([null, 'beta'])('drops the previous provider label and effort on a switch to %s', async providerId => {
+      const [, changed] = await replay(original, { sessionId: 'cli-A', model: 'model-b', providerId })
+      expect(changed).toMatchObject({ providerId, model: 'model-b' })
+      expect(changed.providerName).toBeUndefined()
+      expect(changed.effortLevel).toBeUndefined()
+    })
+
+    it('respects an automatic effort selection for the same provider and model', async () => {
+      const [, automatic] = await replay(original, { ...original, effortLevel: undefined })
+      expect(automatic.providerName).toBe('Alpha')
+      expect(automatic.effortLevel).toBeUndefined()
+    })
+
+    it('surfaces a replacement archive failure and keeps the previous file retryable', async () => {
+      await roster(original)
+      await service.getWorkbench(config.name)
+      const directory = path.join(tmpDir, 'echoflow-code', 'agent-teams')
+      const file = path.join(directory, crypto.createHash('sha256').update(leadSessionId).digest('hex') + '.json')
+      const before = await fs.readFile(file, 'utf8')
+      await roster({ sessionId: 'cli-B', providerId: null })
+      const rename = fs.rename
+      const failure = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === file) throw new Error('Cannot publish replacement')
+        return rename(from, to)
+      })
+      try {
+        await expect(service.getWorkbenchForSession(leadSessionId)).rejects.toThrow('Cannot publish replacement')
+      } finally {
+        failure.mockRestore()
+      }
+      expect(await fs.readFile(file, 'utf8')).toBe(before)
+      expect(await fs.readdir(directory)).toEqual([path.basename(file)])
+      const retried = await service.getWorkbenchForSession(leadSessionId)
+      expect(retried?.snapshots.map(frame => frame.team.members[1]?.sessionId)).toEqual(['cli-A', 'cli-B'])
+    })
+
+    it.each(['incarnation', 'time'])('keeps an archive selected by %s readable when the live replacement cannot be saved', async by => {
+      await roster(original)
+      const old = await service.getWorkbench(config.name)
+      await writeTeamConfig(config.name, { ...config, createdAt: config.createdAt + 60_000 })
+      const failure = spyOn(service, 'archiveWorkbenchSnapshot').mockRejectedValue(new Error('New run unavailable'))
+      try {
+        const lookup = by === 'incarnation'
+          ? { incarnationId: old.team.incarnationId }
+          : { teamName: config.name, at: config.createdAt + 30_000 }
+        const history = await service.getWorkbenchForSession(leadSessionId, lookup)
+        expect(history?.source).toBe('archive')
+        expect(history?.snapshots[0]?.team.members[1]).toMatchObject(original)
+      } finally {
+        failure.mockRestore()
+      }
+    })
   })
 
   it('uses the bounded incremental Team projection instead of canonical history during workbench polling', async () => {

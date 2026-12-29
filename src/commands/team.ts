@@ -1,5 +1,5 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.js'
-import type { Command } from '../commands.js'
+import type { CommandBase, PromptCommand } from '../commands.js'
 import { AGENT_TOOL_NAME } from '../tools/AgentTool/constants.js'
 import { SEND_MESSAGE_TOOL_NAME } from '../tools/SendMessageTool/constants.js'
 import { TASK_CREATE_TOOL_NAME } from '../tools/TaskCreateTool/constants.js'
@@ -30,7 +30,7 @@ function teamPrompt(goal: string): string {
   ].join('\n')
 }
 
-const teamCommand: Command = {
+const teamCommand: CommandBase & PromptCommand = {
   type: 'prompt',
   name: 'team',
   description: 'Create an Agent Team for a goal',

@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { streamJsonOptions } from './__tests__/headlessFixtures.js'
+import type { AppState } from '../state/AppStateStore.js'
 
 const home = mkdtempSync(join(tmpdir(), 'lead-mailbox-pause-'))
 const originalEnv = { ...process.env }
@@ -15,9 +17,6 @@ Object.assign(
     originalEnv,
   ),
 )
-
-const LEAD_ID = 'team-lead@pause-team'
-const WORKER_ID = 'worker@pause-team'
 
 // Each lead turn records its prompt instead of calling a model.
 const prompts: string[] = []
@@ -63,19 +62,24 @@ beforeEach(() => {
 })
 
 function startLead(team: string) {
-  const defaults = getDefaultAppState()
-  let state = {
-    ...defaults,
-    teamContext: {
-      teamName: team,
-      teamFilePath: join(home, 'teams', team, 'config.json'),
-      leadAgentId: LEAD_ID,
-      teammates: {
-        [LEAD_ID]: { name: 'team-lead' },
-        [WORKER_ID]: { name: 'worker' },
-      },
+  const leadAgentId = `team-lead@${team}`
+  const lead = {
+    name: 'team-lead',
+    tmuxSessionName: 'process',
+    tmuxPaneId: '',
+    cwd: home,
+    spawnedAt: 1,
+  }
+  const teamContext = {
+    teamName: team,
+    teamFilePath: join(home, 'teams', team, 'config.json'),
+    leadAgentId,
+    teammates: {
+      [leadAgentId]: lead,
+      [`worker@${team}`]: { ...lead, name: 'worker' },
     },
-  } as unknown as typeof defaults
+  }
+  let state: AppState = { ...getDefaultAppState(), teamContext }
   const input = new Stream<string>()
   const responses = new Set<string>()
   const output = __runHeadlessStreamingForTests(
@@ -84,20 +88,19 @@ function startLead(team: string) {
     [],
     [],
     [],
-    (() => undefined) as never,
+    async () => { throw new Error('Mailbox turns must not invoke tools') },
     {},
     () => state,
     update => {
       state = update(state)
     },
     [],
-    { outputFormat: 'stream-json' } as never,
+    streamJsonOptions,
   )
   const drained = (async () => {
     for await (const message of output) {
-      const response = (message as { type?: string; response?: { request_id?: string } })
-      if (response.type === 'control_response' && response.response?.request_id) {
-        responses.add(response.response.request_id)
+      if (message.type === 'control_response') {
+        responses.add(message.response.request_id)
       }
     }
   })()
@@ -112,7 +115,10 @@ function startLead(team: string) {
     async close() {
       // Without teammates the closing input ends the session instead of
       // asking the lead to shut a team down.
-      state = { ...state, teamContext: { ...state.teamContext!, teammates: { [LEAD_ID]: { name: 'team-lead' } } } } as typeof state
+      state = {
+        ...state,
+        teamContext: { ...teamContext, teammates: { [leadAgentId]: lead } },
+      }
       input.done()
       await drained
       clearCommandQueue()

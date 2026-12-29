@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { TeamMember, TeamWorkbenchSnapshot, TeamWorkbenchTask } from '../../types/team'
 import {
+  currentTaskForMember,
   endedBeforeAnyMemberJoined,
   formatWorkbenchMessageTime,
   getMemberWorkState,
@@ -10,6 +11,7 @@ import {
   getMemberAvatarKey,
   inferTaskOwner,
   layoutWorkbenchTasks,
+  memberWaitingDependency,
   parseWorkbenchMessageBody,
   resolveMemberModel,
   resolveTeamMemberIdentity,
@@ -504,6 +506,123 @@ describe('Agent Teams workbench model', () => {
   })
 })
 
+describe('currentTaskForMember', () => {
+  const builder: TeamMember = {
+    agentId: 'builder@team-a', name: 'builder', role: 'Frontend', status: 'running',
+  }
+  const first = task('1', 'in_progress', [], 'builder')
+  const second = task('2', 'in_progress', [], 'builder')
+
+  it('follows a reopened task in both replay directions and returns the selected version', () => {
+    const reopened = { ...first, blocks: ['3'], subject: 'Reopened' }
+    const frames = [
+      snapshot([first]),
+      snapshot([first, second]),
+      snapshot([task('1', 'completed', [], 'builder'), second]),
+      snapshot([reopened, second, task('3', 'pending', ['1'])]),
+      snapshot([second, { ...reopened, subject: 'Updated' }, task('3', 'pending', ['1'])]),
+    ]
+    const current = (index: number) => currentTaskForMember(frames, index, builder)
+    expect([0, 1, 2, 3, 4, 3, 2, 1, 0].map(index => current(index)?.id))
+      .toEqual(['1', '2', '2', '1', '1', '1', '2', '2', '1'])
+    expect(current(4)).toBe(frames[4]!.tasks[1])
+  })
+
+  it('counts a transfer as a fresh start and treats owner aliases as continuous ownership', () => {
+    const other = { ...first, owner: 'reviewer' }
+    const frames = [
+      snapshot([other]),
+      snapshot([other, second]),
+      snapshot([first, second]),
+      snapshot([first, { ...second, owner: ' Builder@team-a ' }]),
+      snapshot([other, second]),
+    ]
+    expect(frames.map((_, index) => currentTaskForMember(frames, index, builder)?.id))
+      .toEqual([undefined, '2', '1', '1', '2'])
+  })
+
+  it('honors assignments and explicit unassignment per frame without reading ahead', () => {
+    function assigned(to: string, owner?: string) {
+      const frame = snapshot([{ ...first, owner }, second])
+      frame.messages = [{
+        id: 'assignment', from: 'lead', to, recipients: [to], kind: 'system',
+        protocolType: 'task_assignment', taskId: '1', text: 'Task 1', timestamp: frame.generatedAt,
+      }]
+      return frame
+    }
+    const frames = [
+      assigned('reviewer'), assigned('builder'), assigned('builder', ''), assigned('builder'),
+    ]
+    Object.defineProperty(frames, 4, { get() { throw new Error('Read a future frame') } })
+    expect([3, 2, 1, 0].map(index => currentTaskForMember(frames, index, builder)?.id))
+      .toEqual(['1', '2', '1', '2'])
+  })
+
+  it('prefers a leaf on a cold start or simultaneous entry, then breaks ties by natural id', () => {
+    const umbrella = { ...first, blocks: ['3'] }
+    const later = task('10', 'in_progress', [], 'builder')
+    const older = task('0', 'in_progress', [], 'builder')
+    const tasks = [second, later, umbrella, task('3', 'pending', ['1'])]
+    for (const order of [tasks, [...tasks].reverse()]) {
+      expect(currentTaskForMember([snapshot(order)], 0, builder)).toBe(second)
+      const frames = [snapshot([older]), snapshot([...order, older])]
+      expect(currentTaskForMember(frames, 1, builder)).toBe(second)
+    }
+    // Older TaskList frames can carry just the reverse edges.
+    const reverseOnly = snapshot([second, first, task('3', 'pending', ['1'])])
+    expect(currentTaskForMember([reverseOnly], 0, builder)).toBe(second)
+  })
+
+  it('keeps the same fallback when a dependency cycle has no leaf and the frame is reordered', () => {
+    const left = { ...first, blocks: ['2'], blockedBy: ['2'] }
+    const right = { ...second, blocks: ['1'], blockedBy: ['1'] }
+    expect(currentTaskForMember([snapshot([left, right])], 0, builder)).toBe(right)
+    expect(currentTaskForMember([snapshot([right, left])], 0, builder)).toBe(right)
+  })
+
+  it('counts a return from pending or removal as a fresh start and scopes ids to a task list', () => {
+    const current = snapshot([first, second])
+    for (const gap of [snapshot([second]), snapshot([task('1', 'pending', [], 'builder'), second])]) {
+      expect(currentTaskForMember([current, gap, current], 2, builder)).toBe(first)
+    }
+    const otherList = snapshot([{ ...first, taskListId: 'older-list' }])
+    expect(currentTaskForMember([otherList, current], 1, builder)).toBe(first)
+  })
+
+  it.each(['name', 'incarnationId', 'createdAt', 'leadSessionId'] as const)(
+    'starts fresh when a new %s reuses task numbers',
+    (key) => {
+      const before = snapshot([first])
+      const after = snapshot([first, { ...second, blocks: ['3'] }, task('3', 'pending', ['2'])])
+      before.team[key] = 'previous'
+      after.team[key] = 'current'
+      expect(currentTaskForMember([before, after], 1, builder)).toBe(first)
+    },
+  )
+
+  it('keeps turn activity distinct from open tasks, unfinished prerequisites and the team phase', () => {
+    const done = task('1', 'completed', [], 'builder')
+    const queued = task('3', 'pending', ['1', 'missing', '2'], 'builder')
+    const active = snapshot([done, second, queued])
+    active.team.members = [{ ...builder, status: 'idle', activity: 'active' }]
+    const idle = snapshot([done, second, queued])
+    idle.team.members = [{ ...builder, activity: 'idle' }]
+    const legacy = snapshot([done, second, queued])
+    legacy.team.members = [builder]
+    const frames = [active, idle, legacy]
+    const work = (index: number) => {
+      const frame = snapshotWithHistoricalMembers(frames, index)!
+      return getMemberWorkState(frame.team.members[0]!)
+    }
+
+    expect(currentTaskForMember(frames, 0, builder)).toBe(second)
+    expect(getWorkbenchPhase(idle)).toBe('running')
+    expect(memberWaitingDependency(layoutWorkbenchTasks(idle.tasks, 604).tasks)).toBe('2')
+    expect(currentTaskForMember([snapshot([done, queued])], 0, builder)).toBeUndefined()
+    expect([work(0), work(1), work(2)]).toEqual(['working', 'idle', 'working'])
+  })
+})
+
 describe('Agent Teams stalled tasks', () => {
   const member = (name: string, extra: Partial<TeamMember>): TeamMember => ({
     agentId: `${name}@team-a`, name, role: name, status: 'idle', ...extra,
@@ -619,6 +738,60 @@ describe('Agent Teams member model display', () => {
     const merged = snapshotWithHistoricalMembers([earlier, later], 1)
 
     expect(merged?.team.members[0]?.model).toBe('claude-opus-4-8')
+  })
+
+  describe('member execution snapshots', () => {
+    const original = {
+      ...worker, sessionId: 'cli-A', model: 'model-a', providerId: 'alpha', providerName: 'Alpha', effortLevel: 'high',
+    }
+    const earlier = memberSnapshot('2026-08-08T07:00:00.000Z', [original])
+    const later = (member: TeamMember) => memberSnapshot('2026-08-08T07:05:00.000Z', [member])
+
+    it('shows the selected CLI and preserves its own runtime after exit and on rewind', () => {
+      const next = { ...worker, sessionId: 'cli-B', providerId: null }
+      const updated = { ...next, model: 'model-b', providerName: 'Claude', effortLevel: 'low' }
+      const frames = [earlier, later(next), later(updated), memberSnapshot('2026-08-08T07:15:00.000Z', [])]
+      const at = (index: number) => snapshotWithHistoricalMembers(frames, index)!.team.members[0]!
+      expect(at(3)).toMatchObject({ ...updated, status: 'completed' })
+      expect(at(2)).toMatchObject(updated)
+      expect(at(1)).toEqual(next)
+      expect(at(0)).toEqual(original)
+    })
+
+    it('fills omitted runtime fields only for a matching member and session', () => {
+      const sparse = {
+        ...worker, sessionId: 'cli-A', model: undefined, providerId: undefined,
+        providerName: undefined, effortLevel: undefined,
+      }
+      const merge = (member: TeamMember) => snapshotWithHistoricalMembers([earlier, later(member)], 1)!.team.members[0]
+      expect(merge(sparse)).toMatchObject(original)
+      expect(merge(worker)).toEqual(worker)
+      const replacement = { ...worker, agentId: 'other@team-a', sessionId: 'cli-A' }
+      expect(merge(replacement)).toEqual(replacement)
+      expect(snapshotWithHistoricalMembers([later({ ...original, sessionId: undefined }), later(sparse)], 1)!
+        .team.members[0]).toEqual(sparse)
+    })
+
+    it.each([null, 'beta'])('discards the previous provider details when switching to %s', providerId => {
+      const changed = { ...worker, sessionId: 'cli-A', model: 'model-b', providerId }
+      const member = snapshotWithHistoricalMembers([earlier, later(changed)], 1)!.team.members[0]!
+      expect(member).toEqual(changed)
+    })
+
+    it('keeps automatic effort when a full runtime snapshot omits it', () => {
+      const { effortLevel: _effort, ...automatic } = original
+      const frame = snapshotWithHistoricalMembers([earlier, later(automatic)], 1)!
+      expect(frame.team.members[0]).toEqual(automatic)
+    })
+
+    it('starts a fresh roster on a new team run even for matching member and CLI ids', () => {
+      const next = { ...worker, sessionId: 'cli-A' }
+      const frame = later(next)
+      frame.team.incarnationId = 'new-run'
+      const old = memberSnapshot(earlier.generatedAt, [original, { ...worker, agentId: 'old', name: 'old' }])
+      old.team.incarnationId = 'old-run'
+      expect(snapshotWithHistoricalMembers([old, frame], 1)!.team.members).toEqual([next])
+    })
   })
 
   it('lets a later frame update the model when it actually carries one', () => {

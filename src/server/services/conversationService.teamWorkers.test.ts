@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { AppState } from '../../state/AppStateStore.js'
+import type { ToolUseContext } from '../../Tool.js'
 import { ConversationService } from './conversationService.js'
 import { ProviderService } from './providerService.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
@@ -50,13 +52,35 @@ test('worker deny flags remove tools and enforce permissions even with no allowl
   expect(args[args.indexOf('--max-turns') + 1]).toBe('2')
   const { parseToolListFromCLI } = await import('../../utils/permissions/permissionSetup.js')
   const { getEmptyToolPermissionContext } = await import('../../Tool.js')
+  const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+  const { createFileStateCacheWithSizeLimit } = await import('../../utils/fileStateCache.js')
   const { getTools } = await import('../../tools.js')
   const { FileEditTool } = await import('../../tools/FileEditTool/FileEditTool.js')
   const { checkRuleBasedPermissions } = await import('../../utils/permissions/permissions.js')
-  const permission = getEmptyToolPermissionContext()
-  permission.alwaysDenyRules = { cliArg: parseToolListFromCLI([args[args.indexOf('--disallowedTools') + 1]!]) }
-  expect(getTools(permission).map(tool => tool.name)).not.toContain('Edit')
-  expect(await checkRuleBasedPermissions(FileEditTool, {}, { getAppState: () => ({ toolPermissionContext: permission }) } as any)).toMatchObject({ behavior: 'deny' })
+  const permission = {
+    ...getEmptyToolPermissionContext(),
+    alwaysDenyRules: { cliArg: parseToolListFromCLI([args[args.indexOf('--disallowedTools') + 1]!]) },
+  }
+  const tools = getTools(permission)
+  expect(tools.map(tool => tool.name)).not.toContain('Edit')
+  let state: AppState = { ...getDefaultAppState(), toolPermissionContext: permission }
+  const context: ToolUseContext = {
+    options: {
+      mainLoopModel: 'test-model', agentDefinitions: state.agentDefinitions,
+      commands: [], tools, mcpClients: [], mcpResources: {},
+      thinkingConfig: { type: 'disabled' }, isNonInteractiveSession: true, debug: false, verbose: false,
+    },
+    getAppState: () => state,
+    setAppState: update => { state = update(state) },
+    abortController: new AbortController(),
+    readFileState: createFileStateCacheWithSizeLimit(),
+    messages: [],
+    setInProgressToolUseIDs: () => {},
+    setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
+  }
+  expect(await checkRuleBasedPermissions(FileEditTool, {}, context)).toMatchObject({ behavior: 'deny' })
 })
 
 test('independent configured providers produce disjoint child credentials and routes without changing parent environment', async () => {

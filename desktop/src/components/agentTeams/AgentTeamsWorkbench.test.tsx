@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { useChatStore } from '@/stores/chatStore'
@@ -224,6 +225,7 @@ describe('AgentTeamsWorkbench', () => {
     expect(screen.queryByRole('slider', { name: 'Replay timeline · click to seek' })).toBeNull()
     expect(screen.queryByRole('button', { name: /^(Play|Pause|Replay)$/ })).toBeNull()
     expect(screen.getByTestId('agent-teams-communication-rail').className).toContain('w-14')
+    expect(screen.getByRole('button', { name: 'Communication 1' })).toBe(screen.getByTestId('agent-teams-communication-rail'))
     expect(screen.getByTestId('agent-teams-canvas-task-2').getAttribute('data-state')).toBe('completed')
     expect(screen.getByTestId('agent-teams-canvas-task-3').getAttribute('data-state')).toBe('running')
 
@@ -251,9 +253,9 @@ describe('AgentTeamsWorkbench', () => {
     expect(screen.getByTestId('agent-teams-canvas-task-2').getAttribute('data-state')).toBe('running')
     expect(screen.getByTestId('agent-teams-canvas-task-3').getAttribute('data-state')).toBe('blocked')
 
-    const quadrupleSpeed = screen.getByRole('button', { name: '4×' })
+    const quadrupleSpeed = screen.getByRole('radio', { name: '4×' })
     fireEvent.click(quadrupleSpeed)
-    expect(quadrupleSpeed.getAttribute('aria-pressed')).toBe('true')
+    expect(quadrupleSpeed.getAttribute('aria-checked')).toBe('true')
 
     await act(async () => {
       await useTeamStore.getState().fetchWorkbench('visual-team')
@@ -279,6 +281,51 @@ describe('AgentTeamsWorkbench', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back to live' }))
     expect(screen.getByTestId('agent-teams-live-controls')).toBeTruthy()
     expect(screen.getByTestId('agent-teams-canvas-task-3').getAttribute('data-state')).toBe('completed')
+  })
+
+  it('keeps replay speed at one tab stop and moves selection with focus', async () => {
+    const user = userEvent.setup()
+    installTimeline(
+      workbench('v1', ['in_progress', 'pending', 'pending']),
+      workbench('v2', ['completed', 'in_progress', 'pending']),
+    )
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    await user.click(screen.getByRole('button', { name: 'Review history' }))
+    const speeds = within(screen.getByRole('radiogroup', { name: 'Replay speed' }))
+    expect(speeds.getAllByRole('radio')).toHaveLength(4)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Replay' }))
+    await user.tab()
+    expect(document.activeElement).toBe(speeds.getByRole('radio', { name: '1×', checked: true }))
+    await user.keyboard('{ArrowRight}')
+    expect(document.activeElement).toBe(speeds.getByRole('radio', { name: '2×', checked: true }))
+    await user.keyboard('{End}{ArrowRight}')
+    expect(document.activeElement).toBe(speeds.getByRole('radio', { name: '0.5×', checked: true }))
+    await user.keyboard('{ArrowUp}')
+    expect(document.activeElement).toBe(speeds.getByRole('radio', { name: '4×', checked: true }))
+    await user.tab()
+    expect(document.activeElement).toBe(screen.getByRole('slider'))
+    await user.tab({ shift: true })
+    expect(document.activeElement).toBe(speeds.getByRole('radio', { name: '4×', checked: true }))
+    await user.tab()
+    await user.tab()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Back to live' }))
+    await user.keyboard('{Enter}')
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Review history' }))
+  })
+
+  it('returns focus from a single frame and leaves passive timeline changes alone', async () => {
+    const user = userEvent.setup()
+    installTimeline(workbench('v1', ['in_progress', 'pending', 'pending']))
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    screen.getByRole('button', { name: 'Review history' }).focus()
+    await user.keyboard('{Enter}')
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Back to live' }))
+    await user.keyboard('{Enter}')
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Review history' }))
+    const rail = screen.getByTestId('agent-teams-communication-rail')
+    rail.focus()
+    act(() => useTeamStore.getState().setWorkbenchHistoryIndex('lead-session', 0))
+    expect(document.activeElement).toBe(rail)
   })
 
   it('positions and plays replay snapshots by their real timestamps', async () => {
@@ -598,7 +645,7 @@ describe('AgentTeamsWorkbench', () => {
     const closeFeed = screen.getByRole('button', { name: 'Close communication panel' })
     expect(document.activeElement).toBe(closeFeed)
     expect(Boolean(screen.queryByRole('button', { name: 'Close task details' }))).toBe(width >= 792)
-    expect(Boolean(screen.queryByRole('button', { name: 'builder' }))).toBe(width >= 792)
+    expect(Boolean(screen.queryByRole('button', { name: /^builder Executing #1/ }))).toBe(width >= 792)
     fireEvent.keyDown(closeFeed, { key: 'Escape' })
     expect(screen.queryByTestId('agent-teams-communication-pane')).toBeNull()
     const closeTask = screen.getByRole('button', { name: 'Close task details' })
@@ -667,6 +714,25 @@ describe('AgentTeamsWorkbench', () => {
     expect(within(feed).getByText('Note 0').closest('.overflow-y-auto')?.scrollTop).toBe(706)
   })
 
+  it('keeps an expanded report after closing communication to visit a member on narrow screens', () => {
+    const measured = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(390)
+    onTestFinished(() => measured.mockRestore())
+    const frame = workbench('v1', ['in_progress', 'pending', 'pending'])
+    frame.messages[0]!.text = 'Progress report '.repeat(24)
+    installTimeline(frame)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    const feed = () => within(screen.getByTestId('agent-teams-communication'))
+    fireEvent.click(screen.getByTestId('agent-teams-communication-rail'))
+    fireEvent.click(feed().getByRole('button', { name: 'Show more' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Close communication panel' }))
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
+    fireEvent.click(screen.getByRole('button', { name: 'Back to communication' }))
+    fireEvent.click(feed().getByRole('button', { name: 'Show less', expanded: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Close communication panel' }))
+    fireEvent.click(screen.getByTestId('agent-teams-communication-rail'))
+    expect(feed().getByRole('button', { name: 'Show more', expanded: false })).toBeTruthy()
+  })
+
   it('returns from the narrow member panel via the feed and restores the originating member', () => {
     const measured = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(390)
     onTestFinished(() => measured.mockRestore())
@@ -674,7 +740,7 @@ describe('AgentTeamsWorkbench', () => {
     render(<AgentTeamsWorkbench sessionId="lead-session" />)
     const member = screen.getByTestId('agent-teams-canvas-member-builder@visual-team')
     fireEvent.click(member)
-    expect(screen.queryByRole('button', { name: 'builder' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^builder Executing #1/ })).toBeNull()
     const back = screen.getByRole('button', { name: 'Back to communication' })
     expect(document.activeElement).toBe(back)
     fireEvent.click(back)
@@ -743,13 +809,17 @@ describe('AgentTeamsWorkbench', () => {
     const latest = workbench('v2', ['completed', 'in_progress', 'pending'])
     first.team = { ...first.team, ...before }
     latest.team = { ...latest.team, ...before }
+    first.messages[0]!.text = 'Delivery report '.repeat(20)
+    latest.messages = [...first.messages, ...latest.messages]
     installTimeline(first)
     render(<AgentTeamsWorkbench sessionId="lead-session" />)
     fireEvent.click(screen.getByTestId('agent-teams-communication-rail'))
     fireEvent.click(screen.getByTestId('agent-teams-filter-peer'))
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }))
     fireEvent.click(screen.getByTestId('agent-teams-canvas-task-1'))
 
     installTimeline(first, latest)
+    expect(screen.getByRole('button', { name: 'Show less', expanded: true })).toBeTruthy()
     expect(screen.getByTestId('agent-teams-filter-peer').closest('[role="radio"]')?.getAttribute('aria-checked')).toBe('true')
     expect(screen.getByTestId('agent-teams-task-detail')).toBeTruthy()
     expect(screen.getByTestId('agent-teams-active-flight-path')).toBeTruthy()
@@ -759,6 +829,7 @@ describe('AgentTeamsWorkbench', () => {
     expect(screen.queryByTestId('agent-teams-task-detail')).toBeNull()
     fireEvent.click(screen.getByTestId('agent-teams-communication-rail'))
     expect(screen.getByTestId('agent-teams-filter-all').closest('[role="radio"]')?.getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Show more', expanded: false })).toBeTruthy()
   })
 
   it('keeps selection while seeking within a run and cancels playback on a run change', () => {
@@ -770,7 +841,7 @@ describe('AgentTeamsWorkbench', () => {
     fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
     fireEvent.click(screen.getByTestId('agent-teams-canvas-task-1'))
     fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
-    fireEvent.click(screen.getByRole('button', { name: '4×' }))
+    fireEvent.click(screen.getByRole('radio', { name: '4×' }))
 
     vi.useFakeTimers()
     try {
@@ -778,13 +849,13 @@ describe('AgentTeamsWorkbench', () => {
       expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy()
       expect(screen.getByTestId('agent-teams-member-inspector')).toBeTruthy()
       expect(screen.getByTestId('agent-teams-task-detail')).toBeTruthy()
-      expect(screen.getByRole('button', { name: '4×' }).getAttribute('aria-pressed')).toBe('true')
+      expect(screen.getByRole('radio', { name: '4×', checked: true })).toBeTruthy()
 
       // Give both runs the same cursor so a leaked timer would advance the new run.
       installTimeline(first, { ...latest, team: { ...latest.team, incarnationId: 'run-b' } })
       act(() => vi.advanceTimersByTime(1100))
       expect((screen.getByRole('slider') as HTMLInputElement).value).toBe('0')
-      expect(screen.getByRole('button', { name: '1×' }).getAttribute('aria-pressed')).toBe('true')
+      expect(screen.getByRole('radio', { name: '1×', checked: true })).toBeTruthy()
       expect(screen.queryByTestId('agent-teams-member-inspector')).toBeNull()
     } finally {
       vi.useRealTimers()

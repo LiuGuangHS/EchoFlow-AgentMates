@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 
 const home = mkdtempSync(join(tmpdir(), 'lead-team-finished-'))
 const originalEnv = { ...process.env }
@@ -126,14 +127,14 @@ function startLead(team: string) {
     [],
     [],
     [],
-    (() => undefined) as never,
+    unexpectedToolCall,
     {},
     () => state,
     update => {
       state = update(state)
     },
     [],
-    { outputFormat: 'stream-json' } as never,
+    streamJsonOptions,
   )
   const drained = (async () => {
     for await (const message of output) {

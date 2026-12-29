@@ -1,20 +1,25 @@
+import { useSyncExternalStore } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { areTeamMembersAllStopped, isTeamPlanActive } from '../lib/teamRunning'
+import { isSessionTeamRunning } from '../lib/teamRunning'
 import { useTeamPlanStore } from '../stores/teamPlanStore'
 import { useTeamStore } from '../stores/teamStore'
 
-/**
- * The given sessions whose Agent Team is still working (see `isTeamRunning`).
- *
- * Two narrow selectors, plan first: only sessions with a launched plan are
- * looked up in the team store, and each returns a small id list that `useShallow`
- * keeps referentially stable, so streaming tokens and roster polls that change
- * nothing here never re-render the caller (#1480).
- */
+function subscribe(onChange: () => void) {
+  const plans = useTeamPlanStore.subscribe(onChange)
+  const teams = useTeamStore.subscribe(onChange)
+  return () => {
+    plans()
+    teams()
+  }
+}
+
+// A new incarnation can keep the same active plan ids. Compare the final
+// list after reading both stores, so unchanged polls still skip rendering.
 export function useTeamRunningSessionIds(sessionIds: readonly string[]): string[] {
-  const planActiveIds = useTeamPlanStore(useShallow((state) =>
-    sessionIds.filter((sessionId) => isTeamPlanActive(state.bySession[sessionId]?.plan))))
-  return useTeamStore(useShallow((state) =>
-    planActiveIds.filter((sessionId) =>
-      !areTeamMembersAllStopped(state.workbenchesBySession[sessionId]?.snapshots.at(-1)?.team))))
+  const select = useShallow((ids: readonly string[]) => {
+    const { bySession } = useTeamPlanStore.getState()
+    const { workbenchesBySession } = useTeamStore.getState()
+    return ids.filter(id => isSessionTeamRunning(id, bySession[id], workbenchesBySession[id]))
+  })
+  return useSyncExternalStore(subscribe, () => select(sessionIds))
 }

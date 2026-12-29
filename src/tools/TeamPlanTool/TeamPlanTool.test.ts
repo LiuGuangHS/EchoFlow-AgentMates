@@ -1,28 +1,33 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import type { ToolUseContext } from '../../Tool.js'
 import { getSessionCreatedTeams } from '../../bootstrap/state.js'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
+import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
+import { createAssistantMessage } from '../../utils/messages.js'
+import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import { readTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
 import { approveTeamPlan, mutateTeamPlan, readTeamPlan } from '../../utils/swarm/teamPlanStore.js'
 import { clearLeaderTeamName, createTask, getCanonicalTeamTaskListId } from '../../utils/tasks.js'
 import { GENERAL_PURPOSE_AGENT } from '../AgentTool/built-in/generalPurposeAgent.js'
 import { EXPLORE_AGENT } from '../AgentTool/built-in/exploreAgent.js'
-import { TeamCreateTool } from '../TeamCreateTool/TeamCreateTool.js'
+import { TeamCreateTool, type Input as TeamCreateInput } from '../TeamCreateTool/TeamCreateTool.js'
 import { TaskUpdateTool } from '../TaskUpdateTool/TaskUpdateTool.js'
 import { spawnTeammate } from '../shared/spawnMultiAgent.js'
 import { TeamPlanTool } from './TeamPlanTool.js'
 import { getPrompt } from '../TeamCreateTool/prompt.js'
 import { captureLegacyPlanTasks, resolveProposedTeamPlan, snapshotTeamAgents, teamPlanToolResult } from './context.js'
-import { deleteEnvWithLegacy, legacyEnvName } from '../../shared/brandCompatibility.js'
+import { deleteEnvWithLegacy, envNamesWithLegacy } from '../../shared/brandCompatibility.js'
 
 let directory: string
 let context: ToolUseContext
 let saved: Record<string, string | undefined>
 const keys = [
-  'HOME', 'CLAUDE_CONFIG_DIR', legacyEnvName('TEAM_REVIEW_REQUIRED'), legacyEnvName('TEAM_LEADER_RUNTIME'), 'CLAUDE_CODE_SUBAGENT_MODEL',
+  'HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SUBAGENT_MODEL',
+  ...envNamesWithLegacy('TEAM_REVIEW_REQUIRED'), ...envNamesWithLegacy('TEAM_LEADER_RUNTIME'),
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL',
   'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
   'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_AZURE_OPENAI',
@@ -36,19 +41,28 @@ beforeEach(async () => {
   process.env.ECHOFLOW_TEAM_REVIEW_REQUIRED = '1'
   process.env.ECHOFLOW_TEAM_LEADER_RUNTIME = JSON.stringify({ providerId: 'fake-provider', modelId: 'fake-model' })
   delete process.env.CLAUDE_CODE_SUBAGENT_MODEL
-  let state = { mainLoopModel: 'fake-model', inbox: { messages: [] } } as ReturnType<ToolUseContext['getAppState']>
+  let state: AppState = { ...getDefaultAppState(), mainLoopModel: 'fake-model' }
   context = {
     getAppState: () => state,
-    setAppState: update => { state = typeof update === 'function' ? update(state) : update },
+    setAppState: update => { state = update(state) },
     abortController: new AbortController(),
+    readFileState: createFileStateCacheWithSizeLimit(),
+    messages: [],
+    setInProgressToolUseIDs: () => {},
+    setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
     options: {
       mainLoopModel: 'fake-model',
       agentDefinitions: { activeAgents: [GENERAL_PURPOSE_AGENT, EXPLORE_AGENT], allAgents: [GENERAL_PURPOSE_AGENT, EXPLORE_AGENT] },
-      commands: [], tools: [], mcpClients: [],
+      commands: [], tools: [TeamCreateTool, TeamPlanTool, TaskUpdateTool],
+      mcpClients: [], mcpResources: {}, thinkingConfig: { type: 'disabled' },
+      isNonInteractiveSession: true, debug: false, verbose: false,
     },
-  } as unknown as ToolUseContext
+  }
 })
 afterEach(async () => {
+  context.abortController.abort()
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
@@ -57,6 +71,14 @@ afterEach(async () => {
   getSessionCreatedTeams().delete('review-team')
   await rm(directory, { recursive: true, force: true })
 })
+
+function createTeam(input: TeamCreateInput) {
+  const toolUseId = randomUUID()
+  const parent = createAssistantMessage({
+    content: [{ type: 'tool_use', id: toolUseId, name: TeamCreateTool.name, input }],
+  })
+  return TeamCreateTool.call(input, { ...context, toolUseId }, hasPermissionsToUseTool, parent)
+}
 
 describe('whole-team planning tools', () => {
   describe('generated model suggestions for a non-Claude leader', () => {
@@ -119,10 +141,10 @@ describe('whole-team planning tools', () => {
           agentType: scenario.agentType, source: 'flagSettings', whenToUse: 'Fixture',
           rawSystemPrompt: 'Fixture instructions', getSystemPrompt: () => 'Fixture instructions', model: scenario.model,
         })
-        const created = await TeamCreateTool.call({ team_name: 'review-team', plan: {
+        const created = await createTeam({ team_name: 'review-team', plan: {
           members: [{ id: 'worker', name: 'worker', prompt: 'Work', runtime: { providerId: provider.id, modelId: 'member-main' } }],
           tasks: [{ id: 'work', subject: 'Work', ownerId: 'worker', dependencies: [] }],
-        } }, context)
+        } })
         await TeamPlanTool.call({ team_name: 'review-team', operation: 'submit', expected_revision: created.data.plan!.revision }, context)
         const pending = (await readTeamPlan('review-team'))!
         const service = new TeamPlanService({ validate: validateTeamPlanRuntime, launch: async () => ({ memberIds: {} }), stop: async () => {} })
@@ -153,10 +175,10 @@ describe('whole-team planning tools', () => {
       const proposed = resolveProposedTeamPlan(proposal('opus', 'fake-provider', 'pinned-reviewer'), context).members[0]!
       expect(proposed.runtime).toEqual({ providerId: provider.id, modelId: 'reviewer-haiku', effortLevel: 'max' })
 
-      const created = await TeamCreateTool.call({ team_name: 'review-team', plan: {
+      const created = await createTeam({ team_name: 'review-team', plan: {
         members: [{ id: 'worker', name: 'worker', prompt: 'Work' }],
         tasks: [{ id: 'work', subject: 'Work', ownerId: 'worker', dependencies: [] }],
-      } }, context)
+      } })
       await TeamPlanTool.call({ team_name: 'review-team', operation: 'submit', expected_revision: created.data.plan!.revision }, context)
       const pending = (await readTeamPlan('review-team'))!
       const service = new TeamPlanService({ validate: async plan => plan, launch: async () => ({ memberIds: {} }), stop: async () => {} })
@@ -179,7 +201,7 @@ describe('whole-team planning tools', () => {
       const provider = await new ProviderService().addProvider({
         presetId: 'custom', name: 'Pinned provider', baseUrl: 'http://127.0.0.1:1', apiKey: 'fake-pinned-key',
         models: { main: 'pinned-main', sonnet: 'pinned-sonnet', opus: 'pinned-opus', haiku: 'pinned-haiku' },
-        model1mSupport: { main: false, haiku: true, sonnet: false, opus: false },
+        model1mSupport: { main: false, fable: false, haiku: true, sonnet: false, opus: false },
       })
       context.options.agentDefinitions.activeAgents.push({
         agentType: 'pinned-reviewer', source: 'flagSettings', whenToUse: 'Fixture',
@@ -220,10 +242,18 @@ describe('whole-team planning tools', () => {
   test('headless team creation records the executing model when AppState has no model', async () => {
     context.setAppState(state => ({ ...state, mainLoopModel: null, mainLoopModelForSession: null }))
     context.options.mainLoopModel = 'executing-model'
-    const created = await TeamCreateTool.call({ team_name: 'review-team', plan: {
+    using create = spyOn(TeamCreateTool, 'call')
+    const created = await createTeam({ team_name: 'review-team', plan: {
       members: [{ id: 'worker', name: 'worker', prompt: 'Work' }],
       tasks: [{ id: 'work', subject: 'Work', ownerId: 'worker', dependencies: [] }],
-    } }, context)
+    } })
+    expect(create).toHaveBeenCalledTimes(1)
+    const [input, invocation, canUseTool, parent] = create.mock.calls[0]
+    expect(canUseTool).toBe(hasPermissionsToUseTool)
+    expect(invocation.toolUseId).toBeTruthy()
+    expect(parent.message.content).toEqual([
+      { type: 'tool_use', id: invocation.toolUseId, name: TeamCreateTool.name, input },
+    ])
     expect((await readTeamFileAsync('review-team'))?.members[0]?.model).toBe('executing-model')
     const plan = (await readTeamPlan('review-team'))!
     expect(plan.leaderRuntime.modelId).toBe('executing-model')
@@ -231,7 +261,7 @@ describe('whole-team planning tools', () => {
   })
 
   test('plan replacement follows the executing model after SDK model changes despite stale state and launch environment', async () => {
-    const created = await TeamCreateTool.call({ team_name: 'review-team' }, context)
+    const created = await createTeam({ team_name: 'review-team' })
     context.options.mainLoopModel = 'changed-executing-model'
     await TeamPlanTool.call({ team_name: 'review-team', operation: 'replace', expected_revision: created.data.plan!.revision, plan: {
       members: [{ id: 'worker', name: 'worker', prompt: 'Work' }],
@@ -246,7 +276,12 @@ describe('whole-team planning tools', () => {
     expect(getPrompt()).toContain('Human review before execution')
     expect(getPrompt()).toContain('Member names may contain letters, numbers, underscores and hyphens only')
     expect(getPrompt()).toContain('Additional members require a new incremental review')
-    const result = teamPlanToolResult({ teamName: 'review-team', state: 'running', members: [], tasks: [] } as never)
+    const result = teamPlanToolResult({
+      schemaVersion: 1, teamName: 'review-team', planId: 'plan', sessionId: 'session',
+      incarnationId: 'incarnation', revision: 1, state: 'running', workDir: directory,
+      leaderRuntime: { providerId: 'fake-provider', modelId: 'fake-model' },
+      members: [], tasks: [], createdAt: 0, updatedAt: 0,
+    })
     expect(result.message).toContain('running')
     expect(result.message).not.toContain('No teammate has started')
     deleteEnvWithLegacy(process.env, 'TEAM_REVIEW_REQUIRED')
@@ -256,12 +291,12 @@ describe('whole-team planning tools', () => {
   test('planning instructions say a dependent member starts only once its dependencies are done', async () => {
     // A lead once wrote "if recon has not reported yet, start on your own",
     // and the members did, ahead of the dependency the user approved.
-    const prompt = await TeamPlanTool.prompt({} as never)
+    const prompt = await TeamPlanTool.prompt()
     expect(prompt).toContain('receives its prompt only once one of them is ready')
     expect(prompt).toContain('never tell a member to start without them')
   })
   test('legacy Agent spawns only stage members, then whole-plan submit waits for human review', async () => {
-    const created = await TeamCreateTool.call({ team_name: 'review-team' }, context)
+    const created = await createTeam({ team_name: 'review-team' })
     expect(created.data.plan?.state).toBe('draft')
     const staged = await spawnTeammate({ name: 'researcher', team_name: 'review-team', agent_type: 'Explore', prompt: 'Inspect the source' }, context)
     expect(staged.data).toMatchObject({ staged: true, agent_id: '', tmux_pane_id: '' })
@@ -285,7 +320,7 @@ describe('whole-team planning tools', () => {
   })
 
   test('refuses stale revisions and unknown presets without silently using a generic worker', async () => {
-    const created = await TeamCreateTool.call({ team_name: 'review-team' }, context)
+    const created = await createTeam({ team_name: 'review-team' })
     await expect(spawnTeammate({ name: 'worker', team_name: 'review-team', agent_type: 'unknown', prompt: 'Work' }, context)).rejects.toThrow('unavailable')
     const staged = await spawnTeammate({ name: 'worker', team_name: 'review-team', prompt: 'Work' }, context)
     expect(staged.data.staged).toBe(true)
@@ -294,7 +329,7 @@ describe('whole-team planning tools', () => {
   })
 
   test('rejects a teammate name the launcher cannot use before submitting a plan', async () => {
-    const created = await TeamCreateTool.call({ team_name: 'review-team' }, context)
+    const created = await createTeam({ team_name: 'review-team' })
     await expect(TeamPlanTool.call({ team_name: 'review-team', operation: 'submit', expected_revision: created.data.plan!.revision,
       plan: { members: [{ id: 'reader', name: 'README Reader', prompt: 'Read README' }], tasks: [{ id: 'read', subject: 'Read', ownerId: 'reader', dependencies: [] }] },
     }, context)).rejects.toThrow('Use letters, numbers, underscores or hyphens')
@@ -302,7 +337,7 @@ describe('whole-team planning tools', () => {
   })
 
   test('a persisted desktop draft cannot fall through to an execution backend if the environment flag is absent', async () => {
-    await TeamCreateTool.call({ team_name: 'review-team' }, context)
+    await createTeam({ team_name: 'review-team' })
     deleteEnvWithLegacy(process.env, 'TEAM_REVIEW_REQUIRED')
     const staged = await spawnTeammate({ name: 'worker', team_name: 'review-team', prompt: 'Work' }, context)
     expect(staged.data.staged).toBe(true)
@@ -314,7 +349,12 @@ describe('whole-team planning tools', () => {
     await writeFile(sourceFilePath, 'Custom instructions')
     const sourceContentHash = createHash('sha256').update('Custom instructions').digest('hex')
     const definitions = context.options.agentDefinitions.activeAgents
-    definitions.push({ sourceFilePath, sourceContentHash, agentType: 'custom', source: 'projectSettings', whenToUse: 'A fixture', getSystemPrompt: () => 'Custom instructions', tools: ['Read'], disallowedTools: ['Write'], model: 'custom-model', effort: 'high', isolation: 'worktree', skills: ['fixture-skill'] } as typeof definitions[number])
+    definitions.push({
+      sourceFilePath, sourceContentHash, agentType: 'custom', source: 'projectSettings', whenToUse: 'A fixture',
+      rawSystemPrompt: 'Custom instructions', getSystemPrompt: () => 'Custom instructions',
+      tools: ['Read'], disallowedTools: ['Write'], model: 'custom-model', effort: 'high',
+      isolation: 'worktree', skills: ['fixture-skill'],
+    })
     const snapshots = snapshotTeamAgents(context)
     expect(snapshots.custom).toMatchObject({ systemPrompt: 'Custom instructions', tools: ['Read'], disallowedTools: ['Write'], model: 'custom-model', effortLevel: 'high', isolation: 'worktree', skills: ['fixture-skill'] })
     expect(snapshots.Explore?.systemPrompt).toContain('READ-ONLY')
@@ -322,7 +362,11 @@ describe('whole-team planning tools', () => {
 
   test('preset effort is suggested initially and an explicit runtime remains authoritative', () => {
     const definitions = context.options.agentDefinitions.activeAgents
-    definitions.push({ agentType: 'effort-fixture', source: 'flagSettings', whenToUse: 'Fixture', getSystemPrompt: () => 'Fixture instructions', model: 'fixture-reasoner', effort: 'high' } as typeof definitions[number])
+    definitions.push({
+      agentType: 'effort-fixture', source: 'flagSettings', whenToUse: 'Fixture',
+      rawSystemPrompt: 'Fixture instructions', getSystemPrompt: () => 'Fixture instructions',
+      model: 'fixture-reasoner', effort: 'high',
+    })
     const proposal = { members: [{ id: 'w', name: 'w', agentType: 'effort-fixture', prompt: 'Work' }], tasks: [] }
     expect(resolveProposedTeamPlan(proposal, context).members[0]?.runtime.effortLevel).toBe('high')
     const explicit = { ...proposal, members: [{ ...proposal.members[0]!, runtime: { providerId: 'fake-provider', modelId: 'plain-model' } }] }
@@ -342,27 +386,31 @@ describe('whole-team planning tools', () => {
 
   test('inline MCP credentials never enter the durable catalog or a proposed member', async () => {
     const definitions = context.options.agentDefinitions.activeAgents
-    definitions.push({ agentType: 'inline-mcp', source: 'flagSettings', whenToUse: 'Fixture', getSystemPrompt: () => 'Fixture prompt', mcpServers: [{ private: { command: 'fixture', env: { API_KEY: 'do-not-persist-fixture-token' } } }] } as typeof definitions[number])
+    definitions.push({
+      agentType: 'inline-mcp', source: 'flagSettings', whenToUse: 'Fixture',
+      rawSystemPrompt: 'Fixture prompt', getSystemPrompt: () => 'Fixture prompt',
+      mcpServers: [{ private: { type: 'stdio', command: 'fixture', args: [], env: { API_KEY: 'do-not-persist-fixture-token' } } }],
+    })
     const snapshots = snapshotTeamAgents(context)
     expect(JSON.stringify(snapshots)).not.toContain('do-not-persist-fixture-token')
     expect(snapshots['inline-mcp']?.configurationError).toContain('reference its name')
-    await expect(TeamCreateTool.call({ team_name: 'review-team', plan: { members: [{ id: 'w', name: 'w', agentType: 'inline-mcp', prompt: 'Work' }], tasks: [] } }, context)).rejects.toThrow('Inline MCP')
+    await expect(createTeam({ team_name: 'review-team', plan: { members: [{ id: 'w', name: 'w', agentType: 'inline-mcp', prompt: 'Work' }], tasks: [] } })).rejects.toThrow('Inline MCP')
     expect(await readTeamFileAsync('review-team')).toBeNull()
   })
 
   test('rejects an invalid initial dependency graph before creating the durable team', async () => {
-    await expect(TeamCreateTool.call({ team_name: 'review-team', plan: {
+    await expect(createTeam({ team_name: 'review-team', plan: {
       members: [{ id: 'worker', name: 'worker', prompt: 'Work' }],
       tasks: [{ id: 'work', subject: 'Work', ownerId: 'worker', dependencies: ['missing'] }],
-    } }, context)).rejects.toThrow('Unknown dependency')
+    } })).rejects.toThrow('Unknown dependency')
     expect(await readTeamFileAsync('review-team')).toBeNull()
   })
 
   test('incremental review keeps existing workers able to update tasks and never recaptures their old work', async () => {
-    const created = await TeamCreateTool.call({ team_name: 'review-team', plan: {
+    const created = await createTeam({ team_name: 'review-team', plan: {
       members: [{ id: 'old', name: 'old', prompt: 'Existing work' }],
       tasks: [{ id: 'work', subject: 'Existing work', ownerId: 'old', dependencies: [] }],
-    } }, context)
+    } })
     await TeamPlanTool.call({ team_name: 'review-team', operation: 'submit', expected_revision: created.data.plan!.revision }, context)
     let plan = (await readTeamPlan('review-team'))!
     const approved = await approveTeamPlan(plan.teamName, { ...plan, expectedRevision: plan.revision }, 'fixture-approval', plan)
@@ -381,16 +429,16 @@ describe('whole-team planning tools', () => {
   test('a lead asked for another team is sent back to its own, where new members become an addition for review', async () => {
     // Pointing at TeamDelete first had leads tear down a stopped team they
     // could reuse, and delete its directories by hand when that stalled.
-    const created = await TeamCreateTool.call({ team_name: 'review-team', plan: {
+    const created = await createTeam({ team_name: 'review-team', plan: {
       members: [{ id: 'old', name: 'old', prompt: 'Existing work' }],
       tasks: [{ id: 'work', subject: 'Existing work', ownerId: 'old', dependencies: [] }],
-    } }, context)
+    } })
     await TeamPlanTool.call({ team_name: 'review-team', operation: 'submit', expected_revision: created.data.plan!.revision }, context)
     let plan = (await readTeamPlan('review-team'))!
     const approved = await approveTeamPlan(plan.teamName, { ...plan, expectedRevision: plan.revision }, 'fixture-approval', plan)
     plan = await mutateTeamPlan(plan.teamName, { ...approved.plan, expectedRevision: approved.plan.revision }, current => ({ ...current, state: 'running' }))
 
-    await expect(TeamCreateTool.call({ team_name: 'second-team' }, context)).rejects.toThrow(
+    await expect(createTeam({ team_name: 'second-team' })).rejects.toThrow(
       'add members with the Agent tool (team_name: "review-team"). Use TeamDelete only when the user wants this team replaced',
     )
     const staged = await spawnTeammate({ name: 'writer', team_name: 'review-team', prompt: 'Write the summary' }, context)

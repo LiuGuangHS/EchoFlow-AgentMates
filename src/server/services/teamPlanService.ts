@@ -1,7 +1,7 @@
 import { sessionService } from './sessionService.js'
 import { z } from 'zod/v4'
 import { teamPlanRuntimeSchema, type TeamPlanAction, type TeamPlanIdentity, type TeamPlanRecord } from '../../shared/teamPlan.js'
-import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, TeamPlanError, updateTeamPlanCleanup, verifyPendingEndReceipt, withTeamPlanCleanupLock } from '../../utils/swarm/teamPlanStore.js'
+import { approveTeamPlan, findTeamPlanForSession, mutateTeamPlan, mutateTeamPlanWithReceipt, readTeamPlan, replaceTeamPlan, startIfTeamPlanPending, TeamPlanError, updateTeamPlanCleanup, verifyPendingEndReceipt, withTeamPlanCleanupLock } from '../../utils/swarm/teamPlanStore.js'
 import { resolvePresetProviderRuntime } from '../../utils/swarm/teamPlanPresetRuntime.js'
 
 const identitySchema = z.object({
@@ -40,6 +40,7 @@ export type TeamPlanRuntimeAdapter = {
 }
 /** What the lead is told: `removed` is a cancel that also removed a team no member joined. */
 export type TeamPlanLeaderNotice = 'approved' | 'returned' | 'cancelled' | 'removed' | 'ended'
+type StartIfPending = (start: () => Promise<void>) => Promise<void>
 const defaultRuntime: TeamPlanRuntimeAdapter = {
   isRunning: async id => (await import('./teamPlanRuntime.js')).isTeamPlanRuntimeActive(id),
   rehydrate: async plan => (await import('./teamPlanRuntime.js')).rehydrateTeamPlanRuntimesForSession(plan.sessionId),
@@ -55,8 +56,8 @@ const defaultRuntime: TeamPlanRuntimeAdapter = {
 export class TeamPlanService {
   private endings = new Set<string>()
   private launches = new Map<string, Promise<void>>()
-  /** Approvals whose plan may already read `launching` before its launch is registered. */
-  private approving = new Set<string>()
+  /** A concurrent replay can finish before the committing caller registers its launch. */
+  private approving = new Map<string, number>()
   constructor(private runtime: TeamPlanRuntimeAdapter = defaultRuntime) {}
   hasActiveOperations(): boolean { return this.approving.size > 0 || this.launches.size > 0 || this.endings.size > 0 }
   async getForSession(sessionId: string): Promise<TeamPlanRecord | null> {
@@ -142,7 +143,9 @@ export class TeamPlanService {
     const runtime = await import('./teamPlanRuntime.js')
     return runtime.controlTeamRuntime(teamName, kind, action)
   }
-  async approve(teamName: string, action: TeamPlanAction, options: { startLeader?: (sessionId: string) => Promise<void> } = {}): Promise<TeamPlanRecord> {
+  async approve(teamName: string, action: TeamPlanAction, options: {
+    startLeader?: (sessionId: string, startIfPending: StartIfPending) => Promise<void>
+  } = {}): Promise<TeamPlanRecord> {
     const parsedAction = teamPlanActionSchema.safeParse(action)
     if (!parsedAction.success) throw new TeamPlanError('Invalid team plan action', 400)
     const normalizedAction = parsedAction.data
@@ -155,23 +158,31 @@ export class TeamPlanService {
       if (current.planId !== normalizedAction.planId || current.sessionId !== normalizedAction.sessionId || current.incarnationId !== normalizedAction.incarnationId || current.revision !== normalizedAction.expectedRevision) throw new TeamPlanError('Plan changed; refresh before continuing')
       try { validated = await this.runtime.validate(current) }
       catch (error) { throw new TeamPlanError(error instanceof Error ? error.message : 'Team configuration is unavailable', 400) }
-      // The launch needs a connected lead. After an app restart the lead's
-      // process is gone until something starts it, and approving a reviewed
-      // plan is that something: refusing left the plan unlaunchable.
-      if (current.state === 'review_pending' && options.startLeader) {
-        try { await options.startLeader(current.sessionId) }
-        catch (error) { throw new TeamPlanError(`Team leader could not start: ${error instanceof Error ? error.message : String(error)}`) }
+      // A cold lead needs reconnecting before commit. Either validation or
+      // preparing the CLI can outlive the review that authorized the start.
+      const { startLeader } = options
+      if (current.state === 'review_pending' && startLeader) {
+        const startIfPending = (start: () => Promise<void>) =>
+          startIfTeamPlanPending(teamName, normalizedAction, validated, start)
+        try {
+          await startIfPending(() => startLeader(current.sessionId, startIfPending))
+        } catch (error) {
+          if (error instanceof TeamPlanError) throw error
+          throw new TeamPlanError(`Team leader could not start: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
     }
     // The approval commits `launching` before this call can register the
     // launch; a plan read in between must not take it for an orphaned launch.
-    this.approving.add(current.planId)
+    this.approving.set(current.planId, (this.approving.get(current.planId) ?? 0) + 1)
     try {
       const result = await approveTeamPlan(teamName, normalizedAction, normalizedAction.requestId, validated)
       if (result.committed) this.start(result.plan)
       return result.plan
     } finally {
-      this.approving.delete(current.planId)
+      const remaining = this.approving.get(current.planId)! - 1
+      if (remaining) this.approving.set(current.planId, remaining)
+      else this.approving.delete(current.planId)
     }
   }
   private async endInterrupted(teamName: string, input: TeamPlanAction): Promise<TeamPlanRecord> {
