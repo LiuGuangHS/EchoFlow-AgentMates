@@ -228,11 +228,16 @@ async function recoverInterruptedPublish(root: string, requested: string | undef
     const match = marker?.match(/^pending-([1-9]\d{0,9})-(old|backup)-([a-f0-9]{64})-(.+)$/)
     if (!match || !portableSkillName(match[4]) || (requested && match[4] !== requested)) continue
     const name = match[4]
-    try {
-      process.kill(Number(match[1]), 0)
-      continue
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
+    const owner = Number(match[1])
+    if (owner === process.pid) {
+      if (requested !== undefined) continue
+    } else {
+      try {
+        process.kill(owner, 0)
+        continue
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
+      }
     }
     const backup = join(storage, name + '-' + match[3])
     const old = match[2] === 'old' ? join(workspace, 'old') : backup

@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { readRemotePairLink } from '../../desktop/src/lib/desktopHost/remoteHosts.js'
@@ -222,10 +222,29 @@ test('standalone CLI and direct entry share the authenticated gateway and device
     await service.stop('SIGKILL')
     expect(await invoke(['status'], 1)).toContain('No active')
     service = launch(direct)
-    await service.link()
+    const retained = await approve(await service.link())
     expect(await session(device.token)).toEqual({ authenticated: false })
     expect(await session(second.token)).toEqual({ authenticated: false })
+    const previousCredential = readFileSync(state, 'utf8').split('\n').at(-1)
+    await service.stop('SIGKILL')
+    const restartWithReusedPid = ['-e', `
+      import { readFileSync, writeFileSync } from 'node:fs'
+      process.env.CLAUDE_CONFIG_DIR = ${JSON.stringify(directory)}
+      const file = ${JSON.stringify(state)}
+      const fields = readFileSync(file, 'utf8').split('\\n')
+      fields[0] = String(process.pid)
+      writeFileSync(file, fields.join('\\n'))
+      const { runStandalone } = await import(${JSON.stringify(new URL('./standalone.ts', import.meta.url).href)})
+      await runStandalone(process.argv.slice(1))
+    `, '--']
+    service = launch(restartWithReusedPid)
+    await service.link()
+    expect(readFileSync(state, 'utf8').split('\n').at(-1)).not.toBe(previousCredential)
+    expect(JSON.parse(await invoke(['status'])).devices).toMatchObject([{ id: retained.deviceId }])
+    expect(await session(retained.token)).toMatchObject({ authenticated: true })
     expect(await service.stop('SIGTERM')).toBe(0)
+    expect(existsSync(state)).toBe(false)
+    expect(existsSync(state + '.lock')).toBe(false)
     expect(sandbox.detectUserStateMutations()).toEqual([])
   } finally {
     await service?.stop('SIGTERM')

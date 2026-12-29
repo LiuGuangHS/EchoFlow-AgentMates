@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRemoteHostApi } from '../api/remoteHost.js'
@@ -97,6 +97,36 @@ test('checks market installations against their source and version, not installa
   expect(await verify()).toEqual({ status: 'conflict' })
 })
 
+test('a running host leaves live replacements alone and restores the skill after the writer exits', async () => {
+  const original = await exportSkillBundle('example', true, signal)
+  const storage = join(home, '.skill-sync')
+  mkdirSync(storage)
+  const workspace = mkdtempSync(join(storage, 'upload-'))
+  const marker = (pid: number) => join(workspace, `pending-${pid}-old-${original[0]!.data.version}-example`)
+  mkdirSync(join(workspace, 'new'))
+  renameSync(source, join(workspace, 'old'))
+  writeFileSync(marker(process.pid), '')
+  const read = () => exportSkillBundle('example', true, signal)
+  await expect(read()).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(existsSync(source)).toBe(false)
+
+  const writer = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', 'await Bun.stdin.text()'], {
+    cwd: home, env: { HOME: home, CLAUDE_CONFIG_DIR: home }, stdin: 'pipe', timeout: 8000,
+  })
+  try {
+    renameSync(marker(process.pid), marker(writer.pid))
+    await expect(read()).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(existsSync(source)).toBe(false)
+    expect(readFileSync(join(workspace, 'old', 'SKILL.md'), 'utf8')).toBe('# Example')
+  } finally {
+    writer.stdin.end()
+    await writer.exited
+  }
+  expect(writer.exitCode).toBe(0)
+  expect(await read()).toEqual(original)
+  expect(readdirSync(storage)).toEqual([])
+})
+
 test('a fresh process recovers a killed replacement without overwriting an external edit', async () => {
   const [item] = await exportSkillBundle('example', true, signal)
   const config = join(home, 'remote')
@@ -108,21 +138,33 @@ test('a fresh process recovers a killed replacement without overwriting an exter
   const update = { ...item, data: { ...item.data, replace: original.data.version } }
   const storage = join(config, '.skill-sync')
   const backup = join(storage, 'example-' + original.data.version)
-  const run = async (kill: boolean) => {
+  const run = async (mode: 'kill' | 'recover' | 'recover-with-reused-pid') => {
+    const kill = mode === 'kill'
     const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', `
       import { mock } from 'bun:test'
       import * as fs from 'node:fs/promises'
+      import { join } from 'node:path'
       const rename = fs.rename
+      const update = ${JSON.stringify(update)}
+      const signal = new AbortController().signal
+      if (${mode === 'recover-with-reused-pid'}) {
+        const storage = ${JSON.stringify(storage)}
+        const workspace = join(storage, (await fs.readdir(storage)).find(name => name.startsWith('upload-')))
+        const marker = (await fs.readdir(workspace)).find(name => name.startsWith('pending-'))
+        await rename(join(workspace, marker), join(workspace, marker.replace(/^pending-[0-9]+-/, 'pending-' + process.pid + '-')))
+      }
       if (${kill}) mock.module('node:fs/promises', () => ({
         ...fs, rename: async (from, to) => {
           await rename(from, to)
-          if (from === ${JSON.stringify(target)}) process.kill(process.pid, 'SIGKILL')
+          if (from === ${JSON.stringify(target)}) {
+            await applyRemoteSync(false, update, signal, signal)
+            process.kill(process.pid, 'SIGKILL')
+          }
         }
       }))
       const { applyRemoteSync } = await import(${JSON.stringify(new URL('./remoteHostSync.ts', import.meta.url).href)})
       if (!${kill}) await fs.access(${JSON.stringify(document)})
-      const signal = new AbortController().signal
-      const result = await applyRemoteSync(${kill}, ${JSON.stringify(update)}, signal, signal)
+      const result = await applyRemoteSync(${kill}, update, signal, signal)
       console.log(result.status)
     `], {
       cwd: home, env: { HOME: home, CLAUDE_CONFIG_DIR: config, PATH: process.env.PATH, ANTHROPIC_API_KEY: 'fixture' },
@@ -139,18 +181,21 @@ test('a fresh process recovers a killed replacement without overwriting an exter
       return output.trim()
     }
   }
-  await run(true)
-  expect(await run(false)).toBe('ready')
-  expect(readFileSync(document, 'utf8')).toBe('original')
+  for (const mode of ['recover', 'recover-with-reused-pid'] as const) {
+    await run('kill')
+    expect(await run(mode)).toBe('ready')
+    expect(readFileSync(document, 'utf8')).toBe('original')
+    expect(readdirSync(storage)).toEqual([])
+  }
   mkdirSync(backup, { recursive: true })
   writeFileSync(join(backup, 'SKILL.md'), 'original')
-  await run(true)
-  expect(await run(false)).toBe('ready')
+  await run('kill')
+  expect(await run('recover')).toBe('ready')
   expect(readFileSync(document, 'utf8')).toBe('original')
-  await run(true)
+  await run('kill')
   mkdirSync(target)
   writeFileSync(document, 'external')
-  expect(await run(false)).toBe('conflict')
+  expect(await run('recover')).toBe('conflict')
   expect(readFileSync(document, 'utf8')).toBe('external')
   expect(readFileSync(join(backup, 'SKILL.md'), 'utf8')).toBe('original')
   expect(readdirSync(storage)).toEqual(['example-' + original.data.version])

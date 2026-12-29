@@ -57,11 +57,12 @@ function origin(value?: string | null) {
   return url.origin
 }
 
-function readConnection(file: string): Connection | undefined {
+function readConnection(file: string, excludePid?: number): Connection | undefined {
   try {
     const [pid, host, port, token] = readFileSync(file, 'utf8').split('\n')
     if (!pid || !/^[1-9]\d*$/.test(pid) || !host || !isIPv4(host) || !isLoopbackHost(host) ||
         !port || !token || !/^[\w-]{43}$/.test(token)) return
+    if (Number(pid) === excludePid) return
     process.kill(Number(pid), 0)
     return { host, port: portNumber(port), token }
   } catch {
@@ -142,7 +143,7 @@ async function start(file: string, host: string, port: number, gatewayPort: numb
   const runtime = await import('./index.js')
   try {
     mkdirSync(getEchoFlowInternalDir(), { recursive: true, mode: 0o700 })
-    const recovering = existsSync(file) && !readConnection(file)
+    const recovering = existsSync(file) && !readConnection(file, process.pid)
     await lock(file, {
       realpath: false, stale: 5000,
       retries: recovering ? { retries: 6, minTimeout: 1000, factor: 1 } : 0,
