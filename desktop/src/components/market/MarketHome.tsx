@@ -9,7 +9,7 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { SearchField } from '@/components/ui/SearchField'
 import { SkeletonCards } from '@/components/ui/Skeleton'
 import { EXTENSION_PAGE_COLUMN } from './pageLayout'
-import { marketOwnerOf, useMarketStore } from '../../stores/marketStore'
+import { marketKeyOf, marketOwnerOf, marketSecurityStatus, useMarketStore } from '../../stores/marketStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
 import { CategoryBar } from './CategoryBar'
@@ -37,6 +37,7 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
   const t = useTranslation()
   const {
     items,
+    detailCache,
     nextCursor,
     sources,
     scope,
@@ -71,7 +72,7 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
   const [canAutoLoad] = useState(() => typeof IntersectionObserver === 'function')
 
   useEffect(() => {
-    if (items.length === 0 && !isLoading && !error) {
+    if (items.length === 0 && !nextCursor && !isLoading && !error) {
       void fetchList({ reset: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -294,7 +295,7 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
           </div>
         )}
 
-        {!isLoading && !error && items.length === 0 && (
+        {!isLoading && !error && items.length === 0 && !nextCursor && (
           <div data-testid="market-empty" className="mt-4">
             <EmptyState
               size="lg"
@@ -310,7 +311,7 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
           </div>
         )}
 
-        {!isLoading && items.length > 0 && (
+        {!isLoading && (items.length > 0 || nextCursor) && (
           <>
             <div
               ref={measureRef}
@@ -320,8 +321,8 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
             >
               {items.map((skill) => (
                 <SkillCard
-                  key={skill.id}
-                  skill={skill}
+                  key={marketKeyOf(skill)}
+                  skill={{ ...skill, securityStatus: marketSecurityStatus(skill, detailCache.get(marketKeyOf(skill))) }}
                   onOpen={(id) => void useMarketStore.getState().openDetail(id, marketOwnerOf(skill))}
                   onInstall={(id) => onRequestInstall(id, marketOwnerOf(skill))}
                   installing={installingIds.has(skill.id)}

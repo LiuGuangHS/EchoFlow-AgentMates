@@ -1,14 +1,61 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import * as settings from '../settings/settings.js'
+import * as addDir from './addDirPluginSettings.js'
 import {
   addMarketplaceSource,
   clearMarketplacesCache,
+  getDeclaredMarketplaces,
   getMarketplacesCacheDir,
   isStrictMarketplaceCachePath,
   refreshMarketplace,
 } from './marketplaceManager.js'
+import { OFFICIAL_MARKETPLACE_NAME, OFFICIAL_MARKETPLACE_SOURCE } from './officialMarketplace.js'
+import { diffMarketplaces } from './reconciler.js'
+
+describe('declared marketplace sources', () => {
+  afterEach(() => mock.restore())
+
+  test('only an implicit official source is a fallback and merged settings win over add-dir', () => {
+    spyOn(addDir, 'getAddDirEnabledPlugins').mockReturnValue({ ['sample@' + OFFICIAL_MARKETPLACE_NAME]: true })
+    spyOn(addDir, 'getAddDirExtraMarketplaces').mockReturnValue({
+      fixture: { source: { source: 'github', repo: 'fixture/add-dir' } },
+    })
+    const merged = spyOn(settings, 'getInitialSettings').mockReturnValue({
+      extraKnownMarketplaces: { fixture: { source: { source: 'github', repo: 'fixture/explicit' }, autoUpdate: false } },
+    })
+    expect(getDeclaredMarketplaces()).toEqual({
+      [OFFICIAL_MARKETPLACE_NAME]: { source: OFFICIAL_MARKETPLACE_SOURCE, sourceIsFallback: true },
+      fixture: { source: { source: 'github', repo: 'fixture/explicit' }, autoUpdate: false },
+    })
+    merged.mockReturnValue({
+      extraKnownMarketplaces: {
+        [OFFICIAL_MARKETPLACE_NAME]: { source: { source: 'github', repo: 'fixture/mirror' } },
+      },
+    })
+    expect(getDeclaredMarketplaces()[OFFICIAL_MARKETPLACE_NAME]).toEqual({
+      source: { source: 'github', repo: 'fixture/mirror' },
+    })
+  })
+
+  test('an incomplete winning declaration cannot schedule a fetch from a lower priority source', () => {
+    spyOn(addDir, 'getAddDirEnabledPlugins').mockReturnValue({})
+    spyOn(addDir, 'getAddDirExtraMarketplaces').mockReturnValue({
+      fixture: { source: { source: 'github', repo: 'fixture/add-dir' } },
+    })
+    spyOn(settings, 'getInitialSettings').mockReturnValue({
+      extraKnownMarketplaces: {
+        fixture: { autoUpdate: false },
+        other: { source: { source: 'github', repo: 'fixture/other' } },
+      },
+    })
+    expect(diffMarketplaces(getDeclaredMarketplaces(), {})).toEqual({
+      missing: ['other'], sourceChanged: [], upToDate: [],
+    })
+  })
+})
 
 describe('marketplace cache deletion safety', () => {
   let tempDir: string

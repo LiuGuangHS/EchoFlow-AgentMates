@@ -95,8 +95,11 @@ describe('readTarGz', () => {
   })
 
   test('enforces entry count, single-entry and total unpacked limits', () => {
-    const many = Array.from({ length: 5 }, (_, i) => makeTarBlock({ name: `f${i}.txt`, data: 'x' }))
-    expect(() => readTarGz(packTarGz(many), { ...ARCHIVE_LIMITS, maxEntries: 4 })).toThrow(TarGzError)
+    const atLimit = Array.from({ length: ARCHIVE_LIMITS.maxEntries }, (_, i) => makeTarHeader(`f${i}.txt`, 0))
+    expect(readTarGz(packTarGz(atLimit))).toHaveLength(2048)
+    const overLimit = packTarGz([...atLimit, makeTarHeader('extra.txt', 0)])
+    expect(() => readTarGz(overLimit)).toThrow(TarGzError)
+    expect(() => readTarGz(overLimit)).toThrow(expect.objectContaining({ code: 'too_many_entries' }))
 
     const single = packTarGz([makeTarBlock({ name: 'big.bin', data: Buffer.alloc(2048) })])
     expect(() => readTarGz(single, { ...ARCHIVE_LIMITS, maxEntryBytes: 1024 })).toThrow(TarGzError)

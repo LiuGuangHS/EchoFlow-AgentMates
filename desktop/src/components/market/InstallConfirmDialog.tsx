@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { marketSecurityStatus, sameMarketRelease } from '../../stores/marketStore'
 import type { NormalizedSkill, NormalizedSkillDetail } from '../../types/market'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -25,14 +26,14 @@ const RISK_KEYS = {
  * reflex click. The acknowledgement belongs to one skill and one opening, so
  * it resets whenever either changes.
  *
- * When the dialog is opened from the detail page the skill's files are known,
- * and with them what it will be able to do; from a catalog card they are not,
- * and the list is simply absent rather than guessed.
+ * A card can open the dialog while its details are loading. Only a matching
+ * release supplies the capabilities and scan the reader is acknowledging.
  */
 export function InstallConfirmDialog({
   skill,
   detail,
   open,
+  reviewing = false,
   installing,
   onConfirm,
   onClose,
@@ -41,25 +42,29 @@ export function InstallConfirmDialog({
   /** The loaded detail for this skill, when there is one. */
   detail?: NormalizedSkillDetail | null
   open: boolean
+  reviewing?: boolean
   installing: boolean
-  onConfirm: () => void
+  onConfirm: (acknowledged: boolean) => void
   onClose: () => void
 }) {
   const t = useTranslation()
-  const [acknowledged, setAcknowledged] = useState(false)
-  const { capabilities } = useSkillInsights(detail && skill && detail.id === skill.id ? detail : null)
-  const skillId = skill?.id
+  const matchingDetail = skill && detail && sameMarketRelease(skill, detail) ? detail : null
+  const { capabilities } = useSkillInsights(matchingDetail)
+  const [checked, setChecked] = useState<{ skill: NormalizedSkill; detail: NormalizedSkillDetail | null } | null>(null)
 
   useEffect(() => {
-    setAcknowledged(false)
-  }, [skillId, open])
+    setChecked(null)
+  }, [skill, matchingDetail, open])
 
   if (!skill) return null
 
-  const risky = skill.securityStatus === 'flagged' || skill.securityStatus === 'unknown'
-  const armed = !risky || acknowledged
-  const RiskIcon =
-    skill.securityStatus === 'flagged' ? ShieldAlert : risky ? ShieldQuestion : ShieldCheck
+  const owner = skill.author.handle
+  const publisherVerified = (matchingDetail ?? skill).verified === true
+  const status = marketSecurityStatus(skill, matchingDetail)
+  const risky = status === 'flagged' || status === 'unknown'
+  const acknowledged = checked?.skill === skill && checked.detail === matchingDetail
+  const armed = !reviewing && (matchingDetail ?? skill).installState === 'installable' && (!risky || acknowledged)
+  const RiskIcon = status === 'flagged' ? ShieldAlert : risky ? ShieldQuestion : ShieldCheck
 
   return (
     <Modal open={open} onClose={installing ? () => {} : onClose} title={t('market.installConfirm.title')} width={480}>
@@ -73,6 +78,14 @@ export function InstallConfirmDialog({
             <span className="text-[var(--color-text-tertiary)]">{t('market.filter.source')}</span>
             <span className="font-medium text-[var(--color-text-primary)]">{t(`market.source.${skill.source}`)}</span>
           </div>
+          {owner && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0 text-[var(--color-text-tertiary)]">
+                {t('market.detail.author')}{publisherVerified && ` · ${t('market.security.verified')}`}
+              </span>
+              <span className="break-all font-medium text-[var(--color-text-primary)]">@{owner}</span>
+            </div>
+          )}
           {skill.version && (
             <div className="flex items-center justify-between gap-2">
               <span className="text-[var(--color-text-tertiary)]">{t('market.detail.version')}</span>
@@ -81,7 +94,7 @@ export function InstallConfirmDialog({
           )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-[var(--color-text-tertiary)]">{t('market.filter.security')}</span>
-            <SecurityBadge status={skill.securityStatus} />
+            <SecurityBadge status={status} />
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-[var(--color-text-tertiary)]">{t('market.installConfirm.location')}</span>
@@ -96,7 +109,7 @@ export function InstallConfirmDialog({
             carried compile to a color function Safari 15 WebViews drop. */}
         <div
           className={`flex items-start gap-2 rounded-[var(--radius-md)] px-3 py-2 text-xs leading-5 ${
-            skill.securityStatus === 'flagged'
+            status === 'flagged'
               ? 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
               : risky
                 ? 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
@@ -104,7 +117,7 @@ export function InstallConfirmDialog({
           }`}
         >
           <RiskIcon className="mt-0.5 flex-shrink-0" size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span>{t(RISK_KEYS[skill.securityStatus])}</span>
+          <span>{t(RISK_KEYS[status])}</span>
         </div>
 
         {capabilities.length > 0 && (
@@ -140,8 +153,8 @@ export function InstallConfirmDialog({
             data-testid="market-install-ack"
             label={t('market.installConfirm.ack')}
             checked={acknowledged}
-            disabled={installing}
-            onChange={(event) => setAcknowledged(event.currentTarget.checked)}
+            disabled={installing || reviewing}
+            onChange={(event) => setChecked(event.currentTarget.checked ? { skill, detail: matchingDetail } : null)}
           />
         )}
 
@@ -152,12 +165,12 @@ export function InstallConfirmDialog({
           {/* `primary` is the ink confirm; the flagged path keeps its solid
               red through `danger`. */}
           <Button
-            variant={skill.securityStatus === 'flagged' ? 'danger' : 'primary'}
+            variant={status === 'flagged' ? 'danger' : 'primary'}
             size="base"
             data-testid="market-install-confirm-button"
-            loading={installing}
+            loading={installing || reviewing}
             disabled={!armed}
-            onClick={onConfirm}
+            onClick={() => onConfirm(acknowledged)}
           >
             {installing ? t('market.install.installing') : t('market.installConfirm.confirm')}
           </Button>

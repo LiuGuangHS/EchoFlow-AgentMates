@@ -1,4 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ExpertMarket } from './ExpertMarket'
@@ -105,6 +107,87 @@ describe('ExpertMarket', () => {
     expect(screen.queryByText('expertMarket.loadingDetail')).toBeNull()
     fireEvent.click(prompt)
     expect(prompt).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  async function openUninstall() {
+    const user = userEvent.setup()
+    render(<StrictMode><ExpertMarket /></StrictMode>)
+    const trigger = await screen.findByRole('button', { name: '贝塔团队' })
+    await user.click(trigger)
+    const detail = within(screen.getByRole('dialog', { name: '贝塔团队' }))
+    const prompt = await detail.findByRole('button', { name: '提示词一' })
+    await user.click(prompt)
+    const uninstall = detail.getByRole('button', { name: 'expertMarket.uninstall' })
+    await user.click(uninstall)
+    const dialog = screen.getByRole('dialog', { name: 'expertMarket.uninstallConfirmTitle' })
+    const confirm = within(dialog).getByRole('button', { name: 'expertMarket.uninstall' })
+    return { user, trigger, detail, prompt, uninstall, dialog, confirm }
+  }
+
+  it('keeps Tab inside the confirmation and returns to the prompt and list one Escape at a time', async () => {
+    const { user, trigger, prompt, uninstall, dialog, confirm } = await openUninstall()
+    const close = within(dialog).getByRole('button', { name: 'Close dialog' })
+    expect(close).toHaveFocus()
+    await user.tab()
+    expect(within(dialog).getByRole('button', { name: 'expertMarket.cancel' })).toHaveFocus()
+    await user.tab()
+    expect(confirm).toHaveFocus()
+    await user.tab()
+    expect(close).toHaveFocus()
+    await user.tab({ shift: true })
+    expect(confirm).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(uninstall).toHaveFocus()
+    expect(prompt).toHaveAttribute('aria-pressed', 'true')
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(trigger).toHaveFocus()
+    expect(mockedApi.uninstall).not.toHaveBeenCalled()
+  })
+
+  it.each(['consumed', 'composing', 'keyCode 229'])('keeps both layers for a %s Escape', async kind => {
+    const { confirm } = await openUninstall()
+    confirm.focus()
+    const event = new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true, isComposing: kind === 'composing',
+      keyCode: kind === 'keyCode 229' ? 229 : 0,
+    })
+    if (kind === 'consumed') event.preventDefault()
+    fireEvent(confirm, event)
+    expect(screen.queryAllByRole('dialog')).toHaveLength(2)
+    expect(confirm).toHaveFocus()
+    expect(mockedApi.uninstall).not.toHaveBeenCalled()
+  })
+
+  it('keeps a busy uninstall modal above the detail and focuses the detail when the trigger disappears', async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof expertMarketApi.uninstall>>>()
+    mockedApi.uninstall.mockReturnValueOnce(pending.promise)
+    const { user, detail, uninstall, dialog, confirm } = await openUninstall()
+    await user.click(confirm)
+    expect(confirm).toBeDisabled()
+    expect(within(dialog).getByRole('button', { name: 'expertMarket.cancel' })).toBeDisabled()
+    expect(within(dialog).getByRole('button', { name: 'Close dialog' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    await user.tab({ shift: true })
+    expect(within(dialog).getByRole('button', { name: 'Close dialog' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.getAllByRole('dialog')).toHaveLength(2)
+    await act(async () => pending.resolve({ ok: true, removedAgents: [], removedSkills: [] }))
+    expect(mockedApi.uninstall).toHaveBeenCalledExactlyOnceWith('beta-team')
+    expect(dialog).not.toBeInTheDocument()
+    expect(uninstall).not.toBeInTheDocument()
+    expect(detail.getByRole('button', { name: 'Close dialog' })).toHaveFocus()
+    expect(detail.getByRole('button', { name: 'expertMarket.install' })).toBeEnabled()
+  })
+
+  it('reports an uninstall failure in the detail and restores its action without retrying', async () => {
+    mockedApi.uninstall.mockRejectedValueOnce(new Error('Offline'))
+    const { user, detail, uninstall, confirm } = await openUninstall()
+    await user.click(confirm)
+    expect(await detail.findByText('expertMarket.actionFailed')).toBeVisible()
+    expect(uninstall).toHaveFocus()
+    expect(mockedApi.uninstall).toHaveBeenCalledExactlyOnceWith('beta-team')
   })
 
   it('handles 401 auth error from catalog', async () => {

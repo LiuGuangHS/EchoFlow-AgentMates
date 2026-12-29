@@ -1,0 +1,286 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import '@testing-library/jest-dom'
+import { api, ApiError } from '../api/client'
+import { marketApi } from '../api/market'
+import { useMarketStore } from '../stores/marketStore'
+import { useSettingsStore } from '../stores/settingsStore'
+import { useSkillStore } from '../stores/skillStore'
+import { useUIStore } from '../stores/uiStore'
+import type { NormalizedSkillDetail } from '../types/market'
+import { Market } from './Market'
+
+const alice: NormalizedSkillDetail = {
+  id: 'clawhub:demo', slug: 'demo', source: 'clawhub', name: 'Demo', version: '1.0',
+  author: { handle: 'alice', displayName: 'Publisher' }, summary: 'Alice copy', description: 'Alice copy',
+  stats: { downloads: 5 }, tags: [], securityStatus: 'benign', installState: 'installable',
+  files: [{ path: 'SKILL.md', language: 'markdown', size: 10, tooBig: false }], totalSize: 10,
+}
+const bob: NormalizedSkillDetail = {
+  ...alice, author: { handle: 'bob', displayName: 'Publisher' }, summary: 'Bob copy', description: 'Bob copy',
+  securityStatus: 'unknown',
+}
+const publisher = {
+  ...alice, id: 'skillhub:demo', source: 'skillhub' as const, verified: true, securityStatus: 'verified' as const,
+}
+const flagged = {
+  ...publisher, securityStatus: 'flagged' as const, reviewId: 'a'.repeat(64),
+  securityReports: [{ vendor: 'scan', status: 'flagged', statusText: 'Flagged' }],
+}
+
+beforeEach(() => {
+  useSettingsStore.setState({ locale: 'en' })
+  useMarketStore.setState(useMarketStore.getInitialState())
+  vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+  vi.spyOn(useSkillStore.getState(), 'fetchSkills').mockResolvedValue(undefined)
+  vi.spyOn(api, 'post').mockResolvedValue({ ok: true, skill: { ...bob, installState: 'installed' } })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  useMarketStore.setState(useMarketStore.getInitialState())
+})
+
+const uninstallToken = 'a'.repeat(64)
+const installedAlice: NormalizedSkillDetail = {
+  ...alice, installState: 'installed', installedInfo: { dirName: 'demo', owner: 'alice', uninstallToken },
+}
+
+it('binds uninstall confirmation to the open copy even with another publisher first in the list', async () => {
+  useMarketStore.setState({
+    detail: installedAlice, selectedId: alice.id, selectedOwner: 'alice', items: [bob, installedAlice],
+    detailCache: new Map([['clawhub:demo@alice', installedAlice], ['clawhub:demo@bob', bob]]),
+  })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill: installedAlice, sourceStatus: { status: 'ok' } })
+  vi.mocked(api.post).mockResolvedValue({ ok: true, removedPath: '/test/demo', skill: null })
+  render(<Market />)
+  fireEvent.click(screen.getByTestId('market-uninstall-button'))
+  expect(screen.getByRole('dialog')).toHaveTextContent('@alice')
+  await act(() => useMarketStore.getState().openDetail(bob.id, 'bob'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await act(() => useMarketStore.getState().openDetail(alice.id, 'alice'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(api.post).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByTestId('market-uninstall-button'))
+  await act(async () => {
+    useMarketStore.getState().backToList()
+    await useMarketStore.getState().openDetail(alice.id, 'alice')
+  })
+  expect(marketApi.detail).toHaveBeenCalledTimes(2)
+  expect(marketApi.detail).toHaveBeenLastCalledWith('clawhub', 'demo', { owner: 'alice' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByTestId('market-uninstall-button'))
+  await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' })) })
+  expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall', {
+    id: alice.id, owner: 'alice', uninstallToken,
+  }, expect.anything())
+  expect(useMarketStore.getState().detail?.installState).toBe('installable')
+  expect(useMarketStore.getState().items[0]).toBe(bob)
+})
+
+it.each(['install', 'uninstall'])('ignores a late %s error after switching to the other publisher', async operation => {
+  const detail = operation === 'install' ? alice : installedAlice
+  useMarketStore.setState({
+    detail, selectedId: alice.id, selectedOwner: 'alice',
+    detailCache: new Map([['clawhub:demo@bob', bob]]),
+  })
+  let fail!: (error: Error) => void
+  vi.mocked(api.post).mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill: alice, sourceStatus: { status: 'ok' } })
+  render(<Market />)
+  fireEvent.click(screen.getByTestId(`market-${operation}-button`))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: operation === 'install' ? 'Install' : 'Uninstall' }))
+  expect(api.post).toHaveBeenCalledTimes(1)
+  await act(() => useMarketStore.getState().openDetail(bob.id, 'bob'))
+  await act(async () => { fail(new ApiError(409, { error: 'MARKET_REVIEW_REQUIRED' })) })
+  expect(useMarketStore.getState().detail).toBe(bob)
+  expect(screen.queryByTestId('market-install-error')).toBeNull()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+  expect(marketApi.detail).not.toHaveBeenCalled()
+})
+
+it('confirms and posts only the selected publisher after paging through identical names', async () => {
+  useMarketStore.setState({ scope: 'market', items: [alice], nextCursor: 'second' })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill: bob, sourceStatus: { status: 'ok' } })
+  vi.spyOn(marketApi, 'list').mockResolvedValue({
+    items: [alice, bob], nextCursor: null, sources: { clawhub: { status: 'ok' }, skillhub: { status: 'ok' } },
+  })
+  render(<Market />)
+  await act(() => useMarketStore.getState().loadMore())
+  const cards = screen.getAllByRole('article')
+  expect(cards).toHaveLength(2)
+  const install = within(cards[1]!).getByRole('button', { name: 'Install' })
+  expect(install).toHaveAccessibleDescription(/@bob/)
+  await act(async () => { fireEvent.click(install) })
+  const dialog = screen.getByRole('dialog')
+  expect(dialog).toHaveTextContent('@bob')
+  expect(dialog).not.toHaveTextContent('@alice')
+  const confirm = within(dialog).getByRole('button', { name: 'Install' })
+  expect(confirm).toBeDisabled()
+  expect(api.post).not.toHaveBeenCalled()
+  fireEvent.click(within(dialog).getByRole('checkbox'))
+  fireEvent.click(confirm)
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(api.post).toHaveBeenCalledTimes(1)
+  expect(api.post).toHaveBeenCalledWith('/api/market/install', { id: bob.id, owner: 'bob' }, expect.anything())
+})
+
+it('opens an anonymous card for identification before offering a pinned install', async () => {
+  useMarketStore.setState({ items: [alice, { ...bob, author: { handle: '' } }] })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill: bob, sourceStatus: { status: 'ok' } })
+  render(<Market />)
+  await act(async () => { fireEvent.click(within(screen.getAllByRole('article')[1]!).getByRole('button', { name: 'Install' })) })
+  expect(marketApi.detail).toHaveBeenCalledWith('clawhub', 'demo', {})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByTestId('market-install-button'))
+  expect(screen.getByRole('dialog')).toHaveTextContent('@bob')
+  expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('offers no install when the ClawHub detail still has no publisher', async () => {
+  const skill = { ...bob, author: { handle: '' } }
+  useMarketStore.setState({ items: [skill] })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill, sourceStatus: { status: 'ok' } })
+  render(<Market />)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Install' })) })
+  expect(useMarketStore.getState().detail?.installState).toBe('not-installable')
+  expect(screen.queryByTestId('market-install-button')).toBeNull()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('keeps the original SkillHub verification and sends its unique registry id', async () => {
+  const skill = { ...publisher, securityReports: [{ vendor: 'scan', status: 'clean', statusText: 'Clean' }] }
+  useMarketStore.setState({ items: [skill] })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill, sourceStatus: { status: 'ok' } })
+  vi.mocked(api.post).mockResolvedValue({ ok: true, skill: { ...skill, installState: 'installed' } })
+  render(<Market />)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Install' })) })
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByTestId('security-badge-verified')).toBeInTheDocument()
+  expect(dialog.queryByRole('checkbox')).toBeNull()
+  await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Install' })) })
+  expect(api.post).toHaveBeenCalledWith('/api/market/install', { id: skill.id }, expect.anything())
+})
+
+it('keeps the detail warning when returning to an older publisher-verified list and binds the check to that review', async () => {
+  useMarketStore.setState({ items: [publisher], scope: 'market' })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill: flagged, sourceStatus: { status: 'ok' } })
+  vi.mocked(api.post).mockResolvedValue({ ok: true, skill: { ...flagged, installState: 'installed' } })
+  render(<Market />)
+  await act(async () => { fireEvent.click(document.querySelector('[data-market-skill-open-id]')!) })
+  fireEvent.click(screen.getByTestId('market-install-button'))
+  expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  const card = within(screen.getByRole('article'))
+  fireEvent.click(card.getByRole('button', { name: 'Install' }))
+  const dialog = within(screen.getByRole('dialog'))
+  const confirm = dialog.getByTestId('market-install-confirm-button')
+  expect(confirm).toBeDisabled()
+  expect(card.getByTestId('security-badge-flagged')).toBeInTheDocument()
+  expect(dialog.getByTestId('security-badge-flagged')).toBeInTheDocument()
+  expect(dialog.getByText('@alice')).toBeInTheDocument()
+  expect(dialog.getByText('Author · Verified')).toBeInTheDocument()
+  fireEvent.click(confirm)
+  expect(api.post).not.toHaveBeenCalled()
+  fireEvent.click(dialog.getByRole('checkbox'))
+  expect(confirm).toBeEnabled()
+  const changed = { ...flagged, reviewId: 'b'.repeat(64), description: 'new content' }
+  act(() => useMarketStore.setState({ detailCache: new Map([[changed.id, changed]]) }))
+  expect(dialog.getByRole('checkbox')).not.toBeChecked()
+  expect(confirm).toBeDisabled()
+  fireEvent.click(dialog.getByRole('checkbox'))
+  await act(async () => { fireEvent.click(confirm) })
+  expect(api.post).toHaveBeenCalledTimes(1)
+  expect(api.post).toHaveBeenCalledWith('/api/market/install', {
+    id: publisher.id, reviewId: changed.reviewId, acknowledged: true,
+  }, expect.anything())
+  expect(marketApi.detail).toHaveBeenCalledTimes(1)
+})
+
+it('checks a cold card before allowing install and discards the check after a server conflict', async () => {
+  const latest = { ...flagged, version: '2.0', reviewId: 'c'.repeat(64) }
+  useMarketStore.setState({ items: [publisher], scope: 'market' })
+  vi.spyOn(marketApi, 'detail')
+    .mockResolvedValueOnce({ skill: flagged, sourceStatus: { status: 'ok' } })
+    .mockResolvedValueOnce({ skill: latest, sourceStatus: { status: 'ok' } })
+  vi.mocked(api.post).mockRejectedValueOnce(new ApiError(409, { error: 'MARKET_REVIEW_REQUIRED' }))
+  render(<Market />)
+  expect(screen.getByTestId('security-badge-unknown')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+  expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+  await screen.findByText(/flagged this skill as potentially risky/)
+  expect(api.post).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox'))
+  await act(async () => { fireEvent.click(screen.getByTestId('market-install-confirm-button')) })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(useMarketStore.getState().detail?.version).toBe('2.0')
+  expect(useUIStore.getState().addToast).toHaveBeenCalledWith({
+    type: 'error',
+    message: 'The skill’s content or security status changed. Review the details and confirm again.',
+  })
+  fireEvent.click(screen.getByTestId('market-install-button'))
+  expect(screen.getByRole('checkbox')).not.toBeChecked()
+  expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+  expect(api.post).toHaveBeenCalledTimes(1)
+})
+
+it('sends a stale card to the current publisher’s detail without an armed confirmation', async () => {
+  const changed = { ...flagged, version: '2.0', author: { handle: 'bob' } }
+  useMarketStore.setState({ items: [publisher], scope: 'market' })
+  vi.spyOn(marketApi, 'detail').mockResolvedValue({ skill: changed, sourceStatus: { status: 'ok' } })
+  render(<Market />)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Install' })) })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(useMarketStore.getState().detail).toEqual(changed)
+  fireEvent.click(screen.getByTestId('market-install-button'))
+  expect(screen.getByRole('dialog')).toHaveTextContent('@bob')
+  expect(screen.getByRole('dialog')).toHaveTextContent('v2.0')
+  expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('ignores a late card review after cancelling and reopening the same skill', async () => {
+  useMarketStore.setState({ items: [publisher], scope: 'market' })
+  const response = { skill: flagged, sourceStatus: { status: 'ok' as const } }
+  let finish!: (value: typeof response) => void
+  vi.spyOn(marketApi, 'detail')
+    .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(response)
+  render(<Market />)
+  const install = screen.getByRole('button', { name: 'Install' })
+  fireEvent.click(install)
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await act(async () => { fireEvent.click(install) })
+  fireEvent.click(screen.getByRole('checkbox'))
+  await act(async () => { finish({ ...response, skill: { ...flagged, version: 'old' } }) })
+  expect(screen.getByRole('checkbox')).toBeChecked()
+  expect(screen.getByRole('dialog')).toHaveTextContent('v1.0')
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('opens the conflict detail when the cached release can no longer be installed', async () => {
+  const blocked = { ...flagged, installState: 'not-installable' as const, notInstallableReason: 'name-conflict' as const }
+  useMarketStore.setState({ items: [publisher], detailCache: new Map([[publisher.id, blocked]]) })
+  render(<Market />)
+  fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByTestId('market-not-installable-reason')).toBeInTheDocument()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('keeps a checked flagged install compatible with an older detail contract', async () => {
+  const legacy = { ...flagged, reviewId: undefined }
+  useMarketStore.setState({ items: [publisher], detailCache: new Map([[publisher.id, legacy]]) })
+  vi.mocked(api.post).mockResolvedValue({ ok: true, skill: { ...legacy, installState: 'installed' } })
+  render(<Market />)
+  fireEvent.click(screen.getByRole('button', { name: 'Install' }))
+  expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox'))
+  await act(async () => { fireEvent.click(screen.getByTestId('market-install-confirm-button')) })
+  expect(api.post).toHaveBeenCalledWith('/api/market/install', { id: publisher.id }, expect.anything())
+})

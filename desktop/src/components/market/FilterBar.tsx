@@ -76,6 +76,8 @@ export function FilterBar({ className = '' }: { className?: string }) {
   return (
     <div className={`flex flex-wrap items-center gap-2 ${className}`} data-testid="market-filter-bar">
       <Dropdown
+        portal
+        label={t('market.filter.source')}
         items={sourceItems}
         value={filters.source}
         onChange={(value) => setFilter('source', value)}
@@ -89,6 +91,8 @@ export function FilterBar({ className = '' }: { className?: string }) {
         }
       />
       <Dropdown
+        portal
+        label={t('market.filter.security')}
         items={securityItems}
         value={filters.security}
         onChange={(value) => setFilter('security', value)}
@@ -102,6 +106,8 @@ export function FilterBar({ className = '' }: { className?: string }) {
         }
       />
       <Dropdown
+        portal
+        label={t('market.filter.installed')}
         items={installedItems}
         value={filters.installed}
         onChange={(value) => setFilter('installed', value)}

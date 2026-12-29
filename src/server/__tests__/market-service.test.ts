@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -13,6 +14,8 @@ import {
   encodeCursor,
   listMarketSkills,
   getMarketSkillDetail,
+  parseMarketMeta,
+  type MarketMeta,
 } from '../services/market/marketService.js'
 import { MARKET_LIMITS, type NormalizedSkill, type NormalizedSkillDetail } from '../services/market/types.js'
 
@@ -98,19 +101,20 @@ describe('cursor codec', () => {
 })
 
 describe('dedupeSkills', () => {
-  it('merges a SkillHub mirror into the ClawHub original', () => {
-    const original = makeSkill({ id: 'clawhub:git', slug: 'git', tags: [] })
+  it('merges matching mirror metadata once and preserves the original scan', () => {
+    const original = makeSkill({ id: 'clawhub:git', slug: 'git', version: '1.0', securityStatus: 'benign' })
     const mirror = makeSkill({
       id: 'skillhub:git-mirror',
       source: 'skillhub',
       slug: 'git-mirror',
-      upstream: { source: 'clawhub', slug: 'git' },
+      upstream: { source: 'clawhub', owner: 'alice', slug: 'git' },
+      version: '1.0',
       iconUrl: 'https://img.example/icon.png',
-      securityStatus: 'benign',
+      securityStatus: 'verified',
       tags: ['工具'],
     })
 
-    const result = dedupeSkills([original, mirror])
+    const result = dedupeSkills([mirror, original, mirror])
 
     expect(result.length).toBe(1)
     expect(result[0]!.id).toBe('clawhub:git')
@@ -118,6 +122,47 @@ describe('dedupeSkills', () => {
     expect(result[0]!.iconUrl).toBe('https://img.example/icon.png')
     expect(result[0]!.securityStatus).toBe('benign')
     expect(result[0]!.tags).toEqual(['工具'])
+    expect(original.mirrors).toBeUndefined()
+    expect(original.iconUrl).toBeUndefined()
+    expect(original.tags).toEqual([])
+  })
+
+  it('keeps uncertain mirrors separate even with a single same-slug original', () => {
+    const original = makeSkill({ version: '1.0' })
+    const mirror = makeSkill({
+      source: 'skillhub', id: 'skillhub:demo', version: '1.0', securityStatus: 'verified',
+      upstream: { source: 'clawhub', slug: 'demo', owner: 'alice' },
+    })
+    const cases: Partial<NormalizedSkill>[] = [
+      { upstream: { source: 'clawhub', slug: 'demo' } },
+      { upstream: { source: 'skillhub', slug: 'demo', owner: 'alice' } },
+      { upstream: { source: 'clawhub', slug: 'demo', owner: 'bob' }, author: { handle: 'bob' } },
+      { author: { handle: 'bob' } },
+      { author: { handle: '' } },
+      { version: undefined },
+      { version: '2.0' },
+    ]
+    for (const patch of cases) {
+      const candidate = { ...mirror, ...patch }
+      expect(dedupeSkills([original, candidate])).toEqual([original, candidate])
+    }
+    expect(dedupeSkills([{ ...original, author: { handle: '' } }, mirror])).toHaveLength(2)
+    expect(dedupeSkills([{ ...original, version: undefined }, mirror])).toHaveLength(2)
+    expect(original.securityStatus).toBe('unknown')
+  })
+
+  it('associates a mirror with the named owner only and never borrows its verdict', () => {
+    const alice = makeSkill({ version: '1.0' })
+    const bob = makeSkill({ version: '1.0', author: { handle: 'bob' } })
+    const mirror = makeSkill({
+      source: 'skillhub', id: 'skillhub:demo', version: '1.0', securityStatus: 'verified',
+      upstream: { source: 'clawhub', slug: 'demo', owner: 'alice' },
+    })
+    const results = dedupeSkills([alice, bob, mirror])
+    expect(results.map(item => [item.author.handle, item.securityStatus, item.mirrors])).toEqual([
+      ['alice', 'unknown', ['skillhub:demo']],
+      ['bob', 'unknown', undefined],
+    ])
   })
 
   it('keeps the mirror when the original is absent from the page', () => {
@@ -135,13 +180,52 @@ describe('dedupeSkills', () => {
   })
 })
 
+describe('parseMarketMeta', () => {
+  const legacy: MarketMeta = {
+    id: 'skillhub:demo', source: 'skillhub', slug: 'demo', installedAt: 'x', fileCount: 0,
+  }
+
+  it('keeps missing optional fields absent and preserves empty versions and false verification', () => {
+    for (const meta of [
+      legacy,
+      { ...legacy, signatureVerified: true },
+      { ...legacy, version: '', signatureVerified: false },
+    ]) {
+      const serialized = JSON.stringify(meta)
+      const parsed = parseMarketMeta(meta)
+      expect(parsed).toStrictEqual(meta)
+      expect(JSON.stringify(parsed)).toBe(serialized)
+    }
+  })
+
+  it('projects only valid ClawHub ownership alongside optional release fields', () => {
+    const marker: MarketMeta = { ...legacy, source: 'clawhub', id: 'clawhub:demo', version: '', signatureVerified: false }
+    expect(parseMarketMeta(marker)).toStrictEqual(marker)
+    expect(parseMarketMeta({ ...marker, owner: 'alice', extra: true })).toStrictEqual({ ...marker, owner: 'alice' })
+    expect(parseMarketMeta({ ...legacy, owner: 'alice' })).toStrictEqual(legacy)
+    for (const owner of ['', '../alice', null, 1]) {
+      expect(parseMarketMeta({ ...marker, owner })).toBeNull()
+    }
+    expect(parseMarketMeta({ ...marker, owner: 'alice', schemaVersion: 2 })).toBeNull()
+  })
+
+  it('rejects malformed optional fields and unknown sources', () => {
+    for (const fields of [
+      { version: null }, { version: 1 }, { signatureVerified: null }, { signatureVerified: 'false' },
+      { source: 'other', id: 'other:demo' },
+    ]) {
+      expect(parseMarketMeta({ ...legacy, ...fields })).toBeNull()
+    }
+  })
+})
+
 describe('annotateInstallState', () => {
   it('marks a skill installed when the market meta matches', async () => {
     const dir = path.join(tmpHome, '.claude', 'skills', 'demo')
     await fs.mkdir(dir, { recursive: true })
     await fs.writeFile(
       path.join(dir, '.market-meta.json'),
-      JSON.stringify({ id: 'clawhub:demo', source: 'clawhub', slug: 'demo', version: '1.0.0', installedAt: 'x', fileCount: 1 }),
+      JSON.stringify({ id: 'clawhub:demo', source: 'clawhub', slug: 'demo', owner: 'alice', version: '1.0.0', installedAt: 'x', fileCount: 1 }),
     )
 
     const result = await annotateInstallState(makeSkill())
@@ -149,6 +233,13 @@ describe('annotateInstallState', () => {
     expect(result.installState).toBe('installed')
     expect(result.installedInfo?.dirName).toBe('demo')
     expect(result.installedInfo?.version).toBe('1.0.0')
+    expect(result.installedInfo?.owner).toBe('alice')
+    for (const handle of ['bob', '']) {
+      const other = await annotateInstallState(makeSkill({ author: { handle }, installedInfo: result.installedInfo }))
+      expect(other.installState).toBe('not-installable')
+      expect(other.notInstallableReason).toBe('name-conflict')
+      expect(other.installedInfo).toBeUndefined()
+    }
   })
 
   it('flags a name conflict for a manually created directory', async () => {
@@ -209,6 +300,50 @@ describe('applyFileLimits', () => {
 })
 
 describe('listMarketSkills', () => {
+  it('isolates cached pages and security filters across single-source and repeated merged searches', async () => {
+    stubFetch(url => url.includes('clawhub.ai')
+      ? { body: JSON.stringify({ results: [{ slug: 'demo', ownerHandle: 'alice', version: '1.0' }] }) }
+      : { body: JSON.stringify({ code: 0, data: { skills: [
+        { slug: 'mirror', ownerName: 'alice', version: '1.0', source: 'clawhub', verified: true,
+          securityReports: { scan: { status: 'clean' } },
+          upstream_url: 'https://clawhub.ai/alice/demo', iconUrl: 'https://fixture.invalid/icon' },
+        { slug: 'bob-copy', ownerName: 'bob', version: '1.0', source: 'clawhub', verified: true,
+          securityReports: { scan: { status: 'safe' } },
+          upstream_url: 'https://clawhub.ai/bob/demo' },
+      ], total: 2 } }) })
+    const params = { scope: 'market', source: 'all', q: 'demo', limit: 24 } as const
+    const first = await listMarketSkills({ ...params, source: 'clawhub' })
+    const merged = await listMarketSkills(params)
+    const repeated = await listMarketSkills(params)
+    const verified = await listMarketSkills({ ...params, security: 'verified' })
+    const single = await listMarketSkills({ ...params, source: 'clawhub' })
+
+    expect(single.items).toEqual(first.items)
+    expect(merged.items).toEqual(repeated.items)
+    expect(merged.items[0]).toMatchObject({ id: 'clawhub:demo', securityStatus: 'unknown', mirrors: ['skillhub:mirror'] })
+    expect(verified.items.map(item => item.id)).toEqual(['skillhub:mirror', 'skillhub:bob-copy'])
+    expect(requested).toHaveLength(2)
+  })
+
+  it('keeps cross-page mirrors independent from the cached original', async () => {
+    stubFetch(url => url.includes('clawhub.ai')
+      ? { body: JSON.stringify({ results: [{ slug: 'demo', ownerHandle: 'alice', version: '1.0' }] }) }
+      : { body: JSON.stringify({ code: 0, data: {
+        skills: new URL(url).searchParams.get('page') === '1' ? [] : [{
+          slug: 'demo', ownerName: 'bob', version: '1.0', source: 'clawhub', verified: true,
+          securityReports: { scan: { status: 'clean' } },
+          upstream_url: 'https://clawhub.ai/bob/demo',
+        }], total: 2,
+      } }) })
+    const params = { scope: 'market', source: 'all', q: 'demo', limit: 1 } as const
+    const first = await listMarketSkills(params)
+    const next = await listMarketSkills({ ...params, cursor: first.nextCursor! })
+    expect(first.items.map(item => item.securityStatus)).toEqual(['unknown'])
+    expect(next.items.map(item => [item.id, item.securityStatus])).toEqual([['skillhub:demo', 'verified']])
+    expect(next.nextCursor).toBeNull()
+    expect((await listMarketSkills(params)).items).toEqual(first.items)
+  })
+
   it('aggregates both sources, sorts by downloads and reports ok status', async () => {
     const clawhubBody = await fixture('clawhub-list.json')
     const skillhubBody = await fixture('skillhub-list.json')
@@ -274,32 +409,39 @@ describe('listMarketSkills', () => {
   })
 
   it('filters by installed state', async () => {
-    const clawhubBody = await fixture('clawhub-list.json')
-    stubFetch((url) => (url.includes('clawhub.ai') ? { body: clawhubBody } : { status: 500, body: 'x' }))
+    const envelope = JSON.parse(await fixture('clawhub-list.json'))
+    envelope.items[0].ownerHandle = 'alice'
+    envelope.items.push({ ...envelope.items[0], ownerHandle: 'bob' })
+    stubFetch((url) => (url.includes('clawhub.ai') ? { body: JSON.stringify(envelope) } : { status: 500, body: 'x' }))
 
     // Install one of the fixture skills manually with market meta
-    const items = JSON.parse(clawhubBody).items as Array<{ slug: string }>
-    const slug = items[0]!.slug
+    const slug = envelope.items[0].slug
     const dir = path.join(tmpHome, '.claude', 'skills', slug)
     await fs.mkdir(dir, { recursive: true })
     await fs.writeFile(
       path.join(dir, '.market-meta.json'),
-      JSON.stringify({ id: `clawhub:${slug}`, source: 'clawhub', slug, installedAt: 'x', fileCount: 1 }),
+      JSON.stringify({ id: `clawhub:${slug}`, source: 'clawhub', slug, owner: 'alice', installedAt: 'x', fileCount: 1 }),
     )
 
     const installed = await listMarketSkills({ scope: 'market', source: 'clawhub', limit: 3, installed: 'installed' })
     expect(installed.items.length).toBe(1)
     expect(installed.items[0]!.slug).toBe(slug)
+    expect(installed.items[0]!.author.handle).toBe('alice')
 
     resetMarketCacheForTests()
     const notInstalled = await listMarketSkills({ scope: 'market', source: 'clawhub', limit: 3, installed: 'installable' })
-    expect(notInstalled.items.every((i) => i.slug !== slug)).toBe(true)
+    expect(notInstalled.items.filter(item => item.slug === slug)).toMatchObject([
+      { author: { handle: 'bob' }, installState: 'not-installable', notInstallableReason: 'name-conflict' },
+    ])
   })
 
   it('filters by security status', async () => {
     const envelope = {
       code: 0,
-      data: { skills: [{ slug: 'a', name: 'A', verified: true }, { slug: 'b', name: 'B' }], total: 2 },
+      data: { skills: [
+        { slug: 'a', name: 'A', verified: true, securityReports: { scan: { status: 'benign' } } },
+        { slug: 'b', name: 'B', verified: true },
+      ], total: 2 },
     }
     stubFetch((url) => (url.includes('skillhub') ? { body: JSON.stringify(envelope) } : { body: '{"items":[]}' }))
 
@@ -336,21 +478,21 @@ function catalogEntry(predicate: (entry: CatalogEntry) => boolean): CatalogEntry
   return entry
 }
 
-async function writeMeta(slug: string, source: 'clawhub' | 'skillhub') {
+async function writeMeta(slug: string, source: 'clawhub' | 'skillhub', owner?: string) {
   const dir = path.join(tmpHome, '.claude', 'skills', slug)
   await fs.mkdir(dir, { recursive: true })
   await fs.writeFile(
     path.join(dir, '.market-meta.json'),
-    JSON.stringify({ id: `${source}:${slug}`, source, slug, version: '9.9.9', installedAt: 'x', fileCount: 1 }),
+    JSON.stringify({ id: `${source}:${slug}`, source, slug, owner, version: '9.9.9', installedAt: 'x', fileCount: 1 }),
   )
 }
 
 function failOnAnyFetch() {
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = offlineFetch(async input => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     requested.push(url)
     throw new Error(`catalog scope must not fetch ${url}`)
-  }) as typeof fetch
+  })
 }
 
 describe('listMarketSkills (catalog scope)', () => {
@@ -419,8 +561,8 @@ describe('listMarketSkills (catalog scope)', () => {
   it('annotates install state from the skills directory and filters by it before paginating', async () => {
     failOnAnyFetch()
     const [a, b, c] = catalog.skills.slice(-3) as [CatalogEntry, CatalogEntry, CatalogEntry]
-    await writeMeta(a.slug, a.source)
-    await writeMeta(b.slug, b.source)
+    await writeMeta(a.slug, a.source, a.owner)
+    await writeMeta(b.slug, b.source, b.owner)
     // A hand-made directory with the same name is a conflict, not an install.
     await fs.mkdir(path.join(tmpHome, '.claude', 'skills', c.slug), { recursive: true })
 
@@ -459,7 +601,7 @@ describe('listMarketSkills (catalog scope)', () => {
 
 describe('annotateInstallStates', () => {
   it('matches the per-skill annotation for installed, conflicting, invalid and clean skills', async () => {
-    await writeMeta('demo', 'clawhub')
+    await writeMeta('demo', 'clawhub', 'alice')
     await fs.mkdir(path.join(tmpHome, '.claude', 'skills', 'taken'), { recursive: true })
     const skills = [
       makeSkill(),
@@ -524,6 +666,8 @@ describe('getMarketSkillDetail catalog overlay', () => {
     const detail = JSON.parse(await fixture('clawhub-detail.json'))
     const version = JSON.parse(await fixture('clawhub-version-detail.json'))
     mutate(detail, version)
+    // Overlay tests reuse the Git fixture for other catalog entries.
+    version.skill.slug = detail.skill.slug
     stubFetch((url) => (url.includes('/versions/') ? { body: JSON.stringify(version) } : { body: JSON.stringify(detail) }))
     return detail
   }
@@ -580,9 +724,9 @@ describe('getMarketSkillDetail catalog overlay', () => {
     expect(skill.securityNote).toBeUndefined()
   })
 
-  it('does not overlay a ClawHub detail served for a different owner', async () => {
+  it.each(['someone-else', ''])('does not overlay a ClawHub detail without a matching owner (%s)', async handle => {
     await stubClawhubDetail((detail) => {
-      detail.owner.handle = 'someone-else'
+      detail.owner.handle = handle
     })
 
     const { skill } = await getMarketSkillDetail('clawhub', fixtureSlug)
@@ -600,6 +744,8 @@ describe('getMarketSkillDetail catalog overlay', () => {
 
     expect(requested.length).toBeGreaterThan(0)
     expect(requested.every((url) => new URL(url).searchParams.get('owner') === 'other')).toBe(true)
+    expect(skill.author.handle).toBe('other')
+    expect(skill.securityStatus).toBe('benign')
     expect(skill.curated).toBeUndefined()
     expect(skill.summary).toStartWith('Git commits')
   })

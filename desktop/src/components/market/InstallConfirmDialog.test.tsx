@@ -90,10 +90,68 @@ describe('InstallConfirmDialog', () => {
 })
 
 describe('InstallConfirmDialog acknowledgement gate', () => {
+  it('keeps the stricter verdict and invalidates a check on a changed report, file or SkillHub author', () => {
+    const skill = makeSkill({ securityStatus: 'flagged' })
+    let detail: NormalizedSkillDetail = {
+      ...skill, description: 'first', totalSize: 10, securityStatus: 'benign',
+      files: [{ path: 'scripts/extract.sh', size: 10, language: 'bash', tooBig: false }],
+    }
+    const props = { open: true, installing: false, onConfirm: vi.fn(), onClose: vi.fn() }
+    const { rerender } = render(<InstallConfirmDialog {...props} skill={skill} detail={detail} />)
+    expect(screen.getByTestId('security-badge-flagged')).toBeInTheDocument()
+    for (const patch of [
+      { securityReports: [{ vendor: 'scan', status: 'flagged', statusText: 'new warning' }] },
+      { files: [{ ...detail.files[0]!, sha256: 'new hash' }] },
+      { description: 'new content' },
+      { author: { handle: 'bob' } },
+    ]) {
+      fireEvent.click(screen.getByRole('checkbox'))
+      expect(screen.getByTestId('market-install-confirm-button')).toBeEnabled()
+      detail = { ...detail, ...patch }
+      rerender(<InstallConfirmDialog {...props} skill={skill} detail={detail} />)
+      expect(screen.getByRole('checkbox')).not.toBeChecked()
+      expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+    }
+    expect(screen.queryByTestId('market-install-capabilities')).toBeNull()
+  })
+
+  it('does not credit an unscanned verified publisher or a clean report from another release', () => {
+    const skill = makeSkill({ verified: true, securityStatus: 'verified' })
+    const detail = { ...skill, version: '1.0', description: 'old', files: [], totalSize: 0,
+      securityReports: [{ vendor: 'scan', status: 'clean', statusText: 'clean' }] }
+    render(<InstallConfirmDialog skill={skill} detail={detail} open installing={false} onConfirm={vi.fn()} onClose={vi.fn()} />)
+    expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+    expect(screen.getByTestId('security-badge-unknown')).toBeInTheDocument()
+    expect(screen.queryByText(/passed security scans/)).toBeNull()
+  })
+
+  it.each([{ author: { handle: 'bob' } }, { version: '3.0' }])('resets acknowledgement and capabilities on a change to %j', patch => {
+    const skill = makeSkill({ id: 'clawhub:demo', source: 'clawhub', securityStatus: 'unknown' })
+    const detail: NormalizedSkillDetail = {
+      ...skill, description: 'old copy', totalSize: 10,
+      files: [{ path: 'scripts/extract.sh', size: 10, language: 'bash', tooBig: false }],
+    }
+    const props = { open: true, installing: false, detail, onConfirm: vi.fn(), onClose: vi.fn() }
+    const { rerender } = render(<InstallConfirmDialog skill={skill} {...props} />)
+    expect(screen.getByTestId('market-install-capabilities')).toHaveTextContent('scripts/extract.sh')
+    fireEvent.click(screen.getByRole('checkbox'))
+    expect(screen.getByTestId('market-install-confirm-button')).toBeEnabled()
+    rerender(<InstallConfirmDialog skill={{ ...skill, ...patch }} {...props} />)
+    expect(screen.getByRole('checkbox')).not.toBeChecked()
+    expect(screen.getByTestId('market-install-confirm-button')).toBeDisabled()
+    expect(screen.queryByTestId('market-install-capabilities')).not.toBeInTheDocument()
+  })
+
   it('arms a clean skill straight away, with no acknowledgement to tick', () => {
     for (const status of ['benign', 'verified'] as const) {
       const { unmount } = render(
-        <InstallConfirmDialog skill={makeSkill({ securityStatus: status })} open installing={false} onConfirm={vi.fn()} onClose={vi.fn()} />,
+        <InstallConfirmDialog
+          skill={makeSkill({
+            securityStatus: status, verified: status === 'verified',
+            securityReports: [{ vendor: 'scan', status: 'clean', statusText: 'Clean' }],
+          })}
+          open installing={false} onConfirm={vi.fn()} onClose={vi.fn()}
+        />,
       )
       expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
       expect(screen.getByTestId('market-install-confirm-button')).toBeEnabled()

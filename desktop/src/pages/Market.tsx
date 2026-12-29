@@ -1,6 +1,8 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from '../i18n'
-import { marketOwnerOf, marketSkillKey, useMarketStore } from '../stores/marketStore'
+import {
+  canUninstallMarketSkill, marketKeyOf, marketOwnerOf, marketSkillKey, readMarketDetail, sameMarketRelease, useMarketStore,
+} from '../stores/marketStore'
 import { useSkillStore } from '../stores/skillStore'
 import { useUIStore } from '../stores/uiStore'
 import { InstallConfirmDialog } from '../components/market/InstallConfirmDialog'
@@ -9,41 +11,124 @@ import { MarketSkillDetail } from '../components/market/MarketSkillDetail'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import type { NormalizedSkill } from '../types/market'
 
+function confirmationName(skill: NormalizedSkill) {
+  const owner = marketOwnerOf(skill)
+  return owner ? `${skill.name} (@${owner})` : skill.name
+}
+
+type UninstallTarget = { skill: NormalizedSkill; requestId: number }
+
+function confirmedRemoval(state: ReturnType<typeof useMarketStore.getState>, target: UninstallTarget | null) {
+  const { detail, selectedId, selectedOwner, detailRequestId } = state
+  if (!target || target.requestId !== detailRequestId || !detail || !canUninstallMarketSkill(detail)) return null
+  const { skill } = target
+  if (selectedId !== skill.id || (selectedOwner ?? undefined) !== marketOwnerOf(skill)) return null
+  // A same-release update may replace the proof. Only the proof shown in this dialog was confirmed.
+  if (!sameMarketRelease(skill, detail) || skill.installedInfo?.dirName !== detail.installedInfo?.dirName) return null
+  return skill
+}
+
 export function Market({ featured }: { featured?: ReactNode } = {}) {
   const t = useTranslation()
   const selectedId = useMarketStore((s) => s.selectedId)
   const installingIds = useMarketStore((s) => s.installingIds)
-  const detailCache = useMarketStore((s) => s.detailCache)
-  const [confirmInstall, setConfirmInstall] = useState<NormalizedSkill | null>(null)
-  /** The ClawHub owner the pending install is pinned to (slugs are not unique there). */
-  const [confirmOwner, setConfirmOwner] = useState<string | undefined>(undefined)
-  const [confirmUninstall, setConfirmUninstall] = useState<NormalizedSkill | null>(null)
+  const [target, setTarget] = useState<NormalizedSkill | null>(null)
+  const confirmInstall = useMarketStore((s) =>
+    target && (s.selectedId ? s.detail === target : s.items.includes(target)) ? target : null)
+  const confirmOwner = marketOwnerOf(confirmInstall)
+  const confirmCard = useMarketStore((s) => confirmInstall && s.items.find(item => sameMarketRelease(item, confirmInstall)))
+  const confirmDetail = useMarketStore((s) => {
+    if (!confirmInstall) return null
+    const detail = s.detail ?? s.detailCache.get(marketKeyOf(confirmInstall))
+    return detail && sameMarketRelease(confirmInstall, detail) ? detail : null
+  })
+  // Keep the review and its checkbox tied to stable objects, even for unversioned details.
+  const installDialog = useMemo(() => {
+    const skill = confirmCard ?? confirmInstall
+    if (confirmDetail && skill === confirmDetail) {
+      const detail = { ...confirmDetail, name: confirmationName(confirmDetail) }
+      return { skill: detail, detail }
+    }
+    return { skill: skill && { ...skill, name: confirmationName(skill) }, detail: confirmDetail }
+  }, [confirmCard, confirmInstall, confirmDetail])
+  const [uninstallTarget, setUninstallTarget] = useState<UninstallTarget | null>(null)
+  const confirmUninstall = useMarketStore(s => confirmedRemoval(s, uninstallTarget))
+  const uninstallOwner = marketOwnerOf(confirmUninstall)
 
-  /** `owner` narrows a ClawHub id to the card that was clicked; without it the first match wins. */
+  useEffect(() => {
+    if (!confirmInstall) {
+      setTarget(null)
+      return
+    }
+    if (confirmDetail) {
+      if (confirmDetail.installState !== 'installable') {
+        setTarget(null)
+        // Display the conflict just reviewed instead of issuing another lookup for it.
+        void useMarketStore.getState().openDetail(confirmInstall.id, confirmOwner, false)
+      }
+      return
+    }
+    let cancelled = false
+    const { id } = confirmInstall
+    void readMarketDetail(id, confirmOwner).then(detail => {
+      if (cancelled) return
+      const state = useMarketStore.getState()
+      if (!detail || !sameMarketRelease(confirmInstall, detail)) {
+        setTarget(null)
+        void state.openDetail(id, confirmOwner, true)
+        return
+      }
+      const detailCache = new Map(state.detailCache)
+      detailCache.set(marketKeyOf(confirmInstall), detail)
+      useMarketStore.setState({ detailCache })
+    }, () => {
+      if (cancelled) return
+      setTarget(null)
+      useUIStore.getState().addToast({ type: 'error', message: t('market.detail.loadError') })
+    })
+    return () => { cancelled = true }
+  }, [confirmInstall, confirmDetail, confirmOwner, t])
+
+  /** An unpinned card must not pick up a named publisher's metadata. */
   const findSkill = (id: string, owner?: string): NormalizedSkill | null => {
     const state = useMarketStore.getState()
-    const matches = (skill: NormalizedSkill) => skill.id === id && (!owner || marketOwnerOf(skill) === owner)
+    const matches = (skill: NormalizedSkill) => skill.id === id && marketOwnerOf(skill) === owner
     if (state.detail && matches(state.detail)) return state.detail
     return state.items.find(matches) ?? state.detailCache.get(marketSkillKey(id, owner)) ?? null
   }
 
   const requestInstall = (id: string, owner?: string) => {
+    // A bare ClawHub id can match several cards. Resolve it on the detail page
+    // so the reader sees the actual publisher before deciding to install.
+    if (id.startsWith('clawhub:') && !owner) {
+      void useMarketStore.getState().openDetail(id)
+      return
+    }
     const skill = findSkill(id, owner)
-    if (!skill) return
-    setConfirmOwner(owner)
-    setConfirmInstall(skill)
+    if (skill?.installState !== 'installable' || marketOwnerOf(skill) !== owner) return
+    if (!useMarketStore.getState().detail && (!skill.version || !skill.author.handle)) {
+      void useMarketStore.getState().openDetail(id, owner)
+      return
+    }
+    setTarget(skill)
   }
 
-  const requestUninstall = (id: string) => {
-    const skill = findSkill(id)
-    if (skill) setConfirmUninstall(skill)
+  const requestUninstall = (id: string, owner?: string) => {
+    const { detail, detailRequestId } = useMarketStore.getState()
+    if (detail?.id === id && marketOwnerOf(detail) === owner && canUninstallMarketSkill(detail)) {
+      setUninstallTarget({ skill: detail, requestId: detailRequestId })
+    }
   }
 
-  const runInstall = async () => {
+  const runInstall = async (acknowledged: boolean) => {
     const skill = confirmInstall
-    if (!skill) return
-    const ok = await useMarketStore.getState().install(skill.id, confirmOwner)
-    setConfirmInstall(null)
+    if (!skill || confirmDetail?.installState !== 'installable') return
+    const review = { reviewId: confirmDetail.reviewId, acknowledged }
+    const origin = useMarketStore.getState()
+    const ok = await origin.install(skill.id, confirmOwner, review)
+    setTarget(current => current === skill ? null : current)
+    const state = useMarketStore.getState()
+    if (origin.detailRequestId !== state.detailRequestId) return
     if (ok) {
       useUIStore.getState().addToast({
         type: 'success',
@@ -52,8 +137,9 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
       // Keep the Settings → Skills browser in sync.
       void useSkillStore.getState().fetchSkills()
     } else {
-      const error = useMarketStore.getState().installError
-      if (error) {
+      const error = state.installError
+      if (error?.id === skill.id && error.owner === confirmOwner) {
+        if (error.kind === 'reviewRequired') void useMarketStore.getState().openDetail(skill.id, confirmOwner, true)
         useUIStore.getState().addToast({
           type: 'error',
           message:
@@ -67,18 +153,22 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
 
   const runUninstall = async () => {
     const skill = confirmUninstall
-    if (!skill) return
-    const ok = await useMarketStore.getState().uninstall(skill.id)
-    setConfirmUninstall(null)
+    const origin = useMarketStore.getState()
+    const uninstallToken = skill?.installedInfo?.uninstallToken
+    if (!skill || !uninstallToken || confirmedRemoval(origin, uninstallTarget) !== skill) return
+    const ok = await origin.uninstall(skill.id, { owner: uninstallOwner, uninstallToken })
+    setUninstallTarget(current => current === uninstallTarget ? null : current)
+    const state = useMarketStore.getState()
+    if (origin.detailRequestId !== state.detailRequestId) return
     if (ok) {
       useUIStore.getState().addToast({
         type: 'success',
-        message: t('market.uninstall.success', { name: skill.name }),
+        message: t('market.uninstall.success', { name: confirmationName(skill) }),
       })
       void useSkillStore.getState().fetchSkills()
     } else {
-      const error = useMarketStore.getState().installError
-      if (error) {
+      const error = state.installError
+      if (error?.id === skill.id && error.owner === uninstallOwner) {
         useUIStore.getState().addToast({ type: 'error', message: error.message })
       }
     }
@@ -93,24 +183,25 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
       )}
 
       <InstallConfirmDialog
-        skill={confirmInstall}
-        detail={confirmInstall ? detailCache.get(marketSkillKey(confirmInstall.id, confirmOwner)) : null}
+        skill={installDialog.skill}
+        detail={installDialog.detail}
         open={confirmInstall !== null}
+        reviewing={!confirmDetail}
         installing={confirmInstall !== null && installingIds.has(confirmInstall.id)}
-        onConfirm={() => void runInstall()}
-        onClose={() => setConfirmInstall(null)}
+        onConfirm={(acknowledged) => void runInstall(acknowledged)}
+        onClose={() => setTarget(null)}
       />
 
       <ConfirmDialog
         open={confirmUninstall !== null}
-        onClose={() => setConfirmUninstall(null)}
+        onClose={() => setUninstallTarget(null)}
         onConfirm={() => void runUninstall()}
         title={t('market.uninstall.confirmTitle')}
         body={
           confirmUninstall
             ? t('market.uninstall.confirmMessage', {
-                name: confirmUninstall.name,
-                path: `~/.claude/skills/${confirmUninstall.slug}/`,
+                name: confirmationName(confirmUninstall),
+                path: `…/skills/${confirmUninstall.installedInfo?.dirName}/`,
               })
             : ''
         }

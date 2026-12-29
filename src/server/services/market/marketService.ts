@@ -8,6 +8,7 @@
  * locally-computed install state.
  */
 
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { getClaudeConfigHomeDir } from '../../../utils/envUtils.js'
@@ -24,6 +25,7 @@ import { clawhubProvider, setClawhubOwnerHints, withClawhubOwner } from './clawh
 import { skillhubProvider } from './skillhubProvider.js'
 import {
   MARKET_LIMITS,
+  MARKET_OWNER_PATTERN,
   MARKET_SOURCES,
   detectMarketLanguage,
   sanitizeDirName,
@@ -35,6 +37,7 @@ import {
   type MarketSource,
   type NormalizedSkill,
   type NormalizedSkillDetail,
+  type ProviderFileEntry,
   type ProviderListPage,
   type SourceStatusInfo,
 } from './types.js'
@@ -86,59 +89,97 @@ export type MarketMeta = {
   id: string
   source: MarketSource
   slug: string
+  /** Old ClawHub markers have no publisher. They remain readable but cannot prove ownership. */
+  owner?: string
   version?: string
   installedAt: string
   fileCount: number
   signatureVerified?: boolean
 }
 
-export function parseMarketMeta(value: unknown): MarketMeta | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-
-  const candidate = value as Record<string, unknown>
-  const source = candidate.source
-  const slug = candidate.slug
-  const id = candidate.id
-  const installedAt = candidate.installedAt
-  const fileCount = candidate.fileCount
-  const version = candidate.version
-  const signatureVerified = candidate.signatureVerified
-
-  if (typeof source !== 'string' || !MARKET_SOURCES.includes(source as MarketSource)) return null
-  if (typeof slug !== 'string' || !slug || !sanitizeDirName(slug)) return null
-  if (id !== skillId(source as MarketSource, slug)) return null
-  if (typeof installedAt !== 'string' || !installedAt) return null
-  if (typeof fileCount !== 'number' || !Number.isInteger(fileCount) || fileCount < 0) return null
-  if (version !== undefined && typeof version !== 'string') return null
-  if (signatureVerified !== undefined && typeof signatureVerified !== 'boolean') return null
-
-  return {
-    id,
-    source: source as MarketSource,
-    slug,
-    installedAt,
-    fileCount,
-    ...(version === undefined ? {} : { version }),
-    ...(signatureVerified === undefined ? {} : { signatureVerified }),
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-export async function readMarketMeta(dirName: string): Promise<MarketMeta | null> {
+export function parseMarketMeta(value: unknown): MarketMeta | null {
+  if (!isRecord(value) || value.schemaVersion !== undefined) return null
+  const { source: rawSource, owner, slug, id, installedAt, fileCount, version, signatureVerified } = value
+  const source = MARKET_SOURCES.find(item => item === rawSource)
+  if (source === undefined) return null
+  if (typeof slug !== 'string' || !slug || !sanitizeDirName(slug)) return null
+  if (id !== skillId(source, slug)) return null
+  if (typeof installedAt !== 'string' || !installedAt) return null
+  if (typeof fileCount !== 'number' || !Number.isInteger(fileCount) || fileCount < 0) return null
+
+  // Project known fields for local detail and remote sync. Never write this projection back over a marker.
+  const meta: MarketMeta = { id, source, slug, installedAt, fileCount }
+  if (source === 'clawhub' && owner !== undefined) {
+    if (typeof owner !== 'string' || !MARKET_OWNER_PATTERN.test(owner)) return null
+    meta.owner = owner
+  }
+  if (version !== undefined) {
+    if (typeof version !== 'string') return null
+    meta.version = version
+  }
+  if (signatureVerified !== undefined) {
+    if (typeof signatureVerified !== 'boolean') return null
+    meta.signatureVerified = signatureVerified
+  }
+  return meta
+}
+
+export function matchesMarketInstall(meta: MarketMeta, id: string, owner?: string): boolean {
+  return meta.id === id && (meta.source === 'skillhub' || (!!meta.owner && meta.owner === owner))
+}
+
+async function readMarketMarker(dirName: string) {
   try {
-    const raw = await fs.readFile(path.join(getMarketSkillsDir(), dirName, MARKET_META_FILENAME), 'utf-8')
-    const meta = parseMarketMeta(JSON.parse(raw))
-    return meta && sanitizeDirName(meta.slug) === dirName ? meta : null
+    if (sanitizeDirName(dirName) !== dirName) return null
+    const root = getMarketSkillsDir()
+    const dir = path.join(root, dirName)
+    const marker = path.join(dir, MARKET_META_FILENAME)
+    if (!(await fs.lstat(root)).isDirectory()) return null
+    const directory = await fs.lstat(dir, { bigint: true })
+    if (!directory.isDirectory()) return null
+    const file = await fs.lstat(marker, { bigint: true })
+    if (!file.isFile() || file.nlink !== 1n) return null
+    const raw = await fs.readFile(marker)
+    const meta = parseMarketMeta(JSON.parse(raw.toString('utf8')))
+    if (!meta || sanitizeDirName(meta.slug) !== dirName) return null
+    return { meta, dir, directory, file, raw }
   } catch {
     return null
   }
 }
 
-async function dirExists(dirPath: string): Promise<boolean> {
+export async function readMarketMeta(dirName: string): Promise<MarketMeta | null> {
+  return (await readMarketMarker(dirName))?.meta ?? null
+}
+
+// Only local skill detail issues confirmations. They expire on host restart and never enter the marker or sync.
+const localInstallKey = randomBytes(32)
+
+export async function readLocalMarketInstall(dirName: string) {
+  const marker = await readMarketMarker(dirName)
+  if (!marker) return null
+  const entry = await fs.lstat(path.join(marker.dir, 'SKILL.md'), { bigint: true }).catch(() => null)
+  if (!entry?.isFile() || entry.nlink !== 1n) return null
+  // Reinstalling identical bytes must still invalidate an open confirmation.
+  const instances = [marker.directory, marker.file, entry].map(stat =>
+    [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size].join(':'))
+  const instanceId = createHmac('sha256', localInstallKey)
+    .update(JSON.stringify([marker.dir, ...instances]))
+    .update(marker.raw)
+    .digest('hex')
+  return { skillRoot: marker.dir, marketMeta: marker.meta, localUninstall: { dirName, instanceId } }
+}
+
+async function targetExists(dirPath: string): Promise<boolean> {
   try {
-    const stat = await fs.stat(dirPath)
-    return stat.isDirectory()
-  } catch {
-    return false
+    await fs.lstat(dirPath)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
   }
 }
 
@@ -152,21 +193,22 @@ export async function annotateInstallState<T extends NormalizedSkill>(skill: T):
     return { ...skill, installState: 'not-installable', notInstallableReason: 'invalid-name' }
   }
   const target = path.join(getMarketSkillsDir(), dirName)
-  if (!(await dirExists(target))) {
+  if (!(await targetExists(target))) {
     return { ...skill, installState: 'installable', notInstallableReason: undefined, installedInfo: undefined }
   }
-  const meta = await readMarketMeta(dirName)
-  if (meta && meta.id === skillId(skill.source, skill.slug)) {
+  const { readInstalledMarketMeta } = await import('./installationIdentity.js')
+  const meta = await readInstalledMarketMeta(dirName)
+  if (meta && matchesMarketInstall(meta, skillId(skill.source, skill.slug), skill.author.handle)) {
     return {
       ...skill,
       installState: 'installed',
       notInstallableReason: undefined,
-      installedInfo: { version: meta.version, installedAt: meta.installedAt, dirName },
+      installedInfo: { version: meta.version, installedAt: meta.installedAt, dirName, owner: meta.owner },
     }
   }
   // Directory exists but was not installed from the market (or belongs to a
   // different skill) — refuse to overwrite it.
-  return { ...skill, installState: 'not-installable', notInstallableReason: 'name-conflict' }
+  return { ...skill, installState: 'not-installable', notInstallableReason: 'name-conflict', installedInfo: undefined }
 }
 
 /**
@@ -210,33 +252,30 @@ export function applyFileLimits(detail: NormalizedSkillDetail): NormalizedSkillD
 // ─── Cross-source dedupe ─────────────────────────────────────────────────────
 
 /**
- * SkillHub mirrors ClawHub skills (source='clawhub' + upstream_url). When a
- * page contains both the mirror and the ClawHub original, merge them: the
- * ClawHub entry wins (fresher data), enriched with SkillHub-only fields.
+ * Only merge descriptive fields for an identified mirror of the same release.
+ * A registry's scan applies to its own files, even at the same version.
  */
 export function dedupeSkills(items: NormalizedSkill[]): NormalizedSkill[] {
-  const byClawhubSlug = new Map<string, NormalizedSkill>()
-  for (const item of items) {
-    if (item.source === 'clawhub') byClawhubSlug.set(item.slug, item)
-  }
-  const result: NormalizedSkill[] = []
-  for (const item of items) {
-    if (item.source === 'skillhub' && item.upstream?.slug) {
-      const original = byClawhubSlug.get(item.upstream.slug)
-      if (original) {
-        original.mirrors = [...(original.mirrors ?? []), item.id]
-        // Enrich the original with SkillHub-only data.
-        if (!original.iconUrl && item.iconUrl) original.iconUrl = item.iconUrl
-        if (original.securityStatus === 'unknown' && item.securityStatus !== 'unknown') {
-          original.securityStatus = item.securityStatus
-        }
-        if (item.tags.length && original.tags.length === 0) original.tags = item.tags
-        continue
-      }
+  const originals = new Map<string, NormalizedSkill>()
+  // Provider pages are cached and reused by single-source searches.
+  const page = items.map(item => ({ ...item }))
+  for (const item of page) {
+    if (item.source === 'clawhub' && item.author.handle) {
+      originals.set(`${item.author.handle}/${item.slug}`, item)
     }
-    result.push(item)
   }
-  return result
+  return page.filter(item => {
+    const upstream = item.upstream
+    if (item.source !== 'skillhub' || upstream?.source !== 'clawhub' || !upstream.owner) return true
+    if (upstream.owner !== item.author.handle || typeof item.version !== 'string' || !item.version.trim()) return true
+    const original = originals.get(`${upstream.owner}/${upstream.slug}`)
+    if (!original || item.version !== original.version) return true
+
+    original.mirrors = [...new Set([...(original.mirrors ?? []), item.id])]
+    if (!original.iconUrl && item.iconUrl) original.iconUrl = item.iconUrl
+    if (item.tags.length && original.tags.length === 0) original.tags = [...item.tags]
+    return false
+  })
 }
 
 // ─── List / search ───────────────────────────────────────────────────────────
@@ -330,18 +369,19 @@ async function listLiveMarketSkills(params: MarketListParams): Promise<MarketLis
     }
     sources[source] = outcome.status
     if (outcome.page) {
-      merged.push(...outcome.page.items)
+      merged.push(...outcome.page.items.map(withCachedSecurity))
       if (outcome.page.nextCursor) nextCursor[source] = outcome.page.nextCursor
     }
   }
 
+  // A matching mirror can satisfy the filter independently of its original.
+  if (params.security && params.security !== 'all') {
+    merged = merged.filter((item) => item.securityStatus === params.security)
+  }
   merged = dedupeSkills(merged)
   merged.sort((a, b) => b.stats.downloads - a.stats.downloads)
   merged = await annotateInstallStates(merged.map(markCurated))
 
-  if (params.security && params.security !== 'all') {
-    merged = merged.filter((item) => item.securityStatus === params.security)
-  }
   if (params.installed && params.installed !== 'all') {
     merged = merged.filter((item) =>
       params.installed === 'installed'
@@ -356,7 +396,7 @@ async function listLiveMarketSkills(params: MarketListParams): Promise<MarketLis
 /**
  * Mark a live result that is a curated catalog skill. ClawHub slugs are shared
  * across owners, so a ClawHub result only counts when its owner is the one the
- * catalog pins (list payloads carry no owner and are never marked).
+ * catalog pins. A response without an owner cannot establish that match.
  */
 function markCurated(item: NormalizedSkill): NormalizedSkill {
   const entry = catalogEntryFor(item.source, item.slug)
@@ -379,7 +419,9 @@ const CATALOG_CURSOR_PREFIX = 'catalog:'
 export async function listCatalogSkills(params: MarketListParams): Promise<MarketListResult> {
   const catalog = getCatalog()
   let items = await annotateInstallStates(
-    filterCatalog({ q: params.q, category: params.category, source: params.source }).map(catalogEntryToSkill),
+    filterCatalog({ q: params.q, category: params.category, source: params.source })
+      .map(catalogEntryToSkill)
+      .map(withCachedSecurity),
   )
   if (params.security && params.security !== 'all') {
     items = items.filter((item) => item.securityStatus === params.security)
@@ -417,9 +459,9 @@ export function withCatalogMetadata(detail: NormalizedSkillDetail, requestedOwne
   const entry = catalogEntryFor(detail.source, detail.slug)
   if (!entry) return detail
   if (detail.source === 'clawhub') {
-    // A different owner's copy of a catalog slug is not the curated skill.
+    // Require the same publisher as the catalog card, just as in live lists.
     const owner = requestedOwner || detail.author.handle
-    if (owner && owner !== entry.owner) return detail
+    if (owner !== entry.owner) return detail
   }
   const summaryEn = detail.summary || entry.summaryEn
   return {
@@ -459,22 +501,47 @@ function ownerCacheSuffix(source: MarketSource, owner: string | undefined): stri
   return pinned ? `@${pinned}` : ''
 }
 
+/** Reuse a scan before filtering, without mutating cached pages or making per-card upstream requests. */
+function withCachedSecurity(item: NormalizedSkill): NormalizedSkill {
+  const owner = item.author.handle
+  if (!owner || !item.version || item.securityStatus === 'flagged') return item
+  const detail = marketCache.get<NormalizedSkillDetail>(`detail:${item.id}${ownerCacheSuffix(item.source, owner)}`)
+  if (!detail || detail.author.handle !== owner || detail.version !== item.version) return item
+  return { ...item, verified: detail.verified, securityStatus: detail.securityStatus, securityReports: detail.securityReports }
+}
+
+/** Exclude counters, expiring report links and local installation state from the review. */
+export function marketReviewId(detail: NormalizedSkillDetail, files: ProviderFileEntry[] = detail.files): string {
+  const manifest = files.map(file => [file.path, file.size, file.sha256]).sort()
+  const reports = detail.securityReports?.map(report => [report.vendor, report.status, report.statusText, report.summary]).sort()
+  return createHash('sha256').update(JSON.stringify([
+    detail.id, detail.author.handle, detail.verified, detail.version, detail.securityStatus, reports,
+    detail.description, detail.descriptionFrontmatter, manifest,
+  ])).digest('hex')
+}
+
 export async function getMarketSkillDetail(
   source: MarketSource,
   slug: string,
-  options: { owner?: string } = {},
+  options: { owner?: string; fresh?: boolean; reviewedOwner?: string } = {},
 ): Promise<{ skill: NormalizedSkillDetail; sourceStatus: SourceStatusInfo }> {
   const owner = requestOwner(source, options.owner)
   const cacheKey = `detail:${source}:${slug}${ownerCacheSuffix(source, owner)}`
-  let detail = marketCache.get<NormalizedSkillDetail>(cacheKey)
+  let detail = options.fresh ? undefined : marketCache.get<NormalizedSkillDetail>(cacheKey)
   let sourceStatus: SourceStatusInfo = { status: 'ok', fetchedAt: Date.now(), fromCache: true }
 
   if (!detail) {
     try {
-      detail = await withMarketOwner(source, slug, owner, () => providers[source].detail(slug))
+      // Only an explicitly acknowledged publisher can stand in for an omitted
+      // handle. Installation still checks the fresh review ID and manifest.
+      const requireOwner = options.fresh && (!owner || owner !== options.reviewedOwner)
+      const fetched = await withMarketOwner(source, slug, owner, () =>
+        providers[source].detail(slug, { requireOwner }))
+      detail = { ...fetched, reviewId: marketReviewId(fetched) }
       marketCache.set(cacheKey, detail, MARKET_TTL.detail)
       sourceStatus = { status: 'ok', fetchedAt: Date.now(), fromCache: false }
     } catch (error) {
+      if (options.fresh) throw error
       const stale = marketCache.getStale<NormalizedSkillDetail>(cacheKey)
       if (!stale) throw error
       detail = stale.value
@@ -504,7 +571,9 @@ export async function getMarketFileContent(
   filePath: string,
   owner?: string,
 ): Promise<MarketFileContent> {
-  const cacheKey = `file:${source}:${slug}${ownerCacheSuffix(source, owner)}:${filePath}`
+  const identity = `${source}:${slug}${ownerCacheSuffix(source, owner)}`
+  const detail = marketCache.get<NormalizedSkillDetail>(`detail:${identity}`)
+  const cacheKey = `file:${identity}:${detail?.reviewId ?? ''}:${filePath}`
   const cached = marketCache.get<MarketFileContent>(cacheKey)
   if (cached) return cached
 
