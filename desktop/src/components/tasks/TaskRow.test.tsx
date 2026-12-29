@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 
 import { TaskRow } from './TaskRow'
+import { TaskList } from './TaskList'
 import { ScheduledTasks } from '@/pages/ScheduledTasks'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
@@ -19,6 +21,7 @@ const task: CronTask = {
   name: 'daily-code-review',
   description: 'Review yesterday’s commits',
   cron: '*/20 * * * *',
+  recurring: true,
   prompt: 'Look at the commits',
   enabled: true,
   createdAt: Date.parse('2026-07-26T09:00:00.000Z'),
@@ -33,6 +36,8 @@ function renderRow(props: Partial<Parameters<typeof TaskRow>[0]> = {}) {
 }
 
 const button = (name: string) => screen.getByRole('button', { name })
+const confirmation = (name: string) => within(screen.getByRole('dialog')).getByRole('button', { name })
+const item = (name: string) => screen.getByRole('menuitem', { name })
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -46,7 +51,7 @@ function deferred<T>() {
 
 function confirmToggle(action: 'Enable' | 'Disable') {
   fireEvent.click(button('More actions'))
-  fireEvent.click(button(action))
+  fireEvent.click(item(action))
   return button(action)
 }
 
@@ -60,6 +65,136 @@ afterEach(() => {
 })
 
 describe('TaskRow', () => {
+  it('navigates the menu, cancels a keyboard confirmation and returns focus without writing', async () => {
+    const user = userEvent.setup()
+    const deleteTask = vi.fn()
+    useTaskStore.setState({ deleteTask })
+    renderRow()
+    const trigger = button('More actions')
+    trigger.focus()
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(item('Edit')).toHaveFocus())
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(item('Disable')).toHaveFocus())
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(trigger).toHaveFocus())
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(item('Edit')).toHaveFocus())
+    await user.keyboard('{End}')
+    await waitFor(() => expect(item('Delete')).toHaveFocus())
+    await user.keyboard('{Enter}')
+    const dialog = await screen.findByRole('dialog', { name: t('tasks.confirmDelete') })
+    expect(dialog).toHaveAccessibleDescription(task.name)
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus())
+    await user.tab()
+    expect(within(dialog).getByRole('button', { name: 'Delete' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(trigger).toHaveFocus())
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(deleteTask).not.toHaveBeenCalled()
+  })
+
+  it('places focus on the next action, previous action or page creation button after deleting', async () => {
+    const user = userEvent.setup()
+    useSettingsStore.setState({ locale: 'en' })
+    const tasks = ['one', 'two', 'three'].map(id => ({ ...task, id, name: id, revision: 2 }))
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks })
+    const remove = vi.spyOn(tasksApi, 'delete').mockResolvedValue({ ok: true })
+    await act(async () => { render(<ScheduledTasks />) })
+    const trigger = (name: string) => within(screen.getByRole('group', { name })).getByRole('button', { name: 'More actions' })
+    const create = button(t('tasks.newTask'))
+    for (const [name, next] of [['two', 'three'], ['three', 'one'], ['one', null]] as const) {
+      await user.click(trigger(name))
+      await user.click(await screen.findByRole('menuitem', { name: 'Delete' }))
+      await user.click(button('Delete'))
+      expect(screen.queryByRole('group', { name })).toBeNull()
+      await waitFor(() => expect(next ? trigger(next) : create).toHaveFocus())
+    }
+    expect(remove.mock.calls).toEqual([['two', 2], ['three', 2], ['one', 2]])
+  })
+
+  it('leaves focus where the user moved while deletion was pending', async () => {
+    const user = userEvent.setup()
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [task] })
+    const removal = deferred<{ ok: true }>()
+    vi.spyOn(tasksApi, 'delete').mockReturnValue(removal.promise)
+    await act(async () => { render(<><ScheduledTasks /><input aria-label="Other" /></>) })
+    await user.click(button('More actions'))
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete' }))
+    await user.click(button('Delete'))
+    const other = screen.getByRole('textbox', { name: 'Other' })
+    await user.click(other)
+    await act(async () => { removal.resolve({ ok: true }) })
+    expect(screen.queryByRole('group', { name: task.name })).toBeNull()
+    expect(other).toHaveFocus()
+  })
+
+  it('opens the run confirmation on Cancel and dismisses without taking focus from another control', async () => {
+    const user = userEvent.setup()
+    const runTask = vi.fn()
+    useTaskStore.setState({ runTask })
+    renderRow()
+    const run = button('Run now')
+    const logs = button('Logs')
+    await user.click(run)
+    await waitFor(() => expect(button('Cancel')).toHaveFocus())
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(run).toHaveFocus())
+    await user.click(run)
+    await user.click(logs)
+    expect(logs).toHaveFocus()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it('keeps the last task list visible after a failed refresh and retries the read', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const list = vi.spyOn(tasksApi, 'list')
+      .mockResolvedValueOnce({ tasks: [task] })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ tasks: [] })
+    await act(async () => { render(<ScheduledTasks />) })
+    await act(async () => { await useTaskStore.getState().fetchTasks() })
+    expect(screen.getByRole('group', { name: task.name })).toBeVisible()
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('offline')
+    await act(async () => { fireEvent.click(within(alert).getByRole('button', { name: 'Retry' })) })
+    expect(list).toHaveBeenCalledTimes(3)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('group', { name: task.name })).toBeNull()
+    expect(screen.getByText(t('tasks.emptyTitle'))).toBeVisible()
+  })
+
+  it('counts omitted enabled as active and distinguishes completed from disabled', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const { enabled: _enabled, ...legacy } = task
+    render(<TaskList tasks={[
+      legacy,
+      { ...task, id: 'enabled', name: 'Enabled task' },
+      { ...task, id: 'off', name: 'Paused task', enabled: false },
+      { ...task, id: 'done', name: 'Finished task', enabled: false, scheduleState: 'completed' },
+    ]} />)
+    expect(screen.getByText(t('tasks.active')).parentElement).toHaveTextContent('Active2')
+    expect(screen.getByText(t('tasks.disabled')).parentElement).toHaveTextContent('Disabled1')
+    expect(screen.getByText(t('tasks.completed')).parentElement).toHaveTextContent('Tasks completed1')
+    const row = within(screen.getByRole('group', { name: task.name }))
+    expect(row.getByLabelText('Active')).toBeInTheDocument()
+    expect(row.getByRole('button', { name: 'Run now' })).toBeEnabled()
+    expect(within(screen.getByRole('group', { name: 'Finished task' })).getByRole('button', { name: 'Run now' })).toBeDisabled()
+  })
+
+  it('disables a default-enabled task even after an equivalent explicit refresh', async () => {
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ updateTask })
+    const { rerender } = renderRow({ task: { ...task, enabled: undefined, revision: 4 } })
+    confirmToggle('Disable')
+    rerender(<TaskRow task={{ ...task, revision: 4 }} showLogs={false} onToggleLogs={vi.fn()} />)
+    await act(async () => { fireEvent.click(button('Disable')) })
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith(task.id, { enabled: false, revision: 4 })
+  })
+
   it('keeps the schedule and actions associated with the full task name on narrow rows', () => {
     const name = 'Review changes in the mobile workspace before the daily standup'
     renderRow({ task: { ...task, name } })
@@ -70,14 +205,15 @@ describe('TaskRow', () => {
     expect(row.getByRole('button', { name: 'More actions' })).toBeEnabled()
   })
 
-  it('exposes the logs toggle as a pressed state rather than a background class', () => {
+  it('exposes the logs toggle as a pressed state rather than a background class', async () => {
     // The open state used to be a bare `bg-[…]` override, which is invisible to
     // assistive tech and could lose to the tone's own hover fill depending on
     // stylesheet order.
+    vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [] })
     const { rerender } = renderRow()
     expect(screen.getByRole('button', { name: 'Logs' })).toHaveAttribute('aria-pressed', 'false')
 
-    rerender(<TaskRow task={task} showLogs onToggleLogs={vi.fn()} />)
+    await act(async () => { rerender(<TaskRow task={task} showLogs onToggleLogs={vi.fn()} />) })
     expect(screen.getByRole('button', { name: 'Logs' })).toHaveAttribute('aria-pressed', 'true')
   })
 
@@ -92,6 +228,65 @@ describe('TaskRow', () => {
   it('keeps the run button unavailable while the task is disabled', () => {
     renderRow({ task: { ...task, enabled: false } })
     expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
+  })
+
+  it('retires a run confirmation when an unversioned refresh changes the one-time warning', async () => {
+    const runTask = vi.fn()
+    useTaskStore.setState({ runTask, fetchTasks: vi.fn() })
+    const { rerender } = renderRow()
+    fireEvent.click(button('Run now'))
+    await waitFor(() => expect(screen.getByRole('dialog', { name: t('tasks.confirmRun') })).toBeVisible())
+    const old = confirmation('Run now')
+    rerender(<TaskRow task={{ ...task, recurring: undefined }} showLogs={false} onToggleLogs={vi.fn()} />)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(old)
+    expect(runTask).not.toHaveBeenCalled()
+    fireEvent.click(button('Run now'))
+    await waitFor(() => expect(screen.getByRole('dialog', { name: t('tasks.confirmRunOnce') })).toBeVisible())
+  })
+
+  it.each([undefined, 3])('reconciles legacy one-time schedules through the page and preserves revision %s on the wire', async revision => {
+    vi.useFakeTimers()
+    useSettingsStore.setState({ locale: 'en' })
+    const { recurring: _recurring, enabled: _enabled, ...legacy } = task
+    const current = { ...legacy, revision }
+    const startedAt = '2026-07-26T10:00:00Z'
+    const running = { ...current, lastFiredAt: startedAt }
+    const paused = { ...running, enabled: false, scheduleState: 'paused' as const, revision: revision === undefined ? undefined : 4 }
+    const list = vi.spyOn(tasksApi, 'list')
+      .mockResolvedValueOnce({ tasks: [current] })
+      .mockResolvedValueOnce({ tasks: [running] })
+      .mockResolvedValue({ tasks: [paused] })
+    const history = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [] })
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected request'))
+      .mockResolvedValueOnce(Response.json(revision === undefined ? { ok: true } : {}))
+      .mockResolvedValueOnce(Response.json({ task: { ...running, enabled: true } }))
+    await act(async () => { render(<ScheduledTasks />) })
+    expect(screen.getByTitle(task.cron)).toHaveTextContent('Once · */20 * * * *')
+    fireEvent.click(button('Run now'))
+    expect(screen.getByRole('dialog', { name: t('tasks.confirmRunOnce') })).toBeInTheDocument()
+    expect(request).not.toHaveBeenCalled()
+    await act(async () => { confirmation('Run now').click() })
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(!!screen.queryByText(t('tasks.runUnconfirmed'))).toBe(revision !== undefined)
+    history.mockResolvedValue({ runs: [{
+      id: 'run', taskId: task.id, taskName: task.name, prompt: task.prompt, startedAt, status: 'completed',
+    }] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(list).toHaveBeenCalledTimes(3)
+    expect(screen.getByLabelText('Disabled')).toBeVisible()
+    expect(button('Run now')).toBeDisabled()
+    const enable = confirmToggle('Enable')
+    await act(async () => { enable.click() })
+    expect(button('Run now')).toBeEnabled()
+    fireEvent.click(button('Run now'))
+    expect(screen.getByRole('dialog', { name: t('tasks.confirmRunOnce') })).toBeInTheDocument()
+    const path = '/api/scheduled-tasks/' + task.id
+    expect(request.mock.calls.map(([url, init]) => [init?.method, new URL(String(url)).pathname, JSON.parse(String(init?.body))])).toEqual([
+      ['POST', path + '/run', revision === undefined ? {} : { expectedRevision: 3 }],
+      ['PUT', path, revision === undefined ? { enabled: true } : { enabled: true, expectedRevision: 4 }],
+    ])
   })
 
   it('prevents a second run until the confirmed request settles', async () => {
@@ -129,7 +324,7 @@ describe('TaskRow', () => {
     render(<ToastContainer />)
     const run = button('Run now')
     fireEvent.click(run)
-    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!) })
+    await act(async () => { fireEvent.click(confirmation('Run now')) })
 
     const alert = screen.getByRole('alert')
     expect(alert).toHaveAttribute('data-tone', 'error')
@@ -141,7 +336,7 @@ describe('TaskRow', () => {
 
     fireEvent.click(run)
     expect(runTask).toHaveBeenCalledTimes(1)
-    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!) })
+    await act(async () => { fireEvent.click(confirmation('Run now')) })
     expect(run).toBeEnabled()
     expect(runTask.mock.calls).toEqual([[task.id], [task.id]])
   })
@@ -151,8 +346,8 @@ describe('TaskRow', () => {
     // `aria-hidden` every menu item was announced as "edit Edit".
     renderRow()
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }))
-    expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument()
+    expect(item('Edit')).toBeInTheDocument()
+    expect(item('Delete')).toBeInTheDocument()
   })
 
   it('shows a finished one-time task as completed and offers no enable action', () => {
@@ -160,8 +355,8 @@ describe('TaskRow', () => {
     expect(screen.getByLabelText('Completed')).toBeInTheDocument()
     expect(screen.queryByLabelText('Disabled')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }))
-    expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Enable' })).not.toBeInTheDocument()
+    expect(item('Delete')).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'Enable' })).not.toBeInTheDocument()
   })
 
   it.each([
@@ -187,8 +382,8 @@ describe('TaskRow', () => {
   describe.each(['Run now', 'Delete'])('%s confirmation', action => {
     function openConfirmation() {
       if (action === 'Delete') fireEvent.click(button('More actions'))
-      fireEvent.click(button(action))
-      return action === 'Delete' ? button(action) : screen.getAllByRole('button', { name: action })[1]!
+      fireEvent.click(action === 'Delete' ? item(action) : button(action))
+      return confirmation(action)
     }
 
     it.each([
@@ -258,7 +453,7 @@ describe('TaskRow', () => {
     const current = { ...task, revision: 3 }
     const first = renderRow({ task: current })
     fireEvent.click(button('Run now'))
-    const oldConfirm = screen.getAllByRole('button', { name: 'Run now' })[1]!
+    const oldConfirm = confirmation('Run now')
     fireEvent.click(oldConfirm)
     first.unmount()
     const second = renderRow({ task: { ...current } })
@@ -271,7 +466,7 @@ describe('TaskRow', () => {
     fireEvent.click(oldConfirm)
     fireEvent.click(button('Run now'))
     expect(runTask).toHaveBeenCalledExactlyOnceWith(task.id, 3)
-    await act(async () => { screen.getAllByRole('button', { name: 'Run now' })[1]!.click() })
+    await act(async () => { confirmation('Run now').click() })
     expect(runTask.mock.calls).toEqual([[task.id, 3], [task.id, 3]])
     expect(screen.queryByText(t('tasks.runUnconfirmed'))).toBeNull()
   })
@@ -285,7 +480,7 @@ describe('TaskRow', () => {
     useTaskStore.setState({ runTask: () => pending.promise, fetchTaskRuns })
     const first = renderRow()
     fireEvent.click(button('Run now'))
-    fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!)
+    fireEvent.click(confirmation('Run now'))
     first.unmount()
     renderRow({ showLogs: true })
     await screen.findByText(t('tasks.noLogs'))
@@ -300,14 +495,14 @@ describe('TaskRow', () => {
     useTaskStore.setState({ updateTask: submit, deleteTask: submit })
     const first = renderRow()
     fireEvent.click(button('More actions'))
-    fireEvent.click(button(action))
+    fireEvent.click(item(action))
     fireEvent.click(button(action))
     first.unmount()
     renderRow()
     fireEvent.click(button('More actions'))
-    expect(button(action)).toBeDisabled()
+    expect(item(action)).toBeDisabled()
     await act(async () => pending.resolve())
-    expect(button(action)).toBeEnabled()
+    expect(item(action)).toBeEnabled()
     expect(submit).toHaveBeenCalledTimes(1)
   })
 
@@ -333,8 +528,8 @@ describe('TaskRow', () => {
     useUIStore.setState({ addToast })
     const view = renderRow({ task: { ...task, revision: 3 } })
     if (action !== 'Run now') fireEvent.click(button('More actions'))
-    fireEvent.click(button(action))
-    fireEvent.click(screen.getAllByRole('button', { name: action })[action === 'Run now' ? 1 : 0]!)
+    fireEvent.click(action === 'Run now' ? button(action) : item(action))
+    fireEvent.click(confirmation(action))
     expect(submit).toHaveBeenCalledTimes(1)
     view.unmount()
     endConnection()
@@ -349,7 +544,7 @@ describe('TaskRow', () => {
     useTaskStore.setState({ runTask: () => pending.promise, fetchTasks })
     const view = renderRow({ task: { ...task, recurring: false } })
     fireEvent.click(button('Run now'))
-    fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!)
+    fireEvent.click(confirmation('Run now'))
     view.unmount()
     endConnection()
     await act(async () => pending.resolve())
@@ -364,7 +559,7 @@ describe('TaskRow', () => {
     useUIStore.setState({ addToast: vi.fn() })
     renderRow({ task: current })
     fireEvent.click(button('Run now'))
-    await act(async () => { screen.getAllByRole('button', { name: 'Run now' })[1]!.click() })
+    await act(async () => { confirmation('Run now').click() })
     expect(list).toHaveBeenCalledTimes(1)
     expect(useTaskStore.getState()).toMatchObject({ tasks: [current], error: 'offline', isLoading: false })
     expect(button('Run now')).toBeEnabled()
@@ -380,18 +575,18 @@ describe('TaskRow', () => {
     renderRow({ task: { ...task, revision: 3 } })
     render(<ToastContainer />)
     fireEvent.click(button('More actions'))
-    fireEvent.click(button('Delete'))
+    fireEvent.click(item('Delete'))
     const confirm = button('Delete')
     act(() => {
       confirm.click()
       confirm.click()
     })
     fireEvent.click(button('More actions'))
-    expect(button('Delete')).toBeDisabled()
+    expect(item('Delete')).toBeDisabled()
     await act(async () => { refuse(new Error('private detail')) })
     expect(screen.getByRole('alert').textContent).toBe(t('tasks.deleteFailed'))
     expect(deleteTask).toHaveBeenCalledExactlyOnceWith(task.id, 3)
-    fireEvent.click(button('Delete'))
+    fireEvent.click(item('Delete'))
     expect(deleteTask).toHaveBeenCalledTimes(1)
     await act(async () => { button('Delete').click() })
     expect(deleteTask).toHaveBeenCalledTimes(2)
@@ -410,7 +605,7 @@ describe('TaskRow', () => {
     renderRow({ showLogs: true })
     await screen.findByText(t('tasks.noLogs'))
     fireEvent.click(button('Run now'))
-    fireEvent.click(screen.getAllByRole('button', { name: 'Run now' })[1]!)
+    fireEvent.click(confirmation('Run now'))
     await screen.findByText(t(`tasks.runStatus.${status}`))
     expect(runTask).toHaveBeenCalledTimes(1)
     if (status === 'completed') expect(screen.getByText(t('tasks.runUnconfirmed'))).toBeInTheDocument()
@@ -432,7 +627,7 @@ describe('TaskRow', () => {
     const run = button('Run now')
     fireEvent.click(run)
     expect(screen.getByText(t('tasks.confirmRunOnce'))).toBeInTheDocument()
-    await act(async () => { screen.getAllByRole('button', { name: 'Run now' })[1]!.click() })
+    await act(async () => { confirmation('Run now').click() })
     expect(fetchTasks).toHaveBeenCalledTimes(1)
     expect(run).toBeDisabled()
     const claimed = { ...once, lastFiredAt: '2026-07-26T10:00:00Z', nextRunAt: undefined }
@@ -467,7 +662,7 @@ describe('TaskRow', () => {
     await act(async () => { render(<ScheduledTasks />) })
     fireEvent.click(button('Run now'))
     expect(screen.getByText(t('tasks.confirmRunOnce'))).toBeInTheDocument()
-    await act(async () => { screen.getAllByRole('button', { name: 'Run now' })[1]!.click() })
+    await act(async () => { confirmation('Run now').click() })
     expect(button('Logs')).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText(t('tasks.noLogs'))).toBeInTheDocument()
     expect(screen.getByText(t('tasks.runUnconfirmed'))).toBeInTheDocument()
@@ -522,9 +717,9 @@ describe('TaskRow', () => {
     })
     expect(updateTask).toHaveBeenCalledExactlyOnceWith(task.id, { enabled: true, revision: 3 })
     fireEvent.click(button('More actions'))
-    expect(button('Enable')).toBeDisabled()
+    expect(item('Enable')).toBeDisabled()
     await act(async () => pending.resolve())
-    expect(button('Enable')).toBeEnabled()
+    expect(item('Enable')).toBeEnabled()
   })
 
   it('refreshes after a 409 and requires a new confirmation against the returned version', async () => {
@@ -552,12 +747,12 @@ describe('TaskRow', () => {
     expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body))).toEqual({ enabled: false, expectedRevision: 3 })
     expect(request).toHaveBeenLastCalledWith(expect.stringMatching(/\/api\/scheduled-tasks$/), expect.objectContaining({ method: 'GET' }))
     fireEvent.click(button('More actions'))
-    expect(button('Disable')).toBeDisabled()
+    expect(item('Disable')).toBeDisabled()
     await act(async () => refresh.resolve(Response.json({ tasks: [newer] })))
     expect(await screen.findByLabelText('Disabled')).toBeInTheDocument()
     expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ message: t('tasks.toggleConflict') }))
     expect(request).toHaveBeenCalledTimes(2)
-    fireEvent.click(button('Enable'))
+    fireEvent.click(item('Enable'))
     expect(request).toHaveBeenCalledTimes(2)
     fireEvent.click(button('Enable'))
     await screen.findByLabelText('Active')
@@ -574,7 +769,7 @@ describe('TaskRow', () => {
     useTaskStore.setState({ updateTask, fetchTasks })
     renderRow({ task: { ...task, enabled: false } })
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Enable' }))
+    fireEvent.click(item('Enable'))
     fireEvent.click(await screen.findByRole('button', { name: 'Enable' }))
     await vi.waitFor(() => expect(consoleError).toHaveBeenCalledWith('Failed to update task:', expect.any(Error)))
     expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ message: t('tasks.toggleFailed') }))

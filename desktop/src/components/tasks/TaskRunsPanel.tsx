@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowUpRight, CircleAlert, CircleCheck, TimerOff, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
+import { ArrowUpRight, X } from 'lucide-react'
+import { subscribeConnection } from '@/api/connectionLifetime'
+import type { RunsPageInfo } from '@/api/tasks'
 import { useTaskStore } from '../../stores/taskStore'
 import { useChatStore } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
@@ -7,14 +9,13 @@ import { useTranslation } from '../../i18n'
 import { parseRunOutput } from '../../lib/parseRunOutput'
 import type { TaskRun } from '../../types/task'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
-import { Badge, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
-import { Spinner } from '@/components/ui/Spinner'
 import { LoadingState } from '@/components/ui/LoadingState'
+import { TaskRunStatusBadge } from './TaskRunStatusBadge'
 
 function RunOutput({ run }: { run: TaskRun }) {
   const t = useTranslation()
@@ -65,33 +66,42 @@ type Props = {
   refreshKey?: number
 }
 
-// The app-wide status vocabulary: in progress = info, done = success, failed
-// (including a timeout) = error. Running used to borrow the warning amber,
-// which elsewhere means "waiting for you".
-const ICON_PROPS = { size: 12, strokeWidth: 2, 'aria-hidden': true } as const
-const STATUS_CONFIG: Record<string, { icon: ReactNode; tone: Tone }> = {
-  running:   { icon: <Spinner size={ICON_PROPS.size} />, tone: 'info' },
-  completed: { icon: <CircleCheck {...ICON_PROPS} />, tone: 'success' },
-  failed:    { icon: <CircleAlert {...ICON_PROPS} />, tone: 'danger' },
-  timeout:   { icon: <TimerOff {...ICON_PROPS} />, tone: 'danger' },
+// A newer summary owns the row. Only fill missing body fields that it still advertises.
+function withRunDetail(summary: TaskRun, detail?: TaskRun): TaskRun {
+  if (!detail || summary.output !== undefined || summary.error !== undefined) return summary
+  return {
+    ...summary,
+    output: summary.hasOutput === false ? undefined : detail.output,
+    error: summary.hasError === false ? undefined : detail.error,
+  }
 }
 
-export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
+export function TaskRunsPanel(props: Props) {
+  const [connection, reset] = useReducer((value: number) => value + 1, 0)
+  useLayoutEffect(() => subscribeConnection(reset), [])
+  return <RunHistory key={`${connection}:${props.taskId}`} {...props} />
+}
+
+function RunHistory({ taskId, onClose, refreshKey = 0 }: Props) {
   const t = useTranslation()
   const { fetchTaskRuns, fetchTaskRunDetail } = useTaskStore()
   const connectToSession = useChatStore((s) => s.connectToSession)
   const openTab = useTabStore((s) => s.openTab)
   const [runs, setRuns] = useState<TaskRun[]>([])
-  const [loading, setLoading] = useState(true)
+  const [listStatus, setListStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [nextPage, setNextPage] = useState<{ cursor?: string; error?: boolean }>({})
+  const [pending, setPending] = useState<'head' | 'more' | null>(null)
+  const pageErrorId = useId()
+  const head = useRef<RunsPageInfo>({})
+  const list = useRef<HTMLDivElement>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [detailState, setDetailState] = useState<{
     runId: string
     status: 'loading' | 'error'
   } | null>(null)
-  const requestGeneration = useRef(0)
+  const listRequest = useRef<{ controller: AbortController; newerDetails: Set<string> } | null>(null)
   const detailGeneration = useRef(0)
   const selectedRunId = useRef<string | null>(null)
-  const currentTaskId = useRef(taskId)
   const mounted = useRef(true)
   const detailAbortController = useRef<AbortController | null>(null)
 
@@ -105,44 +115,74 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
     detailAbortController.current = null
   }, [])
 
-  const refresh = useCallback(() => {
-    const generation = ++requestGeneration.current
-    fetchTaskRuns(taskId, { limit: 100, summaryOnly: true }).then((r) => {
-      if (generation !== requestGeneration.current) return
+  const refresh = useCallback(async (cursor?: string) => {
+    if (listRequest.current) return
+    const controller = new AbortController()
+    const newerDetails = new Set<string>()
+    listRequest.current = { controller, newerDetails }
+    try {
+      // Let a synchronous cleanup (including StrictMode's first mount) cancel before the GET.
+      await Promise.resolve()
+      if (controller.signal.aborted) return
+      setPending(cursor ? 'more' : 'head')
+      let page: RunsPageInfo = {}
+      const rows = await fetchTaskRuns(taskId, {
+        limit: 100, summaryOnly: true, cursor, signal: controller.signal,
+      }, info => { page = info })
+      if (controller.signal.aborted) return
+      // A reset already contains the replacement head. Only an unchanged
+      // head poll can retain the loaded tail and its continuation cursor.
+      const append = !!cursor && !page.reset
+      const sameHead = !cursor && !page.reset && !!page.nextCursor &&
+        page.nextCursor === head.current.nextCursor &&
+        (page.revisionToken ?? page.revision) === (head.current.revisionToken ?? head.current.revision)
+      if (!sameHead) setNextPage({ cursor: page.nextCursor })
+      if (!append) {
+        head.current = page
+        setListStatus('ready')
+      }
       setRuns((current) => {
         const previousById = new Map(current.map(run => [run.id, run]))
-        return r.map((run) => {
-          const previous = previousById.get(run.id)
-          return {
-            ...run,
-            ...(run.output === undefined && previous?.output !== undefined
-              ? { output: previous.output }
-              : {}),
-            ...(run.error === undefined && previous?.error !== undefined
-              ? { error: previous.error }
-              : {}),
-          }
-        })
+        const result = append || sameHead ? new Map(previousById) : new Map<string, TaskRun>()
+        for (const run of rows) {
+          if (append && result.has(run.id)) continue
+          const previous = page.reset ? undefined : previousById.get(run.id)
+          result.set(run.id, previous && newerDetails.has(run.id) ? previous : withRunDetail(run, previous))
+        }
+        return [...result.values()]
       })
-      const selectedId = selectedRunId.current
-      if (selectedId && r.some(run =>
-        run.id === selectedId && (!!run.output || !!run.error),
-      )) {
-        cancelDetailRequest()
-        detailGeneration.current += 1
-        setDetailState(null)
+      if (page.reset && list.current) list.current.scrollTop = 0
+      if (!append && selectedRunId.current) {
+        const selected = rows.find(run => run.id === selectedRunId.current)
+        const removed = page.reset || (!sameHead && !selected)
+        if (removed) {
+          selectedRunId.current = null
+          setExpandedId(null)
+        }
+        if (removed || (selected && !newerDetails.has(selected.id) && (selected.output || selected.error))) {
+          cancelDetailRequest()
+          detailGeneration.current += 1
+          setDetailState(null)
+        }
       }
-      setLoading(false)
-    }).catch(() => {
-      if (generation === requestGeneration.current) setLoading(false)
-    })
+    } catch {
+      if (controller.signal.aborted) return
+      if (cursor) setNextPage({ cursor, error: true })
+      else setListStatus('error')
+    } finally {
+      if (listRequest.current?.controller === controller) {
+        listRequest.current = null
+        setPending(null)
+      }
+    }
   }, [cancelDetailRequest, fetchTaskRuns, taskId])
 
   const loadDetail = async (run: TaskRun) => {
     cancelDetailRequest()
+    // An older poll may finish after this request, including with an inline legacy body.
+    listRequest.current?.newerDetails.add(run.id)
     const controller = new AbortController()
     detailAbortController.current = controller
-    const requestedTaskId = taskId
     const requestedDetailGeneration = detailGeneration.current + 1
     detailGeneration.current = requestedDetailGeneration
     selectedRunId.current = run.id
@@ -152,21 +192,22 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
       if (
         controller.signal.aborted ||
         !mounted.current ||
-        currentTaskId.current !== requestedTaskId ||
         detailGeneration.current !== requestedDetailGeneration ||
         selectedRunId.current !== run.id
       ) return
+      if (detail?.id !== run.id || detail.taskId !== taskId) {
+        setDetailState({ runId: run.id, status: 'error' })
+        return
+      }
       setRuns((current) => current.map((item) => {
-        if (item.id !== detail.id || item.taskId !== requestedTaskId) return item
-        if (item.output || item.error) return item
-        return detail
+        if (item.id !== run.id || item.taskId !== taskId) return item
+        return item === run ? detail : withRunDetail(item, detail)
       }))
       setDetailState(null)
     } catch {
       if (
         !controller.signal.aborted &&
         mounted.current &&
-        currentTaskId.current === requestedTaskId &&
         detailGeneration.current === requestedDetailGeneration &&
         selectedRunId.current === run.id
       ) {
@@ -207,20 +248,13 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
     }
   }, [cancelDetailRequest])
 
+  // Only an explicit refresh can supersede an active read. Poll ticks wait.
   useEffect(() => {
-    cancelDetailRequest()
-    currentTaskId.current = taskId
-    selectedRunId.current = null
-    detailGeneration.current += 1
-    setDetailState(null)
-    setExpandedId(null)
-  }, [cancelDetailRequest, taskId])
-
-  // Initial fetch + re-fetch when refreshKey changes
-  useEffect(() => {
-    setLoading(true)
-    refresh()
-    return () => { requestGeneration.current += 1 }
+    void refresh()
+    return () => {
+      listRequest.current?.controller.abort()
+      listRequest.current = null
+    }
   }, [refresh, refreshKey])
 
   // Auto-poll while any run is "running" or shortly after a manual trigger.
@@ -264,26 +298,35 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
       </div>
 
       {/* Content */}
-      <div className="max-h-64 overflow-y-auto px-4 pb-3">
-        {loading ? (
+      <div ref={list} className="max-h-64 overflow-y-auto px-4 pb-3">
+        {listStatus === 'error' && (
+          <ErrorState
+            size="sm"
+            className="@max-xl:[&>button]:min-h-11"
+            title={runs.length ? t('tasks.logsRefreshFailed') : t('tasks.logsLoadFailed')}
+            onRetry={() => {
+              if (listRequest.current) return
+              setListStatus('loading')
+              void refresh()
+            }}
+            retryLabel={t('common.retry')}
+          />
+        )}
+        {runs.length === 0 && listStatus === 'loading' ? (
           // Same 16px brand spinner in the same `py-6` box; the label goes from
           // an `aria-label` on the SVG to an `aria-live` region, so the wait is
           // announced rather than only readable on focus.
           <LoadingState size="sm" label={t('common.loading')} labelHidden />
         ) : runs.length === 0 ? (
-          <EmptyState variant="plain" size="sm" description={t('tasks.noLogs')} />
+          listStatus === 'ready' && <EmptyState variant="plain" size="sm" description={t('tasks.noLogs')} />
         ) : (
           <div className="divide-y divide-[var(--color-border)]">
             {runs.map((run) => {
-              const cfg = STATUS_CONFIG[run.status] || STATUS_CONFIG.failed!
               const isExpanded = expandedId === run.id
               return (
                 <div key={run.id} className="py-2">
                   <div className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-1">
-                    {/* Status */}
-                    <Badge tone={cfg.tone} icon={cfg.icon}>
-                      {t(`tasks.runStatus.${run.status}` as any)} {/* dynamic key */}
-                    </Badge>
+                    <TaskRunStatusBadge status={run.status} />
 
                     {/* Time — mono, so timestamps line up down the column */}
                     <time dateTime={run.startedAt} className="font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
@@ -346,6 +389,27 @@ export function TaskRunsPanel({ taskId, onClose, refreshKey }: Props) {
                 </div>
               )
             })}
+          </div>
+        )}
+        {nextPage.cursor && (
+          <div className="flex items-center gap-2">
+            {nextPage.error && (
+              <div id={pageErrorId} className="min-w-0 flex-1">
+                <ErrorState size="sm" title={t('tasks.logsMoreFailed')} />
+              </div>
+            )}
+            <Button
+              block={!nextPage.error}
+              variant={nextPage.error ? 'danger-outline' : 'ghost'}
+              size="sm"
+              className="@max-xl:min-h-11"
+              aria-describedby={nextPage.error ? pageErrorId : undefined}
+              disabled={pending === 'head'}
+              loading={pending === 'more'}
+              onClick={() => { void refresh(nextPage.cursor) }}
+            >
+              {nextPage.error ? t('common.retry') : t('trace.list.loadMore')}
+            </Button>
           </div>
         )}
       </div>

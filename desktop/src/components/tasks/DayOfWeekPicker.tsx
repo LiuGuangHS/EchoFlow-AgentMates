@@ -32,7 +32,7 @@ export function DayOfWeekPicker({ selected, onChange }: Props) {
   }
 
   return (
-    <div className="flex gap-1.5">
+    <div role="group" aria-label={t('newTask.specificDays')} className="flex flex-wrap gap-1.5">
       {DAY_ORDER.map((day) => {
         const isActive = selected.includes(day)
         return (
@@ -42,7 +42,7 @@ export function DayOfWeekPicker({ selected, onChange }: Props) {
             onClick={() => toggle(day)}
             aria-pressed={isActive}
             className={`
-              h-8 w-8 cursor-pointer rounded-full border text-xs font-medium
+              h-8 w-8 cursor-pointer rounded-full border text-xs font-medium [[data-touch-h5]_&]:min-h-11 [[data-touch-h5]_&]:min-w-11
               transition-[background-color,color,border-color] duration-150 ease-out
               focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]
               focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]

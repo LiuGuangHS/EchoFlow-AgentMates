@@ -8,6 +8,23 @@ describe('tasksApi', () => {
     vi.restoreAllMocks()
   })
 
+  it('sends a creation UUID only in the query and keeps the unkeyed request compatible', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ task: { id: 'abc12345' } }, { status: 201 }))
+    const input = { name: 'Check', prompt: 'Build', cron: '0 9 * * *' }
+    const requestId = 'c6ca605a-eb39-4bc1-9796-7041515c5d23'
+    await tasksApi.create({ ...input, requestId })
+    await tasksApi.create(input)
+    expect(fetchMock.mock.calls.map(([url, options]) => [String(url), options?.method, JSON.parse(String(options?.body))])).toEqual([
+      [getDefaultBaseUrl() + '/api/scheduled-tasks?requestId=' + requestId, 'POST', input],
+      [getDefaultBaseUrl() + '/api/scheduled-tasks', 'POST', input],
+    ])
+  })
+
+  it.each([undefined, {}, { task: { id: ' ' } }])('requires a task identity in the creation receipt %j', async reply => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(reply ? Response.json(reply) : new Response(null, { status: 204 }))
+    await expect(tasksApi.create({ name: 'Check', prompt: 'Build', cron: '0 9 * * *' })).rejects.toThrow()
+  })
+
   it('sends the observed revision as a conflict guard instead of a writable field', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ task: { id: 'task' } }), {
       status: 200, headers: { 'Content-Type': 'application/json' },
@@ -47,5 +64,30 @@ describe('tasksApi', () => {
       'http://127.0.0.1:49237/api/scheduled-tasks/runs?limit=50&cursor=next+page&summaryOnly=true&completedAfterMs=1777766430000',
       expect.objectContaining({ method: 'GET' }),
     )
+  })
+
+  it('passes the opaque history cursor in the query and preserves replacement page metadata', async () => {
+    const page = { runs: [], nextCursor: 'fresh', revision: 2, revisionToken: 'sqlite:new', reset: true }
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(page))
+    await expect(tasksApi.getTaskRuns('task', { limit: 100, cursor: 'a /+?=', summaryOnly: true })).resolves.toEqual(page)
+    const [url, options] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe(getDefaultBaseUrl() + '/api/scheduled-tasks/task/runs?limit=100&cursor=a+%2F%2B%3F%3D&summaryOnly=true')
+    expect(options?.method).toBe('GET')
+  })
+
+  it('forwards history cancellation to the GET without serializing the signal', async () => {
+    const controller = new AbortController()
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, options) =>
+      new Promise<Response>((_, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true })
+      }),
+    )
+    const read = tasksApi.getTaskRuns('task', { limit: 100, summaryOnly: true, signal: controller.signal })
+    controller.abort()
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    const [url, options] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe(getDefaultBaseUrl() + '/api/scheduled-tasks/task/runs?limit=100&summaryOnly=true')
+    expect(options?.method).toBe('GET')
+    expect(options?.signal?.aborted).toBe(true)
   })
 })

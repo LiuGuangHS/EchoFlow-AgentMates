@@ -7996,9 +7996,29 @@ function readRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>
 }
 
-function normalizeHistoryToolResultContent(content: unknown, toolUseResult: unknown): unknown {
+function indexHistoryToolCalls(messages: MessageEntry[]) {
+  const calls = new Map<string, { block: AssistantHistoryBlock; parentToolUseId?: string; index: number } | null>()
+  for (const [index, message] of messages.entries()) {
+    if ((message.type !== 'assistant' && message.type !== 'tool_use') || !Array.isArray(message.content)) continue
+    for (const block of message.content as AssistantHistoryBlock[]) {
+      if (block.type !== 'tool_use' || typeof block.id !== 'string' || !block.id.trim()) continue
+      // The timeline pairs by the projected ID. A repeated ID could send metadata to either call.
+      calls.set(block.id, calls.has(block.id) ? null : { block, parentToolUseId: message.parentToolUseId, index })
+    }
+  }
+  return calls
+}
+
+function normalizeHistoryToolResultContent(block: UserHistoryBlock, toolUseResult: unknown, toolName?: string): unknown {
+  const { content } = block
+  if (!toolName || block.is_error) return content
   const result = readRecord(toolUseResult)
-  if (parseScheduledTaskResult('ScheduledTask', result)) return result
+  if (toolName === 'ScheduledTask') {
+    const body = parseScheduledTaskResult(toolName, content, block.is_error, 'history')
+    if (body) return readRecord(content) ? body : content
+    return parseScheduledTaskResult(toolName, result, block.is_error, 'history') ?? content
+  }
+  if (toolName !== 'AskUserQuestion') return content
   const answers = readRecord(result?.answers)
   if (!result || !answers || !Array.isArray(result.questions)) return content
   return {
@@ -9479,9 +9499,10 @@ export function mapHistoryMessagesToUiMessages(
 ): UIMessage[] {
   const includeTeammateMessages = options?.includeTeammateMessages === true
   const uiMessages: UIMessage[] = []
+  const calls = indexHistoryToolCalls(messages)
   let pendingGoalCommand: { name: string; args: string } | null = null
 
-  for (const msg of messages) {
+  for (const [messageIndex, msg] of messages.entries()) {
     // A task notification is a system-injected prompt: the background task
     // cards already stand for it. What the assistant does in the turn that
     // answers it (thinking, text, tool calls) is ordinary transcript content
@@ -9668,8 +9689,18 @@ export function mapHistoryMessagesToUiMessages(
       const attachments: UIAttachment[] = []
       const imageSourcePaths: string[] = []
       let teammateSender: string | undefined
-      const hasImageBlock = (msg.content as UserHistoryBlock[]).some((block) => block.type === 'image')
-      for (const [blockIndex, block] of (msg.content as UserHistoryBlock[]).entries()) {
+      const blocks = msg.content as UserHistoryBlock[]
+      const hasImageBlock = blocks.some((block) => block.type === 'image')
+      // toolUseResult belongs to the entire message, not to each result in a batch.
+      const results = blocks.filter(block => block.type === 'tool_result')
+      const result = results.length === 1 ? results[0] : undefined
+      const call = result?.tool_use_id && calls.get(result.tool_use_id)
+      const toolName = call && call.index < messageIndex && call.parentToolUseId === msg.parentToolUseId &&
+        call.block.original_tool_use_id === result?.original_tool_use_id &&
+        // A nested call is shown as ordinary tool output when its parent is present.
+        !(call.block.name === 'ScheduledTask' && msg.parentToolUseId && calls.has(msg.parentToolUseId))
+        ? call.block.name : undefined
+      for (const [blockIndex, block] of blocks.entries()) {
         if (block.type === 'text' && block.text && isTeammateMessage(block.text)) {
           modelTextParts.push(block.text)
           if (!includeTeammateMessages) continue
@@ -9693,7 +9724,7 @@ export function mapHistoryMessagesToUiMessages(
           type: 'tool_result',
           toolUseId: block.tool_use_id ?? '',
           originalToolUseId: block.original_tool_use_id,
-          content: normalizeHistoryToolResultContent(block.content, msg.toolUseResult),
+          content: normalizeHistoryToolResultContent(block, msg.toolUseResult, toolName),
           isError: !!block.is_error,
           timestamp,
           parentToolUseId: msg.parentToolUseId,

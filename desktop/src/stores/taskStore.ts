@@ -1,7 +1,7 @@
-import type { ScheduledTaskResult } from '@/lib/scheduledTask'
+import { isLegacyOneTimeTask, taskIsActive } from '@/lib/scheduledTask'
 import { create } from 'zustand'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
-import { tasksApi } from '../api/tasks'
+import { tasksApi, type RunsPageInfo } from '../api/tasks'
 import type { CronTask, CreateTaskInput, TaskRun } from '../types/task'
 
 // A confirmed operation can outlive the scheduled tasks page. Keep only its
@@ -25,7 +25,6 @@ type TaskStore = {
   editorTaskId: string | null
   openTaskEditor: (id: string) => void
   closeTaskEditor: () => void
-  applyToolResult: (result: ScheduledTaskResult) => void
   isLoading: boolean
   error: string | null
 
@@ -37,14 +36,17 @@ type TaskStore = {
   fetchRecentRuns: () => Promise<void>
   fetchTaskRuns: (taskId: string, options?: {
     limit?: number
+    cursor?: string
     summaryOnly?: boolean
     nonterminalOnly?: boolean
-  }) => Promise<TaskRun[]>
+    signal?: AbortSignal
+  }, onPage?: (page: RunsPageInfo) => void) => Promise<TaskRun[]>
   fetchTaskRunDetail: (runId: string, options?: { signal?: AbortSignal }) => Promise<TaskRun>
 }
 
 export function isOneTimeTask(task: CronTask): boolean {
-  return task.schedule ? task.schedule.kind === 'once' : task.recurring === false
+  if (task.schedule) return task.schedule.kind === 'once'
+  return task.recurring === false || isLegacyOneTimeTask(task)
 }
 
 export const useTaskStore = create<TaskStore>((set, get) => ({
@@ -60,12 +62,6 @@ export const useTaskStore = create<TaskStore>((set, get) => ({
   editorTaskId: null,
   openTaskEditor: (id) => set({ editorTaskId: id }),
   closeTaskEditor: () => set({ editorTaskId: null }),
-  applyToolResult: (result) => set(state => ({
-    mutationVersion: state.mutationVersion + 1,
-    tasks: result.operation === 'deleted'
-      ? state.tasks.filter(task => task.id !== result.taskId)
-      : [...state.tasks.filter(task => task.id !== result.taskId), result.task],
-  })),
   isLoading: false,
   error: null,
 
@@ -137,20 +133,25 @@ export const useTaskStore = create<TaskStore>((set, get) => ({
     }
   },
 
-  fetchTaskRuns: async (taskId, options) => {
+  fetchTaskRuns: async (taskId, options, onPage) => {
     const owner = connectionSignal()
-    const { runs } = await tasksApi.getTaskRuns(taskId, options)
+    const { runs, ...page } = await tasksApi.getTaskRuns(taskId, options)
     owner.throwIfAborted()
+    options?.signal?.throwIfAborted()
+    if (!Array.isArray(runs) || runs.some(run => !run?.id || run.taskId !== taskId)) {
+      throw new Error('Invalid scheduled task history')
+    }
     // Admission precedes completion. Reuse the log panel's polling to reconcile
     // a one-shot even when the launch receipt was lost or the first read was early.
     const state = get()
     const task = state.tasks.find(item => item.id === taskId)
-    const latest = runs[0]
-    if (latest && task?.enabled && isOneTimeTask(task) && !state.isLoading) {
+    const latest = !options?.cursor || page.reset ? runs[0] : undefined
+    if (latest && task && taskIsActive(task) && isOneTimeTask(task) && !state.isLoading) {
       const newer = !task.lastFiredAt || Date.parse(latest.startedAt) > Date.parse(task.lastFiredAt)
       const finished = latest.startedAt === task.lastFiredAt && latest.status !== 'running' && task.nextRunAt === undefined
       if (newer || finished) void state.fetchTasks()
     }
+    onPage?.(page)
     return runs
   },
 

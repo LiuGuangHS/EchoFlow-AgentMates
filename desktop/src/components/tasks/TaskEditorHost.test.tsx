@@ -16,3 +16,11 @@ it('opens the editor by task ID regardless of the originating page', () => {
   expect(screen.getByRole('dialog')).toHaveTextContent('Check')
   expect(fetchTasks).toHaveBeenCalledOnce()
 })
+
+it('waits for an in-flight check before reporting a missing task as deleted', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  useTaskStore.setState({ editorTaskId: 'task', loaded: true, isLoading: true, fetchTasks: vi.fn() })
+  render(<TaskEditorHost />)
+  expect(screen.queryByText('Task deleted')).not.toBeInTheDocument()
+  expect(screen.getByRole('status')).toBeInTheDocument()
+})

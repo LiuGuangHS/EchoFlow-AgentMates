@@ -24,6 +24,7 @@ vi.mock('../lib/desktopNotifications', () => ({
 
 vi.mock('../lib/desktopRuntime', () => ({
   whenDesktopServerReady: serverReadyMock,
+  isDesktopRuntime: () => true,
 }))
 
 function Harness() {

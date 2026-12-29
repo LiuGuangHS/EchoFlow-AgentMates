@@ -54,9 +54,9 @@ it('does not accept a missing launch or deletion acknowledgement as success', as
   expect(useTaskStore.getState().tasks).toEqual([task])
 })
 
-it('reconciles the terminal one-shot from log polling even if the launch refresh saw it running', async () => {
+it.each([true, undefined])('reconciles a terminal one-shot from logs when enabled is %s', async enabled => {
   const once: CronTask = {
-    ...task, revision: 2, cron: '', lastFiredAt: '2026-07-26T10:00:00Z',
+    ...task, enabled, revision: 2, cron: '', lastFiredAt: '2026-07-26T10:00:00Z',
     schedule: { kind: 'once', runAt: '2099-01-01T12:00:00Z', timeZone: 'UTC' },
   }
   const completed = { ...once, revision: 3, enabled: false, scheduleState: 'completed' as const }
@@ -73,6 +73,65 @@ it('reconciles the terminal one-shot from log polling even if the launch refresh
   await vi.waitFor(() => expect(useTaskStore.getState().tasks).toEqual([completed]))
   await poll()
   expect(list).toHaveBeenCalledTimes(1)
+})
+
+it.each([false, undefined])('returns history arrays but reconciles one-shots only on the head or a cursor reset (recurring %s)', async recurring => {
+  const runs = [{
+    id: 'older', taskId: task.id, taskName: task.name, prompt: task.prompt,
+    startedAt: '2026-07-26T10:00:00Z', status: 'completed' as const,
+  }]
+  const read = vi.spyOn(tasksApi, 'getTaskRuns')
+    .mockResolvedValueOnce({ runs, nextCursor: 'next', revisionToken: 'v1' })
+    .mockResolvedValueOnce({ runs, reset: true, revisionToken: 'v2' })
+  const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [] })
+  useTaskStore.setState({ tasks: [{ ...task, recurring }] })
+  const { fetchTaskRuns } = useTaskStore.getState()
+  const onPage = vi.fn()
+  await expect(fetchTaskRuns(task.id, { cursor: 'older', summaryOnly: true }, onPage)).resolves.toEqual(runs)
+  expect(list).not.toHaveBeenCalled()
+  expect(read).toHaveBeenCalledWith(task.id, { cursor: 'older', summaryOnly: true })
+  expect(onPage).toHaveBeenCalledWith(expect.objectContaining({ nextCursor: 'next', revisionToken: 'v1' }))
+  await expect(fetchTaskRuns(task.id, { cursor: 'next', summaryOnly: true }, onPage)).resolves.toEqual(runs)
+  expect(onPage).toHaveBeenLastCalledWith(expect.objectContaining({ reset: true, revisionToken: 'v2' }))
+  expect(list).toHaveBeenCalledOnce()
+})
+
+it('reconciles legacy one-time schedules on admission and completion by ID only', async () => {
+  const startedAt = '2026-07-26T10:00:00Z'
+  const run = { id: 'run', taskId: task.id, taskName: task.name, prompt: task.prompt, startedAt }
+  const current = { ...task, enabled: undefined, createdAt: 0 }
+  const running = { ...current, lastFiredAt: startedAt }
+  const paused = { ...running, enabled: false, scheduleState: 'paused' as const }
+  const other = { ...task, id: 'same-name', recurring: true }
+  const history = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [{ ...run, status: 'running' }] })
+  const list = vi.spyOn(tasksApi, 'list')
+    .mockResolvedValueOnce({ tasks: [other, running] })
+    .mockResolvedValue({ tasks: [other, paused] })
+  useTaskStore.setState({ tasks: [other, current] })
+  const poll = () => useTaskStore.getState().fetchTaskRuns(task.id, { summaryOnly: true })
+  await poll()
+  expect(useTaskStore.getState().tasks).toEqual([other, running])
+  await poll()
+  expect(list).toHaveBeenCalledOnce()
+  history.mockResolvedValue({ runs: [{ ...run, status: 'failed' }] })
+  await poll()
+  expect(useTaskStore.getState().tasks).toEqual([other, paused])
+  await poll()
+  expect(list).toHaveBeenCalledTimes(2)
+})
+
+it('skips history reconciliation for partial snapshots and repeating schedules', async () => {
+  const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [] })
+  vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [{
+    id: 'run', taskId: task.id, taskName: task.name, prompt: task.prompt,
+    startedAt: '2026-07-26T10:00:00Z', status: 'completed',
+  }] })
+  const schedule = { kind: 'cron' as const, expression: task.cron, timeZone: 'UTC' }
+  for (const patch of [{ recurring: true }, { schedule }, { schedule, recurring: false }, { createdAt: NaN }, { cron: '' }]) {
+    useTaskStore.setState({ tasks: [{ ...task, ...patch }] })
+    await useTaskStore.getState().fetchTaskRuns(task.id)
+  }
+  expect(list).not.toHaveBeenCalled()
 })
 
 it('does not apply old task writes to the same ID on a replacement connection', async () => {
@@ -111,6 +170,35 @@ it('never reconciles a one-time task from a log poll started on another connecti
   endConnection()
   useTaskStore.setState({ tasks: [{ ...task, recurring: false }] })
   await expect(previous).rejects.toMatchObject({ name: 'AbortError' })
+  expect(list).not.toHaveBeenCalled()
+})
+
+it('ignores an aborted log read even if the transport returns a one-time run', async () => {
+  const controller = new AbortController()
+  const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [] })
+  vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [{
+    id: 'late', taskId: task.id, taskName: task.name, prompt: task.prompt,
+    startedAt: '2026-07-26T10:00:00Z', status: 'completed',
+  }] })
+  useTaskStore.setState({ tasks: [{ ...task, recurring: false }] })
+  const previous = useTaskStore.getState().fetchTaskRuns(task.id, { signal: controller.signal })
+  controller.abort()
+  await expect(previous).rejects.toMatchObject({ name: 'AbortError' })
+  expect(list).not.toHaveBeenCalled()
+})
+
+it('rejects malformed or unrelated history before reconciling a one-time task', async () => {
+  const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [] })
+  vi.spyOn(tasksApi, 'getTaskRuns')
+    .mockResolvedValueOnce({ runs: {} as never })
+    .mockResolvedValueOnce({ runs: [{
+      id: 'run', taskId: 'another', taskName: 'Other', prompt: 'Other',
+      startedAt: '2026-07-26T10:00:00Z', status: 'completed',
+    }] })
+  useTaskStore.setState({ tasks: [{ ...task, recurring: false }] })
+  const { fetchTaskRuns } = useTaskStore.getState()
+  await expect(fetchTaskRuns(task.id)).rejects.toThrow()
+  await expect(fetchTaskRuns(task.id)).rejects.toThrow()
   expect(list).not.toHaveBeenCalled()
 })
 
