@@ -36,6 +36,10 @@ export function HomeSearch({
   const [query, setQuery] = useState('')
   const [project, setProject] = useState<string | null>(initialProject)
   const [shown, setShown] = useState(page)
+  const selectProject = (key: string | null) => {
+    setProject(key)
+    setShown(page)
+  }
   const needle = query.trim()
   const { snippets, truncated, pending } = useSessionSearch(client, needle)
   const results = useMemo(
@@ -85,24 +89,14 @@ export function HomeSearch({
           style={{ flexGrow: 0, flexShrink: 0, marginTop: 12 }}
           contentContainerStyle={{ paddingHorizontal: 16, gap: 8 }}
         >
-          <FilterChip
-            label="全部项目"
-            selected={project === null}
-            onPress={() => {
-              setProject(null)
-              setShown(page)
-            }}
-          />
+          <FilterChip label="全部项目" selected={project === null} onPress={() => selectProject(null)} />
           {!needle ? <FilterChip label="已归档" onPress={onArchived} /> : null}
           {projects.map((item) => (
             <FilterChip
               key={item.key}
               label={item.name}
               selected={project === item.key}
-              onPress={() => {
-                setProject(item.key)
-                setShown(page)
-              }}
+              onPress={() => selectProject(item.key)}
             />
           ))}
         </ScrollView>

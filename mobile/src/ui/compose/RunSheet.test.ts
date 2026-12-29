@@ -39,6 +39,49 @@ test('本机没有服务商时从运行方式进入现有模型设置，有服�
   `)
 })
 
+test('permission prompts expire on dismissal, blocking or unmount and apply once to the current handler', () => {
+  phoneScreen(`
+    stub('./src/ui/compose/glyphs', 'Glyph')
+    stub('./src/ui/compose/EffortSlider', 'EffortSlider')
+    mock.module('./src/ui/RuntimePicker', () => ({ RuntimeSheet: 'RuntimeSheet', useRuntimeChoice: () => ({}) }))
+    const page = screen(require('./src/ui/compose/RunSheet').RunSheet)
+    const sent = []
+    const props = { visible: true, client: { host: { id: 'paired' } }, workDir: '/project',
+      mode: 'default', onMode: value => sent.push('old:' + value), onClose() {} }
+    const prompt = () => {
+      const rows = find(page.render(props), 'Group').props.children
+      rows.flatMap(row => row.props.children).find(item => item?.props.id === 'auto').props.onPress()
+      return alerts.pop()[2]
+    }
+    const cancelled = prompt()
+    cancelled[0].onPress?.()
+    cancelled[1].onPress()
+    assert.deepEqual(sent, [])
+    const closed = prompt()
+    props.visible = false
+    page.render(props)
+    props.visible = true
+    page.render(props)
+    closed[1].onPress()
+    const blocked = prompt()
+    props.disabled = { mode: '等待确认' }
+    page.render(props)
+    props.disabled = undefined
+    page.render(props)
+    blocked[1].onPress()
+    assert.deepEqual(sent, [])
+    const current = prompt()
+    props.onMode = value => sent.push(value)
+    page.render(props)
+    current[1].onPress()
+    current[1].onPress()
+    const disposed = prompt()
+    page.dispose()
+    disposed[1].onPress()
+    assert.deepEqual(sent, ['auto'])
+  `)
+})
+
 test('paired ACP configuration shows actual names, only negotiates offered options, and expires old confirmations', () => {
   phoneScreen(`
     stub('./src/ui/compose/glyphs', 'Glyph')

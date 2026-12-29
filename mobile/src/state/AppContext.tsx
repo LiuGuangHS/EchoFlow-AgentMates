@@ -7,7 +7,7 @@ import React, {
   useMemo,
   useState,
 } from 'react'
-import { AppState, Platform } from 'react-native'
+import { Alert, AppState, Platform } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as SecureStore from 'expo-secure-store'
 import { getRandomBytes } from 'expo-crypto'
@@ -62,6 +62,13 @@ export const backgroundDuty = new BackgroundDuty(
 const phoneSelection = 'agentmates.phone.selected'
 const runtime = Platform.OS === 'android' && localRuntime?.available ? localRuntime : null
 const workspaceAvailable = runtime?.workspaceAvailable === true
+const workspaceStorage: Storage | undefined = workspaceAvailable && runtime?.getWorkspaceItem && runtime.setWorkspaceItem
+  ? {
+      getItem: key => runtime.getWorkspaceItem!(key),
+      setItem: (key, value) => runtime.setWorkspaceItem!(key, value),
+      removeItem: key => runtime.setWorkspaceItem!(key, null),
+    }
+  : undefined
 
 type AddressOutcome = 'verified' | 'obsolete' | 'retry'
 
@@ -114,7 +121,13 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
   })
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
-  const [drafts] = useState(() => new Drafts())
+  const [drafts] = useState(() => new Drafts(workspaceStorage, reason => {
+    if (reason === 'attachment') {
+      Alert.alert('部分草稿附件已丢失', '已保留草稿文字。请在发送前重新添加缺少的附件。')
+    } else {
+      Alert.alert('无法保存工作区', '请检查手机剩余空间。关闭应用前，请保留当前草稿。')
+    }
+  }))
   const [addressRecovery, setAddressRecovery] = useState(new Map<string, { issuedAt: number; status?: AddressRecovery }>())
   const [phone, setPhone] = useState<PhoneRuntime>()
   const [phoneSelected, setPhoneSelected] = useState(false)
@@ -222,13 +235,17 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
     const pairing = repository.pairingSignal(host.id)
     const { fetch } = await import('expo/fetch')
     if (pairing.aborted || signal.aborted) return 'retry'
+    const duty = Platform.OS === 'android' ? AgentMatesDuty : null
     const next = await recoverHostAddress(host, notice, repository, fetch, {
       signal,
+      onCommitted: duty?.reconcileAddress
+        ? (origin, credential) => duty.reconcileAddress?.(host.id, origin, notice.addressProof, credential)
+        : undefined,
       onMoved: (origin, credential, stillCurrent) => {
-        if (Platform.OS !== 'android' || !AgentMatesDuty) return
-        if (AgentMatesDuty.retireAddress) {
+        if (!duty) return
+        if (duty.retireAddress) {
           backgroundDuty.retireAddress(host.id, origin, notice.addressProof, credential, pairing)
-        } else if (stillCurrent && !AgentMatesDuty.pendingAddresses) backgroundDuty.set(host.id, undefined)
+        } else if (stillCurrent && !duty.pendingAddresses) backgroundDuty.set(host.id, undefined)
       },
       onStatus: (status, issuedAt) => setAddressRecovery(current => {
         if (pairing.aborted || (current.get(host.id)?.issuedAt ?? 0) > issuedAt) return current
@@ -334,7 +351,9 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
           void pushTokens.forget(id).catch(() => {})
           // The unregister request above may have created this computer's link.
           hostLinks.forget(id)
-          drafts.removeHost(id)
+          await drafts.removeHost(id).catch(() => {
+            Alert.alert('电脑已移除', '手机上的工作区数据清理失败。')
+          })
           sessionHistory.forgetHost(id)
           clearHostPendingTasks(id)
           clearHostComposers(id)

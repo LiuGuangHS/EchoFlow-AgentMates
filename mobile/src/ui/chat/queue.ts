@@ -95,12 +95,19 @@ export function withdrawQueuedComposer(
 
 export function saveComposerDraft(
   key: string,
-  current: ComposerQueueState,
+  current: Parked & { draft: string },
   drafts: Pick<Drafts, 'set' | 'delete'>
 ) {
   if (current.draft) drafts.set(key, current.draft)
   else drafts.delete(key)
   parkComposer(key, current)
+}
+
+/** 首问创建期间，即使另一页添加材料后又撤销，纯文字稿也要有自己的快照。 */
+export function saveNewTaskDraft(key: string, current: Parked & { draft: string }, drafts: Drafts) {
+  saveComposerDraft(key, current, drafts)
+  if (current.draft && !parked.has(key)) parked.set(key, { attachments: [], team: false })
+  return parked.get(key)
 }
 
 /**
@@ -131,7 +138,7 @@ export function parkComposer(key: string, value: Parked) {
   })
 }
 
-/** 只读不取走：React 开发模式可能把初始化函数调用两次。挂载后再 clear。 */
+/** 只读不取走：React 开发模式可能把初始化函数调用两次。 */
 export function parkedComposer(key: string): Parked | undefined {
   return parked.get(key)
 }

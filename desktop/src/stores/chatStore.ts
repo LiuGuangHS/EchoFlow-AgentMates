@@ -14,6 +14,7 @@ import { boundActivityText, CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, CHAT_TERMINA
 import { wsManager } from '../api/websocket'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { checkUserMessageBudget, userMessageFrame } from '../lib/userMessageBudget'
+import { type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { hasWorkflowKeyword } from '../../../src/utils/workflows/keyword'
 import { sessionsApi, type SessionHistoryPage } from '../api/sessions'
 import { ApiError, ApiResponseParseError } from '../api/client'
@@ -8876,7 +8877,7 @@ function collapseWhitespaceRuns(text: string): string {
 }
 
 function replayMatchesCurrentUserMessage(
-  message: Extract<UIMessage, { type: 'user_text' }>,
+  message: Pick<Extract<UIMessage, { type: 'user_text' }>, 'content' | 'modelContent' | 'attachments'>,
   replayDisplay: RestoredUserDisplay,
   replayModelContent: string,
 ): boolean {
@@ -8915,6 +8916,29 @@ function replayMatchesCurrentUserMessage(
     replayDisplay.attachments ?? [],
     currentAttachments,
   )
+}
+
+/** A recovered first turn may be edited again, but is never submitted by recovery. */
+export function reconcileFirstDraft(
+  workspace: PhoneWorkspace,
+  sessionId: string,
+  session: Pick<PerSessionState, 'messages' | 'historyStatus' | 'connectionSnapshotReady' | 'chatState'>,
+) {
+  const draft = workspace.getPendingFirstDraft(sessionId)
+  if (!draft) return
+  const submitted = typeof draft.pendingFirstSend === 'string' ? draft.pendingFirstSend : draft.input
+  const message = { content: draft.input, modelContent: buildModelContent(submitted, draft.attachments), attachments: draft.attachments }
+  for (const row of session.messages) {
+    if (row.type !== 'user_text' || row.scheduledTask || row.collaboration || row.teammateFrom) continue
+    if (row.pending || row.optimisticQueued || row.awaitingReplay) return
+    if (row.content.trim() === draft.input.trim() || replayMatchesCurrentUserMessage(message, row, row.modelContent ?? row.content)) {
+      workspace.saveSessionDraft(sessionId)
+      return
+    }
+  }
+  if (session.historyStatus !== 'ready' || !session.connectionSnapshotReady || session.chatState !== 'idle') return
+  workspace.saveSessionDraft(sessionId, { ...draft, pendingFirstSend: undefined })
+  return workspace.getSessionDraft(sessionId)
 }
 
 export function appendReplayedUserMessage(

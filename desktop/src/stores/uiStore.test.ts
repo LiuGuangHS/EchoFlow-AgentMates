@@ -825,6 +825,41 @@ describe('uiStore settings tab persistence', () => {
 })
 
 describe('uiStore new-session draft navigation', () => {
+  it.each([
+    ['C:\\Dev\\Notes', 'c:/DEV//notes/', 'D:/Dev/Notes'],
+    ['\\\\Server\\Share\\Notes', '//server/share/NOTES/', '//other/share/Notes'],
+    ['/Code', '/Code/', '/code'],
+    ['/', '///', ''],
+    ['', '', '/'],
+  ])('keeps the Android composer for aliases of "%s" and detaches it for another project', async (origin, alias, other) => {
+    vi.resetModules()
+    const phone = await import('../lib/phoneWorkspace')
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      const { useUIStore } = await import('./uiStore')
+      const { startNewSessionDraft, setNewSessionDraftContent, requestDraftWorkspace } = useUIStore.getState()
+      startNewSessionDraft(origin)
+      const first = useUIStore.getState().newSessionDraft!
+      setNewSessionDraftContent(first.revision, true)
+      requestDraftWorkspace('toggle-side')
+      startNewSessionDraft(alias)
+      startNewSessionDraft()
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ revision: first.revision, workDir: origin })
+      expect(useUIStore.getState().draftWorkspaceRequest?.revision).toBe(first.revision)
+
+      startNewSessionDraft(other)
+      setNewSessionDraftContent(first.revision, true)
+      const next = useUIStore.getState().newSessionDraft!
+      expect(next.workDir).toBe(other)
+      expect(next.revision).not.toBe(first.revision)
+      expect(next.hasContent).toBe(false)
+      expect(useUIStore.getState().draftWorkspaceRequest).toBeNull()
+    } finally {
+      mock.mockRestore()
+    }
+  })
+
   // An empty draft is only a seed: "New session" in another project has to
   // land there. It used to keep the first project, which was usually the
   // project-less draft made at launch before the tabs were restored.

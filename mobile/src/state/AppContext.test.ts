@@ -48,7 +48,9 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     const listeners = new Set()
     const AppState = { currentState: 'active', addEventListener: (_name, listener) => { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }
     const emit = state => { AppState.currentState = state; [...listeners].forEach(listener => listener(state)) }
+    const alerts = []
     mock.module('react-native', () => ({
+      Alert: { alert: (...args) => alerts.push(args) },
       Platform: { OS: ${JSON.stringify(platform)} }, AppState, BackHandler: AppState,
       View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', RefreshControl: 'RefreshControl',
     }))
@@ -137,7 +139,7 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
   try {
     const path = join(directory, 'recovery.ts')
     writeFileSync(path, script)
-    execFileSync(process.execPath, ['--no-env-file', path], {
+    return execFileSync(process.execPath, ['--no-env-file', path], {
       cwd: join(import.meta.dir, '../..'),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'inherit'],
@@ -412,6 +414,73 @@ test.each(['same proof', 'newer proof'])('backgrounding during a verified write 
     assert.equal(requests.length, 1)
     checkMove()
   `, 'android', dutySetup)
+})
+
+const restartCases = ['old', 'current', 'paired again', 'newer proof', 'legacy bridge', 'retry']
+test.each(restartCases)('cold start after a background address commit: %s', outcome => {
+  const snapshot = JSON.parse(runCase(`
+    ${mountBridge}
+    beforeWrite = async () => emit('background')
+    await renderBridge()
+    await renderProvider()
+    assert.deepEqual(acknowledged, [])
+    assert.deepEqual(retired, [])
+    assert.deepEqual(removed, [])
+    assert.equal(requests.length, 1)
+    assert.equal(pending[hostA.id], proof)
+    assert.deepEqual(context.value.registry.hosts, [moved, hostB])
+    checkMove()
+    const { writeSync } = await import('node:fs')
+    writeSync(1, JSON.stringify({
+      registry: metadata.get('agentmates.hosts'), pending, origin: hostA.url, issuedAt,
+    }))
+  `, 'android', dutySetup))
+  runCase(`
+    ${mountBridge}
+    await renderBridge()
+    await renderProvider()
+    assert.deepEqual(context.value.registry.hosts, [moved, hostB])
+    module.backgroundDuty.set(hostA.id, { hostId: hostA.id, origin: moved.url })
+    if (outcome === 'retry') {
+      assert.deepEqual(acknowledged, [])
+      assert.deepEqual(retired, [])
+      assert.equal(pending[hostA.id], proof)
+      emit('background')
+      emit('active')
+      await Bun.sleep(0)
+    }
+    assert.equal(registrations, 1)
+    assert.deepEqual(removed, [])
+    assert.deepEqual(requests, [])
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    assert.deepEqual(pending, outcome === 'newer proof' ? { [hostA.id]: newer } : {})
+    assert.deepEqual(retired, outcome === 'old' || outcome === 'retry' ? [hostA.id] : [],
+      'cold start after registration failure must retire only the previous duty origin')
+    const args = [hostA.id, moved.url, proof, 'native_fake-a']
+    const expected = outcome === 'legacy bridge' ? [] : [args]
+    if (outcome === 'retry') expected.push(args)
+    assert.deepEqual(attempts, expected)
+  `, 'android', `
+    const outcome = ${JSON.stringify(outcome)}
+    const snapshot = ${JSON.stringify(snapshot)}
+    Date.now = () => snapshot.issuedAt
+    metadata.set('agentmates.hosts', snapshot.registry)
+    ${dutySetup}
+    assert.deepEqual(pending, snapshot.pending)
+    const attempts = []
+    const newer = 'B'.repeat(64)
+    const dutyOrigin = outcome === 'current' ? moved.url : snapshot.origin
+    const binding = outcome === 'paired again' ? 'native_replacement' : 'native_fake-a'
+    let registrations = 0
+    duty.setHost = () => { registrations++; throw Error('registration unavailable') }
+    if (outcome !== 'legacy bridge') duty.reconcileAddress = (id, origin, value, credential) => {
+      attempts.push([id, origin, value, credential])
+      if (outcome === 'retry' && attempts.length === 1) throw Error('duty storage unavailable')
+      if (outcome === 'newer proof') pending[id] = newer
+      if (id === hostA.id && origin !== dutyOrigin && credential === binding && pending[id] === value)
+        retired.push(id)
+    }
+  `)
 })
 
 test('native provider publishes address progress and repair only for the verified computer', () => {
@@ -770,6 +839,31 @@ test('a saved pairing survives failed device selection, restart and retry withou
       ['secret-set', 'agentmates.host.fixture-a'],
     ])
   `, 'android', 'metadata.clear(); secrets.clear()')
+})
+
+test('the Android workspace uses private app storage and reports an unavailable attachment and save failure', () => {
+  runCase(`
+    const page = context.value.drafts.workspace.bind(hostA.id)
+    await page.load()
+    assert.deepEqual(page.snapshot().drafts.project, { composer: 'text' })
+    page.update({ type: 'preference', key: 'agentmates-locale', value: 'en' })
+    page.update({ type: 'draft', origin: 'project', composer: 'edited' })
+    await flush()
+    assert.equal(JSON.parse(saved.get('@ui')).preferences['agentmates-locale'], 'en')
+    assert.deepEqual(alerts.map(alert => alert[0]), ['部分草稿附件已丢失', '无法保存工作区'])
+    assert.equal(JSON.parse(saved.get(hostA.id)).drafts.project.composer, 'text')
+  `, 'android', `
+    const saved = new Map([[hostA.id, JSON.stringify({
+      version: 1, sequence: 1, drafts: { project: { composer: 'text', file: 1 } },
+      sessionDrafts: {}, preferences: {},
+    })]])
+    runtime.workspaceAvailable = true
+    runtime.getWorkspaceItem = async key => saved.get(key) ?? null
+    runtime.setWorkspaceItem = async (key, value) => {
+      if (key === hostA.id) throw new Error('out of space')
+      saved.set(key, value)
+    }
+  `)
 })
 
 test('a lost reply after clearing the phone marker reconciles the actual selection', () => {

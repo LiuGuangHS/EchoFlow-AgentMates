@@ -1,5 +1,6 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
+import { expoNavigation } from '../test/routeParams'
 
 const setup = `
   const root = '/data/user/0/fixture/files/project'
@@ -159,6 +160,27 @@ test('the paired computer keeps its repository name, model and public pairing st
   `)
 })
 
+test.each(['@phone', 'desktop'])('opening a new task preserves literal escapes in the selected project on %s', device => {
+  phoneScreen(setup + expoNavigation + `
+    client.host = { ...host, id: ${JSON.stringify(device)} }
+    dashboard.snapshot.hostId = client.host.id
+    const NewSession = require('./src/app/new').default
+    for (const name of ['中文%2F项目', 'a%20b%23%25+ #', '100%', '普通项目']) {
+      const dir = root + '/' + name
+      dashboard.snapshot = { ...dashboard.snapshot, sessions: [session('1', dir)] }
+      const header = render(find(home.render(), ProjectHeader))
+      press(find(header, 'IconButton', '在 ' + name + ' 新任务'))
+      const target = navigation.pop()
+      assert.equal(target.pathname, '/new')
+      Object.assign(route, routeParams(target))
+      const task = NewSession()
+      assert.equal(task.props.hostId, client.host.id)
+      assert.equal(task.props.initialDir, dir)
+    }
+    home.dispose()
+  `)
+})
+
 const searchSetup = setup + `
   const { HomeSearch } = require('./src/ui/home/HomeSearch')
   const { SearchRow } = require('./src/ui/home/SessionRows')
@@ -172,6 +194,213 @@ const searchSetup = setup + `
   const chips = tree => find(tree, 'ScrollView').props.children.flat().filter(Boolean)
   const chip = (tree, name) => chips(tree).find(item => item.props.label === name)
 `
+
+test('paired waiting and running tasks open on their own host from recent and search and become read-only offline', () => {
+  phoneScreen(searchSetup + `
+    const { OfflineRow } = require('./src/ui/home/LightRows')
+    client.host = { id: 'desk', name: '书房电脑', auth: 'lan' }
+    const chat = { pathname: '/chat/[id]', params: { host: 'desk', id: '1' } }
+    for (const [activity, status, offline] of [
+      [{ activityState: 'waiting', toolName: 'Bash', requestId: 'q' }, /想运行命令/, /在等你批准 · 连上后才能处理/],
+      [{ activityState: 'running', preview: '读取文件' }, /进行中/, /断开时在运行 · 状态未知/],
+    ]) {
+      dashboard.fresh = true
+      dashboard.failure = null
+      dashboard.snapshot = { hostId: 'desk', sessions: [session('1')], activity: [{ id: '1', ...activity }] }
+      const recent = render(find(home.render(), RecentRow))
+      assert.match(label(recent), status)
+      press(find(recent, 'Pressable'))
+      openSearch()
+      const match = render(find(query('任务1'), SearchRow))
+      assert.match(match.props.accessibilityLabel, status)
+      press(match)
+      assert.deepEqual(navigation.splice(0), [chat, chat])
+      find(home.render(), HomeSearch).props.onCancel()
+      dashboard.fresh = false
+      dashboard.failure = 'offline'
+      const snapshot = render(find(home.render(), OfflineRow))
+      assert.match(JSON.stringify(snapshot), offline)
+      assert.equal(find(snapshot, 'Pressable'), undefined)
+    }
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+const connected = searchSetup + `
+  const { FloatingComposer } = require('./src/ui/home/LightRows')
+  const { bindWorkspaceSettings } = require('./src/ui/navigation')
+  const targets = [], drafts = new Map()
+  require('expo-router').router.dismissTo = target => navigation.push(target)
+  const bind = id => bindWorkspaceSettings(id, () => {}, { drafts, open: target => targets.push(target) })
+  const create = () => press(find(home.render(), FloatingComposer))
+`
+
+test('recent, project and search rows and both new-task buttons return to the bound workspace', () => {
+  phoneScreen(connected + `
+    const release = bind(host.id)
+    dashboard.snapshot.sessions = Array.from({ length: 7 }, (_, i) => session(String(i)))
+    press(find(home.render(), RecentRow))
+    press(find(home.render(), ProjectSessionRow))
+    find(home.render(), ProjectHeader).props.onNewTask()
+    create()
+    openSearch()
+    press(render(find(query('任务2'), SearchRow)))
+    assert.deepEqual(targets, [
+      { type: 'session', sessionId: '0', title: '任务0' },
+      { type: 'session', sessionId: '5', title: '任务5' },
+      { type: 'new', workDir: root },
+      { type: 'new' },
+      { type: 'session', sessionId: '2', title: '任务2' },
+    ])
+    assert.deepEqual(navigation, ['/', '/', '/', '/', '/'])
+    release()
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+test('native pending tasks and unsent text or materials stay on their original device and route', () => {
+  phoneScreen(connected + `
+    const { putPendingTask, peekPendingTask, clearPendingTask } = require('./src/core/pendingTask')
+    const { parkComposer, parkedComposer, clearParkedComposer } = require('./src/ui/chat/queue')
+    const release = bind(host.id)
+    const recent = () => press(find(home.render(), RecentRow))
+    const native = { pathname: '/chat/[id]', params: { id: '1', host: host.id } }
+    putPendingTask(host.id, '1', { content: '首次发送', attachments: [] })
+    const pending = peekPendingTask(host.id, '1')
+    recent()
+    assert.deepEqual(navigation.pop(), native)
+    assert.equal(peekPendingTask(host.id, '1'), pending)
+    clearPendingTask(host.id, '1')
+    drafts.set('@phone:1', '继续写')
+    recent()
+    assert.deepEqual(navigation.pop(), native)
+    assert.equal(drafts.get('@phone:1'), '继续写')
+    drafts.delete('@phone:1')
+    parkComposer('@phone:1', { team: true, attachments: [] })
+    recent()
+    assert.deepEqual(navigation.pop(), native)
+    assert.equal(parkedComposer('@phone:1').team, true)
+    clearParkedComposer('@phone:1')
+    drafts.set('@phone:new', '原生新任务')
+    find(home.render(), ProjectHeader).props.onNewTask()
+    assert.deepEqual(navigation.pop(), { pathname: '/new', params: { host: host.id, dir: root } })
+    assert.equal(drafts.get('@phone:new'), '原生新任务')
+    drafts.delete('@phone:new')
+    parkComposer('@phone:new', { team: false, attachments: [{ name: '素材' }] })
+    create()
+    assert.deepEqual(navigation.pop(), { pathname: '/new', params: { host: host.id } })
+    assert.equal(parkedComposer('@phone:new').attachments[0].name, '素材')
+    clearParkedComposer('@phone:new')
+    assert.deepEqual(targets, [])
+    drafts.set('desk:new', '另一台设备')
+    putPendingTask('desk', '1', { content: '另一台设备', attachments: [] })
+    recent()
+    create()
+    assert.deepEqual(targets, [{ type: 'session', sessionId: '1', title: '任务1' }, { type: 'new' }])
+    assert.deepEqual(navigation, ['/', '/'])
+    release()
+    home.dispose()
+  `)
+})
+
+test('a bound paired workspace defers only to the matching project draft or parked materials', () => {
+  phoneScreen(connected + `
+    const { parkComposer, clearParkedComposer } = require('./src/ui/chat/queue')
+    const release = bind('desk')
+    client.host = { ...host, id: 'desk' }
+    dashboard.snapshot.hostId = 'desk'
+    const dir = 'D:/Work/Notes'
+    const key = 'desk:new:d:/work/notes'
+    const start = path => {
+      dashboard.snapshot = { ...dashboard.snapshot, sessions: [session('1', path)] }
+      find(home.render(), ProjectHeader).props.onNewTask()
+    }
+    const native = { pathname: '/new', params: { host: 'desk', dir } }
+    drafts.set(key, '继续编辑')
+    start(dir)
+    assert.deepEqual(navigation.pop(), native)
+    assert.equal(drafts.get(key), '继续编辑')
+    drafts.delete(key)
+    parkComposer(key, { team: false, attachments: [{ name: '资料' }] })
+    start(dir)
+    assert.deepEqual(navigation.pop(), native)
+    start('D:/Other')
+    assert.deepEqual(targets, [{ type: 'new', workDir: 'D:/Other' }])
+    assert.deepEqual(navigation, ['/'])
+    clearParkedComposer(key)
+    release()
+    home.dispose()
+  `)
+})
+
+test('the empty phone panel uses the workspace for new tasks and keeps native first submissions mounted', () => {
+  phoneScreen(connected + `
+    dashboard.snapshot.sessions = []
+    const release = bind(host.id)
+    assert.equal(find(home.render(), 'NewTask'), undefined)
+    create()
+    assert.deepEqual(targets, [{ type: 'new' }])
+    assert.deepEqual(navigation, ['/'])
+    release()
+    home.dispose()
+    const fallback = screen(require('./src/ui/home/Dashboard').Dashboard)
+    find(fallback.render(), 'NewTask').props.onPosting(true)
+    const ready = bind(host.id)
+    dashboard.snapshot = { ...dashboard.snapshot, sessions: [session('1')] }
+    assert.ok(find(fallback.render(), 'NewTask'))
+    ready()
+    fallback.dispose()
+  `)
+})
+
+test('the empty phone panel keeps its native draft editor after it claims parked materials', () => {
+  phoneScreen(connected + `
+    const { parkComposer, clearParkedComposer } = require('./src/ui/chat/queue')
+    const release = bind(host.id)
+    dashboard.snapshot.sessions = []
+    parkComposer('@phone:new', { team: false, attachments: [{ name: '素材' }] })
+    assert.ok(find(home.render(), 'NewTask'))
+    clearParkedComposer('@phone:new')
+    dashboard.snapshot = { ...dashboard.snapshot, checkedAt: Date.now() }
+    assert.ok(find(home.render(), 'NewTask'))
+    assert.deepEqual(targets, [])
+    release()
+    home.dispose()
+  `)
+})
+
+test('legacy session ids unsupported by the workspace keep the original native route', () => {
+  phoneScreen(connected + `
+    const release = bind(host.id)
+    const id = 'legacy.session.1'
+    dashboard.snapshot.sessions = [session(id)]
+    press(find(home.render(), RecentRow))
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id, host: host.id } }])
+    assert.deepEqual(targets, [])
+    release()
+    home.dispose()
+  `)
+})
+
+test('the paired panel dismisses to home only after a successful phone switch', () => {
+  phoneScreen(setup + `
+    client.host = { id: 'desktop', name: '书房电脑', auth: 'remote' }
+    dashboard.snapshot.hostId = client.host.id
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    let finish
+    app.startPhone = () => new Promise(resolve => { finish = resolve })
+    for (const result of [false, true]) {
+      const pending = press(find(home.render(), 'Button', '返回本机'))
+      assert.deepEqual(navigation, [])
+      finish(result)
+      await pending
+      assert.deepEqual(navigation, result ? ['/'] : [])
+    }
+    home.dispose()
+  `)
+})
 
 test('recent tasks, project filters and search results use the phone project name and hide the private path', () => {
   phoneScreen(searchSetup + `
@@ -194,6 +423,23 @@ test('recent tasks, project filters and search results use the phone project nam
     query('')
     press(render(chip(results(), '默认项目')))
     assert.equal(find(results(), 'Text').props.children.join(''), '在 默认项目 中找到 1 个任务')
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+test('switching between one project and all projects resets the search result page', () => {
+  phoneScreen(searchSetup + `
+    const { MoreRow } = require('./src/ui/home/SessionRows')
+    dashboard.snapshot.sessions = Array.from({ length: 32 }, (_, i) => session(String(i)))
+    dashboard.snapshot.sessions.push(session('other', root + '/笔记'))
+    openSearch()
+    for (const [name, remaining] of [['默认项目', 2], ['全部项目', 3]]) {
+      press(find(results(), MoreRow))
+      assert.equal(find(results(), MoreRow), undefined)
+      press(render(chip(results(), name)))
+      assert.equal(find(results(), MoreRow).props.count, remaining)
+    }
     search.dispose()
     home.dispose()
   `)

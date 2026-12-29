@@ -1,6 +1,23 @@
 import { describe, expect, test } from 'bun:test'
 import { parseCronExpression } from './cron.js'
-import { buildCron, dateTimeInZone, isValidCron, parseCron, phoneTaskBinding, zonedDateTimeToIso } from './taskSchedule.js'
+import { buildCron, dateTimeInZone, isValidCron, parseCron, phoneTaskBinding, taskIsActive, upcomingTaskRun, zonedDateTimeToIso } from './taskSchedule.js'
+
+test('desktop and mobile only project future, eligible occurrences from the same snapshot', () => {
+  const schedule = { kind: 'once' as const, runAt: '2030-12-31T10:00:00Z', timeZone: 'UTC' }
+  const at = Date.parse(schedule.runAt)
+  expect(taskIsActive({})).toBe(true)
+  expect(upcomingTaskRun({ schedule }, at - 1)).toBe(at)
+  expect(upcomingTaskRun({ schedule }, at)).toBeNull()
+  expect(upcomingTaskRun({ schedule, revision: 1 }, at - 1)).toBeNull()
+  expect(upcomingTaskRun({ schedule, lastFiredAt: schedule.runAt }, at - 1)).toBeNull()
+  expect(upcomingTaskRun({ schedule, scheduleState: 'active' }, at - 1)).toBeNull()
+  expect(upcomingTaskRun({ schedule, revision: 1, nextRunAt: at }, at - 1)).toBe(at)
+  expect(upcomingTaskRun({ nextRunAt: Infinity }, at)).toBeNull()
+  for (const state of [{ enabled: false }, { scheduleState: 'paused' }, { scheduleState: 'completed' }] as const) {
+    expect(taskIsActive(state)).toBe(false)
+    expect(upcomingTaskRun({ ...state, schedule, nextRunAt: at }, at - 1)).toBeNull()
+  }
+})
 
 describe('schedule editor contract', () => {
   test('phone tasks inherit the target chat or bind an explicit model in a private project', () => {

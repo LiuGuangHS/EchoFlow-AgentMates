@@ -38,6 +38,7 @@ type WorkspaceApiRequest = Extract<WorkspaceRequest, { type: 'request' }>
 
 const sessionIdPattern = /^[\w-]{1,64}$/
 const permissionCardPath = '/api/computer-use/open-permission-card'
+const browserSettingsPath = '/api/browser-use'
 const transcribePath = '/api/voice/transcribe'
 const voiceLanguages: VoiceLanguage[] = ['auto', 'zh', 'en', 'ja', 'ko', 'yue']
 
@@ -57,14 +58,38 @@ function uploadVoice(client: ApiClient, body: unknown, signal: AbortSignal) {
   return transcribeVoice(client, wav, { providerId, language, signal })
 }
 
+function isBrowserSwitch(value: unknown): value is { enabled: boolean; revision: number } {
+  if (!value || typeof value !== 'object') return false
+  const { enabled, revision } = value as Record<string, unknown>
+  return typeof enabled === 'boolean' && typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0
+}
+
+function browserSwitchUpdate(body: unknown) {
+  if (!isBrowserSwitch(body)) return false
+  const confirmed = 'confirmed' in body ? body.confirmed : undefined
+  return (body.enabled ? confirmed === true : confirmed === undefined || confirmed === false) &&
+    Object.keys(body).every(key => key === 'enabled' || key === 'revision' || key === 'confirmed')
+}
+
+function projectBrowserSwitch(value: unknown) {
+  if (!isBrowserSwitch(value) || !('driver' in value) || (value.driver !== 'builtin' && value.driver !== 'system')) return
+  const { enabled, driver, revision } = value
+  return { enabled, driver, revision }
+}
+
 // Only the packaged renderer owns this channel. It supplies relative paths,
 // never a host, a credential, redirect behavior, or a socket URL.
-function allowedPath(client: ApiClient, paired: boolean, { method, path, body }: WorkspaceApiRequest) {
+function allowedPath(client: ApiClient, paired: boolean, { method, path, body, image }: WorkspaceApiRequest) {
   if (typeof path !== 'string' || !path.startsWith('/api/') || /[\\#\s\0]/.test(path)) return false
   const url = new URL(path, client.host.url)
   if (url.pathname !== path.split('?')[0] || url.origin !== client.host.url) return false
   if (['token', 'localToken', 'h5Token', 'serverUrl'].some(key => url.searchParams.has(key))) return false
-  if (isPhoneWorkspaceRoute(method, url.pathname)) return true
+  // Only public pairing checks a per-device browser grant and pins the driver on the computer.
+  if (url.pathname === browserSettingsPath) {
+    if (!paired || client.host.auth !== 'remote' || path !== browserSettingsPath || image) return false
+    return method === 'GET' ? body === undefined : method === 'PUT' && browserSwitchUpdate(body)
+  }
+  if (isPhoneWorkspaceRoute(method, url.pathname, client.host.id === phoneId)) return true
   if (!paired) return false
   if (path === '/api/computer-use/authorized-apps' && method === 'PUT') return remoteComputerUseConsentPatch(body)
   if (method === 'POST') {
@@ -93,14 +118,15 @@ function allowedPath(client: ApiClient, paired: boolean, { method, path, body }:
 
 export function createWorkspaceBridge(host: WorkspaceHost) {
   const { client, credential, drafts, socketFactory } = host
-  // Only the renderer knows the desktop editor format. Keep it in the same
-  // per-device memory cache that is cleared when a pairing is removed.
+  const state = drafts.workspace.bind(client.host.id)
+  // Retain the single-draft messages used by the original packaged renderer.
   const draftKey = client.host.id + ':workspace:new'
   const filesKey = draftKey + ':files'
   const paired = client.host.id !== phoneId && !client.host.page && !!credential
   const pending = new Map<number, AbortController>()
   const sockets = new Map<number, { socket: SocketLike; closing: boolean }>()
   let active = true
+  let started = false
   let connected = false
   let lastId = 0
 
@@ -170,6 +196,7 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
         // The native permission dialog waits for the user on the computer.
         const timeoutMs = path === permissionCardPath ? 600_000 : undefined
         value = await client.request(path, { method, body, signal, timeoutMs })
+        if (path === browserSettingsPath) value = projectBrowserSwitch(value)
       }
       if (signal.aborted) return
       if (value === undefined) host.post({ type: 'response', id, status: 204 })
@@ -182,6 +209,10 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
       }
       // The native decoder can reject invalid JSON or an invalid image on a 2xx response.
       const status = error.status > 0 && error.status < 400 ? 502 : error.status
+      if (path === browserSettingsPath) {
+        host.post({ type: 'response', id, status })
+        return
+      }
       const message = credential ? error.message.replaceAll(credential, '[REDACTED]') : error.message
       const code = credential && error.code?.includes(credential) ? undefined : error.code
       const body = { message, code, error: code }
@@ -191,8 +222,23 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
     }
   }
 
+  function welcome() {
+    if (!active || !state.current()) return
+    connected = true
+    host.post({
+      type: 'welcome',
+      name: client.host.name,
+      composer: drafts.get(draftKey),
+      attachments: drafts.get(filesKey),
+      projectRoot: client.host.id === phoneId ? host.projectRoot : undefined,
+      ...(client.host.auth === 'remote' && { remote: true }),
+      ...(paired && { voice: true }),
+      ...state.snapshot(),
+    })
+  }
+
   function receive(data: string) {
-    if (!active) return
+    if (!active || !state.current()) return
     let message: WorkspaceRequest
     try {
       message = JSON.parse(data)
@@ -201,16 +247,12 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
     }
     if (!message || typeof message !== 'object') return
     if (message.type === 'hello') {
-      if (connected) return
-      connected = true
-      host.post({
-        type: 'welcome',
-        name: client.host.name,
-        composer: drafts.get(draftKey),
-        attachments: drafts.get(filesKey),
-        projectRoot: client.host.id === phoneId ? host.projectRoot : undefined,
-        ...(client.host.auth === 'remote' && { remote: true }),
-        ...(paired && { voice: true }),
+      if (started) return
+      started = true
+      const loaded = state.load()
+      if (!loaded) welcome()
+      else void loaded.then(welcome).catch(() => {
+        if (active && state.current()) host.startup(false)
       })
       return
     }
@@ -221,7 +263,15 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
       lastId = message.id
     }
     switch (message.type) {
+      case 'preference':
+      case 'sessionDraft':
+        state.update(message)
+        break
       case 'draft':
+        if (message.origin !== undefined) {
+          state.update(message)
+          break
+        }
         if (message.composer === null) {
           drafts.delete(draftKey)
           drafts.delete(filesKey)

@@ -19,6 +19,7 @@ import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../lib/sessionListPagination'
 
 const PROJECT_HISTORY_PAGE_SIZE = 50
@@ -418,6 +419,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     else await sessionsApi.delete(id)
     owner.throwIfAborted()
     releaseWorkspaceSession(id)
+    getPhoneWorkspace()?.saveSessionDraft(id)
     useTabStore.getState().markSessionsDeleted([id])
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)
@@ -447,6 +449,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
     for (const id of result.successes) {
       releaseWorkspaceSession(id)
+      getPhoneWorkspace()?.saveSessionDraft(id)
       pendingCreatedSessionIds.delete(id)
       pendingSessionTitles.delete(id)
       pendingSessionWorkDirs.delete(id)

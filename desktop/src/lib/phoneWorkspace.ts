@@ -1,11 +1,36 @@
-import type { PhoneMethod, PhonePage, WorkspaceEvent, WorkspaceRequest } from '../../../src/shared/phoneWorkspace'
+import {
+  phonePreferenceScope,
+  type PhoneDraft, type PhoneMethod, type PhonePage, type PhonePreferences,
+  type PhoneWorkspaceTarget, type WorkspaceEvent, type WorkspaceRequest,
+} from '../../../src/shared/phoneWorkspace'
+import { normalizePathKey } from '../../../src/shared/projectPath'
+import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from './legacyPreferenceMigration'
 import type { ComposerDraftState } from '../stores/chatStore'
 import type { SettingsTab } from '../stores/uiStore'
 
 type NativePort = { postMessage(data: string): void }
 type Request = Extract<WorkspaceRequest, { type: 'request' }>
 type HostResponse = Extract<WorkspaceEvent, { type: 'response' }>
-type NewDraft = ComposerDraftState & { workDir: string; team: boolean }
+type SessionDraft = ComposerDraftState & { pendingFirstSend?: true | string }
+type NewDraft = ComposerDraftState & { workDir: string; team: boolean; origin?: string }
+
+function readDraft(draft: PhoneDraft): NewDraft {
+  const composer = JSON.parse(draft.composer)
+  const attachments = draft.attachments === undefined ? [] : JSON.parse(draft.attachments)
+  if (typeof composer?.input !== 'string' || !Array.isArray(attachments) ||
+      (composer.origin !== undefined && typeof composer.origin !== 'string') ||
+      (composer.workDir !== undefined && typeof composer.workDir !== 'string')) {
+    throw new Error('Invalid draft contents')
+  }
+  return { ...composer, attachments }
+}
+
+function validTarget(target: PhoneWorkspaceTarget) {
+  if (target?.type === 'scheduled') return true
+  if (target?.type === 'new') return target.workDir === undefined || typeof target.workDir === 'string'
+  return target?.type === 'session' && typeof target.sessionId === 'string' &&
+    /^[\w-]{1,64}$/.test(target.sessionId) && (target.title === undefined || typeof target.title === 'string')
+}
 export type SessionSocket = {
   readonly readyState: number
   send(data: string): void
@@ -26,10 +51,28 @@ export function getPhoneWorkspace() {
   return workspace
 }
 
+/** Observe the network from Run through the first socket open, including session creation. */
+export function watchPhoneFirstSend() {
+  const controller = new AbortController()
+  const { signal } = controller
+  const cancel = () => controller.abort()
+  window.addEventListener('offline', cancel, { signal })
+  window.addEventListener('online', cancel, { signal })
+  window.addEventListener('pagehide', cancel, { signal })
+  const connection = (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection
+  const type = connection?.type
+  // A bandwidth estimate alone also fires change.
+  connection?.addEventListener('change', () => {
+    if (connection.type !== type) cancel()
+  }, { signal })
+  return controller
+}
+
 /** The settings rail, search results and slash commands share the same host capabilities. */
 export function canOpenPhoneSettingsTab(tab: SettingsTab, host: Pick<PhoneWorkspace, 'projectRoot'>): boolean {
-  return tab === 'general' || tab === 'providers' ||
-    (!host.projectRoot && (tab === 'activity' || tab === 'computerUse'))
+  if (tab === 'memory') return !!host.projectRoot
+  if (tab === 'computerUse' || tab === 'voice') return !host.projectRoot
+  return ['general', 'providers', 'runtime', 'agents', 'skills', 'plugins', 'activity'].includes(tab)
 }
 
 // A missing or retired native port must never select the browser network stack.
@@ -55,11 +98,19 @@ export class PhoneWorkspace {
   voice = false
   projectRoot?: string
   newDraft?: NewDraft
+  // A failed first turn is edited in its session until this view is replaced.
+  // The next view restores only the device's draft, never a pending send.
+  draftSessionId?: string
   connected = false
   private handshake?: Promise<void>
   private disposed = false
   private sequence = 0
   private menuHandler?: (target: string) => void
+  private targetHandler?: (target: PhoneWorkspaceTarget) => void
+  private projectDrafts = new Map<string, NewDraft>()
+  private legacyDraftKey?: string
+  private sessionDrafts = new Map<string, SessionDraft>()
+  private preferences: PhonePreferences = {}
   private readonly pending = new Map<number, (event: HostResponse) => void>()
   private readonly sockets = new Map<number, PhoneSocket>()
 
@@ -101,20 +152,28 @@ export class PhoneWorkspace {
           if (this.connected || typeof event.name !== 'string') return
           if (event.projectRoot !== undefined && typeof event.projectRoot !== 'string') return
           if (event.remote !== undefined && typeof event.remote !== 'boolean') return
-          // Publish the host only after both parts of a restored draft are usable.
-          if (event.composer !== undefined) {
-            try {
-              const composer = JSON.parse(event.composer)
-              const attachments = event.attachments === undefined ? [] : JSON.parse(event.attachments)
-              if (typeof composer?.input !== 'string' || !Array.isArray(attachments)) {
-                throw new Error('Invalid draft contents')
-              }
-              this.newDraft = { ...composer, attachments }
-            } catch {
-              cleanup()
-              reject(new Error('Invalid Android workspace draft'))
-              return
+          // Decode the entire snapshot before publishing any of it, including older single drafts.
+          try {
+            const drafts = new Map(Object.entries(event.drafts ?? {}).map(([key, draft]) => [key, readDraft(draft)]))
+            const sessions = new Map(Object.entries(event.sessionDrafts ?? {}).map(([id, draft]) => [id, readDraft(draft)]))
+            const legacy = event.composer === undefined ? undefined :
+              readDraft({ composer: event.composer, attachments: event.attachments })
+            // The host stores an older single draft and its files separately.
+            // A keyed snapshot for the same project takes precedence.
+            const legacyKey = legacy && normalizePathKey(legacy.origin ?? legacy.workDir ?? '')
+            if (legacy && legacyKey !== undefined && !drafts.has(legacyKey)) {
+              drafts.set(legacyKey, legacy)
+              this.legacyDraftKey = legacyKey
             }
+            this.projectDrafts = drafts
+            this.sessionDrafts = sessions
+            this.preferences = event.preferences ?? {}
+            const active = event.activeDraft ?? this.legacyDraftKey
+            this.newDraft = active === undefined ? undefined : drafts.get(active)
+          } catch {
+            cleanup()
+            reject(new Error('Invalid Android workspace draft'))
+            return
           }
           clearTimeout(timeout)
           this.name = event.name
@@ -133,6 +192,10 @@ export class PhoneWorkspace {
         if (event.type === 'settings') {
           if (event.tab === 'providers') this.menuHandler?.('providers')
           if (event.tab === 'general') this.menuHandler?.('settings')
+          return
+        }
+        if (event.type === 'target') {
+          if (validTarget(event.target)) this.targetHandler?.(event.target)
           return
         }
         const { id } = event
@@ -177,18 +240,141 @@ export class PhoneWorkspace {
     }
   }
 
-  saveNewDraft(draft?: NewDraft) {
-    const previous = this.newDraft
+  onNativeTarget(handler: (target: PhoneWorkspaceTarget) => void) {
+    this.targetHandler = handler
+    return () => {
+      if (this.targetHandler === handler) this.targetHandler = undefined
+    }
+  }
+
+  /** Preserve desktop codecs and migrations on the document's private, in-memory Storage. */
+  preferenceStorage(memory: Storage): Storage {
+    for (const [key, value] of Object.entries(this.preferences)) {
+      if (phonePreferenceScope(key) && typeof value === 'string') memory.setItem(key, value)
+    }
+    if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(memory))) return memory
+    const update = (key: string, value: string | null) => {
+      if (memory.getItem(key) === value) return
+      if (value === null) memory.removeItem(key)
+      else memory.setItem(key, value)
+      if (phonePreferenceScope(key)) this.post({ type: 'preference', key, value })
+    }
+    return {
+      get length() { return memory.length },
+      key: index => memory.key(index),
+      getItem: key => memory.getItem(key),
+      setItem: (key, value) => update(String(key), String(value)),
+      removeItem: key => update(String(key), null),
+      clear() {
+        const keys = Array.from({ length: memory.length }, (_, index) => memory.key(index))
+        for (const key of keys) if (key !== null) update(key, null)
+      },
+    }
+  }
+
+  getSessionDraft(sessionId: string) {
+    const draft = this.sessionDrafts.get(sessionId)
+    return draft?.pendingFirstSend === undefined ? draft : undefined
+  }
+
+  // Keep the submitted snapshot on its new session until the transcript confirms it.
+  // An edit made during creation keeps its own project entry.
+  transferFirstDraft(
+    sessionId: string, draft: NewDraft, origin?: string, content = draft.input, send?: () => boolean | void,
+  ) {
+    if (this.disposed || !/^[\w-]{1,64}$/.test(sessionId)) return false
+    const { team, workDir: _workDir, origin: _origin, ...editor } = draft
+    const key = origin === undefined ? undefined : normalizePathKey(origin)
+    const fromProject = key !== undefined && this.projectDrafts.get(key) === draft ? key : undefined
+    // A legacy draft's files live in the unkeyed slot, outside the project map.
+    const legacy = fromProject !== undefined && fromProject === this.legacyDraftKey
+    // Store the serialized prompt only when it differs (mentions, teams, agent commands).
+    const pendingFirstSend = content === draft.input.trim() ? true : content
+    const sessionDraft = { ...editor, agentTeam: team }
+    this.saveSessionDraft(sessionId, { ...sessionDraft, pendingFirstSend }, legacy ? undefined : fromProject)
+    // The native manifest already moved keyed files. Keep the legacy slot until acceptance.
+    if (fromProject !== undefined && !legacy) this.projectDrafts.delete(fromProject)
+    let restoreProject = false
+    try {
+      if (send?.() !== false) return true
+      if (fromProject !== undefined && this.newDraft === draft) {
+        // Restore the project and its files before discarding the refused handoff.
+        restoreProject = true
+        this.saveNewDraft(draft, fromProject, sessionId)
+        this.saveSessionDraft(sessionId)
+      } else {
+        // A detached attempt must leave the current project editor alone.
+        this.saveSessionDraft(sessionId, sessionDraft)
+      }
+      return false
+    } finally {
+      // A socket write can throw after dispatch. Only a definite refusal restores the project.
+      if (!restoreProject && fromProject !== undefined) {
+        if (legacy && this.projectDrafts.get(fromProject) === draft) {
+          this.saveNewDraft(undefined, fromProject)
+        } else if (this.newDraft === draft) {
+          this.newDraft = undefined
+          this.draftSessionId = undefined
+        }
+      }
+    }
+  }
+
+  getPendingFirstDraft(sessionId: string) {
+    const draft = this.sessionDrafts.get(sessionId)
+    return draft?.pendingFirstSend === undefined ? undefined : draft
+  }
+
+  saveSessionDraft(sessionId: string, draft?: SessionDraft, fromProject?: string) {
+    if (!/^[\w-]{1,64}$/.test(sessionId)) return
+    const previous = this.sessionDrafts.get(sessionId)
     if (draft === previous) return
-    this.newDraft = draft
     if (!draft) {
-      this.post({ type: 'draft', composer: null })
+      this.sessionDrafts.delete(sessionId)
+      this.post({ type: 'sessionDraft', sessionId, composer: null })
       return
     }
+    const next = { ...previous, pendingFirstSend: undefined, ...draft }
+    this.sessionDrafts.set(sessionId, next)
+    const { attachments, ...composer } = next
+    this.post({
+      type: 'sessionDraft', sessionId, composer: JSON.stringify(composer), fromProject,
+      attachments: fromProject !== undefined || previous?.attachments === attachments ? undefined : JSON.stringify(attachments),
+    })
+  }
+
+  getProjectDraft(workDir: string) {
+    return this.projectDrafts.get(normalizePathKey(workDir))
+  }
+
+  saveNewDraft(draft?: NewDraft, origin?: string, sessionId?: string) {
+    const key = normalizePathKey(origin ?? draft?.origin ?? this.newDraft?.origin ??
+      this.newDraft?.workDir ?? draft?.workDir ?? '')
+    const previous = this.projectDrafts.get(key)
+    if (draft === previous && (!draft || draft === this.newDraft)) {
+      if (draft && sessionId) this.draftSessionId = sessionId
+      return
+    }
+    // Continue editing an old draft in the same native slot until it is
+    // consumed. Its attachment bytes are only present in that slot.
+    const project = origin === undefined || key === this.legacyDraftKey ? undefined : key
+    if (!draft) {
+      this.projectDrafts.delete(key)
+      if (key === this.legacyDraftKey) this.legacyDraftKey = undefined
+      if (this.newDraft === previous) {
+        this.newDraft = undefined
+        this.draftSessionId = undefined
+      }
+      this.post({ type: 'draft', origin: project, composer: null })
+      return
+    }
+    this.projectDrafts.set(key, draft)
+    this.newDraft = draft
+    this.draftSessionId = sessionId
     // Only transfer file data when the attachment list changes, never on every keystroke.
     const { attachments, ...composer } = draft
     this.post({
-      type: 'draft', composer: JSON.stringify(composer),
+      type: 'draft', origin: project, composer: JSON.stringify(composer),
       attachments: previous?.attachments === attachments ? undefined : JSON.stringify(attachments),
     })
   }
