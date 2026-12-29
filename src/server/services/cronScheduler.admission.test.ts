@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test'
-import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
+import * as nativeFs from 'node:fs'
+import { mkdtemp, mkdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import { basename, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { setProjectDirectoryWorkerFactoryForTests } from '../../services/mcp/projectDirectoryIo.js'
 import * as launcher from '../../utils/desktopBundledCli.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
+import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { handleScheduledTasksApi } from '../api/scheduled-tasks.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
@@ -14,6 +16,7 @@ import { CronScheduler, cronScheduler, type TaskRun } from './cronScheduler.js'
 import { readScheduledTaskReceipts } from './scheduledTaskReceipts.js'
 import { resetScheduledRunReadModelForTests } from './localIndex/scheduledRunReadModel.js'
 import { configureScheduledTaskHost } from './scheduledTaskHost.js'
+import { configureSessionCollaborationHost, getSessionCollaborationService } from './sessionCollaborationHost.js'
 import { sessionService } from './sessionService.js'
 import * as handler from '../ws/handler.js'
 import * as catalog from './sessionModelCatalog.js'
@@ -208,6 +211,117 @@ function taskRequest(taskId: string, method: 'POST' | 'PUT' | 'DELETE', body?: u
 function runNow(taskId: string) {
   return taskRequest(taskId, 'POST')
 }
+
+async function pendingStandaloneActivation() {
+  const marker = join(root, '.installing')
+  await Bun.write(marker, '')
+  process.env.ECHOFLOW_STANDALONE_INSTALL_MARKER = marker
+  return marker
+}
+
+test('standalone activation defers the first scan and manual admission, then consumes a due one-shot once', async () => {
+  const marker = await pendingStandaloneActivation()
+  const cron = new CronService()
+  const task = await cron.createTask({ cron: '* * * * *', prompt: 'fixture', folderPath: root, recurring: false })
+  const log = join(process.env.CLAUDE_CONFIG_DIR!, 'scheduled_tasks_log.json')
+  const stale = { id: 'stale', taskId: 'old', startedAt: '2000-01-01T00:00:00Z', status: 'running' }
+  const original = JSON.stringify({ runs: [stale] })
+  await Bun.write(log, original)
+  const cli = stubCli(cronScheduler)
+  cli.completion.resolve(0)
+  const scans = spyOn(CronService.prototype, 'listTasks')
+  restores.push(() => scans.mockRestore())
+  try {
+    cronScheduler.start()
+    cronScheduler.start()
+    await cronScheduler.tick()
+    expect(scans).not.toHaveBeenCalled()
+    await migrationMaintenance.drain()
+    expect(await Bun.file(log).text()).toBe(original)
+    const response = await runNow(task.id)
+    expect(response.status).toBe(503)
+    expect(await response.json()).toMatchObject({ error: 'SCHEDULED_TASK_UNAVAILABLE' })
+    expect(cli.launched).toEqual([])
+    expect(await cron.getTask(task.id)).toEqual(task)
+    expect(await cronScheduler.getTaskRuns(task.id)).toEqual([])
+
+    await unlink(marker)
+    await until(() => cli.launched.length === 1)
+    await migrationMaintenance.drain()
+    expect(await cronScheduler.getRunDetail('stale')).toMatchObject({ status: 'failed' })
+    expect(await cron.getTask(task.id)).toMatchObject({ enabled: false })
+    expect(await cronScheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'completed' }])
+
+    cronScheduler.stop()
+    cronScheduler.start()
+    await cronScheduler.tick(new Date(Date.now() + 60_000))
+    await migrationMaintenance.drain()
+    expect(cli.launched).toEqual([root])
+  } finally {
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+function observeActivation() {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const scans = spyOn(cron, 'listTasks')
+  const nativeWatch = nativeFs.watch
+  const watch = spyOn(nativeFs, 'watch')
+  restores.push(() => scans.mockRestore(), () => watch.mockRestore(), () => scheduler.stop())
+  return { scheduler, scans, nativeWatch, watch }
+}
+
+test.each(['stop', 'stopAndWait'] as const)('standalone activation releases the watcher on %s and ignores late changes', async stop => {
+  const marker = await pendingStandaloneActivation()
+  const { scheduler, scans, nativeWatch, watch } = observeActivation()
+  const watcher = nativeWatch(root)
+  const close = spyOn(watcher, 'close')
+  restores.push(() => close.mockRestore())
+  watch.mockReturnValueOnce(watcher)
+  scheduler.start()
+  scheduler.start()
+  watcher.emit('change', 'rename', 'unrelated')
+  expect(watch).toHaveBeenCalledTimes(1)
+  await scheduler[stop]()
+  expect(close).toHaveBeenCalledTimes(1)
+  await scheduler.tick()
+  await unlink(marker)
+  watcher.emit('change', 'rename', '.installing')
+  expect(scans).not.toHaveBeenCalled()
+})
+
+test('standalone activation rechecks a marker removed during watcher registration', async () => {
+  const marker = await pendingStandaloneActivation()
+  const { scheduler, scans, nativeWatch, watch } = observeActivation()
+  watch.mockImplementationOnce(() => {
+    nativeFs.unlinkSync(marker)
+    return nativeWatch(root)
+  })
+  scheduler.start()
+  expect(scans).toHaveBeenCalledTimes(1)
+  await scans.mock.results[0]?.value
+})
+
+test.each(['register', 'change'])('standalone activation survives a watcher error on %s without opening the gate early', async phase => {
+  const marker = await pendingStandaloneActivation()
+  const { scheduler, scans, nativeWatch, watch } = observeActivation()
+  if (phase === 'register') {
+    watch.mockImplementationOnce(() => { throw new Error('fixture unavailable watch') })
+    scheduler.start()
+  } else {
+    const watcher = nativeWatch(root)
+    watch.mockReturnValueOnce(watcher)
+    scheduler.start()
+    watcher.emit('error', new Error('fixture lost watch'))
+  }
+  await scheduler.tick()
+  expect(scans).not.toHaveBeenCalled()
+  await unlink(marker)
+  await until(() => scans.mock.calls.length === 1)
+  await scans.mock.results[0]?.value
+})
 
 test('phone checks the local session before admission and a manual one-shot stays complete after restart', async () => {
   const cron = new CronService()
@@ -559,6 +673,47 @@ async function sessionOneShot(cron: CronService) {
   restores.push(() => notify.mockRestore())
   return { task, deliveries, notify, due: new Date('2099-01-01T12:00:01Z') }
 }
+
+test('a fourth worker waits for capacity before claiming a scheduled one-shot', async () => {
+  const directory = join(getEchoFlowInternalDir(), 'session-collaboration')
+  await mkdir(directory, { recursive: true })
+  const workers = ['one', 'two', 'three', 'fixture-target']
+  const members = Object.fromEntries(workers.map(sessionId => [sessionId, {
+    sessionId, rootSessionId: 'lead', parentSessionId: 'lead', state: 'idle', stopped: false,
+  }]))
+  await writeFile(join(directory, 'state.json'), JSON.stringify({ version: 1, revision: 1, members, messages: [] }))
+  restores.push(configureSessionCollaborationHost('127.0.0.1', 1))
+  const collaboration = await getSessionCollaborationService()
+  for (const id of workers.slice(0, 3)) await collaboration.onSessionState(id, 'running')
+  await collaboration.onSessionState('three', 'blocked')
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  try {
+    await scheduler.tick(due)
+    await until(() => !scheduler.hasActiveWork() || deliveries.length > 0)
+    expect(deliveries).toHaveLength(0)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await scheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect(await cron.getTask(task.id)).toEqual(task)
+    expect(notify).not.toHaveBeenCalled()
+    expect((await runNow(task.id)).status).toBe(409)
+    await collaboration.onSessionState('one', 'idle')
+    await scheduler.tick(due)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'completed' }])
+    await scheduler.tick(due)
+    await migrationMaintenance.drain()
+    expect(deliveries).toHaveLength(1)
+  } finally {
+    scheduler.stop()
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
 
 async function recoverTwice(scheduler: CronScheduler) {
   const recovery = scheduler as unknown as { recoverSessionTaskReceipts(): Promise<void> }
