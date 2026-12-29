@@ -63,7 +63,7 @@ const PING_INTERVAL_MS = 30_000
  * protobufjs would be the general answer; for a single-field bytes message
  * the hand encoding is 10 lines and avoids a runtime dep in the hot path.
  */
-export function encodeChunk(data: Uint8Array): Uint8Array {
+export function encodeChunk(data: Uint8Array): Uint8Array<ArrayBuffer> {
   const len = data.length
   // varint encoding of length — most chunks fit in 1–3 length bytes
   const varint: number[] = []
@@ -88,18 +88,18 @@ export function decodeChunk(buf: Uint8Array): Uint8Array | null {
   if (buf.length === 0) return new Uint8Array(0)
   if (buf[0] !== 0x0a) return null
   let len = 0
-  let shift = 0
-  let i = 1
-  while (i < buf.length) {
+  for (let i = 1; i < buf.length && i <= 5; i++) {
     const b = buf[i]!
-    len |= (b & 0x7f) << shift
-    i++
-    if ((b & 0x80) === 0) break
-    shift += 7
-    if (shift > 28) return null
+    // A protobuf length is an unsigned 32-bit varint. Bit shifts would
+    // silently wrap an overflowing fifth byte or produce a negative length.
+    if (i === 5 && b > 0x0f) return null
+    len += (b & 0x7f) * 2 ** (7 * (i - 1))
+    if ((b & 0x80) === 0) {
+      const start = i + 1
+      return start + len <= buf.length ? buf.subarray(start, start + len) : null
+    }
   }
-  if (i + len > buf.length) return null
-  return buf.subarray(i, i + len)
+  return null
 }
 
 export type UpstreamProxyRelay = {
@@ -262,9 +262,10 @@ export async function startNodeRelay(
       },
       end: () => sock.end(),
     }
-    sock.on('data', data =>
-      handleData(adapter, st, data, wsUrl, authHeader, wsAuthHeader),
-    )
+    sock.on('data', data => {
+      const bytes = typeof data === 'string' ? Buffer.from(data) : data
+      handleData(adapter, st, bytes, wsUrl, authHeader, wsAuthHeader)
+    })
     sock.on('close', () => cleanupConn(states.get(sock)))
     sock.on('error', err => {
       logForDebugging(`[upstreamproxy] client socket error: ${err.message}`)

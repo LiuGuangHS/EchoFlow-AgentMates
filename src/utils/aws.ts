@@ -13,36 +13,25 @@ export type AwsStsOutput = {
   Credentials: AwsCredentials
 }
 
-type AwsError = {
-  name: string
-}
-
 export function isAwsCredentialsProviderError(err: unknown) {
-  return (err as AwsError | undefined)?.name === 'CredentialsProviderError'
+  return typeof err === 'object' && err !== null && 'name' in err &&
+    err.name === 'CredentialsProviderError'
 }
 
 /** Typeguard to validate AWS STS assume-role output */
 export function isValidAwsStsOutput(obj: unknown): obj is AwsStsOutput {
-  if (!obj || typeof obj !== 'object') {
+  if (!obj || typeof obj !== 'object' || !('Credentials' in obj)) {
     return false
   }
 
-  const output = obj as Record<string, unknown>
-
-  // Check if Credentials exists and has required fields
-  if (!output.Credentials || typeof output.Credentials !== 'object') {
-    return false
-  }
-
-  const credentials = output.Credentials as Record<string, unknown>
-
+  const credentials = obj.Credentials
   return (
-    typeof credentials.AccessKeyId === 'string' &&
-    typeof credentials.SecretAccessKey === 'string' &&
-    typeof credentials.SessionToken === 'string' &&
-    credentials.AccessKeyId.length > 0 &&
-    credentials.SecretAccessKey.length > 0 &&
-    credentials.SessionToken.length > 0
+    credentials !== null &&
+    typeof credentials === 'object' &&
+    'AccessKeyId' in credentials && typeof credentials.AccessKeyId === 'string' && credentials.AccessKeyId.length > 0 &&
+    'SecretAccessKey' in credentials && typeof credentials.SecretAccessKey === 'string' && credentials.SecretAccessKey.length > 0 &&
+    'SessionToken' in credentials && typeof credentials.SessionToken === 'string' && credentials.SessionToken.length > 0 &&
+    (!('Expiration' in credentials) || credentials.Expiration === undefined || typeof credentials.Expiration === 'string')
   )
 }
 
@@ -55,20 +44,16 @@ export async function checkStsCallerIdentity(): Promise<void> {
 }
 
 /**
- * Clear AWS credential provider cache by forcing a refresh
- * This ensures that any changes to ~/.aws/credentials are picked up immediately
+ * Reload the shared AWS config and credentials after a refresh or export.
  */
 export async function clearAwsIniCache(): Promise<void> {
   try {
-    logForDebugging('Clearing AWS credential provider cache')
-    const { fromIni } = await import('@aws-sdk/credential-providers')
-    const iniProvider = fromIni({ ignoreCache: true })
-    await iniProvider() // This updates the global file cache
-    logForDebugging('AWS credential provider cache refreshed')
-  } catch (_error) {
-    // Ignore errors - we're just clearing the cache
-    logForDebugging(
-      'Failed to clear AWS credential cache (this is expected if no credentials are configured)',
-    )
+    logForDebugging('Reloading AWS configuration files')
+    // Refresh the same file cache Bedrock reads, without resolving a profile
+    // a second time (which could execute credential_process or assume a role).
+    const { loadSharedConfigFiles } = await import('@smithy/shared-ini-file-loader')
+    await loadSharedConfigFiles({ ignoreCache: true })
+  } catch {
+    logForDebugging('Failed to refresh AWS configuration files')
   }
 }

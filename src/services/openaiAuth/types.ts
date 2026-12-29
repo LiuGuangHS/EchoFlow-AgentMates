@@ -1,3 +1,7 @@
+import type { ClientOptions } from '@anthropic-ai/sdk'
+
+export type OpenAIFetch = NonNullable<ClientOptions['fetch']>
+
 export type OpenAIOAuthTokenResponse = {
   access_token: string
   refresh_token?: string

@@ -23,7 +23,7 @@ import { ConfigParseError, getErrnoCode } from './errors.js'
 import { writeFileSyncAndFlush_DEPRECATED } from './file.js'
 import { getFsImplementation } from './fsOperations.js'
 import { findCanonicalGitRoot } from './git.js'
-import { safeParseJSON } from './json.js'
+import { safeParseJSON, safeParseJSONWithoutCache } from './json.js'
 import { stripBOM } from './jsonRead.js'
 import * as lockfile from './lockfile.js'
 import { logError } from './log.js'
@@ -409,7 +409,7 @@ export type GlobalConfig = {
   agentPushNotifEnabled?: boolean
 
   // Claude Code usage tracking
-  claudeCodeFirstTokenDate?: string // ISO timestamp of the user's first Claude Code OAuth token
+  claudeCodeFirstTokenDate?: string | null // ISO timestamp, or null when the API reports no date
 
   // Model switch callout tracking (ant-only)
   modelSwitchCalloutDismissed?: boolean // Whether user chose "Don't show again"
@@ -1061,6 +1061,31 @@ function writeThroughGlobalConfigCache(config: GlobalConfig): void {
   globalConfigRefreshGeneration += 1
   globalConfigCache = { config, mtime: Date.now() }
   lastReadFileStats = null
+}
+
+// A peer publishes credentials and account metadata separately. Verify just
+// the identity without replacing the process-wide cache or repairing the file.
+export async function matchesStoredOAuthAccount(expected: AccountInfo | undefined): Promise<boolean> {
+  let config: unknown = TEST_GLOBAL_CONFIG_FOR_TESTING
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      const file = getGlobalClaudeFile()
+      if (dirname(file) !== getClaudeConfigHomeDir()) return false
+      const contents = await getFsImplementation().readFile(file, { encoding: 'utf-8' })
+      config = safeParseJSONWithoutCache(contents, false)
+    } catch {
+      return false
+    }
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return false
+  const account = 'oauthAccount' in config ? config.oauthAccount : undefined
+  if (account === undefined) return expected === undefined
+  if (!expected || !account || typeof account !== 'object' || !('accountUuid' in account)) return false
+  const org = 'organizationUuid' in account ? account.organizationUuid : undefined
+  return typeof account.accountUuid === 'string' && account.accountUuid.trim().length > 0 &&
+    account.accountUuid === expected.accountUuid &&
+    (org === undefined || (typeof org === 'string' && org.trim().length > 0)) &&
+    org === expected.organizationUuid
 }
 
 // Explicit cross-process actions cannot wait for the background watcher. Keep

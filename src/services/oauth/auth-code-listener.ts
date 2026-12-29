@@ -71,6 +71,18 @@ export class AuthCodeListener {
     })
   }
 
+  submitManualCode(authorizationCode: string, state: string): void {
+    if (!this.promiseResolver) return
+    if (state !== this.expectedState) {
+      this.reject(new Error('Invalid state parameter'))
+    } else if (!authorizationCode) {
+      this.reject(new Error('No authorization code received'))
+    } else {
+      this.resolve(authorizationCode)
+    }
+    this.close()
+  }
+
   /**
    * Completes the OAuth flow by redirecting the user's browser to a success page.
    * Different success pages are shown based on the granted scopes.
@@ -128,7 +140,7 @@ export class AuthCodeListener {
     this.localServer.on('error', this.handleError.bind(this))
 
     // Server is already listening, so we can call onReady immediately
-    void onReady()
+    void onReady().catch(error => this.reject(error))
   }
 
   private handleRedirect(req: IncomingMessage, res: ServerResponse): void {
@@ -154,6 +166,13 @@ export class AuthCodeListener {
     state: string | undefined,
     res: ServerResponse,
   ): void {
+    // Browser refreshes can arrive while the first code is being exchanged.
+    // Only that original response owns the final redirect.
+    if (!this.promiseResolver) {
+      res.writeHead(409)
+      res.end('Authorization callback already handled')
+      return
+    }
     if (!authCode) {
       res.writeHead(400)
       res.end('Authorization code not found')
@@ -196,7 +215,8 @@ export class AuthCodeListener {
     }
   }
 
-  close(): void {
+  close(error?: Error): void {
+    if (error) this.reject(error)
     // If we have a pending response, send a redirect before closing
     if (this.pendingResponse) {
       this.handleErrorRedirect()

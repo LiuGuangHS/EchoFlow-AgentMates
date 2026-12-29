@@ -45,6 +45,17 @@ function withoutSSHTunnelVars(
   return rest
 }
 
+// A desktop OAuth child can have a grant but no profile UUID. Protect even
+// keys that were absent from the original spawn environment.
+const DESKTOP_OAUTH_ENV_KEYS = new Set([
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_ACCOUNT_UUID',
+  'CLAUDE_CODE_USER_EMAIL',
+  'CLAUDE_CODE_ORGANIZATION_UUID',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_UNIX_SOCKET',
+])
+
 /**
  * When the host owns inference routing (sets
  * CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST in spawn env), strip
@@ -59,8 +70,11 @@ function withoutHostManagedProviderVars(
   if (!isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)) {
     return env
   }
+  const desktopOAuth = process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' &&
+    Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN)
   const out: Record<string, string> = {}
   for (const [key, value] of Object.entries(env)) {
+    if (desktopOAuth && DESKTOP_OAUTH_ENV_KEYS.has(key.toUpperCase())) continue
     if (!isProviderManagedEnvVar(key)) {
       out[key] = value
     }
@@ -88,6 +102,7 @@ function withoutHostOwnedEnvVars(
 
   return Object.fromEntries(
     Object.entries(env).filter(([key]) =>
+      key.toUpperCase() !== 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID' &&
       !HOST_TEAM_ENV_KEYS.has(key) &&
       !(hostManagedProvider && HOST_OWNED_ENV_KEYS.has(key)),
     ),

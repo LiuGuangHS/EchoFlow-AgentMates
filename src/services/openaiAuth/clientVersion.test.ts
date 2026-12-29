@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { OpenAIFetch } from './types.js'
 import { OPENAI_CODEX_CLIENT_VERSION } from './client.js'
 import {
   clearOpenAICodexClientVersionCache,
@@ -17,13 +18,13 @@ function releaseAfterPinned(minors: number): string {
 /** Answers each release source from `answers`; a missing source is unreachable. */
 function releaseRegistry(answers: Partial<Record<string, string>>) {
   const requested: string[] = []
-  const fetchOverride = (async (input) => {
+  const fetchOverride: OpenAIFetch = async (input) => {
     const source = String(input)
     requested.push(source)
     const version = answers[source]
     if (version === undefined) throw new Error(`${source} is unreachable`)
     return Response.json({ name: '@openai/codex', version })
-  }) as typeof fetch
+  }
   return { fetchOverride, requested }
 }
 
@@ -62,10 +63,10 @@ describe('Codex client version for model listings', () => {
   test('reuses a lookup in the background and looks again on an explicit refresh', async () => {
     let published = releaseAfterPinned(1)
     let lookups = 0
-    const fetchOverride = (async () => {
+    const fetchOverride: OpenAIFetch = async () => {
       lookups += 1
       return Response.json({ version: published })
-    }) as typeof fetch
+    }
 
     expect(await resolveOpenAICodexClientVersion({ fetchOverride })).toBe(releaseAfterPinned(1))
     published = releaseAfterPinned(2)
@@ -79,10 +80,10 @@ describe('Codex client version for model listings', () => {
 
   test('keeps the last published release when a later lookup fails', async () => {
     let reachable = true
-    const fetchOverride = (async () => {
+    const fetchOverride: OpenAIFetch = async () => {
       if (!reachable) return new Response('unavailable', { status: 503 })
       return Response.json({ version: releaseAfterPinned(3) })
-    }) as typeof fetch
+    }
 
     expect(await resolveOpenAICodexClientVersion({ fetchOverride, forceRefresh: true }))
       .toBe(releaseAfterPinned(3))
@@ -93,17 +94,17 @@ describe('Codex client version for model listings', () => {
 
   test('bounds each lookup and routes it through the configured proxy', async () => {
     const seen: RequestInit[] = []
-    const fetchOverride = (async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       seen.push(init ?? {})
       return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
-    }) as typeof fetch
+    }
 
     await resolveOpenAICodexClientVersion({ fetchOverride, proxyUrl: 'http://127.0.0.1:7890' })
 
     expect(seen).toHaveLength(OPENAI_CODEX_RELEASE_SOURCES.length)
     for (const init of seen) {
       expect(init.signal).toBeInstanceOf(AbortSignal)
-      expect((init as RequestInit & { proxy?: string }).proxy).toBe('http://127.0.0.1:7890')
+      expect(init).toHaveProperty('proxy', 'http://127.0.0.1:7890')
     }
   })
 })

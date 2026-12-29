@@ -2,7 +2,15 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  getGrokOAuthTokens,
+  getGrokOAuthTokensAsync,
+  GROK_OAUTH_FILE_ENV_KEY,
+  saveGrokOAuthTokens,
+} from '../../services/grokAuth/storage.js'
+import type { GrokOAuthTokens } from '../../services/grokAuth/types.js'
 import { plainTextStorage } from './plainTextStorage'
+import type { SecureStorage, SecureStorageData } from './types.js'
 
 let configDir: string
 let previousConfigDir: string | undefined
@@ -43,6 +51,38 @@ describe('plainTextStorage.read', () => {
     }
     plainTextStorage.update(data)
     expect(plainTextStorage.read()).toEqual(data)
+  })
+
+  test('shared credentials round-trip independently of the Grok token file', async () => {
+    const storage: SecureStorage = plainTextStorage
+    const shared = {
+      claudeAiOauth: { accessToken: 'legacy-claude', extra: true },
+      openaiCodexOauth: {
+        accessToken: 'openai', refreshToken: 'refresh', expiresAt: 1000, extra: 'retained',
+      },
+      mcpXaaIdp: { issuer: { idToken: 'id', expiresAt: 1000 } },
+      mcpXaaIdpConfig: { issuer: { clientSecret: 'fixture' } },
+      trustedDeviceToken: 'device',
+      pluginSecrets: { plugin: { key: 'fixture' } },
+      future: { revision: 2 },
+    } satisfies SecureStorageData
+    expect(storage.update(shared).success).toBe(true)
+    const previous = process.env[GROK_OAUTH_FILE_ENV_KEY]
+    process.env[GROK_OAUTH_FILE_ENV_KEY] = join(configDir, 'grok.json')
+    try {
+      const grok: GrokOAuthTokens = {
+        accessToken: 'grok', refreshToken: 'grok-refresh', expiresAt: 2000,
+      }
+      expect(saveGrokOAuthTokens(grok)).toBe(true)
+      expect(storage.read()).toEqual(shared)
+      expect(await storage.readAsync()).toEqual(shared)
+      expect(storage.delete()).toBe(true)
+      expect(getGrokOAuthTokens()).toEqual(grok)
+      expect(await getGrokOAuthTokensAsync()).toEqual(grok)
+    } finally {
+      if (previous === undefined) delete process.env[GROK_OAUTH_FILE_ENV_KEY]
+      else process.env[GROK_OAUTH_FILE_ENV_KEY] = previous
+    }
   })
 
   test('returns null when nothing has been written', () => {

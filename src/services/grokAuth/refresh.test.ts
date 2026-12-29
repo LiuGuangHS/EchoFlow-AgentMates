@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { GrokFetch } from './types.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -7,11 +8,11 @@ import { GROK_OAUTH_TOKEN_ENDPOINT } from './client.js'
 import { clearFreshGrokTokenCache, ensureFreshGrokTokens, forceRefreshGrokTokens } from './refresh.js'
 import { GROK_OAUTH_FILE_ENV_KEY, saveGrokOAuthTokens } from './storage.js'
 
-function mockRefresh(reply: (params: URLSearchParams) => Response | Promise<Response>): typeof fetch {
-  return (async (input, init) => {
+function mockRefresh(reply: (params: URLSearchParams) => Response | Promise<Response>): GrokFetch {
+  return async (input, init) => {
     expect(String(input)).toBe(GROK_OAUTH_TOKEN_ENDPOINT)
     return reply(new URLSearchParams(String(init?.body)))
-  }) as typeof fetch
+  }
 }
 
 describe('Grok token refresh helper', () => {
@@ -39,7 +40,7 @@ describe('Grok token refresh helper', () => {
 
   test('refreshes once and persists a rotated refresh token', async () => {
     let calls = 0
-    const fetchOverride: typeof fetch = async () => {
+    const fetchOverride: GrokFetch = async () => {
       calls++
       return Response.json({
         access_token: 'fresh-access', refresh_token: 'rotated-refresh', expires_in: 3600,

@@ -4,6 +4,7 @@ import { openaiResponsesStreamToAnthropic } from '../../server/proxy/streaming/o
 import { openaiResponsesStreamToAnthropicResponse } from '../../server/proxy/streaming/openaiResponsesStreamToAnthropicResponse.js'
 import type { AnthropicRequest } from '../../server/proxy/transform/types.js'
 import { getFreshGrokGrant } from './refresh.js'
+import type { GrokFetch } from './types.js'
 import {
   getGrokRuntimeModelCatalog,
   resolveGrokModel,
@@ -11,6 +12,8 @@ import {
 } from './models.js'
 import { getGrokOAuthGrant, getGrokOAuthTokens, type GrokOAuthGrant } from './storage.js'
 import { assertDirectTransportAllowed } from '../localRedactionGuard.js'
+import { waitForGrant, type RequestAuthorization } from '../api/requestAuthorization.js'
+import { providerErrorHeaders } from '../api/errorUtils.js'
 
 export const GROK_CLI_BASE_URL = 'https://cli-chat-proxy.grok.com/v1'
 export const GROK_CLI_API_ENDPOINT = `${GROK_CLI_BASE_URL}/responses`
@@ -53,16 +56,22 @@ export function buildGrokIdentityHeaders(accessToken: string): Headers {
 }
 
 export function buildGrokFetch(
-  fetchOverride: typeof fetch | undefined,
+  fetchOverride: GrokFetch | undefined,
   source: string | undefined,
-): typeof fetch {
+  authorization?: RequestAuthorization,
+): GrokFetch {
   const inner = fetchOverride ?? globalThis.fetch
+  if (authorization && authorization.generation === undefined) {
+    authorization.generation = getGrokOAuthGrant()?.generation ?? null
+  }
 
   return async (input, init) => {
     const url = input instanceof Request ? new URL(input.url) : new URL(String(input))
     const isMessages = url.pathname.endsWith('/v1/messages')
     // Capture the login before the first await, including the redaction check.
-    const expectedGeneration = isMessages ? getGrokOAuthGrant()?.generation : undefined
+    let expectedGeneration = authorization?.generation
+    if (isMessages && expectedGeneration === undefined) expectedGeneration = getGrokOAuthGrant()?.generation
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
     // Fail closed before ANY passthrough to `inner`. The old placement was
     // after the non-messages early return, which left that path unguarded.
     await assertDirectTransportAllowed()
@@ -74,24 +83,21 @@ export function buildGrokFetch(
     // the whole prefix. xAI reads it from the body; the CLI proxy also keys its
     // conversation state off a header, so both carry the same identity.
     const cacheKey = resolvePromptCacheKey(originalBody, readSessionId(input, init))
-    const transformedBody = anthropicToOpenaiResponses(
+    const { reasoning, ...transformed } = anthropicToOpenaiResponses(
       { ...originalBody, model: requestedModel },
       cacheKey ? { cacheKey } : {},
     )
-    transformedBody.model = requestedModel
-    transformedBody.stream = true
     const reasoningEffort = resolveGrokReasoningEffort(
       requestedModel,
-      transformedBody.reasoning?.effort,
+      reasoning?.effort,
       getGrokRuntimeModelCatalog(),
     )
-    if (reasoningEffort) {
-      transformedBody.reasoning = {
-        ...(transformedBody.reasoning ?? {}),
-        effort: reasoningEffort,
-      }
-    } else {
-      delete transformedBody.reasoning
+    // The live Grok catalog can advertise efforts outside the OpenAI enum.
+    const transformedBody = {
+      ...transformed,
+      model: requestedModel,
+      stream: true,
+      reasoning: reasoningEffort ? { ...reasoning, effort: reasoningEffort } : undefined,
     }
 
     if (!expectedGeneration) {
@@ -99,7 +105,11 @@ export function buildGrokFetch(
         'Grok OAuth token is missing or expired. Authorize Grok again in the desktop app.',
       )
     }
-    let grant = await getFreshGrokGrant({ fetchOverride: inner, expectedGeneration })
+    const readGrant = (generation: string, force = false) => waitForGrant(
+      () => getFreshGrokGrant({ fetchOverride: inner, expectedGeneration: generation, force }),
+      signal,
+    )
+    let grant = await readGrant(expectedGeneration)
     if (!grant || getGrokOAuthGrant()?.generation !== grant.generation) {
       return Response.json(
         { type: 'error', error: { type: 'api_error', message: 'Grok authorization changed before sending' } },
@@ -109,6 +119,8 @@ export function buildGrokFetch(
 
     void source
     const requestUpstream = async (current: GrokOAuthGrant) => {
+      signal?.throwIfAborted()
+      if (authorization) authorization.generation = current.generation
       const headers = buildGrokIdentityHeaders(current.tokens.accessToken)
       headers.set('x-grok-model-override', requestedModel)
       if (cacheKey) headers.set('x-grok-conv-id', cacheKey)
@@ -118,19 +130,25 @@ export function buildGrokFetch(
           method: 'POST',
           headers,
           body: JSON.stringify(transformedBody),
-          signal: init?.signal,
+          signal,
         })
       } catch (error) {
         // The SDK retries thrown transport errors, including ambiguous writes.
-        if (init?.signal?.aborted || getGrokOAuthGrant()?.generation === current.generation) throw error
-        return new Response('Grok authorization changed during transport. Delivery is unknown.', { status: 502 })
+        if (signal?.aborted || getGrokOAuthGrant()?.generation === current.generation) throw error
+        return new Response('Grok authorization changed during transport. Delivery is unknown.', {
+          status: 502, headers: { 'x-should-retry': 'false' },
+        })
       }
     }
     let upstream = await requestUpstream(grant)
-    if (upstream.status === 401) {
-      const refreshed = await getFreshGrokGrant({
-        fetchOverride: inner, expectedGeneration: grant.generation, force: true,
-      })
+    if (upstream.status === 401 && upstream.headers.get('x-should-retry') !== 'false') {
+      let refreshed: GrokOAuthGrant | null
+      try {
+        refreshed = await readGrant(grant.generation, true)
+      } catch (error) {
+        void upstream.body?.cancel().catch(() => {})
+        throw error
+      }
       if (refreshed && getGrokOAuthGrant()?.generation === refreshed.generation) {
         void upstream.body?.cancel().catch(() => {})
         grant = refreshed
@@ -149,7 +167,7 @@ export function buildGrokFetch(
             message: `Grok upstream returned HTTP ${upstream.status}: ${errorText.slice(0, 500)}`,
           },
         },
-        { status: upstream.status, headers: stopRetry ? { 'x-should-retry': 'false' } : undefined },
+        { status: upstream.status, headers: providerErrorHeaders(upstream.headers, stopRetry) },
       )
     }
     if (!upstream.body) {
@@ -206,7 +224,7 @@ async function readAnthropicBody(
     return JSON.parse(init.body) as AnthropicRequest
   }
   if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
-    return JSON.parse(Buffer.from(init.body).toString('utf8')) as AnthropicRequest
+    return JSON.parse(new TextDecoder().decode(init.body))
   }
   if (input instanceof Request) {
     return (await input.clone().json()) as AnthropicRequest

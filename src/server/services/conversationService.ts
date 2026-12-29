@@ -21,6 +21,7 @@ import { pathToFileURL } from 'node:url'
 import type { RuntimeAttachment, RuntimeReference } from '../runtime/contract.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { ProviderService, type ProviderProcessBinding } from './providerService.js'
+import { hahaOAuthService } from './hahaOAuthService.js'
 import { SettingsService } from './settingsService.js'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
 import {
@@ -78,6 +79,7 @@ import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRo
 import { resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
 import { findCanonicalGitRoot } from '../../utils/git.js'
 import { sanitizePath } from '../../utils/path.js'
+import { isProviderManagedEnvVar } from '../../utils/managedEnvConstants.js'
 import { getProcessEnvWithTerminalShellEnvironment } from '../../utils/terminalShellEnvironment.js'
 import { attributionHeaderEnvForModel } from './attributionHeaderPolicy.js'
 import {
@@ -205,6 +207,8 @@ type SendMessageOptions = {
   browserSessions?: BrowserSessions
   ultracode?: boolean
   canSend?: () => boolean
+  /** The caller retains durable mail until the SDK accepts the frame. */
+  requireConnected?: boolean
   messageUuid?: string
   onCommitted?: () => void
   /**
@@ -320,6 +324,13 @@ type ResolvedCliRuntime = { cliRuntimeId?: ClaudeCodeRuntimeId; command: string[
 // Bun reports a dropped frame as 0 and buffered backpressure as -1.
 type SdkSocket = { send(data: string): number | void }
 
+type DesktopOAuthBinding = {
+  readonly grantId: string
+  readonly accountUuid?: string
+  accessToken: string
+  recovery?: Promise<boolean>
+}
+
 type SessionProcess = {
   browser?: { sessions: BrowserSessions; lifetime: AbortController }
   lean?: boolean
@@ -344,7 +355,7 @@ type SessionProcess = {
   sdkSocket: SdkSocket | null
   sdkAttached: Promise<void>
   resolveSdkAttached: (() => void) | null
-  pendingOutbound: string[]
+  pendingOutbound: Array<string | { line: string; grantId: string }>
   startupPending: boolean
   startupExitCode: number | null
   stdoutLines: string[]
@@ -360,8 +371,8 @@ type SessionProcess = {
   sdkMessageBytes?: number
   initMessage: any | null
   usesOfficialOAuth: boolean
-  officialOAuthToken: string | null
-  officialOAuthRefreshPromise?: Promise<void>
+  // The official route also supports settings-only sessions without an injected login.
+  officialOAuth?: DesktopOAuthBinding
   pendingPermissionRequests: Map<string, TrackedPermissionRequest>
   // A claimed ID with a pending request has unknown delivery. Once the request
   // closes, remember the ID until its owner retires to suppress late replays.
@@ -997,7 +1008,11 @@ export class ConversationService {
       deleteEnvWithLegacy(childEnv, 'TRACE_API_CALLS')
       delete childEnv.CLAUDE_CODE_DIAGNOSTICS_FILE
     }
-    const usesOfficialOAuth = this.shouldMarkManagedOAuth(options?.providerId)
+    const usesOfficialOAuth = childEnv.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
+    if (!hahaOAuthService.syncDesktopOAuthEnv(childEnv)) {
+      providerCapture.binding?.controller.abort()
+      throw new ConversationStartupError('Claude OAuth login changed during startup.', 'CLI_START_FAILED')
+    }
 
     let proc: SessionProcess['proc']
     // Another start registered a CLI for this session while this one was
@@ -1082,7 +1097,11 @@ export class ConversationService {
       sdkMessageBytes: 0,
       initMessage: null,
       usesOfficialOAuth,
-      officialOAuthToken: childEnv.CLAUDE_CODE_OAUTH_TOKEN ?? null,
+      officialOAuth: childEnv.CLAUDE_CODE_OAUTH_TOKEN ? {
+        accessToken: childEnv.CLAUDE_CODE_OAUTH_TOKEN,
+        grantId: childEnv.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID,
+        accountUuid: childEnv.CLAUDE_CODE_ACCOUNT_UUID,
+      } : undefined,
       pendingPermissionRequests: new Map(),
       autoResolvedRequestIds: new Set(),
       pendingControlRequests: new Map(),
@@ -1268,7 +1287,7 @@ export class ConversationService {
     } else if (!await this.refreshProviderCredentialsBeforeTurn(sessionId, session)) {
       return false
     }
-    await this.refreshOfficialOAuthTokenBeforeTurn(sessionId, session)
+    if (!await this.refreshOfficialOAuthToken(sessionId, session)) return false
     if (options?.browserSessions && options.messageUuid && !options.synthetic &&
         !session.lean && !session.teamWorker && session.cliRuntime?.cliRuntimeId === 'bundled') {
       const sessions = options.browserSessions
@@ -1291,6 +1310,8 @@ export class ConversationService {
     // point before writing the user message to the SDK socket.
     if (this.sessions.get(sessionId) !== session || session.providerBinding?.controller.signal.aborted) return false
     if (migrationMaintenance.isActive || (options?.canSend && !options.canSend())) return false
+    if (options?.requireConnected && !session.sdkSocket) return false
+    if (this.syncOfficialOAuth(sessionId, session) !== 'ready') return false
     if (session.providerBinding) {
       // A queued input can join an existing run. Commit the key only at an idle
       // boundary, and assume consumption even if the socket throws after writing.
@@ -1800,11 +1821,12 @@ export class ConversationService {
   /** Resolve the same trusted executable and managed login as chat without creating a session. */
   async preparePromptOptimizeCli(runtime?: ClaudeCodeRuntimeId) {
     const command = this.resolveCliArgs([], resolveClaudeCodeRuntimeId(runtime) ?? 'bundled')
-    const auth = await this.buildOfficialOAuthEnv()
+    const network = buildNetworkEnvironment(await loadNetworkSettings())
+    const auth = await hahaOAuthService.prepareDesktopOAuthEnv()
     if (!auth.CLAUDE_CODE_OAUTH_TOKEN) {
       throw new ApiError(401, 'Sign in to Claude to optimize a draft', 'PROMPT_OPTIMIZE_AUTH')
     }
-    return { command, env: { ...auth, ...buildNetworkEnvironment(await loadNetworkSettings()) } }
+    return { command, env: { ...auth, ...network } }
   }
 
   async requestControl(
@@ -1824,11 +1846,35 @@ export class ConversationService {
       return Promise.reject(new Error('CLI session is not running'))
     }
 
-    const startedAt = Date.now()
+    const deadline = Date.now() + timeoutMs
+    const remainingBudget = () => {
+      if (signal?.aborted) throw controlRequestAbortReason(signal)
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error('Timed out before sending ' + String(request.subtype ?? 'control'))
+      return remaining
+    }
     await this.waitForControlChannelReady(sessionId, timeoutMs, signal)
     const session = this.sessions.get(sessionId)
-    if (!session || session !== owner) {
+    if (!session || session !== owner || !session.sdkSocket) {
       throw new Error('CLI session is not running')
+    }
+    const socket = session.sdkSocket
+    const delivery = request.subtype === 'enqueue_session_message' || request.subtype === 'enqueue_scheduled_task'
+      ? request.subtype : undefined
+    const isDraft = request.subtype === 'optimize_prompt'
+    const needsLogin = Boolean(session.officialOAuth) && (
+      delivery !== undefined || isDraft || request.subtype === 'side_question' || request.subtype === 'send_agent_message' ||
+      (request.subtype === 'get_context_usage' && request.estimateOnly !== true)
+    )
+    const checkAdmission = () => {
+      remainingBudget()
+      if ((canSend && !canSend()) || this.sessions.get(sessionId) !== session || session.sdkSocket !== socket) {
+        throw new Error('CLI session is not running')
+      }
+      if (needsLogin && this.syncOfficialOAuth(sessionId, session) !== 'ready') {
+        throw new Error('Claude OAuth is unavailable for this delivery')
+      }
+      remainingBudget()
     }
     if (request.subtype === 'enqueue_scheduled_task') {
       // Scheduled work starts a user turn through the control channel. A live
@@ -1845,16 +1891,22 @@ export class ConversationService {
         throw new Error('Scheduled delivery was cancelled')
       }
     }
-    if (beforeSend && !await beforeSend()) {
-      throw new Error(request.subtype === 'enqueue_session_message'
-        ? 'Session message changed before delivery' : 'Scheduled task changed before delivery')
+    if (needsLogin) {
+      remainingBudget()
+      if (!await this.refreshOfficialOAuthToken(sessionId, session)) {
+        throw new Error('Claude OAuth login is unavailable for this session')
+      }
     }
-    const responseTimeoutMs = Math.max(1, timeoutMs - (Date.now() - startedAt))
-    const isDraft = request.subtype === 'optimize_prompt'
+    if (beforeSend) {
+      checkAdmission()
+      if (!await beforeSend()) {
+        throw new Error(request.subtype === 'enqueue_session_message'
+          ? 'Session message changed before delivery' : 'Scheduled task changed before delivery')
+      }
+    }
+    const responseTimeoutMs = remainingBudget()
     if (isDraft && session.promptControl) throw ApiError.conflict('Draft optimization is already in progress')
     const requestId = (isDraft ? PROMPT_CONTROL_PREFIX : '') + crypto.randomUUID()
-    const delivery = request.subtype === 'enqueue_session_message' || request.subtype === 'enqueue_scheduled_task'
-      ? request.subtype : undefined
     return new Promise((resolve, reject) => {
       let settled = false
       let sentToRuntime = false
@@ -1930,10 +1982,7 @@ export class ConversationService {
       }
       try {
         // Never buffer a control frame for a later connection after its caller has given up.
-        if ((canSend && !canSend()) || this.sessions.get(sessionId) !== session || !session.sdkSocket) {
-          finish(() => reject(new Error('CLI session is not running')))
-          return
-        }
+        checkAdmission()
         // Pin the writer after the last admission check. A throwing socket can
         // still have delivered the frame, and a replacement may reuse sessionId.
         if (delivery === 'enqueue_scheduled_task' && onScheduledDispatch) {
@@ -1952,15 +2001,15 @@ export class ConversationService {
           const isCurrent = () => this.sessions.get(sessionId) === session && session.proc.exitCode == null
           onScheduledDispatch({ isCurrent, drained: session.scheduledTaskLifetime.signal })
           // The synchronous observer may revoke admission or replace this CLI.
-          if (settled || (canSend && !canSend()) || !isCurrent() || !session.sdkSocket) {
-            finish(() => reject(new Error('CLI session is not running')))
-            return
-          }
+          if (settled) return
+          if (!isCurrent()) throw new Error('CLI session is not running')
+          checkAdmission()
         }
         sentToRuntime = true
         const accepted = this.sendSdkMessage(sessionId, { type: 'control_request', request_id: requestId, request })
-        if (delivery === 'enqueue_scheduled_task' && !accepted) {
-          finish(() => reject(new Error('Scheduled task control frame was not accepted')))
+        if (delivery && !accepted) {
+          const label = delivery === 'enqueue_scheduled_task' ? 'Scheduled task' : 'Session message'
+          finish(() => reject(new Error(label + ' control frame was not accepted')))
         }
       } catch (error) {
         interrupted(error instanceof Error ? error : new Error(String(error)))
@@ -2027,11 +2076,33 @@ export class ConversationService {
     if (session.sdkSocket !== socket) session.promptControl?.interrupt(new Error('CLI control channel changed'))
     session.sdkSocket = socket
     while (session.pendingOutbound.length > 0) {
-      const line = session.pendingOutbound.shift()
-      if (line && socket.send(line) === 0) {
+      const pending = session.pendingOutbound.shift()
+      if (!pending) continue
+      if (typeof pending !== 'string') {
+        const status = session.officialOAuth?.grantId === pending.grantId
+          ? this.syncOfficialOAuth(sessionId, session) : 'unavailable'
+        if (status === 'unavailable') {
+          // The server already committed this turn while disconnected. Settle it
+          // through the existing result channel, leaving stop/cancel frames usable.
+          this.notifyOutputCallbacks(sessionId, session.outputCallbacks, {
+            type: 'result', subtype: 'error', is_error: true, session_id: sessionId,
+            result: 'Claude OAuth login is unavailable. The queued message was not sent.',
+            usage: { input_tokens: 0, output_tokens: 0 },
+          })
+          if (this.sessions.get(sessionId) !== session || session.sdkSocket !== socket) return false
+          continue
+        }
+        if (status === 'unsynced') {
+          session.pendingOutbound.unshift(pending)
+          this.detachSdkConnection(sessionId, socket)
+          return false
+        }
+      }
+      const line = typeof pending === 'string' ? pending : pending.line
+      if (socket.send(line) === 0) {
         // The SDK did not accept this frame. Preserve ordering for the same
         // process on reattach. Never requeue an ambiguous thrown write.
-        session.pendingOutbound.unshift(line)
+        session.pendingOutbound.unshift(pending)
         this.detachSdkConnection(sessionId, socket)
         return false
       }
@@ -2719,7 +2790,9 @@ export class ConversationService {
 
     const line = JSON.stringify(payload) + '\n'
     if (session.sdkSocket) return session.sdkSocket.send(line) !== 0
-    session.pendingOutbound.push(line)
+    session.pendingOutbound.push(payload.type === 'user' && session.officialOAuth
+      ? { line, grantId: session.officialOAuth.grantId }
+      : line)
     return true
   }
 
@@ -2897,6 +2970,8 @@ export class ConversationService {
     deleteEnvWithLegacy(cleanEnv, 'SESSION_ID')
     delete cleanEnv.CLAUDE_CODE_OAUTH_TOKEN
     delete cleanEnv.CLAUDE_CODE_ACCOUNT_UUID
+    delete cleanEnv.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
+    if (cleanEnv.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop') delete cleanEnv.CLAUDE_CODE_ENTRYPOINT
     deleteEnvWithLegacy(cleanEnv, 'OPENAI_FAST_MODE')
     if (options?.resumeInterruptedTurn === false) {
       delete cleanEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
@@ -2933,7 +3008,16 @@ export class ConversationService {
       providerCapture.fingerprint = JSON.stringify(explicitProvider)
     }
     const explicitProviderEnv = resolved?.env
-    if (explicitProviderEnv) deleteEnvWithLegacy(explicitProviderEnv, 'OPENAI_FAST_MODE')
+    if (explicitProviderEnv) {
+      deleteEnvWithLegacy(explicitProviderEnv, 'OPENAI_FAST_MODE')
+      // The CLI chooses its cloud SDK before using ANTHROPIC_BASE_URL. Only the
+      // selected provider may supply those switches in the final env merge.
+      for (const key of Object.keys(cleanEnv)) {
+        if (key.toUpperCase().startsWith('CLAUDE_CODE_USE_') && isProviderManagedEnvVar(key)) {
+          delete cleanEnv[key]
+        }
+      }
+    }
     const networkEnv = buildNetworkEnvironment(
       resolveProviderNetworkSettings(
         networkSettingsOverride ?? await loadNetworkSettings(),
@@ -2969,6 +3053,9 @@ export class ConversationService {
       // unsafe path when private storage could not be prepared.
     }
 
+    const officialOAuthEnv = this.shouldMarkManagedOAuth(options?.providerId)
+      ? await hahaOAuthService.prepareDesktopOAuthEnv(cleanEnv)
+      : undefined
     return {
       ...cleanEnv,
       CLAUDE_CODE_ENABLE_TASKS: '1',
@@ -3088,9 +3175,7 @@ export class ConversationService {
       ...(isOpenAIOfficialProviderId(options?.providerId) && options?.openAIFastMode === true
         ? { ECHOFLOW_OPENAI_FAST_MODE: '1' } : {}),
       ...networkEnv,
-      ...(this.shouldMarkManagedOAuth(options?.providerId)
-        ? await this.buildOfficialOAuthEnv()
-        : {}),
+      ...officialOAuthEnv,
       ...attributionHeaderEnv,
     }
   }
@@ -3109,102 +3194,75 @@ export class ConversationService {
     ).normalize('NFC')
   }
 
-  /**
-   * 官方模式下构造 CLI 子进程的 auth env:
-   * - CLAUDE_CODE_ENTRYPOINT=claude-desktop 让 CLI 忽略外部残留 ANTHROPIC_* env
-   * - 如果 haha 自管的 oauth.json 里有可用 token,注入 CLAUDE_CODE_OAUTH_TOKEN
-   *   让 CLI 直接拿 env 里的 token,不碰 Keychain,绕开 macOS ACL 静默拒绝
-   *   (这是 DMG 安装 .app 后 403 "Request not allowed" 的唯一根治方案)
-   */
-  private async buildOfficialOAuthEnv(): Promise<Record<string, string>> {
-    const env: Record<string, string> = {
-      CLAUDE_CODE_ENTRYPOINT: 'claude-desktop',
-    }
-    try {
-      // deferred import: avoids instantiating the OAuth singleton on every
-      // ConversationService construction — only loaded when official mode hits.
-      const { hahaOAuthService } = await import('./hahaOAuthService.js')
-      const token = await hahaOAuthService.ensureFreshAccessToken()
-      if (token) {
-        env.CLAUDE_CODE_OAUTH_TOKEN = token
-        const accountUuid = await hahaOAuthService.getAccountUuid(token)
-        if (accountUuid) env.CLAUDE_CODE_ACCOUNT_UUID = accountUuid
-      }
-    } catch (err) {
-      console.error(
-        '[conversationService] ensureFreshAccessToken failed:',
-        err instanceof Error ? err.message : err,
-      )
-    }
-    return env
-  }
-
-  private async refreshOfficialOAuthTokenBeforeTurn(
+  private syncOfficialOAuth(
     sessionId: string,
     session: SessionProcess,
-  ): Promise<void> {
-    if (!session.usesOfficialOAuth) return
-
-    let token: string | null = null
+  ): 'ready' | 'unavailable' | 'unsynced' {
+    const login = session.officialOAuth
+    if (!login) return 'ready'
+    const token = hahaOAuthService.currentDesktopAccessToken(login.grantId)
+    if (!token) return 'unavailable'
+    const socket = session.sdkSocket
+    // Disconnected user input is checked again on attach. Never buffer a bearer.
+    if (!socket || login.accessToken === token) return 'ready'
     try {
-      const { hahaOAuthService } = await import('./hahaOAuthService.js')
-      token = await hahaOAuthService.ensureFreshAccessToken()
+      const sent = this.sendSdkMessage(sessionId, {
+        type: 'update_environment_variables',
+        variables: {
+          CLAUDE_CODE_OAUTH_TOKEN: token,
+          CLAUDE_CODE_ACCOUNT_UUID: login.accountUuid ?? '',
+          ECHOFLOW_CLAUDE_OAUTH_GRANT_ID: login.grantId,
+        },
+      })
+      if (!sent || this.sessions.get(sessionId) !== session || session.sdkSocket !== socket) return 'unsynced'
+      login.accessToken = token
+      // The credential update and the input are separate writes. Only the
+      // former has been accepted if the login changed while writing it.
+      const current = hahaOAuthService.currentDesktopAccessToken(login.grantId)
+      if (!current) return 'unavailable'
+      return current === token ? 'ready' : 'unsynced'
+    } catch {
+      return 'unsynced'
+    }
+  }
+
+  private async refreshOfficialOAuthToken(
+    sessionId: string,
+    session: SessionProcess,
+    unauthorized = false,
+  ): Promise<boolean> {
+    // A CLI launched with settings-based auth keeps that route for its lifetime.
+    const login = session.officialOAuth
+    if (!login) return true
+    const socket = session.sdkSocket
+    try {
+      const token = unauthorized
+        ? (await hahaOAuthService.recoverFromUnauthorized(login.accessToken, login.grantId))?.accessToken
+        : await hahaOAuthService.ensureFreshAccessToken(login.grantId)
+      if (!token || this.sessions.get(sessionId) !== session || session.sdkSocket !== socket) return false
+      // Ordinary sends publish at their final write boundary. A rejected SDK
+      // request is already waiting for the replacement on this exact socket.
+      return !unauthorized || (socket !== null && this.syncOfficialOAuth(sessionId, session) === 'ready')
     } catch (err) {
       console.error(
-        '[conversationService] refresh official OAuth token before turn failed:',
+        '[conversationService] refresh official OAuth token failed:',
         err instanceof Error ? err.message : err,
       )
-      return
+      return false
     }
-
-    if (!token || token === session.officialOAuthToken) return
-
-    session.officialOAuthToken = token
-    this.sendSdkMessage(sessionId, {
-      type: 'update_environment_variables',
-      variables: { CLAUDE_CODE_OAUTH_TOKEN: token },
-    })
   }
 
   private recoverOfficialOAuthAfter401(
     sessionId: string,
     session: SessionProcess,
   ): void {
-    if (!session.usesOfficialOAuth || !session.officialOAuthToken) return
-    if (session.officialOAuthRefreshPromise) return
+    const login = session.officialOAuth
+    if (!login || login.recovery) return
 
-    const rejectedToken = session.officialOAuthToken
-    const recovery = (async () => {
-      try {
-        const { hahaOAuthService } = await import('./hahaOAuthService.js')
-        const tokens = await hahaOAuthService.recoverFromUnauthorized(rejectedToken)
-        if (
-          !tokens?.accessToken ||
-          tokens.accessToken === rejectedToken ||
-          this.sessions.get(sessionId) !== session ||
-          session.officialOAuthToken !== rejectedToken
-        ) {
-          return
-        }
-
-        session.officialOAuthToken = tokens.accessToken
-        this.sendSdkMessage(sessionId, {
-          type: 'update_environment_variables',
-          variables: { CLAUDE_CODE_OAUTH_TOKEN: tokens.accessToken },
-        })
-      } catch (err) {
-        console.error(
-          '[conversationService] recover official OAuth token after 401 failed:',
-          err instanceof Error ? err.message : err,
-        )
-      }
-    })()
-
-    session.officialOAuthRefreshPromise = migrationMaintenance.track(recovery)
+    const recovery = this.refreshOfficialOAuthToken(sessionId, session, true)
+    login.recovery = migrationMaintenance.track(recovery)
     void recovery.finally(() => {
-      if (session.officialOAuthRefreshPromise === recovery) {
-        session.officialOAuthRefreshPromise = undefined
-      }
+      if (login.recovery === recovery) delete login.recovery
     })
   }
 

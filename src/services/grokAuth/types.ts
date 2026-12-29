@@ -1,3 +1,7 @@
+import type { ClientOptions } from '@anthropic-ai/sdk'
+
+export type GrokFetch = NonNullable<ClientOptions['fetch']>
+
 export type GrokOAuthTokenResponse = {
   access_token: string
   refresh_token?: string

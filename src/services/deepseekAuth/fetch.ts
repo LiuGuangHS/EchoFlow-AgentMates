@@ -1,13 +1,19 @@
+import type { ClientOptions } from '@anthropic-ai/sdk'
+import { createHash } from 'node:crypto'
+import type { RequestAuthorization } from '../api/requestAuthorization.js'
 import {
   DEEPSEEK_AUTH_HEADER,
   DEEPSEEK_INFERENCE_ORIGIN,
 } from './client.js'
 import {
   clearRejectedDeepSeekToken,
+  getDeepSeekOAuthTokens,
   getDeepSeekOAuthTokensAsync,
   isInferenceEligibleGrant,
 } from './storage.js'
 import { buildProviderMediaFetch } from '../api/providerMedia/fetch.js'
+
+type DeepSeekFetch = NonNullable<ClientOptions['fetch']>
 
 const SIGN_IN_REQUIRED_MESSAGE =
   'DeepSeek account is not signed in. Sign in to DeepSeek again in Settings > Providers.'
@@ -21,6 +27,11 @@ function authenticationError(message: string): Response {
   )
 }
 
+function loginGeneration(token: string) {
+  // Each sign-in issues one opaque token. Keep it out of request metadata.
+  return createHash('sha256').update(token).digest('hex')
+}
+
 /**
  * Account requests authenticate with `x-dsh-auth-token` instead of the
  * Anthropic key headers. The token is read per request so a sign-out, or a
@@ -30,10 +41,15 @@ function authenticationError(message: string): Response {
  * cannot follow one to another origin.
  */
 export function buildDeepSeekFetch(
-  fetchOverride: typeof fetch | undefined,
+  fetchOverride: DeepSeekFetch | undefined,
   inferenceOrigin: string = DEEPSEEK_INFERENCE_ORIGIN,
-): typeof fetch {
+  authorization?: RequestAuthorization,
+): DeepSeekFetch {
   const inner = buildProviderMediaFetch(fetchOverride ?? globalThis.fetch)
+  if (authorization && authorization.generation === undefined) {
+    const initial = getDeepSeekOAuthTokens()
+    authorization.generation = initial && isInferenceEligibleGrant(initial) ? loginGeneration(initial.token) : null
+  }
 
   return async (input, init) => {
     const request = input instanceof Request ? input : null
@@ -43,6 +59,9 @@ export function buildDeepSeekFetch(
     const tokens = await getDeepSeekOAuthTokensAsync()
     if (!tokens || !isInferenceEligibleGrant(tokens)) {
       return authenticationError(SIGN_IN_REQUIRED_MESSAGE)
+    }
+    if (authorization && authorization.generation !== loginGeneration(tokens.token)) {
+      return authenticationError('DeepSeek authorization changed before sending')
     }
 
     const headers = new Headers(request?.headers)

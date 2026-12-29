@@ -3225,6 +3225,7 @@ function runHeadlessStreaming(
   // cache is already cleared and the next API call picks up the new creds.
   let claudeOAuth: {
     service: OAuthService
+    state: string | null
     flow: Promise<void>
   } | null = null
 
@@ -4120,11 +4121,8 @@ function runHeadlessStreaming(
           // success page shows "code#state" for claude_oauth_callback.
           const { loginWithClaudeAi } = message.request
 
-          // Clean up any prior flow. cleanup() closes the localhost listener
-          // and nulls the manual resolver. The prior `flow` promise is left
-          // pending (AuthCodeListener.close() does not reject) but its object
-          // graph becomes unreachable once the server handle is released and
-          // is GC'd — no fd or port is held.
+          // The previous listener may already be closed while its Console
+          // key request is still in flight. Keep ownership through installation.
           claudeOAuth?.service.cleanup()
 
           logEvent('tengu_oauth_flow_start', {
@@ -4132,23 +4130,19 @@ function runHeadlessStreaming(
           })
 
           const service = new OAuthService()
-          let urlResolver!: (urls: {
+          const assertCurrentLogin = () => {
+            if (claudeOAuth?.service !== service) throw new Error('OAuth sign-in was cancelled')
+          }
+          const urls = Promise.withResolvers<{
             manualUrl: string
             automaticUrl: string
-          }) => void
-          const urlPromise = new Promise<{
-            manualUrl: string
-            automaticUrl: string
-          }>(resolve => {
-            urlResolver = resolve
-          })
+          }>()
 
           const flow = service
             .startOAuthFlow(
               async (manualUrl, automaticUrl) => {
-                // automaticUrl is always defined when skipBrowserOpen is set;
-                // the signature is optional only for the existing single-arg callers.
-                urlResolver({ manualUrl, automaticUrl: automaticUrl! })
+                if (!automaticUrl) throw new Error('Missing automatic OAuth URL')
+                urls.resolve({ manualUrl, automaticUrl })
               },
               {
                 loginWithClaudeAi: loginWithClaudeAi ?? true,
@@ -4156,12 +4150,8 @@ function runHeadlessStreaming(
               },
             )
             .then(async tokens => {
-              // installOAuthTokens: performLogout (clear stale state) →
-              // store profile → saveOAuthTokensIfNeeded → clearOAuthTokenCache
-              // → clearAuthRelatedCaches. After this resolves, the memoized
-              // getClaudeAIOAuthTokens in this process is invalidated; the
-              // next API call re-reads keychain/file and works. No respawn.
-              await installOAuthTokens(tokens)
+              await installOAuthTokens(tokens, assertCurrentLogin)
+              assertCurrentLogin()
               logEvent('tengu_oauth_success', {
                 loginWithClaudeAi: loginWithClaudeAi ?? true,
               })
@@ -4173,7 +4163,7 @@ function runHeadlessStreaming(
               }
             })
 
-          claudeOAuth = { service, flow }
+          claudeOAuth = { service, flow, state: null }
 
           // Attach the rejection handler before awaiting so a synchronous
           // startOAuthFlow failure doesn't surface as an unhandled rejection.
@@ -4188,17 +4178,18 @@ function runHeadlessStreaming(
           try {
             // Race against flow: if startOAuthFlow rejects before calling
             // the authURLHandler (e.g. AuthCodeListener.start() fails with
-            // EACCES or fd exhaustion), urlPromise would pend forever and
+            // EACCES or fd exhaustion), the URL promise would pend forever and
             // wedge the stdin loop. flow resolving first is unreachable in
             // practice (it's suspended on the same urls we're waiting for).
             const { manualUrl, automaticUrl } = await Promise.race([
-              urlPromise,
+              urls.promise,
               flow.then(() => {
                 throw new Error(
                   'OAuth flow completed without producing auth URLs',
                 )
               }),
             ])
+            claudeOAuth.state = new URL(manualUrl).searchParams.get('state')
             sendControlResponseSuccess(message, {
               manualUrl,
               automaticUrl,
@@ -4215,6 +4206,13 @@ function runHeadlessStreaming(
               message,
               'No active claude_authenticate flow',
             )
+          } else if (
+            message.request.subtype === 'claude_oauth_callback' &&
+            message.request.state !== claudeOAuth.state
+          ) {
+            // A late callback belongs to an earlier listener. Submitting it
+            // to the current one would reject the new sign-in as well.
+            sendControlResponseError(message, 'Invalid state parameter')
           } else {
             // Inject the manual code synchronously — must happen in stdin
             // message order so a subsequent claude_authenticate doesn't

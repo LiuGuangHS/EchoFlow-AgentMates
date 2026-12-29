@@ -2,6 +2,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { getProxyFetchOptions } from '../../utils/proxy.js'
 import { gt } from '../../utils/semver.js'
 import { OPENAI_CODEX_CLIENT_VERSION } from './client.js'
+import type { OpenAIFetch } from './types.js'
 
 /**
  * The Codex models endpoint lists a model only once the caller's
@@ -29,7 +30,7 @@ let generation = 0
 
 async function readPublishedVersion(
   source: string,
-  fetchImpl: typeof fetch,
+  fetchImpl: OpenAIFetch,
   proxyUrl: string | null | undefined,
 ): Promise<string> {
   const response = await fetchImpl(source, {
@@ -47,7 +48,7 @@ async function readPublishedVersion(
 }
 
 async function lookUpReleaseVersion(
-  fetchImpl: typeof fetch,
+  fetchImpl: OpenAIFetch,
   proxyUrl: string | null | undefined,
 ): Promise<string> {
   const lookupGeneration = generation
@@ -83,7 +84,7 @@ async function lookUpReleaseVersion(
  * answer is reused so background catalog refreshes stay off the registry.
  */
 export function resolveOpenAICodexClientVersion(options: {
-  fetchOverride?: typeof fetch
+  fetchOverride?: OpenAIFetch
   proxyUrl?: string | null
   forceRefresh?: boolean
 } = {}): Promise<string> {

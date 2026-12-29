@@ -5,6 +5,7 @@ import * as path from 'path'
 // Static import: the environment below is switched after module load, and
 // `getOauthAccountUuid` reads it at call time.
 import { getOauthAccountUuid } from './auth.js'
+import { getGlobalConfig } from './config.js'
 
 // `metadata.user_id.account_uuid` must be the account the injected token belongs
 // to. The CLI cannot work that out itself (an env-injected token has no profile
@@ -14,6 +15,7 @@ const ENV_KEYS = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_CODE_ACCOUNT_UUID',
   'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_ENTRYPOINT',
   'CLAUDE_CODE_USE_BEDROCK',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
@@ -54,6 +56,23 @@ describe('getOauthAccountUuid', () => {
     delete process.env.CLAUDE_CODE_ACCOUNT_UUID
 
     expect(getOauthAccountUuid()).toBe('')
+  })
+
+  test('a desktop token without a host UUID cannot borrow the CLI login', () => {
+    delete process.env.CLAUDE_CODE_ACCOUNT_UUID
+    const config = getGlobalConfig()
+    const previous = config.oauthAccount
+    const entrypoint = process.env.CLAUDE_CODE_ENTRYPOINT
+    try {
+      process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
+      config.oauthAccount = { accountUuid: 'old-cli', emailAddress: 'cli@example.test' }
+      expect(getOauthAccountUuid()).toBe('')
+    } finally {
+      if (previous === undefined) delete config.oauthAccount
+      else config.oauthAccount = previous
+      if (entrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT
+      else process.env.CLAUDE_CODE_ENTRYPOINT = entrypoint
+    }
   })
 
   test('is not reported when Anthropic OAuth is not the active auth', () => {

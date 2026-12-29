@@ -18,14 +18,28 @@ describe('Codex request compression', () => {
       const headers = new Headers({ 'Content-Type': 'application/json', 'Content-Length': '1' })
       const body = await encodeOpenAIRequestBody(plain, headers)
       expect(compress).toHaveBeenCalledWith(Buffer.from(plain), { level: 3 })
+      if (typeof body === 'string') throw new Error('Expected a compressed body')
       expect(body).toBeInstanceOf(Uint8Array)
-      expect(Buffer.from(await Bun.zstdDecompress(body as Uint8Array)).toString('utf8')).toBe(plain)
+      expect(Buffer.from(await Bun.zstdDecompress(body)).toString('utf8')).toBe(plain)
       expect(headers.get('content-encoding')).toBe('zstd')
       expect(headers.has('content-length')).toBe(false)
-      expect(getRequestBodyAudit(body)).toEqual({ plainBody: plain, requestEncoding: 'zstd', requestPlainBytes: Buffer.byteLength(plain), requestWireBytes: (body as Uint8Array).byteLength })
-      expect(getRequestBodyAudit(new Uint8Array(body as Uint8Array))).toBeUndefined()
+      expect(getRequestBodyAudit(body)).toEqual({ plainBody: plain, requestEncoding: 'zstd', requestPlainBytes: Buffer.byteLength(plain), requestWireBytes: body.byteLength })
+      expect(getRequestBodyAudit(new Uint8Array(body))).toBeUndefined()
       expect(getRequestBodyAudit(plain)).toBeUndefined()
     } finally { compress.mockRestore() }
+  })
+
+  test('converts only the encoded bytes of a shared buffer view to a fetch body', async () => {
+    deleteEnvWithLegacy(process.env, 'OPENAI_REQUEST_COMPRESSION')
+    const encoded = Bun.zstdCompressSync('fixture')
+    const shared = Buffer.from(new SharedArrayBuffer(encoded.length + 2), 1, encoded.length)
+    shared.set(encoded)
+    using compress = spyOn(Bun, 'zstdCompress').mockResolvedValue(shared)
+    const body = await encodeOpenAIRequestBody('fixture', new Headers())
+    if (typeof body === 'string') throw new Error('Expected a compressed body')
+    expect(body.buffer).toBeInstanceOf(ArrayBuffer)
+    expect(Buffer.compare(body, encoded)).toBe(0)
+    expect(getRequestBodyAudit(body)?.plainBody).toBe('fixture')
   })
 
   test('honors compatibility opt-out and never double encodes an existing content encoding', async () => {
@@ -53,15 +67,15 @@ describe('Codex request compression', () => {
 
   test('checks cancellation after asynchronous encoding before registering or submitting', async () => {
     deleteEnvWithLegacy(process.env, 'OPENAI_REQUEST_COMPRESSION')
-    let release!: (value: Uint8Array) => void
-    const compress = spyOn(Bun, 'zstdCompress').mockImplementation(() => new Promise(resolve => { release = resolve }))
+    const encoded = Promise.withResolvers<Buffer>()
+    const compress = spyOn(Bun, 'zstdCompress').mockReturnValue(encoded.promise)
     try {
       const abort = new AbortController()
       const headers = new Headers()
       const pending = encodeOpenAIRequestBody('fixture', headers, abort.signal)
       abort.abort()
-      const result = new Uint8Array([1, 2, 3])
-      release(result)
+      const result = Buffer.from([1, 2, 3])
+      encoded.resolve(result)
       await expect(pending).rejects.toThrow()
       expect(headers.has('content-encoding')).toBe(false)
       expect(getRequestBodyAudit(result)).toBeUndefined()

@@ -7,7 +7,7 @@
  * server so the headers are the ones axios really sends, not the ones passed in.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -16,8 +16,12 @@ import { CLAUDE_CODE_COMPAT_VERSION } from '../../constants/claudeCodeCompatibil
 // the local OAuth config, and modules first loaded under that value would keep
 // their ant-only module-level branches for the rest of a shared test process.
 import { HahaOAuthService } from '../../server/services/hahaOAuthService.js'
-import { exchangeCodeForTokens } from './client.js'
+import { clearOAuthTokenCache } from '../../utils/auth.js'
+import * as storage from '../../utils/secureStorage/index.js'
+import { exchangeCodeForTokens, requestConsoleApiKey } from './client.js'
 import { getOauthProfileFromOauthToken } from './getOauthProfile.js'
+import { AuthCodeListener } from './auth-code-listener.js'
+import { OAuthService } from './index.js'
 
 // The axios release the Claude Code CLI ships. Its default User-Agent is part of
 // the wire identity, so a dependency bump has to be a deliberate decision.
@@ -35,6 +39,9 @@ const ENV_KEYS = [
   'USE_LOCAL_OAUTH',
   'CLAUDE_LOCAL_OAUTH_API_BASE',
   'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_CUSTOM_OAUTH_URL',
+  'NO_PROXY',
+  'no_proxy',
 ] as const
 
 const originalEnv = Object.fromEntries(
@@ -52,19 +59,43 @@ beforeAll(async () => {
     hostname: '127.0.0.1',
     async fetch(req) {
       const url = new URL(req.url)
+      const body = await req.text()
       recorded.push({
         method: req.method,
         path: url.pathname,
         headers: Object.fromEntries(req.headers.entries()),
-        body: await req.text(),
+        body,
       })
       if (url.pathname === '/v1/oauth/token') {
+        const { code, refresh_token } = JSON.parse(body)
+        if (refresh_token === 'no-scope-echo') {
+          return Response.json({
+            access_token: 'replacement',
+            refresh_token: 'replacement-refresh',
+            expires_in: 3600,
+          })
+        }
+        if (code === 'malformed') {
+          return Response.json({ access_token: 'incomplete', scope: 'user:inference' })
+        }
+        if (code === 'manual-login') {
+          return Response.json({
+            access_token: 'access-token',
+            expires_in: 3600,
+            scope: 'user:inference',
+            account: { uuid: 'account-uuid', email_address: 'user@example.com' },
+            organization: { uuid: 'org-uuid' },
+          })
+        }
         return Response.json({
           access_token: 'access-token',
           refresh_token: 'refresh-token',
           expires_in: 3600,
           scope: 'user:inference user:profile',
         })
+      }
+      if (url.pathname === '/api/oauth/claude_cli/create_api_key') {
+        return Response.json({ raw_key: req.headers.get('authorization') === 'Bearer fixture' ? 'console-key' : [] })
       }
       if (url.pathname === '/api/oauth/profile') {
         return Response.json({
@@ -90,6 +121,9 @@ beforeAll(async () => {
   process.env.USE_LOCAL_OAUTH = '1'
   process.env.CLAUDE_LOCAL_OAUTH_API_BASE = `http://127.0.0.1:${server.port}`
   process.env.CLAUDE_CONFIG_DIR = configDir
+  delete process.env.CLAUDE_CODE_CUSTOM_OAUTH_URL
+  process.env.NO_PROXY = '127.0.0.1,localhost'
+  process.env.no_proxy = '127.0.0.1,localhost'
 })
 
 afterAll(async () => {
@@ -109,6 +143,111 @@ function lastRequest(pathname: string): Recorded {
 }
 
 describe('OAuth requests on the wire', () => {
+  test('Console key exchange validates the response before login updates storage', async () => {
+    expect(await requestConsoleApiKey('fixture')).toBe('console-key')
+    expect(lastRequest('/api/oauth/claude_cli/create_api_key').method).toBe('POST')
+    expect(await requestConsoleApiKey('malformed')).toBeNull()
+  })
+
+  test('a repeated browser callback completes without displacing the first redirect', async () => {
+    const listener = new AuthCodeListener()
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)])
+    try {
+      const port = await listener.start(0, '127.0.0.1')
+      const url = `http://127.0.0.1:${port}/callback?state=fixture&code=first`
+      const ready = listener.waitForAuthorization('fixture', async () => {})
+      const first = fetch(url, { redirect: 'manual', signal })
+      try {
+        expect(await ready).toBe('first')
+        const second = await fetch(url, { redirect: 'manual', signal })
+        expect(second.status).toBe(409)
+        listener.handleSuccessRedirect(['user:inference'])
+        expect((await first).status).toBe(302)
+      } finally {
+        controller.abort()
+        await first.catch(() => {})
+      }
+    } finally {
+      listener.close()
+    }
+  })
+
+  test('the automatic callback exchanges the code and redirects the waiting browser', async () => {
+    const service = new OAuthService()
+    const browser = Promise.withResolvers<Response>()
+    const tokens = await service.startOAuthFlow(async (_manualUrl, automaticUrl) => {
+      if (!automaticUrl) throw new Error('Missing automatic URL')
+      const params = new URL(automaticUrl).searchParams
+      const redirect = params.get('redirect_uri')
+      const state = params.get('state')
+      if (!redirect || !state) throw new Error('Incomplete login URL')
+      const callback = new URL(redirect)
+      callback.searchParams.set('state', state)
+      callback.searchParams.set('code', 'auto-login')
+      browser.resolve(await fetch(callback, { redirect: 'manual' }))
+    }, { skipBrowserOpen: true })
+    expect(tokens.refreshToken).toBe('refresh-token')
+    expect((await browser.promise).status).toBe(302)
+    const body = JSON.parse(lastRequest('/v1/oauth/token').body)
+    expect(body.code).toBe('auto-login')
+    expect(body.redirect_uri).toMatch(/^http:\/\/localhost:\d+\/callback$/)
+  })
+
+  test('the CLI manual callback maps optional credentials, account and profile', async () => {
+    const service = new OAuthService()
+    const tokens = await service.startOAuthFlow(async manualUrl => {
+      const state = new URL(manualUrl).searchParams.get('state')
+      if (!state) throw new Error('Missing login state')
+      service.handleManualAuthCodeInput({ authorizationCode: 'manual-login', state })
+    }, { skipBrowserOpen: true })
+    expect(tokens).toMatchObject({
+      accessToken: 'access-token',
+      refreshToken: null,
+      scopes: ['user:inference'],
+      subscriptionType: 'max',
+      tokenAccount: { uuid: 'account-uuid', emailAddress: 'user@example.com', organizationUuid: 'org-uuid' },
+      profile: { organization: { uuid: 'org-uuid' } },
+    })
+    expect(tokens.expiresAt).toBeGreaterThan(Date.now())
+  })
+
+  test('an unrelated manual state cannot exchange an authorization code', async () => {
+    const service = new OAuthService()
+    const before = recorded.length
+    const flow = service.startOAuthFlow(async () => {
+      service.handleManualAuthCodeInput({ authorizationCode: 'unrelated', state: 'wrong' })
+    }, { skipBrowserOpen: true })
+    await expect(flow).rejects.toThrow(/state/i)
+    expect(recorded).toHaveLength(before)
+  })
+
+  test('cancelling after submitting the code discards the pending login', async () => {
+    const service = new OAuthService()
+    const flow = service.startOAuthFlow(async manualUrl => {
+      const state = new URL(manualUrl).searchParams.get('state')
+      if (!state) throw new Error('Missing login state')
+      service.handleManualAuthCodeInput({ authorizationCode: 'cancelled', state })
+      service.cleanup()
+    }, { skipBrowserOpen: true })
+    await expect(flow).rejects.toThrow(/cancel/i)
+  })
+
+  test('closing a waiting flow or failing to show the URLs settles the login', async () => {
+    const service = new OAuthService()
+    const waiting = service.startOAuthFlow(async () => service.cleanup(), { skipBrowserOpen: true })
+    await expect(waiting).rejects.toThrow(/cancel/i)
+    const failed = service.startOAuthFlow(async () => {
+      throw new Error('Cannot display login URL')
+    }, { skipBrowserOpen: true })
+    await expect(failed).rejects.toThrow('Cannot display login URL')
+  })
+
+  test('malformed token responses cannot create a login with an invalid expiry', async () => {
+    await expect(exchangeCodeForTokens('malformed', 'state', 'verifier', 54321))
+      .rejects.toThrow(/token/i)
+  })
+
   test('pins the axios version whose User-Agent the CLI sends', async () => {
     const pkg = JSON.parse(
       await fs.readFile(
@@ -148,6 +287,51 @@ describe('OAuth requests on the wire', () => {
     expect(req.headers['user-agent']).toBe(`axios/${OFFICIAL_AXIOS_VERSION}`)
     expect(req.headers.accept).toBe('application/json, text/plain, */*')
     expect(JSON.parse(req.body).redirect_uri).toBe('http://localhost:54322/callback')
+  })
+
+  test('desktop recovery requests its own scopes and never consults CLI storage', async () => {
+    using read = spyOn(storage, 'getSecureStorage').mockImplementation(() => {
+      throw new Error('Unexpected CLI storage access')
+    })
+    clearOAuthTokenCache()
+    const service = new HahaOAuthService()
+    await service.saveTokens({
+      accessToken: 'desktop-old',
+      refreshToken: 'desktop-refresh',
+      expiresAt: Date.now() + 3600_000,
+      scopes: ['user:inference'],
+      subscriptionType: 'pro',
+    })
+    const rotated = await service.recoverFromUnauthorized('desktop-old')
+    expect(rotated).toMatchObject({
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      subscriptionType: 'max',
+    })
+    expect(JSON.parse(lastRequest('/v1/oauth/token').body)).toMatchObject({
+      grant_type: 'refresh_token',
+      refresh_token: 'desktop-refresh',
+      scope: 'user:inference',
+    })
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  test('desktop recovery without a scope echo retains the desktop grant', async () => {
+    const service = new HahaOAuthService()
+    await service.saveTokens({
+      accessToken: 'desktop-old',
+      refreshToken: 'no-scope-echo',
+      expiresAt: Date.now() + 3600_000,
+      scopes: ['user:inference'],
+      subscriptionType: 'pro',
+    })
+    const rotated = await service.recoverFromUnauthorized('desktop-old')
+    expect(rotated).toMatchObject({
+      accessToken: 'replacement',
+      refreshToken: 'replacement-refresh',
+      scopes: ['user:inference'],
+    })
+    expect(await service.loadTokens()).toEqual(rotated)
   })
 
   test('profile lookup identifies as claude-code and bypasses caches', async () => {

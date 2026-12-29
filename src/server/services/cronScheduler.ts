@@ -30,6 +30,7 @@ import { SessionService } from './sessionService.js'
 import { resolveClaudeCodeRuntimePath } from './claudeCodeRuntimeService.js'
 import { sendTaskNotification } from './notificationService.js'
 import { ProviderService } from './providerService.js'
+import { hahaOAuthService } from './hahaOAuthService.js'
 import { SettingsService } from './settingsService.js'
 import { stripBOM } from '../../utils/jsonRead.js'
 import { isProviderManagedEnvVar } from '../../utils/managedEnvConstants.js'
@@ -1225,6 +1226,9 @@ export class CronScheduler {
         ...additionalDirectories.flatMap(directory => ['--add-dir', directory]),
         ...this.getRuntimeArgs(task),
       ])
+      if (!hahaOAuthService.syncDesktopOAuthEnv(childEnv)) {
+        throw ApiError.conflict('Claude OAuth login changed before the scheduled launch')
+      }
       assertHeld()
       proc = Bun.spawn(cliArgs, buildCronTaskSpawnOptions(workDir, childEnv))
     } catch (error) {
@@ -1398,6 +1402,7 @@ export class CronScheduler {
     const cleanEnv = await getProcessEnvWithTerminalShellEnvironment()
     delete cleanEnv.CLAUDE_CODE_OAUTH_TOKEN
     delete cleanEnv.CLAUDE_CODE_ACCOUNT_UUID
+    delete cleanEnv.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
     deleteEnvWithLegacy(cleanEnv, 'AGENT_TEAMS_ENABLED')
 
     if (this.shouldStripInheritedProviderEnv(task.providerId)) {
@@ -1434,6 +1439,9 @@ export class CronScheduler {
       cleanEnv,
     )
     const agentTeamsEnabled = await new SettingsService().getAgentTeamsEnabled()
+    const officialOAuthEnv = this.shouldMarkManagedOAuth(task.providerId)
+      ? await hahaOAuthService.prepareDesktopOAuthEnv(cleanEnv)
+      : undefined
 
     return {
       ...cleanEnv,
@@ -1450,9 +1458,7 @@ export class CronScheduler {
           }
         : {}),
       ...(explicitProviderEnv ?? {}),
-      ...(this.shouldMarkManagedOAuth(task.providerId)
-        ? await this.buildOfficialOAuthEnv()
-        : {}),
+      ...officialOAuthEnv,
       ...networkEnv,
       ...attributionHeaderEnv,
     }
@@ -1514,27 +1520,6 @@ export class CronScheduler {
     } catch {
       return true
     }
-  }
-
-  private async buildOfficialOAuthEnv(): Promise<Record<string, string>> {
-    const env: Record<string, string> = {
-      CLAUDE_CODE_ENTRYPOINT: 'claude-desktop',
-    }
-    try {
-      const { hahaOAuthService } = await import('./hahaOAuthService.js')
-      const token = await hahaOAuthService.ensureFreshAccessToken()
-      if (token) {
-        env.CLAUDE_CODE_OAUTH_TOKEN = token
-        const accountUuid = await hahaOAuthService.getAccountUuid(token)
-        if (accountUuid) env.CLAUDE_CODE_ACCOUNT_UUID = accountUuid
-      }
-    } catch (err) {
-      console.error(
-        '[cronScheduler] ensureFreshAccessToken failed:',
-        err instanceof Error ? err.message : err,
-      )
-    }
-    return env
   }
 
   // ─── Cleanup ───────────────────────────────────────────────────────────────
