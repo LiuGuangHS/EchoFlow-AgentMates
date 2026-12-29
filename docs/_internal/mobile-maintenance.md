@@ -20,7 +20,7 @@ order: 30
 
 原路径保留兼容入口，包含应用设置页使用的推送链接和既有发布引用。原文未统一标注编写日期；正文中的日期、历史包身份、验证数字和未验证标记均保留。字体许可仍在 [mobile/assets/fonts/OFL.txt](../../mobile/assets/fonts/OFL.txt)，移动端许可仍在 [mobile/LICENSE](../../mobile/LICENSE)，未随资料整理改写。
 
-除 Markdown 链接重定位、标题层级调整及现行产品称谓统一外，下文保留原文。代码路径仍按来源文件的模块或仓库根目录解释；命令按各节原有工作目录说明执行，不以 `docs/_internal/` 为工作目录。
+除 Markdown 链接重定位、标题层级调整、现行产品称谓统一和下文更新的发布操作外，其余内容保留原文。代码路径仍按来源文件的模块或仓库根目录解释；命令按各节原有工作目录说明执行，不以 `docs/_internal/` 为工作目录。
 
 **保留的口径差异，尚未在此次整理中核验：**
 
@@ -238,7 +238,9 @@ Android FCM 如果需要启用，在 EAS production 环境设置文件变量 `CC
 
 移动端使用独立的用户版本号，只由 `scripts/release.ts --mobile` 显式递增；release-please 不再同步 `mobile/package.json` 和 `mobile/app.json`。这两个文件是移动端交付指纹的一部分，若每次桌面发版都改版本号，指纹必然变化，会导致每个桌面版本都重新构建手机包。
 
-桌面专用改动（移动端未 import 的共享文件）、测试、文档和生成文件不触发新包。`scripts/mobile-release.ts` 对比该平台**上一次成功交付**的输入摘要：摘要不变时 Android 把上次 APK 挂到新 Release（不重新构建），iOS 直接跳过；摘要变了但移动版本没递增会阻止发布，提示先 bump 版本。
+以 [移动交付脚本](../../scripts/mobile-release.ts) 的 `isBuildInput` 和 `fingerprintInputs` 为准。输入包括移动代码、插件、依赖、资源、构建配置、实际导入的共享运行时代码和部分交付脚本。脚本排除 Markdown、常规 JS/TS 测试、`__tests__` 等指定路径，不排除所有测试和生成文件。例如本地原生模块内的 Kotlin 测试也可能计入。无法解析的本地运行时依赖会阻止规划。
+
+按平台对比**上一次成功交付**，不是上一个桌面标签。没有历史记录时按首发处理。摘要不变时，Android 校验并复用原 APK，为新标签生成记录，iOS 跳过。摘要变化但移动版本不变时，脚本拒绝移动交付，桌面不会自动回滚。应在确定桌面标签前决定是否升级移动版本，不能事后改动已发布的标签。
 
 ### 日常发版
 
@@ -252,13 +254,13 @@ bun run scripts/release.ts patch --dry
 bun run scripts/release.ts patch --mobile patch --dry
 ```
 
-移动端的 `mobile/app.json#expo.version` 和 `mobile/package.json#version` 必须一致。Release 脚本只在显式传入 `--mobile` 时更新这两个文件。生产代码变化而用户版本未升级会阻止移动端交付，提示先补版本；不会影响已经发布的桌面产物。
+移动端的 `mobile/app.json#expo.version` 和 `mobile/package.json#version` 必须一致。如果桌面版本已经准备好，把示例中第一个 `patch` 换成该版本号，否则会再递增一次桌面版本。`--dry` 只预览版本文件，不检查已发布附件，也不等于移动交付规划。非预览模式会建分支并提交，执行前按[贡献指南](../internals/contributing.md#发版步骤)确认授权和工作区。
 
-移动端调用由 `Release Desktop` 在正式发布完成后显式执行，不依赖 `release.published` 事件。GitHub Token 产生的 Release 事件不能用来可靠触发另一条工作流。
+[Release Please](../../.github/workflows/release-please.yml) 的 `promote-release` 公开桌面版本成功后，仅在 `MOBILE_RELEASE_ENABLED=true` 时调用 `Release Mobile`，不依赖 `release.published` 事件。`MOBILE_RELEASE_PLATFORM` 只选择平台，不负责启用交付。`Release Desktop` 暂存草稿不会触发移动交付。
 
 每个平台在 Release 附件中保存 `mobile-release-ios.json` 或 `mobile-release-android.json`。它们记录该平台成功交付的源码提交、构建输入摘要、移动版本和 EAS build ID；安卓另含 APK 名称及 SHA-256。iOS 成功仅代表上传完成，不代表苹果审核通过。
 
-判定覆盖移动端代码、插件、依赖、资源、构建配置，以及移动端实际导入的共享源码和运行时传递依赖（不沿仅类型导入扩展）；未被移动端使用的共享文件不会触发移动发布。测试、文档和生成文件不触发新包。无法解析的本地运行时依赖会阻止发布，避免误判为无需更新。它对比该平台上一次成功交付，而不是上一个桌面标签，所以之前失败的交付不会被漏过。没有历史记录时执行首发。
+若桌面版本成为 GitHub Latest，Android 直连和桌面中继可能在附件到齐前无法检查更新。只保留旧版官网链接不能恢复这两条路径。公开前确认是否接受这个窗口；公开后分别核对官网、直连和中继，确认同一标签下的 APK 与记录匹配。没有安排移动交付时，窗口可能持续到后续版本补齐记录。
 
 ### 失败重试与只读预览
 
