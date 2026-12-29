@@ -256,6 +256,17 @@ function applyModel1mSupport(model: string, enabled: boolean | undefined): strin
   return `${trimmed.replace(/\[1m\]$/i, '').replace(/:1m$/i, '').trim()}[1m]`
 }
 
+// Activation writes both the main pick and its runtime mapping. A model alone
+// can also be an explicit selection from an older settings file.
+export function isManagedProviderDefault(
+  provider: SavedProvider,
+  model: string | undefined,
+  env: unknown,
+): boolean {
+  return model === provider.models.main && isRecord(env) &&
+    env.ANTHROPIC_MODEL === applyModel1mSupport(model, provider.model1mSupport?.main)
+}
+
 function applyModel1mSupportMapping(
   models: SavedProvider['models'],
   model1mSupport: SavedProvider['model1mSupport'] | undefined,

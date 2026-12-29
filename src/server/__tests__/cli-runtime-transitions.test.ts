@@ -322,6 +322,16 @@ describe.skipIf(process.platform === 'win32')('WebSocket CLI runtime transitions
     expect(conversationService.startSession).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['deepseek-v4-pro', undefined],
+    ['deepseek-v4-flash', 'deepseek-v4-pro'],
+  ] as const)('inherits the provider default only when the managed environment agrees (%s)', async (envModel, expectedModel) => {
+    spyOn(ProviderService.prototype, 'getManagedSettings').mockResolvedValue({
+      model: 'deepseek-v4-pro', env: { ANTHROPIC_MODEL: envModel },
+    })
+    expect((await getRuntimeSettings(sessionId)).model).toBe(expectedModel)
+  })
+
   it('blocks input after an accepted installed CLI restart fails and recovers only with fresh input after a valid selection', async () => {
     launchInfo.cliRuntimeId = 'bundled'
     const accepted = deferred()
