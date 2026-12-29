@@ -1891,6 +1891,38 @@ test("after any failure, the user's next message tells the lead which members to
   }
 }, 60_000)
 
+test('a fast member failure survives a delayed delivery receipt and reaches the lead once', async () => {
+  const { memberControl } = await import('./teamRuntimeControl.js')
+  const harness = await startHarness(['reader'])
+  try {
+    await harness.waitFor(async () => (await harness.leadNotifications()).length === 1, 'initial turn report')
+    const send = harness.service.sendMessage.bind(harness.service)
+    let failedBeforeReceipt = false
+    const delayed = spyOn(harness.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      const accepted = await send(...args)
+      if (accepted && args[0] === harness.memberIds.reader) {
+        await harness.waitFor(async () => (await harness.leadNotifications()).some(item => item.idleReason === 'failed'), 'fast failure')
+        failedBeforeReceipt = true
+      }
+      return accepted
+    })
+    try {
+      harness.replies.push('FIXTURE_ERROR:Credit balance is too low')
+      await messageMember(harness, 'reader', 'team-lead', 'Check the report')
+      await harness.waitFor(async () => failedBeforeReceipt && !memberControl((await harness.teamMember('reader'))!).mailDelivery, 'delivery receipt')
+    } finally {
+      delayed.mockRestore()
+    }
+    const notices = await userMessagesLead(harness)
+    await userMessagesLead(harness, notices)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toContain('reader (stopped on an error: Credit balance is too low)')
+    expect(harness.memberRequests('reader')).toHaveLength(2)
+  } finally {
+    await harness.cleanup()
+  }
+}, 30_000)
+
 test('stopping and resuming the team repeatedly is never mistaken for a crash loop', async () => {
   const h = await startHarness(['reader'])
   try {

@@ -792,7 +792,10 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
   try {
     accepted = await conversationService.sendMessage(worker.sessionId, text, undefined, {
       messageUuid: id,
-      onCommitted: () => worker.unstartedMail?.add(id),
+      onCommitted: () => {
+        worker.unstartedMail?.add(id)
+        if (!command) clearFailure(worker)
+      },
       canSend: () => {
         const team = readTeamFile(launch.plan.teamName)
         const member = team?.members.find(candidate => candidate.sessionId === worker.sessionId)
@@ -870,9 +873,8 @@ async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, me
     worker.shutdownTurnPending = true
   }
   const text = formatTeammateMessages(messages)
-  if (!await sendWorkerMail(launch, worker, messages, starts ? `${worker.brief}\n\n${text}` : text, starts)) return false
   const interrupted = worker.retryInterrupted
-  clearFailure(worker)
+  if (!await sendWorkerMail(launch, worker, messages, starts ? `${worker.brief}\n\n${text}` : text, starts)) return false
   if (interrupted) {
     await updateWorkerEntry(launch, worker, ({ retryInterrupted: _interrupted, ...entry }) =>
       entry.isActive ? withoutFailure(entry) : entry,
