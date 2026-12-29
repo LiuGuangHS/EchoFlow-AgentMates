@@ -70,6 +70,8 @@ import {
   promptRequestSchema,
   type HookCallback,
   type HookCallbackMatcher,
+  type LocalHookJSONOutput,
+  type LocalSyncHookJSONOutput,
   type PromptRequest,
   type PromptResponse,
   isAsyncHookJSONOutput,
@@ -79,7 +81,6 @@ import {
 import type {
   HookEvent,
   HookInput,
-  HookJSONOutput,
   NotificationHookInput,
   PostToolUseHookInput,
   PostToolUseFailureHookInput,
@@ -105,9 +106,7 @@ import type {
   PermissionRequestHookInput,
   ElicitationHookInput,
   ElicitationResultHookInput,
-  PermissionUpdate,
   ExitReason,
-  SyncHookJSONOutput,
   AsyncHookJSONOutput,
 } from 'src/entrypoints/agentSdkTypes.js'
 import type { StatusLineCommandInput } from '../types/statusLine.js'
@@ -389,7 +388,7 @@ export type AggregatedHookResult = {
  */
 function validateHookJson(
   jsonString: string,
-): { json: HookJSONOutput } | { validationError: string } {
+): { json: LocalHookJSONOutput } | { validationError: string } {
   const parsed = jsonParse(jsonString)
   const validation = hookJSONOutputSchema().safeParse(parsed)
   if (validation.success) {
@@ -405,7 +404,7 @@ function validateHookJson(
 }
 
 function parseHookOutput(stdout: string): {
-  json?: HookJSONOutput
+  json?: LocalHookJSONOutput
   plainText?: string
   validationError?: string
 } {
@@ -459,7 +458,7 @@ function parseHookOutput(stdout: string): {
 }
 
 function parseHttpHookOutput(body: string): {
-  json?: HookJSONOutput
+  json?: LocalHookJSONOutput
   validationError?: string
 } {
   const trimmed = body.trim()
@@ -506,7 +505,7 @@ function processHookJSONOutput({
   exitCode,
   durationMs,
 }: {
-  json: SyncHookJSONOutput
+  json: LocalSyncHookJSONOutput
   command: string
   hookName: string
   toolUseID: string
@@ -2177,7 +2176,7 @@ async function* executeHooks({
     }
     try {
       return (jsonInputResult = { ok: true, value: jsonStringify(hookInput) })
-    } catch (error) {
+    } catch (error: unknown) {
       logError(
         Error(`Failed to stringify hook ${hookName} input`, { cause: error }),
       )
@@ -2249,7 +2248,7 @@ async function* executeHooks({
 
     try {
       const jsonInputRes = getJsonInput()
-      if (!jsonInputRes.ok) {
+      if (jsonInputRes.ok === false) {
         yield {
           message: createAttachmentMessage({
             type: 'hook_error_during_execution',
@@ -2456,7 +2455,7 @@ async function* executeHooks({
           return
         }
 
-        if (httpJson) {
+        if (httpJson && isSyncHookJSONOutput(httpJson)) {
           const processed = processHookJSONOutput({
             json: httpJson,
             command: hook.url,
@@ -4199,7 +4198,7 @@ export async function* executePermissionRequestHooks<ToolInput>(
   toolInput: ToolInput,
   toolUseContext: ToolUseContext,
   permissionMode?: string,
-  permissionSuggestions?: PermissionUpdate[],
+  permissionSuggestions?: PermissionRequestHookInput['permission_suggestions'],
   signal?: AbortSignal,
   timeoutMs: number = TOOL_HOOK_EXECUTION_TIMEOUT_MS,
   requestPrompt?: (

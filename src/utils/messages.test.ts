@@ -1,7 +1,8 @@
-import { describe, expect, expectTypeOf, test } from 'bun:test'
+import { describe, expect, expectTypeOf, spyOn, test } from 'bun:test'
 import { APIError } from '@anthropic-ai/sdk'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import { BUSINESS_ERROR_CODES } from '../constants/businessErrors.js'
+import * as growthbook from '../services/analytics/growthbook.js'
 import {
   getAssistantMessageFromError,
   getImageTooLargeErrorMessage,
@@ -14,6 +15,10 @@ import {
   createAssistantMessage,
   createCompactBoundaryMessage,
   createUserMessage,
+  getMessagesAfterCompactBoundary,
+  mergeUserContentBlocks,
+  mergeUserMessages,
+  normalizeAttachmentForAPI,
   normalizeMessages,
   normalizeMessagesForAPI,
   normalizeContentFromAPI,
@@ -50,6 +55,62 @@ function toolResult(id: string) {
     ] as ContentBlockParam[],
   })
 }
+
+test('synthetic assistant replies and errors have the SDK nullable usage fields', () => {
+  for (const reply of [
+    createAssistantMessage({ content: 'done' }),
+    createAssistantAPIErrorMessage({ content: 'failed' }),
+  ]) {
+    expect(reply.message.usage).toMatchObject({
+      fallback_credit: null,
+      output_tokens_details: null,
+      service_tier: null,
+      iterations: null,
+    })
+  }
+})
+
+test('without history snipping, normalization preserves the compact slice and skips nudges', () => {
+  const before = createUserMessage({ content: 'old' })
+  const boundary = createCompactBoundaryMessage('manual', 120, before.uuid)
+  const after = createUserMessage({ content: 'new' })
+  const history = [before, boundary, after]
+  expect(getMessagesAfterCompactBoundary(history)).toEqual([boundary, after])
+  const normalized = getMessagesAfterCompactBoundary(normalizeMessages(history))
+  expectTypeOf(normalized).toEqualTypeOf<NormalizedMessage[]>()
+  expect(normalized.map(item => item.uuid)).toEqual([boundary.uuid, after.uuid])
+  const merged = mergeUserMessages(before, after)
+  expect(merged.uuid).toBe(before.uuid)
+  expect(normalizeAttachmentForAPI({ type: 'context_efficiency' })).toEqual([])
+  expect(normalizeMessagesForAPI([after])[0]?.message.content).toBe('new')
+})
+
+test('tool result merging preserves string, media, reference and error shapes', () => {
+  using gate = spyOn(growthbook, 'checkStatsigFeatureGate_CACHED_MAY_BE_STALE').mockReturnValue(true)
+  const result = { type: 'tool_result', tool_use_id: 'tool' } satisfies ContentBlockParam
+  const reminder = { type: 'text', text: ' reminder ' } satisfies ContentBlockParam
+  const image = {
+    type: 'image',
+    source: { type: 'base64', media_type: 'image/png', data: 'AQID' },
+  } satisfies ContentBlockParam
+  expect(mergeUserContentBlocks([result], [reminder])).toEqual([
+    { ...result, content: 'reminder' },
+  ])
+  expect(mergeUserContentBlocks([{ ...result, content: ' ok ' }], [reminder])).toEqual([
+    { ...result, content: 'ok\n\nreminder' },
+  ])
+  expect(mergeUserContentBlocks([{ ...result, content: [image] }], [reminder])).toEqual([
+    { ...result, content: [image, { type: 'text', text: 'reminder' }] },
+  ])
+  const reference = {
+    ...result, content: [{ type: 'tool_reference', tool_name: 'Read' }],
+  } satisfies ContentBlockParam
+  expect(mergeUserContentBlocks([reference], [reminder])).toEqual([reference, reminder])
+  expect(mergeUserContentBlocks([{ ...result, is_error: true }], [image, reminder])).toEqual([
+    { ...result, is_error: true, content: 'reminder' },
+  ])
+  expect(reminder.text).toBe(' reminder ')
+})
 
 test('normalization keeps tool pairs and the compaction boundary across a transcript round trip', () => {
   const request = assistant('response', [toolUse('first'), toolUse('second')])

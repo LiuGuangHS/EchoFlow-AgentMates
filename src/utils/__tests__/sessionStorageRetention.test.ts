@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, type UUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { switchSession } from '../../bootstrap/state.js'
-import type { SessionId } from '../../types/ids.js'
+import { asSessionId } from '../../types/ids.js'
+import type { UserMessage } from '../../types/message.js'
+import { validateUuid } from '../uuid.js'
 import {
   clearSessionMessagesCache,
+  doesMessageExistInSession,
   flushSessionStorage,
   getLastSessionLog,
   getTranscriptPathForSession,
@@ -34,7 +37,7 @@ const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
 const originalTestPersistence = process.env.TEST_ENABLE_SESSION_PERSISTENCE
 const retention = (days: number) => setSessionSettingsCache({ settings: { cleanupPeriodDays: days }, errors: [] })
 let messageClock = 0
-const user = (content: string) => ({
+const user = (content: string): UserMessage => ({
   type: 'user' as const,
   uuid: randomUUID(),
   timestamp: new Date(1_700_000_000_000 + messageClock++).toISOString(),
@@ -44,15 +47,15 @@ const user = (content: string) => ({
 // Exercise the growing in-memory history used by QueryEngine without a model.
 describe('session retention transitions', () => {
   let tmpDir: string
-  let sessionId: SessionId
+  let sessionId: UUID
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'session-retention-'))
     process.env.CLAUDE_CONFIG_DIR = tmpDir
     process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
     resetProjectForTesting()
     clearSessionMessagesCache()
-    sessionId = randomUUID() as SessionId
-    switchSession(sessionId)
+    sessionId = randomUUID()
+    switchSession(asSessionId(sessionId))
     retention(365)
   })
   afterEach(async () => {
@@ -155,13 +158,51 @@ describe('session retention transitions', () => {
     expect(await fs.readFile(transcriptPath, 'utf8')).not.toContain('QUEUED PRIVATE PROMPT')
   })
 
+  it.each(['deleted', 'replaced'])('refuses a delivery receipt when its transcript was %s', async change => {
+    await recordTranscript([user('original turn')])
+    await flushSessionStorage()
+    const transcriptPath = getTranscriptPathForSession(sessionId)
+    await fs.rename(transcriptPath, transcriptPath + '.original')
+    if (change === 'replaced') await fs.writeFile(transcriptPath, 'replacement\n')
+    await expect(flushSessionStorage(randomUUID())).rejects.toThrow()
+    if (change === 'replaced') expect(await fs.readFile(transcriptPath, 'utf8')).toBe('replacement\n')
+    else await expect(fs.readFile(transcriptPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('keeps receipts out of the user chain and does not restore them after cleanup', async () => {
+    const id = validateUuid(sessionId)
+    if (!id) throw new Error('Invalid fixture session ID')
+    const first = user('old input')
+    const delivery = randomUUID()
+    const transcriptPath = getTranscriptPathForSession(sessionId)
+    await recordTranscript([first])
+    await flushSessionStorage(delivery)
+    clearSessionMessagesCache()
+    expect(await doesMessageExistInSession(id, delivery)).toBe(false)
+    expect((await getLastSessionLog(id))?.messages.map(row => row.uuid)).toEqual([first.uuid])
+    expect(await fs.readFile(transcriptPath, 'utf8')).toContain(delivery)
+    retention(0)
+    await fs.unlink(transcriptPath)
+    const disabled = randomUUID()
+    await flushSessionStorage(disabled)
+    await expect(fs.readFile(transcriptPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    retention(365)
+    const fresh = user('new input')
+    await recordTranscript([first, fresh])
+    await flushSessionStorage()
+    const saved = await fs.readFile(transcriptPath, 'utf8')
+    expect(saved).not.toContain(delivery)
+    expect(saved).not.toContain(disabled)
+    expect(JSON.parse(saved.trim())).toMatchObject({ uuid: fresh.uuid, parentUuid: null })
+  })
+
   it('attributes discarded queued messages to their original session across a switch', async () => {
     const privateMessage = user('PRIVATE QUEUED SESSION A')
     await recordTranscript([privateMessage] as never[])
-    switchSession(randomUUID() as SessionId)
+    switchSession(asSessionId(randomUUID()))
     retention(0)
     await flushSessionStorage()
-    switchSession(sessionId)
+    switchSession(asSessionId(sessionId))
     clearSessionMessagesCache()
     retention(365)
     const fresh = user('public session A')
@@ -248,7 +289,7 @@ describe('session retention transitions', () => {
     retention(0)
     await updatePrivateMetadata()
     expect(await fs.readFile(transcriptPath, 'utf8')).toBe(before)
-    expect(getCurrentSessionTitle(sessionId)).toBe('PRIVATE CUSTOM TITLE')
+    expect(getCurrentSessionTitle(asSessionId(sessionId))).toBe('PRIVATE CUSTOM TITLE')
   })
 
   it('synchronous metadata helpers do not recreate a removed transcript with enabled cached settings', async () => {

@@ -18,7 +18,15 @@ import {
   resetProjectForTesting,
   writeAgentMetadata,
 } from '../sessionStorage.js'
-import { createAssistantMessage, normalizeMessagesForAPI } from '../messages.js'
+import {
+  dequeue,
+  enqueue,
+  getCommandQueue,
+  popAllEditable,
+  remove,
+  resetCommandQueue,
+} from '../messageQueueManager.js'
+import { createAssistantMessage, createUserMessage, normalizeMessagesForAPI } from '../messages.js'
 import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import { asAgentId, asSessionId, type SessionId } from '../../types/ids.js'
 import type { CustomTitleMessage } from '../../types/logs.js'
@@ -313,6 +321,58 @@ describe('sessionStorage flush', () => {
     } finally {
       clearSessionMessagesCache()
       switchSession(previousSession, previousDir)
+    }
+  })
+
+  it('restores only editable queue items and records each operation in the session', async () => {
+    const transcriptPath = getTranscriptPathForSession(getSessionId())
+    resetCommandQueue()
+    try {
+      await recordTranscript([createUserMessage({ content: 'start queue' })])
+      enqueue({ mode: 'task-notification', value: 'notification' })
+      enqueue({ mode: 'prompt', value: 'hidden', isMeta: true })
+      enqueue({ mode: 'prompt', value: 'draft' })
+
+      const restored = popAllEditable('', 0)
+      expect(restored).toEqual({ text: 'draft', cursorOffset: 5, images: [] })
+      expect(popAllEditable('', 0)).toBeUndefined()
+      expect(getCommandQueue().map(command => command.value)).toEqual(['notification', 'hidden'])
+      expect(dequeue()?.value).toBe('notification')
+      remove(getCommandQueue())
+      await flushSessionStorage()
+
+      const entries = (await fs.readFile(transcriptPath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line))
+        .filter(entry => entry.type === 'queue-operation')
+      expect(entries.map(entry => [entry.operation, entry.content])).toEqual([
+        ['enqueue', 'notification'],
+        ['enqueue', 'hidden'],
+        ['enqueue', 'draft'],
+        ['popAll', 'draft'],
+        ['dequeue', undefined],
+        ['remove', undefined],
+      ])
+      for (const entry of entries) {
+        expect(entry.sessionId).toBe(getSessionId())
+        expect(new Date(entry.timestamp).toISOString()).toBe(entry.timestamp)
+      }
+    } finally {
+      resetCommandQueue()
+      await flushSessionStorage()
+    }
+  })
+
+  it('does not advance the cursor for an empty queued item', async () => {
+    resetCommandQueue()
+    try {
+      enqueue({ mode: 'prompt', value: '' })
+      enqueue({ mode: 'bash', value: 'echo' })
+      expect(popAllEditable('text', 1)).toEqual({ text: 'echo\ntext', cursorOffset: 6, images: [] })
+    } finally {
+      resetCommandQueue()
+      await flushSessionStorage()
     }
   })
 

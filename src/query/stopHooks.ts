@@ -1,6 +1,7 @@
 import { feature } from 'bun:bundle'
 import { getShortcutDisplay } from '../keybindings/shortcutFormat.js'
 import { getSessionId } from '../bootstrap/state.js'
+import { isMainConversation, type QuerySource } from '../constants/querySource.js'
 import { isExtractModeActive } from '../memdir/paths.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -22,6 +23,7 @@ import type {
   TombstoneMessage,
   ToolUseSummaryMessage,
 } from '../types/message.js'
+import { getAgentContext } from '../utils/agentContext.js'
 import { createAttachmentMessage } from '../utils/attachments.js'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
@@ -50,13 +52,11 @@ import { hasTeamWorkInProgress } from '../utils/swarm/teamActivity.js'
 const extractMemoriesModule = feature('EXTRACT_MEMORIES')
   ? (require('../services/extractMemories/extractMemories.js') as typeof import('../services/extractMemories/extractMemories.js'))
   : null
-const jobClassifierModule = feature('TEMPLATES')
-  ? (require('../jobs/classifier.js') as typeof import('../jobs/classifier.js'))
-  : null
+const jobClassifierModule: typeof import('../jobs/classifier.js') | null =
+  feature('TEMPLATES') ? require('../jobs/classifier.js') : null
 
 /* eslint-enable @typescript-eslint/no-require-imports */
 
-import type { QuerySource } from '../constants/querySource.js'
 import { executeAutoDream } from '../services/autoDream/autoDream.js'
 import { executePromptSuggestion } from '../services/PromptSuggestion/promptSuggestion.js'
 import { isBareMode, isEnvDefinedFalsy } from '../utils/envUtils.js'
@@ -135,7 +135,9 @@ export async function* handleStopHooks(
   // Outside the prompt-suggestion gate: the REPL /btw command and the
   // side_question SDK control_request both read this snapshot, and neither
   // depends on prompt suggestions being enabled.
-  if (querySource === 'repl_main_thread' || querySource === 'sdk') {
+  const hasAgentContext = !!toolUseContext.agentId || !!getAgentContext()
+  const isMainTurn = isMainConversation(querySource) && !hasAgentContext
+  if (isMainTurn) {
     saveCacheSafeParams(createCacheSafeParams(stopHookContext))
   }
 
@@ -150,8 +152,11 @@ export async function* handleStopHooks(
   if (
     feature('TEMPLATES') &&
     process.env.CLAUDE_JOB_DIR &&
-    querySource.startsWith('repl_main_thread') &&
-    !toolUseContext.agentId
+    isMainTurn &&
+    querySource !== 'sdk' &&
+    jobClassifierModule &&
+    'classifyAndWriteState' in jobClassifierModule &&
+    typeof jobClassifierModule.classifyAndWriteState === 'function'
   ) {
     // Full turn history — assistantMessages resets each queryLoop iteration,
     // so tool calls from earlier iterations (Agent spawn, then summary) need
@@ -159,13 +164,13 @@ export async function* handleStopHooks(
     const turnAssistantMessages = stopHookContext.messages.filter(
       (m): m is AssistantMessage => m.type === 'assistant',
     )
-    const p = jobClassifierModule!
-      .classifyAndWriteState(process.env.CLAUDE_JOB_DIR, turnAssistantMessages)
-      .catch(err => {
-        logForDebugging(`[job] classifier error: ${errorMessage(err)}`, {
-          level: 'error',
-        })
+    const p = Promise.resolve(
+      jobClassifierModule.classifyAndWriteState(process.env.CLAUDE_JOB_DIR, turnAssistantMessages),
+    ).catch(err => {
+      logForDebugging(`[job] classifier error: ${errorMessage(err)}`, {
+        level: 'error',
       })
+    })
     const timeout = Promise.withResolvers<void>()
     const timer = setTimeout(timeout.resolve, 60_000)
     timer.unref?.()
@@ -209,8 +214,9 @@ export async function* handleStopHooks(
   // Main thread only — the CU lock is a process-wide module-level variable,
   // so a subagent's stopHooks releasing it leaves the main thread's cleanup
   // seeing isLockHeldLocally()===false → no exit notification, and unhides
-  // mid-turn. Subagents don't start CU sessions so this is a pure skip.
-  if (!toolUseContext.agentId) {
+  // mid-turn. A background REPL query can hold its own lock, which query()'s
+  // finalizer releases using that query's turn token.
+  if (!hasAgentContext) {
     try {
       const { cleanupComputerUseAfterTurn } = await import(
         '../utils/computerUse/cleanup.js'

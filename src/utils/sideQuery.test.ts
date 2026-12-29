@@ -1,20 +1,34 @@
+import type { Tool } from '@anthropic-ai/sdk/resources/messages.js'
 import { expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { z } from 'zod/v4'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { getIsInteractive, setIsInteractive } from '../bootstrap/state.js'
 import { enableConfigs } from './config.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
-import { generatePermissionExplanation } from './permissions/permissionExplainer.js'
+import {
+  generatePermissionExplanation,
+  type PermissionExplanation,
+} from './permissions/permissionExplainer.js'
 import { sideQuery } from './sideQuery.js'
 
-const explanation = {
+const explanation: PermissionExplanation = {
   explanation: 'Lists the working directory.',
   reasoning: 'I need to inspect the project files.',
   risk: 'No files are changed.',
   riskLevel: 'LOW',
 }
+
+// Keep extra wire fields visible to the exact-match and omission checks below.
+const capturedRequest = z.looseObject({
+  max_tokens: z.number(),
+  tool_choice: z.looseObject({ type: z.string() }).optional(),
+  thinking: z.looseObject({ type: z.string() }).optional(),
+  tools: z.array(z.looseObject({ name: z.string() })).optional(),
+  stop_sequences: z.array(z.string()).optional(),
+})
 
 test('local proxy side queries keep their explicit small budget despite a provider reply budget', async () => {
   const { requests, headers } = await withCapturedRequests('claude-sonnet-4-6', () => {
@@ -36,13 +50,13 @@ async function withCapturedRequests<T>(
     type: 'tool_use', id: 'toolu_fixture', name: 'explain_command', input: explanation,
   }],
 ) {
-  const requests: Record<string, any>[] = []
+  const requests: z.infer<typeof capturedRequest>[] = []
   const headers: Headers[] = []
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     async fetch(request) {
-      const body = await request.json() as Record<string, any>
+      const body = capturedRequest.parse(await request.json())
       requests.push(body)
       headers.push(request.headers)
       if (model === 'claude-fable-5-1' &&
@@ -100,7 +114,7 @@ test('permission explanations work with Fable 5.1 without forced tool choice', a
   })
   expect(headers[0]?.get('anthropic-beta')).toContain('thinking-binding-controls-2026-08-01')
   expect(JSON.stringify(requests[0]?.system)).toContain('explain_command')
-  expect(requests[0]?.tools.map((tool: any) => tool.name)).toEqual(['explain_command'])
+  expect(requests[0]?.tools?.map(tool => tool.name)).toEqual(['explain_command'])
 })
 
 test('Fable side classifiers retain output headroom and omit incompatible sampling controls', async () => {
@@ -141,8 +155,8 @@ test('permission explanation rejects missing or invalid tool results', async () 
 
 test('Fable any-tool side queries retain all choices and require a tool result in the prompt', async () => {
   const tools = ['first_result', 'second_result'].map(name => ({
-    name, input_schema: { type: 'object' as const, properties: {} },
-  }))
+    name, input_schema: { type: 'object', properties: {} },
+  } satisfies Tool))
   const { requests } = await withCapturedRequests('claude-fable-5-1', () => sideQuery({
     model: 'claude-fable-5-1', messages: [{ role: 'user', content: 'Return result' }],
     tools, tool_choice: { type: 'any' }, thinking: 2048, max_tokens: 4096,
@@ -151,7 +165,7 @@ test('Fable any-tool side queries retain all choices and require a tool result i
   expect(requests[0]?.tool_choice).toEqual({ type: 'auto', disable_parallel_tool_use: true })
   expect(requests[0]?.tools).toEqual(tools)
   expect(JSON.stringify(requests[0]?.system)).toContain('calling one of the provided tools')
-  expect(requests[0]?.thinking.type).toBe('adaptive')
+  expect(requests[0]?.thinking?.type).toBe('adaptive')
   expect(requests[0]?.max_tokens).toBe(4096)
 })
 

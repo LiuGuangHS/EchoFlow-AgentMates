@@ -1,4 +1,4 @@
-import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js'
+import { readAssistantOutput, type StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { extractTextContent } from 'src/utils/messages.js'
 
 export class PrintPartialOutputTracker {
@@ -8,7 +8,7 @@ export class PrintPartialOutputTracker {
   private previousResponseText = ''
   private previousResponseIsKnownError = false
 
-  observe(message: SDKMessage): void {
+  observe(message: StdoutMessage): void {
     if (
       (message.type === 'system' &&
         message.subtype === 'compact_boundary') ||
@@ -24,11 +24,14 @@ export class PrintPartialOutputTracker {
       return
     }
 
-    const text = extractTextContent(message.message.content)
-    if (this.responseId !== message.message.id) {
+    const output = readAssistantOutput(message.message)
+    if (!output || output.id === null) return
+    const text = extractTextContent(output.content)
+    if (output.id === undefined && !text) return
+    if (this.responseId !== output.id) {
       this.previousResponseText = this.responseText
       this.previousResponseIsKnownError = this.responseIsKnownError
-      this.responseId = message.message.id
+      this.responseId = output.id
       this.responseText = ''
       this.responseIsKnownError = false
     }

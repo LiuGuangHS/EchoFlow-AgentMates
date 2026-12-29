@@ -4,7 +4,7 @@ import { createSessionMessageInbox, isPendingSessionMessage, sessionMessageUuid 
 import { feature } from 'bun:bundle'
 import { readFile, stat } from 'fs/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { dirname } from 'path'
+import { dirname, resolve } from 'path'
 import {
   downloadUserSettings,
   redownloadUserSettings,
@@ -68,8 +68,8 @@ import {
   writeToStdout,
   registerProcessOutputErrorHandlers,
 } from 'src/utils/process.js'
+import { PRODUCT_CLI_COMMAND } from 'src/utils/productIdentity.generated.js'
 import type { Stream } from 'src/utils/stream.js'
-import { EMPTY_USAGE } from 'src/services/api/logging.js'
 import {
   loadConversationForResume,
   ResumeMessageNotFoundError,
@@ -93,7 +93,7 @@ import {
 import { parsePluginIdentifier } from 'src/utils/plugins/pluginIdentifier.js'
 import { validateUuid } from 'src/utils/uuid.js'
 import { fromArray } from 'src/utils/generators.js'
-import { ask } from 'src/QueryEngine.js'
+import { ask, executionErrorResult } from 'src/QueryEngine.js'
 import type { PermissionPromptTool } from 'src/utils/queryHelpers.js'
 import {
   createFileStateCacheWithSizeLimit,
@@ -132,7 +132,11 @@ import type {
   SDKControlMcpSetServersResponse,
   SDKControlReloadPluginsResponse,
 } from 'src/entrypoints/sdk/controlTypes.js'
-import type { PermissionMode } from '@anthropic-ai/claude-agent-sdk'
+import {
+  isFutureControlRequest,
+  type FutureControlRequest,
+} from 'src/entrypoints/sdk/controlTypes.js'
+import { isExternalPermissionMode } from 'src/utils/permissions/PermissionMode.js'
 import type { PermissionMode as InternalPermissionMode } from 'src/types/permissions.js'
 import { cwd } from 'process'
 import { getCwd } from 'src/utils/cwd.js'
@@ -227,6 +231,7 @@ import {
   hydrateFromCCRv2InternalEvents,
   resetSessionFilePointer,
   doesMessageExistInSession,
+  restoreSessionMessageHistory,
   findUnresolvedToolUse,
   recordAttributionSnapshot,
   saveAgentSetting,
@@ -404,6 +409,7 @@ import { initializeGrowthBook } from '../services/analytics/growthbook.js'
 import { errorMessage, toError } from '../utils/errors.js'
 import { sleep } from '../utils/sleep.js'
 import { isExtractModeActive } from '../memdir/paths.js'
+import { proactiveModule, PROACTIVE_UNAVAILABLE } from '../proactive/runtime.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
 
 // Dead code elimination: conditional imports
@@ -411,10 +417,6 @@ import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
 const coordinatorModeModule = feature('COORDINATOR_MODE')
   ? (require('../coordinator/coordinatorMode.js') as typeof import('../coordinator/coordinatorMode.js'))
   : null
-const proactiveModule =
-  feature('PROACTIVE') || feature('KAIROS')
-    ? (require('../proactive/index.js') as typeof import('../proactive/index.js'))
-    : null
 const cronSchedulerModule = feature('AGENT_TRIGGERS')
   ? (require('../utils/cronScheduler.js') as typeof import('../utils/cronScheduler.js'))
   : null
@@ -799,11 +801,14 @@ export async function runHeadless(
   // (e.g. env was injected by the SDK transport after argv parsing).
   if (
     (feature('PROACTIVE') || feature('KAIROS')) &&
-    proactiveModule &&
-    !proactiveModule.isProactiveActive() &&
     isEnvTruthy(process.env.CLAUDE_CODE_PROACTIVE)
   ) {
-    proactiveModule.activateProactive('command')
+    if (!proactiveModule) {
+      process.stderr.write(`Error: ${PROACTIVE_UNAVAILABLE}\n`)
+      gracefulShutdownSync(1)
+      return
+    }
+    if (!proactiveModule.isProactiveActive()) proactiveModule.activateProactive('command')
   }
 
   // Periodically force a full GC to keep memory usage in check
@@ -944,6 +949,7 @@ export async function runHeadless(
   const {
     messages: initialMessages,
     turnInterruptionState,
+    inboxHistoryPath,
     agentSetting: resumedAgentSetting,
   } = await loadInitialMessages(setAppState, {
     continue: options.continue,
@@ -1111,8 +1117,10 @@ export async function runHeadless(
   // read for the exit code / final result. Avoid accumulating every message in
   // memory for the entire session.
   const needsFullArray = options.outputFormat === 'json' && options.verbose
-  const messages: SDKMessage[] = []
-  let lastMessage: SDKMessage | undefined
+  // Verbose JSON also carries CLI-only system events (e.g. delivery receipts).
+  type OutputMessage = Extract<StdoutMessage, { type: SDKMessage['type'] }>
+  const messages: OutputMessage[] = []
+  let lastMessage: OutputMessage | undefined
   const partialOutputTracker = new PrintPartialOutputTracker()
   // Streamlined mode transforms messages when CLAUDE_CODE_STREAMLINED_OUTPUT=true and using stream-json
   // Build flag gates this out of external builds; env var is the runtime opt-in for ant builds
@@ -1141,8 +1149,11 @@ export async function runHeadless(
         effectivePermissionPromptToolName === 'stdio',
     },
     turnInterruptionState,
+    inboxHistoryPath,
   )) {
-    partialOutputTracker.observe(message)
+    if (options.outputFormat !== 'json' && options.outputFormat !== 'stream-json') {
+      partialOutputTracker.observe(message)
+    }
 
     if (transformToStreamlined) {
       // Streamlined mode: transform messages and stream immediately
@@ -1343,6 +1354,7 @@ function runHeadlessStreaming(
     outputFormat: string | undefined
   },
   turnInterruptionState?: TurnInterruptionState,
+  inboxHistoryPath?: string,
 ): AsyncIterable<StdoutMessage> {
   let running = false
   let runPhase:
@@ -1410,19 +1422,12 @@ function runHeadlessStreaming(
   // keeping it would double-emit status messages.
   setPermissionModeChangedListener(newMode => {
     // Only emit for SDK-exposed modes.
-    if (
-      newMode === 'default' ||
-      newMode === 'acceptEdits' ||
-      newMode === 'bypassPermissions' ||
-      newMode === 'plan' ||
-      newMode === (feature('TRANSCRIPT_CLASSIFIER') && 'auto') ||
-      newMode === 'dontAsk'
-    ) {
+    if (isExternalPermissionMode(newMode)) {
       output.enqueue({
         type: 'system',
         subtype: 'status',
         status: null,
-        permissionMode: newMode as PermissionMode,
+        permissionMode: newMode,
         uuid: randomUUID(),
         session_id: getSessionId(),
       })
@@ -2387,6 +2392,15 @@ function runHeadlessStreaming(
             }
           }
           const batchUuids = batch.map(c => c.uuid).filter(u => u !== undefined)
+          abortController = createAbortController()
+          const { signal } = abortController
+          // A dequeued delivery is invisible to cancelQueued(dequeueAllMatching).
+          // Release it synchronously on Stop until the engine starts input hooks.
+          const cancelPreparing = () => sessionMessageInbox.cancelQueued(matches => batch.filter(matches))
+          const onInputStart = () => signal.removeEventListener('abort', cancelPreparing)
+          if (isPendingSessionMessage(command.uuid)) {
+            signal.addEventListener('abort', cancelPreparing, { once: true })
+          }
           if (readLegacyProductEnv('SESSION_ID')) {
             output.enqueue({ type: 'system', subtype: 'input_turn_start', message_uuids: batchUuids, session_id: getSessionId(), uuid: randomUUID() })
           }
@@ -2434,6 +2448,12 @@ function runHeadlessStreaming(
             invalidateComputerUseSkillGate()
             clearCommandsCache()
             currentCommands = filterCommandsForHeadlessMode(await getCommands(cwd()))
+          }
+          if (signal.aborted) {
+            if (command.mode === 'task-notification') publishTaskNotification(command)
+            for (const uuid of batchUuids) notifyCommandLifecycle(uuid, 'completed')
+            output.enqueue(executionErrorResult(['Turn interrupted before execution.']))
+            continue
           }
           const appState = getAppState()
           const allMcpClients = [
@@ -2520,7 +2540,6 @@ function runHeadlessStreaming(
             }
           }
 
-          abortController = createAbortController()
           const turnStartTime = feature('FILE_PERSISTENCE')
             ? Date.now()
             : undefined
@@ -2544,6 +2563,7 @@ function runHeadlessStreaming(
               ),
               prompt: input,
               promptUuid: cmd.uuid,
+              onInputStart,
               isMeta: cmd.isMeta,
               isSynthetic: cmd.isSynthetic,
               skipSlashCommands: cmd.skipSlashCommands,
@@ -2783,25 +2803,10 @@ function runHeadlessStreaming(
       // Emit error result message before shutting down
       // Write directly to structuredIO to ensure immediate delivery
       try {
-        await structuredIO.write({
-          type: 'result',
-          subtype: 'error_during_execution',
-          duration_ms: 0,
-          duration_api_ms: 0,
-          is_error: true,
-          num_turns: 0,
-          stop_reason: null,
-          session_id: getSessionId(),
-          total_cost_usd: 0,
-          usage: EMPTY_USAGE,
-          modelUsage: {},
-          permission_denials: [],
-          uuid: randomUUID(),
-          errors: [
-            errorMessage(error),
-            ...getInMemoryErrors().map(_ => _.error),
-          ],
-        })
+        await structuredIO.write(executionErrorResult([
+          errorMessage(error),
+          ...getInMemoryErrors().map(_ => _.error),
+        ]))
       } catch {
         // If we can't emit the error result, continue with shutdown anyway
       }
@@ -3167,7 +3172,7 @@ function runHeadlessStreaming(
   }
 
   const sendControlResponseError = function (
-    message: InputControlRequest,
+    message: InputControlRequest | FutureControlRequest,
     errorMessage: string,
   ) {
     output.enqueue({
@@ -3247,8 +3252,16 @@ function runHeadlessStreaming(
       }
 
       if (message.type === 'control_request') {
+        if (isFutureControlRequest(message)) {
+          sendControlResponseError(message, `Unsupported control request subtype: ${message.request.subtype}`)
+          continue
+        }
         if (message.request.subtype === 'enqueue_session_message' || message.request.subtype === 'enqueue_scheduled_task') {
           try {
+            if (inboxHistoryPath) {
+              await restoreSessionMessageHistory(inboxHistoryPath, sessionMessageInbox.restore)
+              inboxHistoryPath = undefined
+            }
             const deliveryUuid = sessionMessageUuid(message.request.message_id)
             const persisted = !isPendingSessionMessage(deliveryUuid) && await doesMessageExistInSession(
               getSessionId() as UUID,
@@ -4363,7 +4376,7 @@ function runHeadlessStreaming(
             getAppState,
             setAppState,
           })
-          if (result.ok) {
+          if (result.ok === true) {
             // alreadyGone: the registry already evicted the task (it
             // terminated earlier, or the process restarted). Tell the caller
             // explicitly so it can converge its stale "running" entry instead
@@ -4376,7 +4389,7 @@ function runHeadlessStreaming(
             sendControlResponseError(message, result.message)
           }
         } else if (message.request.subtype === 'send_agent_message') {
-          const profileError = validateAgentProfileControlRequest(message.request.subtype, message.request)
+          const profileError = validateAgentProfileControlRequest(message.request.subtype)
           if (profileError) {
             sendControlResponseError(message, profileError)
             continue
@@ -4511,19 +4524,19 @@ function runHeadlessStreaming(
           })()
         } else if (
           (feature('PROACTIVE') || feature('KAIROS')) &&
-          (message.request as { subtype: string }).subtype === 'set_proactive'
+          message.request.subtype === 'set_proactive'
         ) {
-          const req = message.request as unknown as {
-            subtype: string
-            enabled: boolean
+          if (!proactiveModule || !scheduleProactiveTick) {
+            sendControlResponseError(message, PROACTIVE_UNAVAILABLE)
+            continue
           }
-          if (req.enabled) {
-            if (!proactiveModule!.isProactiveActive()) {
-              proactiveModule!.activateProactive('command')
-              scheduleProactiveTick!()
+          if (message.request.enabled) {
+            if (!proactiveModule.isProactiveActive()) {
+              proactiveModule.activateProactive('command')
+              scheduleProactiveTick()
             }
           } else {
-            proactiveModule!.deactivateProactive()
+            proactiveModule.deactivateProactive()
           }
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'remote_control') {
@@ -4553,6 +4566,7 @@ function runHeadlessStreaming(
                   'src/bridge/initReplBridge.js'
                 )
                 const handle = await initReplBridge({
+                  kairosEnabled: getAppState().kairosEnabled,
                   onInboundMessage(msg) {
                     const fields = extractInboundMessageFields(msg)
                     if (!fields) return
@@ -4600,13 +4614,13 @@ function runHeadlessStreaming(
                       `[bridge:sdk] State change: ${state}${detail ? ` — ${detail}` : ''}`,
                     )
                     output.enqueue({
-                      type: 'system' as StdoutMessage['type'],
-                      subtype: 'bridge_state' as string,
+                      type: 'system',
+                      subtype: 'bridge_state',
                       state,
                       detail,
                       uuid: randomUUID(),
                       session_id: getSessionId(),
-                    } as StdoutMessage)
+                    })
                   },
                   initialMessages:
                     mutableMessages.length > 0 ? mutableMessages : undefined,
@@ -4660,7 +4674,7 @@ function runHeadlessStreaming(
           // the caller doesn't hang waiting for a reply that never comes.
           sendControlResponseError(
             message,
-            `Unsupported control request subtype: ${(message.request as { subtype: string }).subtype}`,
+            `Unsupported control request subtype: ${message.request.subtype}`,
           )
         }
         continue
@@ -4721,7 +4735,7 @@ function runHeadlessStreaming(
               timestamp: message.timestamp,
               isReplay: true,
               ...(message.isSynthetic ? { isSynthetic: true } : {}),
-            } as SDKUserMessageReplay)
+            } satisfies SDKUserMessageReplay)
           }
           // Historical dup = transcript already has this turn's output, so it
           // ran but its lifecycle was never closed (interrupted before ack).
@@ -5496,23 +5510,7 @@ function emitLoadError(
   outputFormat: string | undefined,
 ): void {
   if (outputFormat === 'stream-json') {
-    const errorResult = {
-      type: 'result',
-      subtype: 'error_during_execution',
-      duration_ms: 0,
-      duration_api_ms: 0,
-      is_error: true,
-      num_turns: 0,
-      stop_reason: null,
-      session_id: getSessionId(),
-      total_cost_usd: 0,
-      usage: EMPTY_USAGE,
-      modelUsage: {},
-      permission_denials: [],
-      uuid: randomUUID(),
-      errors: [message],
-    }
-    process.stdout.write(jsonStringify(errorResult) + '\n')
+    process.stdout.write(jsonStringify(executionErrorResult([message])) + '\n')
   } else {
     process.stderr.write(message + '\n')
   }
@@ -5540,6 +5538,7 @@ export function removeInterruptedMessage(
 type LoadInitialMessagesResult = {
   messages: Message[]
   turnInterruptionState?: TurnInterruptionState
+  inboxHistoryPath?: string
   agentSetting?: string
 }
 
@@ -5630,12 +5629,17 @@ async function loadInitialMessages(
 
         return {
           messages: result.messages,
+          inboxHistoryPath: options.forkSession ? undefined : result.fullPath,
           turnInterruptionState: result.turnInterruptionState,
           agentSetting: result.agentSetting,
         }
       }
     } catch (error) {
       logError(error)
+      emitLoadError(
+        error instanceof Error ? `Failed to continue session: ${error.message}` : 'Failed to continue session',
+        options.outputFormat,
+      )
       gracefulShutdownSync(1)
       return { messages: [] }
     }
@@ -5691,8 +5695,7 @@ async function loadInitialMessages(
         typeof options.resume === 'string' ? options.resume : '',
       )
       if (!parsedSessionId) {
-        let errorMessage =
-          'Error: --resume requires a valid session ID when used with --print. Usage: claude -p --resume <session-id>'
+        let errorMessage = `Error: --resume requires a valid session ID when used with --print. Usage: ${PRODUCT_CLI_COMMAND} -p --resume <session-id>`
         if (typeof options.resume === 'string') {
           errorMessage += `. Session IDs must be in UUID format (e.g., 550e8400-e29b-41d4-a716-446655440000). Provided value "${options.resume}" is not a valid UUID`
         }
@@ -5728,9 +5731,10 @@ async function loadInitialMessages(
       }
 
       // Load the conversation with the specified session ID
+      const jsonlPath = parsedSessionId.jsonlFile ? resolve(parsedSessionId.jsonlFile) : undefined
       const result = await loadConversationForResume(
         parsedSessionId.sessionId,
-        parsedSessionId.jsonlFile || undefined,
+        jsonlPath,
         { resumeSessionAt: options.resumeSessionAt },
       )
 
@@ -5815,6 +5819,7 @@ async function loadInitialMessages(
 
       return {
         messages: result.messages,
+        inboxHistoryPath: options.forkSession ? undefined : jsonlPath ?? result.fullPath,
         turnInterruptionState: result.turnInterruptionState,
         agentSetting: result.agentSetting,
       }

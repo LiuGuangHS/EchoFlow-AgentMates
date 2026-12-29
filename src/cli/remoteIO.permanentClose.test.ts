@@ -26,7 +26,7 @@ const { RemoteIO } = await import('./remoteIO.js')
 
 const proxyEnvKeys = ['no_proxy', 'NO_PROXY'] as const
 const savedProxyEnv = new Map<string, string | undefined>()
-let server: ReturnType<typeof Bun.serve>
+let server: Bun.Server<undefined>
 let rejectWith = 4003
 let upgrades = 0
 let io: InstanceType<typeof RemoteIO> | undefined
@@ -37,7 +37,7 @@ beforeAll(() => {
     savedProxyEnv.set(key, process.env[key])
     process.env[key] = '127.0.0.1,localhost'
   }
-  server = Bun.serve({
+  server = Bun.serve<undefined>({
     port: 0,
     hostname: '127.0.0.1',
     fetch(req, srv) {
