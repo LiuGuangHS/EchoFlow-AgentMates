@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
+
+import { useTranslation } from '@/i18n'
 
 const STORAGE_KEY = 'trace.treeWidth'
 const DEFAULT_WIDTH = 400
@@ -27,69 +30,97 @@ function persistWidth(width: number) {
   }
 }
 
-export function TraceSplitLayout({ tree, detail }: { tree: ReactNode; detail: ReactNode }) {
-  const [width, setWidth] = useState(readStoredWidth)
-  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
-  const widthRef = useRef(width)
-  widthRef.current = width
+type Props = {
+  tree: ReactNode
+  detail: ReactNode
+  loading?: boolean
+}
 
-  const onPointerMove = useCallback((event: MouseEvent) => {
-    const drag = dragRef.current
-    if (!drag) return
-    setWidth(clampWidth(drag.startWidth + (event.clientX - drag.startX)))
-  }, [])
+export function TraceSplitLayout({ tree, detail, loading = false }: Props) {
+  const t = useTranslation()
+  const treeId = useId()
+  const panel = usePanelRef()
+  const divider = useRef<HTMLDivElement>(null)
+  const [initialWidth] = useState(readStoredWidth)
+  const [width, setWidth] = useState(initialWidth)
+  const savedWidth = useRef(initialWidth)
+  const [desktop] = useState(() => window.matchMedia?.('(min-width: 64rem)'))
+  const [wide, setWide] = useState(desktop?.matches ?? true)
+  const disabled = loading || !wide
 
-  const onPointerUp = useCallback(() => {
-    if (!dragRef.current) return
-    dragRef.current = null
-    persistWidth(widthRef.current)
-    document.body.style.removeProperty('cursor')
-    document.body.style.removeProperty('user-select')
-    window.removeEventListener('mousemove', onPointerMove)
-    window.removeEventListener('mouseup', onPointerUp)
-  }, [onPointerMove])
+  useLayoutEffect(() => {
+    if (!desktop) return
+    const update = () => setWide(desktop.matches)
+    desktop.addEventListener('change', update)
+    return () => desktop.removeEventListener('change', update)
+  }, [desktop])
 
-  const onDividerMouseDown = useCallback((event: React.MouseEvent) => {
-    event.preventDefault()
-    dragRef.current = { startX: event.clientX, startWidth: widthRef.current }
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-    window.addEventListener('mousemove', onPointerMove)
-    window.addEventListener('mouseup', onPointerUp)
-  }, [onPointerMove, onPointerUp])
+  useLayoutEffect(() => {
+    // Crossing the breakpoint can interrupt a drag before it commits.
+    if (wide) panel.current?.resize(savedWidth.current)
+  }, [wide, panel])
 
-  const onDividerDoubleClick = useCallback(() => {
-    setWidth(DEFAULT_WIDTH)
-    persistWidth(DEFAULT_WIDTH)
-  }, [])
-
-  useEffect(() => () => {
-    window.removeEventListener('mousemove', onPointerMove)
-    window.removeEventListener('mouseup', onPointerUp)
-  }, [onPointerMove, onPointerUp])
+  function saveWidth(pixels: number) {
+    savedWidth.current = clampWidth(pixels)
+    persistWidth(savedWidth.current)
+  }
 
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row"
-      style={{ '--trace-tree-width': `${width}px` } as CSSProperties}
-      data-testid="trace-split-layout"
+    <Group
+      orientation={wide ? 'horizontal' : 'vertical'}
+      disabled={disabled}
+      resizeTargetMinimumSize={{ fine: 12, coarse: 32 }}
+      data-testid={loading ? 'trace-skeleton' : 'trace-split-layout'}
+      aria-hidden={loading || undefined}
+      {...(loading ? { inert: '' } : {})}
+      className="min-h-0 flex-1"
+      onLayoutChanged={(layout, { isUserInteraction }) => {
+        const separator = divider.current
+        const percentage = layout[treeId]
+        if (disabled || !isUserInteraction || !separator?.parentElement || percentage === undefined) return
+
+        // Keyboard changes arrive before the panel DOM reflects the new width.
+        const available = separator.parentElement.clientWidth - separator.offsetWidth
+        if (available > 0) saveWidth(available * percentage / 100)
+      }}
     >
-      <div className="flex h-[40vh] min-h-0 shrink-0 flex-col overflow-hidden lg:h-auto lg:w-[var(--trace-tree-width)]">
-        {tree}
-      </div>
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        data-testid="trace-split-divider"
-        onMouseDown={onDividerMouseDown}
-        onDoubleClick={onDividerDoubleClick}
-        className="group relative hidden w-px shrink-0 cursor-col-resize bg-[var(--color-border)] lg:block"
+      <Panel
+        id={treeId}
+        panelRef={panel}
+        defaultSize={wide ? initialWidth : '40vh'}
+        minSize={wide ? MIN_WIDTH : '40vh'}
+        maxSize={wide ? MAX_WIDTH : '40vh'}
+        groupResizeBehavior="preserve-pixel-size"
+        onResize={({ inPixels }) => {
+          if (wide) setWidth(clampWidth(inPixels))
+        }}
+        className="flex min-h-0 min-w-0 flex-col"
+        style={{ overflow: 'hidden' }}
       >
-        <div className="absolute inset-y-0 -left-[2px] w-[5px] transition-colors group-hover:bg-[var(--color-primary-fixed-dim)]" />
-      </div>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-[var(--color-border)] lg:border-t-0">
+        {tree}
+      </Panel>
+      <Separator
+        elementRef={divider}
+        disabled={disabled}
+        disableDoubleClick
+        data-testid="trace-split-divider"
+        aria-label={t('trace.tree.aria')}
+        aria-valuetext={width + ' px'}
+        onDoubleClick={() => {
+          if (disabled) return
+          panel.current?.resize(DEFAULT_WIDTH)
+          saveWidth(DEFAULT_WIDTH)
+        }}
+        className="group relative z-20 hidden w-px bg-[var(--color-border)] lg:block"
+      >
+        <div className="absolute inset-y-0 -left-px w-[3px] motion-safe:transition-colors group-data-[separator=hover]:bg-[var(--color-primary-fixed-dim)] group-data-[separator=active]:bg-[var(--color-border-focus)] group-focus-visible:bg-[var(--color-border-focus)] forced-colors:group-focus-visible:outline forced-colors:group-focus-visible:outline-[Highlight]" />
+      </Separator>
+      <Panel
+        className="flex min-h-0 min-w-0 flex-col border-t border-[var(--color-border)] lg:border-t-0"
+        style={{ overflow: 'hidden' }}
+      >
         {detail}
-      </div>
-    </div>
+      </Panel>
+    </Group>
   )
 }

@@ -4,7 +4,7 @@ import { trajectoryApi } from '../../../api/trajectory'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { Spinner } from '@/components/ui/Spinner'
 import { Switch } from '@/components/ui/Switch'
-import { findTraceCallForRow, type TraceCallLookup } from '../../../lib/trajectory/findTraceCall'
+import { findTraceCallForRow, matchesTraceDetail, type TraceCallLookup } from '../../../lib/trajectory/findTraceCall'
 import { trajectoryConnectionId } from '../../../lib/trajectory/sharedRead'
 import { useSettingsStore } from '../../../stores/settingsStore'
 import type { TrajectoryRow } from '../../../types/trajectory'
@@ -12,29 +12,30 @@ import { TraceSectionStateProvider } from '@/components/trace/detail/Section'
 import { RawRequestDetail } from '@/components/trace/detail/RawRequestDetail'
 import { RequestSummary } from './RequestSummary'
 
-type LookupState = { status: 'loading' } | TraceCallLookup | { status: 'error'; error: string }
+type LookupState = TraceCallLookup | { status: 'error'; error: string }
 
 /**
- * The captured HTTP exchange behind an assistant row, found by time because
- * the capture and the transcript are written by different writers. The
- * capture switch lives here too, so turning it on never means a trip to
- * Settings.
+ * Locate the exchange within the row's time window, then verify its identity
+ * again when the full record arrives.
  */
 export function RawRequestTab({ sessionId, agentId, row }: { sessionId: string; agentId?: string; row: TrajectoryRow }) {
   const t = useTranslation()
   const captureEnabled = useSettingsStore((state) => state.traceCapture?.enabled === true)
   const setCaptureEnabled = useSettingsStore((state) => state.setTraceCaptureEnabled)
-  const [state, setState] = useState<LookupState>({ status: 'loading' })
-  const matchKey = JSON.stringify([row.id, row.requestId, row.model, row.startTs, row.ts, row.endTs])
+  const connection = trajectoryConnectionId()
+  const matchKey = JSON.stringify([connection, sessionId, agentId, row.id, row.requestId, row.model, row.startTs, row.ts, row.endTs])
+  const [lookup, setLookup] = useState<{ key: string; state: LookupState }>()
+  const state = lookup?.key === matchKey ? lookup.state : undefined
 
   useEffect(() => {
     const controller = new AbortController()
-    setState({ status: 'loading' })
-    findTraceCallForRow(row, (from, to) => trajectoryApi.getTraceCallsNear(sessionId, from, to, { signal: controller.signal }), { agentId }).then(
-      (lookup) => { if (!controller.signal.aborted) setState(lookup) },
-      (error: unknown) => {
-        if (!controller.signal.aborted) setState({ status: 'error', error: error instanceof Error ? error.message : String(error) })
-      },
+    setLookup(undefined)
+    const update = (state: LookupState) => {
+      if (!controller.signal.aborted) setLookup({ key: matchKey, state })
+    }
+    findTraceCallForRow(row, (from, to) => trajectoryApi.getTraceCallsNear(sessionId, from, to, { signal: controller.signal }), { agentId, sessionId }).then(
+      update,
+      (error: unknown) => update({ status: 'error', error: error instanceof Error ? error.message : String(error) }),
     )
     return () => controller.abort()
   }, [matchKey, sessionId, agentId])
@@ -51,7 +52,7 @@ export function RawRequestTab({ sessionId, agentId, row }: { sessionId: string; 
     </div>
   )
 
-  if (state.status === 'loading') return <div className="flex justify-center py-8"><Spinner size={16} /></div>
+  if (!state) return <div className="flex justify-center py-8"><Spinner size={16} /></div>
   if (state.status === 'error') {
     return <EmptyState description={t('trajectory.detail.loadFailed', { error: state.error })} variant="dashed" size="sm" />
   }
@@ -69,13 +70,15 @@ export function RawRequestTab({ sessionId, agentId, row }: { sessionId: string; 
   }
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-[12px] text-[var(--color-text-tertiary)]">{t('trajectory.request.closest')}</p>
-      <TraceSectionStateProvider continuous scopeId={`trajectory:${trajectoryConnectionId()}:${sessionId}:${state.call.id}`}>
+      <TraceSectionStateProvider continuous scopeId={`trajectory:${connection}:${sessionId}:${state.call.id}`}>
         <RawRequestDetail
+          key={matchKey}
           sessionId={sessionId}
           call={state.call}
-          revisionKey={JSON.stringify([trajectoryConnectionId(), state.revisionKey])}
+          revisionKey={JSON.stringify([connection, state.revisionKey, state.at])}
           at={state.at}
+          validateDetail={full => matchesTraceDetail(state.call, full, row, { sessionId, agentId })}
+          approximate={!state.exact}
           summary={RequestSummary}
         />
       </TraceSectionStateProvider>

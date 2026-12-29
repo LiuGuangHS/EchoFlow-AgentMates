@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setBaseUrl } from '../../api/client'
+import { endConnection } from '../../api/connectionLifetime'
 import { clearTraceCallCache, fetchTraceCallDetail } from './callCache'
 import type { TraceCallRecord } from '../../types/trace'
 
@@ -86,6 +87,51 @@ describe('fetchTraceCallDetail', () => {
     await fetchTraceCallDetail('session-1', 'call-1')
     await fetchTraceCallDetail('session-1', 'call-1')
 
+    expect(traceCallRequests(fetchMock)).toHaveLength(2)
+  })
+
+  it.each([
+    ['2026-06-09T10:00:01Z', 1],
+    ['2026-06-09T09:59:59Z', 2],
+    ['not-a-date', 2],
+    [undefined, 2],
+  ] as const)('caches a legacy call without a response only with a valid completion (%s)', async (completedAt, reads) => {
+    const call = makeCall({ status: undefined, response: undefined, completedAt })
+    const fetchMock = mockFetch(() => jsonResponse({ call }))
+    await fetchTraceCallDetail('session-1', 'call-1')
+    await fetchTraceCallDetail('session-1', 'call-1')
+    expect(traceCallRequests(fetchMock)).toHaveLength(reads)
+  })
+
+  it('shares an in-flight read for one locator and keeps a different locator independent', async () => {
+    let finish!: (response: Response) => void
+    const delayed = new Promise<Response>(resolve => { finish = resolve })
+    const fetchMock = mockFetch(url => url.endsWith('at=0-80')
+      ? delayed
+      : jsonResponse({ call: makeCall({ model: 'new' }) }))
+    const first = fetchTraceCallDetail('session-1', 'call-1', 'revision', '0-80')
+    const second = fetchTraceCallDetail('session-1', 'call-1', 'revision', '0-80')
+    const other = await fetchTraceCallDetail('session-1', 'call-1', 'revision', '80-160')
+    finish(jsonResponse({ call: makeCall({ model: 'old' }) }))
+    expect(await first).toBe(await second)
+    expect(other?.model).toBe('new')
+    expect(await fetchTraceCallDetail('session-1', 'call-1', 'revision', '80-160')).toBe(other)
+    expect(traceCallRequests(fetchMock)).toHaveLength(2)
+  })
+
+  it.each([clearTraceCallCache, endConnection])('drops late records after %s', async (reset) => {
+    let finish!: (response: Response) => void
+    const delayed = new Promise<Response>(resolve => { finish = resolve })
+    let stale = true
+    const fetchMock = mockFetch(() => stale ? delayed : jsonResponse({ call: makeCall({ model: 'current' }) }))
+    const first = fetchTraceCallDetail('session-1', 'call-1')
+    reset()
+    stale = false
+    const current = await fetchTraceCallDetail('session-1', 'call-1')
+    finish(jsonResponse({ call: makeCall({ model: 'stale' }) }))
+    expect(await first).toBeNull()
+    expect(current?.model).toBe('current')
+    expect(await fetchTraceCallDetail('session-1', 'call-1')).toBe(current)
     expect(traceCallRequests(fetchMock)).toHaveLength(2)
   })
 

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { useTranslation } from '../../../i18n'
 import type { TraceSpan, TraceViewModel } from '../../../lib/traceViewModel'
 import { formatDurationMs, formatTokenCount } from '../../../lib/trace/formatters'
-import { fetchTraceCallDetail } from '../../../lib/trace/callCache'
+import { ErrorState } from '@/components/ui/ErrorState'
+import { useTraceCallDetail } from './useTraceCallDetail'
 import { parseTraceRequestBody } from '../../../lib/trace/requestParse'
 import { StatusGlyph, TypeIcon, spanDisplayTitle } from '../TraceBadges'
 import { Section } from './Section'
@@ -28,46 +29,18 @@ function SessionRequestHeader({
   revisionKey?: string
 }) {
   const t = useTranslation()
-  const [header, setHeader] = useState<{
-    system?: string
-    tools: Array<{ name: string; description?: string }>
-  } | null>(null)
+  const first = viewModel.spans.find(span => span.kind === 'llm' && span.call?.id)?.call
+  const { detail, failed, retry } = useTraceCallDetail(sessionId, first, revisionKey)
+  const header = useMemo(() => {
+    if (!detail || detail.id !== first?.id || detail.sessionId !== sessionId) return null
+    const semantic = detail.request.semantic
+    const body = semantic ? JSON.stringify(semantic.request) : detail.request.body.preview
+    return body ? parseTraceRequestBody(body, semantic ? 'anthropic' : detail.source) : null
+  }, [detail, first?.id, sessionId])
 
-  const firstCallId = useMemo(() => {
-    for (const candidate of viewModel.spans) {
-      if (candidate.kind === 'llm' && candidate.call?.id) return candidate.call.id
-    }
-    return null
-  }, [viewModel])
-
-  useEffect(() => {
-    if (!sessionId || !firstCallId) {
-      // Without this, switching to a session that has no call keeps showing the
-      // previous session's system prompt.
-      setHeader(null)
-      return
-    }
-    let cancelled = false
-    void fetchTraceCallDetail(sessionId, firstCallId, revisionKey).then((call) => {
-      if (cancelled) return
-      if (!call) return
-      const semantic = call.request.semantic
-      const requestBody = semantic ? JSON.stringify(semantic.request) : call.request.body.preview
-      const parsed = requestBody
-        ? parseTraceRequestBody(requestBody, semantic ? 'anthropic' : call.source)
-        : null
-      if (!parsed) return
-      setHeader({
-        ...(parsed.system !== undefined ? { system: parsed.system } : {}),
-        tools: parsed.tools.map((tool) => ({
-          name: tool.name,
-          ...(tool.description ? { description: tool.description } : {}),
-        })),
-      })
-    })
-    return () => { cancelled = true }
-  }, [sessionId, firstCallId, revisionKey])
-
+  if (failed) {
+    return <ErrorState className="mt-5" size="sm" title={t('trace.loadFailed')} onRetry={retry} retryLabel={t('common.retry')} />
+  }
   if (!header) return null
   const hasSystem = Boolean(header.system)
   if (!hasSystem && header.tools.length === 0) return null

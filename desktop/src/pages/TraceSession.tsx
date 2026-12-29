@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,8 @@ import {
 } from 'lucide-react'
 import { sessionsApi } from '../api/sessions'
 import { tracesApi } from '../api/traces'
+import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { useSessionStore } from '../stores/sessionStore'
 import { useTranslation } from '../i18n'
 import { isPlaceholderSessionTitle } from '@/lib/sessionTitle'
@@ -19,6 +21,7 @@ import { getDesktopHost } from '../lib/desktopHost'
 import { buildTraceWindowUrl } from '../lib/traceLaunch'
 import { formatClockTime, formatDurationMs, formatTokenCount } from '../lib/trace/formatters'
 import { Button } from '@/components/ui/Button'
+import { Skeleton, SkeletonGroup } from '@/components/ui/Skeleton'
 import { StatusDot } from '@/components/ui/Badge'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -36,8 +39,22 @@ import {
 
 type LoadState =
   | { status: 'loading' }
-  | { status: 'error'; message: string }
+  | { status: 'error'; message: string; stale: boolean }
   | { status: 'ready'; trace: TraceSessionData; messages: MessageEntry[] }
+
+type TraceRequest = {
+  sessionId: string
+  connection: AbortSignal
+  page: NonNullable<Parameters<typeof sessionsApi.getTrace>[2]>
+  // One bounded scan window. Never retain a page of records just to restore a row.
+  positions?: { revisionToken: string; rows: Map<number, { id: string | null; scrollTop: number }> }
+}
+
+function pagePosition(request: TraceRequest, trace: TraceSessionData) {
+  if (trace.window && request.positions?.revisionToken === trace.window.revisionToken) {
+    return request.positions.rows.get(trace.window.offset)
+  }
+}
 
 type TraceTranslator = ReturnType<typeof useTranslation>
 
@@ -59,34 +76,46 @@ export function TraceSession({
   pollIntervalMs?: number
 }) {
   const t = useTranslation()
+  const errorDetailId = useId()
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
   const storedSessionTitle = useSessionStore((s) => s.sessions.find((session) => session.id === sessionId)?.title)
   const sessionTitle = storedSessionTitle && !isPlaceholderSessionTitle(storedSessionTitle)
     ? storedSessionTitle
     : undefined
   const [state, setState] = useState<LoadState>({ status: 'loading' })
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [refreshNonce, setRefreshNonce] = useState(0)
-  const [tracePage, setTracePage] = useState<{ offset?: number; revisionToken?: string; scanCursor?: string }>({})
+  const [request, setRequest] = useState<TraceRequest>({ sessionId, connection, page: {} })
+  const tracePage = request.page
+  const live = !tracePage.offset && !tracePage.scanCursor
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [clockNowMs, setClockNowMs] = useState(() => Date.now())
-  const snapshotSignatureRef = useRef<string | null>(null)
+  const panesRef = useRef<HTMLDivElement>(null)
   const lastSpanIdRef = useRef<string | null>(null)
 
+  // Reset before rendering children or starting a read with another owner's cursor.
+  if (request.sessionId !== sessionId || request.connection !== connection) {
+    setRequest({ sessionId, connection, page: {} })
+    setState({ status: 'loading' })
+    setLastLoadedAt(null)
+    setRefreshing(false)
+    if (request.sessionId !== sessionId || !live) setSelectedId(null)
+  }
+
   useEffect(() => {
-    let cancelled = false
     const controller = new AbortController()
+    const cancelled = () => controller.signal.aborted || request.connection.aborted
     let loadedMessages: MessageEntry[] | undefined
     let loadedMessageSignature: string | null | undefined
     let loadInFlight = false
-    let revisionPollingAvailable = true
+    let revisionPollingAvailable = live
     let currentRevision: number | undefined
     let currentRevisionToken: string | undefined
     let revisionRequestGeneration = 0
-    snapshotSignatureRef.current = null
+    let snapshotSignature: string | null = null
 
     const load = async (silent: boolean) => {
-      if (silent && loadInFlight) return
+      if (cancelled() || loadInFlight) return
       loadInFlight = true
       if (!silent) setState({ status: 'loading' })
       try {
@@ -101,7 +130,7 @@ export function TraceSession({
               currentRevisionToken,
               { signal: controller.signal },
             )
-            if (cancelled || requestGeneration !== revisionRequestGeneration) return
+            if (cancelled() || requestGeneration !== revisionRequestGeneration || revision.sessionId !== sessionId) return
             if (!revision.changed) {
               currentRevision = revision.revision
               currentRevisionToken = revision.revisionToken
@@ -110,25 +139,26 @@ export function TraceSession({
             pendingRevision = revision.revision
             pendingRevisionKey = traceRevisionKey(revision)
           } catch {
+            if (cancelled()) return
             // Older sidecars keep the previous full-snapshot polling behavior.
             revisionPollingAvailable = false
           }
         }
 
         if (silent) setRefreshing(true)
-        const trace = await sessionsApi.getTrace(sessionId, { signal: controller.signal }, tracePage)
-        if (!isTraceSessionData(trace)) {
+        const trace = await sessionsApi.getTrace(sessionId, { signal: controller.signal }, request.page)
+        if (cancelled()) return
+        if (!isTraceSessionData(trace) || trace.sessionId !== sessionId) {
           throw new Error(t('trace.snapshotEmpty'))
         }
-        if (cancelled) return
         if (!silent && revisionPollingAvailable) {
           const requestGeneration = ++revisionRequestGeneration
           void tracesApi.getRevision(sessionId, undefined, undefined, { signal: controller.signal }).then((revision) => {
-            if (cancelled || requestGeneration !== revisionRequestGeneration) return
+            if (cancelled() || requestGeneration !== revisionRequestGeneration || revision.sessionId !== sessionId) return
             currentRevision = revision.revision
             currentRevisionToken = revision.revisionToken
           }).catch(() => {
-            if (cancelled || requestGeneration !== revisionRequestGeneration) return
+            if (cancelled() || requestGeneration !== revisionRequestGeneration) return
             revisionPollingAvailable = false
           })
         } else if (pendingRevision !== undefined) {
@@ -138,13 +168,13 @@ export function TraceSession({
             : undefined
         }
         const signature = traceSnapshotSignature(trace)
-        if (silent && snapshotSignatureRef.current === signature) return
+        if (silent && snapshotSignature === signature) return
         // Trace calls/events often advance without any transcript mutation.
         // Reuse the transcript until its independent revision changes.
         if (!loadedMessages || trace.messageSignature == null || trace.messageSignature !== loadedMessageSignature) {
           const messageResponse = await sessionsApi.getHistoryPage(sessionId, {}, { signal: controller.signal })
             .catch(() => null)
-          if (cancelled) return
+          if (cancelled()) return
           if (messageResponse) {
             // A tail page cannot assign historical calls to their original turns.
             // Keep those calls under session activity instead of inventing an association.
@@ -152,40 +182,43 @@ export function TraceSession({
             loadedMessageSignature = trace.messageSignature
           }
         }
-        if (cancelled) return
-        snapshotSignatureRef.current = loadedMessages ? signature : null
+        snapshotSignature = loadedMessages ? signature : null
+        if (!silent && request.positions) setSelectedId(pagePosition(request, trace)?.id ?? null)
         setState({ status: 'ready', trace, messages: loadedMessages ?? [] })
         setClockNowMs(Date.now())
         setLastLoadedAt(new Date().toISOString())
       } catch (error) {
-        if (cancelled) return
+        if (cancelled()) return
         if (!silent) {
-          setState({ status: 'error', message: error instanceof Error ? error.message : String(error) })
+          const stale = error instanceof ApiError && error.status === 409 &&
+            (error.body as { error?: unknown } | null)?.error === 'TRACE_PAGE_STALE'
+          setState({ status: 'error', message: error instanceof Error ? error.message : String(error), stale })
         }
       } finally {
         loadInFlight = false
-        if (!cancelled) setRefreshing(false)
+        if (!cancelled()) setRefreshing(false)
       }
     }
 
-    setSelectedId(null)
     lastSpanIdRef.current = null
     void load(false)
-    const interval = window.setInterval(() => {
-      // Keep a historical page stable. Returning to the first page resumes live polling.
-      if (!tracePage.offset && !tracePage.scanCursor) void load(true)
-    }, pollIntervalMs)
+    // Only the first page follows the live revision stream.
+    const interval = live ? window.setInterval(() => void load(true), pollIntervalMs) : undefined
 
     return () => {
-      cancelled = true
       controller.abort()
       window.clearInterval(interval)
     }
-  }, [sessionId, refreshNonce, pollIntervalMs, t, tracePage])
+  }, [sessionId, pollIntervalMs, t, request, live])
+
+  const loadPage = (next: TraceRequest) => {
+    setState({ status: 'loading' })
+    setRequest(next)
+  }
 
   const refresh = () => {
-    setTracePage({})
-    setRefreshNonce((value) => value + 1)
+    setSelectedId(null)
+    loadPage({ sessionId, connection, page: {} })
   }
 
   const openWindow = () => {
@@ -198,6 +231,15 @@ export function TraceSession({
   }
 
   const readyState = state.status === 'ready' ? state : null
+  const position = readyState && pagePosition(request, readyState.trace)
+  useEffect(() => {
+    const tree = panesRef.current?.querySelector<HTMLElement>('[role="tree"]')
+    if (!tree || !position) return
+    tree.scrollTop = position.scrollTop
+    if (position.id && document.activeElement === document.body) {
+      tree.querySelector<HTMLElement>(`[data-span-id="${CSS.escape(position.id)}"]`)?.focus({ preventScroll: true })
+    }
+  }, [position])
   const viewModel = useMemo(
     () => readyState
       ? buildTraceViewModel(readyState.trace, readyState.messages, { now: new Date(clockNowMs).toISOString() })
@@ -232,6 +274,7 @@ export function TraceSession({
       <div className="flex min-h-0 flex-1 flex-col bg-[var(--color-surface)]">
         <TraceHeader
           sessionId={sessionId}
+          live={live}
           title={sessionTitle ?? t('session.untitled')}
           standalone={standalone}
           onBack={onBack}
@@ -250,6 +293,7 @@ export function TraceSession({
       <div className="flex min-h-0 flex-1 flex-col bg-[var(--color-surface)]">
         <TraceHeader
           sessionId={sessionId}
+          live={live}
           title={sessionTitle ?? t('session.untitled')}
           standalone={standalone}
           onBack={onBack}
@@ -259,20 +303,21 @@ export function TraceSession({
           updatedAt={lastLoadedAt}
         />
         <div className="flex flex-1 items-center justify-center p-8">
-          <div className="max-w-md rounded-[var(--radius-xl)] border border-[var(--color-error)] bg-[var(--color-error-container)] px-6 py-5">
+          <div role="alert" className="min-w-0 max-w-md rounded-[var(--radius-xl)] border border-[var(--color-error)] bg-[var(--color-error-container)] px-6 py-5 [overflow-wrap:anywhere]">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--color-on-error-container)]">
               <AlertTriangle size={14} strokeWidth={2} />
               {t('trace.loadFailed')}
             </div>
-            <p className="mt-2 text-sm text-[var(--color-on-error-container)]">{state.message}</p>
+            <p id={errorDetailId} className="mt-2 text-sm text-[var(--color-on-error-container)]">{state.message}</p>
             <Button
               variant="secondary"
               size="base"
               className="mt-4"
-              onClick={refresh}
+              aria-describedby={errorDetailId}
+              onClick={state.stale ? refresh : () => loadPage({ ...request })}
               icon={<RefreshCw size={14} strokeWidth={2} />}
             >
-              {t('common.retry')}
+              {t(state.stale ? 'trace.windowFirst' : 'common.retry')}
             </Button>
           </div>
         </div>
@@ -290,21 +335,35 @@ export function TraceSession({
   }
 
   const hasTraceContent = trace.calls.length > 0 || (trace.events?.length ?? 0) > 0 || messages.length > 0
+  const nextScanCursor = trace.window?.nextScanCursor
   const selectedSpan = selectedId ? viewModel.spansById.get(selectedId) : undefined
   const activeSpan = selectedSpan ?? viewModel.spansById.get(viewModel.rootId) ?? viewModel.spans[0] ?? null
   // An open record follows its own content, not the session revision. A sibling
   // span arriving must not clear and refetch the record the reader is looking at.
-  const detailRevisionKey = spanContentKey(activeSpan)
+  const detailRevisionKey = spanContentKey(activeSpan, tracePage.scanCursor)
   // The overview reads the opening call, so it must use that call's content key.
   // A different key misses the detail cache and refetches the same body.
   const overviewRevisionKey = spanContentKey(
     viewModel.spans.find((span) => span.kind === 'llm') ?? null,
+    tracePage.scanCursor,
   )
+  const movePage = (direction: -1 | 1) => {
+    if (!trace.window) return
+    const { offset, limit, revisionToken } = trace.window
+    const next = Math.max(0, offset + direction * limit)
+    const rows = new Map(request.positions?.revisionToken === revisionToken ? request.positions.rows : undefined)
+    const tree = panesRef.current?.querySelector<HTMLElement>('[role="tree"]')
+    rows.set(offset, { id: selectedId, scrollTop: tree?.scrollTop ?? 0 })
+    // Offset zero is live only in the first segment. Never pin live polls to an old revision.
+    const page = next || tracePage.scanCursor ? { ...tracePage, offset: next, revisionToken } : {}
+    loadPage({ sessionId, connection, page, positions: { revisionToken, rows } })
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--color-surface)] text-[var(--color-text-primary)]">
       <TraceHeader
         sessionId={sessionId}
+        live={live}
         title={resolvedTitle}
         trace={trace}
         viewModel={viewModel}
@@ -320,15 +379,18 @@ export function TraceSession({
           <span>{t('trace.windowNotice')}</span>
           <span>{trace.window.offset + 1}–{trace.window.offset + Math.max(trace.calls.length, trace.events?.length ?? 0)} / {Math.max(trace.window.totalCalls, trace.window.totalEvents)}</span>
           {(trace.window.state === 'limited' || trace.window.oversizedRecords > 0) && <span>{t('trace.windowLimited')}</span>}
-          <Button size="sm" variant="ghost" disabled={!tracePage.offset && !tracePage.scanCursor} onClick={() => setTracePage({})}>{t('trace.windowFirst')}</Button>
-          <Button size="sm" variant="ghost" disabled={!tracePage.offset} onClick={() => setTracePage({ ...tracePage, offset: Math.max(0, (tracePage.offset ?? 0) - trace.window!.limit) })}>{t('trace.windowPrevious')}</Button>
-          <Button size="sm" variant="ghost" disabled={!trace.window.hasMore} onClick={() => setTracePage({ ...tracePage, offset: trace.window!.offset + trace.window!.limit, revisionToken: trace.window!.revisionToken })}>{t('trace.windowNext')}</Button>
-          {trace.window.nextScanCursor && <Button size="sm" variant="ghost" onClick={() => setTracePage({ scanCursor: trace.window!.nextScanCursor })}>{t('trace.windowScanNext')}</Button>}
+          <Button size="sm" variant="ghost" disabled={live} onClick={refresh}>{t('trace.windowFirst')}</Button>
+          <Button size="sm" variant="ghost" disabled={!trace.window.offset} onClick={() => movePage(-1)}>{t('trace.windowPrevious')}</Button>
+          <Button size="sm" variant="ghost" disabled={!trace.window.hasMore} onClick={() => movePage(1)}>{t('trace.windowNext')}</Button>
+          {nextScanCursor && <Button size="sm" variant="ghost" onClick={() => {
+            setSelectedId(null)
+            loadPage({ sessionId, connection, page: { scanCursor: nextScanCursor } })
+          }}>{t('trace.windowScanNext')}</Button>}
         </div>
       )}
       <DiagnosisBanner viewModel={viewModel} onSelect={setSelectedId} />
       {hasTraceContent && activeSpan ? (
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div ref={panesRef} className="flex min-h-0 flex-1 flex-col">
           <TraceSectionStateProvider scopeId={sessionId}>
             <TraceSplitLayout
               tree={
@@ -358,11 +420,12 @@ export function TraceSession({
   )
 }
 
-function spanContentKey(span: TraceSpan | null): string | undefined {
+function spanContentKey(span: TraceSpan | null, scanCursor?: string): string | undefined {
   if (!span) return undefined
   const call = span.call
   if (call) {
     return [
+      scanCursor ?? '',
       call.id,
       call.status ?? span.status,
       call.completedAt ?? '',
@@ -392,6 +455,7 @@ function traceRevisionKey(revision: {
 
 function TraceHeader({
   sessionId,
+  live,
   title,
   trace,
   viewModel,
@@ -403,6 +467,7 @@ function TraceHeader({
   updatedAt,
 }: {
   sessionId: string
+  live: boolean
   title: string
   trace?: TraceSessionData
   viewModel?: TraceViewModel | null
@@ -415,11 +480,12 @@ function TraceHeader({
 }) {
   const t = useTranslation()
   const summary = trace?.summary
+  const models = summary?.models.map((model) => `${model.model} x${model.calls}`).join(', ')
   const diagnosisStatus = viewModel?.diagnosis.status
 
   return (
     <header
-      className="flex shrink-0 items-center justify-between gap-3.5 border-b border-[var(--color-border)] px-6 py-4"
+      className="@container flex shrink-0 items-center justify-between gap-3.5 border-b border-[var(--color-border)] px-6 py-4"
       data-testid="trace-header"
     >
       <div className="flex min-w-0 items-center gap-3.5">
@@ -454,7 +520,7 @@ function TraceHeader({
             >
               {title}
             </h1>
-            <LiveBadge />
+            {live && <LiveBadge />}
             {diagnosisStatus ? <DiagnosisDot status={diagnosisStatus} /> : null}
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-1.5 font-mono text-[13px] text-[var(--color-text-tertiary)]">
@@ -462,15 +528,15 @@ function TraceHeader({
             {updatedAt ? (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="shrink-0">{t('trace.updatedAt')} {formatClockTime(updatedAt)}</span>
+                <span className="truncate">{t('trace.updatedAt')} {formatClockTime(updatedAt)}</span>
               </>
             ) : null}
           </div>
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-3.5">
+      <div className="flex min-w-0 max-w-[55%] items-center gap-3.5">
         {summary ? (
-          <div className="hidden items-center gap-3.5 md:flex">
+          <div className="hidden min-w-0 items-center gap-3.5 @[1024px]:flex">
             <MetaChip label={t('trace.apiCalls')} value={String(summary.apiCalls)} />
             {summary.failedCalls > 0 ? (
               <MetaChip label={t('trace.failedCalls')} value={String(summary.failedCalls)} tone="danger" />
@@ -480,15 +546,14 @@ function TraceHeader({
               label={t('trace.tokens')}
               value={formatTokenCount(summary.totalInputTokens + summary.totalOutputTokens)}
             />
-            {summary.models.length > 0 ? (
-              <MetaChip
-                label={t('trace.models')}
-                value={summary.models.map((model) => `${model.model} x${model.calls}`).join(', ')}
-              />
-            ) : null}
+            {models && (
+              <div className="flex min-w-0 flex-1 overflow-hidden">
+                <MetaChip label={t('trace.models')} value={models} title={models} />
+              </div>
+            )}
           </div>
         ) : null}
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <CopyButton
             text={sessionId}
             label={t('trace.copySessionId')}
@@ -600,26 +665,49 @@ function diagnosisReasonLabel(reason: TraceViewModel['diagnosis']['reason'], t: 
 }
 
 function TraceSkeleton() {
+  const t = useTranslation()
   return (
-    <div className="flex min-h-0 flex-1 flex-col lg:flex-row" data-testid="trace-skeleton">
-      <div className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] p-4 lg:w-[400px] lg:border-b-0 lg:border-r">
-        <div className="h-8 animate-pulse rounded-[var(--radius-md)] bg-[var(--color-surface-container)]" />
-        <div className="mt-3 space-y-1.5">
-          {Array.from({ length: 10 }).map((_, index) => (
-            <div key={index} className="h-[34px] animate-pulse rounded-[var(--radius-sm)] bg-[var(--color-surface-container)]" />
-          ))}
-        </div>
-      </div>
-      <div className="min-w-0 flex-1 p-6">
-        <div className="h-5 w-64 animate-pulse rounded bg-[var(--color-surface-container)]" />
-        <div className="mt-2 h-3 w-96 animate-pulse rounded bg-[var(--color-surface-container)]" />
-        <div className="mt-5 space-y-3">
-          {Array.from({ length: 4 }).map((_, index) => (
-            <div key={index} className="h-24 animate-pulse rounded-[var(--radius-md)] bg-[var(--color-surface-container)]" />
-          ))}
-        </div>
-      </div>
-    </div>
+    <SkeletonGroup label={t('common.loading')} className="flex min-h-0 flex-1 flex-col motion-reduce:animate-none">
+      <TraceSplitLayout
+        loading
+        tree={
+          <div className="min-h-0 flex-1 overflow-hidden bg-[var(--color-surface-container-low)]">
+            <div className="border-b border-[var(--color-border)] px-4 pb-2.5 pt-3.5">
+              <Skeleton height="2rem" radius="md" />
+              <Skeleton height="1.75rem" className="mt-2.5 max-w-48" />
+            </div>
+            <div className="flex h-[33px] items-center border-b border-[var(--color-border)] px-4">
+              <Skeleton width="55%" tone="strong" />
+            </div>
+            {Array.from({ length: 10 }, (_, index) => (
+              <div key={index} className="flex h-[34px] items-center px-4">
+                <Skeleton width="75%" />
+              </div>
+            ))}
+          </div>
+        }
+        detail={
+          <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div className="border-b border-[var(--color-border)] px-6 py-4">
+              <Skeleton height="27px" className="max-w-64" />
+              <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5 text-[13px]">
+                <Skeleton height="1.5em" className="w-24 max-w-full" />
+                <Skeleton height="1.5em" className="w-32 max-w-full" />
+                <Skeleton height="1.5em" className="w-32 max-w-full" />
+              </div>
+            </div>
+            <div className="grid max-w-[960px] grid-cols-2 gap-x-6 gap-y-4 px-6 py-5 md:grid-cols-3">
+              {Array.from({ length: 8 }, (_, index) => (
+                <div key={index} className="space-y-1">
+                  <Skeleton width="60%" height="1.5em" className="text-[11px]" />
+                  <Skeleton width="40%" height="1.5em" className="text-[15px]" tone="strong" />
+                </div>
+              ))}
+            </div>
+          </div>
+        }
+      />
+    </SkeletonGroup>
   )
 }
 
@@ -640,6 +728,7 @@ function TraceEmpty() {
 
 function traceSnapshotSignature(trace: TraceSessionData): string {
   return JSON.stringify({
+    window: trace.window,
     summary: trace.summary,
     messageSignature: trace.messageSignature ?? null,
     calls: trace.calls.map((call) => ({

@@ -1,15 +1,15 @@
 import '@testing-library/jest-dom'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TraceCallRecord } from '../../../types/trace'
 import type { TraceCallsNear, TrajectoryRow } from '../../../types/trajectory'
 
-const getTraceCallsNear = vi.fn<(sessionId: string, from: string, to: string) => Promise<TraceCallsNear>>()
+const getTraceCallsNear = vi.fn<(sessionId: string, from: string, to: string, options: { signal: AbortSignal }) => Promise<TraceCallsNear>>()
 const getTraceCall = vi.fn<(sessionId: string, callId: string, at?: string) => Promise<{ call: TraceCallRecord }>>()
 
 vi.mock('../../../api/trajectory', () => ({
   trajectoryApi: {
-    getTraceCallsNear: (sessionId: string, from: string, to: string) => getTraceCallsNear(sessionId, from, to),
+    getTraceCallsNear: (...args: Parameters<typeof getTraceCallsNear>) => getTraceCallsNear(...args),
   },
 }))
 
@@ -133,6 +133,119 @@ describe('RawRequestTab', () => {
     view.rerender(<RawRequestTab sessionId="s1" row={ROW} />)
     await screen.findByTestId('trajectory-request-endpoint')
     expect(getTraceCall.mock.calls.at(-1)).toEqual(['s1', 'main', '80-160'])
+  })
+
+  const identified = { ...ROW, requestId: 'req-a' }
+  const agentCall = call('round', 1, 7, { querySource: 'agent:custom', metadata: { agentId: 'agent-a', requestId: 'req-a' } })
+  const response = {
+    status: 200, headers: { 'Request-Id': 'req-a' },
+    body: { ...agentCall.request.body, preview: JSON.stringify({ role: 'assistant', content: [{ type: 'text', text: 'Selected reply' }] }) },
+  }
+
+  it.each([
+    ['explicit pending', { status: 'pending', response, error: { name: 'Error', message: 'stale failure' } }],
+    ['missing completion', { status: undefined, completedAt: undefined }],
+    ['invalid completion', { status: undefined, completedAt: 'invalid' }],
+  ] as const)('keeps %s waiting without requesting a detail', async (_, fields) => {
+    getTraceCallsNear.mockResolvedValue({ captured: true, calls: [{ ...agentCall, ...fields }] })
+    getTraceCall.mockResolvedValue({ call: { ...agentCall, response } })
+    render(<RawRequestTab sessionId="s1" row={identified} agentId="a" />)
+    await screen.findByTestId('trajectory-request-summary')
+    expect(screen.getByText(/Waiting for the model response/)).toBeVisible()
+    expect(screen.queryByText('stale failure')).toBeNull()
+    expect(getTraceCall).not.toHaveBeenCalled()
+  })
+
+  it('reports a completed empty HTTP response without a legacy truncation warning', async () => {
+    const empty = { ...agentCall, status: undefined, response: { ...response, body: {
+      ...response.body, preview: '', bytes: 0, contentType: 'empty' as const,
+    } } }
+    getTraceCallsNear.mockResolvedValue({ captured: true, calls: [empty] })
+    getTraceCall.mockResolvedValue({ call: empty })
+    render(<RawRequestTab sessionId="s1" row={identified} agentId="a" />)
+    await screen.findByTestId('trajectory-request-summary')
+    expect(screen.getByText('No response body captured')).toBeVisible()
+    expect(screen.queryByText(/Legacy truncated/)).toBeNull()
+    expect(getTraceCall).toHaveBeenCalledOnce()
+  })
+
+  it('retries the same locator after a disconnect and verifies the recovered detail', async () => {
+    const shell = call('round', 1, 7, { ...agentCall, request: { ...agentCall.request, url: '', method: '' } })
+    getTraceCallsNear.mockResolvedValue({ captured: true, calls: [shell], locs: { round: '31-72' } })
+    getTraceCall.mockRejectedValueOnce(new TypeError('offline')).mockResolvedValueOnce({ call: { ...agentCall, response } })
+    render(<RawRequestTab sessionId="s1" row={identified} agentId="a" />)
+    await screen.findByTestId('trace-llm-detail')
+    const retry = screen.getByRole('button', { name: 'Retry' })
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.queryByText('No response body captured')).toBeNull()
+    expect(screen.queryByText(/Legacy truncated/)).toBeNull()
+    fireEvent.click(retry)
+    expect(await screen.findByText('Selected reply')).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(getTraceCallsNear).toHaveBeenCalledOnce()
+    expect(getTraceCall.mock.calls).toEqual([['s1', 'round', '31-72'], ['s1', 'round', '31-72']])
+  })
+
+  it('shows the verified response even when a parallel exchange ends closer', async () => {
+    const other = call('other', 1, 8, { metadata: { agentId: 'agent-b', requestId: 'req-b' } })
+    getTraceCallsNear.mockResolvedValue({ captured: true, calls: [other, agentCall], locs: { round: '31-72' } })
+    getTraceCall.mockResolvedValue({ call: { ...agentCall, metadata: { agentId: 'a' }, response } })
+    render(<RawRequestTab sessionId="s1" row={identified} agentId="a" />)
+    expect(await screen.findByText('Selected reply')).toBeVisible()
+    expect(getTraceCall.mock.calls).toEqual([['s1', 'round', '31-72']])
+    expect(screen.queryByText(/Closest captured call by time/)).toBeNull()
+  })
+
+  it.each([
+    ['request', { response: { ...response, headers: { 'request-id': 'req-b' } } }],
+    ['owner', { metadata: { agentId: 'agent-b' } }],
+    ['record', { id: 'different' }],
+    ['session', { sessionId: 'different' }],
+    ['start time', { startedAt: at(2) }],
+    ['source', { querySource: 'sdk' }],
+    ['missing request identity', { metadata: { agentId: 'a' }, response: { ...response, headers: {} } }],
+  ] as const)('does not show a hydrated record after a change of %s', async (_, change) => {
+    getTraceCallsNear.mockResolvedValue({ captured: true, calls: [agentCall] })
+    getTraceCall.mockResolvedValue({ call: { ...agentCall, response, ...change } })
+    render(<RawRequestTab sessionId="s1" row={identified} agentId="a" />)
+    await waitFor(() => expect(getTraceCall).toHaveBeenCalledOnce())
+    expect(screen.queryByText('Selected reply')).toBeNull()
+    expect(screen.queryByTestId('trajectory-request-summary')).toBeNull()
+    expect(screen.getByText(/No captured call matches this response/)).toBeVisible()
+  })
+
+  it('aborts the previous window, ignores late detail and never fetches a truncated guess', async () => {
+    let finish!: (value: { call: TraceCallRecord }) => void
+    getTraceCallsNear.mockResolvedValueOnce({ captured: true, calls: [agentCall] })
+      .mockResolvedValueOnce({ captured: true, limited: true, calls: [call('guess', 1, 8)] })
+    getTraceCall.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const view = render(<RawRequestTab sessionId="s1" row={identified} agentId="a" />)
+    await waitFor(() => expect(getTraceCall).toHaveBeenCalledOnce())
+    view.rerender(<RawRequestTab sessionId="s1" row={ROW} />)
+    expect(getTraceCallsNear.mock.calls[0]![3].signal.aborted).toBe(true)
+    await act(async () => { finish({ call: { ...agentCall, response } }) })
+    expect(getTraceCall).toHaveBeenCalledOnce()
+    expect(screen.queryByText('Selected reply')).toBeNull()
+    expect(screen.getByText(/No captured call matches this response/)).toBeVisible()
+  })
+
+  it('waits for the fresh window on a quick return to a previously loaded row', async () => {
+    let finish!: (value: TraceCallsNear) => void
+    getTraceCallsNear.mockResolvedValueOnce({ captured: true, calls: [agentCall] })
+      .mockImplementationOnce((_session, _from, _to, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    getTraceCall.mockResolvedValue({ call: { ...agentCall, response } })
+    const first = <RawRequestTab sessionId="s1" row={identified} agentId="a" />
+    const view = render(first)
+    await screen.findByText('Selected reply')
+    view.rerender(<RawRequestTab sessionId="s2" row={identified} agentId="a" />)
+    await act(async () => { view.rerender(first) })
+    expect(getTraceCallsNear.mock.calls[1]![3].signal.aborted).toBe(true)
+    expect(screen.queryByText('Selected reply')).toBeNull()
+    await act(async () => { finish({ captured: true, calls: [] }) })
+    expect(screen.getByText(/No captured call matches this response/)).toBeVisible()
   })
 
   it('says the response was never captured and offers the switch right here', async () => {
