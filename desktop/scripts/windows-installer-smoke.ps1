@@ -512,7 +512,7 @@ function Assert-UpgradeLaunch {
     throw "Unexpected installed version, platform or architecture for Windows $Arch v$ExpectedVersion"
   }
   Write-SmokeDiagnostic "Verified Windows $Arch v$ExpectedVersion, running sidecar $($status.version)"
-  if (-not $Session) { return }
+  if (-not $Session) { return $status.version }
 
   $list = Invoke-RestMethod @options -Uri "$base/api/sessions"
   if ($list.sessions -isnot [array] -or
@@ -637,12 +637,12 @@ function Invoke-InstalledApplicationSmoke {
         if ($root.StatusCode -ne 200 -or $root.Content -notmatch '<html') {
           throw "application root returned HTTP $($root.StatusCode) without HTML"
         }
-        if ($ExpectedVersion) {
+        $reportedVersion = if ($ExpectedVersion) {
           Assert-UpgradeLaunch -Port $port -ExpectedVersion $ExpectedVersion -Session $Session
         }
         Write-SmokeDiagnostic (
           "Installed application Unicode-path smoke passed (window shown; /health and / served from port $port).")
-        return
+        return $reportedVersion
       } catch {
         $lastFailure = ([string]$_.Exception.Message) -replace '[\r\n]+', ' '
       }
@@ -665,7 +665,7 @@ function Invoke-InstalledApplicationSmoke {
               '-ProcessName', [IO.Path]::GetFileName($FilePath),
               '-Action', 'KillForce',
               '-InstallerPid', [string]$PID
-            )
+            ) | ForEach-Object { Write-SmokeDiagnostic ([string]$_) }
         } finally {
           if (-not $application.WaitForExit(30000)) {
             Stop-Process -Id $application.Id -Force -ErrorAction SilentlyContinue
@@ -877,12 +877,12 @@ function Assert-PreviousVersionProfile {
   if ($profiles[0].kind -cne 'Local' -or $profiles[0].marker -cne (Join-Path $profileDir 'app.json')) {
     throw "Direct v$version upgrade lost the original Local profile on $Stage"
   }
-  # Only the old product used a separate retained Roaming profile.
   $expectedRoaming = Join-Path $env:APPDATA $productIdentity.legacyDesktopPackageNames[0]
   $roamingInternal = Join-Path $expectedRoaming $productIdentity.configDir
   if ($RetainedBrowserHash) {
     $browserFile = Join-Path $expectedRoaming 'Local Storage\leveldb\000001.log'
-    if (-not $legacy -or $profiles.Count -ne 1 -or (Test-Path -LiteralPath (Join-Path $expectedRoaming 'app.json')) -or
+    if ($profileDir -cne (Join-Path $localAppData $productIdentity.storageName) -or
+        $profiles.Count -ne 1 -or (Test-Path -LiteralPath (Join-Path $expectedRoaming 'app.json')) -or
         (Get-FileHash -LiteralPath $browserFile -Algorithm SHA256).Hash -ne $RetainedBrowserHash) {
       throw "Direct v$version upgrade altered the retained browser profile on $Stage"
     }
@@ -894,8 +894,7 @@ function Assert-PreviousVersionProfile {
       @(Get-ChildItem -LiteralPath $expectedRoaming -Force).Count -ne 2 -or
       @(Get-ChildItem -LiteralPath $roamingInternal -Force).Count -ne 1)) {
     throw "Direct v$version upgrade changed retained profile $expectedRoaming on $Stage"
-  }
-  if (-not $legacy -and ($profiles.Count -ne 1 -or (Test-Path -LiteralPath $expectedRoaming))) {
+  } elseif (-not $legacy -and ($profiles.Count -ne 1 -or (Test-Path -LiteralPath $expectedRoaming))) {
     throw "Direct v$version upgrade created an unexpected legacy profile on $Stage"
   }
   foreach ($profile in $profiles) {
@@ -921,7 +920,7 @@ function Assert-PreviousVersionProfile {
     if ($adopted -and $Stage -eq 'startup') { $profile.markerHash = $markerHash }
     Write-SmokeDiagnostic "Verified v$version $($profile.kind) $($profile.marker) on $Stage (owner $($saved.owner), unknown fields and sentinel SHA-256 $($profile.sentinelHash))"
   }
-  $otherName = if ($legacy) { $productIdentity.name } else { $productIdentity.storageName }
+  $otherName = if ($legacy -or $RetainedBrowserHash) { $productIdentity.name } else { $productIdentity.storageName }
   foreach ($parent in @($localAppData, $appData)) {
     if (Test-Path -LiteralPath (Join-Path $parent $otherName)) {
       throw "Direct v$version upgrade split the original profile on $Stage under $parent"
@@ -986,7 +985,7 @@ function Invoke-SplitProfileSmoke {
     $wal = Join-Path $sharedHome 'echoflow-code\db\index-v1.sqlite-wal'
     $walHash = (Get-FileHash -LiteralPath $wal -Algorithm SHA256).Hash
     foreach ($launch in @('startup', 'relaunch')) {
-      Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version
+      $null = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version
       Assert-PreviousVersionProfile -Stage $launch -RetainedBrowserHash $browserHash
       $saved = Get-Content -LiteralPath (Join-Path $internalDir 'providers.json') -Raw -Encoding UTF8 | ConvertFrom-Json
       if ($saved.activeId -cne 'active' -or $saved.providers.id -cnotcontains 'older' -or
@@ -1070,7 +1069,7 @@ function Invoke-PreviousVersionUpgrade {
     )
     $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion
     Assert-PreviousVersionProfile -Stage 'fixture' -Original
-    Invoke-InstalledApplicationSmoke -FilePath $previousExe -InstallDirectory $previousInstallDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -PreviousVersion:($previousPackage.legacy) -ExpectedVersion $previousVersion
+    $previousReportedVersion = Invoke-InstalledApplicationSmoke -FilePath $previousExe -InstallDirectory $previousInstallDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -PreviousVersion:($previousPackage.legacy) -ExpectedVersion $previousVersion
     Assert-PreviousVersionProfile -Stage 'original startup' -Original
     $upgradeArguments = @('--updated', '/S', $installScope, "/D=$installDir")
     if ($previousPackage.legacy) {
@@ -1110,13 +1109,14 @@ function Invoke-PreviousVersionUpgrade {
     Assert-InstalledPayload
     foreach ($launch in @('startup', 'relaunch')) {
       $reopen = if ($launch -eq 'relaunch') { $session }
-      Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version -Session $reopen
+      $reportedVersion = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version -Session $reopen
+      if ($launch -eq 'startup') { $upgradedVersion = $reportedVersion }
       Assert-PreviousVersionProfile -Stage $launch
       if ((Get-FileHash -LiteralPath $session.file -Algorithm SHA256).Hash -ne $session.sha256) {
         throw "Direct v$previousVersion upgrade changed the transcript on $launch"
       }
     }
-    if ($previousPackage.legacy) { Invoke-SplitProfileSmoke }
+    Invoke-SplitProfileSmoke
   } catch {
     $upgradeFailed = $true
     Write-SmokeDiagnostic "Direct upgrade failed: $($_.Exception.Message)"
@@ -1147,7 +1147,8 @@ function Invoke-PreviousVersionUpgrade {
     schemaVersion = 1; target = "windows-$Arch"; nativeArch = $Arch; releaseSha = $env:RELEASE_SHA
     runId = [long]$env:GITHUB_RUN_ID; runAttempt = [long]$env:GITHUB_RUN_ATTEMPT
     previousVersion = $previousPackage.version; previousSha256 = $previousPackage.sha256
-    installerSha256 = $installerHash; upgradedVersion = $desktopPackage.version
+    previousReportedVersion = $previousReportedVersion
+    installerSha256 = $installerHash; upgradedVersion = $upgradedVersion
     sessionReopened = $session.sessionReopened; contentVerified = $session.contentVerified
     relaunchVersion = $session.relaunchVersion; sessionId = $session.id; messageId = $session.messageId; transcriptSha256 = $session.sha256
     evidence = "Source SHA-256 $PreviousInstallerSha256. Verified final old uninstaller and setup exited 0, retained profile markers and sentinels, reopened the original session and checked its message. See launch logs and diagnostics.log."

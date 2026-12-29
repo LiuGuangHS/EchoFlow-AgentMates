@@ -37,12 +37,12 @@ beforeEach(() => {
 
 afterEach(() => rmSync(bundle, { recursive: true, force: true }))
 
-function receipt() {
+function receipt(candidate = version) {
   const assets = [payloads, metadata].flatMap(directory =>
     readdirSync(directory).map(name => asset(name, readFileSync(join(directory, name)))))
   writeFileSync(join(bundle, 'desktop-release-receipt.json'), JSON.stringify({
-    tag: 'v' + version, release_sha: sha, workflow_sha: 'b'.repeat(40), run_id: 1, run_attempt: 2, release_id: 3,
-    assets, metadata: { name: 'EchoFlow AgentMates v' + version, body: 'fixture', prerelease: false },
+    tag: 'v' + candidate, release_sha: sha, workflow_sha: 'b'.repeat(40), run_id: 1, run_attempt: 2, release_id: 3,
+    assets, metadata: { name: 'EchoFlow AgentMates v' + candidate, body: 'fixture', prerelease: false },
   }))
 }
 
@@ -67,7 +67,8 @@ function inventory(arch: string) {
   }
 }
 
-function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', published = false) {
+function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', published = false, candidate = version) {
+  const prefix = 'EchoFlow-AgentMates-' + candidate + '-'
   const raw = join(bundle, 'raw')
   mkdirSync(raw)
   mkdirSync(payloads)
@@ -93,14 +94,14 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     const url = prefix + update
     if (macos === 'signed' || !target.startsWith('macos')) {
       const file = { url, size: url.length, sha512: createHash('sha512').update(url).digest('base64') }
-      writeFileSync(join(raw, channel.slice(0, -4) + '-' + target + '.yml'), stringify({ version, files: [file] }))
+      writeFileSync(join(raw, channel.slice(0, -4) + '-' + target + '.yml'), stringify({ version: candidate, files: [file] }))
     }
     const snapshot = Object.fromEntries(['settings', 'providers', 'sessions', 'skills', 'agents', 'memory',
       'pets', 'customRoot', 'attachments', 'subagents', 'tasks'].map(key => [key, hash(key)]))
     writeFileSync(join(directory, 'upgrade.json'), JSON.stringify({
       schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, installerSha256: hash(prefix + installer),
-      previousSha256, previousVersion: previous, freshVersion: version, upgradedVersion: version,
-      relaunchVersion: version, interrupted: true, retryVersion: version,
+      previousSha256, previousVersion: previous, freshVersion: candidate, upgradedVersion: candidate,
+      relaunchVersion: candidate, interrupted: true, retryVersion: candidate,
       before: snapshot, after: snapshot, relaunched: snapshot, recovered: snapshot,
     }))
     if (target.startsWith('windows')) {
@@ -109,12 +110,15 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
       writeFileSync(join(directory, 'result.json'), '\uFEFF' + JSON.stringify({
         schemaVersion: 1, status: 'passed', coverage: 'unexercised', failure: '', cleanupFailure: '',
         checks: {
-          'installer-identity': { ...passed, target, version, arch, installer: prefix + installer, sha256: hash(prefix + installer).toUpperCase() },
+          'installer-identity': { ...passed, target, version: candidate, arch, installer: prefix + installer, sha256: hash(prefix + installer).toUpperCase() },
           'packaged-smoke': passed, 'packaged-recovery': passed, 'legacy-profile-refusal': passed,
           'packaged-profile-no-clr': passed, cleanup: passed,
           'previous-version-upgrade': { ...passed, standardUser: true, launches: 2, sentinelSha256: hash('sentinel'),
             sessionReopened: true, contentVerified: true,
-            relaunchVersion: version, sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), transcriptSha256: hash('transcript'),
+            schemaVersion: 1, target, nativeArch: arch, releaseSha: null, previousVersion: previous, previousSha256,
+            installerSha256: hash(prefix + installer).toUpperCase(),
+            previousReportedVersion: previous === '0.7.7' ? '999.0.0-local' : previous, upgradedVersion: candidate,
+            relaunchVersion: candidate, sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), transcriptSha256: hash('transcript'),
             source: { name: oldName, version: previous, sha256: previousSha256 } },
         },
       }))
@@ -124,7 +128,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     tag_name: 'v' + previous, draft: false, prerelease: false, assets: oldAssets,
   }))
   mergeUpdateMetadataArtifacts({ metadataDir: raw, outDir: metadata })
-  receipt()
+  receipt(candidate)
   if (published) {
     for (const [target, , channel, update] of targets) {
       if (macos === 'unsigned' && target.startsWith('macos')) continue
@@ -132,12 +136,12 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
       const feed = {
         metadataUrl: DIRECT_GITHUB_RELEASE_FEED_URL + channel, metadataSha256: hash(readFileSync(join(metadata, channel))),
         downloadUrl: DIRECT_GITHUB_RELEASE_FEED_URL + prefix + update, downloadedSha256: hash(prefix + update),
-        restartedVersion: version,
+        restartedVersion: candidate,
       }
       writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), feed }))
     }
   }
-  return { bundle, version, sha, previous, macos, phase: published ? 'published' as const : 'candidate' as const }
+  return { bundle, version: candidate, sha, previous, macos, phase: published ? 'published' as const : 'candidate' as const }
 }
 
 test('selects the highest earlier stable desktop receipt for each native installer and pins the original release', () => {
@@ -186,6 +190,9 @@ test('Windows upgrade smoke binds both generations, preserves the limited legacy
   expect(smoke).toContain('launches = 2')
   expect(smoke).toContain('sentinelSha256 = $profiles[0].sentinelHash')
   expect(smoke).toContain('windowsSplit.ts')
+  expect(smoke).toMatch(/^    Invoke-SplitProfileSmoke\s*$/m)
+  expect(smoke).toContain('previousReportedVersion = $previousReportedVersion')
+  expect(smoke).toContain('upgradedVersion = $upgradedVersion')
   expect(smoke).toContain('Conflicting Windows application profiles')
   expect(smoke).toContain('retained WAL SHA-256')
   expect(smoke).toContain('Join-Path $testRoot "旧\\$($productIdentity.name)"')
@@ -246,6 +253,9 @@ foreach ($architecture in @('arm64', 'x64')) {
     $result = Resolve-PreviousPackage $file $digest $candidate '1.10.0' $architecture
     $legacy = $source -eq 'EchoFlow-Code-0.7.7'
     $previousVersion = $source.Split('-')[-1]
+    if ($previousVersion -ceq '0.8.0') {
+      $result = Resolve-PreviousPackage $file $digest $candidate '0.8.1' $architecture
+    }
     if ($result.legacy -ne $legacy -or $result.version -cne $previousVersion -or
         $result.name -cne [IO.Path]::GetFileName($file) -or $result.sha256 -cne $digest.ToLowerInvariant()) {
       throw 'Wrong product identity, version or digest'
@@ -296,7 +306,14 @@ foreach ($architecture in @('arm64', 'x64')) {
     $Arch = $architecture
     $fixtureStatus = @{ status = 'ok'; version = $previousVersion }
     $fixtureRuntime = @{ platform = 'win32'; arch = $architecture }
-    Assert-UpgradeLaunch -Port 34567 -ExpectedVersion $previousVersion
+    $reported = Assert-UpgradeLaunch -Port 34567 -ExpectedVersion $previousVersion
+    if ($reported -cne $previousVersion) { throw 'Missing original sidecar version' }
+    if ($previousVersion -ceq '0.8.0') {
+      $fixtureStatus.version = '999.0.0-local'
+      Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion $previousVersion } '*installed version*'
+      $fixtureStatus.version = '0.8.1'
+      if ((Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.8.1') -cne '0.8.1') { throw 'Missing upgraded sidecar version' }
+    }
     $fixtureStatus.version = '1.10.0'
     $fixtureList = @{ sessions = @(@{ id = $entry.sessionId }) }
     $message = @{ id = $entry.uuid; type = 'user'; content = $entry.message.content }
@@ -323,7 +340,7 @@ foreach ($architecture in @('arm64', 'x64')) {
     $fixtureRuntime.arch = $architecture
     $fixtureStatus.version = '999.0.0-local'
     Assert-Rejected $probe '*installed version*'
-    Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7'
+    if ((Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7') -cne '999.0.0-local') { throw 'Lost legacy sidecar version' }
     function Save-Marker {
       [IO.File]::WriteAllText($marker, (ConvertTo-Json -InputObject $saved -Depth 8 -Compress))
     }
@@ -358,7 +375,7 @@ foreach ($architecture in @('arm64', 'x64')) {
         Remove-Item -LiteralPath $browser
       }
     }
-    if ($legacy) {
+    if ($legacy -or $previousVersion -ceq '0.8.0') {
       & {
         $profiles = @($profiles[0])
         $appData = $env:APPDATA = Join-Path $userProfile 'Chromium'
@@ -369,6 +386,13 @@ foreach ($architecture in @('arm64', 'x64')) {
         [IO.File]::WriteAllText($browserFile, 'retained')
         $browserHash = (Get-FileHash -LiteralPath $browserFile -Algorithm SHA256).Hash
         $checkBrowser = { Assert-PreviousVersionProfile -Stage relaunch -RetainedBrowserHash $browserHash }
+        if (!$legacy) {
+          Assert-Rejected $checkBrowser '*retained browser profile*'
+          $localAppData = Join-Path $userProfile 'Adopted'
+          $profileDir = Join-Path $localAppData $productIdentity.storageName
+          $profiles = @(New-PreviousVersionProfile -Kind Local -Directory $profileDir -Version $previousVersion)
+          Assert-PreviousVersionProfile -Stage startup -RetainedBrowserHash $browserHash
+        }
         & $checkBrowser
         [IO.File]::WriteAllText($browserFile, 'changed')
         Assert-Rejected $checkBrowser '*retained browser profile*'
@@ -467,9 +491,9 @@ test('rejects a forged 0.7.7 receipt even when it matches the fake installer, th
 })
 
 for (const arch of ['x64', 'arm64'] as const) {
-  test('prepares verified ' + arch + ' Windows smoke inputs without running installers', async () => {
-    const previous = '1.9.0'
-    const config = { ...fixture('signed', previous), phase: 'windows-inputs', arch }
+  test.each([['0.8.0', '0.8.1'], ['1.9.0', version]])('prepares verified ' + arch + ' Windows inputs from %s to %s without running installers', async (previous, candidate) => {
+    const config = { ...fixture('signed', previous, false, candidate), phase: 'windows-inputs', arch }
+    const prefix = 'EchoFlow-AgentMates-' + candidate + '-'
     const directory = join(bundle, 'windows-' + arch + '-inputs')
     const oldDirectory = join(bundle, 'windows-' + arch + '-previous')
     mkdirSync(directory)
@@ -481,7 +505,7 @@ for (const arch of ['x64', 'arm64'] as const) {
     writeFileSync(current, prefix + suffix)
     writeFileSync(oldPath, original)
     const result = Bun.spawnSync([process.execPath, '--no-env-file', resolve('desktop/scripts/verify-desktop-upgrade.ts'),
-      '--bundle', bundle, '--version', version, '--sha', sha, '--phase', config.phase,
+      '--bundle', bundle, '--version', candidate, '--sha', sha, '--phase', config.phase,
       '--previous', previous, '--arch', arch, '--macos', 'signed'],
     { env: createSandboxedTestEnvironment(join(bundle, 'home')) })
     expect(result.exitCode, result.stderr.toString()).toBe(0)
@@ -521,13 +545,22 @@ test('requires ordinary-user Windows upgrade evidence tied to the original insta
 })
 
 test('binds the Windows target, installed version and reopened session to the candidate receipt', async () => {
-  const config = fixture('signed', '0.8.0')
+  const config = fixture('signed', '0.8.0', false, '0.8.1')
   const path = join(evidence, 'windows-arm64', 'result.json')
   const report = JSON.parse(readFileSync(path, 'utf8').trim())
   await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ previous: '0.8.0' })
   for (const [check, change] of [
     ['installer-identity', { target: 'windows-x64' }], ['installer-identity', { version: '0.8.0' }],
     ['previous-version-upgrade', { relaunchVersion: '0.8.0' }],
+    ['previous-version-upgrade', { upgradedVersion: '0.8.0' }],
+    ['previous-version-upgrade', { previousVersion: '0.7.7' }],
+    ['previous-version-upgrade', { previousReportedVersion: '999.0.0-local' }],
+    ['previous-version-upgrade', { previousReportedVersion: undefined }],
+    ['previous-version-upgrade', { releaseSha: 'b'.repeat(40) }],
+    ['previous-version-upgrade', { target: 'windows-x64' }],
+    ['previous-version-upgrade', { nativeArch: 'x64' }],
+    ['previous-version-upgrade', { previousSha256: hash('EchoFlow-AgentMates-0.8.0-win-x64.exe') }],
+    ['previous-version-upgrade', { installerSha256: hash('EchoFlow-AgentMates-0.8.1-win-x64.exe') }],
   ] as const) {
     const changed = structuredClone(report)
     Object.assign(changed.checks[check], change)
@@ -536,21 +569,48 @@ test('binds the Windows target, installed version and reopened session to the ca
   }
 })
 
+test('requires ordinary-user and interruption recovery evidence for the repaired 0.8.0 to 0.8.1 upgrade', async () => {
+  const config = fixture('unsigned', '0.8.0', false, '0.8.1')
+  for (const target of ['windows-arm64', 'windows-x64']) {
+    const result = join(evidence, target, 'result.json')
+    const original = readFileSync(result, 'utf8')
+    const report = JSON.parse(original.trim())
+    report.checks['previous-version-upgrade'].standardUser = false
+    writeFileSync(result, JSON.stringify(report))
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('standardUser')
+    writeFileSync(result, original)
+    const path = join(evidence, target, 'upgrade.json')
+    const upgrade = JSON.parse(readFileSync(path, 'utf8'))
+    for (const change of [{ releaseSha: 'b'.repeat(40) }, { interrupted: false }, { retryVersion: '0.8.0' }, { recovered: undefined },
+      { recovered: { ...upgrade.before, subagents: hash('lost') } }]) {
+      writeFileSync(path, JSON.stringify({ ...upgrade, ...change }))
+      await expect(verifyDesktopUpgrade(config)).rejects.toThrow(target)
+    }
+    writeFileSync(path, JSON.stringify(upgrade))
+    const inventoryPath = join(evidence, target, 'inventory.json')
+    const proof = readFileSync(inventoryPath, 'utf8')
+    writeFileSync(inventoryPath, JSON.stringify({ ...JSON.parse(proof), releaseSha: 'b'.repeat(40) }))
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Windows inventory release mismatch for ' + target)
+    writeFileSync(inventoryPath, proof)
+  }
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ previous: '0.8.0', version: '0.8.1', nativeRuns: 'reports-only' })
+})
+
 test.each(['0.7.7', '0.8.0'])('checks six real smoke reports from %s against both receipts without claiming full qualification', async previous => {
-  const config = { ...fixture('signed', previous), phase: 'smoke' }
+  const config = { ...fixture('signed', previous, false, '0.8.1'), phase: 'smoke' }
   for (const [target] of targets) {
     const dir = join(evidence, target)
     const { previousVersion, previousSha256, installerSha256, nativeArch } = JSON.parse(readFileSync(join(dir, 'upgrade.json'), 'utf8'))
     rmSync(dir, { recursive: true })
     writeFileSync(join(evidence, 'upgrade-' + target + '.json'), JSON.stringify({
       schemaVersion: 1, status: 'passed', target, nativeArch, releaseSha: sha, runId: 1, runAttempt: 2,
-      previousVersion, previousSha256, installerSha256, upgradedVersion: version, relaunchVersion: version,
+      previousVersion, previousSha256, installerSha256, upgradedVersion: config.version, relaunchVersion: config.version,
       ...(!target.startsWith('windows-') && { previousReportedVersion: previous === '0.7.7' ? '999.0.0-local' : previous }),
       sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
     }))
   }
   const verified = Bun.spawnSync([process.execPath, '--no-env-file', resolve('desktop/scripts/verify-desktop-upgrade.ts'),
-    '--bundle', bundle, '--version', version, '--sha', sha, '--phase', 'smoke', '--previous', config.previous, '--macos', config.macos],
+    '--bundle', bundle, '--version', config.version, '--sha', sha, '--phase', 'smoke', '--previous', config.previous, '--macos', config.macos],
   { env: createSandboxedTestEnvironment(join(bundle, 'home')) })
   expect(verified.exitCode, verified.stderr.toString()).toBe(0)
   expect(JSON.parse(verified.stdout.toString())).toMatchObject({ phase: 'smoke', nativeRuns: 'reports-only',
@@ -563,7 +623,13 @@ test.each(['0.7.7', '0.8.0'])('checks six real smoke reports from %s against bot
     writeFileSync(windows, JSON.stringify({ ...report, source: { ...source, ...change } }))
     await expect(verifyDesktopUpgrade(config)).rejects.toThrow('windows-x64')
   }
-  writeFileSync(windows, JSON.stringify({ ...report, source }))
+  for (const change of [{ previousReportedVersion: previous === '0.7.7' ? '0.8.0' : '999.0.0-local' }, { releaseSha: null }]) {
+    writeFileSync(windows, JSON.stringify({ ...report, source, ...change }))
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('windows-x64')
+  }
+  const previousReportedVersion = previous === '0.7.7' ? '999.0.0-local' : previous
+  writeFileSync(windows, JSON.stringify({ ...report, source, previousReportedVersion }))
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ previous, version: '0.8.1' })
   const file = join(evidence, 'upgrade-linux-x64.json')
   const valid = JSON.parse(readFileSync(file, 'utf8'))
   for (const change of [{ nativeArch: 'arm64' }, { target: 'macos-x64' }, { releaseSha: 'c'.repeat(40) },

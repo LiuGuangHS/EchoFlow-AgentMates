@@ -19,10 +19,17 @@ const priorSha = 'b'.repeat(40)
 const stable = (version: string) => ({
   id: version === '1.8.0' ? 18 : 19, tag_name: 'v' + version, draft: false, prerelease: false,
   assets: installers.map(([, , suffix]) => ({
-    name: 'EchoFlow-AgentMates-' + version + '-' + suffix, state: 'uploaded',
+    name: 'EchoFlow-AgentMates-' + version + '-' + suffix, state: 'uploaded' as const,
     digest: 'sha256:' + new Bun.CryptoHasher('sha256').update(version).digest('hex'),
   })),
 })
+
+function historicalRelease() {
+  return { ...stable('0.7.7'), assets: installers.map(([platform, arch]) => {
+    const pkg = upgradePackages(platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : 'linux', arch)
+    return { name: pkg.previous, state: 'uploaded' as const, digest: 'sha256:' + pkg.sha256 }
+  }) }
+}
 
 test.skipIf(process.platform !== 'linux')('matrix workers ignore new releases after target three and never reselect on retry', () => {
   const dir = mkdtempSync(join(tmpdir(), 'upgrade-drift-'))
@@ -88,13 +95,37 @@ test('freezes only the latest eligible release and refuses an incomplete set ins
     expect(() => freeze({ ...prior, assets })).toThrow()
   }
   expect(() => freezeUpgradeRelease([prior, prior], '1.10.0', candidateSha, 19, () => priorSha)).toThrow('Duplicate')
-  const legacy = { ...stable('0.7.7'), assets: installers.map(([platform, arch]) => {
-    const pkg = upgradePackages(platform === 'windows' ? 'win32' : platform === 'macos' ? 'darwin' : 'linux', arch)
-    return { name: pkg.previous, state: 'uploaded' as const, digest: 'sha256:' + pkg.sha256 }
-  }) }
+  const legacy = historicalRelease()
   expect(freeze(legacy, '0.8.0').assets).toEqual(legacy.assets)
   legacy.assets[0].digest = prior.assets[0].digest
   expect(() => freeze(legacy, '0.8.0')).toThrow('Original installer digest')
+})
+
+test('0.8.1 freezes the current 0.8.0 installers, not the pre-repair backups or the historical release', () => {
+  const repaired = stable('0.8.0')
+  for (const file of repaired.assets) {
+    file.digest = 'sha256:' + new Bun.CryptoHasher('sha256').update(file.name).digest('hex')
+  }
+  const expected = new Map(repaired.assets.map(file => [file.name, file.digest.slice(7)]))
+  expect(new Set(expected.values()).size).toBe(6)
+  const backups = repaired.assets.flatMap(file => ['.original', '.before-workspace'].map(suffix => ({
+    ...file, name: file.name + suffix, digest: 'sha256:' + 'f'.repeat(64),
+  })))
+  const freeze = (current: typeof repaired.assets) => freezeUpgradeRelease([
+    historicalRelease(), { ...repaired, assets: [...backups, ...current] }, { ...stable('0.8.1'), draft: true },
+  ], '0.8.1', candidateSha, 19, tag => {
+    expect(tag).toBe('v0.8.0')
+    return priorSha
+  })
+  const frozen = freeze(repaired.assets)
+  expect(frozen.assets).toEqual(repaired.assets)
+  for (const [platform, arch, suffix] of installers) {
+    const previous = 'EchoFlow-AgentMates-0.8.0-' + suffix
+    expect(selectUpgradePackages([frozen], '0.8.1', platform, arch)).toEqual({
+      previous, previousVersion: '0.8.0', candidate: 'EchoFlow-AgentMates-0.8.1-' + suffix, sha256: expected.get(previous),
+    })
+  }
+  expect(() => freeze(repaired.assets.filter(file => !file.name.endsWith('win-arm64.exe')))).toThrow('win-arm64.exe')
 })
 
 test('smoke aggregation allows a single retry but rejects missing, duplicated or unrelated reports', () => {

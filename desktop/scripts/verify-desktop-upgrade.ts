@@ -70,9 +70,10 @@ const smoke = z.object({
     'installer-identity': passed.extend({ target: z.string(), version, arch: z.string(), installer: z.string(), sha256: digest }),
     'packaged-smoke': passed, 'packaged-recovery': passed, 'legacy-profile-refusal': passed,
     'packaged-profile-no-clr': passed, cleanup: passed,
-    'previous-version-upgrade': passed.extend({
+    'previous-version-upgrade': packageEvidence.extend({
+      releaseSha: sha.nullish(), previousReportedVersion: z.string().optional(),
       launches: z.literal(2), sentinelSha256: digest, standardUser: z.literal(true),
-      relaunchVersion: version, ...reopenedSession, transcriptSha256: digest,
+      ...reopenedSession, transcriptSha256: digest,
       source: previousSource,
     }),
   }),
@@ -143,6 +144,10 @@ function targets(signed: boolean) {
 
 function previousPrefix(previous: string) {
   return (previous === '0.7.7' ? 'EchoFlow-Code-' : 'EchoFlow-AgentMates-') + previous + '-'
+}
+
+function matchesPreviousVersion(previous: string, reported: string) {
+  return reported === previous || (previous === '0.7.7' && reported === '999.0.0-local')
 }
 
 function previousInstallers(release: z.infer<typeof previousRelease>, previous: string, matrix: ReturnType<typeof targets>) {
@@ -257,16 +262,18 @@ export function verifySmokeReports(root: string, candidate: { release_sha: strin
       check(record[field as keyof typeof expected] === value, `${target}: ${field} mismatch with ${source}`)
     }
     if (officialStaging) {
-      const field = target.startsWith('windows-') ? 'source' : 'previousReportedVersion'
-      check(record[field] !== undefined, target + ': missing ' + field)
+      const windows = target.startsWith('windows-')
+      if (windows) check(record.source !== undefined, target + ': missing source')
+      if (!windows || previous !== '0.7.7') {
+        check(record.previousReportedVersion !== undefined, target + ': missing previousReportedVersion')
+      }
     }
     if (record.source) {
       check(record.source.name === oldPrefix + installer && record.source.version === previous &&
         record.source.sha256 === record.previousSha256, target + ': source mismatch with previous.json')
     }
     if (record.previousReportedVersion !== undefined) {
-      check(record.previousReportedVersion === previous ||
-        (previous === '0.7.7' && record.previousReportedVersion === '999.0.0-local'),
+      check(matchesPreviousVersion(previous, record.previousReportedVersion),
         target + ': previousReportedVersion mismatch with previous.json')
     }
     check(record.installerSha256 !== record.previousSha256, target + ': installerSha256 matches previous.json')
@@ -358,9 +365,14 @@ export async function verifyDesktopUpgrade(input: unknown) {
     if (target.startsWith('windows-')) {
       const { checks } = read(folder, 'result.json', smoke)
       const identity = checks['installer-identity']
-      const { source, relaunchVersion } = checks['previous-version-upgrade']
+      const upgrade = checks['previous-version-upgrade']
+      const { source, previousReportedVersion } = upgrade
       check(identity.target === target && identity.arch === arch && identity.version === record.upgradedVersion &&
-        relaunchVersion === record.relaunchVersion && identity.installer === prefix + installer && identity.sha256 === record.installerSha256 &&
+        identity.installer === prefix + installer && identity.sha256 === record.installerSha256 &&
+        upgrade.target === target && upgrade.nativeArch === arch && (upgrade.releaseSha == null || upgrade.releaseSha === sha) &&
+        upgrade.previousSha256 === record.previousSha256 && upgrade.installerSha256 === record.installerSha256 &&
+        upgrade.previousVersion === previous && upgrade.upgradedVersion === version && upgrade.relaunchVersion === version &&
+        (previousReportedVersion === undefined ? previous === '0.7.7' : matchesPreviousVersion(previous, previousReportedVersion)) &&
         source.version === previous && source.name === oldPrefix + installer && source.sha256 === record.previousSha256,
         'Windows installer report mismatch for ' + target)
       const proof = read(folder, 'inventory.json', inventory)

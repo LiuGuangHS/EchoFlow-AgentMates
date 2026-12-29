@@ -1004,8 +1004,8 @@ describe('release desktop workflow', () => {
       const target = row.label.toLowerCase()
       writeFileSync(join(evidence, 'upgrade-' + target + '.json'), JSON.stringify({
         schemaVersion: 1, status: 'passed', target, nativeArch: row.arch, releaseSha: previous.candidate_sha,
-        ...(target.startsWith('windows-') ? { source: { name: old, version: '1.2.2', sha256: previousSha256 } }
-          : { previousReportedVersion: '1.2.2' }),
+        ...(target.startsWith('windows-') && { source: { name: old, version: '1.2.2', sha256: previousSha256 } }),
+        previousReportedVersion: '1.2.2',
         installerSha256: createHash('sha256').update(installer).digest('hex'), previousSha256,
         previousVersion: '1.2.2', upgradedVersion: version, relaunchVersion: version, runId: previous.run_id,
         runAttempt: target === 'linux-arm64' ? 2 : 1, sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(),
@@ -1394,17 +1394,18 @@ fi
       }
       expect(run(upload, { FAKE_TAGS: '' }).log).not.toContain('--method')
       const target = signed ? 'windows-arm64' : 'linux-x64'
-      const field = signed ? 'source' : 'previousReportedVersion'
       const missing = join(evidence, 'upgrade-' + target + '.json')
       const originalReport = readFileSync(missing, 'utf8')
-      writeFileSync(missing, JSON.stringify({ ...JSON.parse(originalReport), [field]: undefined }))
-      const blocked = run(upload)
-      expect(blocked.log, field).not.toContain('--method')
-      expect(blocked.code).not.toBe(0)
-      expect(blocked.stderr).toContain(target)
-      expect(blocked.stderr).toContain(field)
-      expect(run(verify).code).not.toBe(0)
-      expect(run(verify, { OFFICIAL_RELEASE: 'false' }).code).toBe(0)
+      for (const field of signed ? ['source', 'previousReportedVersion'] : ['previousReportedVersion']) {
+        writeFileSync(missing, JSON.stringify({ ...JSON.parse(originalReport), [field]: undefined }))
+        expect(run(verify).code, field).not.toBe(0)
+        const blocked = run(upload)
+        expect(blocked.log, field).not.toContain('--method')
+        expect(blocked.code).not.toBe(0)
+        expect(blocked.stderr).toContain(target)
+        expect(blocked.stderr).toContain(field)
+        expect(run(verify, { OFFICIAL_RELEASE: 'false' }).code).toBe(0)
+      }
       writeFileSync(missing, originalReport)
       if (!signed) {
         const path = join(evidence, 'upgrade-linux-arm64.json')

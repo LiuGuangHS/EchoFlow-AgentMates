@@ -187,16 +187,18 @@ foreach ($parent in @($localAppData, $appData)) {
   test.skipIf(process.platform !== 'win32')('probes the original host port and window with inherited migration controls isolated', async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'agentmates-old-host-'))
     try {
-      await runWindowsSmokeFixture(root, ['Invoke-InstalledApplicationSmoke'], String.raw`
+      await runWindowsSmokeFixture(root, ['Assert-UpgradeLaunch', 'Invoke-InstalledApplicationSmoke'], String.raw`
 $testRoot = $PSScriptRoot
 $evidenceDir = $PSScriptRoot
 $launchNumber = 0
+$Arch = 'x64'
 $localAppData = $env:LOCALAPPDATA
 $productIdentity = @{ name = 'EchoFlow AgentMates'; configDir = 'echoflow-code' }
 $overrides = @('CLAUDE_CONFIG_DIR', 'CC_HAHA_MIGRATION_VALIDATION', 'ECHOFLOW_MIGRATION_VALIDATION',
   'ECHOFLOW_CLAUDE_CODE_RUNTIME_CONFIG', 'WEBVIEW2_USER_DATA_FOLDER')
 foreach ($name in $overrides) { [Environment]::SetEnvironmentVariable($name, '1', 'Process') }
-function Write-SmokeDiagnostic($Message) {}
+$diagnostics = @()
+function Write-SmokeDiagnostic($Message) { $script:diagnostics += $Message }
 function Write-InstalledApplicationDiagnostics($WindowLog, $HostDiagnostics) {}
 function Start-Process {
   param($FilePath, [switch]$PassThru)
@@ -217,6 +219,13 @@ function Start-Process {
 }
 function Invoke-ProcessHelperCleanup($Stage, $Arguments) {
   if ($Arguments -notcontains 'previous.exe') { throw 'Wrong application cleanup target' }
+  'Matched protected install process: previous.exe'
+}
+function Invoke-RestMethod {
+  param([switch]$UseBasicParsing, $Uri, $TimeoutSec, $MaximumRedirection)
+  if ($Uri -eq 'http://127.0.0.1:34567/api/status') { return @{ status = 'ok'; version = '999.0.0-local' } }
+  if ($Uri -eq 'http://127.0.0.1:34567/api/status/diagnostics') { return @{ platform = 'win32'; arch = 'x64' } }
+  throw "Unexpected request: $Uri"
 }
 function Invoke-WebRequest {
   param([switch]$UseBasicParsing, $Uri, $TimeoutSec)
@@ -227,6 +236,10 @@ function Invoke-WebRequest {
 $requests = @()
 Invoke-InstalledApplicationSmoke -FilePath 'previous.exe' -InstallDirectory $testRoot -IsolatedUserProfile $env:USERPROFILE -PreviousVersion -TimeoutSeconds 5
 if (($requests -join ',') -ne 'http://127.0.0.1:34567/health,http://127.0.0.1:34567/') { throw "Unexpected requests: $requests" }
+$diagnostics = @()
+$reported = Invoke-InstalledApplicationSmoke -FilePath 'previous.exe' -InstallDirectory $testRoot -IsolatedUserProfile $env:USERPROFILE -PreviousVersion -ExpectedVersion '0.7.7' -TimeoutSeconds 5
+if ($reported -isnot [string] -or $reported -cne '999.0.0-local') { throw "Unexpected version receipt: $reported" }
+if ($diagnostics -notcontains 'Matched protected install process: previous.exe') { throw 'Missing cleanup diagnostic' }
 foreach ($name in $overrides) {
   if ([Environment]::GetEnvironmentVariable($name, 'Process') -ne '1') { throw "Lost $name" }
 }
