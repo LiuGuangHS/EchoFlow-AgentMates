@@ -200,13 +200,15 @@ describe('local recovery CLI argument handling', () => {
     return { stdout: result.stdout.toString(), stderr: result.stderr.toString() }
   }
 
-  test.each([['-h'], ['--help'], ['--print', 'hello', '--help']])('%s prints usage without any API call', async (...argv) => {
-    const out = captureCli()
-    await run(argv, Readable.from([]))
-    expect(out.stdout).toContain('Usage: agentmates')
-    expect(out.requests).toEqual([])
-    expect(process.exitCode).toBeUndefined()
-  })
+  for (const argv of [['-h'], ['--help'], ['--print', 'hello', '--help']]) {
+    test(`${argv[0]} prints usage without any API call`, async () => {
+      const out = captureCli()
+      await run(argv, Readable.from([]))
+      expect(out.stdout).toContain('Usage: agentmates')
+      expect(out.requests).toEqual([])
+      expect(process.exitCode).toBeUndefined()
+    })
+  }
 
   test.each([['-v'], ['--version'], ['-V']])('%s prints the version and stops parsing', async flag => {
     const out = captureCli()

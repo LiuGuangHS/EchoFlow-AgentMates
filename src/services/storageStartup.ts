@@ -115,6 +115,8 @@ export async function prepareHeadlessStorage(options?: StorageStartupOptions): P
   // exclusive migration lock, so ready CLI/server/adapter writers can coexist.
   const lease = await acquireStorageWriter(binding)
   try {
+    const { recoverProviderSettings } = await import('../server/services/providerSettingsCommit.js')
+    await recoverProviderSettings(binding.root)
     bindStorageRoot(binding)
     return { binding, release: lease.release }
   } catch (error) {

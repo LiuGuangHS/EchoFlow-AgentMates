@@ -6,6 +6,8 @@ import { PassThrough, Readable } from 'node:stream'
 import { createSandboxedTestEnvironment } from '../scripts/pr/test-environment.js'
 import { run } from './localRecoveryCli.js'
 
+const transport: { fetch(...args: Parameters<typeof fetch>): Promise<Response> } = globalThis
+
 describe('local recovery Anthropic base URL compatibility', () => {
   for (const mode of ['print', 'interactive'] as const) {
     for (const baseUrl of [undefined, 'https://provider.example/anthropic/v1/']) {
@@ -30,7 +32,7 @@ describe('local recovery Anthropic base URL compatibility', () => {
           stderr += String(chunk)
           return true
         })
-        const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const fetchSpy = spyOn(transport, 'fetch').mockImplementation(async (input, init) => {
           requests.push({
             url: input instanceof Request ? input.url : String(input),
             body: JSON.parse(String(init?.body)),
@@ -99,7 +101,7 @@ describe('local recovery Anthropic base URL compatibility', () => {
             })
           },
         })
-        let child: ReturnType<typeof Bun.spawn> | undefined
+        let child: Bun.ReadableSubprocess | undefined
 
         try {
           child = Bun.spawn([
@@ -173,7 +175,7 @@ describe('local recovery interactive input lifecycle', () => {
         stderr += String(chunk)
         return true
       })
-      const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const fetchSpy = spyOn(transport, 'fetch').mockImplementation(async (_input, init) => {
         requests.push(JSON.parse(String(init?.body)))
         if (requests.length === 1) {
           requestStarted()

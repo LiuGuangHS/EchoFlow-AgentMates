@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
-import { ProviderService } from '../services/providerService.js'
+import { ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
+import { ManagedSettingsService } from '../services/managedSettingsService.js'
 import { SettingsService } from '../services/settingsService.js'
 import { readActiveProviderManagedEnv } from '../services/providerRuntimeEnv.js'
 import { getImageGenerationRuntimeConfig } from '../../services/imageGeneration/config.js'
@@ -763,6 +764,443 @@ describe('persistent storage upgrade migrations', () => {
     expect(settings.userOwnedFutureField).toEqual({ nested: true })
   })
 
+  test.each([
+    { schemaVersion: CURRENT_PROVIDER_INDEX_SCHEMA_VERSION + 1, providers: { newer: true } },
+    { schemaVersion: '1', providers: [] },
+    { schemaVersion: null, providers: [] },
+    { schemaVersion: -1, providers: [] },
+    { schemaVersion: 1.5, providers: [] },
+  ])('preserves a provider schema introduced after startup, including new shapes: %j', async saved => {
+    const service = new ProviderService()
+    await service.listProviders()
+    const file = path.join(tempDir, 'echoflow-code', 'providers.json')
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    const original = JSON.stringify({ ...saved, custom: true })
+    await fs.writeFile(file, original)
+    await expect(service.listProviders()).rejects.toThrow(/unsupported/i)
+    await expect(service.reorderProviders([])).rejects.toThrow(/unsupported/i)
+    expect(await fs.readFile(file, 'utf8')).toBe(original)
+    expect((await listFiles(path.dirname(file))).filter(name => name.startsWith('providers.json'))).toEqual(['providers.json'])
+  })
+
+  test.each([CURRENT_PROVIDER_INDEX_SCHEMA_VERSION, CURRENT_PROVIDER_INDEX_SCHEMA_VERSION + 1])(
+    'a concurrent provider replacement at schema %i survives an already staged write', async schemaVersion => {
+      const service = new ProviderService()
+      await service.listProviders()
+      const file = path.join(tempDir, 'echoflow-code', 'providers.json')
+      const original = JSON.stringify({ schemaVersion, activeId: null, providers: [], extension: 'new' })
+      const write = fs.writeFile
+      const intercept = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await write(...args)
+        if (String(args[0]).startsWith(file + '.tmp.')) await write(file, original)
+      })
+      try {
+        await expect(service.addProvider({
+          presetId: 'custom', name: 'Fixture', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+          apiFormat: 'anthropic', models: { main: 'model', haiku: '', sonnet: '', opus: '' },
+        })).rejects.toThrow(/changed|unsupported/i)
+      } finally { intercept.mockRestore() }
+      expect(await fs.readFile(file, 'utf8')).toBe(original)
+      expect((await listFiles(path.dirname(file))).filter(name => name.startsWith('providers.json'))).toEqual(['providers.json'])
+      if (schemaVersion === CURRENT_PROVIDER_INDEX_SCHEMA_VERSION) {
+        await service.reorderProviders([])
+        expect(JSON.parse(await fs.readFile(file, 'utf8')).extension).toBe('new')
+      }
+    },
+  )
+
+  const fixtureModels = { main: 'model', haiku: 'model', sonnet: 'model', opus: 'model' }
+  test.each(['settings.json', 'providers.json'])(
+    'a failed migration of %s fences the dependent service until recovery succeeds', async name => {
+      const dir = path.join(tempDir, 'echoflow-code')
+      await fs.mkdir(dir, { recursive: true })
+      const file = path.join(dir, name)
+      const service = new ProviderService()
+      const legacy = name === 'settings.json' ? '{"env":' : JSON.stringify({
+        schemaVersion: 9,
+        providers: [
+          { id: 'valid', name: 'Legacy', baseUrl: 'http://127.0.0.1', presetId: 'custom', apiKey: 'fake', models: fixtureModels },
+          { id: 'incomplete', extension: true },
+        ],
+      })
+      await fs.writeFile(file, legacy)
+      const write = fs.writeFile
+      const failBackup = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        if (String(args[0]).startsWith(file + '.bak-') || String(args[0]).startsWith(file + '.invalid-')) {
+          throw new Error('fixture backup unavailable')
+        }
+        return write(...args)
+      })
+      const change = async () => {
+        if (name === 'settings.json') {
+          await service.getManagedSettings()
+          await service.updateManagedSettings({ model: 'edited' })
+        } else {
+          await service.updateProvider('valid', { name: 'edited' })
+        }
+      }
+      try {
+        expect((await ensurePersistentStorageUpgraded()).failures).toHaveLength(1)
+        await expect(change()).rejects.toThrow(/migration|backup/i)
+        expect(await fs.readFile(file, 'utf8')).toBe(legacy)
+        expect((await listFiles(dir)).filter(entry => entry.startsWith(name))).toEqual([name])
+      } finally { failBackup.mockRestore() }
+      await change()
+      const copy = (await listFiles(dir)).find(entry => entry.startsWith(name + '.bak-') || entry.startsWith(name + '.invalid-'))
+      expect(await fs.readFile(path.join(dir, copy!), 'utf8')).toBe(legacy)
+      expect(await fs.readFile(file, 'utf8')).toContain('edited')
+    },
+  )
+
+  test('preserves PowerShell JSON fields on provider migration and subsequent settings edits', async () => {
+    const dir = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(path.join(dir, 'providers.json'), '\uFEFF{"providers":[],"custom":"index"}')
+    await fs.writeFile(path.join(dir, 'settings.json'), '\uFEFF{"custom":"managed"}')
+    await fs.writeFile(path.join(tempDir, 'settings.json'), '\uFEFF{"custom":"user"}')
+    const service = new ProviderService()
+    await createFixtureProvider(service)
+    await service.updateManagedSettings({ model: 'edited' })
+    await new SettingsService().updateUserSettings({ model: 'edited' })
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'providers.json'), 'utf8')).custom).toBe('index')
+    expect((await service.getManagedSettings()).custom).toBe('managed')
+    expect((await new SettingsService().getUserSettings()).custom).toBe('user')
+  })
+
+  test.each(['user', 'managed', 'startup'])('preserves invalid UTF-8 inside a %s JSON string', async kind => {
+    const dir = kind === 'user' ? tempDir : path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    if (kind !== 'startup') await ensurePersistentStorageUpgraded()
+    const file = path.join(dir, 'settings.json')
+    const bytes = Buffer.concat([Buffer.from('{"custom":"'), Buffer.from([0xff]), Buffer.from('"}')])
+    await fs.writeFile(file, bytes)
+    if (kind === 'user') await new SettingsService().updateUserSettings({ model: 'test' })
+    else await new ManagedSettingsService().updateSettings(() => ({ settings: { model: 'test' }, result: undefined }))
+    const copies = (await listFiles(dir)).filter(entry => entry.startsWith('settings.json.invalid-'))
+    expect(copies).toHaveLength(1)
+    expect(await fs.readFile(path.join(dir, copies[0]!))).toEqual(bytes)
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({ model: 'test' })
+  })
+
+  async function createFixtureProvider(service: ProviderService) {
+    return service.addProvider({
+      presetId: 'custom', name: 'Fixture', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: fixtureModels,
+    })
+  }
+
+  test.each(['user', 'index'])('an error releasing the %s lease cannot undo a committed selection', async lock => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    await service.activateProvider(id)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const index = path.join(dir, 'providers.json')
+    const target = lock === 'user' ? path.join(tempDir, 'settings.json') : index
+    const rename = fs.rename
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === index) await fs.writeFile(target + '.lock/fixture', 'unexpected occupant')
+    })
+    try {
+      await service.activateOfficial()
+      expect(JSON.parse(await fs.readFile(index, 'utf8')).activeId).toBeNull()
+      expect((await new SettingsService().getUserSettings()).model).toBeTruthy()
+      expect((await service.getManagedSettings()).env).toBeUndefined()
+      expect(await fs.readFile(target + '.lock/fixture', 'utf8')).toBe('unexpected occupant')
+    } finally {
+      trap.mockRestore()
+    }
+  })
+
+  test('clearing a credential still retires the old process after an index unlock error', async () => {
+    const service = new ProviderService()
+    const { id } = await service.addProvider({
+      presetId: 'custom', name: 'Fixture', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'openai_chat', models: fixtureModels,
+    })
+    const capture: { binding?: ProviderProcessBinding } = {}
+    await service.resolveProcessProvider(id, capture)
+    expect(capture.binding?.controller.signal.aborted).toBe(false)
+    const index = path.join(tempDir, 'echoflow-code', 'providers.json')
+    const rename = fs.rename
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === index) await fs.writeFile(index + '.lock/fixture', 'leave in place')
+    })
+    try {
+      await service.updateProvider(id, { apiKey: '' })
+      expect((await service.getProvider(id)).apiKey).toBe('')
+      expect(capture.binding?.controller.signal.aborted).toBe(true)
+    } finally {
+      trap.mockRestore()
+      capture.binding?.controller.abort()
+    }
+  })
+
+  test('a model selection cancelled while queued for managed settings is never published', async () => {
+    const service = new ProviderService()
+    const source = {
+      kind: 'echoflow-main-free' as const, freeModels: ['first', 'second'], tokenId: 'fixture', tokenName: 'fixture',
+    }
+    const controller = new AbortController()
+    const id = await service.configureEchoFlowMainFree(source, 'first', controller.signal, undefined)
+    await service.activateProvider(id)
+    const file = path.join(tempDir, 'echoflow-code', 'settings.json')
+    const original = await fs.readFile(file)
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const previous = new ManagedSettingsService().updateSettings(async settings => {
+      entered.resolve()
+      await release.promise
+      return { settings, result: undefined }
+    })
+    await entered.promise
+    const waiting = spyOn(ManagedSettingsService.prototype, 'updateSettings')
+    const rename = fs.rename
+    const values: unknown[] = []
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === file) values.push(JSON.parse(await fs.readFile(file, 'utf8')).model)
+    })
+    const operation = service.configureEchoFlowMainFree(source, 'second', controller.signal, undefined)
+    try {
+      for (let i = 0; !waiting.mock.calls.length && i < 100; i++) await Bun.sleep(5)
+      expect(waiting).toHaveBeenCalledTimes(1)
+      controller.abort()
+      release.resolve()
+      await previous
+      await expect(operation).rejects.toThrow()
+      expect(values).not.toContain('second')
+      expect(await fs.readFile(file)).toEqual(original)
+      expect((await service.getProvider(id)).models.main).toBe('first')
+    } finally {
+      controller.abort()
+      release.resolve()
+      await Promise.allSettled([operation, previous])
+      trap.mockRestore()
+      waiting.mockRestore()
+    }
+  })
+
+  test.each(['providers.json', 'settings.json'])('losing the %s lease after staging cannot publish or release another writer', async name => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const index = path.join(dir, 'providers.json')
+    const settings = path.join(dir, 'settings.json')
+    const original = await fs.readFile(index, 'utf8')
+    const lease = path.join(dir, name + '.lock')
+    const rename = fs.rename
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === settings) {
+        await rename(lease, lease + '.retired')
+        await fs.mkdir(lease)
+      }
+    })
+    try {
+      await expect(service.activateProvider(id)).rejects.toThrow()
+      expect(await fs.readFile(index, 'utf8')).toBe(original)
+      expect((await fs.stat(lease)).isDirectory()).toBe(true)
+    } finally { trap.mockRestore() }
+    await fs.rmdir(lease)
+    expect((await service.listProviders()).activeId).toBeNull()
+    expect(await fs.exists(settings)).toBe(false)
+    await service.activateProvider(id)
+    expect((await service.listProviders()).activeId).toBe(id)
+  })
+
+  test.each(['managed', 'shared', 'committed'])('a process exit after the %s rename recovers a coherent provider choice', async stop => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    if (stop === 'shared') await service.activateProvider(id)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const managed = path.join(dir, 'settings.json')
+    const user = path.join(tempDir, 'settings.json')
+    const index = path.join(dir, 'providers.json')
+    await fs.writeFile(user, '{"model":"previous","userExtension":true}')
+    await service.updateManagedSettings({ retained: 42 })
+    const before = await Promise.all([managed, user, index].map(file => fs.readFile(file)))
+    const target = stop === 'managed' ? managed : stop === 'shared' ? user : index
+    const child = Bun.spawn([process.execPath, '--no-env-file', '-e', `
+      import * as fs from 'node:fs/promises'
+      import { spyOn } from 'bun:test'
+      const { ProviderService } = await import(${JSON.stringify(path.resolve(import.meta.dir, '../services/providerService.ts'))})
+      const rename = fs.rename
+      spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+        await rename(source, destination)
+        if (destination === ${JSON.stringify(target)}) process.exit(42)
+      })
+      const service = new ProviderService()
+      if (${stop === 'shared'}) await service.activateOfficial()
+      else await service.activateProvider(${JSON.stringify(id)})
+    `], { env: { ...process.env, HOME: fixtureHome, CLAUDE_CONFIG_DIR: tempDir }, stderr: 'pipe', stdout: 'ignore' })
+    const [status, error] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(status, error).toBe(42)
+    resetPersistentStorageMigrationsForTests()
+    expect((await ensurePersistentStorageUpgraded()).failures).toEqual([])
+    if (stop === 'committed') {
+      expect((await service.listProviders()).activeId).toBe(id)
+      expect(await service.getManagedSettings()).toMatchObject({ retained: 42, env: { ANTHROPIC_MODEL: 'model' } })
+    } else {
+      const after = await Promise.all([managed, user, index].map(file => fs.readFile(file)))
+      expect(after).toEqual(before)
+    }
+    expect((await listFiles(dir)).filter(name => name.includes('.tmp.') || name.endsWith('.pending'))).toEqual([])
+  })
+
+  test.each(['activate', 'official', 'edit', 'oauth', 'mapping'])(
+    'provider %s keeps the previous selection when managed settings reject the write', async action => {
+      const service = new ProviderService()
+      const provider = await createFixtureProvider(service)
+      if (action === 'official' || action === 'edit') await service.activateProvider(provider.id)
+      if (action === 'mapping') await service.activateProvider('openai-official')
+      const dir = path.join(tempDir, 'echoflow-code')
+      const index = path.join(dir, 'providers.json')
+      const managed = path.join(dir, 'settings.json')
+      const original = await fs.readFile(index, 'utf8')
+      const newer = JSON.stringify({ schemaVersion: 2, extra: 'preserved' })
+      await fs.writeFile(managed, newer)
+      const change = async () => {
+        if (action === 'official') return service.activateOfficial()
+        if (action === 'edit') return service.updateProvider(provider.id, { apiKey: 'changed' })
+        if (action === 'mapping') return service.updateOfficialProviderModels('openai-official', fixtureModels)
+        return service.activateProvider(action === 'oauth' ? 'openai-official' : provider.id)
+      }
+      await expect(change()).rejects.toThrow(/unsupported/i)
+      expect(await fs.readFile(index, 'utf8')).toBe(original)
+      expect(await fs.readFile(managed, 'utf8')).toBe(newer)
+      expect(await fs.exists(path.join(tempDir, 'settings.json'))).toBe(false)
+    },
+  )
+
+  test.each(['index', 'user', 'managed', 'user-concurrent', 'managed-concurrent'])(
+    'official activation preserves the three files after %s failure', async failure => {
+      const service = new ProviderService()
+      const { id } = await createFixtureProvider(service)
+      await service.activateProvider(id)
+      const dir = path.join(tempDir, 'echoflow-code')
+      const index = path.join(dir, 'providers.json')
+      const managed = path.join(dir, 'settings.json')
+      const user = path.join(tempDir, 'settings.json')
+      await fs.writeFile(user, '{"env":{"LOCAL":"kept"},"extra":true}')
+      const files = [index, managed, user]
+      const original = await Promise.all(files.map(file => fs.readFile(file, 'utf8')))
+      const rename = fs.rename
+      const target = failure === 'user' ? user : failure === 'managed' ? managed : index
+      const replacement = failure === 'user-concurrent' ? user : failure === 'managed-concurrent' ? managed : undefined
+      const intercept = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === target) {
+          if (replacement) await fs.writeFile(replacement, '{"extra":"concurrent"}')
+          throw new Error('fixture disk failure')
+        }
+        return rename(from, to)
+      })
+      try {
+        await expect(service.activateOfficial()).rejects.toThrow()
+      } finally { intercept.mockRestore() }
+      for (const [i, file] of files.entries()) {
+        expect(await fs.readFile(file, 'utf8')).toBe(file === replacement ? '{"extra":"concurrent"}' : original[i]!)
+      }
+      expect((await new ProviderService().listProviders()).activeId).toBe(id)
+      expect((await listFiles(dir)).filter(name => name.endsWith('.lock') || name.includes('.tmp.'))).toEqual([])
+      await service.activateOfficial()
+      expect((await service.listProviders()).activeId).toBeNull()
+      expect((await new SettingsService().getUserSettings()).extra).toBe(replacement === user ? 'concurrent' : true)
+    },
+  )
+
+  test('first activation leaves no stale derived settings if the index cannot be published', async () => {
+    const service = new ProviderService()
+    const { id } = await createFixtureProvider(service)
+    const dir = path.join(tempDir, 'echoflow-code')
+    const rename = fs.rename
+    const intercept = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === path.join(dir, 'providers.json')) throw new Error('fixture disk failure')
+      return rename(from, to)
+    })
+    try {
+      await expect(service.activateProvider(id)).rejects.toThrow()
+    } finally { intercept.mockRestore() }
+    expect(await fs.exists(path.join(dir, 'settings.json'))).toBe(false)
+    expect((await new ProviderService().listProviders()).activeId).toBeNull()
+  })
+
+  test.each([2, -1, '1', null])('rejects managed schema %p introduced after startup without replacing it', async schemaVersion => {
+    const service = new ProviderService()
+    const file = path.join(tempDir, 'echoflow-code', 'settings.json')
+    await service.updateManagedSettings({ schemaVersion: 1, model: 'original', keep: 1 })
+    const original = JSON.stringify({ schemaVersion, model: 'newer', keep: 2 })
+    await fs.writeFile(file, original)
+    await expect(service.updateManagedSettings({ model: 'wrong' })).rejects.toThrow(/unsupported/i)
+    await expect(service.getManagedSettings()).rejects.toThrow(/unsupported/i)
+    expect(await fs.readFile(file, 'utf8')).toBe(original)
+    expect((await listFiles(path.dirname(file))).filter(name => name.startsWith('settings.json'))).toEqual(['settings.json'])
+  })
+
+  test('managed settings refuse a version sent by an incompatible client and a replacement during mutation', async () => {
+    const file = path.join(tempDir, 'echoflow-code', 'settings.json')
+    const service = new ProviderService()
+    await service.updateManagedSettings({ model: 'original', keep: true })
+    await expect(service.updateManagedSettings({ schemaVersion: 2 })).rejects.toThrow(/unsupported/i)
+    expect(await service.getManagedSettings()).toEqual({ model: 'original', keep: true })
+    const original = JSON.stringify({ schemaVersion: 2, model: 'newer' })
+    let committed = false
+    await expect(new ManagedSettingsService().updateSettings(async current => {
+      await fs.writeFile(file, original)
+      return { settings: { ...current, model: 'wrong' }, result: undefined }
+    }, () => { committed = true })).rejects.toThrow()
+    expect(committed).toBe(false)
+    expect(await fs.readFile(file, 'utf8')).toBe(original)
+  })
+
+  test.each([
+    ['providers.json', '{"providers":[]}', CURRENT_PROVIDER_INDEX_SCHEMA_VERSION + 1],
+    ['settings.json', '{"env":42}', 2],
+    ['settings.json', '{"env":', 2],
+  ] as const)('startup migration preserves a concurrent replacement of %s when staging %s', async (name, raw, schemaVersion) => {
+    const dir = path.join(tempDir, 'echoflow-code')
+    const file = path.join(dir, name)
+    const newer = JSON.stringify({ schemaVersion, next: 'preserved' })
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(file, raw)
+    const write = fs.writeFile
+    const intercept = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await write(...args)
+      if (String(args[0]).startsWith(file + '.tmp.')) await write(file, newer)
+    })
+    try {
+      const report = await ensurePersistentStorageUpgraded()
+      expect(await fs.readFile(file, 'utf8')).toBe(newer)
+      expect(report.migratedEntries).toEqual([])
+      expect(report.failures).toHaveLength(1)
+      expect(report.failures[0]).toContain(name)
+    } finally { intercept.mockRestore() }
+    const files = await listFiles(dir)
+    expect(files.filter(file => file.endsWith('.lock') || file.includes('.tmp.'))).toEqual([])
+    const backup = files.find(entry => entry.startsWith(name + '.invalid-') || entry.startsWith(name + '.bak-before-migration-'))
+    expect(await fs.readFile(path.join(dir, backup!), 'utf8')).toBe(raw)
+  })
+
+  test('startup migration retains a malformed source in place when staging recovery fails', async () => {
+    const dir = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    const file = path.join(dir, 'settings.json')
+    const original = Buffer.from([0xff, 0xf1, 0x7b])
+    await fs.writeFile(file, original)
+    const write = fs.writeFile
+    const intercept = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      if (String(args[0]).startsWith(file + '.tmp.')) throw new Error('fixture write failure')
+      await write(...args)
+    })
+    try {
+      expect((await ensurePersistentStorageUpgraded()).failures[0]).toContain('fixture write failure')
+      expect(await fs.readFile(file)).toEqual(original)
+    } finally { intercept.mockRestore() }
+    const backup = (await listFiles(dir)).find(name => name.startsWith('settings.json.invalid-'))
+    expect(await fs.readFile(path.join(dir, backup!))).toEqual(original)
+  })
+
   test('quarantines malformed managed settings instead of blocking startup', async () => {
     const internalDir = path.join(tempDir, 'echoflow-code')
     await fs.mkdir(internalDir, { recursive: true })
@@ -820,6 +1258,59 @@ describe('persistent storage upgrade migrations', () => {
     const backups = (await listFiles(internalDir)).filter((file) => file.startsWith('settings.json.bak-before-migration-'))
     expect(backups.length).toBe(1)
   })
+  test.each(['name', 'models', 'proxy', 'support', 'official'])('%s edit retains only unrelated nested provider extensions', async edit => {
+    const file = path.join(tempDir, 'echoflow-code', 'providers.json')
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    const models = { ...fixtureModels, fable: 'old', extra: false }
+    const support = { main: false, haiku: false, sonnet: false, opus: false, fable: false }
+    await fs.writeFile(file, JSON.stringify({
+      providers: [{
+        id: 'custom', presetId: 'custom', name: 'Before', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+        models, model1mSupport: { ...support, extra: false }, proxy: { mode: 'manual', url: 'http://127.0.0.1', extra: 0 },
+      }],
+      officialProviderModels: { 'openai-official': models },
+    }))
+    const service = new ProviderService()
+    if (edit === 'official') await service.updateOfficialProviderModels('openai-official', fixtureModels)
+    else if (edit === 'proxy') await service.updateProvider('custom', { proxy: { mode: 'direct' } })
+    else if (edit === 'models') await service.updateProvider('custom', { models: fixtureModels })
+    else if (edit === 'support') await service.updateProvider('custom', { model1mSupport: { ...support, main: true } })
+    else await service.updateProvider('custom', { name: 'After' })
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+    const provider = saved.providers[0]
+    expect(provider.models.extra).toBe(false)
+    expect(provider.proxy.extra).toBe(0)
+    expect(provider.model1mSupport?.extra).toBe(false)
+    expect(saved.officialProviderModels['openai-official'].extra).toBe(false)
+    if (edit === 'proxy') expect(provider.proxy.url).toBeUndefined()
+    if (edit === 'models') expect(provider.models.fable).toBeUndefined()
+    if (edit === 'official') expect(saved.officialProviderModels['openai-official'].fable).toBeUndefined()
+  })
+
+  test('a display-name edit preserves stored extensions without bringing back retired model or proxy fields', async () => {
+    const file = path.join(tempDir, 'echoflow-code', 'providers.json')
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    const mapping = { main: 'fixture', haiku: '', sonnet: '', opus: '', extension: { keep: true } }
+    const support = { main: true, haiku: false, sonnet: false, opus: false, extension: 'keep' }
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 9,
+      providers: [{
+        id: 'old', presetId: 'custom', name: 'Before', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+        models: { ...mapping, fable: ' ' }, model1mSupport: support,
+        proxy: { mode: 'direct', extension: 'keep' },
+      }],
+      officialProviderModels: { 'openai-official': mapping },
+    }))
+    await new ProviderService().updateProvider('old', { name: 'After' })
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(saved.providers[0]).toMatchObject({
+      name: 'After', models: { extension: mapping.extension }, model1mSupport: support,
+      proxy: { mode: 'direct', extension: 'keep' },
+    })
+    expect(saved.providers[0].models.fable).toBeUndefined()
+    expect(saved.officialProviderModels['openai-official'].extension).toEqual(mapping.extension)
+  })
+
   test('upgrades v4 providers to automatic defaults with a backup and preserves unknown fields', async () => {
     const dir = path.join(tempDir, 'echoflow-code')
     const file = path.join(dir, 'providers.json')
