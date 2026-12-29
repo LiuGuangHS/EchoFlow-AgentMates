@@ -29,9 +29,34 @@ describe('provider managed env compatibility', () => {
     expect(env.USER_CUSTOM_ENV).toBe('keep-me')
   })
 
-  test('does not change non-DeepSeek providers that still opt into disabled thinking', () => {
+  test('recognizes the DeepSeek API host without a model ID', () => {
+    const { env, changed } = normalizeLegacyDeepSeekManagedEnv({
+      ANTHROPIC_BASE_URL: 'https://API.DEEPSEEK.COM:443/anthropic',
+      [legacyEnvName('SEND_DISABLED_THINKING')]: '1',
+    })
+
+    expect(changed).toBe(true)
+    expect(readEnvWithLegacy(env, 'SEND_DISABLED_THINKING')).toBeUndefined()
+  })
+
+  test('keeps model-based detection when the base URL cannot be parsed', () => {
+    const { changed } = normalizeLegacyDeepSeekManagedEnv({
+      ANTHROPIC_BASE_URL: 'unset',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'DeepSeek_V4',
+      ECHOFLOW_SEND_DISABLED_THINKING: '1',
+    })
+
+    expect(changed).toBe(true)
+  })
+
+  test.each([
+    'https://open.bigmodel.cn/api/anthropic',
+    'https://gateway.example.org/api.deepseek.com/anthropic',
+    'https://gateway.example.org/anthropic?provider=api.deepseek.com',
+    'unset',
+  ])('preserves disabled thinking for a non-DeepSeek base URL %s', baseUrl => {
     const input = {
-      ANTHROPIC_BASE_URL: 'https://open.bigmodel.cn/api/anthropic',
+      ANTHROPIC_BASE_URL: baseUrl,
       ANTHROPIC_MODEL: 'glm-5.1',
       ECHOFLOW_SEND_DISABLED_THINKING: '1',
     }

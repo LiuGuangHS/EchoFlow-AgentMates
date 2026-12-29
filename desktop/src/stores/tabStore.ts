@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
 import { dropSession as dropVirtualHeightSession } from '../components/chat/virtualHeightCache'
-import { destroyTerminalRuntime } from '../lib/terminalRuntime'
+import { createLocalTerminalRuntimeId, destroyTerminalRuntime } from '../lib/terminalRuntime'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { t } from '../i18n'
 import { teamMemberSessionId } from '../types/team'
@@ -252,7 +252,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
           return match ? Number(match[1]) : 0
         }),
     ) + 1
-    const sessionId = `${TERMINAL_TAB_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const sessionId = `${TERMINAL_TAB_PREFIX}${createLocalTerminalRuntimeId()}`
     set({
       tabs: [...tabs, { sessionId, title: `Terminal ${nextIndex}`, type: 'terminal', status: 'idle', terminalCwd: cwd, terminalRuntimeId }],
       activeTabId: sessionId,

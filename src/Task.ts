@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto'
+import { randomInt } from 'crypto'
 import type { AppState } from './state/AppState.js'
 import type { AgentId } from './types/ids.js'
 import { getTaskOutputPath } from './utils/task/diskOutput.js'
@@ -98,14 +98,16 @@ function getTaskIdPrefix(type: TaskType): string {
 // 36^8 ≈ 2.8 trillion combinations, sufficient to resist brute-force symlink attacks.
 const TASK_ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
 
-export function generateTaskId(type: TaskType): string {
-  const prefix = getTaskIdPrefix(type)
-  const bytes = randomBytes(8)
-  let id = prefix
-  for (let i = 0; i < 8; i++) {
-    id += TASK_ID_ALPHABET[bytes[i]! % TASK_ID_ALPHABET.length]
+export function generateTaskIdSuffix(): string {
+  let suffix = ''
+  for (let index = 0; index < 8; index++) {
+    suffix += TASK_ID_ALPHABET[randomInt(TASK_ID_ALPHABET.length)]
   }
-  return id
+  return suffix
+}
+
+export function generateTaskId(type: TaskType): string {
+  return getTaskIdPrefix(type) + generateTaskIdSuffix()
 }
 
 export function createTaskStateBase(

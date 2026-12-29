@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { marked } from 'marked'
 import { parseFrontmatter } from '../../../utils/frontmatterParser.js'
 import { PRODUCT_NAME } from '../../../utils/productIdentity.generated.js'
 import { adaptExpertPersonas, fitAgentType, parseExpertContent, AGENT_TYPE_PATTERN } from './personaAdapter.js'
@@ -8,6 +9,26 @@ const HOST_BRAND = ['Work', 'Buddy'].join('')
 const CODE_BRAND = ['Code', 'Buddy'].join('')
 
 describe('personaAdapter', () => {
+  test('keeps member labels and directory lists in their own roster cells', () => {
+    const adapted = adaptExpertPersonas({
+      expertSlug: 'archive',
+      displayName: '归档团队',
+      description: '目录管理',
+      persona: '整理资料',
+      members: [{
+        id: 'sync',
+        label: '归档 | 同步\r\n管理员',
+        persona: '对比 C:\\资料\\|D:\\归档\\ 的文件。',
+      }],
+      assetRoot: '/tmp/archive',
+    })
+
+    const { content } = parseFrontmatter(adapted.members[0]!.markdown)
+    const html = marked.parse(content, { async: false })
+    expect(html).toContain('<td>归档 | 同步 管理员</td>')
+    expect(html).toContain('<td>对比 C:\\资料\\|D:\\归档\\ 的文件。</td>')
+  })
+
   test('strips control chars, maps tool idioms, preserves Agent/subagent_type and {{...}}', () => {
     const raw = `---
 name: original-name

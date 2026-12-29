@@ -184,9 +184,12 @@ export function buildDiagnosticsIssueReport(input: DiagnosticsIssueReportInput):
   const corruptionWarning = input.corruptLineCount > 0
     ? `> 警告：检测到 ${input.corruptLineCount} 行损坏的诊断记录，以下信息可能不完整。`
     : '> 未检测到损坏的诊断记录。'
+  const generatedAt = sanitizeSharedString(input.generatedAt, 128)
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
 
   return [
-    `<!-- Generated: ${sanitizeSharedString(input.generatedAt, 128).replace(/-->/g, '-- >')} -->`,
+    `<!-- Generated: ${generatedAt} -->`,
     '',
     '## 问题描述',
     '<!-- 请补充 -->',

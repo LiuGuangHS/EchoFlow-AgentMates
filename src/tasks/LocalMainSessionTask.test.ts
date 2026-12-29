@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeEach, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
+import * as crypto from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,7 +7,7 @@ import { removeTestSandbox } from '../../scripts/pr/test-environment.js'
 import { resetStateForTests, setIsInteractive } from '../bootstrap/state.js'
 import type { QueryParams } from '../query.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
-import type { SetAppState } from '../Task.js'
+import { generateTaskId, type SetAppState } from '../Task.js'
 import type { ToolUseContext } from '../Tool.js'
 import { getCommandQueue, resetCommandQueue } from '../utils/messageQueueManager.js'
 import { drainSdkEvents, emitTaskTerminatedSdk } from '../utils/sdkEventQueue.js'
@@ -63,6 +64,22 @@ function startTask() {
   })
   return { abortController, description, taskId, getAppState: () => state, setAppState }
 }
+
+test('task ID boundaries preserve the prefix and eight-character suffix', async () => {
+  mock.module('../query.js', () => ({ ...originalQuery, query: async function* () {} }))
+  const randomIndex = spyOn(crypto, 'randomInt').mockImplementation((limit: number) => limit - 1)
+  try {
+    const { taskId } = startTask()
+    const agentId = generateTaskId('local_agent')
+    randomIndex.mockImplementation(() => 0)
+    expect([taskId, agentId, generateTaskId('local_bash')]).toEqual([
+      'szzzzzzzz', 'azzzzzzzz', 'b00000000',
+    ])
+  } finally {
+    randomIndex.mockRestore()
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+})
 
 test.each(['completed', 'failed'] as const)('a background query that %s sends one model notification', async status => {
   mock.module('../query.js', () => ({

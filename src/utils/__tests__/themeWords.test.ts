@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as crypto from 'node:crypto'
 
 import {
   getTheme,
@@ -35,6 +36,19 @@ describe('theme utilities', () => {
 })
 
 describe('word slug utilities', () => {
+  test('word slug boundaries include the first and last entries of each list', () => {
+    const randomIndex = spyOn(crypto, 'randomInt').mockImplementation(() => 0)
+    try {
+      expect(generateWordSlug()).toBe('abundant-baking-aurora')
+      expect(generateShortWordSlug()).toBe('abundant-aurora')
+      randomIndex.mockImplementation((limit: number) => limit - 1)
+      expect(generateWordSlug()).toBe('virtual-zooming-yao')
+      expect(generateShortWordSlug()).toBe('virtual-yao')
+    } finally {
+      randomIndex.mockRestore()
+    }
+  })
+
   test('generates hyphenated slugs with the expected part count', () => {
     expect(generateWordSlug().split('-')).toHaveLength(3)
     expect(generateShortWordSlug().split('-')).toHaveLength(2)

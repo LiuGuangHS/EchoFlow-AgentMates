@@ -10,7 +10,7 @@ const DEEPSEEK_CAPABILITY_ENV_KEYS = [
 ] as const
 
 function looksLikeDeepSeekManagedEnv(env: Record<string, string>): boolean {
-  const baseUrl = env.ANTHROPIC_BASE_URL ?? ''
+  const baseUrl = URL.parse(env.ANTHROPIC_BASE_URL ?? '')
   const modelIds = [
     env.ANTHROPIC_MODEL,
     env.ANTHROPIC_DEFAULT_FABLE_MODEL,
@@ -20,7 +20,8 @@ function looksLikeDeepSeekManagedEnv(env: Record<string, string>): boolean {
   ].filter(Boolean)
 
   return (
-    baseUrl.includes('api.deepseek.com') ||
+    (baseUrl?.hostname === 'api.deepseek.com' &&
+      (baseUrl.protocol === 'https:' || baseUrl.protocol === 'http:')) ||
     modelIds.some((model) => /^deepseek[-_]/i.test(model ?? ''))
   )
 }

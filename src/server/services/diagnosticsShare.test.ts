@@ -214,6 +214,22 @@ describe('projectDiagnosticEventForSharing', () => {
 })
 
 describe('buildDiagnosticsIssueReport', () => {
+  test('preserves the generated timestamp and redacts annotated metadata in one comment', () => {
+    const timestamp = '2026-07-11T09:10:11.000Z'
+    const header = (generatedAt: string) => buildDiagnosticsIssueReport({
+      generatedAt,
+      appInfo: {},
+      providersSummary: {},
+      events: [],
+      corruptLineCount: 0,
+    }).split('\n')[0]
+
+    expect(header(timestamp)).toBe(`<!-- Generated: ${timestamp} -->`)
+    expect(header(`${timestamp}\r\n<ops@example.com>`)).toBe(
+      `<!-- Generated: ${timestamp} &lt;[REDACTED_EMAIL]&gt; -->`,
+    )
+  })
+
   test('builds a deterministic share-safe GitHub issue template', () => {
     const report = buildDiagnosticsIssueReport({
       generatedAt: '2026-07-11T09:10:11.000Z',

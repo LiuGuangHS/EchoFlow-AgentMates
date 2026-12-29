@@ -75,6 +75,21 @@ describe('Agent dispatch status', () => {
     expect(screen.getByRole('button', { name: 'Collapse agent' })).toHaveAttribute('aria-expanded', 'true')
   })
 
+  it('keeps backticks in structured agent file locations', () => {
+    const content = JSON.stringify({ results: [
+      { file: 'src/build`notes.ts', line: 12 },
+      { title: 'Docs', items: [{ file: '`draft``notes`' }, { file: 'docs/guide.md' }] },
+    ] })
+    render(group([first], [result(first.id, content)]))
+    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'View result' }))
+
+    const locations = screen.getByRole('dialog').querySelectorAll('code')
+    expect(Array.from(locations, element => element.textContent)).toEqual([
+      'src/build`notes.ts:12', '`draft``notes`', 'docs/guide.md',
+    ])
+  })
+
   it('keeps failure first and counts agents as a parallel group settles', () => {
     const calls = [first, second]
     const failed = result(first.id, 'Review failed', true)

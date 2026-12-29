@@ -298,10 +298,14 @@ export function stripHtmlComments(content: string): {
     return { content, stripped: false }
   }
   // gfm:false is fine here — html-block detection is a CommonMark rule.
-  return stripHtmlCommentsFromTokens(new Lexer({ gfm: false }).lex(content))
+  const tokens = new Lexer({ gfm: false }).lex(content)
+  return stripHtmlCommentsFromTokens(tokens, content)
 }
 
-function stripHtmlCommentsFromTokens(tokens: ReturnType<Lexer['lex']>): {
+function stripHtmlCommentsFromTokens(
+  tokens: ReturnType<Lexer['lex']>,
+  originalContent: string,
+): {
   content: string
   stripped: boolean
 } {
@@ -331,7 +335,7 @@ function stripHtmlCommentsFromTokens(tokens: ReturnType<Lexer['lex']>): {
     result += token.raw
   }
 
-  return { content: result, stripped }
+  return { content: stripped ? result : originalContent, stripped }
 }
 
 /**
@@ -371,7 +375,7 @@ function parseMemoryFileContent(
   // through token.raw would spuriously flip contentDiffersFromDisk.
   const strippedContent =
     hasComment && tokens
-      ? stripHtmlCommentsFromTokens(tokens).content
+      ? stripHtmlCommentsFromTokens(tokens, withoutFrontmatter).content
       : withoutFrontmatter
 
   const includePaths =

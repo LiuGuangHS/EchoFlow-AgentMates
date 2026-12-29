@@ -207,6 +207,23 @@ describe('tabStore', () => {
     expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
   })
 
+  it('keeps same-tick terminal tabs independent', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    try {
+      const store = useTabStore.getState()
+      const firstId = store.openTerminalTab('/tmp/project')
+      const secondId = store.openTerminalTab('/tmp/project')
+      store.closeTab(firstId)
+
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([secondId])
+      expect(useTabStore.getState().activeTabId).toBe(secondId)
+    } finally {
+      random.mockRestore()
+      now.mockRestore()
+    }
+  })
+
   it('stores a promoted terminal runtime id on new terminal tabs', () => {
     const tabId = useTabStore.getState().openTerminalTab('/tmp/project', '__session_terminal__session-1')
 

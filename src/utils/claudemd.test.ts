@@ -111,6 +111,42 @@ test('empty CLAUDE file does not suppress AGENTS fallback', async () => {
   expect(await contents()).toEqual(['agents'])
 })
 
+test('block comments preserve the remaining text and only load visible imports', async () => {
+  const example = '```html\n<!-- example -->\n```'
+  const original = `<!-- Draft\n@./draft.md\n-->Use bun.<!-- note --> @./guide.md\n\n${example}`
+  put(join(cwd, 'CLAUDE.md'), original)
+  put(join(cwd, 'draft.md'), 'draft')
+  put(join(cwd, 'guide.md'), 'guide')
+
+  const files = await memory.getMemoryFiles()
+  expect(files.map(file => file.content)).toEqual([`Use bun. @./guide.md\n\n${example}`, 'guide'])
+  expect(files[0]).toMatchObject({ contentDiffersFromDisk: true, rawContent: original })
+})
+
+test('comments in Markdown examples preserve CRLF and skip example imports', async () => {
+  const original = [
+    'Example `<!-- inline --> @./inline.md`',
+    '',
+    '```html',
+    '<!-- example -->',
+    '@./example.md',
+    '```',
+    '',
+  ].join('\r\n')
+  put(join(cwd, 'CLAUDE.md'), original)
+  put(join(cwd, 'inline.md'), 'inline')
+  put(join(cwd, 'example.md'), 'example')
+
+  const files = await memory.getMemoryFiles()
+  expect(files[0]?.contentDiffersFromDisk).toBe(false)
+  expect(files.map(file => file.content)).toEqual([original])
+})
+
+test('paragraph and unclosed comments keep the surrounding Markdown intact', () => {
+  const original = 'Keep <!-- note --> this.\r\n\r\n<!-- draft\r\nKeep the following instructions.'
+  expect(memory.stripHtmlComments(original)).toEqual({ content: original, stripped: false })
+})
+
 test('both mode deduplicates imported paths and equal contents', async () => {
   mode = 'claude-md-and-agents-md'
   put(join(cwd, 'CLAUDE.md'), '@./AGENTS.md\nclaude')

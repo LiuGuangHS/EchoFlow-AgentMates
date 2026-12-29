@@ -125,8 +125,13 @@ export function buildTeamRuntimeAppendix(options: {
   members: Array<{ agentType: string; label: string; summary: string }>
 }): string {
   const quotedRoot = options.assetRoot.includes(' ') ? `"${options.assetRoot}"` : options.assetRoot
+  const escapeCell = (value: string) => value.replace(/[\\|]/g, '\\$&')
   const rosterRows = options.members
-    .map(member => `| \`${member.agentType}\` | ${member.label.replace(/\|/g, '\\|')} | ${member.summary.replace(/\|/g, '\\|').replace(/\s+/g, ' ')} |`)
+    .map(member => {
+      const label = escapeCell(member.label.replace(/[\r\n]+/g, ' '))
+      const summary = escapeCell(member.summary.replace(/\s+/g, ' '))
+      return `| \`${member.agentType}\` | ${label} | ${summary} |`
+    })
     .join('\n')
   return [
     '',

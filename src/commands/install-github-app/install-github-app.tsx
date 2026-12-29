@@ -5,7 +5,7 @@ import { WorkflowMultiselectDialog } from '../../components/WorkflowMultiselectD
 import { GITHUB_ACTION_SETUP_DOCS_URL } from '../../constants/github-app.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import type { KeyboardEvent } from '../../ink/events/keyboard-event.js';
-import { Box } from '../../ink.js';
+import { Box, Text } from '../../ink.js'
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
 import { getAnthropicApiKey, isAnthropicAuthEnabled } from '../../utils/auth.js';
 import { openBrowser } from '../../utils/browser.js';
@@ -21,6 +21,7 @@ import { ErrorStep } from './ErrorStep.js';
 import { ExistingWorkflowStep } from './ExistingWorkflowStep.js';
 import { InstallAppStep } from './InstallAppStep.js';
 import { OAuthFlowStep } from './OAuthFlowStep.js';
+import { parseGitHubRepoInput } from './parseGitHubRepoInput.js'
 import { SuccessStep } from './SuccessStep.js';
 import { setupGitHubActions } from './setupGitHubActions.js';
 import type { State, Warning, Workflow } from './types.js';
@@ -276,50 +277,35 @@ function InstallGitHubApp(props: {
       }));
       setTimeout(openGitHubAppInstallation, 0);
     } else if (state.step === 'choose-repo') {
-      let repoName_1 = state.useCurrentRepo ? state.currentRepo : state.selectedRepoName;
-      if (!repoName_1.trim()) {
-        return;
+      const repoName = parseGitHubRepoInput(state.useCurrentRepo ? state.currentRepo : state.selectedRepoName)
+      if (!repoName) {
+        setState(prev => ({
+          ...prev,
+          error: 'Enter a repository as owner/repo or https://github.com/owner/repo.'
+        }))
+        return
       }
-      const repoWarnings: Warning[] = [];
-      if (repoName_1.includes('github.com')) {
-        const match = repoName_1.match(/github\.com[:/]([^/]+\/[^/]+)(\.git)?$/);
-        if (!match) {
-          repoWarnings.push({
-            title: 'Invalid GitHub URL format',
-            message: 'The repository URL format appears to be invalid.',
-            instructions: ['Use format: owner/repo or https://github.com/owner/repo', 'Example: anthropics/claude-cli']
-          });
-        } else {
-          repoName_1 = match[1]?.replace(/\.git$/, '') || '';
-        }
-      }
-      if (!repoName_1.includes('/')) {
-        repoWarnings.push({
-          title: 'Repository format warning',
-          message: 'Repository should be in format "owner/repo"',
-          instructions: ['Use format: owner/repo', 'Example: anthropics/claude-cli']
-        });
-      }
-      const permissionCheck = await checkRepositoryPermissions(repoName_1);
+      const repoWarnings: Warning[] = []
+      const permissionCheck = await checkRepositoryPermissions(repoName)
       if (permissionCheck.error === 'repository_not_found') {
         repoWarnings.push({
           title: 'Repository not found',
-          message: `Repository ${repoName_1} was not found or you don't have access.`,
-          instructions: [`Check that the repository name is correct: ${repoName_1}`, 'Ensure you have access to this repository', 'For private repositories, make sure your GitHub token has the "repo" scope', 'You can add the repo scope with: gh auth refresh -h github.com -s repo,workflow']
+          message: `Repository ${repoName} was not found or you don't have access.`,
+          instructions: [`Check that the repository name is correct: ${repoName}`, 'Ensure you have access to this repository', 'For private repositories, make sure your GitHub token has the "repo" scope', 'You can add the repo scope with: gh auth refresh -h github.com -s repo,workflow']
         });
       } else if (!permissionCheck.hasAccess) {
         repoWarnings.push({
           title: 'Admin permissions required',
-          message: `You might need admin permissions on ${repoName_1} to set up GitHub Actions.`,
+          message: `You might need admin permissions on ${repoName} to set up GitHub Actions.`,
           instructions: ['Repository admins can install GitHub Apps and set secrets', 'Ask a repository admin to run this command if setup fails', 'Alternatively, you can use the manual setup instructions']
         });
       }
-      const workflowExists = await checkExistingWorkflowFile(repoName_1);
+      const workflowExists = await checkExistingWorkflowFile(repoName)
       if (repoWarnings.length > 0) {
         const allWarnings = [...state.warnings, ...repoWarnings];
         setState(prev_12 => ({
           ...prev_12,
-          selectedRepoName: repoName_1,
+          selectedRepoName: repoName,
           workflowExists,
           warnings: allWarnings,
           step: 'warnings'
@@ -330,7 +316,7 @@ function InstallGitHubApp(props: {
         });
         setState(prev_13 => ({
           ...prev_13,
-          selectedRepoName: repoName_1,
+          selectedRepoName: repoName,
           workflowExists,
           step: 'install-app'
         }));
@@ -430,6 +416,7 @@ function InstallGitHubApp(props: {
   const handleRepoUrlChange = (value: string) => {
     setState(prev_19 => ({
       ...prev_19,
+      error: undefined,
       selectedRepoName: value
     }));
   };
@@ -483,6 +470,7 @@ function InstallGitHubApp(props: {
   const handleToggleUseCurrentRepo = (useCurrentRepo: boolean) => {
     setState(prev_26 => ({
       ...prev_26,
+      error: undefined,
       useCurrentRepo,
       selectedRepoName: useCurrentRepo ? prev_26.currentRepo : ''
     }));
@@ -538,7 +526,10 @@ function InstallGitHubApp(props: {
     case 'warnings':
       return <WarningsStep warnings={state.warnings} onContinue={handleSubmit} />;
     case 'choose-repo':
-      return <ChooseRepoStep currentRepo={state.currentRepo} useCurrentRepo={state.useCurrentRepo} repoUrl={state.selectedRepoName} onRepoUrlChange={handleRepoUrlChange} onToggleUseCurrentRepo={handleToggleUseCurrentRepo} onSubmit={handleSubmit} />;
+      return <>
+        <ChooseRepoStep currentRepo={state.currentRepo} useCurrentRepo={state.useCurrentRepo} repoUrl={state.selectedRepoName} onRepoUrlChange={handleRepoUrlChange} onToggleUseCurrentRepo={handleToggleUseCurrentRepo} onSubmit={handleSubmit} />
+        {state.error && <Text color="error">{state.error}</Text>}
+      </>
     case 'install-app':
       return <InstallAppStep repoUrl={state.selectedRepoName} onSubmit={handleSubmit} />;
     case 'check-existing-workflow':

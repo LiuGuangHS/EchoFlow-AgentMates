@@ -1302,7 +1302,12 @@ function getStringField(record: Record<string, unknown>, key: string): string {
 }
 
 function formatInlineCode(value: string): string {
-  return `\`${value.replace(/`/g, '\\`')}\``
+  let delimiter = '`'
+  for (const run of value.match(/`+/g) ?? []) {
+    if (run.length >= delimiter.length) delimiter = run + '`'
+  }
+  const padding = value.startsWith('`') || value.endsWith('`') ? ' ' : ''
+  return `${delimiter}${padding}${value}${padding}${delimiter}`
 }
 
 function stripAgentResultMetadata(text: string): string {
