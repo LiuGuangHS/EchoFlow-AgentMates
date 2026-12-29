@@ -28,11 +28,11 @@ let closing
 const fetchModel = globalThis.fetch
 globalThis.fetch = async (input, init) => {
   const request = new Request(input, init)
-  if (!active?.consumed || active.requested || request.method !== 'POST' ||
+  if (!active?.consumed || active.modelRequest || request.method !== 'POST' ||
       (request.url !== endpoint && request.url !== endpoint + '?beta=true')) {
     throw new Error('Native model request denied')
   }
-  active.requested = true
+  active.modelRequest = request
   return fetchModel(request, { redirect: 'error' })
 }
 

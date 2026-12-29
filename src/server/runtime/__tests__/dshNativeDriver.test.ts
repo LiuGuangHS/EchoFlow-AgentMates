@@ -142,6 +142,26 @@ for (const scenario of ['stall', 'slow_success', 'partial_disconnect']) {
   }, 20_000)
 }
 
+test('a stalled request stays cancellable after the worker collects temporary request wrappers', async () => {
+  const { start, input, server } = await fixture(['stall', 'success'], `
+    import { queryObjects } from 'node:v8'
+    process.on('message', message => {
+      if (message.kind === 'cancel') queryObjects(Request)
+    })
+  `)
+  const session = await (await start()).openSession(input)
+  const pending = send(session, 'first', 'stop this request')
+  await waitFor(() => server.requests.length === 1)
+  const result = await session.interrupt()
+  const events = await pending
+  expect(result).toEqual({ status: 'cancelled', forcedTerminate: false })
+  expect(events.filter(event => event.kind === 'turn.completed')).toMatchObject([
+    { reason: 'cancelled', native: { messageUuid: 'first', consumed: true, flushed: true } },
+  ])
+  expect(visible(await send(session, 'next', 'continue'))).toBe('native module reply')
+  expect(server.requests).toHaveLength(2)
+}, 20_000)
+
 test('two turns, restart, duplicate protection and an actual third model input', async () => {
   const { start, input, server, closed, apiKey } = await fixture()
   const first = await start()
