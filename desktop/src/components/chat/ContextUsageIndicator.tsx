@@ -201,14 +201,14 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   const updatedAt = runtimeUsage?.usageUpdatedAt ?? cached?.updatedAt ?? null
   const cachedRuntime = cached?.snapshotRevision?.runtimeSelectionKey === runtimeSelectionKey &&
     cached.snapshotRevision.refreshNonce === refreshNonce ? cached.runtimeUsage : undefined
-  const activeRuntime: Props['runtimeUsage'] = runtimeUsage ?? cachedRuntime
-  const hasRuntimeUsage = Boolean(activeRuntime)
+  const hasRuntimeUsage = Boolean(runtimeUsage ?? cachedRuntime)
   const inspectionModel = cached?.model ?? null
   const [usage, setUsage] = useState<{
     sessionId: string
     runtimeSelectionKey: string
     refreshNonce: number
-    snapshot: SessionUsageSnapshot
+    snapshot?: SessionUsageSnapshot
+    runtimeUsage?: SessionInspectionResponse['runtimeUsage']
   } | null>(null)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [popoverPosition, setPopoverPosition] = useState<PopoverPosition | null>(null)
@@ -314,8 +314,11 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
       inFlight = true
       void sessionsApi.getSessionUsage(sessionId, controller.signal)
         .then((inspection) => {
-          if (cancelled || !inspection.usage) return
-          setUsage({ sessionId, runtimeSelectionKey, refreshNonce, snapshot: inspection.usage })
+          if (cancelled || (!inspection.usage && !inspection.runtimeUsage)) return
+          setUsage({
+            sessionId, runtimeSelectionKey, refreshNonce,
+            snapshot: inspection.usage, runtimeUsage: inspection.runtimeUsage,
+          })
         })
         .catch(() => {
           // A failed poll (CLI busy, control timeout) leaves the last good numbers on screen.
@@ -393,7 +396,6 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     breakdown: t('contextIndicator.breakdown'),
     sessionCacheHit: t('contextIndicator.sessionCacheHit'),
     sessionSpeed: t('contextIndicator.sessionSpeed'),
-    sessionCost: t('contextIndicator.sessionCost'),
     input: t('slash.inspector.usage.input'),
     output: t('slash.inspector.usage.output'),
     sessionSpeedUnit: t('contextIndicator.sessionSpeedUnit'),
@@ -404,10 +406,15 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     request: t('trace.request'),
   }), [t])
 
-  const displayUsage = usage && usage.sessionId === sessionId && usage.runtimeSelectionKey === runtimeSelectionKey &&
-    usage.refreshNonce === refreshNonce ? usage.snapshot : null
-  const sessionTotals = runtimeUsage?.sessionUsage ?? cachedRuntime?.sessionUsage
-  const sessionCost = runtimeUsage?.cost ?? cachedRuntime?.cost
+  const polled = usage && usage.sessionId === sessionId && usage.runtimeSelectionKey === runtimeSelectionKey &&
+    usage.refreshNonce === refreshNonce ? usage : undefined
+  const displayUsage = polled?.snapshot
+  const activeRuntime: Props['runtimeUsage'] = runtimeUsage ?? cachedRuntime ?? polled?.runtimeUsage
+  const sessionTotals = runtimeUsage?.sessionUsage ?? cachedRuntime?.sessionUsage ?? polled?.runtimeUsage?.sessionUsage
+  const cost = runtimeUsage?.cost ?? cachedRuntime?.cost ?? polled?.runtimeUsage?.cost
+  const sessionCost = cost && Number.isFinite(cost.amount) && cost.amount >= 0 &&
+    typeof cost.currency === 'string' && /^[A-Z]{3}$/.test(cost.currency)
+    ? `${cost.amount} ${cost.currency}` : undefined
   const sessionStats = useMemo<ContextUsageSessionStats | null>(() => {
     if (activeRuntime) {
       const latency = deriveRequestLatency(activeRuntime)
@@ -417,20 +424,27 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         sessionTotals,
         cacheHitRate: null,
         tokensPerSecond: null,
-        costDisplay: sessionCost ? `${sessionCost.amount} ${sessionCost.currency}` : '--',
+        costLabel: t('contextIndicator.sessionCost'),
+        costDisplay: sessionCost ?? t('slash.inspector.status.unknown'),
       }
     }
     if (!displayUsage) return null
     const metrics = deriveSessionUsageMetrics(displayUsage)
     // A streaming request can emit its first token before its usage is finalized.
     if (metrics.totalTokens === 0 && !metrics.ttftCount) return null
+    // CLI totals include fallback rates for unpriced models. The snapshot
+    // identifies neither those models nor a subtotal we could show instead.
+    const estimate = displayUsage.hasUnknownModelCost ? undefined : firstNonEmpty(displayUsage.costDisplay)
     return {
       latency: metrics,
       cacheHitRate: metrics.cacheHitRate,
       tokensPerSecond: metrics.tokensPerSecond,
-      costDisplay: displayUsage.costDisplay,
+      costLabel: estimate ? t('settings.activity.estimatedCost') : t('contextIndicator.sessionCost'),
+      costDisplay: estimate || t('slash.inspector.status.unknown'),
+      costNotice: displayUsage.hasUnknownModelCost && displayUsage.models?.length > 1
+        ? t('slash.inspector.usage.unknownCost') : undefined,
     }
-  }, [displayUsage, activeRuntime, sessionCost, sessionTotals])
+  }, [displayUsage, activeRuntime, sessionCost, sessionTotals, t])
 
   const detailsBody = (
     <ContextUsageDetails

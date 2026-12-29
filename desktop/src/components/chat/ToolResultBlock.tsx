@@ -3,7 +3,7 @@ import { CodeViewer } from './CodeViewer'
 import { memo, useMemo } from 'react'
 import { CircleAlert, CircleCheck } from 'lucide-react'
 import { Badge } from '@/components/ui/Badge'
-import { useTranslation } from '../../i18n'
+import { t as translateNow, useTranslation } from '../../i18n'
 import { useToolDisclosure } from '@/components/chat/useToolDisclosure'
 import { extractToolResultImages } from '../../lib/toolResultContent'
 import { InlineImageGallery } from './InlineImageGallery'
@@ -31,7 +31,7 @@ export const ToolResultBlock = memo(function ToolResultBlock({ content, isError,
   // Don't render standalone if this result is already rendered inline
   if (!standalone) return null
 
-  const text = extractText(content)
+  const text = extractTextContent(content)
   const preview = text.slice(0, 200).replace(/[\uD800-\uDBFF]$/, '')
   const hasMore = text.length > 200
   const hasImages = toolImages.images.length > 0 || toolImages.dropped > 0
@@ -101,16 +101,63 @@ export const ToolResultBlock = memo(function ToolResultBlock({ content, isError,
   )
 })
 
-function extractText(content: unknown): string {
-  if (typeof content === 'string') return content
+// A tool can also return ordinary JSON. Only unwrap a content envelope when
+// every field and block is accounted for, otherwise keep the whole structure.
+function blockText(content: object): string | undefined {
+  let blocks: unknown[]
   if (Array.isArray(content)) {
-    return content
-      .map((c: any) => (typeof c === 'string' ? c : c?.text || ''))
-      .filter(Boolean)
-      .join('\n')
+    blocks = content
+  } else {
+    if (!('content' in content) || !Array.isArray(content.content)) return
+    const completed = 'status' in content && content.status === 'completed'
+    if (Object.keys(content).some(key => key !== 'content' && !(completed && key === 'status'))) return
+    blocks = content.content
   }
-  if (content && typeof content === 'object') {
-    return JSON.stringify(content, null, 2)
+
+  const lines: string[] = []
+  for (const block of blocks) {
+    if (typeof block === 'string') {
+      lines.push(block)
+      continue
+    }
+    if (!block || typeof block !== 'object') return
+    const type = 'type' in block ? block.type : undefined
+    // The image strip owns both displayed and rejected images. In particular,
+    // never inspect a source the extractor skipped after the count limit.
+    if (type === 'image') {
+      if (Object.keys(block).some(key => !['type', 'source', 'mimeType', 'data'].includes(key))) return
+      continue
+    }
+    if (type !== undefined && type !== 'text') return
+    if (!('text' in block) || typeof block.text !== 'string') return
+    if (Object.keys(block).some(key => key !== 'text' && key !== 'type')) return
+    lines.push(block.text)
   }
-  return String(content ?? '')
+  return lines.filter(Boolean).join('\n')
+}
+
+// Nested tool results can also occur inside business data or error details.
+// Remove only the image bytes before serializing, never edit literal strings.
+function withoutImageBytes(_key: string, value: unknown): unknown {
+  if (!value || typeof value !== 'object' || !('type' in value) || value.type !== 'image') return value
+  const image: Record<string, unknown> = { ...value }
+  if (image.source && typeof image.source === 'object' && 'data' in image.source) {
+    image.source = { ...image.source, data: undefined }
+  }
+  if ('mimeType' in image) delete image.data
+  return image
+}
+
+export function extractTextContent(content: unknown, jsonIndent = 2): string {
+  if (!content || typeof content !== 'object') return String(content ?? '')
+  try {
+    return blockText(content) ?? JSON.stringify(content, withoutImageBytes, jsonIndent) ?? ''
+  } catch {
+    // Keep a diagnostic even when a malformed result cannot be serialized.
+    for (const key of ['error', 'message', 'text']) {
+      const diagnostic = Object.getOwnPropertyDescriptor(content, key)?.value
+      if (typeof diagnostic === 'string' && diagnostic) return diagnostic
+    }
+    return translateNow('tool.error')
+  }
 }

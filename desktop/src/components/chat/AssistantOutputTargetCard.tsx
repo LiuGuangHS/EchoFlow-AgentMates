@@ -8,6 +8,10 @@ import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { FileTypeIcon } from '@/components/ui/FileTypeIcon'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
+import { cx } from '@/lib/cx'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { describeFileType, type OpenWithItem } from '../../lib/openWithItems'
 import { buildOpenWithMenuItemsForHref } from '../../lib/openWithMenuItems'
 import { openPreviewLink } from '../../lib/openPreviewLink'
@@ -22,6 +26,7 @@ type Props = {
 
 export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props) {
   const t = useTranslation()
+  const isMobile = (useMobileViewport() && !isDesktopRuntime()) || isPhoneWorkspaceMode()
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect; triggerEl: HTMLElement } | null>(null)
 
   const isLocalhost = target.kind === 'localhost-url'
@@ -72,7 +77,10 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
   }, [openWith, sessionId, t, linkTarget, workDir])
 
   return (
-    <section className="flex items-stretch overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
+    <section className={cx(
+      'flex items-stretch overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]',
+      isMobile && 'flex-wrap',
+    )}>
       {/* The whole row body is the hit area, not just the trailing icon button:
           the icon is a discoverability affordance. Everything inside is a span
           because a `button` may only contain phrasing content. */}
@@ -80,7 +88,10 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
         type="button"
         onClick={handleOpen}
         aria-label={t('assistantOutputs.openAria', { title: target.title })}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+        className={cx(
+          'flex cursor-pointer items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+          isMobile ? 'min-h-11 min-w-11 grow basis-56' : 'min-w-0 flex-1',
+        )}
       >
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]">
           {isLocalhost ? (
@@ -91,11 +102,11 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
         </span>
 
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-center gap-2">
+          <span className={cx('flex min-w-0 items-center gap-x-2', isMobile && 'flex-wrap')}>
             <span className="truncate text-[13px] font-medium text-[var(--color-text-primary)]">
               {target.title}
             </span>
-            <Badge>
+            <Badge wrap={isMobile} className={isMobile ? 'max-w-full' : undefined}>
               {badge}
             </Badge>
           </span>
@@ -107,11 +118,11 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
         </span>
       </button>
 
-      <div className="flex shrink-0 items-center gap-1 pr-2">
+      <div className={cx('flex shrink-0 items-center gap-1 pr-2', isMobile && 'ml-auto max-w-full flex-wrap justify-end py-1')}>
         <IconButton
-          icon={<ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />}
+          icon={<ExternalLink size={isMobile ? 18 : 14} strokeWidth={1.75} aria-hidden="true" />}
           label={t('assistantOutputs.open')}
-          size="sm"
+          size={isMobile ? '2xl' : 'sm'}
           tone="muted"
           onClick={handleOpen}
         />
@@ -120,8 +131,8 @@ export function AssistantOutputTargetCard({ target, sessionId, workDir }: Props)
           size="sm"
           aria-label={t('openWith.title')}
           onClick={handleOpenWith}
-          className="shrink-0"
-          icon={<ChevronDown size={12} strokeWidth={2} aria-hidden="true" />}
+          className={cx('shrink-0', isMobile && 'min-h-11 min-w-11 max-w-full')}
+          icon={<ChevronDown size={isMobile ? 16 : 12} strokeWidth={1.75} aria-hidden="true" />}
           iconPosition="end"
         >
           {t('openWith.title')}

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { ToolCallBlock } from './ToolCallBlock'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { translate } from '../../i18n'
@@ -16,7 +16,7 @@ describe('ToolCallBlock · timeline row', () => {
     useSettingsStore.setState({ locale: 'en' })
   })
 
-  it('shows an edit as +N −N on the row and the same counts on its diff block', () => {
+  it('shows an edit as +N −N on the row and the same counts on its diff block', async () => {
     const { container } = render(
       <ToolCallBlock
         chrome="row"
@@ -33,13 +33,47 @@ describe('ToolCallBlock · timeline row', () => {
     expect(head.textContent).toContain('−1')
     expect(head.getAttribute('title')).toBe('Edit · /repo/src/validators.ts')
 
-    openRow(container)
+    await act(async () => openRow(container))
     const diff = within(container.querySelector<HTMLElement>('[data-diff-block]')!)
     expect(diff.getByText('+2')).toBeTruthy()
     expect(diff.getByText('−1')).toBeTruthy()
-    // The directory gives way first; the file name always stays readable.
+    // The directory gives way first, then the file name fits its column.
     expect(diff.getByText('validators.ts').className).toContain('shrink-0')
     expect(diff.getByTitle('/repo/src/validators.ts')).toBeTruthy()
+  })
+
+  it('counts a leading insertion once in both the timeline and the open preview', async () => {
+    const { container } = render(
+      <ToolCallBlock
+        chrome="row"
+        toolName="Edit"
+        input={{ file_path: '/repo/routes.ts', old_string: 'a\r\nb', new_string: 'x\na\nb\n' }}
+        result={{ content: 'Updated', isError: false }}
+      />,
+    )
+    expect(screen.getByText('+1')).toBeTruthy()
+    expect(screen.getByText('−0')).toBeTruthy()
+    await act(async () => openRow(container))
+    expect(screen.getAllByText('+1')).toHaveLength(2)
+    expect(screen.getAllByText('−0')).toHaveLength(2)
+  })
+
+  it('retains the full path when a long file name and an uncounted diff share the header', async () => {
+    const filePath = '/src/' + 'translated-file-name-'.repeat(6) + '.ts'
+    const { container } = render(
+      <ToolCallBlock
+        chrome="row"
+        toolName="Edit"
+        input={{ file_path: filePath, old_string: 'x'.repeat(60_000), new_string: 'y' }}
+        result={{ content: 'Updated', isError: false }}
+      />,
+    )
+    await act(async () => openRow(container))
+    const block = within(container.querySelector<HTMLElement>('[data-diff-block]')!)
+    expect(block.getByTitle(filePath).textContent).toBe(filePath)
+    expect(block.getByRole('button', { name: t('chat.copyPath') })).toBeTruthy()
+    expect(screen.getAllByText(t('chat.diffCountUnavailable'))).toHaveLength(2)
+    expect(container.querySelector('[data-diff-block] table')?.textContent).toContain('x'.repeat(60_000))
   })
 
   it('draws a TodoWrite call as its checklist rather than its JSON', () => {

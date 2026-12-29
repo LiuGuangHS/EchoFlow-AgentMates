@@ -27,8 +27,9 @@ export type ContextUsageSessionStats = {
   sessionTotals?: { inputTokens: number; outputTokens: number }
   cacheHitRate: number | null
   tokensPerSecond: number | null
-  /** Pre-formatted by the server (unknown-model sessions included), displayed verbatim. */
+  costLabel: string
   costDisplay: string
+  costNotice?: string
 }
 
 export type ContextUsageDetailsStatus = 'ready' | 'pending' | 'loading' | 'unavailable'
@@ -60,7 +61,6 @@ export type ContextUsageDetailsProps = {
     breakdown: string
     sessionCacheHit: string
     sessionSpeed: string
-    sessionCost: string
     sessionSpeedUnit: string
     turnSpeed: string
     turnWait: string
@@ -165,11 +165,14 @@ function SessionStatGrid({
         </>
       )}
       <div className="min-w-0">
-        <div className={labelClass}>{labels.sessionCost}</div>
-        <div className={`${valueClass} truncate`} data-testid="session-cost" title={stats.costDisplay}>
+        <div className="text-xs text-[var(--color-text-tertiary)]">{stats.costLabel}</div>
+        <div className={`${valueClass} break-words`} data-testid="session-cost" title={stats.costDisplay}>
           {stats.costDisplay}
         </div>
       </div>
+      {stats.costNotice && (
+        <div className="col-span-full text-xs text-[var(--color-text-secondary)]">{stats.costNotice}</div>
+      )}
       {latency && (
         <div className="col-span-full flex flex-wrap items-baseline gap-x-2 gap-y-1">
           <span className={labelClass}>TTFT</span>

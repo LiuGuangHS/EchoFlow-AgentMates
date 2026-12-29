@@ -1,5 +1,5 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { HTMLAttributes, ImgHTMLAttributes } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import type { HTMLAttributes, ImgHTMLAttributes, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { MediaPlayer } from '@/components/media/MediaPlayer'
 import { AuthedImage } from '@/components/chat/AuthedImage'
@@ -8,7 +8,8 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { useTranslation } from '@/i18n'
 
 type ImageProps = Pick<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'alt' | 'title' | 'width' | 'height' | 'className'>
-type Props = HTMLAttributes<HTMLDivElement> & { html: string }
+type Props = HTMLAttributes<HTMLDivElement> & { html: string; codeBlocks?: ReactNode[] }
+type Mount = { element: HTMLElement; codeIndex: number } | { element: HTMLElement; media: ReactNode }
 
 // Only the mounts created below can carry source identity. Raw HTML attributes
 // cannot impersonate the URL that passed the caller's image resolver.
@@ -88,63 +89,72 @@ function MarkdownImage(props: ImageProps) {
   )
 }
 
-/** Mount existing image components in sanitized HTML without reparsing its layout. */
-function MarkdownHtmlContent({ html, ...props }: Props) {
+/** Keep marked's sanitized structure intact while React owns the interactive children. */
+function MarkdownHtmlContent({ html, codeBlocks, ...props }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const [mounts, setMounts] = useState<HTMLElement[]>([])
-  const prepared = useMemo(() => {
+  const codeHosts = useRef(new Map<number, HTMLElement>())
+  const [mounts, setMounts] = useState<Mount[]>([])
+
+  useLayoutEffect(() => {
+    const container = containerRef.current!
     const template = document.createElement('template')
     template.innerHTML = html
-    const images: (ImageProps & { audio: boolean })[] = []
-    // Raw HTML cannot claim a portal slot; only images surviving the resolver get one.
+    const next: Mount[] = []
+
+    // Only media surviving the resolver get a portal. New HTML discards any
+    // previous media instances, including pending retries and their blob URLs.
     template.content.querySelectorAll('[data-md-image]').forEach((node) => node.removeAttribute('data-md-image'))
     template.content.querySelectorAll('img, audio').forEach((image) => {
-      images.push({
-        audio: image.localName === 'audio',
+      const item = {
         src: image.getAttribute('src') ?? undefined,
         alt: image.getAttribute('alt') ?? image.getAttribute('aria-label') ?? '',
         title: image.getAttribute('title') ?? undefined,
         width: image.getAttribute('width') ?? undefined,
         height: image.getAttribute('height') ?? undefined,
         className: image.getAttribute('class') ?? undefined,
+      }
+      const element = document.createElement('span')
+      element.setAttribute('data-md-image', '')
+      if (item.src) originalImageSources.set(element, item.src)
+      image.replaceWith(element)
+      next.push({
+        element,
+        media: image.localName === 'audio'
+          ? <MediaPlayer inline kind="audio" src={item.src!} label={item.alt} />
+          : <MarkdownImage {...item} />,
       })
-      const mount = document.createElement('span')
-      mount.setAttribute('data-md-image', '')
-      image.replaceWith(mount)
     })
-    return { html: template.innerHTML, images }
+
+    // Appending prose changes the template even when the viewer is unchanged.
+    // Reuse its portal target to keep expansion and keyboard focus.
+    const focused = document.activeElement
+    const hosts = new Map<number, HTMLElement>()
+    template.content.querySelectorAll<HTMLElement>('[data-codeblock-id]').forEach((slot) => {
+      const codeIndex = Number(slot.dataset.codeblockId)
+      const element = codeHosts.current.get(codeIndex) ?? slot
+      if (element !== slot) slot.replaceWith(element)
+      hosts.set(codeIndex, element)
+      next.push({ element, codeIndex })
+    })
+    codeHosts.current = hosts
+    container.replaceChildren(template.content)
+    if (focused instanceof HTMLElement && container.contains(focused)) focused.focus({ preventScroll: true })
+    setMounts(next)
   }, [html])
 
-  useLayoutEffect(() => {
-    const imageMounts = Array.from(containerRef.current?.querySelectorAll<HTMLElement>('[data-md-image]') ?? [])
-    imageMounts.forEach((mount, index) => {
-      const src = prepared.images[index]?.src
-      if (src) originalImageSources.set(mount, src)
-    })
-    setMounts(imageMounts)
-  }, [prepared])
-
   return (
-    <div {...props} ref={containerRef}>
-      <div dangerouslySetInnerHTML={{ __html: prepared.html }} />
-      {mounts.map((mount, index) => {
-        const { audio, ...item } = prepared.images[index]!
-        return createPortal(
-          audio
-            ? <MediaPlayer inline kind="audio" src={item.src!} label={item.alt} />
-            : <MarkdownImage {...item} />,
-          mount, String(index),
-        )
-      })}
+    <div {...props}>
+      <div ref={containerRef} />
+      {mounts.map((mount, index) => 'codeIndex' in mount
+        ? createPortal(codeBlocks?.[mount.codeIndex], mount.element, `code-${mount.codeIndex}`)
+        : createPortal(mount.media, mount.element, `media-${index}`))}
     </div>
   )
 }
 
-export function MarkdownHtml(props: Props) {
-  if (!/<(?:img|audio)\b/i.test(props.html)) {
-    const { html, ...rest } = props
-    return <div {...rest} dangerouslySetInnerHTML={{ __html: html }} />
+export function MarkdownHtml({ html, codeBlocks, ...props }: Props) {
+  if (!codeBlocks?.length && !/<(?:img|audio)\b/i.test(html)) {
+    return <div {...props} dangerouslySetInnerHTML={{ __html: html }} />
   }
-  // HTML changes discard the previous image instances, including pending retries.
-  return <MarkdownHtmlContent key={props.html} {...props} />
+  return <MarkdownHtmlContent {...props} html={html} codeBlocks={codeBlocks} />
 }

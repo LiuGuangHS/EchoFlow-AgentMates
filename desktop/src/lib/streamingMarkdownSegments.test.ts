@@ -30,3 +30,19 @@ it('keeps indented continuations and tables together and bounds ordinary multi-l
   expect(parts.settled.slice(0, 2)).toEqual([start, table])
   expect(parts.live.length).toBeLessThan(80)
 })
+
+it.each([['1.', '2.'], ['1)', '2)'], ['-', '-'], ['*', '*'], ['+', '+']])(
+  'keeps loose %s list items in the same segment even before the next marker is complete',
+  (first, second) => {
+    const intro = 'intro '.repeat(350) + '\n\n'
+    const item = [first + ' item', '', '   ~~~', '   ' + 'x'.repeat(2100), '   ~~~', '', '   after', '', ''].join('\n')
+    const partial = splitStreamingMarkdown(intro + item + second[0])
+    const complete = splitStreamingMarkdown(intro + item + second + ' next\n\ntail', partial)
+    expect(complete).toEqual({ settled: [intro, item + second + ' next\n\n'], live: 'tail' })
+  },
+)
+
+it('recognizes tab-separated items as one loose list', () => {
+  const content = '1.\t' + 'x'.repeat(2100) + '\n\n2.\tsecond'
+  expect(splitStreamingMarkdown(content).settled).toEqual([])
+})

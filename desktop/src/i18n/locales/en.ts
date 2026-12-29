@@ -1286,6 +1286,7 @@ export const en = {
   'chat.copyPrompt': 'Copy prompt',
   'chat.teammateMessage': 'teammate message',
   'chat.copyPath': 'Copy path',
+  'chat.diffCountUnavailable': 'No line count',
   'chat.toolResultImage.open': 'Open image {index} of {count}',
   'chat.toolResultImage.alt': 'Image {index} of {count}',
   'chat.toolResultImage.omitted': 'Images not shown: {count}',
