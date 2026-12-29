@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { UpdateChecker } from './UpdateChecker'
+import { endConnection } from '../../api/connectionLifetime'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useUpdateStore } from '../../stores/updateStore'
@@ -74,6 +75,18 @@ describe('UpdateChecker', () => {
 
     expect(screen.queryByText('Update ready')).not.toBeInTheDocument()
     expect(initialize).toHaveBeenCalledTimes(1)
+  })
+
+  it('starts the new connection even when both enabled values render in one batch', () => {
+    const initialize = vi.fn().mockResolvedValue(undefined)
+    useUpdateStore.setState({ initialize })
+    render(<UpdateChecker />)
+    expect(initialize).toHaveBeenCalledOnce()
+    act(() => {
+      endConnection()
+      useSettingsStore.setState({ autoUpdateEnabled: true })
+    })
+    expect(initialize).toHaveBeenCalledTimes(2)
   })
 
   it('renders the update prompt in Electron desktop runtime', () => {

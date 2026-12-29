@@ -530,6 +530,197 @@ describe('updateStore', () => {
     }
   })
 
+  describe('update connection changes', () => {
+    async function setup() {
+      vi.resetModules()
+      const { useUpdateStore: updates } = await import('./updateStore')
+      const { useSettingsStore: settings } = await import('./settingsStore')
+      const { endConnection } = await import('../api/connectionLifetime')
+      return { updates, settings, endConnection }
+    }
+
+    it('keeps startup, periodic and online checks on their own connection', async () => {
+      vi.useFakeTimers()
+      try {
+        check.mockResolvedValue(null)
+        const { updates, settings, endConnection } = await setup()
+        const first = updates.getState().initialize()
+        await vi.advanceTimersByTimeAsync(3000)
+        endConnection()
+        window.dispatchEvent(new Event('online'))
+        await vi.advanceTimersByTimeAsync(8 * 60 * 60 * 1000)
+        await first
+        expect(check).not.toHaveBeenCalled()
+
+        settings.setState({ autoUpdateEnabled: true })
+        const second = updates.getState().initialize()
+        await vi.advanceTimersByTimeAsync(3000)
+        endConnection()
+        settings.setState({ autoUpdateEnabled: true })
+        const third = updates.getState().initialize()
+        await vi.advanceTimersByTimeAsync(2500)
+        expect(check).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(2500)
+        await Promise.all([second, third])
+        expect(check).toHaveBeenCalledOnce()
+        endConnection()
+      } finally {
+        vi.clearAllTimers()
+        vi.useRealTimers()
+      }
+    })
+
+    it.each(['reply', 'failure', 'version'] as const)('ignores a late %s after A → B → A', async stage => {
+      const { updates, settings, endConnection } = await setup()
+      const old = { version: '0.2.0', download: vi.fn(), close: vi.fn() }
+      const current = { version: '0.3.0', download: vi.fn(), close: vi.fn() }
+      let release!: () => void
+      const delayed = new Promise<void>(resolve => { release = resolve })
+      if (stage === 'version') {
+        window.desktopHost = {
+          ...window.desktopHost!,
+          app: { ...browserHost.app, getVersion: vi.fn().mockImplementationOnce(async () => {
+            await delayed
+            return '0.1.0'
+          }).mockResolvedValue('0.1.0') },
+        }
+        check.mockResolvedValueOnce(old)
+      } else {
+        check.mockImplementationOnce(async () => {
+          await delayed
+          if (stage === 'failure') throw new Error('stale')
+          return old
+        })
+      }
+      const previous = updates.getState().checkForUpdates({ silent: true })
+      await Promise.resolve()
+      endConnection()
+      endConnection()
+      settings.setState({ autoUpdateEnabled: true })
+      expect.soft(updates.getState().status).toBe('idle')
+      check.mockResolvedValueOnce(current)
+      await updates.getState().checkForUpdates({ autoDownload: false })
+      release()
+      expect(await previous).toBeNull()
+      expect(updates.getState()).toMatchObject({ status: 'available', availableVersion: current.version, error: null })
+      expect(old.download).not.toHaveBeenCalled()
+      expect(current.close).not.toHaveBeenCalled()
+      await updates.getState().downloadUpdate()
+      expect(current.download).toHaveBeenCalledOnce()
+    })
+
+    it.each(['disabled', 'replaced', 'enabled'] as const)('rechecks automatic intent during proxy recovery (%s)', async state => {
+      const { updates, settings, endConnection } = await setup()
+      let release!: () => void
+      const closing = new Promise<void>(resolve => { release = resolve })
+      const old = { version: '0.2.0', download: vi.fn(), close: vi.fn(() => closing) }
+      const fresh = { version: '0.2.0', download: vi.fn(), close: vi.fn() }
+      check.mockResolvedValueOnce(old).mockResolvedValueOnce(fresh)
+      const checking = updates.getState().checkForUpdates({ silent: true })
+      settings.setState({ updateProxy: { mode: 'manual', url: 'http://beta.invalid:8080' } })
+      await checking
+      expect(old.close).toHaveBeenCalledOnce()
+      if (state === 'disabled') settings.setState({ autoUpdateEnabled: false })
+      if (state === 'replaced') {
+        endConnection()
+        settings.setState({ autoUpdateEnabled: true })
+      }
+      release()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(check).toHaveBeenCalledTimes(state === 'enabled' ? 2 : 1)
+      expect(fresh.download).toHaveBeenCalledTimes(state === 'enabled' ? 1 : 0)
+    })
+
+    it('does not promote a manual check made while disabled into an automatic download', async () => {
+      const { updates, settings, endConnection } = await setup()
+      endConnection()
+      settings.setState({ autoUpdateEnabled: false })
+      const update = { version: '0.2.0', download: vi.fn(), close: vi.fn() }
+      check.mockResolvedValue(update)
+      const manual = updates.getState().checkForUpdates()
+      settings.setState({ autoUpdateEnabled: true })
+      expect(await manual).toBe(update)
+      expect(update.download).not.toHaveBeenCalled()
+      await updates.getState().downloadUpdate()
+      expect(update.download).toHaveBeenCalledOnce()
+    })
+
+    it('stops an implicit download when automatic updates are disabled during the recovery check', async () => {
+      const { updates, settings } = await setup()
+      let finish!: () => void
+      const delayed = new Promise<void>(resolve => { finish = resolve })
+      const update = { version: '0.2.0', download: vi.fn(), close: vi.fn() }
+      check.mockResolvedValueOnce(update).mockImplementationOnce(async () => {
+        await delayed
+        return update
+      })
+      const manual = updates.getState().checkForUpdates()
+      settings.setState({ updateProxy: { mode: 'manual', url: 'http://beta.invalid:8080' } })
+      await manual
+      await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(2))
+      settings.setState({ autoUpdateEnabled: false })
+      finish()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(update.download).not.toHaveBeenCalled()
+      expect(updates.getState().status).toBe('available')
+    })
+
+    it('checks the new proxy when a download finished before the new settings loaded', async () => {
+      vi.useFakeTimers()
+      try {
+        const { updates, settings, endConnection } = await setup()
+        const proxy = { mode: 'manual' as const, url: 'http://beta.invalid:8080' }
+        const download = vi.fn().mockResolvedValue(undefined)
+        check.mockResolvedValueOnce({ version: '0.2.0', download, close: vi.fn() }).mockResolvedValueOnce(null)
+        await updates.getState().checkForUpdates()
+        endConnection()
+        settings.setState({ autoUpdateEnabled: true, updateProxy: proxy, updateProxyPending: false })
+        const startup = updates.getState().initialize()
+        expect(updates.getState().shouldPrompt).toBe(false)
+        await vi.advanceTimersByTimeAsync(5000)
+        await startup
+        expect(check).toHaveBeenNthCalledWith(2, { proxy: proxy.url })
+        expect(download).toHaveBeenCalledOnce()
+        expect(updates.getState().status).toBe('up-to-date')
+        endConnection()
+      } finally {
+        vi.clearAllTimers()
+        vi.useRealTimers()
+      }
+    })
+
+    it('keeps an accepted download through a connection change and does not restart it on startup', async () => {
+      vi.useFakeTimers()
+      try {
+        const { updates, settings, endConnection } = await setup()
+        const proxy = { mode: 'manual' as const, url: 'http://alpha.invalid:8080' }
+        settings.setState({ updateProxy: proxy })
+        let finish!: () => void
+        const download = vi.fn(() => new Promise<void>(resolve => { finish = resolve }))
+        const update = { version: '0.2.0', download, close: vi.fn() }
+        check.mockResolvedValue(update)
+        await updates.getState().checkForUpdates({ silent: true })
+        const running = updates.getState().downloadUpdate()
+        endConnection()
+        finish()
+        await running
+        expect(updates.getState()).toMatchObject({ status: 'downloaded', shouldPrompt: false })
+        settings.setState({ autoUpdateEnabled: true, updateProxy: proxy, updateProxyPending: false })
+        const startup = updates.getState().initialize()
+        await vi.advanceTimersByTimeAsync(5000)
+        await startup
+        expect(updates.getState().shouldPrompt).toBe(true)
+        expect(check).toHaveBeenCalledOnce()
+        expect(download).toHaveBeenCalledOnce()
+        expect(update.close).not.toHaveBeenCalled()
+        endConnection()
+      } finally {
+        vi.clearAllTimers()
+        vi.useRealTimers()
+      }
+    })
+  })
+
   it('does not start automatic checks after automatic updates have been disabled', async () => {
     vi.resetModules()
     const { useSettingsStore } = await import('./settingsStore')

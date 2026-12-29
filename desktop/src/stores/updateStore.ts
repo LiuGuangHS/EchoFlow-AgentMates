@@ -1,5 +1,6 @@
 import { gt, valid } from 'semver'
 import { create } from 'zustand'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { getDesktopHost } from '../lib/desktopHost'
 import type { DesktopHost, DesktopUpdate } from '../lib/desktopHost'
 import type { UpdateProxySettings } from '../types/settings'
@@ -40,7 +41,7 @@ type UpdateStore = {
   shouldPrompt: boolean
   initialize: () => Promise<void>
   checkForUpdates: (options?: CheckOptions) => Promise<DesktopUpdate | null>
-  downloadUpdate: () => Promise<void>
+  downloadUpdate: (options?: { automatic?: boolean }) => Promise<void>
   installUpdate: () => Promise<void>
   dismissPrompt: () => void
 }
@@ -49,7 +50,6 @@ let pendingUpdate: DesktopUpdate | null = null
 let pendingUpdateProxyKey: string | null = null
 let pendingUpdateDownloaded = false
 let downloadPromise: Promise<void> | null = null
-let downloadingProxyKey: string | null = null
 let startupCheckPromise: Promise<void> | null = null
 let relaunchWatchdog: ReturnType<typeof setTimeout> | null = null
 let periodicCheckTimer: ReturnType<typeof setInterval> | null = null
@@ -124,8 +124,12 @@ function getUpdateHost(): DesktopHost | null {
   return host.capabilities.updates ? host : null
 }
 
-function isDownloadInFlight(proxyKey: string | null) {
-  return !!downloadPromise && !!pendingUpdate && !pendingUpdateDownloaded && downloadingProxyKey === proxyKey
+function isDownloadInFlight() {
+  return !!downloadPromise && !!pendingUpdate && !pendingUpdateDownloaded
+}
+
+function hasAcceptedUpdate(status: UpdateStatus) {
+  return status === 'downloading' || status === 'downloaded' || status === 'installing' || status === 'restarting'
 }
 
 async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | null) {
@@ -133,9 +137,6 @@ async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | n
   pendingUpdate = next
   pendingUpdateProxyKey = next ? proxyKey : null
   pendingUpdateDownloaded = false
-  if (!downloadPromise) {
-    downloadingProxyKey = null
-  }
 
   if (previous && !next) {
     try {
@@ -146,10 +147,13 @@ async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | n
   }
 }
 
-async function refreshUpdateForAction(store: UpdateStore) {
+async function refreshUpdateForAction(store: UpdateStore, automatic = false) {
+  const owner = connectionSignal()
   const expectedVersion = store.availableVersion
   if (pendingUpdate) await setPendingUpdate(null, null)
-  const update = await store.checkForUpdates({ autoDownload: false })
+  if (owner.aborted) return null
+  const update = await store.checkForUpdates({ autoDownload: false, silent: automatic })
+  if (owner.aborted || update !== pendingUpdate || pendingUpdateProxyKey !== getUpdateProxyKey()) return null
   // A different release needs a new user action on its own version and notes.
   if (expectedVersion && update?.version !== expectedVersion) return null
   return update
@@ -166,6 +170,18 @@ function getErrorMessage(error: unknown) {
 function canRunBackgroundCheck(checkedAt: number | null): boolean {
   if (checkedAt === null) return true
   return Date.now() - checkedAt >= UPDATE_CHECK_MIN_INTERVAL_MS
+}
+
+function waitForStartup(owner: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(finish, 5000)
+    function finish() {
+      clearTimeout(timer)
+      owner.removeEventListener('abort', finish)
+      resolve()
+    }
+    owner.addEventListener('abort', finish, { once: true })
+  })
 }
 
 function installAutomaticCheckScheduling(runCheck: () => void) {
@@ -219,7 +235,7 @@ async function closeIgnoredUpdate(update: DesktopUpdate) {
   }
 }
 
-export const useUpdateStore = create<UpdateStore>((set, get) => ({
+const initialUpdateState = {
   status: 'idle',
   availableVersion: null,
   releaseNotes: null,
@@ -229,22 +245,32 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   error: null,
   checkedAt: null,
   shouldPrompt: false,
+} as const
+
+export const useUpdateStore = create<UpdateStore>((set, get) => ({
+  ...initialUpdateState,
 
   initialize: async () => {
     if (!getUpdateHost()) return
-    // Restore the eight-hour periodic check and the online recovery check.
-    // Both are gated on autoUpdateEnabled and go through the five-minute
-    // background throttle, so they never override a manual/foreground check.
+    const owner = connectionSignal()
     installAutomaticCheckScheduling(() => {
-      void get().checkForUpdates({ silent: true, background: true })
+      if (!owner.aborted) void get().checkForUpdates({ silent: true, background: true })
     })
     if (!useSettingsStore.getState().autoUpdateEnabled) return
     if (!startupCheckPromise) {
-      startupCheckPromise = (async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5000))
+      startupCheckPromise = waitForStartup(owner).then(async () => {
+        const { status } = get()
+        if (owner.aborted || status === 'checking') return
+        if (hasAcceptedUpdate(status)) {
+          if (status !== 'downloaded' || useSettingsStore.getState().updateProxyPending) return
+          if (pendingUpdateProxyKey === getUpdateProxyKey()) {
+            set({ shouldPrompt: shouldPromptForVersion(get().availableVersion) })
+            return
+          }
+        }
         await get().checkForUpdates({ silent: true })
-      })().finally(() => {
-        startupCheckPromise = null
+      }).finally(() => {
+        if (!owner.aborted) startupCheckPromise = null
       })
     }
 
@@ -254,11 +280,13 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   checkForUpdates: async ({ silent = false, autoDownload = true, background = false } = {}) => {
     const host = getUpdateHost()
     if (!host) return null
-    if (silent && !useSettingsStore.getState().autoUpdateEnabled) return null
+    const owner = connectionSignal()
+    const enabled = useSettingsStore.getState().autoUpdateEnabled
+    if ((silent || background) && !enabled) return null
     const updateProxyKey = getUpdateProxyKey()
     // A running download owns the pending update. Foreground and background
     // checks alike must not reset the selection or the progress UI.
-    if (isDownloadInFlight(updateProxyKey)) {
+    if (isDownloadInFlight()) {
       if (get().status !== 'downloading') {
         set((state) => ({ ...state, status: 'downloading', error: null }))
       }
@@ -270,10 +298,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       if (!canRunBackgroundCheck(get().checkedAt)) return pendingUpdate
       if (downloadPromise && pendingUpdate) return pendingUpdate
       const currentStatus = get().status
-      if (currentStatus === 'downloading' || currentStatus === 'downloaded'
-        || currentStatus === 'installing' || currentStatus === 'restarting') {
-        return pendingUpdate
-      }
+      if (currentStatus === 'checking' || hasAcceptedUpdate(currentStatus)) return pendingUpdate
     }
     clearRelaunchWatchdog()
 
@@ -284,41 +309,26 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     }))
 
     try {
-      const update = await host.updates.check(getUpdateCheckOptions())
+      if (owner.aborted) return null
+      let update = await host.updates.check(getUpdateCheckOptions())
+      // Electron wrappers share one native selection. Closing a late wrapper
+      // can cancel the new connection's install, so discard it untouched.
+      if (owner.aborted) return null
+      const currentVersion = update ? await getCurrentAppVersion(host) : null
+      if (owner.aborted) return null
 
       // A download that started while this check was in flight keeps its wrapper
       // and progress. Closing it would abort the transfer and reset the bar.
-      if (isDownloadInFlight(updateProxyKey)) {
-        if (update && update !== pendingUpdate) await closeIgnoredUpdate(update)
-        if (get().status !== 'downloading') {
-          set((state) => ({ ...state, status: 'downloading', error: null }))
-        }
-        return pendingUpdate
-      }
+      if (isDownloadInFlight()) return pendingUpdate
 
-      if (update && !isUpdateNewerThanCurrent(update.version, await getCurrentAppVersion(host))) {
+      if (update && !isUpdateNewerThanCurrent(update.version, currentVersion)) {
         await closeIgnoredUpdate(update)
-        await setPendingUpdate(null, null)
-
-        const checkedAt = Date.now()
-        writeDismissedUpdateVersion(null)
-        set((state) => ({
-          ...state,
-          status: 'up-to-date',
-          availableVersion: null,
-          releaseNotes: null,
-          progressPercent: 0,
-          downloadedBytes: 0,
-          totalBytes: null,
-          checkedAt,
-          error: null,
-          shouldPrompt: false,
-        }))
-        return null
+        if (owner.aborted) return null
+        update = null
       }
 
       await setPendingUpdate(update, updateProxyKey)
-
+      if (owner.aborted) return null
       const checkedAt = Date.now()
 
       if (!update) {
@@ -354,15 +364,16 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
         shouldPrompt: false,
       }))
 
-      if (autoDownload && useSettingsStore.getState().autoUpdateEnabled && (shouldOffer || !silent)) {
-        void get().downloadUpdate().catch(() => {
+      if (!owner.aborted && autoDownload && enabled && (shouldOffer || !silent)) {
+        void get().downloadUpdate({ automatic: true }).catch(() => {
           // The store records the failure and keeps the manual install path retryable.
         })
       }
       return update
     } catch (error) {
+      if (owner.aborted) return null
       // A download that started while this check was in flight keeps its state.
-      if (isDownloadInFlight(updateProxyKey)) {
+      if (isDownloadInFlight()) {
         if (get().status !== 'downloading') {
           set((state) => ({ ...state, status: 'downloading' }))
         }
@@ -370,6 +381,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       }
       // Electron clears its selection before checking, including on failure.
       await setPendingUpdate(null, null)
+      if (owner.aborted) return null
       set({ shouldPrompt: false, progressPercent: 0, downloadedBytes: 0, totalBytes: null })
       if (!silent) {
         set((state) => ({
@@ -389,14 +401,17 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     }
   },
 
-  downloadUpdate: async () => {
-    if (!getUpdateHost()) return
+  downloadUpdate: async ({ automatic = false } = {}) => {
+    if (!getUpdateHost() || (automatic && !useSettingsStore.getState().autoUpdateEnabled)) return
+    if (downloadPromise) return downloadPromise
+    const owner = connectionSignal()
     clearRelaunchWatchdog()
 
     let update = pendingUpdate
     if (!update || pendingUpdateProxyKey !== getUpdateProxyKey()) {
-      update = await refreshUpdateForAction(get())
-      if (!update) return
+      update = await refreshUpdateForAction(get(), automatic)
+      if (!update || owner.aborted || (automatic && !useSettingsStore.getState().autoUpdateEnabled)) return
+      if (downloadPromise) return downloadPromise
     }
 
     if (pendingUpdateDownloaded) {
@@ -406,11 +421,6 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
         progressPercent: 100,
         shouldPrompt: shouldPromptForVersion(state.availableVersion),
       }))
-      return
-    }
-
-    if (downloadPromise) {
-      await downloadPromise
       return
     }
 
@@ -425,7 +435,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     }))
 
     const downloadingUpdate = update
-    downloadingProxyKey = pendingUpdateProxyKey
+    const downloadingProxyKey = pendingUpdateProxyKey
     const activeDownload = (async () => {
       let totalBytes: number | null = null
       let downloadedBytes = 0
@@ -462,7 +472,8 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       })
 
       if (pendingUpdate !== downloadingUpdate) return
-      if (getUpdateProxyKey() !== downloadingProxyKey) {
+      // The system proxy shown while a new host loads is only a placeholder.
+      if (!useSettingsStore.getState().updateProxyPending && getUpdateProxyKey() !== downloadingProxyKey) {
         await setPendingUpdate(null, null)
         set((state) => ({
           ...state,
@@ -500,7 +511,6 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     } finally {
       if (downloadPromise === activeDownload) {
         downloadPromise = null
-        downloadingProxyKey = null
       }
     }
   },
@@ -586,3 +596,19 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     }))
   },
 }))
+
+subscribeConnection(() => {
+  startupCheckPromise = null
+  if (periodicCheckTimer) clearInterval(periodicCheckTimer)
+  periodicCheckTimer = null
+  if (networkRecoveryListener) window.removeEventListener('online', networkRecoveryListener)
+  networkRecoveryListener = null
+
+  // Only metadata checks belong to the old connection. An accepted transfer
+  // or install belongs to the desktop host and must keep its wrapper.
+  const { status } = useUpdateStore.getState()
+  if (status === 'downloaded') useUpdateStore.setState({ shouldPrompt: false })
+  if (hasAcceptedUpdate(status)) return
+  void setPendingUpdate(null, null)
+  useUpdateStore.setState(initialUpdateState)
+})
