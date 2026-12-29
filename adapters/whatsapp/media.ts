@@ -65,7 +65,7 @@ export class WhatsAppMediaService {
     private store: AttachmentStore,
   ) {}
 
-  async downloadMessageMedia(message: proto.IWebMessageInfo, sessionId: string): Promise<LocalAttachment | null> {
+  async downloadMessageMedia(message: proto.IWebMessageInfo, getSessionId: () => string): Promise<LocalAttachment | null> {
     const content = unwrapMessage(message.message as proto.IMessage | undefined)
     if (!content) return null
     const hasMedia = Boolean(
@@ -77,6 +77,7 @@ export class WhatsAppMediaService {
     )
     if (!hasMedia) return null
 
+    const sessionId = getSessionId()
     const mimeType = resolveMediaMime(content) ?? 'application/octet-stream'
     const buffer = await downloadMediaMessage(
       message as WAMessage,

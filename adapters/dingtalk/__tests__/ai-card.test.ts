@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
-import { buildDeliverBody, DingTalkAiCardService } from '../ai-card.js'
+import { buildDeliverBody, DingTalkAiCardService, DingTalkCardDeliveryUnknown } from '../ai-card.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../../src/shared/brandCompatibility'
 
 describe('DingTalk AI Card streaming', () => {
@@ -121,5 +121,38 @@ describe('DingTalk AI Card streaming', () => {
         process.env.ECHOFLOW_IM_CARD_REQUEST_TIMEOUT_MS = previousTimeout
       }
     }
+  })
+
+  it('distinguishes cancellation before dispatch from a transport failure after submission', async () => {
+    const service = new DingTalkAiCardService(async () => 'token-1', 'robot-1')
+    const card = await service.createForTarget({ type: 'user', userId: 'staff-1' })
+    calls.length = 0
+    const cancelled = new Error('socket closed')
+    await expect(service.finish(card!, 'reply', { signal: AbortSignal.abort(cancelled) })).rejects.toBe(cancelled)
+    expect(calls).toHaveLength(0)
+
+    const submitted: string[] = []
+    globalThis.fetch = mock(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      if (!body.isFinalize) return Response.json({})
+      submitted.push(body.content)
+      throw Object.assign(new Error('connection lost'), { status: 403, body: 'QpsLimit' })
+    }) as any
+    await expect(service.finish(card!, 'reply')).rejects.toBeInstanceOf(DingTalkCardDeliveryUnknown)
+    expect(submitted).toEqual(['reply'])
+  })
+
+  it('releases an unread error response and keeps a client disconnect unconfirmed', async () => {
+    const service = new DingTalkAiCardService(async () => 'token-1', 'robot-1')
+    const card = await service.createForTarget({ type: 'user', userId: 'staff-1' })
+    let cancelled = false
+    globalThis.fetch = mock(async (_url: string, init: RequestInit) => {
+      if (!JSON.parse(String(init.body)).isFinalize) return Response.json({})
+      return new Response(new ReadableStream({
+        cancel() { cancelled = true },
+      }), { status: 499 })
+    }) as any
+    await expect(service.finish(card!, 'reply')).rejects.toBeInstanceOf(DingTalkCardDeliveryUnknown)
+    expect(cancelled).toBe(true)
   })
 })

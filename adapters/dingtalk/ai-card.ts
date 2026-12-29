@@ -1,9 +1,13 @@
 import { readLegacyProductEnv } from '../../src/shared/brandCompatibility'
+import { readResponseBytes, withDeadline } from '../common/transport.js'
+import type { DingTalkCardReceipts } from './card-receipts.js'
+
 const DINGTALK_API = 'https://api.dingtalk.com'
 const AI_CARD_TEMPLATE_ID = '02fcf2f4-5e02-4a85-b672-46d1f715543e.schema'
 const CARD_API_MAX_QPS = 20
 const QPS_BACKOFF_DURATION_MS = 2_000
 const DEFAULT_IM_CARD_REQUEST_TIMEOUT_MS = 15_000
+const CARD_REJECTION_STATUSES = new Set([400, 401, 403, 404, 405, 410, 413, 415, 422])
 
 const AICardStatus = {
   INPUTING: '2',
@@ -23,13 +27,23 @@ export type DingTalkAiCardInstance = {
 }
 
 export type DingTalkCreateCardOptions = {
+  signal?: AbortSignal
   cardTemplateId?: string
   outTrackId?: string
   cardParamMap?: Record<string, unknown>
   callbackRouteKey?: string
 }
 
-type TokenProvider = () => Promise<string>
+type TokenProvider = (signal?: AbortSignal) => Promise<string>
+
+export type DingTalkCardDelivery = {
+  signal?: AbortSignal
+  receipts?: DingTalkCardReceipts
+}
+
+export class DingTalkCardDeliveryUnknown extends Error {}
+
+class CardRateLimitError extends Error {}
 
 export class DingTalkAiCardService {
   constructor(
@@ -42,7 +56,7 @@ export class DingTalkAiCardService {
     options: DingTalkCreateCardOptions = {},
   ): Promise<DingTalkAiCardInstance | null> {
     try {
-      const token = await this.getAccessToken()
+      const token = await this.getAccessToken(options.signal)
       const cardInstanceId = options.outTrackId ?? `card_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
       const createBody: Record<string, unknown> = {
         cardTemplateId: options.cardTemplateId || AI_CARD_TEMPLATE_ID,
@@ -58,9 +72,10 @@ export class DingTalkAiCardService {
         imRobotOpenSpaceModel: { supportForward: true },
       }
       if (options.callbackRouteKey) createBody.callbackRouteKey = options.callbackRouteKey
-      await postJson('/v1.0/card/instances', token, createBody)
-
-      await postJson('/v1.0/card/instances/deliver', token, buildDeliverBody(cardInstanceId, target, this.robotCode))
+      const transport = { signal: options.signal }
+      await requestJson('POST', '/v1.0/card/instances', token, createBody, transport)
+      const deliver = buildDeliverBody(cardInstanceId, target, this.robotCode)
+      await requestJson('POST', '/v1.0/card/instances/deliver', token, deliver, transport)
 
       return {
         cardInstanceId,
@@ -74,16 +89,22 @@ export class DingTalkAiCardService {
     }
   }
 
-  async stream(card: DingTalkAiCardInstance, content: string, finished = false): Promise<void> {
-    await this.ensureValidToken(card)
+  async stream(
+    card: DingTalkAiCardInstance,
+    content: string,
+    finished = false,
+    delivery: DingTalkCardDelivery = {},
+  ): Promise<void> {
+    await this.ensureValidToken(card, delivery.signal)
 
     if (!card.inputingStarted) {
-      await this.updateStatus(card, AICardStatus.INPUTING, content)
+      // For a short reply the final frame must be the first request carrying its answer.
+      await this.updateStatus(card, AICardStatus.INPUTING, finished ? '▍' : content, delivery.signal)
       card.inputingStarted = true
     }
 
     await withCardRateLimit(() =>
-      putJson('/v1.0/card/streaming', card.accessToken, {
+      requestJson('PUT', '/v1.0/card/streaming', card.accessToken, {
         outTrackId: card.cardInstanceId,
         guid: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         key: 'msgContent',
@@ -91,14 +112,14 @@ export class DingTalkAiCardService {
         isFull: true,
         isFinalize: finished,
         isError: false,
-      }),
+      }, delivery, finished ? card.cardInstanceId : undefined),
     )
   }
 
-  async finish(card: DingTalkAiCardInstance, content: string): Promise<void> {
-    await this.stream(card, content, true)
+  async finish(card: DingTalkAiCardInstance, content: string, delivery: DingTalkCardDelivery = {}): Promise<void> {
+    await this.stream(card, content, true, delivery)
     try {
-      await this.updateStatus(card, AICardStatus.FINISHED, ensureTableBlankLines(content))
+      await this.updateStatus(card, AICardStatus.FINISHED, content, delivery.signal)
     } catch (err) {
       console.warn('[DingTalk][AICard] finish status failed:', err instanceof Error ? err.message : err)
     }
@@ -108,6 +129,7 @@ export class DingTalkAiCardService {
     card: DingTalkAiCardInstance,
     flowStatus: AICardFlowStatus,
     content: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     const body: Record<string, unknown> = {
       outTrackId: card.cardInstanceId,
@@ -126,13 +148,13 @@ export class DingTalkAiCardService {
     }
 
     await withCardRateLimit(() =>
-      putJson('/v1.0/card/instances', card.accessToken, body),
+      requestJson('PUT', '/v1.0/card/instances', card.accessToken, body, { signal }),
     )
   }
 
-  private async ensureValidToken(card: DingTalkAiCardInstance): Promise<void> {
+  private async ensureValidToken(card: DingTalkAiCardInstance, signal?: AbortSignal): Promise<void> {
     if (Date.now() <= card.tokenExpireTime - 5 * 60 * 1000) return
-    card.accessToken = await this.getAccessToken()
+    card.accessToken = await this.getAccessToken(signal)
     card.tokenExpireTime = Date.now() + 2 * 60 * 60 * 1000
   }
 }
@@ -166,12 +188,18 @@ export function buildDeliverBody(
   }
 }
 
-async function postJson(path: string, token: string, body: Record<string, unknown>): Promise<void> {
-  await requestJson('POST', path, token, body)
+export function isRetryableDingTalkRejection(response: Response, errcode?: unknown): boolean {
+  return response.status === 429 || response.status === 503 ||
+    (response.ok && typeof errcode === 'number' && errcode !== 0)
 }
 
-async function putJson(path: string, token: string, body: Record<string, unknown>): Promise<void> {
-  await requestJson('PUT', path, token, body)
+async function finalFrameRejected(response: Response, signal: AbortSignal): Promise<boolean> {
+  if (response.status === 204) return false
+  const bytes = await readResponseBytes(response, signal, 128 * 1024)
+  const receipt: unknown = JSON.parse(bytes.toString('utf8'))
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) throw new Error('Invalid card receipt')
+  return ('success' in receipt && receipt.success === false) ||
+    ('errcode' in receipt && isRetryableDingTalkRejection(response, receipt.errcode))
 }
 
 async function requestJson(
@@ -179,34 +207,55 @@ async function requestJson(
   path: string,
   token: string,
   body: Record<string, unknown>,
+  delivery: DingTalkCardDelivery = {},
+  finalCardId?: string,
 ): Promise<void> {
-  const controller = new AbortController()
+  const label = `${method} ${path}`
+  const payload = JSON.stringify(body)
   const timeoutMs = getImCardRequestTimeoutMs()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let unconfirmed = false
+  let clearReceipt: (() => void) | undefined
   try {
-    const res = await fetch(`${DINGTALK_API}${path}`, {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-acs-dingtalk-access-token': token,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      const err = new Error(`${method} ${path} failed: ${res.status} ${text}`)
-      ;(err as any).status = res.status
-      ;(err as any).body = text
-      throw err
-    }
+    await withDeadline(label, async signal => {
+      if (finalCardId) {
+        clearReceipt = delivery.receipts?.begin(finalCardId)
+        unconfirmed = true
+      }
+      const res = await fetch(`${DINGTALK_API}${path}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-acs-dingtalk-access-token': token,
+        },
+        body: payload,
+        signal,
+      })
+      // A discarded response may still hold a socket, including after a late fetch.
+      const readBody = res.ok ? !!finalCardId : res.status === 403
+      if (!readBody || signal.aborted) void res.body?.cancel().catch(() => {})
+      signal.throwIfAborted()
+      if (res.ok) {
+        const rejected = finalCardId && await finalFrameRejected(res, signal)
+        signal.throwIfAborted()
+        unconfirmed = false
+        if (rejected) throw new Error(`${label} rejected`)
+        return
+      }
+      // Timeouts, conflicts and upstream failures can follow acceptance.
+      if (CARD_REJECTION_STATUSES.has(res.status) || isRetryableDingTalkRejection(res)) unconfirmed = false
+      if (res.status === 403 && (await readResponseBytes(res, signal, 128 * 1024)).includes('QpsLimit')) {
+        throw new CardRateLimitError(`${label} rate limited`)
+      }
+      throw new Error(`${label} failed: ${res.status}`)
+    }, { timeoutMs, signal: delivery.signal })
   } catch (err) {
-    if ((err as Error)?.name === 'AbortError') {
-      throw new Error(`${method} ${path} timed out after ${timeoutMs}ms`)
+    if (unconfirmed) throw new DingTalkCardDeliveryUnknown(`${label} unconfirmed`)
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      throw new Error(`${label} timed out after ${timeoutMs}ms`)
     }
     throw err
   } finally {
-    clearTimeout(timer)
+    if (!unconfirmed) clearReceipt?.()
   }
 }
 
@@ -223,15 +272,11 @@ async function withCardRateLimit(fn: () => Promise<void>): Promise<void> {
   try {
     await fn()
   } catch (err) {
-    if (!isQpsLimitError(err)) throw err
+    if (!(err instanceof CardRateLimitError)) throw err
     cardRateLimiter.triggerBackoff()
     await cardRateLimiter.waitForToken()
     await fn()
   }
-}
-
-function isQpsLimitError(err: unknown): boolean {
-  return (err as any)?.status === 403 && String((err as any)?.body ?? '').includes('QpsLimit')
 }
 
 const cardRateLimiter = {

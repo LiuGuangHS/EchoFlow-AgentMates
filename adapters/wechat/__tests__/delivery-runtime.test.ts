@@ -97,6 +97,17 @@ async function restart(account = 'fixture-account') {
   runtime = await import(`../runtime.ts?fixture=${encodeURIComponent(home)}-${sequence++}`)
 }
 
+it('restores the same WeChat account after restart and isolates another account with the same chat', async () => {
+  runtime.sessionStore.set(chat, 'original', home)
+  await restart('second-account')
+  expect(runtime.sessionStore.get(chat)).toBeNull()
+  runtime.sessionStore.set(chat, 'second', home)
+  await restart()
+  expect(runtime.sessionStore.get(chat)?.sessionId).toBe('original')
+  await restart('second-account')
+  expect(runtime.sessionStore.get(chat)?.sessionId).toBe('second')
+})
+
 it.each([
   [3498, '🙂🙂', [3500, 2]],
   [3499, '🙂🙂𠮷', [3499, 6]],
@@ -708,6 +719,51 @@ it('isolates a reviewed approval by account and chat and retires it only on a co
   expect(approvalRecipients(request.requestId)).toEqual([chat, other])
 })
 
+it.each(['switched', 'removed'])('drops late WeChat output from the previous socket after the binding is %s', async change => {
+  const journal = new WechatDeliveryJournal('fixture-account')
+  runtime.sessionStore.set(chat, 'first', home)
+  const owner = spyOn(runtime.bridge, 'getSessionId').mockReturnValue('first')
+  try {
+    if (change === 'switched') runtime.sessionStore.set(chat, 'second', home)
+    else runtime.sessionStore.delete(chat)
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'late from first' })
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    await runtime.handleServerMessage(chat, { type: 'error', message: 'late error' })
+    expect(attempts).toEqual([])
+    expect(journal.list(chat, 'first')).toEqual([])
+    expect(journal.list(chat, 'second')).toEqual([])
+    expect(journal.list(chat, null)).toEqual([])
+    runtime.sessionStore.set(chat, 'second', home)
+    owner.mockReturnValue('second')
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'second reply' })
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    expect(attempts.map(item => item.item_list[0].text_item.text)).toEqual(['second reply'])
+    expect(journal.list(chat, 'second')).toHaveLength(1)
+  } finally {
+    owner.mockRestore()
+  }
+})
+
+it('does not flush a pending WeChat reply after its socket is replaced', async () => {
+  const journal = new WechatDeliveryJournal('fixture-account')
+  runtime.sessionStore.set(chat, 'first', home)
+  const owner = spyOn(runtime.bridge, 'getSessionId').mockReturnValue('first')
+  try {
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'pending' })
+    owner.mockReturnValue('second')
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    expect(attempts).toEqual([])
+    expect(journal.list(chat, 'first')).toEqual([])
+    runtime.sessionStore.set(chat, 'second', home)
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'second reply' })
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    expect(attempts.map(item => item.item_list[0].text_item.text)).toEqual(['second reply'])
+  } finally {
+    runtime.clearTransientChatState(chat)
+    owner.mockRestore()
+  }
+})
+
 it('ignores late approval frames from a different session with the same request ID', async () => {
   const id = await acknowledgeApproval()
   const owner = spyOn(runtime.bridge, 'getSessionId').mockReturnValue('second')
@@ -862,6 +918,122 @@ it('defers review of an open reply until all its chunks have settled', async () 
   expect(attempts.filter(item => item.item_list[0].text_item.text === 'tail')).toHaveLength(1)
 })
 
+it.each(['same', 'split', 'in-flight', 'partial', 'reordered', 'empty', 'legacy', 'unidentified', 'stopped', 'switched'])(
+  'recovers only unsubmitted WeChat output after a socket disconnect (%s)', async scenario => {
+    const peers: Bun.ServerWebSocket<undefined>[] = []
+    const stops: unknown[] = []
+    const server = Bun.serve<undefined>({
+      hostname: '127.0.0.1', port: 0,
+      fetch(req, server) {
+        if (server.upgrade(req)) return
+        return new Response(null, { status: 404 })
+      },
+      websocket: {
+        open(socket) { peers.push(socket) },
+        message(_socket, raw) {
+          const frame = JSON.parse(String(raw))
+          if (frame.type === 'stop_generation') stops.push(frame)
+        },
+      },
+    })
+    const send = (frame: object) => peers.at(-1)!.send(JSON.stringify(frame))
+    const transport = globalThis.fetch
+    const receipt = Promise.withResolvers<Response>()
+    try {
+      process.env.ADAPTER_SERVER_URL = 'ws://' + server.url.host
+      globalThis.fetch = (async (input, init) => String(input) === server.url.href + 'api/sessions/power-activity-lease'
+        ? Response.json({ ok: true }) : transport(input, init)) as typeof fetch
+      await restart()
+      await writeFile(join(home, 'doc.pdf'), 'contents')
+      const sessionId = 'media-session'
+      const ids = ['A', 'B']
+      runtime.sessionStore.set(chat, sessionId, home)
+      runtime.bridge.connectSession(chat, sessionId)
+      const completed = Promise.withResolvers<void>()
+      runtime.bridge.onServerMessage(chat, async frame => {
+        await runtime.handleServerMessage(chat, frame)
+        if (frame.type === 'message_complete') completed.resolve()
+      })
+      await eventually(() => peers.length === 1)
+      if (scenario === 'stopped') send({ type: 'connected', sessionId, stopTurnId: 'B' })
+      if (scenario !== 'unidentified') {
+        send({ type: 'input_turn_start', messageUuids: ids })
+        send({ type: 'user_message_replay', messageUuid: 'B', content: 'question' })
+      }
+      const prefix = 'X'.repeat(210)
+      const split = scenario === 'split' || scenario === 'in-flight'
+      if (scenario === 'in-flight') replies.push(receipt.promise)
+      send({ type: 'content_delta', text: split ? prefix + '\nMEDIA: doc' : 'before [文件](doc.pdf)' })
+      send({ type: 'content_start', blockType: 'text' })
+      await eventually(() => runtime.getRuntimeState(chat).state === 'streaming')
+      if (split) await eventually(() => attempts.length === 1)
+      if (scenario === 'stopped') {
+        expect(await command('/stop')).toContain('已发送停止信号')
+        await eventually(() => stops.length > 0)
+        expect(stops).toEqual([{ type: 'stop_generation', target: { sessionId, turnId: 'B' } }])
+        attempts.length = 0
+      }
+      const old = runtime.bridge.getSessionSignal(chat)!
+      peers[0]!.close(1012)
+      await eventually(() => old.aborted)
+      if (scenario === 'switched') {
+        runtime.clearTransientChatState(chat)
+        runtime.sessionStore.set(chat, 'other-session', home)
+      }
+      const target = runtime.sessionStore.get(chat)!.sessionId
+      if (scenario !== 'same') runtime.bridge.connectSession(chat, target)
+      await eventually(() => peers.length === 2)
+      send({ type: 'connected', sessionId: target, stopTurnId: 'B' })
+      send({ type: 'browser_activity', sessionId: target, activities: [] })
+      if (scenario !== 'legacy') {
+        const alternateIds: Record<string, string[]> = { partial: ['B'], empty: [], reordered: ['B', 'A'] }
+        const messageUuids = alternateIds[scenario] ?? ids
+        send({ type: 'input_turn_snapshot', messageUuids })
+      }
+      send({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: true })
+      send({ type: 'content_delta', text: split ? '.pdf\nafter' : 'after' })
+      send({ type: 'message_complete' })
+      await completed.promise
+      if (scenario === 'in-flight') {
+        receipt.resolve(Response.json({ ret: 0 }))
+        await Bun.sleep(0)
+        const batches = new WechatDeliveryJournal('fixture-account').list(chat, sessionId)
+        expect(batches.flatMap(batch => batch.items).filter(item => item.state === 'unknown')
+          .map(item => item.clientId)).toEqual([attempts[0]!.client_id])
+      }
+      const recovered = scenario === 'same' || split
+      const sent = attempts.map(attempt => attempt.item_list[0].text_item?.text ?? 'file')
+      expect(sent).toEqual(recovered ? [split ? prefix : 'before', 'file', 'after'] : ['after'])
+      expect(uploads).toHaveLength(recovered ? 1 : 0)
+      expect(new Set(attempts.map(item => item.client_id)).size).toBe(attempts.length)
+    } finally {
+      receipt.resolve(Response.json({ ret: 0 }))
+      globalThis.fetch = transport
+      runtime.clearTransientChatState(chat)
+      runtime.bridge.destroy()
+      await server.stop(true)
+    }
+  },
+)
+
+it.each(['threshold', 'timer', 'continued'])('delivers a trailing MEDIA line once after an early flush (%s)', async mode => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  await writeFile(join(home, 'doc.pdf'), 'original')
+  const prefix = mode === 'timer' ? 'intro' : 'X'.repeat(210)
+  const path = mode === 'continued' ? './doc' : './doc.pdf'
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text: prefix + '\nMEDIA: ' + path })
+  if (mode === 'timer') await Bun.sleep(3000)
+  await eventually(() => attempts.length === 1)
+  expect(attempts[0]!.item_list[0].text_item.text).toBe(prefix)
+  expect(uploadRequests).toHaveLength(0)
+  if (mode === 'continued') await runtime.handleServerMessage(chat, { type: 'content_delta', text: '.pdf' })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  const [batch] = new WechatDeliveryJournal('fixture-account').list(chat, 'media-session')
+  expect(batch!.items.map(item => item.state)).toEqual(['confirmed', 'confirmed'])
+  await command('/retry ' + batch!.id)
+  expect(replyTransfers()).toEqual({ tickets: 1, uploads: 1, submissions: [batch!.items[1]!.clientId] })
+})
+
 it.each(['', 'tail'])('reports an early attachment failure once at stream completion with suffix "%s"', async suffix => {
   runtime.sessionStore.set(chat, 'media-session', home)
   await writeFile(join(home, 'doc.pdf'), 'original')
@@ -923,14 +1095,33 @@ async function eventually(predicate: () => boolean) {
   throw Error('Media operation did not settle')
 }
 
-async function videoInput() {
+async function videoInput(background?: (job: Promise<void>) => void) {
   await runtime.routeUserMessage({
     message_id: sequence++, from_user_id: chat, item_list: [
       { type: 1, text_item: { text: '描述画面' } },
       { type: 5, video_item: { media: { encrypt_query_param: 'video-ticket' } } },
     ],
-  })
+  }, undefined, background)
 }
+
+it('holds the original WeChat video after its work directory changes mid-download', async () => {
+  runtime.sessionStore.set(chat, 'session', home)
+  const other = await mkdtemp(join(home, 'other-'))
+  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.typingController, 'start').mockImplementation(() => {})
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  const transport = globalThis.fetch
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/c2c/download?')) runtime.sessionStore.set(chat, 'session', other)
+    return transport(input, init)
+  }) as typeof fetch
+  const jobs: Promise<void>[] = []
+  await videoInput(job => jobs.push(job))
+  await Promise.all(jobs)
+  expect(runtime.sessionStore.get(chat)?.workDir).toBe(other)
+  expect(send).not.toHaveBeenCalled()
+  expect(JSON.stringify(attempts)).toContain('绑定已变更')
+})
 
 async function executable(name: string, script: string) {
   await writeFile(join(home, name), '#!/bin/sh\n' + script + '\n', { mode: 0o700 })
@@ -984,9 +1175,16 @@ it.skipIf(process.platform === 'win32')('allows text while probing, cancels the 
   expect(send).toHaveBeenCalledTimes(1)
 })
 
-it.each(['message_complete', 'idle', 'snapshot'])('silences a stopped WeChat reply through %s and speaks the next reply', async end => {
+function bindRunningReply() {
   runtime.sessionStore.set(chat, 'session', home)
   spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  spyOn(runtime.bridge, 'getSessionId').mockReturnValue('session')
+  spyOn(runtime.bridge, 'getSessionSignal').mockReturnValue(new AbortController().signal)
+  spyOn(runtime.bridge, 'getStopTurnId').mockReturnValue('turn')
+}
+
+it.each(['message_complete', 'idle', 'snapshot'])('silences a stopped WeChat reply through %s and speaks the next reply', async end => {
+  bindRunningReply()
   const stop = spyOn(runtime.bridge, 'sendStopGeneration').mockReturnValue(true)
   const synth = spyOn(mediaTools, 'synthesizeSpeech').mockResolvedValue(Buffer.from(makeWav(0.01)))
   const frame = runtime.handleServerMessage
@@ -1017,8 +1215,7 @@ it.each(['message_complete', 'idle', 'snapshot'])('silences a stopped WeChat rep
 })
 
 it('keeps speaking the original WeChat reply when stop was not sent', async () => {
-  runtime.sessionStore.set(chat, 'session', home)
-  spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  bindRunningReply()
   spyOn(runtime.bridge, 'sendStopGeneration').mockReturnValue(false)
   const synth = spyOn(mediaTools, 'synthesizeSpeech').mockResolvedValue(Buffer.from(makeWav(0.01)))
   try {

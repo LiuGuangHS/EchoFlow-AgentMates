@@ -763,7 +763,9 @@ describe('Telegram command controller helpers', () => {
     await controller.handleSelectionCallback(callback.ctx, {
       kind: 'resume_session', action: 'pick', index: 104,
     })
-    expect(deps.setStoredSession).toHaveBeenCalledWith('42', 'session-104', '/work/repo-feature')
+    expect(deps.setStoredSession).toHaveBeenCalledWith('42', 'session-104', '/work/repo-feature', {
+      sessionId: 'active', workDir: '/work/repo', updatedAt: 1,
+    })
     expect(deps.connectBridgeSession).toHaveBeenCalledWith('42', 'session-104')
     expect(callback.edits[0]).toContain('已恢复会话')
   })
