@@ -93,20 +93,25 @@ export async function onRequest({ request, env, fetchImpl = fetch }) {
     if (!response.ok) return jsonResponse({ error: 'release_unavailable' }, 502)
     const release = await response.json()
     const manifest = buildReleaseManifest(release)
+    let androidReadIncomplete = false
     if (!release.draft && !release.prerelease) {
       manifest.android = await readAndroidDownload(manifest.tag, release.assets, async asset => {
+        androidReadIncomplete = true
         const record = await fetchImpl(`${releaseApiBase}/assets/${asset.id}`, {
           headers: { ...headers, Accept: 'application/octet-stream' },
           signal: AbortSignal.timeout(4000),
         })
-        return record.ok ? record.json() : null
+        if (!record.ok) return null
+        const data = await record.json()
+        androidReadIncomplete = false
+        return data
       })
     }
+    const result = jsonResponse(manifest, 200, androidReadIncomplete ? 'no-store' : undefined)
     if (request.method === 'HEAD') {
-      const result = jsonResponse(manifest)
       return new Response(null, { status: result.status, headers: result.headers })
     }
-    return jsonResponse(manifest)
+    return result
   } catch {
     return jsonResponse({ error: 'release_unavailable' }, 502)
   }

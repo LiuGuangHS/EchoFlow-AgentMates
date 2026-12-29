@@ -33,7 +33,7 @@ test('builds a manifest from the new release inventory only', () => {
   })
 })
 
-test('publishes only the Android APK confirmed by the matching release record and inventory', async () => {
+function androidReleaseFixture() {
   const asset = 'agentmates-mobile-0.1.7-6b6aceb7-01f1-4690-bdbd-18a96142ba6a.apk'
   const record = {
     schemaVersion: 1, platform: 'android', destination: 'github-release', tag: 'v0.8.0',
@@ -41,6 +41,11 @@ test('publishes only the Android APK confirmed by the matching release record an
   }
   const inventory = [...assets, { name: asset, size: record.size, digest: 'sha256:' + record.sha256 },
     { name: 'agentmates-standalone-arm64.apk' }, { name: 'mobile-release-android.json', id: 23, size: 870 }]
+  return { asset, record, inventory }
+}
+
+test('publishes only the Android APK confirmed by the matching release record and inventory', async () => {
+  const { asset, record, inventory } = androidReleaseFixture()
   async function load(changes = {}, list = inventory) {
     const response = await onRequest({
       request: new Request('https://agentmates.echoflow.cn/download-manifest'),
@@ -66,6 +71,47 @@ test('publishes only the Android APK confirmed by the matching release record an
   }
 })
 
+for (const [method, failure, fail] of [
+  ['GET', 'HTTP 503', () => new Response(null, { status: 503 })],
+  ['GET', 'network failure', () => { throw new Error('connection reset') }],
+  ['GET', 'truncated JSON', () => new Response('{')],
+  ['HEAD', 'HTTP 503', () => new Response(null, { status: 503 })],
+]) {
+  test(`${method} does not cache a desktop-only manifest after Android record ${failure}`, async () => {
+    const { asset, record, inventory } = androidReleaseFixture()
+    let unavailable = true
+    function load(method) {
+      return onRequest({
+        request: new Request('https://agentmates.echoflow.cn/download/manifest.json', { method }),
+        env: { RELEASE_TAG: record.tag },
+        fetchImpl: async url => {
+          if (url.endsWith(`/tags/${record.tag}`)) return Response.json({ tag_name: record.tag, assets: inventory })
+          assert.ok(url.endsWith('/assets/23'))
+          return unavailable ? fail() : Response.json(record)
+        },
+      })
+    }
+
+    const degraded = await load(method)
+    assert.equal(degraded.status, 200)
+    if (method === 'HEAD') {
+      assert.equal(degraded.body, null)
+    } else {
+      const manifest = await degraded.json()
+      assert.equal(manifest.assets['win-x64'], assets[0].name)
+      assert.equal(manifest.android, undefined)
+    }
+    assert.equal(degraded.headers.get('cache-control'), 'no-store')
+
+    unavailable = false
+    const recovered = await load('GET')
+    assert.equal(recovered.headers.get('cache-control'), 'public, max-age=60, s-maxage=300')
+    const manifest = await recovered.json()
+    assert.equal(manifest.tag, record.tag)
+    assert.deepEqual(manifest.android, { version: record.version, asset })
+  })
+}
+
 test('rejects an installer from the old release identity', () => {
   assert.throws(
     () => buildReleaseManifest({
@@ -89,7 +135,10 @@ test('requests the configured fixed release tag', async () => {
   assert.equal(response.status, 200)
   assert.deepEqual(calls, ['https://api.github.com/repos/LiuGuangHS/EchoFlow-AgentMates/releases/tags/v0.8.0'])
   assert.match(response.headers.get('content-type') ?? '', /application\/json/)
-  assert.equal((await response.json()).tag, 'v0.8.0')
+  assert.equal(response.headers.get('cache-control'), 'public, max-age=60, s-maxage=300')
+  const manifest = await response.json()
+  assert.equal(manifest.tag, 'v0.8.0')
+  assert.equal(manifest.android, undefined)
 })
 
 test('uses latest only when explicitly allowed for preview use', async () => {
