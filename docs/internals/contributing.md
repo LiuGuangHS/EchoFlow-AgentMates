@@ -39,7 +39,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 bun run prepare:cloudflared
 
 | 层级 | 触发 | 运行内容 | 约束 |
 | --- | --- | --- | --- |
-| 本地迭代 | 手动 | 覆盖改动的定向测试，跨模块时按影响面补测 | WSL 做定向和模块验证，全量验收交给 GitHub Actions |
+| 本地迭代 | 手动 | 覆盖改动的定向测试和必跑专项，跨模块时只补验证缺口 | WSL 不逐个跑完整模块来代替 GitHub Actions 全量验收 |
 | PR 门禁与主线检查 | `pull_request` 和每次 `main` 推送 | impact 选中的确定性 lane，含 `check:agent-flow`、`check:agent-e2e`；覆盖率只报告不阻塞 | 无模型、无 provider、无 secret、fork 可跑 |
 | 全量 | 发版候选调用 `nightly-quality.yml`，维护者也可手动触发 | 无路径选择地运行 workflow 列出的确定性检查、独立 macOS Swift 检查和模块图健康度；含 `check:release-surface`、`check:desktop-ui-smoke` | 无模型、无 secret；手动 `skip_coverage` 默认关闭，UI smoke 缺依赖会明确跳过 |
 | Release | 维护者手动 `bun run quality:release -- --allow-live --provider-model <selector>:main` | PR checks、baseline catalog/live、native 与当前平台打包 smoke；全量层另行执行，非自动包含其全部检查 | 真实模型需维护者显式授权；不是发布 workflow 本身 |
@@ -72,7 +72,9 @@ bun run check:impact
 
 ### 按改动范围补充测试
 
-`bun run check:impact` 列出选检计划。按输出逐项执行并记录结果。命令映射见 [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts)，脚本定义见[根 package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json)，各模式的组合见 [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts)。`bun run check:pr` 在策略检查放行后执行所选命令，跳过覆盖率。
+`bun run check:impact` 列出受影响的检查，不要求在 WSL 逐项运行。先核对已有证据，再跑定向回归和仓库要求的专项。跨模块行为仍未覆盖时，说明缺口并补最小相关检查。环境问题修复后只复验受阻项，不把局部通过记作整套通过。除必跑专项外，整模块测试和全量构建仅在用户明确要求本地执行时运行。其余检查标明待 CI 验证，PR、主线和发布门禁不变。
+
+命令映射见 [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts)，脚本定义见[根 package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json)，各模式的组合见 [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts)。`bun run check:pr` 在策略检查放行后执行所选命令，跳过覆盖率。
 
 改动文件或其引用方命中 `src/server/services/localIndex/` 或 `scripts/perf/local-index-*` 时，`checks.localIndex` 选中 `bun run check:local-index`。它用独立进程验证 10,000 个模拟会话的索引读取和增量更新。`check:policy` 中的索引测试只覆盖轻量语料。
 

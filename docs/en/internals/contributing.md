@@ -39,7 +39,7 @@ Do not commit local artifacts such as `artifacts/quality-runs/`, `node_modules/`
 
 | Tier | Trigger | What runs | Constraint |
 | --- | --- | --- | --- |
-| Local | manual | Focused tests covering the change, with additional checks for cross-module behavior | Run focused and module checks on WSL and the full sweep on GitHub Actions |
+| Local | manual | Focused regression tests and required checks, plus any missing cross-module coverage | On WSL, do not recreate the GitHub Actions full sweep one module at a time |
 | PR gate and main checks | `pull_request` and every push to `main` | The deterministic lanes the impact report selects, including `check:agent-flow` and `check:agent-e2e`; coverage is reported, not blocking | no model, no provider, no secret, runs on an untrusted fork |
 | Full sweep | Release candidates call `nightly-quality.yml`, also available by manual dispatch | The workflow's configured deterministic checks without path selection, separate macOS Swift checks, and module-graph health; includes `check:release-surface` and `check:desktop-ui-smoke` | no model, no secret; manual `skip_coverage` defaults off, and UI smoke explicitly skips missing dependencies |
 | Release | maintainer-run `bun run quality:release -- --allow-live --provider-model <selector>:main` | PR checks, baseline catalog/live, native and current-platform packaging smoke; the full sweep runs separately, not all of its checks are automatically included | live models require explicit maintainer authorization; this is not the publication workflow |
@@ -72,7 +72,9 @@ When local policy needs an exception decision but lacks a trusted PR author and 
 
 ### Area-Specific Checks
 
-`bun run check:impact` lists the selected checks. Run the listed commands and record their results. See [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts) for the command mapping, the root [package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json) for script definitions and [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts) for the checks in each mode. Once policy permits execution, `bun run check:pr` runs the selected commands and skips coverage.
+`bun run check:impact` identifies affected checks. It is not a list of commands to run on WSL. Review existing evidence first, then run focused regressions and the repository's required checks. If cross-module behavior remains untested, state the gap and run the smallest check that covers it. After fixing an environment problem, rerun only the blocked cases. Do not report a partial pass as a full suite pass. Unless required by the repository, run entire module suites and full builds locally only on explicit user request. Mark outstanding checks as pending CI. PR, main and release gates remain unchanged.
+
+See [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts) for the command mapping, the root [package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json) for script definitions and [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts) for the checks in each mode. Once policy permits execution, `bun run check:pr` runs the selected commands and skips coverage.
 
 When a changed file or an importer matches `src/server/services/localIndex/` or `scripts/perf/local-index-*`, `checks.localIndex` selects `bun run check:local-index`. A separate process verifies indexed reads and incremental updates against 10,000 synthetic sessions. The index tests in `check:policy` cover only the lightweight corpus.
 
