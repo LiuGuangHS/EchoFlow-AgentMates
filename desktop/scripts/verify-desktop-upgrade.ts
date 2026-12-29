@@ -245,7 +245,7 @@ async function verifyReleaseAssets(bundle: string, version: string, signed: bool
 }
 
 export function verifySmokeReports(root: string, candidate: { release_sha: string; run_id: number; run_attempt: number },
-  appVersion: string, hashes: Map<string, string>, previous: string, original: z.infer<typeof previousRelease>, officialStaging = false) {
+  appVersion: string, hashes: Map<string, string>, previous: string, original: z.infer<typeof previousRelease>, requireProvenance = false) {
   const matrix = targets(false)
   const { older, oldPrefix } = previousInstallers(original, previous, matrix)
   const prefix = 'EchoFlow-AgentMates-' + appVersion + '-'
@@ -261,7 +261,7 @@ export function verifySmokeReports(root: string, candidate: { release_sha: strin
       const source = field.startsWith('previous') ? 'previous.json' : 'candidate release'
       check(record[field as keyof typeof expected] === value, `${target}: ${field} mismatch with ${source}`)
     }
-    if (officialStaging) {
+    if (requireProvenance) {
       const windows = target.startsWith('windows-')
       if (windows) check(record.source !== undefined, target + ': missing source')
       if (!windows || previous !== '0.7.7') {
@@ -323,11 +323,12 @@ export async function verifyDesktopUpgrade(input: unknown) {
     'Expected a supported previous version older than the candidate')
   const root = join(bundle, 'evidence')
   const original = read(root, 'previous.json', previousRelease.passthrough())
-  if ('candidate_sha' in original || 'previous_release_sha' in original) {
+  const frozen = 'candidate_sha' in original || 'previous_release_sha' in original
+  if (frozen) {
     validateFrozenRelease(original, version, sha, candidate.run_id)
   }
   if (phase === 'smoke') {
-    verifySmokeReports(root, candidate, version, hashes, previous, original)
+    verifySmokeReports(root, candidate, version, hashes, previous, original, frozen)
     return { ...summary, previous }
   }
   const { older, oldPrefix } = previousInstallers(original, previous,

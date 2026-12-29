@@ -1276,13 +1276,15 @@ fi
       expect(prepared.code, prepared.stderr).toBe(0)
       const uploaded = run(upload)
       expect(uploaded.code, uploaded.stderr).toBe(0)
-      expect(JSON.parse(readFileSync(receiptPath, 'utf8'))).toEqual({
+      const stagedReceipt = readFileSync(receiptPath, 'utf8')
+      expect(JSON.parse(stagedReceipt)).toEqual({
         tag: 'v1.2.3', release_sha: releaseSha, workflow_sha: workflowSha,
         run_id: 123, run_attempt: 2, release_id: 42, metadata, assets,
       })
       const config = { bundle, version: '1.2.3', sha: releaseSha, macos: signed ? 'signed' : 'unsigned' }
       await expect(verifyDesktopUpgrade({ ...config, phase: 'artifacts' })).resolves.toMatchObject({ phase: 'artifacts' })
-      await expect(verifyDesktopUpgrade({ ...config, phase: 'smoke', previous: '1.2.2' })).resolves.toMatchObject({ phase: 'smoke' })
+      const smoke = { ...config, phase: 'smoke', previous: '1.2.2' }
+      await expect(verifyDesktopUpgrade(smoke)).resolves.toMatchObject({ phase: 'smoke' })
       expect([...uploaded.log.matchAll(/assets\?name=(\S+)/g)].map(match => match[1])).toEqual(assets.map(asset => asset.name))
       for (const fields of [{ name: null }, { body: 'Unexpected body' }, { prerelease: 'false' }, { draft: false }]) {
         const result = run(upload, { FAKE_STAGED_RELEASE: JSON.stringify({ ...release, ...metadata, ...fields }) })
@@ -1398,6 +1400,8 @@ fi
       const originalReport = readFileSync(missing, 'utf8')
       for (const field of signed ? ['source', 'previousReportedVersion'] : ['previousReportedVersion']) {
         writeFileSync(missing, JSON.stringify({ ...JSON.parse(originalReport), [field]: undefined }))
+        writeFileSync(receiptPath, stagedReceipt)
+        await expect(verifyDesktopUpgrade(smoke)).rejects.toThrow(`${target}: missing ${field}`)
         expect(run(verify).code, field).not.toBe(0)
         const blocked = run(upload)
         expect(blocked.log, field).not.toContain('--method')
