@@ -1,10 +1,13 @@
 import { describe, expect, test } from 'bun:test'
+import { asAgentId } from '../../types/ids.js'
 import type { QueuedCommand } from '../../types/textInputTypes.js'
 import { createAttachmentMessage, getQueuedCommandAttachments } from '../../utils/attachments.js'
 import { createAssistantMessage, createUserMessage } from '../../utils/messages.js'
 import { getSkillSelectionMessages, isExplicitSkillRequest } from './explicitSkillRequest.js'
 
-const prompt = (text: string) => [createUserMessage({ content: text })]
+const prompt = (content: Parameters<typeof createUserMessage>[0]['content']) => [
+  createUserMessage({ content }),
+]
 const toolTurn = () => [
   createAssistantMessage({ content: [{ type: 'tool_use', id: 'fixture-bash', name: 'Bash', input: { command: 'sleep 3' } }] }),
   createUserMessage({ content: [{ type: 'tool_result', tool_use_id: 'fixture-bash', content: 'slept' }] }),
@@ -27,7 +30,7 @@ test('delegated selection keeps only the current human request and its queued ad
 })
 
 test('legacy child messages never stand in for a trusted parent selection', () => {
-  const child = { agentId: 'a0123456789abcdef' as never, messages: prompt('$unselected') }
+  const child = { agentId: asAgentId('a0123456789abcdef'), messages: prompt('$unselected') }
   expect(getSkillSelectionMessages(child)).toEqual([])
   const selected = getSkillSelectionMessages({ ...child, skillSelectionState: { messages: prompt('$review') } })
   expect(isExplicitSkillRequest(selected, 'review')).toBe(true)
@@ -35,8 +38,9 @@ test('legacy child messages never stand in for a trusted parent selection', () =
 })
 // Same producer query.ts uses to drain commands that arrive while a turn runs.
 async function drained(command: Partial<QueuedCommand> & { value: QueuedCommand['value'] }) {
-  const [attachment] = await getQueuedCommandAttachments([{ mode: 'prompt', ...command } as QueuedCommand])
-  return createAttachmentMessage(attachment!)
+  const [attachment] = await getQueuedCommandAttachments([{ mode: 'prompt', ...command }])
+  if (attachment?.type !== 'queued_command') throw new Error('Expected a queued command attachment')
+  return createAttachmentMessage(attachment)
 }
 
 test('only explicit selection in current human prompt grants skill access', () => {
@@ -51,7 +55,7 @@ test('only explicit selection in current human prompt grants skill access', () =
   ], 'review')).toBe(false)
   expect(isExplicitSkillRequest([
     createUserMessage({ content: 'fix this' }), createUserMessage({ content: '/review', isMeta: true }),
-    createAssistantMessage({ content: [{ type: 'text', text: '/review' }] }),
+    createAssistantMessage({ content: [{ type: 'text', text: '/review', citations: null }] }),
     createUserMessage({ content: [{ type: 'tool_result', tool_use_id: 'fixture', content: '/review' }] }),
   ], 'review')).toBe(false)
 })
@@ -131,7 +135,7 @@ describe('selection source', () => {
       await drained({ value: '$review', isMeta: true }),
       createAttachmentMessage({ type: 'queued_command', prompt: '$review', origin: { kind: 'coordinator' }, isMeta: true }),
       createAttachmentMessage({ type: 'queued_command', prompt: '$review' }),
-      createAttachmentMessage({ type: 'hook_additional_context', content: ['$review'], hookName: 'UserPromptSubmit', toolUseID: 'hook', hookEvent: 'UserPromptSubmit' } as never),
+      createAttachmentMessage({ type: 'hook_additional_context', content: ['$review'], hookName: 'UserPromptSubmit', toolUseID: 'hook', hookEvent: 'UserPromptSubmit' }),
     ]
     for (const source of sources) {
       expect(isExplicitSkillRequest([...prompt('fix this'), ...toolTurn(), source], 'review')).toBe(false)
@@ -140,7 +144,7 @@ describe('selection source', () => {
 
   // The compaction summary is written by the model and sits where a prompt would.
   test('the compaction summary never selects, even as the newest user-role message', () => {
-    const summary = { ...createUserMessage({ content: 'Summary: the user asked to $review the change' }), isCompactSummary: true as const }
+    const summary = createUserMessage({ content: 'Summary: the user asked to $review the change', isCompactSummary: true })
     expect(isExplicitSkillRequest([summary], 'review')).toBe(false)
     expect(isExplicitSkillRequest([...prompt('fix this'), summary], 'review')).toBe(false)
   })
@@ -160,6 +164,6 @@ describe('selection source', () => {
     const earlier = [...prompt('fix this'), ...toolTurn(), await drained({ value: '$review it too' })]
     expect(isExplicitSkillRequest(earlier, 'review')).toBe(true)
     expect(isExplicitSkillRequest([...earlier, ...prompt('new request')], 'review')).toBe(false)
-    expect(isExplicitSkillRequest([...prompt('$review first'), ...toolTurn(), ...prompt([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] as never)], 'review')).toBe(false)
+    expect(isExplicitSkillRequest([...prompt('$review first'), ...toolTurn(), ...prompt([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }])], 'review')).toBe(false)
   })
 })

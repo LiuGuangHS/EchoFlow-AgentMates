@@ -8,21 +8,20 @@ import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Select } from '../../../CustomSelect/select.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../../../design-system/KeyboardShortcutHint.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
-import type { AgentWizardData } from '../types.js';
+import type { AgentStepProps } from '../types.js';
 type MemoryOption = {
   label: string;
   value: AgentMemoryScope | 'none';
 };
-export function MemoryStep() {
+export function MemoryStep(props: AgentStepProps): ReactNode {
   const $ = _c(13);
   const {
     goNext,
     goBack,
     updateWizardData,
     wizardData
-  } = useWizard();
+  } = props;
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = {
@@ -34,9 +33,8 @@ export function MemoryStep() {
   }
   useKeybinding("confirm:no", goBack, t0);
   const isUserScope = wizardData.location === "userSettings";
-  let t1;
-  if ($[1] !== isUserScope) {
-    t1 = isUserScope ? [{
+  const memoryOptions = React.useMemo<MemoryOption[]>(() => {
+    return isUserScope ? [{
       label: "User scope (~/.claude/agent-memory/) (Recommended)",
       value: "user"
     }, {
@@ -61,31 +59,29 @@ export function MemoryStep() {
       label: "Local scope (.claude/agent-memory-local/)",
       value: "local"
     }];
-    $[1] = isUserScope;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  const memoryOptions = t1;
+  }, [isUserScope]);
   let t2;
-  if ($[3] !== goNext || $[4] !== updateWizardData || $[5] !== wizardData.finalAgent || $[6] !== wizardData.systemPrompt) {
-    t2 = value => {
-      const memory = value === "none" ? undefined : value as AgentMemoryScope;
-      const agentType = wizardData.finalAgent?.agentType;
+  if ($[3] !== goNext || $[4] !== updateWizardData || $[5] !== wizardData.finalAgent) {
+    t2 = (value: MemoryOption['value']) => {
+      const memory = value === "none" ? undefined : value;
+      const { finalAgent } = wizardData;
+      if (!finalAgent) return;
+      const { rawSystemPrompt, agentType } = finalAgent;
       updateWizardData({
         selectedMemory: memory,
-        finalAgent: wizardData.finalAgent ? {
-          ...wizardData.finalAgent,
+        finalAgent: {
+          ...finalAgent,
           memory,
-          getSystemPrompt: isAutoMemoryEnabled() && memory && agentType ? () => wizardData.systemPrompt + "\n\n" + loadAgentMemoryPrompt(agentType, memory) : () => wizardData.systemPrompt
-        } : undefined
+          getSystemPrompt: isAutoMemoryEnabled() && memory
+            ? () => rawSystemPrompt + "\n\n" + loadAgentMemoryPrompt(agentType, memory)
+            : () => rawSystemPrompt
+        }
       });
       goNext();
     };
     $[3] = goNext;
     $[4] = updateWizardData;
     $[5] = wizardData.finalAgent;
-    $[6] = wizardData.systemPrompt;
     $[7] = t2;
   } else {
     t2 = $[7];

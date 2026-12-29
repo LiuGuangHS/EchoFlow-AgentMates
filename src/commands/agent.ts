@@ -1,5 +1,5 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.js'
-import type { Command } from '../commands.js'
+import type { CommandBase, PromptCommand } from '../commands.js'
 import { AGENT_TOOL_NAME } from '../tools/AgentTool/constants.js'
 import { MalformedCommandError } from '../utils/errors.js'
 
@@ -20,7 +20,7 @@ export function parseAgentCommandArgs(args: string): ParsedAgentCommandArgs | nu
   return { agentType, prompt }
 }
 
-const agentCommand: Command = {
+const agentCommand: CommandBase & PromptCommand = {
   type: 'prompt',
   name: 'agent',
   description: 'Run a prompt with a selected Agent',

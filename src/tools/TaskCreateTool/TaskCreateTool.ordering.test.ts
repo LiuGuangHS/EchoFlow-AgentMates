@@ -1,11 +1,13 @@
+import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import { expect, mock, test } from 'bun:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import type { ToolUseContext } from '../../Tool.js'
+import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import type { Message } from '../../types/message.js'
 
 const SUBJECTS = ['scaffold', 'data layer', '3d scene', 'glass ui', 'verify', 'polish']
 const childScenario = readLegacyProductEnv('TASK_CREATE_ORDER_SCENARIO')
@@ -13,12 +15,13 @@ const childScenario = readLegacyProductEnv('TASK_CREATE_ORDER_SCENARIO')
 // Models assign follow-up TaskUpdate calls by the order they issued TaskCreate,
 // so IDs from one parallel batch must follow tool_use order, not lock-race order.
 async function runScenario(root: string) {
-  ;(globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }).MACRO = { BUILD_TIME: '' }
+  Object.assign(globalThis, { MACRO: { BUILD_TIME: '' } })
   const bootstrap = await import('../../bootstrap/state.js')
   bootstrap.setCwdState(root)
   bootstrap.setOriginalCwd(root)
   bootstrap.setProjectRoot(root)
   process.chdir(root)
+  const { createToolUseContext } = await import('../../../tests/fixtures/toolUseContext.js')
   const { getDefaultAppState } = await import('../../state/AppStateStore.js')
   const { createAssistantMessage } = await import('../../utils/messages.js')
   const { getTaskPath } = await import('../../utils/tasks.js')
@@ -26,31 +29,21 @@ async function runScenario(root: string) {
   const { StreamingToolExecutor } = await import('../../services/tools/StreamingToolExecutor.js')
   const { TaskCreateTool } = await import('./TaskCreateTool.js')
 
-  const toolUses = SUBJECTS.map((subject, index) => ({
-    type: 'tool_use' as const,
+  const toolUses = SUBJECTS.map((subject, index): ToolUseBlock => ({
+    type: 'tool_use',
+    caller: { type: 'direct' },
     id: `create-${index}`,
     name: TaskCreateTool.name,
     input: { subject, description: `do ${subject}` },
   }))
   const assistant = createAssistantMessage({ content: toolUses })
-  const canUseTool = mock(async (_tool: unknown, input: Record<string, unknown>) => ({
-    behavior: 'allow' as const,
+  const canUseTool = mock<CanUseToolFn>(async (_tool, input) => ({
+    behavior: 'allow',
     updatedInput: input,
   }))
-  const createContext = () => {
-    let appState = getDefaultAppState()
-    return {
-      options: { tools: [TaskCreateTool], mcpClients: [], isNonInteractiveSession: true },
-      abortController: new AbortController(),
-      messages: [],
-      getAppState: () => appState,
-      setAppState: (update: (prev: typeof appState) => typeof appState) => { appState = update(appState) },
-      setInProgressToolUseIDs: () => {},
-    } as unknown as ToolUseContext
-  }
-  type Update = { message?: { type: string; message?: { content?: unknown } } }
-  const collect = (results: Map<string, string>, update: Update) => {
-    const content = update.message?.type === 'user' ? update.message.message?.content : undefined
+  const createContext = () => createToolUseContext(getDefaultAppState(), { tools: [TaskCreateTool] })
+  const collect = (results: Map<string, string>, message?: Message) => {
+    const content = message?.type === 'user' ? message.message.content : undefined
     if (!Array.isArray(content)) return
     for (const block of content) {
       if (block.type === 'tool_result') results.set(block.tool_use_id, String(block.content))
@@ -62,13 +55,13 @@ async function runScenario(root: string) {
   const executors = {
     runTools: async (results: Map<string, string>) => {
       for await (const update of runTools(toolUses, [assistant], canUseTool, createContext())) {
-        collect(results, update)
+        collect(results, update.message)
       }
     },
     streaming: async (results: Map<string, string>) => {
       const executor = new StreamingToolExecutor([TaskCreateTool], canUseTool, createContext())
       for (const toolUse of toolUses) executor.addTool(toolUse, assistant)
-      for await (const update of executor.getRemainingResults()) collect(results, update)
+      for await (const update of executor.getRemainingResults()) collect(results, update.message)
     },
   }
 
@@ -88,7 +81,8 @@ async function runScenario(root: string) {
 
 test('assigns parallel TaskCreate IDs in tool_use order', async () => {
   if (childScenario) {
-    await runScenario(process.env.HOME!)
+    if (!process.env.HOME) throw new Error('Missing scenario sandbox')
+    await runScenario(process.env.HOME)
     return
   }
   const root = await mkdtemp(join(tmpdir(), 'task-create-order-'))

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import type { ToolUseContext } from '../Tool.js'
+import { createFileStateCacheWithSizeLimit } from '../utils/fileStateCache.js'
+import { createAgentId } from '../utils/uuid.js'
 
 const originalEnv = { ...process.env }
 const sandbox = mkdtempSync(join(tmpdir(), 'lean-capabilities-'))
@@ -54,10 +56,11 @@ test('lean offers web and the desktop task lifecycle while respecting tool denie
   expect(offered).not.toContain('TodoWrite')
   expect(offered).not.toContain('TeamCreate')
   expect(offered).not.toContain('EnterPlanMode')
-  permissions.alwaysDenyRules = { cliArg: ['WebSearch', 'WebFetch', 'TaskCreate', 'Agent'] }
-  const denied = getTools(permissions).map(tool => tool.name)
-  for (const name of permissions.alwaysDenyRules.cliArg) expect(denied).not.toContain(name)
+  const cliArg = ['WebSearch', 'WebFetch', 'TaskCreate', 'Agent']
+  const denied = getTools({ ...permissions, alwaysDenyRules: { cliArg } }).map(tool => tool.name)
+  for (const name of cliArg) expect(denied).not.toContain(name)
   expect(denied).toContain('TaskList')
+  expect(getTools(permissions).map(tool => tool.name)).toEqual(offered)
 })
 
 test('lean retains the legacy checklist only when the task v2 gate is off', () => {
@@ -71,18 +74,29 @@ test('lean retains the legacy checklist only when the task v2 gate is off', () =
 test('lean uses the real persisted task lifecycle and isolates subagent task lists', async () => {
   setAgentProfile('lean')
   let state = getDefaultAppState()
-  const context = {
-    options: { mainLoopModel: 'deepseek-flash' },
+  const context: ToolUseContext = {
+    options: {
+      mainLoopModel: 'deepseek-flash', agentDefinitions: state.agentDefinitions,
+      commands: [], tools: [TaskCreateTool, TaskGetTool, TaskUpdateTool, TaskListTool],
+      mcpClients: [], mcpResources: {}, thinkingConfig: { type: 'disabled' },
+      isNonInteractiveSession: true, debug: false, verbose: false,
+    },
     abortController: new AbortController(),
+    readFileState: createFileStateCacheWithSizeLimit(),
+    messages: [],
     getAppState: () => state,
-    setAppState: (update: (previous: typeof state) => typeof state) => { state = update(state) },
-  } as unknown as ToolUseContext
+    setAppState: update => { state = update(state) },
+    setInProgressToolUseIDs: () => {},
+    setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
+  }
   const created = await TaskCreateTool.call({ subject: 'Verify the change', description: 'Run the fixture checks' }, context)
   const taskId = created.data.task.id
   expect((await TaskGetTool.call({ taskId }, context)).data.task).toMatchObject({ status: 'pending', subject: 'Verify the change' })
   await TaskUpdateTool.call({ taskId, status: 'in_progress' }, context)
   expect((await TaskListTool.call({}, context)).data.tasks).toEqual(expect.arrayContaining([expect.objectContaining({ id: taskId, status: 'in_progress' })]))
-  const childContext = { ...context, agentId: 'lean-child-fixture' } as ToolUseContext
+  const childContext = { ...context, agentId: createAgentId('lean-child-fixture') }
   await TaskCreateTool.call({ subject: 'Child investigation', description: 'Inspect a separate module' }, childContext)
   expect((await TaskListTool.call({}, context)).data.tasks.map(task => task.subject)).not.toContain('Child investigation')
   expect((await TaskListTool.call({}, childContext)).data.tasks.map(task => task.subject)).toEqual(['Child investigation'])

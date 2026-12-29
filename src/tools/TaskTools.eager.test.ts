@@ -3,9 +3,13 @@ import { AsyncResource } from 'node:async_hooks'
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ToolUseContext } from '../Tool.js'
+import { createToolUseContext, loadToolCaller } from '../../tests/fixtures/toolUseContext.js'
 import { getSessionCreatedTeams } from '../bootstrap/state.js'
+import { getDefaultAppState } from '../state/AppStateStore.js'
+import { formatAgentId } from '../utils/agentId.js'
+import { TEAM_LEAD_NAME } from '../utils/swarm/constants.js'
 import {
+  getTeamFilePath,
   mutateTeamFileAsync,
   removeTeammateFromTeamFile,
 } from '../utils/swarm/teamHelpers.js'
@@ -33,6 +37,14 @@ import { TeamDeleteTool } from './TeamDeleteTool/TeamDeleteTool.js'
 import { TeamCreateTool } from './TeamCreateTool/TeamCreateTool.js'
 import { isDeferredTool } from './ToolSearchTool/prompt.js'
 
+const callTool = await loadToolCaller()
+
+function createContext() {
+  return createToolUseContext(getDefaultAppState(), {
+    tools: [TeamCreateTool, TeamDeleteTool, TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool],
+  })
+}
+
 describe('Task tool discovery', () => {
   it('keeps the complete task lifecycle available without ToolSearch', () => {
     for (const tool of [
@@ -59,21 +71,9 @@ describe('Task tool execution ordering', () => {
     const previousTaskListId = process.env.CLAUDE_CODE_TASK_LIST_ID
     process.env.CLAUDE_CONFIG_DIR = configDir
     delete process.env.CLAUDE_CODE_TASK_LIST_ID
-    let appState: Record<string, unknown> = {
-      expandedView: undefined,
-      inbox: { messages: [] },
-    }
-    const context = {
-      options: { mainLoopModel: 'fixture-model' },
-      abortController: new AbortController(),
-      getAppState: () => appState,
-      setAppState: (update: (prev: Record<string, unknown>) => Record<string, unknown>) => {
-        appState = update(appState)
-      },
-    } as unknown as ToolUseContext
-
     try {
-      const createdTeam = await TeamCreateTool.call({
+      const context = createContext()
+      const createdTeam = await callTool(TeamCreateTool, {
         team_name: 'My Tool Team',
         description: 'Exercise the real lifecycle join',
       }, context)
@@ -106,7 +106,7 @@ describe('Task tool execution ordering', () => {
           isActive: false,
         }],
       }))
-      const deniedWhileIdle = await TeamDeleteTool.call({}, context)
+      const deniedWhileIdle = await callTool(TeamDeleteTool, {}, context)
       expect(deniedWhileIdle.data).toMatchObject({
         success: false,
         team_name: 'My Tool Team',
@@ -124,7 +124,7 @@ describe('Task tool execution ordering', () => {
       }, context)
       expect(task.data.taskListMutationRevision).toBe(1)
 
-      const deleted = await TeamDeleteTool.call({}, context)
+      const deleted = await callTool(TeamDeleteTool, {}, context)
       expect(deleted.data).toMatchObject({
         success: true,
         team_name: 'My Tool Team',
@@ -163,39 +163,24 @@ describe('Task tool execution ordering', () => {
     const previousTaskListId = process.env.CLAUDE_CODE_TASK_LIST_ID
     process.env.CLAUDE_CONFIG_DIR = configDir
     delete process.env.CLAUDE_CODE_TASK_LIST_ID
-    const states: Record<string, unknown>[] = [
-      { expandedView: undefined, inbox: { messages: [] } },
-      { expandedView: undefined, inbox: { messages: [] } },
-    ]
-    const contextFor = (index: number) => ({
-      options: { mainLoopModel: 'fixture-model' },
-      abortController: new AbortController(),
-      getAppState: () => states[index],
-      setAppState: (
-        update: (prev: Record<string, unknown>) => Record<string, unknown>,
-      ) => {
-        states[index] = update(states[index]!)
-      },
-    }) as unknown as ToolUseContext
     const createdNames: string[] = []
     const firstResource = new AsyncResource('concurrent-team-create-1')
     const secondResource = new AsyncResource('concurrent-team-create-2')
 
     try {
-      let pending!: Array<ReturnType<typeof TeamCreateTool.call>>
-      await withTaskListLifecycleLock('concurrent-team', async () => {
+      const pending = await withTaskListLifecycleLock('concurrent-team', async () => {
         // Both calls cross the old pre-lock existence check while the real
         // candidate lock is held. Once released, only a lock-inside recheck
         // can stop the second call from overwriting the first generation.
-        pending = [
-          firstResource.runInAsyncScope(() => TeamCreateTool.call({
+        return [
+          firstResource.runInAsyncScope(() => callTool(TeamCreateTool, {
             team_name: 'Concurrent Team',
             description: 'First independent leader',
-          }, contextFor(0))),
-          secondResource.runInAsyncScope(() => TeamCreateTool.call({
+          }, createContext())),
+          secondResource.runInAsyncScope(() => callTool(TeamCreateTool, {
             team_name: 'Concurrent Team',
             description: 'Second independent leader',
-          }, contextFor(1))),
+          }, createContext())),
         ]
       })
       const results = await Promise.all(pending)
@@ -236,20 +221,8 @@ describe('Task tool execution ordering', () => {
     const previousTaskListId = process.env.CLAUDE_CODE_TASK_LIST_ID
     process.env.CLAUDE_CONFIG_DIR = configDir
     process.env.CLAUDE_CODE_TASK_LIST_ID = 'standalone-explicit-list'
-    let appState: Record<string, unknown> = {
-      expandedView: undefined,
-      inbox: { messages: [] },
-    }
-    const context = {
-      options: { mainLoopModel: 'fixture-model' },
-      abortController: new AbortController(),
-      getAppState: () => appState,
-      setAppState: (update: (prev: Record<string, unknown>) => Record<string, unknown>) => {
-        appState = update(appState)
-      },
-    } as unknown as ToolUseContext
-
     try {
+      const context = createContext()
       const standalone = await createTaskWithCommit('standalone-explicit-list', {
         subject: 'Standalone task survives Team cleanup',
         description: 'The Team lifecycle must never delete this list',
@@ -257,7 +230,7 @@ describe('Task tool execution ordering', () => {
         blocks: [],
         blockedBy: [],
       })
-      const created = await TeamCreateTool.call({
+      const created = await callTool(TeamCreateTool, {
         team_name: 'Override Safe Team',
         description: 'Use the canonical Team DAG',
       }, context)
@@ -265,7 +238,7 @@ describe('Task tool execution ordering', () => {
         subject: 'Canonical Team task',
         description: 'Must appear in the TeamDelete terminal frame',
       }, context)
-      const deleted = await TeamDeleteTool.call({}, context)
+      const deleted = await callTool(TeamDeleteTool, {}, context)
 
       expect(deleted.data).toMatchObject({
         success: true,
@@ -442,19 +415,8 @@ describe('Task tool execution ordering', () => {
     const previousTaskListId = process.env.CLAUDE_CODE_TASK_LIST_ID
     process.env.CLAUDE_CONFIG_DIR = configDir
     process.env.CLAUDE_CODE_TASK_LIST_ID = taskListId
-    let appState: Record<string, unknown> = {
-      expandedView: undefined,
-      inbox: { messages: [] },
-    }
-    const context = {
-      abortController: new AbortController(),
-      getAppState: () => appState,
-      setAppState: (update: (prev: Record<string, unknown>) => Record<string, unknown>) => {
-        appState = update(appState)
-      },
-    } as unknown as ToolUseContext
-
     try {
+      const context = createContext()
       const created = await TaskCreateTool.call({
         subject: 'Persist causal identity',
         description: 'Archive repair must order the real task-list commits',
@@ -496,11 +458,16 @@ describe('Task tool execution ordering', () => {
         }),
       ]))
 
-      appState = {
-        ...appState,
-        teamContext: { teamName: taskListId },
-      }
-      const deleted = await TeamDeleteTool.call({}, context)
+      context.setAppState(state => ({
+        ...state,
+        teamContext: {
+          teamName: taskListId,
+          teamFilePath: getTeamFilePath(taskListId),
+          leadAgentId: formatAgentId(TEAM_LEAD_NAME, taskListId),
+          teammates: {},
+        },
+      }))
+      const deleted = await callTool(TeamDeleteTool, {}, context)
       expect(deleted.data.finalTasks).toHaveLength(2)
       expect(deleted.data).toMatchObject({
         success: true,
@@ -538,18 +505,11 @@ describe('Task dependencies', () => {
     const previousTaskListId = process.env.CLAUDE_CODE_TASK_LIST_ID
     process.env.CLAUDE_CONFIG_DIR = configDir
     process.env.CLAUDE_CODE_TASK_LIST_ID = taskListId
-    let appState: Record<string, unknown> = { expandedView: undefined, inbox: { messages: [] } }
-    const context = {
-      abortController: new AbortController(),
-      getAppState: () => appState,
-      setAppState: (update: (prev: Record<string, unknown>) => Record<string, unknown>) => {
-        appState = update(appState)
-      },
-    } as unknown as ToolUseContext
     const asTeammate = () => setDynamicTeamContext({ agentId: `analyst@${taskListId}`, agentName: 'analyst', teamName: taskListId, planModeRequired: false })
-    const statusOf = async (taskId: string) => (await TaskGetTool.call({ taskId }, context)).data.task?.status
 
     try {
+      const context = createContext()
+      const statusOf = async (taskId: string) => (await TaskGetTool.call({ taskId }, context)).data.task?.status
       const inventory = (await TaskCreateTool.call({ subject: 'Inventory', description: 'Map the release' }, context)).data.task.id
       const review = (await TaskCreateTool.call({ subject: 'Review', description: 'Needs the inventory' }, context)).data.task.id
       await TaskUpdateTool.call({ taskId: review, addBlockedBy: [inventory] }, context)

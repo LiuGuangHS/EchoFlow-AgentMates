@@ -328,7 +328,9 @@ function getLoadedMarkdownFile(
   return { filePath, baseDir, relativePath }
 }
 
-function isRepositoryAgentSource(source: AgentDefinition['source']): boolean {
+function isRepositoryAgentSource(
+  source: AgentDefinition['source'],
+): source is 'projectSettings' | 'localSettings' {
   return source === 'projectSettings' || source === 'localSettings'
 }
 

@@ -2,9 +2,12 @@ import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { getEmptyToolPermissionContext, type ToolUseContext } from '../Tool.js'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../state/AppState.js'
+import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { getAgentProfile, setAgentProfile, type AgentProfile } from './agentProfile.js'
-import { getAttachments, getAttachmentsForTesting } from './attachments.js'
+import { type Attachment, getAttachments, getAttachmentsForTesting } from './attachments.js'
+import { createAgentId } from './uuid.js'
 
 const envKeys = ['HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_DISABLE_ATTACHMENTS'] as const
 let savedEnv: (string | undefined)[]
@@ -32,7 +35,7 @@ afterEach(async () => {
 
 test('lean suppresses peripheral producers before they load or consume external state', async () => {
   setAgentProfile('lean')
-  const load = mock(async () => [{ type: 'fixture' }])
+  const load = mock(async (): Promise<Attachment[]> => [{ type: 'date_change', newDate: '2026-01-01' }])
   for (const label of [
     'plan_mode', 'plan_mode_exit', 'mcp_resources', 'mcp_instructions_delta', 'agent_mentions', 'agent_listing_delta',
     'deferred_tools_delta', 'dynamic_skill', 'skill_listing', 'skill_discovery',
@@ -43,17 +46,17 @@ test('lean suppresses peripheral producers before they load or consume external 
   }
   expect(load).not.toHaveBeenCalled()
   setAgentProfile('standard')
-  expect(await getAttachmentsForTesting.produce('skill_listing', load)).toEqual([{ type: 'fixture' }])
+  expect(await getAttachmentsForTesting.produce('skill_listing', load)).toEqual([{ type: 'date_change', newDate: '2026-01-01' }])
   expect(load).toHaveBeenCalledTimes(1)
 })
 
 test('lean keeps user input, memory, hooks, permission, subagent messages and background results', async () => {
   setAgentProfile('lean')
-  const load = mock(async () => [{ type: 'fixture' }])
+  const load = mock(async (): Promise<Attachment[]> => [{ type: 'date_change', newDate: '2026-01-01' }])
   const labels = ['at_mentioned_files', 'nested_memory', 'changed_files', 'async_hook_responses',
     'auto_mode', 'queued_commands', 'unified_tasks', 'critical_system_reminder', 'agent_pending_messages']
   for (const label of labels) {
-    expect(await getAttachmentsForTesting.produce(label, load)).toEqual([{ type: 'fixture' }])
+    expect(await getAttachmentsForTesting.produce(label, load)).toEqual([{ type: 'date_change', newDate: '2026-01-01' }])
   }
   expect(load).toHaveBeenCalledTimes(labels.length)
 })
@@ -62,18 +65,18 @@ test('actual attachment assembly omits agent mentions and leaves dynamic skill t
   const skillDir = join(root, 'skills')
   await mkdir(join(skillDir, 'fixture'), { recursive: true })
   await writeFile(join(skillDir, 'fixture', 'SKILL.md'), '# fixture skill')
+  const agent: AgentDefinition = {
+    agentType: 'fixture', whenToUse: 'Test mentions', source: 'built-in', baseDir: 'built-in',
+    getSystemPrompt: () => 'Respond to the fixture mention',
+  }
   const makeContext = () => ({
-    agentId: 'fixture-thread',
-    abortController: new AbortController(),
-    readFileState: new Map(),
+    ...createToolUseContext(getDefaultAppState(), {
+      agentDefinitions: { activeAgents: [agent], allAgents: [agent] },
+    }),
+    agentId: createAgentId(),
     dynamicSkillDirTriggers: new Set([skillDir]),
-    nestedMemoryAttachmentTriggers: new Set(),
-    getAppState: () => ({ toolPermissionContext: getEmptyToolPermissionContext(), tasks: {} }),
-    options: {
-      tools: [], mcpClients: [], mainLoopModel: 'fixture-model', commands: [],
-      agentDefinitions: { activeAgents: [{ agentType: 'fixture' }] },
-    },
-  }) as unknown as ToolUseContext
+    nestedMemoryAttachmentTriggers: new Set<string>(),
+  })
   setAgentProfile('standard')
   const standardContext = makeContext()
   const standard = await getAttachments('@agent-fixture', standardContext, null, [])

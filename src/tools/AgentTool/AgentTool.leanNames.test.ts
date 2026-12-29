@@ -5,13 +5,14 @@ import { join } from 'node:path'
 import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import * as prompts from '../../constants/prompts.js'
 import type { ToolUseContext } from '../../Tool.js'
-import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
 import * as tasks from '../../tasks/LocalAgentTask/LocalAgentTask.js'
-import { asAgentId, type SessionId } from '../../types/ids.js'
+import { asAgentId, asSessionId, toAgentId, type AgentId, type SessionId } from '../../types/ids.js'
 import { getAgentProfile, setAgentProfile } from '../../utils/agentProfile.js'
 import { AbortError } from '../../utils/errors.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import { createAssistantMessage, createUserInterruptionMessage, createUserMessage } from '../../utils/messages.js'
+import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import { flushSessionStorage, recordSidechainTranscript, resetProjectForTesting, writeAgentMetadata } from '../../utils/sessionStorage.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { SendMessageTool } from '../SendMessageTool/SendMessageTool.js'
@@ -20,7 +21,6 @@ import { EXPLORE_AGENT } from './built-in/exploreAgent.js'
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js'
 import * as agentRunner from './runAgent.js'
 
-const allow = (async () => ({ behavior: 'allow' })) as never
 const sourceMessage = createAssistantMessage({ content: 'Inspect the parser.' })
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
 const originalProfile = getAgentProfile()
@@ -48,18 +48,18 @@ function spawn(input: Partial<Parameters<typeof AgentTool.call>[0]> = {}) {
   return AgentTool.call({
     description: 'Inspect parser', prompt: 'Inspect the parser.',
     subagent_type: 'general-purpose', name: 'researcher', ...input,
-  }, context, allow, sourceMessage)
+  }, context, hasPermissionsToUseTool, sourceMessage)
 }
 
 function send(to: string) {
-  return SendMessageTool.call({ to, message: 'Also inspect tests.' }, context, allow, sourceMessage)
+  return SendMessageTool.call({ to, message: 'Also inspect tests.' }, context, hasPermissionsToUseTool, sourceMessage)
 }
 
 function holdNextRun() {
-  const started = deferred<string>()
+  const started = deferred<AgentId | undefined>()
   const terminal = deferred<void>()
   runner.mockImplementationOnce(async function* (params) {
-    started.resolve(params.override!.agentId!)
+    started.resolve(params.override?.agentId)
     await terminal.promise
     yield createAssistantMessage({ content: 'Inspection complete.' })
   })
@@ -71,32 +71,37 @@ beforeEach(() => {
   configDir = mkdtempSync(join(tmpdir(), 'agentmates-lean-names-'))
   process.env.CLAUDE_CONFIG_DIR = configDir
   process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
-  switchSession('62b92be7-2304-43f0-9dd5-7c78ad20a1ef' as SessionId, join(configDir, 'project'))
+  switchSession(asSessionId('62b92be7-2304-43f0-9dd5-7c78ad20a1ef'), join(configDir, 'project'))
   resetProjectForTesting()
   resetSettingsCache()
   setAgentProfile('lean')
   const agents = [GENERAL_PURPOSE_AGENT, EXPLORE_AGENT]
-  let state = {
+  let state: AppState = {
     ...getDefaultAppState(),
     agentDefinitions: { activeAgents: agents, allAgents: agents },
   }
   context = {
     options: {
       commands: [], mainLoopModel: 'sonnet', tools: [], mcpClients: [],
+      thinkingConfig: { type: 'disabled' }, debug: false, verbose: false,
       mcpResources: {}, isNonInteractiveSession: true, agentDefinitions: state.agentDefinitions,
     },
     abortController: new AbortController(),
     readFileState: createFileStateCacheWithSizeLimit(),
     getAppState: () => state,
     setAppState: update => { state = update(state) },
+    setInProgressToolUseIDs: () => {},
     setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
     messages: [createUserMessage({ content: 'Inspect the parser.' })],
     toolUseId: 'lean-name-fixture',
-  } as unknown as ToolUseContext
+  }
   spyOn(prompts, 'enhanceSystemPromptWithEnvDetails').mockResolvedValue(['Fixture system prompt'])
   spyOn(tasks, 'enqueueAgentNotification').mockImplementation(() => {})
   runner = spyOn(agentRunner, 'runAgent').mockImplementation(async function* (params) {
-    const agentId = params.override!.agentId!
+    const agentId = params.override?.agentId
+    if (!agentId) throw new Error('Missing agent ID for the sidechain transcript')
     const answer = createAssistantMessage({ content: 'Inspection complete.' })
     await recordSidechainTranscript([...params.promptMessages, answer], agentId)
     await writeAgentMetadata(agentId, { agentType: params.agentDefinition.agentType })
@@ -121,12 +126,14 @@ describe('lean Agent names and continuation addresses', () => {
   test.each(['general-purpose', 'Explore'])('continues a completed foreground %s by name using its transcript', async subagent_type => {
     const result = await spawn({ subagent_type })
     expect(result.data.status).toBe('completed')
-    expect(context.getAppState().agentNameRegistry.get('researcher')).toBe(result.data.agentId)
-    expect(context.getAppState().tasks[result.data.agentId]).toBeUndefined()
+    const agentId = toAgentId(result.data.agentId)
+    if (!agentId) throw new Error('Invalid agent ID in the foreground result')
+    expect(context.getAppState().agentNameRegistry.get('researcher')).toBe(agentId)
+    expect(context.getAppState().tasks[agentId]).toBeUndefined()
     expect((await send('researcher')).data.success).toBe(true)
     await tick()
     const resumed = runner.mock.calls[1]![0]
-    expect(resumed.override?.agentId).toBe(result.data.agentId)
+    expect(resumed.override?.agentId).toBe(agentId)
     expect(resumed.agentDefinition.agentType).toBe(subagent_type)
     expect(resumed.promptMessages).toHaveLength(3)
     expect(JSON.stringify(resumed.promptMessages)).toContain('Inspection complete.')
@@ -138,9 +145,11 @@ describe('lean Agent names and continuation addresses', () => {
     const mapped = AgentTool.mapToolResultToToolResultBlockParam(result.data, 'fixture-result')
     const continuationId = JSON.stringify(mapped).match(/agentId: (a[0-9a-f]+)/)?.[1]
     expect(continuationId).toBe(result.data.agentId)
-    expect((await send(continuationId!)).data.success).toBe(true)
+    const agentId = continuationId && toAgentId(continuationId)
+    if (!agentId) throw new Error('Invalid continuation address in the tool result')
+    expect((await send(agentId)).data.success).toBe(true)
     await tick()
-    expect(runner.mock.calls[1]![0].override?.agentId).toBe(result.data.agentId)
+    expect(runner.mock.calls[1]![0].override?.agentId).toBe(agentId)
   })
 
   test.each([false, true])('routes names while a worker is in the background (started there: %s)', async startedInBackground => {
@@ -148,6 +157,7 @@ describe('lean Agent names and continuation addresses', () => {
     const running = spawn({ run_in_background: startedInBackground })
     try {
       const agentId = await held.started
+      if (!agentId) throw new Error('Background worker did not receive an ID')
       if (!startedInBackground) {
         expect(tasks.backgroundAgentTask(agentId, context.getAppState, context.setAppState)).toBe(true)
       }

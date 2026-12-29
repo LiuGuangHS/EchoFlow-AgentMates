@@ -3,7 +3,7 @@ import { constants as fsConstants } from 'fs'
 import { mkdir, open } from 'fs/promises'
 import { dirname, isAbsolute, join, normalize, sep as pathSep } from 'path'
 import type { ToolUseContext } from '../Tool.js'
-import type { Command } from '../types/command.js'
+import type { CommandBase, PromptCommand } from '../types/command.js'
 import { logForDebugging } from '../utils/debug.js'
 import { getBundledSkillsRoot } from '../utils/permissions/filesystem.js'
 import type { HooksSettings } from '../utils/settings/types.js'
@@ -40,8 +40,12 @@ export type BundledSkillDefinition = {
   ) => Promise<ContentBlockParam[]>
 }
 
-// Internal registry for bundled skills
-const bundledSkills: Command[] = []
+type BundledSkill = CommandBase & PromptCommand & {
+  source: 'bundled'
+  allowedTools: string[]
+}
+
+const bundledSkills: BundledSkill[] = []
 
 /**
  * Register a bundled skill that will be available to the model.
@@ -72,7 +76,7 @@ export function registerBundledSkill(definition: BundledSkillDefinition): void {
     }
   }
 
-  const command: Command = {
+  const command: BundledSkill = {
     type: 'prompt',
     name: definition.name,
     description: definition.description,
@@ -103,7 +107,7 @@ export function registerBundledSkill(definition: BundledSkillDefinition): void {
  * Get all registered bundled skills.
  * Returns a copy to prevent external mutation.
  */
-export function getBundledSkills(): Command[] {
+export function getBundledSkills(): BundledSkill[] {
   return [...bundledSkills]
 }
 

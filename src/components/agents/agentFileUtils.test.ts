@@ -8,6 +8,7 @@ import type {
   CustomAgentDefinition,
 } from '../../tools/AgentTool/loadAgentsDir.js'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
+import type { HooksSettings } from '../../utils/settings/types.js'
 import {
   deleteAgentFromFile,
   formatAgentAsMarkdown,
@@ -23,6 +24,15 @@ import {
 } from './agentFileUtils.js'
 
 describe('agent markdown persistence', () => {
+  function bashHooks(): HooksSettings {
+    return {
+      PreToolUse: [{
+        matcher: 'Bash',
+        hooks: [{ type: 'command', command: 'echo fixture' }],
+      }],
+    }
+  }
+
   test('writes xhigh and advanced fields while omitting inherited model', () => {
     const markdown = formatAgentAsMarkdown(
       'reviewer',
@@ -36,9 +46,7 @@ describe('agent markdown persistence', () => {
       {
         skills: ['reviewing'],
         mcpServers: ['github'],
-        hooks: {
-          PreToolUse: [{ matcher: 'Bash' }],
-        },
+        hooks: bashHooks(),
       },
     )
     const { frontmatter } = parseFrontmatter(markdown)
@@ -53,9 +61,7 @@ describe('agent markdown persistence', () => {
       mcpServers: ['github'],
     })
     expect(frontmatter.model).toBeUndefined()
-    expect(frontmatter.hooks).toEqual({
-      PreToolUse: [{ matcher: 'Bash' }],
-    })
+    expect(frontmatter.hooks).toEqual(bashHooks())
   })
 
   test('edits owned fields without dropping advanced or unknown frontmatter', () => {
@@ -99,7 +105,8 @@ Keep this prompt exactly.
       customExtension: { nested: true },
     })
     expect(frontmatter.model).toBeUndefined()
-    expect(frontmatter.hooks).toEqual({
+    // Preserve the original matcher-only YAML even though new hooks require actions.
+    expect(frontmatter).toHaveProperty('hooks', {
       PreToolUse: [{ matcher: 'Bash' }],
     })
     expect(content).toBe('Keep this prompt exactly.\n')
@@ -146,7 +153,7 @@ Old prompt.\r
   })
 
   test('extracts all persistable advanced fields', () => {
-    const agent = {
+    const agent: CustomAgentDefinition = {
       agentType: 'advanced',
       whenToUse: 'Advanced agent',
       rawSystemPrompt: 'Prompt',
@@ -155,19 +162,19 @@ Old prompt.\r
       disallowedTools: ['Bash'],
       skills: ['reviewing'],
       mcpServers: ['github'],
-      hooks: { PreToolUse: [{ matcher: 'Bash' }] },
+      hooks: bashHooks(),
       permissionMode: 'plan',
       maxTurns: 12,
       background: true,
       initialPrompt: 'Start here',
       isolation: 'worktree',
-    } as CustomAgentDefinition
+    }
 
     expect(getPersistedAgentFrontmatter(agent)).toEqual({
       disallowedTools: ['Bash'],
       skills: ['reviewing'],
       mcpServers: ['github'],
-      hooks: { PreToolUse: [{ matcher: 'Bash' }] },
+      hooks: bashHooks(),
       permissionMode: 'plan',
       maxTurns: 12,
       background: true,
@@ -186,7 +193,7 @@ Old prompt.\r
   })
 
   test('uses persisted Markdown tools instead of runtime memory additions', () => {
-    const persistedTools = {
+    const persistedTools: CustomAgentDefinition = {
       agentType: 'memory-agent',
       whenToUse: 'Uses memory',
       rawSystemPrompt: 'Prompt',
@@ -194,18 +201,19 @@ Old prompt.\r
       tools: ['Read', 'Write', 'Edit'],
       getSystemPrompt: () => 'Prompt plus runtime memory instructions',
       source: 'projectSettings',
-    } as CustomAgentDefinition
-    const inheritedTools = {
+    }
+    const inheritedTools: CustomAgentDefinition = {
       ...persistedTools,
       rawTools: undefined,
-    } as CustomAgentDefinition
-    const legacyAgent = {
+    }
+    const legacyAgent: AgentDefinition = {
       agentType: 'legacy-agent',
       whenToUse: 'Legacy source',
       tools: ['Read'],
       getSystemPrompt: () => 'Prompt',
       source: 'built-in',
-    } as AgentDefinition
+      baseDir: 'built-in',
+    }
 
     expect(getPersistedAgentTools(persistedTools)).toEqual(['Read'])
     expect(getPersistedAgentTools(inheritedTools)).toBeUndefined()
