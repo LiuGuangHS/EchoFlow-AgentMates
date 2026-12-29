@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import * as adapterConfig from '../config.js'
 import { loadConfig, resolveAllowedProjectRoots } from '../config.js'
 import { isPaired, type ImPlatform } from '../pairing.js'
@@ -39,6 +40,122 @@ afterEach(() => {
   else delete process.env.CLAUDE_CONFIG_DIR
   for (const key of touchedEnv.splice(0)) delete process.env[key]
   fs.rmSync(tmpDir, { recursive: true, force: true })
+})
+
+describe('WhatsApp backup discovery', () => {
+  const account = '15550100001@s.whatsapp.net'
+  const backup = JSON.stringify({ me: { id: '15550100001:7@c.us' } })
+  function writeBackup(directory: string) {
+    fs.mkdirSync(directory, { recursive: true })
+    fs.writeFileSync(path.join(directory, 'creds.json.bak'), backup)
+  }
+
+  it('discovers the selected account for desktop and standalone without restoring files or loading Baileys', async () => {
+    const root = path.join(tmpDir, 'selected')
+    const auth = path.join(root, 'whatsapp-auth', 'default')
+    writeBackup(auth)
+    fs.writeFileSync(path.join(root, 'adapters.json'), JSON.stringify({ whatsapp: { accountJid: account } }))
+    const discover = adapterConfig.getConfiguredAdapterPlatforms
+    expect(discover({ configDir: root, env: {} })).toEqual(['whatsapp'])
+    expect(discover({ env: { CLAUDE_CONFIG_DIR: root } })).toEqual(['whatsapp'])
+    const script = String.raw`
+      Bun.plugin({
+        name: 'lightweight-adapter-config',
+        setup(builder) {
+          builder.onResolve({ filter: /^@whiskeysockets\/baileys/ }, () => { throw Error('Baileys loaded during discovery') })
+        },
+      })
+      const { getConfiguredAdapterPlatforms } = await import('./config.ts')
+      if (!getConfiguredAdapterPlatforms().includes('whatsapp')) throw Error('WhatsApp missing')
+      const { StandaloneIm } = await import('../../src/server/services/standaloneIm.ts')
+      const { EventEmitter } = await import('node:events')
+      const started = []
+      const host = new StandaloneIm('ws://fixture', undefined, platform => {
+        started.push(platform)
+        const worker = new EventEmitter()
+        worker.postMessage = () => queueMicrotask(() => worker.emit('exit'))
+        return worker
+      })
+      try {
+        await host.request('start', new AbortController().signal)
+        if (started.join() !== 'whatsapp') throw Error('Standalone missed WhatsApp')
+      } finally {
+        await host.close()
+      }
+    `
+    const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', '--eval', script], {
+      cwd: path.resolve(import.meta.dir, '..'),
+      env: createSandboxedTestEnvironment(tmpDir, { CLAUDE_CONFIG_DIR: root }),
+      stderr: 'pipe', stdout: 'ignore', timeout: 5000,
+    })
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(code, stderr).toBe(0)
+    expect(fs.readdirSync(auth)).toEqual(['creds.json.bak'])
+    expect(fs.readFileSync(path.join(auth, 'creds.json.bak'), 'utf8')).toBe(backup)
+  })
+
+  it('requires a matching account for the selected directory and respects explicit overrides', () => {
+    const auth = path.join(tmpDir, 'whatsapp-auth', 'custom')
+    const other = path.join(tmpDir, 'whatsapp-auth', 'other')
+    writeBackup(auth)
+    writeBackup(other)
+    const discover = (env: Record<string, string> = {}) =>
+      adapterConfig.getConfiguredAdapterPlatforms({ configDir: tmpDir, env })
+    writeConfig({ whatsapp: { authDir: auth, accountJid: account } })
+    expect(discover()).toEqual(['whatsapp'])
+    expect(discover({ WHATSAPP_AUTH_DIR: auth })).toEqual(['whatsapp'])
+    expect(discover({ WHATSAPP_AUTH_DIR: other })).toEqual([])
+    expect(discover({ WHATSAPP_AUTH_DIR: other, WHATSAPP_ACCOUNT_JID: account })).toEqual(['whatsapp'])
+    for (const accountJid of ['invalid', '   ', '15550100001@g.us', '15550100002@s.whatsapp.net']) {
+      expect(discover({ WHATSAPP_ACCOUNT_JID: accountJid })).toEqual([])
+    }
+    writeConfig({ whatsapp: { authDir: auth } })
+    expect(discover()).toEqual([])
+    expect(discover({ WHATSAPP_ACCOUNT_JID: account })).toEqual(['whatsapp'])
+    fs.writeFileSync(path.join(auth, 'creds.json.bak'), '{')
+    expect(discover({ WHATSAPP_ACCOUNT_JID: account })).toEqual([])
+  })
+
+  it('preserves the original account check on a primary when only the directory is overridden', () => {
+    const directory = path.join(tmpDir, 'alternate')
+    fs.mkdirSync(directory)
+    fs.writeFileSync(path.join(directory, 'creds.json'), '{}')
+    writeConfig({ whatsapp: { accountJid: account } })
+    setEnv('WHATSAPP_AUTH_DIR', directory)
+    const config = loadConfig()
+    expect(config.whatsapp.accountJid).toBe(account)
+    expect(config.whatsapp.authDir).toBe(directory)
+  })
+
+  it('rejects a non-file primary, aliased backup and a directory outside the selected root', () => {
+    const root = path.join(tmpDir, 'root')
+    const auth = path.join(root, 'whatsapp-auth', 'default')
+    const external = path.join(tmpDir, 'outside')
+    writeBackup(auth)
+    writeBackup(external)
+    const discover = (directory: string) => adapterConfig.getConfiguredAdapterPlatforms({
+      configDir: root, env: { WHATSAPP_ACCOUNT_JID: account, WHATSAPP_AUTH_DIR: directory },
+    })
+    expect(discover(auth)).toEqual(['whatsapp'])
+    expect(discover(external)).toEqual([])
+    const primary = path.join(auth, 'creds.json')
+    const copy = path.join(auth, 'creds.json.bak')
+    fs.mkdirSync(primary)
+    expect(discover(auth)).toEqual([])
+    fs.rmdirSync(primary)
+    fs.linkSync(copy, path.join(root, 'alias'))
+    expect(discover(auth)).toEqual([])
+    fs.unlinkSync(copy)
+    fs.mkdirSync(copy)
+    expect(discover(auth)).toEqual([])
+    if (process.platform !== 'win32') {
+      fs.rmdirSync(copy)
+      fs.symlinkSync(path.join(external, 'creds.json.bak'), copy)
+      expect(discover(auth)).toEqual([])
+      fs.symlinkSync(external, path.join(root, 'linked'))
+      expect(discover(path.join(root, 'linked'))).toEqual([])
+    }
+  })
 })
 
 describe('loadConfig for WeCom / QQ / Slack', () => {

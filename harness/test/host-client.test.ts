@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, assert, describe, expect, test } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { connectDshHost } from '../src/hostClient.js'
 import { startDshHost } from '../src/hostProcess.js'
 
@@ -101,15 +102,19 @@ describe('the official dsh Host seam', () => {
     clients.push(client)
 
     const created = await client.remote.session.create({ cwd: join(root, 'workspace') })
-    expect(created).toMatchObject({ ok: true })
+    assert.isTrue(created.ok)
+    const { sessionId } = created.value
     const abort = new AbortController()
-    const stream = client.remote.session.follow({ address: { kind: 'session', sessionId: created.value.sessionId } }, abort.signal)
+    const stream = client.remote.session.follow({ address: { kind: 'session', sessionId } }, abort.signal)
     try {
       const first = await Promise.race([
         stream[Symbol.asyncIterator]().next(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('no follow frame within 10s')), 10_000)),
+        delay(10_000, undefined, { signal: abort.signal }).then(() => {
+          throw new Error('no follow frame within 10s')
+        }),
       ])
-      expect(first.value).toMatchObject({ type: 'snapshot' })
+      assert.isFalse(first.done)
+      expect(first.value).toMatchObject({ type: 'snapshot', header: { id: sessionId } })
     } finally {
       abort.abort()
     }

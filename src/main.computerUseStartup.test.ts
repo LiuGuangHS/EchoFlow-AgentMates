@@ -40,14 +40,16 @@ function startupBranch() {
 
 const executeStartup = startupBranch()
 
-async function fixture(options: {
+type StartupOptions = {
   platform?: NodeJS.Platform
   profileMcp?: boolean
   cliEnabled?: boolean
   globallyEnabled?: boolean
   savedEnabled?: boolean
   configFailure?: boolean
-} = {}) {
+}
+
+async function fixture(options: StartupOptions = {}) {
   const platform = options.platform ?? 'linux'
   const calls: string[] = []
   const messages: string[] = []
@@ -91,12 +93,12 @@ test('main startup registers native Computer Use on Linux and merges its tool al
   expect(result.calls.at(-1)).toBe('setup')
 })
 
-test.each([
+test.each<StartupOptions>([
   { profileMcp: false },
   { cliEnabled: false },
   { globallyEnabled: false },
   { savedEnabled: false },
-  { platform: 'freebsd' as const },
+  { platform: 'freebsd' },
   { configFailure: true },
 ])('main startup keeps native desktop registration behind its gates: %j', async options => {
   const result = await fixture(options)

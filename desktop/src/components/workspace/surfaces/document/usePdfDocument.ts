@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { PdfError, type PdfDocumentHandle, type PdfEngine } from './pdfEngine'
 import type { PageSize } from './pdfLayout'
+
+// Bound both the number of requests in flight and how far ahead a slow page can queue work.
+const PAGE_SIZE_BATCH = 8
 
 /** A document that is open, with every page's natural size (so the column can be laid out at once). */
 export type OpenPdf = {
@@ -43,32 +46,47 @@ export function usePdfDocument(engine: PdfEngine, blob: Blob): PdfDocumentState 
   const [current, setCurrent] = useState<OpenPdf | null>(null)
   const [error, setError] = useState<PdfError | null>(null)
   const [attempt, setAttempt] = useState(0)
+  const awaitingCommit = useRef<PdfDocumentHandle | null>(null)
 
   useEffect(() => {
-    let superseded = false
+    const controller = new AbortController()
+    const { signal } = controller
+    let measuring: PdfDocumentHandle | null = null
     setError(null)
 
     void (async () => {
-      let opened: PdfDocumentHandle | null = null
       try {
         // Our own copy: pdf.js transfers the buffer it is given to its worker, and
         // the Blob is still needed for the next tab switch.
-        const document = await engine.open(new Uint8Array(await blob.arrayBuffer()))
-        opened = document
-        if (superseded) return close(document)
-        if (document.numPages < 1) throw new PdfError('invalid', 'The PDF has no pages')
+        const bytes = await blob.arrayBuffer()
+        if (signal.aborted) return
+        const document = await engine.open(new Uint8Array(bytes), signal)
+        if (signal.aborted) return close(document)
+        measuring = document
+        const { numPages } = document
+        if (numPages < 1) throw new PdfError('invalid', 'The PDF has no pages')
 
-        const sizes = await Promise.all(Array.from({ length: document.numPages }, (_, index) => document.pageSize(index + 1)))
-        if (superseded) return close(document)
+        const sizes: PageSize[] = []
+        for (let start = 0; start < numPages; start += PAGE_SIZE_BATCH) {
+          const length = Math.min(PAGE_SIZE_BATCH, numPages - start)
+          const batch = await Promise.all(Array.from({ length }, (_, index) => document.pageSize(start + index + 1)))
+          if (signal.aborted) return
+          sizes.push(...batch)
+        }
+        measuring = null
+        awaitingCommit.current = document
         setCurrent({ doc: document, sizes })
       } catch (reason) {
-        close(opened)
-        if (!superseded) setError(toPdfError(reason))
+        if (signal.aborted) return
+        close(measuring)
+        measuring = null
+        setError(toPdfError(reason))
       }
     })()
 
     return () => {
-      superseded = true
+      controller.abort()
+      close(measuring)
     }
   }, [engine, blob, attempt])
 
@@ -76,8 +94,12 @@ export function usePdfDocument(engine: PdfEngine, blob: Blob): PdfDocumentState 
   // After the commit that swaps it out, so pages still drawing from it are cancelled first.
   useEffect(() => {
     if (!current) return
+    awaitingCommit.current = null
     return () => close(current.doc)
   }, [current])
+
+  // A viewer can unmount after setCurrent but before the effect above takes ownership.
+  useEffect(() => () => close(awaitingCommit.current), [])
 
   const retry = useCallback(() => setAttempt((count) => count + 1), [])
 

@@ -145,7 +145,8 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
       valid =
         (string(v.text) || string(v.toolInput)) &&
         (v.text === undefined || string(v.text)) &&
-        (v.toolInput === undefined || string(v.toolInput))
+        (v.toolInput === undefined || string(v.toolInput)) &&
+        (v.toolUseId === undefined || requestId(v.toolUseId))
       break
     case 'tool_use_complete':
       valid = string(v.toolName) && string(v.toolUseId)
@@ -156,6 +157,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
     case 'permission_request':
       valid =
         requestId(v.requestId) &&
+        (v.requestInstanceId === undefined || requestId(v.requestInstanceId)) &&
         string(v.toolName) &&
         (v.submitting === undefined || typeof v.submitting === 'boolean') &&
         (v.autoAnswerDeadline === undefined ||
@@ -168,6 +170,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
       break
     case 'permission_resolved':
       valid = requestId(v.requestId) && permissionType(v.permissionType) &&
+        (v.requestInstanceId === undefined || requestId(v.requestInstanceId)) &&
         (v.allowed === undefined || typeof v.allowed === 'boolean')
       break
     case 'permission_requests_snapshot':
@@ -210,6 +213,7 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
       valid = string(v.message) && string(v.code) &&
         (v.guideId === undefined || requestId(v.guideId)) &&
         (v.requestId === undefined || (requestId(v.requestId) && permissionType(v.permissionType))) &&
+        (v.requestInstanceId === undefined || requestId(v.requestInstanceId)) &&
         (v.approvalOutcome === undefined ||
           (v.requestId !== undefined && (v.approvalOutcome === 'rejected' || v.approvalOutcome === 'uncertain')))
       break
@@ -335,6 +339,10 @@ function questionResult(tool: ChatItem | undefined, value: unknown) {
   }
 }
 
+function sameTool(item: ChatItem, toolUseId: string, parentToolUseId?: string) {
+  return item.type === 'tool' && item.toolUseId === toolUseId && item.parentToolUseId === parentToolUseId
+}
+
 /** Normalizes real transcript blocks; never synthesizes an assistant answer. */
 export function normalizeHistory(
   entries: readonly HistoryEntry[],
@@ -343,6 +351,7 @@ export function normalizeHistory(
 ): ChatItem[] {
   const items: ChatItem[] = []
   const seen = new Set<string>()
+  let lastStop: ChatItem | undefined
   for (const entry of entries) {
     if (seen.has(entry.id)) continue
     seen.add(entry.id)
@@ -477,6 +486,13 @@ export function normalizeHistory(
       }
       const block = record(content)
       if (!block) return
+      if (entry.type === 'system' && block.subtype === 'generation_stopped') {
+        // A stop is a turn boundary. It carries no result for any individual tool.
+        if (lastStop && items.at(-1) === lastStop && lastStop.parentToolUseId === entry.parentToolUseId) return
+        lastStop = { ...base, type: 'system', text: '已停止' }
+        items.push(lastStop)
+        return
+      }
       const type = block.type ?? entry.type
       if (type === 'text' && string(block.text))
         pushText(block.text)
@@ -497,13 +513,14 @@ export function normalizeHistory(
           pending: false,
         })
       else if (type === 'tool_result' && string(block.tool_use_id)) {
-        const previous = items.findIndex(
-          (item) => item.type === 'tool' && item.toolUseId === block.tool_use_id
-        )
+        const toolUseId = block.tool_use_id
+        const previous = items.findLastIndex(item => sameTool(item, toolUseId, entry.parentToolUseId))
         const structured = entry.toolUseResult !== undefined && blocks.length === 1 ? entry.toolUseResult : block.content
+        const interrupted = record(structured)?.interrupted
         const result = {
           result: block.content,
           text: resultText(block.content),
+          commandInterrupted: typeof interrupted === 'boolean' ? interrupted : undefined,
           ...(block.is_error !== true && questionResult(items[previous], structured)),
           ...resultImages(block.content),
           isError: block.is_error === true,
@@ -697,14 +714,47 @@ function updateItem(
     ),
   }
 }
-function clearActive(state: ChatState): ChatState {
+function clearText(state: ChatState): ChatState {
   return {
     ...state,
     activeTextId: undefined,
     activeThinkingId: undefined,
-    activeToolId: undefined,
   }
 }
+
+const NO_ACTIVE_TOOLS = { activeToolId: undefined, parallelToolIds: undefined }
+
+function clearActive(state: ChatState): ChatState {
+  return { ...clearText(state), ...NO_ACTIVE_TOOLS }
+}
+
+function streamingTool(item: ChatItem): boolean {
+  return item.type === 'tool' && item.pending === true && item.partialInput !== undefined
+}
+
+function openToolIds(state: ChatState): string[] {
+  // Reconnect keeps unfinished previews but clears activeToolId. A new
+  // transport must see a fresh start before it can write to those rows.
+  if (!state.activeToolId || !state.turnActive) return []
+  return [...(state.parallelToolIds ?? []), state.activeToolId]
+}
+
+function toolInputTarget(state: ChatState, toolUseId?: string): ChatItem | undefined {
+  const active = openToolIds(state)
+  if (toolUseId === undefined && active.length !== 1) return
+  // Deltas carry no parent ID. A child and its leader can share a tool ID.
+  const matches = state.items.filter(item =>
+    streamingTool(item) && (toolUseId === undefined || item.toolUseId === toolUseId) && active.includes(item.id))
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+function finishToolInput(state: ChatState, existing: ChatItem, patch: Partial<ChatItem>): ChatState {
+  const next = updateItem(state, existing.id, { ...patch, partialInput: undefined })
+  const active = openToolIds(state).filter(id => id !== existing.id)
+  const activeToolId = active.pop()
+  return { ...next, activeToolId, parallelToolIds: active }
+}
+
 function upsertRequest<T extends { requestId: string }>(requests: T[], request: T): T[] {
   const next = requests.slice()
   const index = next.findIndex(item => item.requestId === request.requestId)
@@ -748,6 +798,11 @@ export function appendPendingUserMessage(
 
 /** 子 Agent 的实时轨迹另存一份（state.subagents），供运行中底单使用。 */
 export function chatReducer(state: ChatState, event: ServerEvent): ChatState {
+  if (event.type === 'system_notification' && event.subtype.startsWith('task_')) {
+    const data = record(event.data)
+    const source = data?.session_id ?? data?.sessionId
+    if (string(source) && source.trim() && source.trim() !== state.sessionId) return state
+  }
   const next = reduceChat(state, event)
   const subagents = reduceSubagents(next.subagents, event)
   return subagents === next.subagents ? next : { ...next, subagents }
@@ -762,7 +817,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             stopTurnId: event.stopTurnId === undefined ? undefined
               : requestId(event.stopTurnId) ? event.stopTurnId : null,
             teamStopApproval: event.teamStopApproval === true && (event.stopTurnId === null || requestId(event.stopTurnId)),
-            workflowRuns: state.workflowRuns?.map(run => ({ ...run, beforeSync: true })),
+            workflowRuns: state.workflowRuns?.map(run => ({ ...run, beforeSync: true, activeTaskIds: undefined })),
           }
         : state
     case 'browser_activity':
@@ -798,13 +853,27 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return { ...state, turnActive: true, status: 'tool_executing' }
     }
     case 'session_state': {
+      const runs = state.workflowRuns ?? []
+      // A repeated snapshot may predate a terminal. Shared ids stay active
+      // until the last owner has settled.
+      const snapshot = event.activeBackgroundTaskIds
+      const active = snapshot?.filter(id =>
+        runs.some(run => run.taskId === id && run.status === 'running') ||
+        !runs.some(run => run.taskId === id || run.previousTasks?.includes(id)))
+      if (snapshot && active) {
+        for (const run of runs) {
+          if (run.status === 'running' && !active.includes(run.taskId) && state.backgroundTaskIds.includes(run.taskId) &&
+              run.previousTasks?.some(id => snapshot.includes(id) && !active.includes(id))) active.push(run.taskId)
+        }
+      }
       const next = {
         ...state,
         turnActive: event.turnState === 'running',
+        ...(event.turnState !== 'running' && NO_ACTIVE_TOOLS),
         stopTurnId: state.stopTurnId === undefined ? undefined
           : event.turnState === 'running' && requestId(event.stopTurnId) ? event.stopTurnId : null,
-        backgroundTaskIds:
-          event.activeBackgroundTaskIds ?? state.backgroundTaskIds,
+        backgroundTaskIds: active ?? state.backgroundTaskIds,
+        workflowRuns: active ? state.workflowRuns?.map(run => ({ ...run, activeTaskIds: active })) : state.workflowRuns,
       }
       return { ...next, status: permissionStatus(next) }
     }
@@ -840,7 +909,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       }
     }
     case 'content_start': {
-      const next = clearActive(state)
+      const next = clearText(state)
       const source = requestId(event.messageUuid) ? { sourceMessageId: event.messageUuid } : {}
       if (event.blockType === 'text') {
         const result = append(
@@ -856,11 +925,11 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         return { ...result, activeTextId: result.items.at(-1)?.id }
       }
       if (!event.toolUseId) return state
-      const existing = next.items.find(
-        (item) => item.type === 'tool' && item.toolUseId === event.toolUseId
-      )
+      const toolUseId = event.toolUseId
+      const existing = next.items.findLast(item => sameTool(item, toolUseId, event.parentToolUseId))
+      if (existing && !streamingTool(existing)) return state
       const result = existing
-        ? source.sourceMessageId ? updateItem(next, existing.id, source) : next
+        ? updateItem(next, existing.id, { ...source, toolName: event.toolName, partialInput: '' })
         : append(next, {
             type: 'tool',
             ...source,
@@ -871,9 +940,11 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             partialInput: '',
             pending: true,
           })
+      const activeToolId = existing?.id ?? result.items.at(-1)?.id
       return {
         ...result,
-        activeToolId: existing?.id ?? result.items.at(-1)?.id,
+        activeToolId,
+        parallelToolIds: openToolIds(state).filter(id => id !== activeToolId),
         status: 'tool_executing',
         turnActive: true,
       }
@@ -883,7 +954,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       if (event.text) {
         let active = next.items.find((item) => item.id === next.activeTextId)
         if (!active) {
-          next = append(clearActive(next), {
+          next = append(clearText(next), {
             type: 'assistant',
             text: '',
             model: next.runtimeModelId ?? next.runtime?.modelId,
@@ -898,8 +969,8 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           turnActive: true,
         }
       }
-      if (event.toolInput && next.activeToolId) {
-        const item = next.items.find((item) => item.id === next.activeToolId)
+      if (event.toolInput) {
+        const item = toolInputTarget(next, event.toolUseId)
         if (item)
           next = updateItem(next, item.id, {
             partialInput: (item.partialInput ?? '') + event.toolInput,
@@ -923,7 +994,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           status: 'thinking',
           turnActive: true,
         }
-      const next = append(clearActive(state), {
+      const next = append(clearText(state), {
         type: 'thinking',
         text: event.text,
       })
@@ -935,9 +1006,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       }
     }
     case 'tool_use_complete': {
-      const existing = state.items.find(
-        (item) => item.type === 'tool' && item.toolUseId === event.toolUseId
-      )
+      const existing = state.items.findLast(item => sameTool(item, event.toolUseId, event.parentToolUseId))
       const item = {
         type: 'tool' as const,
         text: existing?.text ?? '',
@@ -945,28 +1014,26 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         toolUseId: event.toolUseId,
         parentToolUseId: event.parentToolUseId,
         input: event.input,
-        partialInput: undefined,
         pending: existing?.pending ?? true,
       }
       return existing
-        ? updateItem(state, existing.id, item)
-        : append(clearActive(state), item)
+        ? finishToolInput(state, existing, item)
+        : append(clearText(state), item)
     }
     case 'tool_result': {
-      const existing = state.items.find(
-        (item) => item.type === 'tool' && item.toolUseId === event.toolUseId
-      )
+      const existing = state.items.findLast(item => sameTool(item, event.toolUseId, event.parentToolUseId))
       const patch = {
         result: event.content,
         text: resultText(event.content),
+        commandInterrupted: undefined,
         ...(!event.isError && questionResult(existing, event.content)),
         ...resultImages(event.content),
         isError: event.isError,
         pending: false,
       }
       return existing
-        ? updateItem(state, existing.id, patch)
-        : append(clearActive(state), {
+        ? finishToolInput(state, existing, patch)
+        : append(clearText(state), {
             type: 'tool',
             toolUseId: event.toolUseId,
             parentToolUseId: event.parentToolUseId,
@@ -975,9 +1042,12 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
     }
     case 'permission_request': {
       // A later card refresh is not a rejection of the outstanding decision.
-      const waiting = state.permissions.some(item => item.requestId === event.requestId && item.submitting)
+      const waiting = state.permissions.some(item => item.requestId === event.requestId &&
+        item.requestInstanceId === event.requestInstanceId && item.submitting)
       return {
         ...state,
+        error: state.error?.permissionType === 'tool' && state.error.requestId === event.requestId &&
+          state.error.requestInstanceId !== event.requestInstanceId ? undefined : state.error,
         permissions: upsertRequest(state.permissions, waiting ? { ...event, submitting: true } : event),
         status: 'permission_pending',
         turnActive: true,
@@ -1016,6 +1086,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           ? state.runtimeApprovals
           : state.runtimeApprovals?.filter(p => event.toolRequestIds!.includes(p.requestId)),
         turnActive: event.turnActive,
+        ...(!event.turnActive && NO_ACTIVE_TOOLS),
         permissions: event.toolRequestIds === undefined
           ? state.permissions
           : state.permissions.filter((p) => event.toolRequestIds!.includes(p.requestId)),
@@ -1184,6 +1255,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             code: event.code,
             retryable: event.retryable,
             requestId: event.requestId,
+            requestInstanceId: event.requestInstanceId,
             permissionType: event.permissionType,
             approvalOutcome: event.approvalOutcome,
           },
@@ -1213,6 +1285,8 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       let next = state
       const runs = state.workflowRuns ?? []
       const workflowRuns = workflowEvent(runs, event.subtype, data)
+      if (workflowRuns === runs && taskId && (data?.workflow_run_id || data?.workflowRunId ||
+          runs.some(run => run.taskId === taskId || run.previousTasks?.includes(taskId)))) return state
       if (workflowRuns !== runs) {
         next = { ...state, workflowRuns }
         const previous = workflowRuns[0].previousTasks
@@ -1224,6 +1298,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         // of the foreground turn. A stop bookend need not contain message text.
         const running =
           event.subtype === 'task_started' ||
+          (event.subtype === 'task_progress' && workflowRuns !== runs && !workflowRuns[0].activeTaskIds) ||
           (event.subtype === 'task_notification' && data?.status === 'running')
         const terminal =
           event.subtype === 'task_notification' &&

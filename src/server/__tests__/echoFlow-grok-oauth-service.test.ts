@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -86,10 +87,10 @@ describe('EchoFlowGrokOAuthService', () => {
   test.each(['sign-out', 'new login'])('discards an exchange superseded by %s', async action => {
     const started = Promise.withResolvers<void>()
     const finish = Promise.withResolvers<Response>()
-    globalThis.fetch = (async () => {
+    globalThis.fetch = offlineFetch(async () => {
       started.resolve()
       return finish.promise
-    }) as typeof fetch
+    })
     const session = await service.startSession()
     const exchange = service.completeSession('fixture-code', session.state)
     await started.promise
@@ -105,7 +106,7 @@ describe('EchoFlowGrokOAuthService', () => {
 
   test('superseding a login during its temporary write keeps the previously committed grant', async () => {
     await service.saveTokens({ accessToken: 'previous', refreshToken: 'refresh', expiresAt: null, email: null })
-    globalThis.fetch = (async () => Response.json({ access_token: 'superseded', refresh_token: 'refresh', expires_in: 3600 })) as typeof fetch
+    globalThis.fetch = offlineFetch(async () => Response.json({ access_token: 'superseded', refresh_token: 'refresh', expires_in: 3600 }))
     const session = await service.startSession()
     const staged = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()

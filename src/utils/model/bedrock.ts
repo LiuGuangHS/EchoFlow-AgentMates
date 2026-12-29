@@ -1,3 +1,4 @@
+import type { BedrockRuntimeClientConfig } from '@aws-sdk/client-bedrock-runtime'
 import memoize from 'lodash-es/memoize.js'
 import { refreshAndGetAwsCredentials } from '../auth.js'
 import { getAWSRegion, isEnvTruthy } from '../envUtils.js'
@@ -7,36 +8,31 @@ import { getAWSClientProxyConfig } from '../proxy.js'
 export const getBedrockInferenceProfiles = memoize(async function (): Promise<
   string[]
 > {
-  const [client, { ListInferenceProfilesCommand }] = await Promise.all([
-    createBedrockClient(),
-    import('@aws-sdk/client-bedrock'),
-  ])
-  const allProfiles = []
+  const { client, sdk } = await createBedrockClient()
+  const profiles: string[] = []
   let nextToken: string | undefined
 
   try {
     do {
-      const command = new ListInferenceProfilesCommand({
+      const command = new sdk.ListInferenceProfilesCommand({
         ...(nextToken && { nextToken }),
         typeEquals: 'SYSTEM_DEFINED',
       })
       const response = await client.send(command)
 
-      if (response.inferenceProfileSummaries) {
-        allProfiles.push(...response.inferenceProfileSummaries)
+      for (const { inferenceProfileId } of response.inferenceProfileSummaries ?? []) {
+        if (inferenceProfileId?.includes('anthropic')) profiles.push(inferenceProfileId)
       }
 
       nextToken = response.nextToken
     } while (nextToken)
 
-    // Filter for Anthropic models (SYSTEM_DEFINED filtering handled in query)
-    return allProfiles
-      .filter(profile => profile.inferenceProfileId?.includes('anthropic'))
-      .map(profile => profile.inferenceProfileId)
-      .filter(Boolean) as string[]
+    return profiles
   } catch (error) {
-    logError(error as Error)
+    logError(error)
     throw error
+  } finally {
+    client.destroy()
   }
 })
 
@@ -47,65 +43,32 @@ export function findFirstMatch(
   return profiles.find(p => p.includes(substring)) ?? null
 }
 
-async function createBedrockClient() {
-  const { BedrockClient } = await import('@aws-sdk/client-bedrock')
+async function getBedrockClientConfig() {
   // Match the Anthropic Bedrock SDK's region behavior exactly:
   // - Reads AWS_REGION or AWS_DEFAULT_REGION env vars (not AWS config files)
   // - Falls back to 'us-east-1' if neither is set
   // This ensures we query profiles from the same region the client will use
   const region = getAWSRegion()
-
   const skipAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)
+  const endpoint = process.env.ANTHROPIC_BEDROCK_BASE_URL
+  const proxyConfig = await getAWSClientProxyConfig()
+  const credentials =
+    skipAuth || process.env.AWS_BEARER_TOKEN_BEDROCK
+      ? null
+      : await refreshAndGetAwsCredentials()
 
-  const clientConfig: ConstructorParameters<typeof BedrockClient>[0] = {
+  return {
     region,
-    ...(process.env.ANTHROPIC_BEDROCK_BASE_URL && {
-      endpoint: process.env.ANTHROPIC_BEDROCK_BASE_URL,
+    ...(endpoint && { endpoint }),
+    ...proxyConfig,
+    // Keep the proxy's default provider unless the credential export succeeded.
+    ...(credentials && {
+      credentials: {
+        accessKeyId: credentials.accessKeyId,
+        secretAccessKey: credentials.secretAccessKey,
+        sessionToken: credentials.sessionToken,
+      },
     }),
-    ...(await getAWSClientProxyConfig()),
-    ...(skipAuth && {
-      requestHandler: new (
-        await import('@smithy/node-http-handler')
-      ).NodeHttpHandler(),
-      httpAuthSchemes: [
-        {
-          schemeId: 'smithy.api#noAuth',
-          identityProvider: () => async () => ({}),
-          signer: new (await import('@smithy/core')).NoAuthSigner(),
-        },
-      ],
-      httpAuthSchemeProvider: () => [{ schemeId: 'smithy.api#noAuth' }],
-    }),
-  }
-
-  if (!skipAuth && !process.env.AWS_BEARER_TOKEN_BEDROCK) {
-    // Only refresh credentials if not using API key authentication
-    const cachedCredentials = await refreshAndGetAwsCredentials()
-    if (cachedCredentials) {
-      clientConfig.credentials = {
-        accessKeyId: cachedCredentials.accessKeyId,
-        secretAccessKey: cachedCredentials.secretAccessKey,
-        sessionToken: cachedCredentials.sessionToken,
-      }
-    }
-  }
-
-  return new BedrockClient(clientConfig)
-}
-
-export async function createBedrockRuntimeClient() {
-  const { BedrockRuntimeClient } = await import(
-    '@aws-sdk/client-bedrock-runtime'
-  )
-  const region = getAWSRegion()
-  const skipAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)
-
-  const clientConfig: ConstructorParameters<typeof BedrockRuntimeClient>[0] = {
-    region,
-    ...(process.env.ANTHROPIC_BEDROCK_BASE_URL && {
-      endpoint: process.env.ANTHROPIC_BEDROCK_BASE_URL,
-    }),
-    ...(await getAWSClientProxyConfig()),
     ...(skipAuth && {
       // BedrockRuntimeClient defaults to HTTP/2 without fallback
       // proxy servers may not support this, so we explicitly force HTTP/1.1
@@ -121,65 +84,49 @@ export async function createBedrockRuntimeClient() {
       ],
       httpAuthSchemeProvider: () => [{ schemeId: 'smithy.api#noAuth' }],
     }),
-  }
+  } satisfies BedrockRuntimeClientConfig
+}
 
-  if (!skipAuth && !process.env.AWS_BEARER_TOKEN_BEDROCK) {
-    // Only refresh credentials if not using API key authentication
-    const cachedCredentials = await refreshAndGetAwsCredentials()
-    if (cachedCredentials) {
-      clientConfig.credentials = {
-        accessKeyId: cachedCredentials.accessKeyId,
-        secretAccessKey: cachedCredentials.secretAccessKey,
-        sessionToken: cachedCredentials.sessionToken,
-      }
-    }
-  }
+async function createBedrockClient() {
+  const sdk = await import('@aws-sdk/client-bedrock')
+  const client = new sdk.BedrockClient(await getBedrockClientConfig())
+  return { client, sdk }
+}
 
-  return new BedrockRuntimeClient(clientConfig)
+export async function createBedrockRuntimeClient() {
+  const { BedrockRuntimeClient } = await import(
+    '@aws-sdk/client-bedrock-runtime'
+  )
+  return new BedrockRuntimeClient(await getBedrockClientConfig())
 }
 
 export const getInferenceProfileBackingModel = memoize(async function (
   profileId: string,
 ): Promise<string | null> {
   try {
-    const [client, { GetInferenceProfileCommand }] = await Promise.all([
-      createBedrockClient(),
-      import('@aws-sdk/client-bedrock'),
-    ])
-    const command = new GetInferenceProfileCommand({
-      inferenceProfileIdentifier: profileId,
-    })
-    const response = await client.send(command)
-
-    if (!response.models || response.models.length === 0) {
-      return null
+    const { client, sdk } = await createBedrockClient()
+    try {
+      const command = new sdk.GetInferenceProfileCommand({
+        inferenceProfileIdentifier: profileId,
+      })
+      const response = await client.send(command)
+      // Use the first backing model for cost calculation.
+      const modelArn = response.models?.[0]?.modelArn
+      if (!modelArn) return null
+      return modelArn.substring(modelArn.lastIndexOf('/') + 1)
+    } finally {
+      client.destroy()
     }
-
-    // Use the first model as the primary backing model for cost calculation
-    // In practice, application inference profiles typically load balance between
-    // similar models with the same cost structure
-    const primaryModel = response.models[0]
-    if (!primaryModel?.modelArn) {
-      return null
-    }
-
-    // Extract model name from ARN
-    // ARN format: arn:aws:bedrock:region:account:foundation-model/model-name
-    const lastSlashIndex = primaryModel.modelArn.lastIndexOf('/')
-    return lastSlashIndex >= 0
-      ? primaryModel.modelArn.substring(lastSlashIndex + 1)
-      : primaryModel.modelArn
   } catch (error) {
-    logError(error as Error)
+    logError(error)
     return null
   }
 })
 
-/**
- * Check if a model ID is a foundation model (e.g., "anthropic.claude-sonnet-4-5-20250929-v1:0")
- */
+/** CountTokens accepts a foundation model ID or its full Bedrock ARN. */
 export function isFoundationModel(modelId: string): boolean {
-  return modelId.startsWith('anthropic.')
+  return modelId.startsWith('anthropic.') ||
+    /^arn:aws(?:-[a-z0-9-]+)?:bedrock:[a-z0-9-]+::foundation-model\/[^/\s]+$/.test(modelId)
 }
 
 /**
@@ -255,8 +202,8 @@ export function applyBedrockRegionPrefix(
     return modelId.replace(`${existingPrefix}.`, `${prefix}.`)
   }
 
-  // Check if it's a foundation model (anthropic.*) and add the prefix
-  if (isFoundationModel(modelId)) {
+  // Only bare foundation IDs can take a cross-region prefix.
+  if (!modelId.startsWith('arn:') && isFoundationModel(modelId)) {
     return `${prefix}.${modelId}`
   }
 

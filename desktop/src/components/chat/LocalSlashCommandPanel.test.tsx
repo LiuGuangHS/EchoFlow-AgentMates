@@ -188,7 +188,7 @@ describe('LocalSlashCommandPanel', () => {
     expect(screen.queryByText('Memory files')).not.toBeInTheDocument()
   })
 
-  it.each([true, false])('shows phone context without a link to unavailable memory settings (local=%s)', async local => {
+  it.each([true, false])('links phone context to memory only on a device with memory access (local=%s)', async local => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     if (local) workspace.projectRoot = '/app/project'
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
@@ -200,7 +200,13 @@ describe('LocalSlashCommandPanel', () => {
     render(<LocalSlashCommandPanel command="context" sessionId="session-1" onClose={vi.fn()} />)
 
     expect(await screen.findByText(local ? 'No memory files are loaded in this session.' : 'MEMORY.md')).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'Open Memory' })).toBeNull()
+    const openMemory = screen.queryByRole('button', { name: 'Open Memory' })
+    if (local) {
+      fireEvent.click(openMemory!)
+      expect(useUIStore.getState().pendingSettingsTab).toBe('memory')
+    } else {
+      expect(openMemory).toBeNull()
+    }
   })
 
   it('shows loaded memory files and opens the selected project memory in settings', async () => {

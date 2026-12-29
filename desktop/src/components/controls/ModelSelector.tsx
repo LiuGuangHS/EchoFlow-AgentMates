@@ -1,5 +1,13 @@
 import { supportsClaudeFast, supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
 import { mappedProviderModels, type ModelSlot } from '../../../../src/shared/providerModelSlots'
+import {
+  applyAccountCatalog,
+  catalogEfforts,
+  isAccountCatalog,
+  isLegacyKeyedProvider,
+  suppressesModelEffort,
+  type PairedProviderAccess,
+} from '../../../../src/shared/pairedProviderCatalog'
 import { formatTokenCount } from '@/lib/formatTokenCount'
 import { useDismissable } from '@/hooks/useDismissable'
 import { forwardRef, useCallback, useEffect, type KeyboardEvent, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
@@ -23,7 +31,13 @@ import { useChatStore } from '../../stores/chatStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
 import { providersApi } from '@/api/providers'
-import { canUsePhoneDraftProvider, hasPhoneProviderKey, needsSiHubLogin } from '@/lib/providerModels'
+import {
+  canUsePhoneDraftProvider,
+  hasPhoneProviderKey,
+  needsSiHubLogin,
+  pairedProviderAccess,
+  usesPairedProviderApi,
+} from '@/lib/providerModels'
 import { formatTokenLimit, isMagpieProvider, magpieProviderDisplayName } from '../../stores/magpieStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -39,6 +53,7 @@ import {
   normalizeRuntimeSelection,
   reconcileRuntimeSelection,
   resolveDefaultRuntimeSelection,
+  resolveCatalogEffort,
 } from '../../lib/runtimeSelection'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useHahaOAuthStore } from '../../stores/hahaOAuthStore'
@@ -60,12 +75,7 @@ import { SearchField } from '@/components/ui/SearchField'
 import { ReasoningEffortPopover } from './ReasoningEffortPopover'
 import { useUIStore } from '../../stores/uiStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
-import {
-  isOpenAIReasoningModel,
-  isModelReasoningEffort,
-  normalizeModelReasoningEffort,
-  resolveModelReasoningProfile,
-} from '../../../../src/shared/modelReasoning'
+import { resolveModelReasoningProfile } from '../../../../src/shared/modelReasoning'
 
 type SelectorModel = ModelInfo & { unavailableReason?: string }
 
@@ -74,6 +84,7 @@ export type ModelProviderChoice = {
   providerName: string
   isDefault: boolean
   models: SelectorModel[]
+  availability?: 'loading' | 'missing' | 'error'
 }
 
 type Props = {
@@ -116,6 +127,34 @@ type Props = {
 export type ModelSelectorHandle = {
   open: () => void
 }
+
+// The draft and the live composer both group their actions to the right of
+// the attachment button. Let the individual controls participate in the
+// same flex line, so the model name can yield space before controls wrap.
+// The effort track keeps its intrinsic width, including a Fast mode label.
+const COMPOSER_TOOLBAR_STYLES = `
+  .glass-panel--composer :has(> div:not([hidden]) > .composer-model).justify-between {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.25rem;
+  }
+  .glass-panel--composer :has(> div:not([hidden]) > .composer-model).justify-between > :first-child {
+    flex: 1 1 10rem;
+    max-width: max-content;
+    margin-inline-end: auto;
+  }
+  .glass-panel--composer :has(> div:not([hidden]) > .composer-model).justify-between > :last-child {
+    display: contents;
+  }
+  .glass-panel--composer .composer-model {
+    flex: 1 1 min-content;
+    max-width: max-content;
+  }
+  .glass-panel--composer .composer-model > div {
+    display: grid;
+    grid-template-columns: minmax(2.5rem, auto) max-content;
+  }
+`
 
 const PROVIDER_RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
 function officialChoices(
@@ -191,22 +230,12 @@ function buildProviderModels(
   labels: Record<ModelSlot, string>,
   freeBadge?: string,
   nonChatReason?: string,
+  paired = false,
 ): SelectorModel[] {
   const { byId } = mappedProviderModels(provider, slot => labels[slot])
-
-  if (provider.credentialSource?.kind === 'echoflowsihub-app-oauth') {
-    for (const { id } of provider.credentialSource.models) {
-      if (!byId.has(id)) byId.set(id, { id, labels: [] })
-    }
-  }
-  // A free provider maps all four slots to one model, so its other free rows
-  // reach the picker through the authoritative catalog captured at configuration
-  // time. Older records may have a narrower chatFreeModels compatibility field.
-  if (provider.credentialSource?.kind === 'echoflow-main-free') {
-    for (const id of provider.credentialSource.freeModels) {
-      if (!byId.has(id)) byId.set(id, { id, labels: [] })
-    }
-  }
+  // Desktop keeps the mapped rows to explain stale mappings. A paired list
+  // offers only the models the account currently supplies.
+  applyAccountCatalog(provider, byId, !paired)
   const free = provider.credentialSource?.kind === 'echoflow-main-free' ? provider.credentialSource : undefined
   return [...byId.values()].map(entry => {
     const row = buildProviderModelRow(provider, entry.id, entry.id, entry.labels.join(' · '), free ? freeBadge : undefined)
@@ -277,6 +306,7 @@ function buildProviderChoices(
   labels: Record<ModelSlot, string>,
   officialAccess: ReadonlyMap<string, boolean | undefined>,
   magpieCatalogs: ReadonlyMap<SavedProvider, MagpieModel[]>,
+  pairedSources: ReadonlyMap<SavedProvider, PairedProviderAccess<ModelInfo>> | undefined,
   describeMagpieModel: (model: MagpieModel) => string = (model) => model.displayName,
   freeBadge = '',
   nonChatReason = '',
@@ -317,15 +347,31 @@ function buildProviderChoices(
   }
 
   for (const provider of providers) {
-    const magpieCatalog = magpieCatalogs.get(provider)
-    choices.push({
+    const source = pairedSources?.get(provider)
+    const choice = {
       providerId: provider.id,
       providerName: magpieProviderDisplayName(provider),
       isDefault: activeId === provider.id,
-      models: magpieCatalog?.length
-        ? buildMagpieProviderModels(provider, labels, magpieCatalog, describeMagpieModel)
-        : buildProviderModels(provider, labels, freeBadge, nonChatReason),
-    })
+    }
+    if (pairedSources && !isLegacyKeyedProvider(provider) && source?.auth !== 'ready') {
+      choices.push({ ...choice, models: [], availability: source?.auth ?? 'loading' })
+      continue
+    }
+    if (source?.models) {
+      const models = source.models.map(model => ({
+        ...model,
+        description: model.description ?? '',
+        context: model.context ?? '',
+        ...(provider.presetId === 'echoflowai' ? { badge: freeBadge } : {}),
+      }))
+      choices.push({ ...choice, models })
+      continue
+    }
+    const magpieCatalog = magpieCatalogs.get(provider)
+    const models = magpieCatalog?.length
+      ? buildMagpieProviderModels(provider, labels, magpieCatalog, describeMagpieModel)
+      : buildProviderModels(provider, labels, freeBadge, nonChatReason, !!pairedSources)
+    choices.push({ ...choice, models })
   }
 
   return choices
@@ -360,7 +406,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const isMobileBrowser = useMobileViewport() && !isDesktopRuntime()
   const workspace = getPhoneWorkspace()
   const isLocalPhone = !!workspace?.projectRoot
-  const isPairedPhone = !!workspace && !isLocalPhone
   const savedProvidersOnly = isLocalPhone || onlySaved
   const {
     currentModel: storeModel,
@@ -377,6 +422,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     isLoading: providersLoading,
     fetchProviders,
   } = useProviderStore()
+  const isPairedPhone = usesPairedProviderApi(savedProviders)
   // The phone receives redacted keys. Settings still needs the unfiltered saved rows.
   const providers = useMemo(() => isLocalPhone
     ? savedProviders.filter(hasPhoneProviderKey)
@@ -393,9 +439,20 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const runtimeSelection = useSessionRuntimeStore((state) =>
     runtimeKey ? state.selections[runtimeKey] : undefined,
   )
-  const [open, setOpen] = useState(false)
-  const [pendingOpen, setPendingOpen] = useState<{ runtimeKey?: string; lockedProviderId?: string | null }>()
-  const [effortOpen, setEffortOpen] = useState(false)
+  // A side chat has its own runtime key while its parent owns the active tab.
+  const tabId = useTabStore(state => state.activeTabId)
+  const [panel, setPanel] = useState<{
+    kind: 'pending' | 'models' | 'effort'
+    tabId: string | null
+    runtimeKey?: string
+    lockedProviderId?: string | null
+  }>()
+  const currentPanel = panel && !disabled && panel.tabId === tabId &&
+    panel.runtimeKey === runtimeKey && panel.lockedProviderId === lockedProviderId
+    ? panel.kind : undefined
+  const open = currentPanel === 'models'
+  const pendingOpen = currentPanel === 'pending'
+  const effortOpen = currentPanel === 'effort'
   const [searchQuery, setSearchQuery] = useState('')
   const [providerRetryTick, setProviderRetryTick] = useState(0)
   const [providerRetryScheduled, setProviderRetryScheduled] = useState(false)
@@ -411,13 +468,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const providerRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestedOfficialAccessRef = useRef(false)
 
-  const EFFORT_OPTIONS: { value: ReasoningEffortLevel; label: string }[] = [
-    { value: 'low', label: t('settings.general.effort.low') },
-    { value: 'medium', label: t('settings.general.effort.medium') },
-    { value: 'high', label: t('settings.general.effort.high') },
-    { value: 'xhigh', label: t('settings.general.effort.xhigh') },
-    { value: 'max', label: t('settings.general.effort.max') },
-  ]
   const effortLabels: Record<ReasoningEffortLevel, string> = {
     low: t('settings.general.effort.low'),
     medium: t('settings.general.effort.medium'),
@@ -431,6 +481,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     !isControlled &&
     (runtimeKey !== undefined || onRuntimeSelectionChange !== undefined)
   const canEditRuntimeEffort = runtimeKey !== undefined || effortEditable
+  const desktopComposer = appearance === 'toolbar' && canEditRuntimeEffort && !isMobileBrowser && !workspace && !fluid
 
   const clearProviderRetryTimer = useCallback(() => {
     if (providerRetryTimerRef.current !== null) {
@@ -476,7 +527,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       providerRetryAttemptRef.current += 1
       setProviderLoadError(true)
       if (delayMs === undefined) {
-        setPendingOpen(undefined)
+        setPanel(current => current?.kind === 'pending' ? undefined : current)
         return
       }
 
@@ -534,7 +585,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const listboxId = useId()
   const [activeKey, setActiveKey] = useState<string | null>(null)
 
-  const closePanel = () => setOpen(false)
+  const closePanel = () => setPanel(undefined)
   const { position: dropdownPosition, closePicker: closeAndRestoreFocus } = usePickerPopover({
     open,
     sheet: isMobileBrowser,
@@ -554,11 +605,11 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   // A pending open has no panel for the popover to measure or restore focus from.
   useDismissable({
-    open: !!pendingOpen && !open,
+    open: pendingOpen,
     refs: [ref],
     stopEscapePropagation: true,
     onDismiss: reason => {
-      setPendingOpen(undefined)
+      closePanel()
       if (reason === 'escape') modelButtonRef.current?.focus({ preventScroll: true })
     },
   })
@@ -581,6 +632,31 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     [t],
   )
 
+  const selectableProviders = useMemo(() => savedProvidersOnly
+    ? providers.filter(provider => (provider.runtimeKind ?? 'anthropic_compatible') === 'anthropic_compatible')
+    : providers, [providers, savedProvidersOnly])
+  const [pairedSources, setPairedSources] = useState(() => new Map<SavedProvider, PairedProviderAccess<ModelInfo>>())
+  const explicitSelection = controlledRuntimeSelection ?? runtimeSelection
+  const selectedId = explicitSelection ? explicitSelection.providerId : activeId
+  const selectedSaved = selectableProviders.find(provider => provider.id === selectedId)
+  // Resolve the current effort control even before the first open. Opening
+  // again rechecks every visible source, including its account binding.
+  const checkSelected = !open && canEditRuntimeEffort && selectedSaved && !pairedSources.has(selectedSaved)
+    ? selectedSaved : undefined
+  useEffect(() => {
+    if (!isPairedPhone || !isRuntimeScoped || runtimeChoices !== undefined || (!open && !checkSelected)) return
+    let current = true
+    setPairedSources(previous => previous.size ? new Map() : previous)
+    for (const provider of checkSelected ? [checkSelected] : selectableProviders) {
+      if (isLegacyKeyedProvider(provider) || (lockedProviderId !== undefined && provider.id !== lockedProviderId)) continue
+      void pairedProviderAccess(provider).catch(() => ({ auth: 'error' as const })).then(access => {
+        if (current) setPairedSources(previous => new Map(previous).set(provider, access))
+      })
+    }
+    return () => { current = false }
+  }, [isPairedPhone, isRuntimeScoped, runtimeChoices, open, checkSelected, selectableProviders, lockedProviderId])
+
+  const canReadDesktopAccounts = !workspace && !isPairedPhone
   // Keep rows tied to the exact saved record. An edit can change the gateway
   // or credential without changing its ID while a request is still in flight.
   const [magpieCatalogs, setMagpieCatalogs] = useState(() => new Map<SavedProvider, MagpieModel[]>())
@@ -588,7 +664,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     setMagpieCatalogs(previous => previous.size ? new Map([...previous].filter(([record]) => providers.includes(record))) : previous)
   }, [providers])
   useEffect(() => {
-    if (!open || !isRuntimeScoped || runtimeChoices !== undefined) return
+    if (!canReadDesktopAccounts || !open || !isRuntimeScoped || runtimeChoices !== undefined) return
     let active = true
     for (const provider of providers) {
       if (!isMagpieProvider(provider) || (lockedProviderId !== undefined && provider.id !== lockedProviderId)) continue
@@ -599,7 +675,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       })
     }
     return () => { active = false }
-  }, [open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
+  }, [canReadDesktopAccounts, open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
   const describeMagpieModel = useCallback((model: MagpieModel) => [
     model.displayName,
     model.contextWindow !== undefined
@@ -609,10 +685,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   ].filter(Boolean).join(' · '), [t])
 
   const siHubProviders = useMemo(() => {
-    if (!open || !isRuntimeScoped || runtimeChoices !== undefined) return []
+    if (!canReadDesktopAccounts || !open || !isRuntimeScoped || runtimeChoices !== undefined) return []
     return providers.filter(provider => provider.credentialSource?.kind === 'echoflowsihub-app-oauth' &&
       (lockedProviderId === undefined || provider.id === lockedProviderId))
-  }, [open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
+  }, [canReadDesktopAccounts, open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
   const [siHubCheck, setSiHubCheck] = useState<{ providers: SavedProvider[]; account: EchoFlowSiHubStatus | null }>()
   useEffect(() => {
     if (!siHubProviders.length) return
@@ -636,9 +712,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const providerChoices = useMemo(
     () => [...(leadingChoices ?? []), ...(runtimeChoices ?? buildProviderChoices(
-      savedProvidersOnly
-        ? providers.filter((provider) => (provider.runtimeKind ?? 'anthropic_compatible') === 'anthropic_compatible')
-        : providers,
+      selectableProviders,
       activeId,
       availableModels,
       t('settings.providers.officialName'),
@@ -649,19 +723,21 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       roleLabels,
       officialAccess,
       magpieCatalogs,
+      isPairedPhone ? pairedSources : undefined,
       describeMagpieModel,
       t('settings.echoflowAPIOfficialLogin.freeTier'),
       t('model.notForChat'),
     ))],
     [
+      isPairedPhone,
+      pairedSources,
       magpieCatalogs,
       describeMagpieModel,
       leadingChoices,
-      savedProvidersOnly,
       runtimeChoices,
       activeId,
       availableModels,
-      providers,
+      selectableProviders,
       deepSeekAccountModels,
       roleLabels,
       t,
@@ -694,7 +770,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     : storeModel
 
   const requestedRuntimeSelection = isRuntimeScoped
-    ? controlledRuntimeSelection ?? runtimeSelection ?? resolveDefaultRuntimeSelection(
+    ? explicitSelection ?? resolveDefaultRuntimeSelection(
       activeId,
       activeProviderName,
       providers,
@@ -707,7 +783,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const unavailableDraft = workspace && runtimeKey === DRAFT_RUNTIME_SELECTION_KEY &&
     requestedRuntimeSelection && hasLoadedProviders &&
     !canUsePhoneDraftProvider(requestedRuntimeSelection.providerId, savedProviders, isLocalPhone)
-  const resolvedRuntimeSelection = runtimeChoices !== undefined || isLeadingSelection
+  const selectedAccount = isPairedPhone && runtimeChoices === undefined && selectedSaved && isAccountCatalog(selectedSaved)
+  const resolvedRuntimeSelection = runtimeChoices !== undefined || isLeadingSelection || selectedAccount
     ? requestedRuntimeSelection
     : requestedRuntimeSelection && !unavailableDraft
     ? reconcileRuntimeSelection(requestedRuntimeSelection, {
@@ -753,12 +830,15 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
     : null
 
-  const suppressedEffortProviders = useMemo(() => new Set(providers
-    .filter(provider => provider.disableExperimentalBetas && (provider.apiFormat ?? 'anthropic') === 'anthropic')
-    .map(provider => provider.id)), [providers])
+  const providersById = useMemo(() => new Map(providers.map(provider => [provider.id, provider])), [providers])
   const effortSuppressed = (providerId: string | null | undefined, modelId: string) =>
-    !!providerId && suppressedEffortProviders.has(providerId) && !isOpenAIReasoningModel(modelId)
-  const runtimeEffortSuppressedByProvider = effortSuppressed(activeRuntimeSelection?.providerId, selectedRuntimeModel?.id ?? '')
+    !!providerId && suppressesModelEffort(providersById.get(providerId), modelId)
+  const selectedOfficialId = activeRuntimeSelection?.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID
+  const unavailableSelection = selectedProviderChoice?.availability ||
+    (isPairedPhone && runtimeChoices === undefined && officialAccess.get(selectedOfficialId) === false) ||
+    (selectedAccount && !selectedProviderChoice?.models.some(model => model.id === selectedRuntimeModel?.id))
+  const runtimeEffortSuppressedByProvider = unavailableSelection ||
+    effortSuppressed(activeRuntimeSelection?.providerId, selectedRuntimeModel?.id ?? '')
 
   // 冷启动时先确认官方服务商可用性，避免在状态未就绪时闪现配置入口。
   const shouldFetchAccessForColdStart = Boolean(
@@ -813,14 +893,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const buttonProviderLabel = isRuntimeScoped
     ? selectedProviderChoice?.providerName ?? null
     : null
-  const supportedRuntimeEfforts = selectedRuntimeModel?.supportedReasoningEfforts
+  const runtimeEffortOptions = catalogEfforts(selectedRuntimeModel?.supportedReasoningEfforts)
   const requestedRuntimeEffort = activeRuntimeSelection?.effortLevel ?? effortLevel
   const selectedRuntimeEffort = selectedRuntimeModel && !runtimeEffortSuppressedByProvider
-    ? supportedRuntimeEfforts?.length === 0
-      ? undefined
-      : supportedRuntimeEfforts === undefined || supportedRuntimeEfforts.includes(requestedRuntimeEffort)
-        ? requestedRuntimeEffort
-        : selectedRuntimeModel.defaultReasoningEffort ?? supportedRuntimeEfforts[0]
+    ? resolveCatalogEffort(runtimeEffortOptions, selectedRuntimeModel.defaultReasoningEffort, requestedRuntimeEffort)
     : undefined
   // A controlled runtime without an effort launches on the model's own
   // default, which the global composer default must not pose as.
@@ -832,9 +908,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const runtimeEffortLabel = ultracode ? 'Ultracode' : selectedRuntimeEffort
     ? runtimeEffortUnset ? t('model.effortUnset') : effortLabels[selectedRuntimeEffort]
     : undefined
-  const runtimeEffortOptions = supportedRuntimeEfforts === undefined
-    ? EFFORT_OPTIONS.filter((option) => option.value !== 'xhigh')
-    : EFFORT_OPTIONS.filter((option) => supportedRuntimeEfforts.includes(option.value))
   const showEffortPill = canEditRuntimeEffort && !!selectedRuntimeEffort && runtimeEffortOptions.length > 0
   const showOpenAIFastMode = activeRuntimeSelection?.providerId === OPENAI_OFFICIAL_PROVIDER_ID && lockedProviderId === undefined
 
@@ -843,45 +916,45 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     : showOpenAIFastMode && activeRuntimeSelection?.openAIFastMode === true
 
   const navigateToProviderSettings = useCallback(() => {
-    setOpen(false)
+    setPanel(undefined)
     useUIStore.getState().setPendingSettingsTab('providers')
     useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
   }, [t])
 
   const openSelector = useCallback(() => {
-    if (disabled) return
-    setEffortOpen(false)
-    if (runtimeChoices !== undefined || !isRuntimeScoped || providerChoices.length > 0) {
-      setPendingOpen(undefined)
-      setOpen(true)
-      return
-    }
-
-    setPendingOpen({ runtimeKey, lockedProviderId })
-    requestProviders()
-  }, [disabled, isRuntimeScoped, lockedProviderId, providerChoices.length, requestProviders, runtimeChoices, runtimeKey])
+    if (disabled || tabId !== useTabStore.getState().activeTabId) return
+    const pending = isRuntimeScoped && runtimeChoices === undefined && !providerChoices.length
+    setPanel({ kind: pending ? 'pending' : 'models', tabId, runtimeKey, lockedProviderId })
+    if (pending) requestProviders()
+  }, [disabled, isRuntimeScoped, lockedProviderId, providerChoices.length, requestProviders, runtimeChoices, runtimeKey, tabId])
 
   useEffect(() => {
-    if (!pendingOpen) return
-    if (disabled || !isRuntimeScoped || runtimeChoices !== undefined ||
-      pendingOpen.runtimeKey !== runtimeKey || pendingOpen.lockedProviderId !== lockedProviderId) {
-      setPendingOpen(undefined)
+    if (!panel) return
+    if (!currentPanel || panel.tabId !== useTabStore.getState().activeTabId) {
+      setPanel(undefined)
+      return
+    }
+    if (currentPanel !== 'pending') return
+    if (!isRuntimeScoped || runtimeChoices !== undefined) {
+      setPanel(undefined)
       return
     }
     if (!hasLoadedProviders || providersLoading) return
     if (providerChoices.length || providers.length) {
-      setPendingOpen(undefined)
-      setOpen(true)
+      setPanel({ ...panel, kind: 'models' })
     } else if (officialCheckReady) {
-      setPendingOpen(undefined)
       navigateToProviderSettings()
     }
-  }, [pendingOpen, disabled, isRuntimeScoped, runtimeChoices, runtimeKey, lockedProviderId, hasLoadedProviders,
+  }, [panel, currentPanel, isRuntimeScoped, runtimeChoices, hasLoadedProviders,
     providersLoading, providerChoices.length, providers.length, officialCheckReady, navigateToProviderSettings])
 
   useImperativeHandle(selectorRef, () => ({
     open: openSelector,
   }), [openSelector])
+
+  // A tab change can arrive before React has committed the next composer.
+  const canCommit = (kind: 'models' | 'effort') =>
+    currentPanel === kind && tabId === useTabStore.getState().activeTabId
 
   const handleRuntimeSelect = (selection: RuntimeSelection) => {
     if (lockedProviderId !== undefined && selection.providerId !== lockedProviderId) return
@@ -889,8 +962,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     const isLeadingChoice = !!leadingChoices?.some((choice) => choice.providerId === selection.providerId)
     const normalizedSelection = runtimeChoices !== undefined || isLeadingChoice ? selection : normalizeRuntimeSelection(
       selection,
-      getProviderModelApiFormat(provider, selection.modelId),
+      provider?.apiFormat,
       provider ? getBundledPresetReasoningProviderKind(provider.presetId) : undefined,
+      { provider },
     )
     if (lockedProviderId !== undefined) normalizedSelection.effortLevel = activeRuntimeSelection?.effortLevel
     onRuntimeSelectionChange?.(normalizedSelection)
@@ -900,11 +974,11 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         useChatStore.getState().setSessionRuntime(runtimeKey, normalizedSelection)
       }
     }
-    closePicker()
+    if (open) closePicker()
   }
 
   const handleRuntimeEffortSelect = (level: ReasoningEffortLevel) => {
-    if (!activeRuntimeSelection || lockedProviderId !== undefined) return
+    if (!canCommit('effort') || !activeRuntimeSelection || lockedProviderId !== undefined) return
     if (onEffortChange) {
       onEffortChange(level)
       return
@@ -917,7 +991,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }
 
   const handleFastModeChange = (enabled: boolean) => {
-    if (!activeRuntimeSelection) return
+    if (!canCommit('effort') || !activeRuntimeSelection) return
     if (showOpenAIFastMode) handleRuntimeSelect({ ...activeRuntimeSelection, openAIFastMode: enabled })
     if (showClaudeModes) handleRuntimeSelect({ ...activeRuntimeSelection, claudeFastMode: enabled })
   }
@@ -926,7 +1000,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     model.context && t('model.contextLimit', { size: model.context }),
     model.maxOutputTokens && t('model.outputLimit', { size: model.maxOutputTokens }),
     model.supportedReasoningEfforts?.length && !model.unavailableReason && !effortSuppressed(providerId, model.id)
-      ? t('model.effortLevels', { levels: model.supportedReasoningEfforts.map(level => effortLabels[level]).join(' / ') })
+      ? t('model.effortLevels', { levels: catalogEfforts(model.supportedReasoningEfforts).map(level => effortLabels[level]).join(' / ') })
       : null,
     model.unavailableReason && t('model.unavailable', { reason: model.unavailableReason }),
   ].filter(Boolean).join(' · ')
@@ -971,7 +1045,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [activeOptionId])
 
   const selectRow = ({ model, choice }: typeof enabledRows[number]) => {
-    if (disabled || model.unavailableReason) return
+    if (!canCommit('models') || model.unavailableReason) return
     if (!choice) {
       if (isControlled) onChange?.(model.id)
       else void setModel(model.id)
@@ -979,41 +1053,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       onModelSelected?.()
       return
     }
-    const supportedEfforts = model.supportedReasoningEfforts
-    const explicitEffort = activeRuntimeSelection?.effortLevel
-    const selectedProvider = providers.find(
-      (provider) => provider.id === choice.providerId,
-    )
-    const normalizedProviderEffort = explicitEffort &&
-      isModelReasoningEffort(explicitEffort)
-      ? normalizeModelReasoningEffort(
-          model.id,
-          explicitEffort,
-          getProviderModelApiFormat(selectedProvider, model.id),
-          selectedProvider
-            ? getProviderModelCapabilityOverride(selectedProvider, model.id)
-            : undefined,
-          selectedProvider
-            ? getBundledPresetReasoningProviderKind(selectedProvider.presetId)
-            : undefined,
-        )
-      : undefined
-    const supportedProviderEffort = normalizedProviderEffort && (
-      supportedEfforts === undefined ||
-      supportedEfforts.includes(normalizedProviderEffort)
-    )
-      ? normalizedProviderEffort
-      : undefined
-    const nextEffort = supportedEfforts === undefined
-      ? explicitEffort ?? effortLevel
-      : supportedEfforts.length
-        ? supportedProviderEffort
-          ?? (explicitEffort && supportedEfforts.includes(explicitEffort)
-          ? explicitEffort
-          : supportedEfforts.includes(effortLevel)
-            ? effortLevel
-            : model.defaultReasoningEffort ?? supportedEfforts[0])
-        : undefined
+    const supported = catalogEfforts(model.supportedReasoningEfforts)
+    const nextEffort = effortSuppressed(choice.providerId, model.id) ? undefined
+      : resolveCatalogEffort(supported, model.defaultReasoningEffort, activeRuntimeSelection?.effortLevel, effortLevel)
     handleRuntimeSelect({
       providerId: choice.providerId,
       modelId: model.id,
@@ -1126,7 +1168,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
               )}
               {choice && rows.length === 0 && (
                 <div role="option" aria-disabled="true" className={COMPOSER_MENU_ITEM}>
-                  {t('model.noConfiguredModels')}
+                  {choice.availability === 'loading' ? t('common.loading')
+                    : choice.availability === 'missing' ? t('settings.providers.credentialMissing')
+                    : choice.availability === 'error' ? t('echoflowsihub.catalogFailed')
+                    : t('model.noConfiguredModels')}
                 </div>
               )}
               {rows.map(row => {
@@ -1191,7 +1236,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     ? isMobileBrowser ? (
       <MobileBottomSheet
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={closePanel}
         title={t('model.configuration')}
         closeLabel={t('tabs.close')}
         ariaLabel={t('model.configuration')}
@@ -1218,7 +1263,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   return (
     <div
       data-testid="model-selector-shell"
-      className={`relative min-w-0 ${appearance === 'field' ? 'flex-1' : fluid ? 'shrink' : 'shrink-0'}`}
+      className={`relative min-w-0 ${appearance === 'field' ? 'flex-1' : fluid ? 'shrink' : desktopComposer ? 'composer-model' : 'shrink-0'}`}
     >
       {/* No fill at rest: on the composer row the model name is type, not a
           control chip — the handoff reserves filled pills for the permission
@@ -1242,7 +1287,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           onClick={() => {
             if (disabled) return
             if (open) {
-              setOpen(false)
+              closePanel()
               return
             }
             openSelector()
@@ -1279,10 +1324,10 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           <ReasoningEffortPopover
             open={effortOpen}
             onOpenChange={(nextOpen) => {
-              if (nextOpen) setOpen(false)
-              setEffortOpen(nextOpen)
+              if (nextOpen) setPanel({ kind: 'effort', tabId, runtimeKey, lockedProviderId })
+              else if (effortOpen) closePanel()
             }}
-            options={runtimeEffortOptions.map((option) => option.value)}
+            options={runtimeEffortOptions}
             value={ultracode ? 'xhigh' : runtimeEffortUnset ? null : selectedRuntimeEffort}
             labels={effortLabels}
             ariaLabel={t('model.effort')}
@@ -1293,7 +1338,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
             {...(showClaudeModes && activeRuntimeSelection ? {
               claudeModel: activeRuntimeSelection.modelId,
               ultracode,
-              onUltracodeChange: (enabled: boolean) => handleRuntimeSelect({ ...activeRuntimeSelection, ultracode: enabled }),
+              onUltracodeChange: (enabled: boolean) => {
+                if (canCommit('effort')) handleRuntimeSelect({ ...activeRuntimeSelection, ultracode: enabled })
+              },
             } : {})}
           >
             <button
@@ -1320,6 +1367,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         )}
       </div>
       {dropdown}
+      {desktopComposer && <style>{COMPOSER_TOOLBAR_STYLES}</style>}
     </div>
   )
 })

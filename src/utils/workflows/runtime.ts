@@ -84,6 +84,13 @@ export async function executeWorkflowScript(
     params.onProgress?.(event)
   }
 
+  const shared = params.shared ?? createWorkflowSharedCounters()
+  const snapshot = params.journalSnapshot
+  if (snapshot && (snapshot.results.size || snapshot.started.size || snapshot.incomplete || snapshot.invalidated?.size)) {
+    // A refusal must settle the root VM even if a parallel sibling never
+    // resolves or a script catches the rejection. Leave the caller alive.
+    shared.resumeController ??= lifetime
+  }
   const harness = createWorkflowHarness({
     toolUseContext: params.toolUseContext,
     canUseTool: params.canUseTool,
@@ -97,7 +104,7 @@ export async function executeWorkflowScript(
     onAgentController: params.onAgentController,
     abortSignal,
     runAgentImpl: params.runAgentImpl,
-    shared: params.shared ?? createWorkflowSharedCounters(),
+    shared,
   })
 
   const sandbox = createWorkflowSandbox({
@@ -138,7 +145,7 @@ export async function executeWorkflowScript(
   } catch (error) {
     abortSignal.removeEventListener('abort', onAbort)
     lifetime.abort()
-    const message = describeError(error)
+    const message = describeError(shared.resumeError ?? error)
     logForDebugging(`Workflow ${params.runId} script error: ${message}`)
     await params.journal?.flush().catch(() => {})
     return {
@@ -150,6 +157,7 @@ export async function executeWorkflowScript(
       error: message,
     }
   } finally {
+    if (shared.resumeController === lifetime) shared.resumeController = undefined
     sandbox.dispose()
   }
 }
@@ -391,7 +399,7 @@ export function prepareWorkflowScript(
   const parsed = parseWorkflowScript(script)
   if ('error' in parsed) return { ok: false, error: parsed.error }
   const compiled = compileWorkflowScript(parsed.scriptBody)
-  if (!compiled.ok) return { ok: false, error: compiled.error }
+  if (compiled.ok === false) return compiled
   return {
     ok: true,
     meta: parsed.meta,

@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as shellQuote from '../../utils/bash/shellQuote.js'
 import {
   extractSedExpressions,
   hasFileArgs,
@@ -161,6 +162,17 @@ describe('hasFileArgs', () => {
 })
 
 describe('extractSedExpressions', () => {
+  test('propagates the shell parser diagnostic when tokenization fails', () => {
+    using parse = spyOn(shellQuote, 'tryParseShellCommand').mockReturnValue({
+      success: false,
+      error: 'fixture parse error',
+    })
+    expect(() => extractSedExpressions('sed -n 1p')).toThrow(
+      'Malformed shell syntax: fixture parse error',
+    )
+    expect(parse).toHaveBeenCalledWith('-n 1p')
+  })
+
   test('pulls the expression out of -e', () => {
     expect(extractSedExpressions("sed -e 's/a/b/' f.txt")).toEqual(['s/a/b/'])
   })

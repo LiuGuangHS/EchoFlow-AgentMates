@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import {
+  approvalSource,
   decisionResponse,
   planPermissionUpdates,
   questionAnswerInput,
@@ -9,6 +10,15 @@ import {
   readQuestions,
   remainingQuestionTime,
 } from './approvalData'
+
+test('approval sources distinguish same-name agents and label legacy frames by request', () => {
+  const legacy = { requestId: 'read-1', displayName: 'sam' }
+  expect(approvalSource({ ...legacy, agentId: 'sam@alpha' })).toBe('sam@alpha')
+  expect(approvalSource({ ...legacy, agentId: 'sam@beta' })).toBe('sam@beta')
+  expect(approvalSource({ requestId: 'ask-1', agentId: 'opaque-7' })).toBe('opaque-7')
+  expect(approvalSource(legacy)).toBe('sam · 请求 read-1')
+  expect(approvalSource({ requestId: 'plain' })).toBeUndefined()
+})
 
 test('recommended option badge is display-only and leaves submitted answer labels intact', () => {
   expect(questionOptionPresentation('保留兼容（推荐）')).toEqual({

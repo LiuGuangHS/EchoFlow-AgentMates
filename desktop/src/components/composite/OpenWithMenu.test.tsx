@@ -1,6 +1,8 @@
 import '@testing-library/jest-dom'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Button } from '@/components/ui/Button'
+import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
 import { OpenWithMenu } from './OpenWithMenu'
 import type { OpenWithItem } from '../../lib/openWithItems'
 
@@ -8,6 +10,10 @@ const anchor = { top: 100, bottom: 110, left: 20, right: 120 }
 const originalViewport = { width: window.innerWidth, height: window.innerHeight }
 
 afterEach(() => {
+  cleanup()
+  document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
   Object.defineProperty(window, 'innerWidth', { value: originalViewport.width, configurable: true })
   Object.defineProperty(window, 'innerHeight', { value: originalViewport.height, configurable: true })
   vi.restoreAllMocks()
@@ -41,6 +47,95 @@ describe('OpenWithMenu', () => {
     render(<OpenWithMenu items={makeItems()} anchor={anchor} onClose={onClose} />)
     const menuItems = screen.getAllByRole('menuitem')
     expect(menuItems).toHaveLength(3)
+    for (const item of menuItems) expect(item).toHaveClass('min-h-8')
+  })
+
+  it.each(['phone-workspace', 'touch-h5'])('keeps each %s action at least 44px and scrollable inside the menu', mode => {
+    if (mode === 'phone-workspace') vi.stubEnv('MODE', mode)
+    else document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+    const onClose = vi.fn()
+    const copy = vi.fn()
+    const label = 'Copy file content '.repeat(8).trim()
+    render(<Button>Open</Button>)
+    const trigger = screen.getByRole('button', { name: 'Open' })
+    const view = render(<OpenWithMenu items={[
+      { id: 'preview', label: 'Preview', icon: 'preview', onSelect: vi.fn() },
+      { id: 'copy-path', label: 'Copy path', icon: 'copy', separatorBefore: true, onSelect: vi.fn() },
+      { id: 'copy-content', label, icon: 'copy', onSelect: copy },
+    ]} anchor={anchor} triggerEl={trigger} onClose={onClose} />)
+    const menu = screen.getByRole('menu')
+    const items = screen.getAllByRole('menuitem')
+    expect(items).toHaveLength(3)
+    for (const item of items) expect(item).toHaveClass('min-h-11', 'w-full')
+    expect(menu).toHaveClass('w-max', 'overflow-x-hidden', 'overflow-y-auto', 'overscroll-contain')
+    expect(screen.getByText(label)).toHaveClass('min-w-0', '[overflow-wrap:anywhere]')
+    expect(items[0]).toHaveFocus()
+    fireEvent.keyDown(items[0]!, { key: 'End' })
+    const last = screen.getByRole('menuitem', { name: label })
+    expect(last).toHaveFocus()
+    fireEvent.pointerDown(trigger)
+    fireEvent.pointerDown(last)
+    fireEvent.scroll(menu)
+    expect(onClose).not.toHaveBeenCalled()
+    fireEvent.click(last)
+    expect(copy).toHaveBeenCalledOnce()
+    expect(onClose).toHaveBeenCalledOnce()
+    view.unmount()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('dismisses on an outside touch without waiting for a synthetic mouse event', () => {
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+    const onClose = vi.fn()
+    render(<OpenWithMenu items={makeItems()} anchor={anchor} onClose={onClose} />)
+    fireEvent.pointerDown(document.body, { pointerType: 'touch' })
+    expect(onClose).toHaveBeenCalledOnce()
+    fireEvent.mouseDown(document.body)
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it.each([-400, 900])('bounds an offscreen anchor at %i in a narrow phone viewport', y => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    vi.stubGlobal('innerWidth', 208)
+    vi.stubGlobal('innerHeight', 300)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 192, 152))
+    render(<OpenWithMenu items={makeItems()} anchor={{ top: y, bottom: y + 10, left: y, right: y + 30 }} onClose={vi.fn()} />)
+    const menu = screen.getByRole('menu')
+    expect(menu.style.left).toBe('8px')
+    const top = Number.parseFloat(menu.style.top)
+    expect(top).toBeGreaterThanOrEqual(8)
+    expect(top + 152).toBeLessThanOrEqual(292)
+    expect(Number.parseFloat(menu.style.maxHeight)).toBeGreaterThanOrEqual(152)
+  })
+
+  it('keeps the menu in the panned visual viewport when the keyboard changes its size', () => {
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+    const viewport = Object.assign(new EventTarget(), { width: 206, height: 200, offsetTop: 40, offsetLeft: 20 })
+    vi.stubGlobal('visualViewport', viewport)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 190, 152))
+    const onClose = vi.fn()
+    const view = render(<OpenWithMenu items={makeItems()} anchor={{ top: 400, bottom: 430, left: 350, right: 410 }} onClose={onClose} />)
+    const menu = screen.getByRole('menu')
+    expect(menu.style.left).toBe('28px')
+    expect(menu.style.maxWidth).toBe('190px')
+    expect(Number.parseFloat(menu.style.minWidth)).toBeLessThanOrEqual(190)
+    expect(Number.parseFloat(menu.style.top)).toBeGreaterThanOrEqual(48)
+    expect(Number.parseFloat(menu.style.top) + 152).toBeLessThanOrEqual(232)
+    viewport.height = 120
+    viewport.offsetTop = 110
+    viewport.dispatchEvent(new Event('resize'))
+    expect(menu.style.top).toBe('118px')
+    expect(menu.style.maxHeight).toBe('104px')
+    viewport.width = 196
+    viewport.offsetLeft = 50
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(menu.style.maxWidth).toBe('180px')
+    expect(menu.style.left).toBe('58px')
+    expect(onClose).not.toHaveBeenCalled()
+    view.unmount()
+    viewport.offsetLeft = 70
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(menu.style.left).toBe('58px')
   })
 
   it('navigates the measured menu and dismisses once before restoring the opener', () => {
@@ -87,9 +182,13 @@ describe('OpenWithMenu', () => {
   })
 
   it('mousedown outside the menu calls onClose', () => {
+    vi.stubGlobal('innerWidth', 320)
     const onClose = vi.fn()
     render(<OpenWithMenu items={makeItems()} anchor={anchor} onClose={onClose} />)
-    // Simulate mousedown on document body (outside the menu)
+    expect(screen.getAllByRole('menuitem')[0]).toHaveClass('min-h-8')
+    expect(screen.getByText('In-app browser')).toHaveClass('truncate')
+    fireEvent.pointerDown(document.body, { pointerType: 'mouse' })
+    expect(onClose).not.toHaveBeenCalled()
     fireEvent.mouseDown(document.body)
     expect(onClose).toHaveBeenCalledTimes(1)
   })

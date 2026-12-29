@@ -1,4 +1,5 @@
 import { AgentProfileControl, type AgentProfileControlHandle } from '@/components/chat/AgentProfileControl'
+import { connectionSignal } from '@/api/connectionLifetime'
 import { isLeanSlashCommand, isUnsupportedLeanSlashInput } from '@/lib/agentProfile'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { openSideChat } from '@/lib/workspace/openSideChat'
@@ -6,21 +7,25 @@ import { parseSideQuestionCommand } from './composerUtils'
 import { getSessionReferences } from '@/lib/composerMentions'
 import { supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
 import { hasWorkflowKeyword } from '../../../../src/utils/workflows/keyword'
-import { normalizeSessionReferences } from '@/lib/sessionReferences'
+import { expandCapabilityPills, withSessionMentions } from './userMessageEdit'
 import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib/composerCapabilityVisibility'
 import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { ArrowUp, CornerDownRight, Cpu, Feather, Gauge, Pencil, ShieldCheck, Square, Trash2 } from 'lucide-react'
+import { ArrowUp, CircleAlert, CornerDownRight, Cpu, Feather, Gauge, Globe, Paperclip, Pencil, RotateCw, ShieldCheck, Square, Trash2 } from 'lucide-react'
+import { basenameOf } from '@/lib/workspace/types'
 import { useDismissable } from '@/hooks/useDismissable'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '../../i18n'
 import {
+  canSendQueuedUserMessage,
   hasPendingAskUserQuestion,
   isEngineUnresolved,
   listPendingPermissions,
+  reconcileFirstDraft,
   useChatStore,
   usesNativeAgent,
+  type ComposerDraftState,
   type PerSessionState,
   type RepositoryLaunchDraftState,
 } from '../../stores/chatStore'
@@ -37,7 +42,8 @@ import {
   useWorkspaceChatContextStore,
   type WorkspaceChatReference,
 } from '../../stores/workspaceChatContextStore'
-import { sessionsApi, type SessionGitInfo } from '../../api/sessions'
+import { sessionsApi, type CreateSessionRepositoryOptions, type SessionGitInfo } from '../../api/sessions'
+import { wsManager } from '../../api/websocket'
 import { agentsApi } from '../../api/agents'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from '../controls/PermissionModeSelector'
 import { PERMISSION_MODE_LABEL_KEYS, useResolvedPermissionMode } from '../controls/permissionModeState'
@@ -47,7 +53,7 @@ import type { RuntimeSelection } from '../../types/runtime'
 import type { SlashCommandOption } from '../../types/slashCommand'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { memberHitContextLimit } from '@/components/agentTeams/agentTeamsModel'
-import { AttachmentGallery } from './AttachmentGallery'
+import { AttachmentGallery, useAttachmentEditorFocus } from './AttachmentGallery'
 import { ComposerDropOverlay } from './ComposerDropOverlay'
 import { ProjectContextChip } from '@/components/chat/ProjectContextChip'
 import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@/components/chat/RepositoryLaunchControls'
@@ -83,17 +89,12 @@ import {
   resolveSlashUiAction,
 } from './composerUtils'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
-import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getPhoneWorkspace, watchPhoneFirstSend } from '../../lib/phoneWorkspace'
 import { useElementWidth } from '../../hooks/useElementWidth'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { checkUserMessageBudget, userMessageFrame } from '../../lib/userMessageBudget'
-import {
-  filesToComposerAttachments,
-  getDataTransferFiles,
-  selectNativeFileAttachments,
-  type ComposerAttachment,
-} from '../../lib/composerAttachments'
-import { useComposerFileDrop } from './useComposerFileDrop'
+import { getDataTransferFiles, type ComposerAttachment } from '../../lib/composerAttachments'
+import { useComposerFiles } from './useComposerFileDrop'
 import { shouldSubmitOnEnter } from './sendShortcut'
 import { MentionComposer, type MentionComposerHandle } from './MentionComposer'
 import {
@@ -194,7 +195,26 @@ function insertComposerTokenAtRange(value: string, start: number, end: number, t
   }
 }
 
-export function ChatInput({ variant = 'default', compact = false, sessionId, visible = true }: ChatInputProps) {
+// Metadata-only session labels are editable, but were never part of the
+// prompt. Apply the same projection to the main and queued editors.
+function composerModelText(editor: MentionComposerHandle | null, text: string, mentions: ComposerMention[]) {
+  if (mentions.some(mention => mention.kind === 'session' && mention.modelText === '')) {
+    return expandCapabilityPills(text, mentions)
+  }
+  return editor?.getModelContent() ?? text
+}
+
+export function ChatInput(props: ChatInputProps) {
+  const activeTabId = useTabStore(state => props.sessionId ?? state.activeTabId)
+  // Only a returned phone draft needs its own team switch. Decide on entry
+  // so clearing the draft on send doesn't remount the live editor.
+  const retryKey = useMemo(() => {
+    if (activeTabId && useChatStore.getState().sessions[activeTabId]?.composerDraft?.phoneFirstTurn) return activeTabId
+  }, [activeTabId])
+  return <SessionComposer key={retryKey} {...props} sessionId={activeTabId ?? undefined} />
+}
+
+function SessionComposer({ variant = 'default', compact = false, sessionId, visible = true }: ChatInputProps) {
   const t = useTranslation()
   const isMobileComposer = useMobileViewport() && !isDesktopRuntime()
   // The shell, not the panel inside it: the panel's own `max-w` changes with
@@ -203,6 +223,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [shellRef, shellWidth] = useElementWidth<HTMLDivElement>()
   const [input, setInput] = useState('')
   const [mentions, setMentions] = useState<ComposerMention[]>([])
+  const [teamRequested, setTeamRequested] = useState(false)
+  const agentTeamRef = useRef(false)
   // Bumped when the + menu installs a skill, so the mention list reloads.
   const [referencesVersion, setReferencesVersion] = useState(0)
   const [referenceDetail, setReferenceDetail] = useState<ComposerMention | null>(null)
@@ -221,14 +243,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const [memberSlashCommands, setMemberSlashCommands] = useState<{ sessionId: string, commands: SlashCommandOption[] } | null>(null)
   const [memberRuntimeSaving, setMemberRuntimeSaving] = useState(false)
   const [launchReady, setLaunchReady] = useState(true)
-  const [editingQueuedMessageId, setEditingQueuedMessageId] = useState<string | null>(null)
-  const [editingQueuedMessageText, setEditingQueuedMessageText] = useState('')
+  const queuedComposerRef = useRef<MentionComposerHandle>(null)
+  const queuedComposingRef = useRef(false)
+  const queuedEditTrigger = useRef<string | null>(null)
   const composingRef = useRef(false)
   const composerRef = useRef<MentionComposerHandle>(null)
   const focusAfterTool = useComposerToolFocus(plusMenuOpen, composerRef)
   const composerContainerRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
   const modelSelectorRef = useRef<ModelSelectorHandle>(null)
   const launchControlsRef = useRef<RepositoryLaunchControlsHandle>(null)
   const permissionSelectorRef = useRef<PermissionModeSelectorHandle>(null)
@@ -239,14 +261,17 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const slashItemRefs = useRef<(HTMLElement | null)[]>([])
   const slashMenuId = useId()
   const referenceMenuId = useId()
+  const queuedListId = useId()
   const previousActiveTabIdRef = useRef<string | null>(null)
   // The chat on screen right now, for work that outlasts the click that began it.
   const currentChatRef = useRef<string | null>(null)
   const inputRef = useRef(input)
+  const inputRevision = useRef(0)
   const mentionsRef = useRef(mentions)
   const attachmentsRef = useRef(attachments)
-  const pasteGenerationRef = useRef(0)
+  const phoneRetryRef = useRef<AbortController | null>(null)
   const setComposerInput = useCallback((value: string, nextMentions?: ComposerMention[]) => {
+    inputRevision.current++
     inputRef.current = value
     setInput(value)
     if (nextMentions !== undefined) {
@@ -255,17 +280,16 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     }
   }, [])
   const setComposerAttachments = useCallback((value: Attachment[] | ((previous: Attachment[]) => Attachment[])) => {
-    setAttachments((previous) => {
-      const next = typeof value === 'function' ? value(previous) : value
-      attachmentsRef.current = next
-      return next
-    })
+    const next = typeof value === 'function' ? value(attachmentsRef.current) : value
+    attachmentsRef.current = next
+    setAttachments(next)
   }, [])
   const {
     sendMessage,
     clearComposerPrefill,
     clearComposerInsertion,
     queueUserMessage,
+    setQueuedUserMessageEdit,
     updateQueuedUserMessage,
     removeQueuedUserMessage,
     sendQueuedUserMessage,
@@ -276,17 +300,17 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     clearComposerPrefill: s.clearComposerPrefill,
     clearComposerInsertion: s.clearComposerInsertion,
     queueUserMessage: s.queueUserMessage,
+    setQueuedUserMessageEdit: s.setQueuedUserMessageEdit,
     updateQueuedUserMessage: s.updateQueuedUserMessage,
     removeQueuedUserMessage: s.removeQueuedUserMessage,
     sendQueuedUserMessage: s.sendQueuedUserMessage,
     setPreparingTurn: s.setPreparingTurn,
     dismissPromptSuggestion: s.dismissPromptSuggestion,
   })))
-  const selectedTabId = useTabStore((s) => s.activeTabId)
-  const activeTabId = sessionId ?? selectedTabId
+  const activeTabId = sessionId ?? null
   currentChatRef.current = activeTabId
   const activeTabType = useTabStore((s) =>
-    s.tabs.find((tab) => tab.sessionId === (sessionId ?? s.activeTabId))?.type,
+    s.tabs.find((tab) => tab.sessionId === activeTabId)?.type,
   )
   const sessionState = useChatStore((s) => activeTabId ? s.sessions[activeTabId] : undefined)
   const launchTransitioning = !!(sessionState?.isPreparingTurn || sessionState?.isSwitchingProject)
@@ -306,6 +330,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const composerPrefill = sessionState?.composerPrefill ?? null
   const composerInsertion = sessionState?.composerInsertion ?? null
   const queuedUserMessages = sessionState?.queuedUserMessages ?? []
+  const queuedEdit = sessionState?.queuedEdit
   const promptSuggestion = sessionState?.promptSuggestion ?? null
   const nextPromptSuggestionsEnabled = useSettingsStore((state) => state.nextPromptSuggestionsEnabled)
   const runtimeSelection = useSessionRuntimeStore((state) =>
@@ -318,6 +343,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     : undefined
   const runtimeModelLabel = runtimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
   const sideChat = useSideChatStore(state => activeTabId ? state.entries[activeTabId] : undefined)
+  const failedQuestion = useSideChatStore(state => state.failedQuestions.find(item => item.sessionId === activeTabId))
+  const dismissFailedQuestion = () => useSideChatStore.setState(state => ({
+    failedQuestions: state.failedQuestions.filter(item => item !== failedQuestion),
+  }))
   const listedSession = useSessionStore((state) => activeTabId ? state.sessions.find((session) => session.id === activeTabId) ?? null : null)
   const activeSession = listedSession ?? (sideChat ? { ...sideChat, id: sideChat.sessionId, workDirExists: true, workspaceState: 'available' as const, messageCount: 1, projectRoot: sideChat.workDir } : null)
   const isLean = listedSession?.agentProfile === 'lean'
@@ -360,22 +389,25 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const setLaunchUseWorktree = useCallback((useWorktree: boolean) => {
     updateRepositoryLaunchDraft((current) => ({ ...current, useWorktree }))
   }, [updateRepositoryLaunchDraft])
-  const saveComposerDraft = useCallback((sessionId: string) => {
-    const draft = {
+  const currentComposerDraft = useCallback((sessionId: string): ComposerDraftState | undefined => {
+    const references = useWorkspaceChatContextStore.getState().referencesBySession[sessionId] ?? EMPTY_WORKSPACE_REFERENCES
+    if (!inputRef.current && !attachmentsRef.current.length && !agentTeamRef.current && !references.length) return
+    const firstTurn = useChatStore.getState().sessions[sessionId]?.composerDraft?.phoneFirstTurn
+    return {
       input: inputRef.current,
       attachments: attachmentsRef.current,
       mentions: mentionsRef.current,
+      agentTeam: agentTeamRef.current,
+      workspaceReferences: references,
+      ...(firstTurn && { phoneFirstTurn: { ...firstTurn, team: agentTeamRef.current } }),
     }
+  }, [])
+  const saveComposerDraft = useCallback((sessionId: string) => {
+    const draft = currentComposerDraft(sessionId)
     const chatStore = useChatStore.getState()
-    if (draft.input.length === 0 && draft.attachments.length === 0) {
-      chatStore.clearComposerDraft(sessionId)
-      return
-    }
-    chatStore.setComposerDraft(sessionId, draft)
-  }, [])
-  const invalidatePendingPastes = useCallback(() => {
-    pasteGenerationRef.current += 1
-  }, [])
+    if (draft) chatStore.setComposerDraft(sessionId, draft)
+    else chatStore.clearComposerDraft(sessionId)
+  }, [currentComposerDraft])
 
   const isMemberSession = !!memberInfo || activeTabType === 'subagent'
   // A desktop team member runs in its own CLI. That CLI's session, not this
@@ -413,6 +445,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const retryNativeSelection = sessionState?.nativeAgent?.state === 'failed' && !sessionState.nativeAgent.resume
   const composerDisabled = isWorkspaceMissing || launchTransitioning || questionPending ||
     engineState === 'pending' || engineState === 'resume' || (native && !nativeReady)
+  const focusDraftEditor = useAttachmentEditorFocus(
+    composerRef, composerContainerRef, !!activeTabId && visible && !composerDisabled, activeTabId,
+  )
   // A hidden composer keeps its state but is not where the user is looking, so
   // dictation started in it must not survive the switch.
   const dictation = useComposerDictation({
@@ -434,9 +469,24 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const agentTeamDisabledReason = boundEngine || engineState === 'failed'
     ? t(native ? 'settings.runtime.native.textOnly' : 'settings.runtime.antigravity.teamUnavailable')
     : undefined
-  const showLaunchControls = !boundEngine && !isMemberSession && !sideChat && messageCount === 0
+  const workspace = getPhoneWorkspace()
+  const showLaunchControls = !workspace?.projectRoot && !boundEngine && !isMemberSession && !sideChat && messageCount === 0
+  const {
+    isDragActive, dragHandlers, fileInputRef, pickerKey, handleFileSelect,
+    openPicker, readFiles, invalidateFiles, onTextEdit,
+  } = useComposerFiles({
+    panelRef,
+    owner: !visible || native || isMemberSession || sessionState?.isSwitchingProject ? null : activeTabId,
+    project: launchWorkDir || activeSession?.workDir || undefined,
+    disabled: !visible || native || isMemberSession || composerDisabled,
+    setAttachments: setComposerAttachments,
+  })
+  const replaceComposerInput = useCallback((text: string, pills: ComposerMention[]) => {
+    invalidateFiles()
+    setComposerInput(text, pills)
+  }, [invalidateFiles, setComposerInput])
   const draftActions = useComposerDraftActions({
-    editor: composerRef, text: input, mentions, update: setComposerInput,
+    editor: composerRef, text: input, mentions, update: replaceComposerInput,
     sessionId: activeTabId ?? null,
     project: launchWorkDir || resolvedWorkDir,
     projectRoot: activeSession?.projectRoot ?? undefined,
@@ -445,7 +495,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     blocked: !visible || composerDisabled || dictationLive || !activeTabId,
     menuOpen: slashMenuOpen || fileSearchOpen || plusMenuOpen || !!localSlashPanel,
   })
-  const workspace = getPhoneWorkspace()
+  const retryingFirstTurn = sessionState?.composerDraft?.phoneFirstTurn
   const sideChatAvailable = !workspace && !native && !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
@@ -484,11 +534,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setFileSearchOpen(false)
     setSlashMenuOpen(false)
     if (native) {
-      invalidatePendingPastes()
       setPlusMenuOpen(false)
       setLocalSlashPanel(null)
     }
-  }, [referenceContext, native, invalidatePendingPastes])
+  }, [referenceContext, native])
 
   // The run location lives in the toolbar on the wide desktop composer, and it
   // stays there for the whole session: editable while the session is still a
@@ -525,14 +574,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   const slashCommandCount = slashCommands.length
 
   useEffect(() => {
-    inputRef.current = input
-  }, [input])
-
-  useEffect(() => {
-    attachmentsRef.current = attachments
-  }, [attachments])
-
-  useEffect(() => {
     const previousActiveTabId = previousActiveTabIdRef.current
 
     if (previousActiveTabId === activeTabId) return
@@ -541,10 +582,25 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       saveComposerDraft(previousActiveTabId)
     }
 
-    const nextDraft = activeTabId ? useChatStore.getState().sessions[activeTabId]?.composerDraft : undefined
-    invalidatePendingPastes()
+    const chat = useChatStore.getState()
+    const handedOff = activeTabId && workspace?.draftSessionId === activeTabId ? workspace.newDraft : undefined
+    const nextDraft = activeTabId
+      ? chat.sessions[activeTabId]?.composerDraft ?? handedOff ?? workspace?.getSessionDraft(activeTabId)
+      : undefined
+    const team = nextDraft?.agentTeam ?? nextDraft?.phoneFirstTurn?.team ?? handedOff?.team ?? false
+    // A newer project draft can take the device slot while this retry editor
+    // is still open. Keep the send restriction with its session.
+    if (activeTabId && nextDraft && (handedOff || nextDraft.phoneFirstTurn) && !chat.sessions[activeTabId]?.composerDraft?.phoneFirstTurn) {
+      chat.setComposerDraft(activeTabId, { ...nextDraft, phoneFirstTurn: { ...nextDraft.phoneFirstTurn, team } })
+    }
     setComposerInput(nextDraft?.input ?? '', nextDraft?.mentions ?? [])
     setComposerAttachments(nextDraft?.attachments ?? [])
+    restoreTeamSelection(team)
+    // An empty live list means the user already removed these references.
+    if (activeTabId && !useWorkspaceChatContextStore.getState().referencesBySession[activeTabId] &&
+        Array.isArray(nextDraft?.workspaceReferences)) {
+      for (const reference of nextDraft.workspaceReferences) addWorkspaceReference(activeTabId, reference)
+    }
     setPlusMenuOpen(false)
     setSlashMenuOpen(false)
     setFileSearchOpen(false)
@@ -552,10 +608,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setSlashFilter('')
     setAtFilter('')
     setAtCursorPos(-1)
-    setEditingQueuedMessageId(null)
-    setEditingQueuedMessageText('')
     previousActiveTabIdRef.current = activeTabId
-  }, [activeTabId, invalidatePendingPastes, saveComposerDraft, setComposerAttachments, setComposerInput])
+  }, [activeTabId, addWorkspaceReference, saveComposerDraft, setComposerAttachments, setComposerInput, workspace])
 
   // A refusal can arrive after the user has already started another draft.
   // The previous send is also available through the composer's Up history.
@@ -574,12 +628,23 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
   }, [saveComposerDraft])
 
   useEffect(() => {
-    mentionsRef.current = mentions
-  }, [mentions])
-
-  useEffect(() => {
     if (visible) composerRef.current?.focus()
   }, [activeTabId, visible])
+
+  useEffect(() => {
+    queuedComposingRef.current = false
+    const trigger = queuedEditTrigger.current
+    queuedEditTrigger.current = null
+    if (!visible || !activeTabId) return
+    const edit = useChatStore.getState().sessions[activeTabId]?.queuedEdit
+    if (!edit) {
+      if (trigger && document.activeElement === document.body) document.getElementById(trigger)?.focus()
+      return
+    }
+    queuedEditTrigger.current = `${queuedListId}-${edit.id}-edit`
+    queuedComposerRef.current?.focus()
+    queuedComposerRef.current?.setSelectionOffsets(edit.text.length)
+  }, [activeTabId, queuedEdit?.id, queuedListId, visible])
 
   useEffect(() => {
     if (visible) return
@@ -602,6 +667,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
   useEffect(() => {
     if (!composerPrefill || !activeTabId) return
+    if (useChatStore.getState().sessions[activeTabId]?.composerPrefill !== composerPrefill) return
+    // Recovery may finish before this editor mounts with a newer saved draft.
+    // Keep explicit replacements, same-text file refreshes and appends working.
+    if (!composerPrefill.mode) {
+      const current = currentComposerDraft(activeTabId)
+      if (current && (current.input !== composerPrefill.text || current.mentions?.length ||
+          current.attachments.length || current.workspaceReferences?.length || current.agentTeam)) return
+    }
 
     const nextAttachments = (composerPrefill.attachments ?? [])
       .filter((attachment) => attachment.path || attachment.data)
@@ -632,19 +705,15 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       // The draft's structured pills travel with its projected text; restoring
       // both keeps @-file references as pills instead of demoting them to
       // literal `@"path"` text.
-      let restored: { text: string, mentions: ComposerMention[] } = {
+      const restored = withSessionMentions({
         text: composerPrefill.text,
-        mentions: composerPrefill.mentions ?? [],
-      }
-      for (const reference of normalizeSessionReferences(composerPrefill.sessionReferences)) {
-        const title = useSessionStore.getState().sessions.find((session) => session.id === reference.sessionId)?.title
-        restored = insertMentionIntoText(restored.text, restored.mentions, restored.text.length, restored.text.length, {
-          kind: 'session', id: reference.sessionId, label: title || reference.sessionId,
-          path: '', isDirectory: false,
-        })
-      }
-      setComposerInput(restored.text, restored.mentions)
+        mentions: composerPrefill.mentions,
+        sessionReferences: composerPrefill.sessionReferences ?? [],
+        attachments: [],
+      })
+      replaceComposerInput(restored.text, restored.mentions ?? [])
       setComposerAttachments(uploads)
+      restoreTeamSelection(composerPrefill.agentTeam)
       clearWorkspaceReferences(activeTabId)
     }
     for (const attachment of contextAttachments) {
@@ -661,8 +730,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     setAtFilter('')
     setAtCursorPos(-1)
 
+    const focused = document.activeElement
     requestAnimationFrame(() => {
-      if (visible) composerRef.current?.focus()
+      if (currentChatRef.current !== activeTabId ||
+          (document.activeElement !== focused && document.activeElement !== document.body)) return
+      if (!composerRef.current?.hasFocus()) focusDraftEditor()
       if (composerPrefill.mode !== 'append') {
         composerRef.current?.setSelectionOffsets(composerPrefill.text.length)
       }
@@ -674,9 +746,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     clearComposerPrefill,
     clearWorkspaceReferences,
     composerPrefill,
+    currentComposerDraft,
+    input,
+    teamRequested,
+    attachments.length,
+    hasWorkspaceReferences,
+    replaceComposerInput,
     setComposerAttachments,
-    setComposerInput,
-    visible,
+    focusDraftEditor,
   ])
 
   useEffect(() => {
@@ -786,11 +863,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (current?.workDir === nextWorkDir) return
     chatStore.setRepositoryLaunchDraft(activeTabId, {
       workDir: nextWorkDir,
-      branch: null,
-      useWorktree: false,
+      branch: retryingFirstTurn?.repository?.branch ?? null,
+      useWorktree: Boolean(retryingFirstTurn?.repository?.worktree),
     })
     setLaunchReady(!nextWorkDir)
-  }, [activeSession?.workDir, activeSession?.projectRoot, activeSession?.workspaceState, activeTabId, gitInfo?.workDir, showLaunchControls])
+  }, [activeSession?.workDir, activeSession?.projectRoot, activeSession?.workspaceState, activeTabId, gitInfo?.workDir, retryingFirstTurn?.repository, showLaunchControls])
 
   useDismissable({
     open: slashMenuOpen,
@@ -941,6 +1018,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
   const handleComposerChange = (text: string, nextMentions: ComposerMention[]) => {
     draftActions.edited()
+    onTextEdit(inputRef.current, text)
     setComposerInput(text, nextMentions)
     if (native) return
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? text.length
@@ -981,10 +1059,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
   const replaceEmptySession = useCallback(async (
     workDir: string,
-    repository?: { branch?: string | null; worktree?: boolean },
+    repository?: CreateSessionRepositoryOptions,
   ) => {
     if (!activeTabId) return null
     const oldId = activeTabId
+    const owner = connectionSignal()
     const sessionStore = useSessionStore.getState()
     const { createSession, deleteSession } = sessionStore
     const { replaceTabSession } = useTabStore.getState()
@@ -995,11 +1074,6 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       setComposerDraft,
       setRepositoryLaunchDraft,
     } = chatStore
-    // A folder pick starts a fresh launch target. Keep the old session's
-    // directory and branch intact until its replacement actually exists.
-    const repositoryLaunchDraft = repository
-      ? chatStore.sessions[oldId]?.repositoryLaunchDraft
-      : { workDir, branch: null, useWorktree: false }
     const permissionMode = sessionStore.sessions.find((session) => session.id === oldId)
       ?.permissionMode as PermissionMode | undefined
     const createOptions = repository || permissionMode
@@ -1012,6 +1086,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       workDir || undefined,
       isLean ? { ...createOptions, agentProfile: 'lean' } : createOptions,
     )
+    if (owner.aborted || getPhoneWorkspace() !== workspace) return null
     // A list refresh can expose the new id to another tab before createSession returns.
     const { tabs, activeTabId: selectedId } = useTabStore.getState()
     const chats = useChatStore.getState().sessions
@@ -1020,7 +1095,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       replacement?.messageCount === 0 && !replacement.archived && isPlaceholderSessionTitle(replacement.title)
     const origin = chats[oldId]
     const stillPreparing = repository ? origin?.isPreparingTurn : origin?.isSwitchingProject
-    const shouldReplace = unused && stillPreparing && canReplaceEmptySession(oldId, origin)
+    const shouldReplace = unused && stillPreparing && !phoneRetryRef.current?.signal.aborted && canReplaceEmptySession(oldId, origin)
     // createSession selected its result even if the user moved to a different chat.
     if ((!shouldReplace || selectedId !== oldId) && useSessionStore.getState().activeSessionId === newId) {
       const selected = tabs.find(tab => tab.sessionId === selectedId)
@@ -1031,14 +1106,24 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       return null
     }
     // The editor may now belong to a different tab.
-    const draft = currentChatRef.current === oldId
-      ? { input: inputRef.current, attachments: attachmentsRef.current, mentions: mentionsRef.current }
-      : useChatStore.getState().sessions[oldId]?.composerDraft
-    if (draft && (draft.input.length > 0 || draft.attachments.length > 0)) {
-      setComposerDraft(newId, draft)
+    const draft = currentChatRef.current === oldId ? currentComposerDraft(oldId) : origin?.composerDraft
+    if (draft) {
+      const next = draft.phoneFirstTurn
+        ? { ...draft, phoneFirstTurn: { team: draft.phoneFirstTurn.team, repository } }
+        : draft
+      setComposerDraft(newId, next)
+      // The editor's unmount save must not recreate the old placeholder.
+      if (previousActiveTabIdRef.current === oldId) previousActiveTabIdRef.current = null
+      if (draft.phoneFirstTurn && workspace?.draftSessionId === oldId && workspace.newDraft) {
+        workspace.saveNewDraft({ ...workspace.newDraft, ...next, workDir }, workspace.newDraft.origin, newId)
+      } else {
+        workspace?.saveSessionDraft(newId, next)
+      }
     }
-    if (repositoryLaunchDraft) {
-      setRepositoryLaunchDraft(newId, repositoryLaunchDraft)
+    // The server has already applied a requested branch/worktree. A retry
+    // must use that checkout, while a folder pick starts a fresh selection.
+    if (!repository) {
+      setRepositoryLaunchDraft(newId, { workDir, branch: null, useWorktree: false })
     }
     useSessionRuntimeStore.getState().moveSelection(oldId, newId)
     disconnectSession(oldId)
@@ -1046,7 +1131,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     connectToSession(newId)
     deleteSession(oldId, 'placeholder').catch(() => {})
     return newId
-  }, [activeTabId, isLean])
+  }, [activeTabId, currentComposerDraft, isLean, workspace])
 
   const handleLaunchWorkDirChange = useCallback(async (newWorkDir: string) => {
     if (!activeTabId) return
@@ -1084,6 +1169,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       useUIStore.getState().addToast({ type: 'info', message: t(pendingSlashUiAction.message) })
       return
     }
+    const phoneDraft = activeTabId && workspace?.draftSessionId === activeTabId ? workspace.newDraft : undefined
+    const owner = connectionSignal()
     draftActions.edited()
     const text = input.trim()
     if (boundEngine && mentions.some(mention => (mention.kind === 'skill' || mention.kind === 'plugin') &&
@@ -1118,17 +1205,31 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     // Immediate local command: never enter the main turn, launch flow or queue.
     const sideQuestion = !isMemberSession ? parseSideQuestionCommand(text) : null
     if (sideQuestion !== null && activeTabId) {
-      void openSideChat(sideChat?.parentSessionId ?? activeTabId, { question: sideQuestion || undefined, submit: true })
-      setComposerInput('', [])
+      if (inputRef.current !== input) return
+      if (sideQuestion && !checkUserMessageBudget(userMessageFrame(sideQuestion))) return
+      const draft = { sessionId: activeTabId, input, mentions }
+      replaceComposerInput('', [])
+      const revision = inputRevision.current
+      saveComposerDraft(activeTabId)
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
       setPlusMenuOpen(false)
+      const tab = await openSideChat(sideChat?.parentSessionId ?? activeTabId, { question: sideQuestion || undefined, submit: true })
+      if (tab || owner.aborted) return
+      // The editor may now hold another draft, including an intentional
+      // empty one. Only the untouched source can take the command back.
+      if (currentChatRef.current === activeTabId && composerRef.current && inputRevision.current === revision &&
+          attachmentsRef.current === attachments && !composingRef.current) {
+        replaceComposerInput(draft.input, draft.mentions)
+      } else if (useChatStore.getState().sessions[activeTabId]) {
+        useSideChatStore.setState(state => ({ failedQuestions: [...state.failedQuestions, draft] }))
+      }
       return
     }
 
     if (pendingSlashUiAction?.type === 'panel') {
       setLocalSlashPanel(pendingSlashUiAction.command as LocalSlashCommandName)
-      setComposerInput('', [])
+      replaceComposerInput('', [])
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
       setPlusMenuOpen(false)
@@ -1138,7 +1239,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (pendingSlashUiAction?.type === 'settings') {
       useUIStore.getState().setPendingSettingsTab(pendingSlashUiAction.tab)
       useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
-      setComposerInput('', [])
+      replaceComposerInput('', [])
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
       setPlusMenuOpen(false)
@@ -1147,7 +1248,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
     if (pendingSlashUiAction?.type === 'model') {
       modelSelectorRef.current?.open()
-      setComposerInput('', [])
+      replaceComposerInput('', [])
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
       setPlusMenuOpen(false)
@@ -1170,25 +1271,28 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       hasWorkflowKeyword(input) &&
       (!runtimeSelection || runtimeSelection.providerId === null) &&
       supportsClaudeXHigh(runtimeSelection?.modelId ?? currentModel?.id ?? '')
-    const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
+    const serializedText = composerModelText(composerRef.current, input, mentions).trim()
+    if (!serializedText && !attachments.length && !hasWorkspaceReferences) return
     const slash = boundEngine && serializedText.startsWith('/') ? serializedText.split(/\s/, 1)[0]!.slice(1) : ''
     const skill = slash && allSlashCommands.find(command => command.name === slash)?.kind === 'skill'
       ? composerReferences.find(item => item.kind === 'skill' && item.name === slash) : undefined
     const prompt = skill ? skill.modelText + serializedText.slice(slash.length + 1) : serializedText
-    const joinedContent = [workspaceReferencePrompt, prompt].filter(Boolean).join('\n\n')
     // Agent Team armed in the + menu: the model gets the team instruction, the
     // bubble keeps what the user typed.
-    const sendAsTeam = capabilityMenu.agentTeamArmed && !isMemberSession
+    const sendAsTeam = agentTeamArmed && !isMemberSession
     if (engineState === 'active' && !sessionState?.antigravity?.image && composerAttachments.some(item =>
       item.type === 'image' || item.mimeType?.startsWith('image/') || /\.(?:png|jpe?g|webp|gif)$/i.test(item.name ?? ''))) {
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.imageUnsupported') })
       return
     }
-    if (sendAsTeam && agentTeamDisabledReason) {
-      useUIStore.getState().addToast({ type: 'info', message: agentTeamDisabledReason })
+    if (sendAsTeam && (agentTeamDisabledReason || isLean || !useSettingsStore.getState().agentTeamsEnabled)) {
+      useUIStore.getState().addToast({
+        type: 'info', message: agentTeamDisabledReason ?? t(isLean ? 'agentProfile.commandUnavailable' : 'chat.capabilities.teamsDisabled'),
+      })
       return
     }
-    const contentForModel = sendAsTeam ? withAgentTeamRequest(joinedContent) : joinedContent
+    const context = sendAsTeam ? withAgentTeamRequest(workspaceReferencePrompt) : workspaceReferencePrompt
+    const contentForModel = [context, prompt].filter(Boolean).join('\n\n')
     const displayContent = text || (
       workspaceReferences.length > 0
         ? t('chat.contextReferencesOnly', { count: workspaceReferences.length })
@@ -1237,7 +1341,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     const payload = [...uploadAttachmentPayload, ...workspaceAttachmentPayload]
     if (!isMemberSession && !checkUserMessageBudget(userMessageFrame(contentForModel, payload, sessionReferences, ultracode))) return
 
+    const submittedDraft = workspace?.getSessionDraft(activeTabId!)
     let targetSessionId = activeTabId!
+    if (retryingFirstTurn && !wsManager.isSynchronized(targetSessionId)) {
+      useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
+      return
+    }
     // A chat can wait a long time for its first message, and the server switches
     // the checkout to any launch branch that is not the current one. A branch the
     // controls chose on their own is decided again now, against the checkout as it
@@ -1246,13 +1355,26 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       const placeholderSessionId = targetSessionId
       const current = useChatStore.getState().sessions[placeholderSessionId]
       if (current?.isSwitchingProject || current?.isPreparingTurn) return
+      const retry = retryingFirstTurn ? watchPhoneFirstSend() : null
+      phoneRetryRef.current = retry
+      const unsubscribe = retry && wsManager.onConnectionState(placeholderSessionId, state => {
+        if (state !== 'connected') retry.abort()
+      })
       const controls = launchControlsRef.current
       setPreparingTurn(placeholderSessionId, true)
       try {
         const resolvedLaunchBranch = controls ? await controls.resolveLaunchBranch() : launchBranch
         const origin = useChatStore.getState().sessions[placeholderSessionId]
-        if (!origin?.isPreparingTurn || hasBoundEngine(origin) || isEngineUnresolved(origin)) return
-        if (resolvedLaunchBranch && (launchUseWorktree || resolvedLaunchBranch !== gitInfo?.branch)) {
+        if (owner.aborted || getPhoneWorkspace() !== workspace || !origin?.isPreparingTurn ||
+            hasBoundEngine(origin) || isEngineUnresolved(origin)) return
+        if (retry && (retry.signal.aborted || agentTeamRef.current !== sendAsTeam || (phoneDraft && workspace?.newDraft !== phoneDraft))) return
+        // Creation already accepted these options. Missing Git info must not
+        // cause another session or worktree to be created on every retry.
+        const prepared = retryingFirstTurn?.repository
+        const needsLaunch = prepared
+          ? resolvedLaunchBranch !== prepared.branch || launchUseWorktree !== Boolean(prepared.worktree)
+          : launchUseWorktree || resolvedLaunchBranch !== gitInfo?.branch
+        if (resolvedLaunchBranch && needsLaunch) {
           if (!canReplaceEmptySession(placeholderSessionId, origin)) return
           const newSessionId = await replaceEmptySession(activeLaunchWorkDir, {
             branch: resolvedLaunchBranch,
@@ -1260,9 +1382,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
           })
           if (!newSessionId) return
           targetSessionId = newSessionId
-          // Keep the placeholder continuous across the old-id -> new-id swap.
-          // sendMessage clears it in the same turn that appends the user row.
-          setPreparingTurn(targetSessionId, true)
+          if (retryingFirstTurn) return
         }
       } catch (error) {
         useUIStore.getState().addToast({
@@ -1271,15 +1391,27 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         })
         return
       } finally {
-        if (targetSessionId === placeholderSessionId) setPreparingTurn(placeholderSessionId, false)
+        unsubscribe?.()
+        retry?.abort()
+        if (phoneRetryRef.current === retry) phoneRetryRef.current = null
+        if (!owner.aborted && targetSessionId === placeholderSessionId) setPreparingTurn(placeholderSessionId, false)
       }
     }
 
+    if (owner.aborted || getPhoneWorkspace() !== workspace || (phoneDraft && workspace?.newDraft !== phoneDraft)) return
+    if (retryingFirstTurn && workspace?.getSessionDraft(targetSessionId) !== submittedDraft) return
     const targetSession = useChatStore.getState().sessions[targetSessionId]
     if (isEngineUnresolved(targetSession) || native !== usesNativeAgent(targetSession)) return
-    if (sendAsTeam && hasBoundEngine(targetSession)) return
+    if (sendAsTeam && (hasBoundEngine(targetSession) || !useSettingsStore.getState().agentTeamsEnabled ||
+        useSessionStore.getState().sessions.some(row => row.id === targetSessionId && row.agentProfile === 'lean'))) return
     const targetChatState = targetSession?.chatState ?? 'idle'
     const draft = {
+      composer: {
+        text: input,
+        mentions,
+        prefix: context ? context + '\n\n' : '',
+        slashSkill: skill ? { name: slash, modelText: skill.modelText } : undefined,
+      },
       sessionReferences,
       ...(ultracode ? { ultracode: true } : {}),
       displayContent,
@@ -1292,19 +1424,46 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         ...draft, content: contentForModel, attachments: payload,
       })) return
     } else if (!isMemberSession && targetChatState !== 'idle') {
+      if (retryingFirstTurn) return
       queueUserMessage(targetSessionId, { ...draft, content: contentForModel, attachments: payload })
     } else {
-      if (sendMessage(targetSessionId, contentForModel, payload, draft) === false) return
+      // Only an accepted send clears the replacement's placeholder with its user row.
+      const replaced = targetSessionId !== activeTabId
+      if (replaced) setPreparingTurn(targetSessionId, true)
+      try {
+        const send = () => sendMessage(targetSessionId, contentForModel, payload, draft)
+        const sent = retryingFirstTurn && workspace
+          ? workspace.transferFirstDraft(
+            targetSessionId,
+            phoneDraft ?? { ...submittedDraft, input, mentions, attachments, workDir: activeLaunchWorkDir, team: sendAsTeam },
+            phoneDraft?.origin ?? phoneDraft?.workDir,
+            contentForModel,
+            send,
+            { ...retryingFirstTurn, team: sendAsTeam },
+          )
+          : send()
+        if (sent === false) {
+          if (replaced) setPreparingTurn(targetSessionId, false)
+          return
+        }
+      } catch {
+        // A transport exception can follow the optimistic row. Leave delivery
+        // reconciliation to that row, including after a WebView restart.
+        if (replaced) setPreparingTurn(targetSessionId, false)
+        useUIStore.getState().addToast({ type: 'warning', message: t('teams.memberDeliveryUnknown') })
+      }
+    }
+    if (phoneDraft && workspace?.newDraft === phoneDraft && workspace.draftSessionId === activeTabId) {
+      workspace.saveNewDraft(undefined, phoneDraft.origin)
     }
     draftActions.remember(targetSessionId, text)
     recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
-    if (sendAsTeam) capabilityMenu.disarmAgentTeam()
     // The send can wait for the launch branch to be read again. If the user moved
     // to another chat meanwhile, the editor holds that chat's draft now, not what
     // was just sent: leave it alone. (The sent chat's saved draft is cleared below.)
     if (currentChatRef.current === activeTabId || currentChatRef.current === targetSessionId) {
-      invalidatePendingPastes()
-      setComposerInput('', [])
+      if (sendAsTeam) restoreTeamSelection(false)
+      replaceComposerInput('', [])
       setComposerAttachments([])
       setPlusMenuOpen(false)
       setSlashMenuOpen(false)
@@ -1312,9 +1471,11 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       setLocalSlashPanel(null)
     }
     const chatStore = useChatStore.getState()
+    if (workspace && submittedDraft && workspace.getSessionDraft(activeTabId!) === submittedDraft) workspace.saveSessionDraft(activeTabId!)
     chatStore.clearComposerDraft(activeTabId!)
     chatStore.clearRepositoryLaunchDraft(activeTabId!)
     if (targetSessionId !== activeTabId) {
+      workspace?.saveSessionDraft(targetSessionId)
       chatStore.clearComposerDraft(targetSessionId)
       chatStore.clearRepositoryLaunchDraft(targetSessionId)
     }
@@ -1435,76 +1596,8 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.native.textOnly') })
       return true
     }
-    const pasteGeneration = pasteGenerationRef.current
-    const pastedSessionId = activeTabId
-    void filesToComposerAttachments(files)
-      .then((nextAttachments) => {
-        if (pasteGeneration !== pasteGenerationRef.current) return
-        if (pastedSessionId !== previousActiveTabIdRef.current) return
-        if (nextAttachments.length === 0) return
-        setComposerAttachments((prev) => [...prev, ...nextAttachments])
-      })
-      .catch((error) => {
-        console.warn('[attachments] Failed to read pasted files', error)
-      })
+    readFiles(files)
     return true
-  }
-
-  const appendFiles = useCallback((files: FileList | File[]) => {
-    const generation = pasteGenerationRef.current
-    void filesToComposerAttachments(files)
-      .then((nextAttachments) => {
-        if (generation !== pasteGenerationRef.current) return
-        if (nextAttachments.length === 0) return
-        setComposerAttachments((prev) => [...prev, ...nextAttachments])
-      })
-      .catch((error) => {
-        console.warn('[attachments] Failed to read selected files', error)
-      })
-  }, [setComposerAttachments])
-
-  const appendAttachments = useCallback((nextAttachments: Attachment[]) => {
-    if (nextAttachments.length === 0) return
-    setComposerAttachments((prev) => [...prev, ...nextAttachments])
-  }, [setComposerAttachments])
-
-  const { isDragActive, dragHandlers } = useComposerFileDrop({
-    disabled: native || isMemberSession || composerDisabled,
-    panelRef,
-    onAttachments: appendAttachments,
-    onError: (error) => {
-      console.warn('[attachments] Failed to read dropped files', error)
-    },
-  })
-
-  const openAttachmentPicker = useCallback(() => {
-    setPlusMenuOpen(false)
-    if (!isDesktopRuntime()) {
-      fileInputRef.current?.click()
-      return
-    }
-
-    const generation = pasteGenerationRef.current
-    void selectNativeFileAttachments()
-      .then((nativeAttachments) => {
-        if (generation !== pasteGenerationRef.current) return
-        if (nativeAttachments) {
-          if (nativeAttachments.length > 0) {
-            setComposerAttachments((prev) => [...prev, ...nativeAttachments])
-          }
-          return
-        }
-        fileInputRef.current?.click()
-      })
-  }, [setComposerAttachments])
-
-  const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
-    if (isMemberSession) return
-    const files = event.target.files
-    if (!files) return
-
-    appendFiles(files)
-    event.target.value = ''
   }
 
   const removeAttachment = (id: string) => {
@@ -1512,23 +1605,18 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     if (activeTabId) removeWorkspaceReference(activeTabId, id)
   }
 
-  const startEditingQueuedMessage = (messageId: string, content: string) => {
-    setEditingQueuedMessageId(messageId)
-    setEditingQueuedMessageText(content)
+  const handleMentionClick = (mention: ComposerMention) => {
+    if (mention.kind === 'session' && mention.id) useTabStore.getState().openTab(mention.id, mention.label)
+    else setReferenceDetail(mention)
   }
 
   const saveQueuedMessageEdit = () => {
-    if (!activeTabId || !editingQueuedMessageId) return
-    const nextContent = editingQueuedMessageText.trim()
-    if (!nextContent) return
-    if (!updateQueuedUserMessage(activeTabId, editingQueuedMessageId, nextContent)) return
-    setEditingQueuedMessageId(null)
-    setEditingQueuedMessageText('')
-  }
-
-  const cancelQueuedMessageEdit = () => {
-    setEditingQueuedMessageId(null)
-    setEditingQueuedMessageText('')
+    if (!activeTabId || !queuedComposerRef.current || queuedComposingRef.current) return
+    // Enter can flush a ProseMirror transaction before React renders its projection.
+    const edit = useChatStore.getState().sessions[activeTabId]?.queuedEdit
+    if (!edit || edit.id !== queuedEdit?.id) return
+    const modelText = composerModelText(queuedComposerRef.current, edit.text, edit.mentions)
+    updateQueuedUserMessage(activeTabId, edit.id, { text: edit.text, mentions: edit.mentions, modelText })
   }
 
   const insertSlashCommand = () => {
@@ -1575,7 +1663,9 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
           label: t('chat.mobileSheet.model'),
           value: runtimeModelLabel,
           disabled: isActive,
-          onSelect: () => openFromComposerSheet(() => modelSelectorRef.current?.open()),
+          onSelect: () => openFromComposerSheet(() => {
+            if (currentChatRef.current === activeTabId) modelSelectorRef.current?.open()
+          }),
         },
       ] : []),
       ...(activeTabId ? [
@@ -1586,6 +1676,17 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
           onSelect: () => openFromComposerSheet(() => contextUsageRef.current?.open()),
         },
       ] : []),
+      ...(workspace?.browserViewer && activeTabId && sessionState?.browserActivities ? [{
+        key: 'browser',
+        icon: <Globe size={16} strokeWidth={1.75} aria-hidden="true" />,
+        label: t('workspace.launcher.browser'),
+        onSelect: () => openFromComposerSheet(() => {
+          if (currentChatRef.current !== activeTabId || getPhoneWorkspace() !== workspace) return
+          if (!workspace.openBrowser(activeTabId)) {
+            useUIStore.getState().addToast({ type: 'warning', message: t('workspace.browser.use.disconnected') })
+          }
+        }),
+      }] : []),
       // A lean session's badge and info button left the toolbar: beside the
       // model they squeezed its name to one letter. The mode is locked, so
       // this row only opens what it includes.
@@ -1607,6 +1708,14 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
       lean={isLean}
       ref={permissionSelectorRef}
       sessionId={activeTabId ?? undefined}
+      {...(retryingFirstTurn && activeTabId && {
+        value: resolvedPermissionMode,
+        onChange: (mode: PermissionMode) => {
+          // The server's mode confirmation may arrive after the branch read.
+          phoneRetryRef.current?.abort()
+          useChatStore.getState().setSessionPermissionMode(activeTabId, mode)
+        },
+      })}
       workDir={resolvedWorkDir}
       compact={useCompactControls}
       trigger={isMobileComposer ? 'elevatedOnly' : 'quiet'}
@@ -1660,7 +1769,10 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
         setComposerInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },
-      onAttachment: openAttachmentPicker,
+      onAttachment: (source) => {
+        setPlusMenuOpen(false)
+        void openPicker(source)
+      },
       onSlashTrigger: insertSlashCommand,
       onSaveWorkflow: () => setLocalSlashPanel('save-workflow'),
       onReferencesChanged: () => setReferencesVersion(version => version + 1),
@@ -1668,10 +1780,62 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
     },
   })
 
+  // The menu owns consent. Once confirmed, the choice belongs to the draft
+  // even if settings or the current engine later block new team requests.
+  const agentTeamArmed = teamRequested || capabilityMenu.agentTeamArmed
+  function restoreTeamSelection(requested = false) {
+    capabilityMenu.agentTeamsNotice.onClose()
+    capabilityMenu.disarmAgentTeam()
+    setTeamRequested(requested)
+    agentTeamRef.current = requested
+  }
+  const toolSections = useMemo(() => teamRequested ? capabilityMenu.sections.map(section => ({
+    ...section,
+    items: section.items.map(item => item.action?.type === 'toggleAgentTeam'
+      ? { ...item, switch: { checked: true, disabled: false }, disabledReason: undefined }
+      : item),
+  })) : capabilityMenu.sections, [capabilityMenu.sections, teamRequested])
+
+  useEffect(() => () => phoneRetryRef.current?.abort(), [
+    activeTabId, visible, agentTeamArmed, resolvedPermissionMode,
+  ])
+
+  // Android may destroy the WebView without an unmount. The first render
+  // after a tab change still holds the outgoing editor's projection.
+  useEffect(() => {
+    if (input !== inputRef.current || mentions !== mentionsRef.current || attachments !== attachmentsRef.current) return
+    if (capabilityMenu.agentTeamArmed) restoreTeamSelection(true)
+    if (!workspace || !activeTabId) return
+    const draft = currentComposerDraft(activeTabId)
+    if (workspace.draftSessionId === activeTabId) {
+      const previous = workspace.newDraft
+      workspace.saveNewDraft(draft
+        ? { ...previous, ...draft, team: agentTeamArmed, workDir: previous?.workDir ?? referenceCwd }
+        : undefined, previous?.origin, activeTabId)
+    } else if (activeTabType === 'session' && (draft || workspace.getSessionDraft(activeTabId))) {
+      workspace.saveSessionDraft(activeTabId, draft)
+    }
+  }, [activeTabId, activeTabType, workspace, input, mentions, attachments, agentTeamArmed, workspaceReferences,
+    currentComposerDraft, referenceCwd, retryingFirstTurn])
+
+  useEffect(() => {
+    if (!workspace || !activeTabId || activeTabType !== 'session' || !sessionState || !visible) return
+    const draft = reconcileFirstDraft(workspace, activeTabId, sessionState)
+    if (!draft || currentComposerDraft(activeTabId)) return
+    useChatStore.getState().setComposerDraft(activeTabId, {
+      ...draft,
+      phoneFirstTurn: { ...draft.phoneFirstTurn, team: draft.agentTeam ?? draft.phoneFirstTurn?.team ?? false },
+    })
+    setComposerInput(draft.input, draft.mentions ?? [])
+    setComposerAttachments(draft.attachments)
+    restoreTeamSelection(draft.agentTeam)
+    useUIStore.getState().addToast({ type: 'warning', message: t('teams.memberDeliveryUnknown') })
+  }, [workspace, activeTabId, activeTabType, sessionState, visible, currentComposerDraft, setComposerInput, setComposerAttachments, t])
+
   const composerPlaceholder =
     native && !isWorkspaceMissing
       ? t('settings.runtime.native.placeholder')
-      : capabilityMenu.agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
+      : agentTeamArmed && !isWorkspaceMissing && !questionPending && !isMemberSession
       ? t('chat.capabilities.teamPlaceholder')
       : isHeroComposer
       ? t('empty.placeholder')
@@ -1815,110 +1979,179 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
             />
           )}
 
+          {failedQuestion && (
+            <div className="flex min-w-0 items-center gap-2 px-2 py-1 text-sm text-[var(--color-text-secondary)]">
+              <span role="alert" className="shrink-0 text-xs">{t('chat.antigravity.rejected')}</span>
+              <span className="min-w-0 flex-1 truncate" title={failedQuestion.input}>
+                {failedQuestion.input}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={composerDisabled || !!input}
+                onClick={() => {
+                  if (inputRef.current || composingRef.current) return
+                  replaceComposerInput(failedQuestion.input, failedQuestion.mentions)
+                  dismissFailedQuestion()
+                  composerRef.current?.focus()
+                }}
+              >
+                {t('sidebar.restoreSession')}
+              </Button>
+              <IconButton
+                icon={<Trash2 size={14} aria-hidden="true" />}
+                label={t('common.delete')}
+                size="sm"
+                tone="muted"
+                hoverTone="danger"
+                onClick={dismissFailedQuestion}
+              />
+            </div>
+          )}
+
           {!native && !isMemberSession && activeTabId && queuedUserMessages.length > 0 && (
-            // Dashed outline cards stacked above the input, per §4 of the
-            // handoff. They used to be a full-bleed filled strip pinned to the
-            // panel's top edge, which read as part of the composer chrome
-            // rather than as messages waiting their turn.
             <div
               data-testid="pending-user-message-list"
-              className="flex flex-col gap-1.5 px-1 pb-1 pt-1"
+              className="max-h-[32vh] space-y-1.5 overflow-y-auto overscroll-contain p-1"
             >
               {queuedUserMessages.map((message) => {
-                const isEditing = editingQueuedMessageId === message.id
-                const actionLabel = message.delivery ? t('chat.antigravity.retry') : guideLabel
+                const isEditing = queuedEdit?.id === message.id
+                const canGuide = !message.delivery && (!message.paused || isActive)
+                const actionLabel = canGuide ? guideLabel : message.delivery ? t('chat.antigravity.retry') : t('common.send')
+                const descriptionId = `${queuedListId}-${message.id}`
+                const stacked = useCompactControls && !isEditing
+                const filenames = (message.displayAttachments ?? message.attachments)?.map(item =>
+                  item.name || (item.path && basenameOf(item.path)) ||
+                    t(item.type === 'image' ? 'openWith.fileType.image' : 'openWith.fileType.file')
+                ).join(' · ')
                 return (
                   <div
                     key={message.id}
                     data-testid="pending-user-message"
                     className={[
-                      'flex min-h-9 min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] py-1 pl-3 pr-1',
-                      // `--color-outline` rather than `--color-border`: a dashed
-                      // line at the lighter weight all but disappears.
+                      'min-h-9 min-w-0 items-center rounded-[var(--radius-md)] py-1 pl-2.5 pr-1',
+                      useCompactControls
+                        ? 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-1 gap-y-0.5'
+                        : 'flex gap-2.5',
                       'border border-dashed border-[var(--color-outline)]',
                       'text-[13px] text-[var(--color-text-secondary)]',
                     ].join(' ')}
                   >
-                    {/* The handoff labels the row in words rather than with a
-                        glyph; the arrow icon here was a stand-in from before
-                        the string existed. */}
-                    <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
+                    <span
+                      role={message.delivery ? 'alert' : undefined}
+                      className={`flex min-w-0 items-center gap-1 text-xs [overflow-wrap:anywhere] ${stacked ? 'col-start-2 row-start-1 justify-self-end pr-1.5' : ''}`}
+                    >
+                      {message.delivery && (
+                        <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-error)]" />
+                      )}
                       {message.delivery === 'uncertain' ? t('chat.antigravity.uncertain')
-                        : message.delivery === 'rejected' ? t('chat.antigravity.rejected') : t('chat.pendingMessageQueuedLabel')}
+                        : message.delivery === 'rejected' ? t('chat.antigravity.rejected')
+                        : sideChat && sessionState?.connectionState === 'connecting' ? t('status.connecting')
+                        : message.paused ? t('chat.activeGoal.paused') : t('chat.pendingMessageQueuedLabel')}
                     </span>
-                    {isEditing ? (
-                      <>
-                        <input
-                          value={editingQueuedMessageText}
-                          onChange={(event) => setEditingQueuedMessageText(event.target.value)}
+                    <div
+                      id={descriptionId}
+                      className={useCompactControls
+                        ? `row-start-1 min-w-0 pt-1 pr-1.5 ${stacked ? 'col-start-1' : 'col-span-full'}` : 'min-w-0 flex-1'}
+                    >
+                      {isEditing ? (
+                        <MentionComposer
+                          ref={queuedComposerRef}
+                          value={queuedEdit.text}
+                          mentions={queuedEdit.mentions}
+                          onMentionClick={handleMentionClick}
+                          onChange={(text, mentions) => setQueuedUserMessageEdit(activeTabId, message.id, { text, mentions })}
+                          onCompositionStart={() => { queuedComposingRef.current = true }}
+                          onCompositionEnd={() => { queuedComposingRef.current = false }}
                           onKeyDown={(event) => {
-                            if (event.key === 'Enter') {
-                              event.preventDefault()
-                              saveQueuedMessageEdit()
-                            }
-                            if (event.key === 'Escape') {
-                              event.preventDefault()
-                              cancelQueuedMessageEdit()
-                            }
+                            if (queuedComposingRef.current || event.isComposing || event.keyCode === 229) return false
+                            if (event.key !== 'Escape' && (event.key !== 'Enter' || event.shiftKey)) return false
+                            event.preventDefault()
+                            if (event.key === 'Escape') setQueuedUserMessageEdit(activeTabId, message.id)
+                            else saveQueuedMessageEdit()
+                            return true
                           }}
-                          aria-label={t('chat.pendingMessageEditInput')}
-                          className="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-text-primary)] outline-none focus:border-[var(--color-border-focus)]"
-                          autoFocus
+                          aria={{
+                            'aria-label': t('chat.pendingMessageEditInput'),
+                            'aria-describedby': filenames ? `${descriptionId}-files` : undefined,
+                          }}
+                          className="min-w-0"
+                          editorClassName="max-h-32 overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-text-primary)] outline-none focus:border-[var(--color-border-focus)]"
                         />
+                      ) : message.displayContent && (
+                        <div className="truncate font-medium text-[var(--color-text-primary)]" title={message.displayContent}>
+                          {message.displayContent}
+                        </div>
+                      )}
+                      {filenames && (
+                        <div className="flex min-w-0 items-center gap-1 text-xs">
+                          <Paperclip size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                          <span id={`${descriptionId}-files`} className={message.delivery ? '[overflow-wrap:anywhere]' : 'truncate'} title={filenames}>{filenames}</span>
+                        </div>
+                      )}
+                    </div>
+                    {isEditing ? (
+                      <div className="flex shrink-0 items-center gap-1">
                         <Button
                           variant="primary"
                           size="sm"
                           onClick={saveQueuedMessageEdit}
-                          disabled={!editingQueuedMessageText.trim()}
-                          className="shrink-0"
+                          disabled={!queuedEdit.text.trim()}
+                          aria-describedby={descriptionId}
+                          className={isMobileComposer ? 'min-h-11 min-w-11' : undefined}
                         >
                           {t('common.save')}
                         </Button>
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={cancelQueuedMessageEdit}
-                          className="shrink-0"
+                          onClick={() => setQueuedUserMessageEdit(activeTabId, message.id)}
+                          aria-describedby={descriptionId}
+                          className={isMobileComposer ? 'min-h-11 min-w-11' : undefined}
                         >
                           {t('common.cancel')}
                         </Button>
-                      </>
+                      </div>
                     ) : (
-                      <>
-                        <span className="min-w-0 flex-1 truncate font-medium" title={message.displayContent}>
-                          {message.displayContent || message.attachments?.map(item => item.name).join(', ')}
-                        </span>
-                        {/* The accent action of the three, per the handoff. Blocked
-                            while a question is waiting: sending now would race the
-                            prompt the model is blocked on. */}
+                      <div className={`flex shrink-0 items-center gap-1 ${stacked ? 'col-span-full justify-end' : ''}`}>
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={composerDisabled || engineState === 'failed'}
-                          onClick={() => hasDraft && !message.delivery ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
+                          disabled={composerDisabled || !sessionState || !canSendQueuedUserMessage(sessionState, message)}
+                          onClick={() => hasDraft && canGuide ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
                           aria-label={actionLabel}
+                          aria-describedby={descriptionId}
                           title={actionLabel}
-                          className="shrink-0"
-                          icon={<CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
+                          className={isMobileComposer ? 'min-h-11 min-w-11' : undefined}
+                          icon={message.delivery
+                            ? <RotateCw size={14} strokeWidth={1.75} aria-hidden="true" />
+                            : <CornerDownRight size={14} strokeWidth={1.75} aria-hidden="true" />}
                         >
-                          {message.delivery ? actionLabel : t('chat.pendingMessageGuide')}
+                          {canGuide ? t('chat.pendingMessageGuide') : actionLabel}
                         </Button>
                         <IconButton
+                          id={`${descriptionId}-edit`}
                           icon={<Pencil size={14} strokeWidth={1.75} aria-hidden="true" />}
                           label={t('chat.pendingMessageEdit')}
-                          size="sm"
+                          aria-describedby={descriptionId}
+                          size={isMobileComposer ? '2xl' : 'sm'}
                           tone="muted"
-                          onClick={() => startEditingQueuedMessage(message.id, message.displayContent)}
+                          disabled={!!queuedEdit}
+                          onClick={() => setQueuedUserMessageEdit(activeTabId, message.id, {
+                            text: message.composer?.text ?? message.displayContent,
+                            mentions: message.composer?.mentions ?? [],
+                          })}
                         />
                         <IconButton
                           icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
                           label={t('chat.pendingMessageDelete')}
-                          size="sm"
+                          aria-describedby={descriptionId}
+                          size={isMobileComposer ? '2xl' : 'sm'}
                           tone="muted"
                           hoverTone="danger"
                           onClick={() => removeQueuedUserMessage(activeTabId, message.id)}
                         />
-                      </>
+                      </div>
                     )}
                   </div>
                 )
@@ -1938,7 +2171,12 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
           )}
           {composerAttachments.length > 0 && (
             <div className="px-2 pt-2">
-              <AttachmentGallery attachments={composerAttachments} variant="composer" onRemove={removeAttachment} />
+              <AttachmentGallery
+                attachments={composerAttachments}
+                variant="composer"
+                onRemove={removeAttachment}
+                onFocusEditor={focusDraftEditor}
+              />
             </div>
           )}
 
@@ -1949,10 +2187,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                 rootRef={composerContainerRef}
                 value={input}
                 mentions={mentions}
-                onMentionClick={mention => {
-                  if (mention.kind === 'session' && mention.id) useTabStore.getState().openTab(mention.id, mention.label)
-                  else setReferenceDetail(mention)
-                }}
+                onMentionClick={handleMentionClick}
                 onChange={handleComposerChange}
                 onKeyDown={handleComposerKeyDown}
                 onPaste={handleComposerPaste}
@@ -1987,10 +2222,7 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
               rootRef={composerContainerRef}
               value={input}
               mentions={mentions}
-              onMentionClick={mention => {
-                  if (mention.kind === 'session' && mention.id) useTabStore.getState().openTab(mention.id, mention.label)
-                  else setReferenceDetail(mention)
-                }}
+              onMentionClick={handleMentionClick}
               onChange={handleComposerChange}
               onKeyDown={handleComposerKeyDown}
               onPaste={handleComposerPaste}
@@ -2049,20 +2281,23 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                         open={plusMenuOpen}
                         onOpenChange={setPlusMenuOpen}
                         settings={mobileComposerSettings}
-                        sections={capabilityMenu.sections}
+                        sections={toolSections}
                         cwd={referenceCwd}
                         referencesLoading={referenceCurrent?.loading ?? true}
                         referencesError={referenceCurrent?.error}
                         onSelectFile={insertToolMention}
-                        onAction={capabilityMenu.onAction}
+                        onAction={action => {
+                          if (teamRequested && action.type === 'toggleAgentTeam') restoreTeamSelection(false)
+                          else capabilityMenu.onAction(action)
+                        }}
                       />
                       <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
                       <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
                     </>
                   )}
 
-                  {capabilityMenu.agentTeamArmed && !isMemberSession ? (
-                    <AgentTeamChip touch={isMobileComposer} onRemove={capabilityMenu.disarmAgentTeam} />
+                  {agentTeamArmed && !isMemberSession ? (
+                    <AgentTeamChip touch={isMobileComposer} onRemove={() => restoreTeamSelection(false)} />
                   ) : null}
 
                   {isLean && !isMobileComposer ? <AgentProfileChip /> : null}
@@ -2150,18 +2385,19 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
                   onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}
                   runtimeKey={activeTabId}
                   lockedProviderId={sideChat ? runtimeSelection?.providerId ?? null : undefined}
-                  disabled={isActive}
+                  disabled={!visible || dictationLive || isActive}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
                 />
               )}
               {memberRuntimeSelection && (
                 <ModelSelector
+                  key={memberCliSessionId}
                   runtimeSelection={memberRuntimeSelection}
                   onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}
                   onRuntimeSelectionChange={handleMemberRuntimeChange}
                   effortEditable
-                  disabled={isActive || memberRuntimeSaving}
+                  disabled={!visible || dictationLive || isActive || memberRuntimeSaving}
                   compact={useCompactControls}
                   fluid={isMobileComposer}
                 />
@@ -2227,13 +2463,13 @@ export function ChatInput({ variant = 'default', compact = false, sessionId, vis
 
         </div>
 
-        {!native && <input ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />}
+        {!native && <input key={pickerKey} ref={fileInputRef} type="file" multiple className="hidden" onChange={handleFileSelect} />}
 
         {/* On a phone, a session under way names its project in the top bar;
             only a session still choosing where to run needs the picker here. */}
         {!isMemberSession && !showLocationInToolbar && !(isMobileComposer && messageCount > 0) && (
           <div className={useCompactControls ? 'mt-2 flex min-w-0 px-1' : 'mt-3 px-1'}>
-            {native || messageCount > 0 ? (
+            {!showLaunchControls ? (
               <ProjectContextChip
                 workDir={resolvedWorkDir}
                 projectRoot={activeSession?.projectRoot}

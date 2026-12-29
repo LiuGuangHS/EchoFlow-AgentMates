@@ -102,9 +102,11 @@ afterAll(async () => {
   Object.assign(process.env, originalEnvironment)
   if (originalMacro === undefined) delete globals.MACRO
   else globals.MACRO = originalMacro
-  bootstrap.setCwdState(originalDirectories.cwd)
-  bootstrap.setOriginalCwd(originalDirectories.original)
-  bootstrap.setProjectRoot(originalDirectories.project)
+  if (originalDirectories) {
+    bootstrap.setCwdState(originalDirectories.cwd)
+    bootstrap.setOriginalCwd(originalDirectories.original)
+    bootstrap.setProjectRoot(originalDirectories.project)
+  }
   await rm(sandbox, { recursive: true, force: true })
 })
 
@@ -151,8 +153,13 @@ const summarize = () => compact.streamCompactSummary({
     toolUseContext: context, forkContextMessages: [] },
 })
 
+function summaryMessage(text: string): AssistantMessage {
+  // A string input replaces an empty response with the no-content placeholder.
+  return messages.createAssistantMessage({ content: [{ type: 'text', text, citations: null }] })
+}
+
 function blankAfter(response: AssistantMessage): AssistantMessage {
-  const blank = messages.createAssistantMessage({ content: [{ type: 'text', text: '' }] })
+  const blank = summaryMessage('')
   blank.message.id = response.message.id
   blank.requestId = response.requestId
   return blank
@@ -186,10 +193,10 @@ for (const useCache of [true, false]) {
         cacheSharing = useCache
         const successful = messages.createAssistantMessage({ content: 'valid summary' })
         const failed = {
-          ...messages.createAssistantMessage({ content: [{ type: 'text',
-            text: errorKind === 'blank-api' ? '' : errorKind === 'prompt-too-long' ? 'Prompt is too long'
+          ...summaryMessage(
+            errorKind === 'blank-api' ? '' : errorKind === 'prompt-too-long' ? 'Prompt is too long'
               : errorKind === 'abort' ? 'Request was aborted.' : 'API Error: terminal failure',
-          }] }),
+          ),
           ...(errorKind !== 'prompt-too-long' ? { isApiErrorMessage: true } : {}),
           ...(errorKind === 'max-tokens' ? { error: 'max_output_tokens' as const } : {}),
         }
@@ -329,7 +336,7 @@ test('a blank-only fork still falls back while carrying its shared budget and ab
   forkSpy.mockImplementation(async params => {
     expect(params.overrides?.apiAttemptBudget).toBe(originalBudget)
     expect(params.overrides?.abortController).toBe(context.abortController)
-    return { messages: [messages.createAssistantMessage({ content: [{ type: 'text', text: '' }] })],
+    return { messages: [summaryMessage('')],
       totalUsage: { input_tokens: 0, output_tokens: 0 } } as never
   })
   const result = await summarize()
@@ -341,14 +348,16 @@ test('a blank-only fork still falls back while carrying its shared budget and ab
 
 test('a blank-only streaming response is returned once for the caller to reject', async () => {
   cacheSharing = false
-  const blank = messages.createAssistantMessage({ content: [{ type: 'text', text: '' }] })
+  const blank = summaryMessage('')
   streamSpy = spyOn(claudeApi, 'queryModelWithStreaming').mockImplementation(async function* () { yield blank } as never)
-  expect(await summarize()).toBe(blank)
+  const result = await summarize()
+  expect(result).toBe(blank)
+  expect(result.message.content).toEqual([{ type: 'text', text: '', citations: null }])
   expect(streamSpy).toHaveBeenCalledTimes(1)
 })
 
 test('an exhausted blank-only fork returns its response without another API attempt', async () => {
-  const blank = messages.createAssistantMessage({ content: [{ type: 'text', text: '' }] })
+  const blank = summaryMessage('')
   forkSpy.mockImplementation(async () => {
     budget.remaining = 0
     return { messages: [blank], totalUsage: { input_tokens: 0, output_tokens: 0 } } as never

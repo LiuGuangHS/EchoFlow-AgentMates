@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -39,7 +40,8 @@ describe('proxy protocol trace summaries', () => {
         const response = apiFormat === 'openai_chat'
           ? { id: 'fixture', choices: [{ index: 0, message: { content: 'fixture' }, finish_reason: 'length' }], usage }
           : { id: 'fixture', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [], usage }
-        const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = offlineFetch(async () => {
           if (!stream) return Response.json(response)
           const prefix = apiFormat === 'openai_chat'
             ? `data:${JSON.stringify({ choices: [{ delta: { content: 'a'.repeat(1024) } }] })}\n\n`
@@ -68,7 +70,7 @@ describe('proxy protocol trace summaries', () => {
             : { responseStatus: 'incomplete', incompleteReason: 'max_output_tokens' })
           if (stream) expect(completed?.response?.bodySnapshot?.truncated).toBe(true)
         } finally {
-          fetchMock.mockRestore()
+          globalThis.fetch = originalFetch
           callMock.mockRestore()
           eventMock.mockRestore()
         }

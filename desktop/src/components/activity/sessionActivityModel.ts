@@ -12,6 +12,7 @@ import {
   isVisibleSessionBackgroundTask,
 } from '../../lib/backgroundTasks'
 import { toAgentIdRef } from '../../api/subagents'
+import { workflowMemberStatus, type WorkflowMemberStatus } from '../../stores/workflowStore'
 import type { WorkflowAgentEvent, WorkflowRun } from '../../types/workflow'
 import type { DelegatedSessionRow } from '../sessionDelegation/sessionDelegationModel'
 
@@ -25,6 +26,7 @@ export type ActivityRow = {
   label: string
   status: ActivityStatus
   cached?: boolean
+  workflowStatus?: WorkflowMemberStatus
   description?: string
   summary?: string
   toolUseId?: string
@@ -1092,44 +1094,61 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
   }
 
   const rows: ActivityRow[] = []
+  if (run.status === 'failed' || (run.status === 'stopped' && !run.progress.some(row => row.type === 'workflow_agent'))) {
+    rows.push({
+      id: `${run.taskId}-outcome`,
+      section: 'workflow',
+      label: run.workflowName,
+      status: run.status,
+      summary: run.error,
+      workflowName: run.workflowName,
+      openable: false,
+    })
+  }
   for (const [phaseIndex, title] of [...phaseTitles.entries()].sort(([a], [b]) => a - b)) {
     const agents = (agentsByPhase.get(phaseIndex) ?? [])
       .slice()
       .sort((a, b) => a.index - b.index)
-    if (agents.length === 0 && !title) continue
+    if (agents.length === 0 && (!title || run.status !== 'running')) continue
     // Agents emitted before any `phase()` call — and every agent of a run
     // recorded before phases were persisted — have no title. The run's name
     // says more about them than "Phase 0" does, and it also tells two runs in
     // the same session apart.
     const groupLabel = title || run.workflowName
-    const done = agents.filter(
-      agent => agent.state === 'done' || agent.state === 'error',
-    ).length
+    const members = agents.map(agent => {
+      const outcome = workflowMemberStatus(agent, run.status)
+      return { agent, outcome, status: workflowActivityStatus(outcome) }
+    })
+    const statuses = members.map(member => member.status)
+    const done = statuses.filter(status => status !== 'pending' && status !== 'running').length
 
     rows.push({
       id: `${run.taskId}-phase-${phaseIndex}`,
       section: 'workflow',
       label: groupLabel,
-      status: workflowPhaseStatus(agents),
+      status: workflowPhaseStatus(statuses),
       groupProgress: { done, total: agents.length },
       workflowName: run.workflowName,
       openable: false,
     })
 
-    for (const agent of agents) {
+    for (const { agent, status, outcome } of members) {
+      const ref = agent.agentId && outcome !== 'queued' && outcome !== 'notStarted' && !agent.blocked
+        ? toAgentIdRef(agent.agentId) : undefined
       rows.push({
         id: `${run.taskId}-agent-${agent.index}`,
         section: 'workflow',
         label: agent.label,
-        status: workflowAgentStatus(agent),
-        cached: agent.cached,
+        status,
+        workflowStatus: outcome,
+        cached: outcome === 'completed' && agent.cached === true,
         group: groupLabel,
-        summary: agent.resultPreview,
-        toolUseId: agent.agentId ? toAgentIdRef(agent.agentId) : undefined,
+        summary: outcome === 'failed' ? agent.error : agent.resultPreview,
+        toolUseId: ref,
         taskType: 'local_agent',
         workflowName: run.workflowName,
         usage: agent.tokens ? { totalTokens: agent.tokens } : undefined,
-        openable: Boolean(agent.agentId),
+        openable: Boolean(ref),
       })
     }
   }
@@ -1137,22 +1156,18 @@ function buildWorkflowRows(run: WorkflowRun): ActivityRow[] {
   return rows
 }
 
-function workflowAgentStatus(agent: WorkflowAgentEvent): ActivityStatus {
-  if (agent.state === 'done') return 'completed'
-  if (agent.state === 'error') return 'failed'
-  if (agent.state === 'progress') return 'running'
-  return 'pending'
+function workflowActivityStatus(outcome: WorkflowMemberStatus): ActivityStatus {
+  if (outcome === 'queued') return 'pending'
+  if (outcome === 'skipped' || outcome === 'interrupted' || outcome === 'notStarted') return 'stopped'
+  return outcome
 }
 
-function workflowPhaseStatus(agents: WorkflowAgentEvent[]): ActivityStatus {
-  if (agents.length === 0) return 'pending'
-  if (agents.some(agent => agent.state === 'progress')) return 'running'
-  if (agents.every(agent => agent.state === 'done' || agent.state === 'error')) {
-    return agents.some(agent => agent.state === 'error') ? 'failed' : 'completed'
-  }
-  return agents.some(agent => agent.state === 'done' || agent.state === 'error')
-    ? 'running'
-    : 'pending'
+function workflowPhaseStatus(statuses: ActivityStatus[]): ActivityStatus {
+  if (statuses.includes('running')) return 'running'
+  if (!statuses.length || statuses.every(status => status === 'pending')) return 'pending'
+  if (statuses.includes('pending')) return 'running'
+  if (statuses.includes('failed')) return 'failed'
+  return statuses.includes('stopped') ? 'stopped' : 'completed'
 }
 
 function buildOutputRow(key: string, outputFile: string): ActivityRow {

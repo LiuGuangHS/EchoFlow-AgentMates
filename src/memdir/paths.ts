@@ -1,23 +1,25 @@
 import memoize from 'lodash-es/memoize.js'
 import { homedir } from 'os'
-import { isAbsolute, join, normalize, sep } from 'path'
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'path'
 import {
   getIsNonInteractiveSession,
   getProjectRoot,
 } from '../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import {
-  getClaudeConfigHomeDir,
-  isEnvDefinedFalsy,
-  isEnvTruthy,
-} from '../utils/envUtils.js'
-import { findCanonicalGitRoot } from '../utils/git.js'
-import { sanitizePath } from '../utils/path.js'
+import { getClaudeConfigHomeDir, isEnvDefinedFalsy, isEnvTruthy } from '../utils/envUtils.js'
 import { resolveManagedStoragePath } from '../utils/managedStoragePath.js'
 import {
   getInitialSettings,
   getSettingsForSource,
 } from '../utils/settings/settings.js'
+import {
+  checkMemoryLink,
+  checkProjectMemoryDirectory,
+  getMemoryBaseDir,
+  projectMemoryIdentity,
+} from './projectMemory.js'
+
+export { getMemoryBaseDir }
 
 /**
  * Whether auto-memory features are enabled (memdir, agent memory, past session search).
@@ -75,19 +77,6 @@ export function isExtractModeActive(): boolean {
     !getIsNonInteractiveSession() ||
     getFeatureValue_CACHED_MAY_BE_STALE('tengu_slate_thimble', false)
   )
-}
-
-/**
- * Returns the base directory for persistent memory storage.
- * Resolution order:
- *   1. CLAUDE_CODE_REMOTE_MEMORY_DIR env var (explicit override, set in CCR)
- *   2. ~/.claude (default config home)
- */
-export function getMemoryBaseDir(): string {
-  if (process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR) {
-    return resolveManagedStoragePath(process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR, 'CLAUDE_CODE_REMOTE_MEMORY_DIR')
-  }
-  return getClaudeConfigHomeDir()
 }
 
 const AUTO_MEM_DIRNAME = 'memory'
@@ -153,7 +142,7 @@ function validateMemoryPath(
 /**
  * Direct override for the full auto-memory directory path via env var.
  * When set, getAutoMemPath()/getAutoMemEntrypoint() return this path directly
- * instead of computing `{base}/projects/{sanitized-cwd}/memory/`.
+ * instead of computing `{base}/projects/{memory-id}/memory/`.
  *
  * Used by Cowork to redirect memory to a space-scoped mount where the
  * per-session cwd (which contains the VM process name) would otherwise
@@ -177,11 +166,11 @@ function getAutoMemPathOverride(): string | undefined {
  * isAutoMemPath() matches and hasAutoMemPathOverride() is false). This follows
  * the same pattern as hasSkipDangerousModePermissionPrompt() etc.
  */
-function getAutoMemPathSetting(): string | undefined {
+function getAutoMemPathSetting(cwd: string): string | undefined {
   const dir =
     getSettingsForSource('policySettings')?.autoMemoryDirectory ??
     getSettingsForSource('flagSettings')?.autoMemoryDirectory ??
-    getSettingsForSource('localSettings')?.autoMemoryDirectory ??
+    getSettingsForSource('localSettings', cwd)?.autoMemoryDirectory ??
     getSettingsForSource('userSettings')?.autoMemoryDirectory
   return validateMemoryPath(dir, true)
 }
@@ -196,13 +185,42 @@ export function hasAutoMemPathOverride(): boolean {
   return getAutoMemPathOverride() !== undefined
 }
 
-/**
- * Returns the canonical git repo root if available, otherwise falls back to
- * the stable project root. Uses findCanonicalGitRoot so all worktrees of the
- * same repo share one auto-memory directory (anthropics/claude-code#24382).
- */
-function getAutoMemBase(): string {
-  return findCanonicalGitRoot(getProjectRoot()) ?? getProjectRoot()
+// The desktop host always supplies a legacy absolute-path slug. Its cached
+// Git root can predate a worktree replacement, so recalculate from CALLER_DIR.
+// Custom paths and SDK calls still take precedence over local settings.
+function desktopProjectForOverride(override: string): string | undefined {
+  const entry = process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT
+  const cwd = process.env.CALLER_DIR
+  if (!cwd || !isAbsolute(cwd) || (entry !== 'claude-desktop' && entry !== 'claude-desktop-team-worker')) return
+  const slug = basename(dirname(override))
+  if (!/^(?:-|[a-z]--)[a-z0-9-]*$/i.test(slug)) return
+  const legacy = join(getClaudeConfigHomeDir(), 'projects', slug, AUTO_MEM_DIRNAME)
+  return override === legacy.normalize('NFC') + sep ? cwd : undefined
+}
+
+// Bootstrap uses NFC for display and session history. Keep native spelling
+// for memory when the launch directory and that stable root agree.
+function nativeLaunchRoot(): string {
+  const root = getProjectRoot()
+  try {
+    const cwd = process.cwd()
+    if (cwd.normalize('NFC') === root) return cwd
+  } catch {
+    // The original cwd may already have been removed.
+  }
+  return root
+}
+
+// An older desktop host passes its calculated default as an environment
+// override. A real SDK override still takes precedence over trusted settings.
+export function getMemoryLaunchOptions() {
+  const host = getAutoMemPathOverride()
+  const desktop = host ? desktopProjectForOverride(host) : undefined
+  const cwd = desktop ?? nativeLaunchRoot()
+  return {
+    cwd,
+    override: (desktop ? undefined : host) ?? getAutoMemPathSetting(cwd),
+  }
 }
 
 /**
@@ -211,7 +229,7 @@ function getAutoMemBase(): string {
  * Resolution order:
  *   1. CLAUDE_COWORK_MEMORY_PATH_OVERRIDE env var (full-path override, used by Cowork)
  *   2. autoMemoryDirectory in settings.json (trusted sources only: policy/local/user)
- *   3. <memoryBase>/projects/<sanitized-git-root>/memory/
+ *   3. <memoryBase>/projects/<memory-id>/memory/
  *      where memoryBase is resolved by getMemoryBaseDir()
  *
  * Memoized: render-path callers (collapseReadSearchGroups → isAutoManagedMemoryFile)
@@ -221,17 +239,35 @@ function getAutoMemBase(): string {
  * env vars / settings.json / CLAUDE_CONFIG_DIR are session-stable in
  * production and covered by per-test cache.clear.
  */
-export const getAutoMemPath = memoize(
-  (): string => {
-    const override = getAutoMemPathOverride() ?? getAutoMemPathSetting()
+const memorySelection = memoize(
+  () => {
+    const { cwd, override } = getMemoryLaunchOptions()
     if (override) {
-      return resolveManagedStoragePath(override, 'auto-memory directory') + sep
+      const directory = resolveManagedStoragePath(override, 'auto-memory directory')
+      const project = dirname(directory)
+      const managedProject = basename(dirname(project)) === 'projects' &&
+        directory === join(project, AUTO_MEM_DIRNAME)
+      return { directory: directory + sep, project: managedProject ? project : undefined }
     }
-    const projectsDir = join(getMemoryBaseDir(), 'projects')
-    return resolveManagedStoragePath(join(projectsDir, sanitizePath(getAutoMemBase()), AUTO_MEM_DIRNAME), 'auto-memory directory') + sep
+    const projects = resolveManagedStoragePath(join(getMemoryBaseDir(), 'projects'), 'auto-memory projects')
+    const { id } = projectMemoryIdentity(cwd)
+    const project = join(projects, id)
+    return { project, cwd, id, directory: join(project, AUTO_MEM_DIRNAME) + sep }
   },
   () => getProjectRoot(),
 )
+
+export function getAutoMemPath(): string {
+  const selection = memorySelection()
+  if (selection.project) {
+    if (selection.cwd && projectMemoryIdentity(selection.cwd).id !== selection.id) {
+      throw new Error('Project changed since launch. Restart to select its memory.')
+    }
+    checkProjectMemoryDirectory(selection.project)
+  }
+  return resolveManagedStoragePath(selection.directory, 'auto-memory directory') + sep
+}
+getAutoMemPath.cache = memorySelection.cache
 
 /**
  * Returns the daily log file path for the given date (defaults to today).
@@ -246,7 +282,7 @@ export function getAutoMemDailyLogPath(date: Date = new Date()): string {
   const yyyy = date.getFullYear().toString()
   const mm = (date.getMonth() + 1).toString().padStart(2, '0')
   const dd = date.getDate().toString().padStart(2, '0')
-  return join(getAutoMemPath(), 'logs', yyyy, mm, `${yyyy}-${mm}-${dd}.md`)
+  return getAutoMemChildPath('logs', yyyy, mm, `${yyyy}-${mm}-${dd}.md`)
 }
 
 /**
@@ -254,7 +290,23 @@ export function getAutoMemDailyLogPath(date: Date = new Date()): string {
  * Follows the same resolution order as getAutoMemPath().
  */
 export function getAutoMemEntrypoint(): string {
-  return join(getAutoMemPath(), AUTO_MEM_ENTRYPOINT_NAME)
+  return getAutoMemChildPath(AUTO_MEM_ENTRYPOINT_NAME)
+}
+
+export function getAutoMemChildPath(...parts: string[]): string {
+  const directory = getAutoMemPath()
+  const file = join(directory, ...parts)
+  if (!file.startsWith(directory)) throw new Error('Path escapes memory directory')
+  checkAutoMemoryFile(directory, file)
+  return file
+}
+
+function checkAutoMemoryFile(directory: string, file: string): void {
+  let child = directory
+  for (const part of file.slice(directory.length).split(sep)) {
+    child = join(child, part)
+    checkMemoryLink(directory, child)
+  }
 }
 
 /**
@@ -273,5 +325,12 @@ export function getAutoMemEntrypoint(): string {
 export function isAutoMemPath(absolutePath: string): boolean {
   // SECURITY: Normalize to prevent path traversal bypasses via .. segments
   const normalizedPath = normalize(absolutePath)
-  return normalizedPath.startsWith(getAutoMemPath())
+  try {
+    const { directory } = memorySelection()
+    if (!normalizedPath.startsWith(directory)) return false
+    checkAutoMemoryFile(getAutoMemPath(), normalizedPath)
+    return true
+  } catch {
+    return false
+  }
 }

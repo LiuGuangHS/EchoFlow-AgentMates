@@ -12,6 +12,7 @@ import { isAppForeground } from '../core/appVisibility'
 import { foregroundGate } from '../core/foregroundGate'
 import * as Notifications from 'expo-notifications'
 import { backgroundDuty, pushRegistrations, pushTokens, useApp, useConnection } from './AppContext'
+import type { DutyHost } from './backgroundDuty'
 import { usePreferences } from './PreferencesContext'
 import { subscribePermissionDecided } from './notifyPromptGate'
 import { ensureNotificationChannel } from './notificationChannel'
@@ -57,6 +58,17 @@ function RegisterHost({
       return
     }
     let observedToken: string | undefined
+    // The computer already accepted this registration. Retry just the local
+    // handoff within this connection and preferences lifetime.
+    let pendingDuty: DutyHost | undefined
+    const installDuty = (host: DutyHost) => {
+      if (!backgroundDuty.set(id, host)) {
+        pendingDuty = host
+        return { info: { status: 'error', provider: 'desktop', issue: 'storage' }, retry: true } as const
+      }
+      pendingDuty = undefined
+      return { info: { status: 'registered', provider: 'desktop' } } as const
+    }
     const recovery = new PushRegistrationRecovery(async (signal, nativeToken) => {
       let stage: PushStage = 'permission'
       const check = () => {
@@ -66,6 +78,7 @@ function RegisterHost({
         const permission = await Notifications.getPermissionsAsync()
         check()
         if (!permission.granted) {
+          pendingDuty = undefined
           backgroundDuty.set(id, undefined)
           // Revocation proofs remain durable if the computer is offline. A cleanup
           // failure must not hide the already-known system permission state.
@@ -76,6 +89,7 @@ function RegisterHost({
             return { info: { ...pushRegistrationFailure(error, 'registration').info, status: 'permissionRequired' } }
           }
         }
+        if (pendingDuty) return installDuty(pendingDuty)
         // The computer decides which channel can reach this phone, and so which token to fetch.
         stage = 'host'
         const configured = await client.get<HostPushStatus>('/api/sessions/mobile-push', { signal })
@@ -123,15 +137,16 @@ function RegisterHost({
         check()
         if (result.registered && result.id) {
           // Nothing to wait for when every reminder is off; don't hold a connection for it.
-          backgroundDuty.set(id, provider === 'desktop' && (decisions || completed || errors)
-            ? {
-                hostId: id,
-                hostName: client.host.name || '电脑',
-                origin: client.host.url,
-                headers: connectionHeaders(client.host, credential ?? ''),
-                token,
-              }
-            : undefined)
+          if (provider === 'desktop' && (decisions || completed || errors)) {
+            return installDuty({
+              hostId: id,
+              hostName: client.host.name || '电脑',
+              origin: client.host.url,
+              headers: connectionHeaders(client.host, credential ?? ''),
+              token,
+            })
+          }
+          backgroundDuty.set(id, undefined)
           // Registered is not reachable: say so when the computer's sends through Expo fail.
           const failure = relayFailure(provider, configured)
           return { info: failure

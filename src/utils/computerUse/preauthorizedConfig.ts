@@ -85,11 +85,9 @@ function isStoredAuthorizedApp(value: unknown): value is StoredAuthorizedApp {
   return value.authorizedAt === undefined || typeof value.authorizedAt === 'string'
 }
 
-export function parseStoredComputerUseConfig(
-  value: unknown,
-): StoredComputerUseConfig | null {
-  if (!isPlainObject(value)) return null
-  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return null
+function isStoredComputerUseConfig(value: unknown): value is StoredComputerUseConfig {
+  if (!isPlainObject(value)) return false
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return false
   if (
     value.authorizedApps !== undefined
     && (
@@ -97,13 +95,13 @@ export function parseStoredComputerUseConfig(
       || !value.authorizedApps.every(isStoredAuthorizedApp)
     )
   ) {
-    return null
+    return false
   }
   if (value.grantFlags !== undefined) {
-    if (!isPlainObject(value.grantFlags)) return null
+    if (!isPlainObject(value.grantFlags)) return false
     for (const flag of ['clipboardRead', 'clipboardWrite', 'systemKeyCombos'] as const) {
       if (value.grantFlags[flag] !== undefined && typeof value.grantFlags[flag] !== 'boolean') {
-        return null
+        return false
       }
     }
   }
@@ -112,39 +110,27 @@ export function parseStoredComputerUseConfig(
     && value.pythonPath !== null
     && typeof value.pythonPath !== 'string'
   ) {
-    return null
+    return false
   }
+  return true
+}
 
-  return {
-    ...value,
-    ...(value.enabled === undefined ? {} : { enabled: value.enabled }),
-    ...(value.authorizedApps === undefined
-      ? {}
-      : {
-          authorizedApps: value.authorizedApps.map(app => ({
-            ...app,
-            bundleId: app.bundleId.trim(),
-            displayName: app.displayName.trim(),
-          })),
-        }),
-    ...(value.grantFlags === undefined
-      ? {}
-      : {
-          grantFlags: {
-            ...value.grantFlags,
-            ...(value.grantFlags.clipboardRead === undefined
-              ? {}
-              : { clipboardRead: value.grantFlags.clipboardRead }),
-            ...(value.grantFlags.clipboardWrite === undefined
-              ? {}
-              : { clipboardWrite: value.grantFlags.clipboardWrite }),
-            ...(value.grantFlags.systemKeyCombos === undefined
-              ? {}
-              : { systemKeyCombos: value.grantFlags.systemKeyCombos }),
-          },
-        }),
-    ...(value.pythonPath === undefined ? {} : { pythonPath: value.pythonPath }),
+export function parseStoredComputerUseConfig(
+  value: unknown,
+): StoredComputerUseConfig | null {
+  if (!isStoredComputerUseConfig(value)) return null
+
+  // Preserve unknown settings, including fields on legacy app and flag records.
+  const config = { ...value }
+  if (config.authorizedApps) {
+    config.authorizedApps = config.authorizedApps.map(app => ({
+      ...app,
+      bundleId: app.bundleId.trim(),
+      displayName: app.displayName.trim(),
+    }))
   }
+  if (config.grantFlags) config.grantFlags = { ...config.grantFlags }
+  return config
 }
 
 export function buildPreAuthorizedAppGrants(

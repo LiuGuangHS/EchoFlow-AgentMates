@@ -11,6 +11,7 @@ import { fingerprintInputs } from '../mobile-release'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
 import { createSandboxedTestEnvironment, resolveTestNodeExecutable } from './test-environment'
+import { releaseAssetBytes } from './release-asset-fixture'
 
 describe('release desktop workflow', () => {
   function readReleaseWorkflow() {
@@ -1048,7 +1049,7 @@ describe('release desktop workflow', () => {
     for (const dir of [payloads, raw, evidence]) mkdirSync(dir, { recursive: true })
     const previous = {
       id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false, previous_release_sha: '3'.repeat(40),
-      candidate_version: version, candidate_sha: '1'.repeat(40), run_id: 123,
+      candidate_version: version, candidate_sha: '1'.repeat(40), run_id: 123, candidate_draft_id: 42,
       assets: [] as { name: string; state: string; digest: string }[],
     }
     for (const row of releaseMatrix()) {
@@ -1062,18 +1063,19 @@ describe('release desktop workflow', () => {
         schemaVersion: 1, status: 'passed', target, nativeArch: row.arch, releaseSha: previous.candidate_sha,
         ...(target.startsWith('windows-') && { source: { name: old, version: '1.2.2', sha256: previousSha256 } }),
         previousReportedVersion: '1.2.2',
-        installerSha256: createHash('sha256').update(installer).digest('hex'), previousSha256,
+        installerSha256: createHash('sha256').update(releaseAssetBytes(installer)).digest('hex'), previousSha256,
         previousVersion: '1.2.2', upgradedVersion: version, relaunchVersion: version, runId: previous.run_id,
         runAttempt: target === 'linux-arm64' ? 2 : 1, sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(),
         sessionReopened: true, contentVerified: true,
       }))
       for (const name of names) {
-        writeFileSync(join(payloads, name), name)
-        if (!row.label.startsWith('Linux')) writeFileSync(join(payloads, name + '.blockmap'), 'map:' + name)
+        writeFileSync(join(payloads, name), releaseAssetBytes(name))
+        if (!row.label.startsWith('Linux')) writeFileSync(join(payloads, name + '.blockmap'), releaseAssetBytes(name + '.blockmap'))
       }
       if (!signed && row.label.startsWith('macOS')) continue
       const url = names.find(name => /\.(zip|exe|AppImage)$/.test(name))!
-      const file = { url, size: url.length, sha512: createHash('sha512').update(url).digest('base64') }
+      const bytes = readFileSync(join(payloads, url))
+      const file = { url, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
       const channel = RELEASE_CHANNELS[row.label].replace('.yml', '-' + row.label + '.yml')
       writeFileSync(join(raw, channel), stringify({ version, files: [file], path: url, sha512: file.sha512 }))
     }
@@ -1087,14 +1089,56 @@ describe('release desktop workflow', () => {
     return { bundle, payloads, metadata, assets, previous, evidence }
   }
 
-  test('joint staging verifies the exact producer archive and promotes the same reviewed bytes once', () => {
+  function prepareDesktop(steps: { name: string }[], run: (name: string) => { code: number, stderr: string }) {
+    const setup = ['Report release comparison ranges', 'Verify desktop staging inputs']
+    const ordered = steps.filter(step => setup.includes(step.name))
+    expect(ordered).toHaveLength(2)
+    const first = run(ordered[0]!.name)
+    return first.code === 0 ? run(ordered[1]!.name) : first
+  }
+
+  test('joint preflight requires the originally resolved empty draft ID', () => {
+    const job = parse(readReleaseWorkflow()).jobs['release-contract']
+    const step = job.steps.find((item: { id?: string }) => item.id === 'joint')
+    const directory = mkdtempSync(join(tmpdir(), 'joint-preflight-'))
+    const sha = 'a'.repeat(40)
+    try {
+      writeFileSync(join(directory, 'gh'), '#!/bin/sh\necho "$PAGES"\n', { mode: 0o700 })
+      const output = join(directory, 'output')
+      const draft = { id: 42, tag_name: 'v1.2.3', draft: true, assets: [] }
+      const run = (pages: unknown[]) => {
+        writeFileSync(output, '')
+        return Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', step.run], {
+          cwd: directory, env: {
+            PATH: directory + delimiter + process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: directory,
+            GITHUB_OUTPUT: output, GITHUB_SHA: sha, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'workflow_dispatch',
+            GITHUB_REPOSITORY: 'fixture/release', RELEASE_TAG: draft.tag_name, RELEASE_SHA: sha, WORKFLOW_SHA: sha,
+            OFFICIAL_RELEASE: 'true', CANDIDATE_DRAFT_ID: '42', PAGES: JSON.stringify(pages),
+          },
+        })
+      }
+      expect(run([[], [draft]]).exitCode).toBe(0)
+      expect(readFileSync(output, 'utf8')).toBe('release_id=42\n')
+      for (const records of [[{ ...draft, id: 43 }], [{ ...draft, assets: [{}] }], [draft, draft], []]) {
+        expect(run([records]).exitCode, JSON.stringify(records)).not.toBe(0)
+        expect(readFileSync(output, 'utf8')).toBe('')
+      }
+      expect(step.env.CANDIDATE_DRAFT_ID).toBe('${{ inputs.release_id }}')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test.each(['unsigned', 'signed', 'tag-apk', 'tag-manifest', 'previous', 'previous-bytes', 'build-evidence', 'patch-apk'])(
+    'joint staging verifies the exact producer archive and promotes the same reviewed bytes once: %s', scenario => {
     const directory = mkdtempSync(join(tmpdir(), 'joint-staging-'))
     const writer = parse(readReleaseWorkflow()).jobs['publish-release']
     const caller = parse(readFileSync('.github/workflows/release-please.yml', 'utf8')).jobs
     const promote = caller['promote-release'].steps.find((step: { id?: string }) => step.id === 'promote').run
     const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex')
     try {
-      const { assets, evidence, bundle, previous } = stagingFixture(directory, false)
+      const signed = scenario === 'signed'
+      const { assets, evidence, bundle, previous } = stagingFixture(directory, signed)
       symlinkSync(join(process.cwd(), 'scripts'), join(directory, 'scripts'), 'junction')
       const tag = 'v1.2.3'
       const sha = previous.candidate_sha
@@ -1113,6 +1157,9 @@ describe('release desktop workflow', () => {
       const asset = PRODUCT_IDENTITY.mobileArtifactPrefix + '-' + version + '-' + buildId + '.apk'
       const apk = Buffer.from('PK release candidate')
       const certificateSha256 = hash('certificate')
+      const previousApk = { name: PRODUCT_IDENTITY.mobileArtifactPrefix + '-0.1.7-' + buildId + '.apk', digest: 'sha256:' + hash('old'), state: 'uploaded' }
+      const latest = { ...previous, assets: [...previous.assets, previousApk] }
+      const replaced = { ...latest, assets: latest.assets.map((file, index) => index ? file : { ...file, digest: 'sha256:' + hash('changed') }) }
       const manifest = Buffer.from(JSON.stringify({
         platform: 'android', schemaVersion: 1, destination: 'github-release', deliveredAt: '2026-12-29T10:00:00Z',
         tag, commit: sha, buildId, fingerprint, version, asset, certificateSha256, versionCode: 4,
@@ -1144,7 +1191,10 @@ describe('release desktop workflow', () => {
 case "$*" in
   'rev-parse HEAD') echo "$RELEASE_SHA" ;;
   'ls-tree -r -z HEAD') printf '%s\\0' "$TREE" ;;
-  'ls-remote --tags origin refs/tags/v1.2.3 refs/tags/v1.2.3^{}') printf '%s\\trefs/tags/v1.2.3\\n' "$RELEASE_SHA" ;;
+  'ls-remote --tags origin refs/tags/v1.2.3 refs/tags/v1.2.3^{}')
+    if [[ "$DRIFT" == tag-apk ]]; then printf 'PK changed' > "artifacts/android/$APK"; fi
+    if [[ "$DRIFT" == tag-manifest ]]; then echo >> artifacts/android/mobile-release-android.json; fi
+    printf '%s\\trefs/tags/v1.2.3\\n' "$RELEASE_SHA" ;;
   *) exit 87 ;;
 esac
 `, { mode: 0o700 })
@@ -1159,12 +1209,19 @@ case "$*" in
   'api repos/fixture/release/actions/runs/123') echo "$SOURCE_RUN" ;;
   'api repos/fixture/release/git/ref/tags/v1.2.3') echo "$TAG_REF" ;;
   'api repos/fixture/release/releases/latest') echo "$LATEST" ;;
-  'api repos/fixture/release/releases/42') echo "$RELEASE" ;;
+  'api repos/fixture/release/releases/42')
+    if grep -q 'draft=false' "$LOG"; then echo "$PUBLIC"; else echo "$RELEASE"; fi ;;
   'api repos/fixture/release/releases/42/assets?per_page=100 --paginate --slurp')
-    if grep -q 'https://uploads.github.com' "$LOG"; then echo "$UPLOADED"; else echo "$EXISTING"; fi ;;
+    if { [[ "$DRIFT" == after-latest ]] && grep -q '/releases/latest' "$LOG"; } ||
+       { [[ "$DRIFT" == after-public ]] && grep -q 'draft=false' "$LOG"; }; then
+      jq '.[0][-2].digest = ("sha256:" + ("b"*64))' <<< "$EXISTING"
+    elif grep -q 'https://uploads.github.com' "$LOG"; then echo "$UPLOADED"; else echo "$EXISTING"; fi ;;
   'api --method PATCH repos/fixture/release/releases/42 -F draft=false -f make_latest=true') echo "$PUBLIC" ;;
-  'api --method PATCH repos/fixture/release/releases/42 '*) echo "$RELEASE" ;;
+  'api --method PATCH repos/fixture/release/releases/42 '*)
+    if [[ "$DRIFT" == patch-apk ]]; then printf 'PK changed' > "artifacts/android/$APK"; fi
+    echo "$RELEASE" ;;
   'api --method POST -H Content-Type: application/octet-stream --input '*)
+    if [[ "$7" == *.apk ]]; then cat "$7" > observed.apk; fi
     [[ -f "$7" && "$8" == "https://uploads.github.com/repos/fixture/release/releases/42/assets?name=\${7##*/}" ]] ;;
   *) exit 88 ;;
 esac
@@ -1178,21 +1235,20 @@ esac
             LOG: log, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: output, RUNNER_TEMP: directory,
             GITHUB_REPOSITORY: repo, GITHUB_REPOSITORY_ID: '7', GITHUB_SHA: sha, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
             RELEASE_ID: '42', RELEASE_SHA: sha, RELEASE_TAG: tag, REQUESTED_TAG: tag, RELEASE_NAME: release.name,
-            RELEASE_BODY: release.body, OFFICIAL_RELEASE: 'true', MACOS_SIGNED: 'false', JOINT_ANDROID: 'true',
+            RELEASE_BODY: release.body, OFFICIAL_RELEASE: 'true', MACOS_SIGNED: String(signed), JOINT_ANDROID: 'true',
+            DRIFT: scenario, APK: asset,
             PREVIOUS_RELEASE: JSON.stringify(previous), APP_VERSION: '1.2.3', COVERAGE_BASE_SHA: '4'.repeat(40),
             EXPO_OWNER: 'fixture', EXPO_PROJECT_ID: buildId, ANDROID_ARTIFACT_ID: '567', ANDROID_ATTEMPT: '1',
             ANDROID_DIGEST: hash(android), TREE: tree, PRODUCER: JSON.stringify(artifact), RELEASE: JSON.stringify(release),
             PUBLIC: JSON.stringify({ ...release, draft: false }), EXISTING: '[[]]', UPLOADED: JSON.stringify([all]),
-            LATEST: JSON.stringify(previous), STAGED_ARTIFACT_ID: '456', TAG_REF: JSON.stringify({ object: { type: 'commit', sha } }),
+            LATEST: JSON.stringify(latest), STAGED_ARTIFACT_ID: '456', TAG_REF: JSON.stringify({ object: { type: 'commit', sha } }),
             ...overrides,
           },
         })
         return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
       }
-      for (const step of ['Verify desktop staging inputs', 'Report release comparison ranges']) {
-        const result = run(step)
-        expect(result.code, result.stderr).toBe(0)
-      }
+      const prepared = prepareDesktop(writer.steps, run)
+      expect(prepared.code, prepared.stderr).toBe(0)
       const verify = 'Verify paired Android staging inputs'
       for (const changed of [
         { expired: true }, { digest: 'sha256:' + hash('wrong') }, { name: 'paired-android-123-2' },
@@ -1207,23 +1263,45 @@ esac
       const upload = 'Upload verified desktop draft'
       const path = join(bundle, 'android', asset)
       writeFileSync(path, 'PK changed candidate')
-      const changed = run(upload)
+      const changed = run(upload, { DRIFT: '' })
       expect(changed.code).not.toBe(0)
       expect(changed.log).not.toContain('--method')
       writeFileSync(path, apk)
-      const incomplete = run(upload, { EXISTING: JSON.stringify([assets]) })
+      const incomplete = run(upload, { EXISTING: JSON.stringify([assets]), DRIFT: '' })
       expect(incomplete.code).not.toBe(0)
       expect(incomplete.log).not.toContain('--method')
-      const staged = run(upload)
+      if (scenario === 'build-evidence') {
+        for (const file of [join(bundle, 'android/android-build.json'), join(bundle, 'mobile-release-receipt.json')]) {
+          const data = JSON.parse(readFileSync(file, 'utf8'))
+          const build = data.build ?? data
+          build.previous.sha256 = hash('other previous')
+          writeFileSync(file, JSON.stringify(data))
+        }
+      }
+      const staged = run(upload, {
+        ...(scenario === 'previous' && { LATEST: JSON.stringify({ ...latest, id: 40 }) }),
+        ...(scenario === 'previous-bytes' && { LATEST: JSON.stringify(replaced) }),
+      })
+      if (['tag-apk', 'tag-manifest', 'previous', 'previous-bytes', 'build-evidence'].includes(scenario)) {
+        expect(staged.log.match(/--method (POST|PATCH)/g) ?? []).toHaveLength(0)
+        expect(staged.code).not.toBe(0)
+        expect(() => readFileSync(join(bundle, 'joint-release-receipt.json'))).toThrow()
+        return
+      }
+      expect(readFileSync(join(directory, 'observed.apk'))).toEqual(apk)
       expect(staged.code, staged.stderr).toBe(0)
-      expect(staged.log.match(/--method POST/g)).toHaveLength(23)
-      expect(staged.log).toContain('--input artifacts/android/' + asset)
-      expect(staged.log).toContain('--input artifacts/android/mobile-release-android.json')
+      expect(staged.log.match(/--method POST/g)).toHaveLength(signed ? 24 : 23)
+      if (scenario === 'patch-apk') {
+        expect(readFileSync(path, 'utf8')).toBe('PK changed')
+        return
+      }
       const desktop = JSON.parse(readFileSync(join(bundle, 'desktop-release-receipt.json'), 'utf8'))
-      expect(desktop.assets).toHaveLength(21)
+      expect(desktop.assets).toHaveLength(signed ? 22 : 21)
+      expect(desktop.schema_version).toBe(1)
+      expect(desktop.comparison).toEqual(JSON.parse(readFileSync(join(evidence, 'comparison.json'), 'utf8')))
       const joint = join(bundle, 'joint-release-receipt.json')
       const first = JSON.parse(readFileSync(joint, 'utf8'))
-      expect(first.assets).toHaveLength(23)
+      expect(first.assets).toHaveLength(signed ? 24 : 23)
       for (const name of ['joint-release-receipt.json', 'desktop-release-receipt.json', 'mobile-release-receipt.json',
         'evidence/mobile-release-android.json', 'android']) {
         rmSync(join(bundle, name), { recursive: true })
@@ -1256,6 +1334,58 @@ esac
       const resumed = run('promote', { ...approval, RELEASE: JSON.stringify({ ...release, draft: false }) })
       expect(resumed.code, resumed.stderr).toBe(0)
       expect(resumed.log).not.toContain('--method')
+      if (!signed) {
+        const historical = Object.fromEntries(files.map(file => [file, readFileSync(join(bundle, file))]))
+        for (const file of ['desktop-release-receipt.json', 'joint-release-receipt.json', 'evidence/previous.json']) {
+          const record = JSON.parse(historical[file]!.toString())
+          delete record.schema_version
+          delete record.comparison
+          delete record.candidate_draft_id
+          historical[file] = Buffer.from(JSON.stringify(record))
+        }
+        const legacy = zipSync(historical)
+        writeFileSync(join(directory, 'receipt.zip'), legacy)
+        const replay = run('promote', {
+          ...approval, RELEASE: JSON.stringify({ ...release, draft: false }),
+          RECEIPT: JSON.stringify({ ...JSON.parse(approval.RECEIPT), digest: 'sha256:' + hash(legacy) }),
+        })
+        expect(replay.code, replay.stderr).toBe(0)
+        expect(replay.log).not.toContain('--method')
+        expect(replay.output).toBe('release_tag=' + tag + '\n')
+        writeFileSync(join(directory, 'receipt.zip'), archive)
+      }
+      const failures = []
+      for (const changed of [replaced, { ...latest, assets: previous.assets }]) {
+        const rejected = run('promote', { ...approval, LATEST: JSON.stringify(changed) })
+        failures.push(['previous assets', rejected.code !== 0, rejected.output, rejected.log.match(/--method PATCH/g)?.length ?? 0])
+      }
+      for (const drift of ['after-latest', 'after-public']) {
+        const blocked = run('promote', { ...approval, DRIFT: drift })
+        failures.push([drift, blocked.code !== 0, blocked.output, blocked.log.match(/--method PATCH/g)?.length ?? 0])
+      }
+      for (const [file, fields] of [
+        ['comparison', { coverage_base_sha: '9'.repeat(40) }], ['previous', { candidate_draft_id: 43 }],
+      ] as const) {
+        const name = 'evidence/' + file + '.json'
+        const entries = Object.fromEntries(files.map(file => [file, readFileSync(join(bundle, file))]))
+        entries[name] = Buffer.from(JSON.stringify({ ...JSON.parse(entries[name]!.toString()), ...fields }))
+        const modified = zipSync(entries)
+        writeFileSync(join(directory, 'receipt.zip'), modified)
+        const altered = { ...JSON.parse(approval.RECEIPT), digest: 'sha256:' + hash(modified) }
+        const blocked = run('promote', { ...approval, RECEIPT: JSON.stringify(altered) })
+        failures.push([file, blocked.code !== 0, blocked.output, blocked.log.match(/--method PATCH/g)?.length ?? 0])
+      }
+      expect(failures).toEqual([
+        ['previous assets', true, '', 0], ['previous assets', true, '', 0],
+        ['after-latest', true, '', 0], ['after-public', true, '', 1],
+        ['comparison', true, '', 0], ['previous', true, '', 0],
+      ])
+      writeFileSync(join(directory, 'receipt.zip'), archive)
+      expect(staged.log).toContain('/artifacts/android/' + asset)
+      expect(staged.log).toContain('/artifacts/android/mobile-release-android.json')
+      expect(staged.log).not.toContain('--input artifacts/')
+      expect(first.comparison).toEqual(JSON.parse(readFileSync(join(evidence, 'comparison.json'), 'utf8')))
+      expect(first.comparison).toEqual(desktop.comparison)
       for (const overrides of [
         { JOINT_ANDROID: 'false' }, { EXISTING: JSON.stringify([assets]) }, { EXISTING: JSON.stringify([[...all, all[0]]]) },
         { RELEASE: JSON.stringify({ ...release, body: 'edited' }) }, { LATEST: JSON.stringify({ ...previous, id: 40 }) },
@@ -1279,7 +1409,7 @@ esac
       symlinkSync(join(process.cwd(), 'scripts'), join(directory, 'scripts'), 'junction')
       const archive = 'EchoFlow-AgentMates-1.2.3-mac-x64.zip'
       writeFileSync(join(payloads, archive + '.blockmap'), Bun.gzipSync(JSON.stringify({
-        version: '2', files: [{ name: 'file', offset: 0, sizes: [archive.length], checksums: ['stale'] }],
+        version: '2', files: [{ name: 'file', offset: 0, sizes: [releaseAssetBytes(archive).length], checksums: ['stale'] }],
       })))
       const result = Bun.spawnSync(['bash', '-ec', merge.run], {
         cwd: directory, env: { HOME: directory, CLAUDE_CONFIG_DIR: join(directory, 'config'), PATH: process.env.PATH, APP_VERSION: '1.2.3' },
@@ -1403,33 +1533,48 @@ else echo '{"id":42,"tag_name":"v1.2.3","draft":true,"name":"EchoFlow AgentMates
     }
   })
 
-  test.each([false, true])('draft lookup and staging bind the existing release ID to verified remote bytes (signed: %s)', async signed => {
+  function draftFixture(directory: string, signed: boolean) {
     const steps = parse(readReleaseWorkflow()).jobs['publish-release'].steps
     const script = (name: string) => steps.find((step: { name: string }) => step.name === name).run as string
-    const directory = mkdtempSync(join(tmpdir(), 'release-identity-'))
     const fakeBin = join(directory, 'bin')
     mkdirSync(fakeBin)
     writeFileSync(join(fakeBin, 'git'), `#!/bin/bash
 [[ "$*" == 'ls-remote --tags origin refs/tags/v1.2.3 refs/tags/v1.2.3^{}' ]] || exit 88
+touch "$HOME/tag-checked"
+if [[ "$DRIFT" == tag-file ]]; then printf 'replacement' > "$SOURCE_ASSET"; fi
 printf '%s' "$FAKE_TAGS"
 `, { mode: 0o700 })
     writeFileSync(join(fakeBin, 'gh'), `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
 if [[ "$*" == *"--method PATCH"* || "$*" == *"--method POST repos/fixture/release/releases "* ]]; then
+  if [[ "$DRIFT" == patch-file ]]; then printf 'replacement' > "$SOURCE_ASSET"; fi
   printf '%s\\n' "$FAKE_STAGED_RELEASE"
 elif [[ "$*" == *"--method POST"* ]]; then
   [[ "$*" == *"https://uploads.github.com/repos/fixture/release/releases/42/assets?name="* ]] || exit 88
+  if [[ "$*" == *"assets?name=EchoFlow-AgentMates-1.2.3-win-x64.exe" ]]; then
+    while [[ "$1" != --input ]]; do shift; done
+    cat "$2" > "$HOME/observed"
+  fi
   printf '{}'
-elif [[ "$*" == *"/releases/42/assets?"* ]]; then
+elif [[ "$*" == *"/releases/$RELEASE_ID/assets?"* ]]; then
   [[ "$*" == *"--paginate --slurp" ]] || exit 88
-  if grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then printf '%s\\n' "$FAKE_UPLOADED_ASSETS"
+  if [[ "$DRIFT" == tag-assets && -e "$HOME/tag-checked" ]] ||
+      [[ "$DRIFT" == final-assets && -e "$HOME/read-final" ]] ||
+      { [[ "$DRIFT" == patch-assets ]] && grep -q -- '--method PATCH' "$FAKE_GH_LOG"; }; then
+    printf '[[{"name":"other.exe","state":"uploaded"}]]'
+  elif grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then printf '%s\\n' "$FAKE_UPLOADED_ASSETS"
   else printf '%s\\n' "$EXISTING_ASSETS"; fi
-elif [[ "$*" == *"/releases/42"* ]]; then
+elif [[ "$*" == *"/releases/$RELEASE_ID" ]]; then
   if [[ -n "\${DRIFT_REPORT:-}" ]] && grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then
     printf '\\n' >> "$DRIFT_REPORT"
   fi
-  if grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then printf '%s\\n' "$FAKE_FINAL_RELEASE"
+  if [[ "$DRIFT" == tag-metadata && -e "$HOME/tag-checked" ]]; then
+    jq '.body = "edited"' <<< "$FAKE_RELEASE"
+  elif grep -q 'https://uploads.github.com' "$FAKE_GH_LOG"; then
+    touch "$HOME/read-final"
+    printf '%s\\n' "$FAKE_FINAL_RELEASE"
+  elif grep -q -- '--method' "$FAKE_GH_LOG"; then printf '%s\\n' "$FAKE_STAGED_RELEASE"
   else printf '%s\\n' "$FAKE_RELEASE"; fi
 elif [[ "$*" == *"/releases?"* ]]; then
   [[ "$FAKE_LOOKUP_FAILURE" != true ]] || exit 17
@@ -1437,7 +1582,8 @@ elif [[ "$*" == *"/releases?"* ]]; then
     printf '%s\\n' 'the --slurp option is not supported with --jq' >&2
     exit 1
   fi
-  printf '%s\\n' "$FAKE_RELEASE_PAGES"
+  if [[ "$DRIFT" == tag-draft && -e "$HOME/tag-checked" ]]; then printf '[[%s]]' "$FAKE_RELEASE"
+  else printf '%s\\n' "$FAKE_RELEASE_PAGES"; fi
 else
   exit 88
 fi
@@ -1451,6 +1597,7 @@ fi
     const releaseSha = '1'.repeat(40)
     const workflowSha = '2'.repeat(40)
     const { bundle, payloads, assets, previous, evidence } = stagingFixture(directory, signed)
+    const source = join(payloads, 'EchoFlow-AgentMates-1.2.3-win-x64.exe')
     const reports = readdirSync(evidence).sort().map(name => {
       const digest = createHash('sha256').update(readFileSync(join(evidence, name))).digest('hex')
       return digest + '  artifacts/evidence/' + name
@@ -1460,6 +1607,8 @@ fi
       writeFileSync(log, '')
       writeFileSync(output, '')
       rmSync(receiptPath, { force: true })
+      rmSync(join(directory, 'tag-checked'), { force: true })
+      rmSync(join(directory, 'read-final'), { force: true })
       const result = Bun.spawnSync(['bash', '-e', '-o', 'pipefail', '-c', script(name)], {
         cwd: directory,
         env: {
@@ -1470,6 +1619,8 @@ fi
           PREVIOUS_RELEASE: JSON.stringify(previous),
           RUNNER_TEMP: directory,
           GITHUB_OUTPUT: output,
+          GITHUB_STEP_SUMMARY: join(directory, 'summary'),
+          COVERAGE_BASE_SHA: '4'.repeat(40),
           GITHUB_REPOSITORY: 'fixture/release',
           RELEASE_ID: '42',
           RELEASE_TAG: 'v1.2.3',
@@ -1488,12 +1639,100 @@ fi
           EXISTING_ASSETS: '[[]]',
           FAKE_UPLOADED_ASSETS: JSON.stringify([assets.slice(2), assets.slice(0, 2)]),
           FAKE_GH_LOG: log,
+          DRIFT: '', SOURCE_ASSET: source,
           ...overrides,
         },
       })
       return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
     }
+    const prepare = () => prepareDesktop(steps, run)
+    return { run, prepare, receiptPath, bundle, payloads, assets, previous, evidence, release, metadata, releaseSha, workflowSha, source }
+  }
+
+  test.each(['tag-file', 'tag-assets', 'tag-metadata', 'tag-draft', 'patch-assets', 'patch-file', 'final-assets', 'manual-target', 'new-id', 'zip', 'dmg'])(
+    'staging checks the last draft snapshot and uploaded bytes: %s', scenario => {
+      const directory = mkdtempSync(join(tmpdir(), 'release-race-'))
+      try {
+        const { run, prepare, receiptPath, payloads, release, metadata, assets, source } = draftFixture(directory, scenario === 'zip')
+        const swappedMap = scenario === 'zip' || scenario === 'dmg'
+        if (swappedMap) {
+          const map = 'EchoFlow-AgentMates-1.2.3-mac-x64.' + scenario + '.blockmap'
+          writeFileSync(join(payloads, map), readFileSync(join(payloads, map.replace('x64', 'arm64'))))
+        }
+        const prepared = prepare()
+        if (swappedMap) {
+          expect(prepared.code).not.toBe(0)
+          expect(prepared.stderr).toContain(scenario + '.blockmap')
+          return
+        }
+        expect(prepared.code, prepared.stderr).toBe(0)
+        const original = readFileSync(source)
+        const result = run('Upload verified desktop draft', {
+          DRIFT: scenario,
+          ...(scenario === 'tag-draft' && { OFFICIAL_RELEASE: 'false', RELEASE_ID: '', FAKE_RELEASE_PAGES: '[[]]' }),
+          ...(scenario === 'manual-target' && {
+            OFFICIAL_RELEASE: 'false', REQUESTED_TAG: '', FAKE_TAGS: '',
+            FAKE_RELEASE: JSON.stringify({ ...release, target_commitish: 'main' }),
+          }),
+          ...(scenario === 'new-id' && {
+            RELEASE_ID: '43', GITHUB_RUN_ATTEMPT: '3', EXISTING_ASSETS: JSON.stringify([assets]),
+            FAKE_RELEASE: JSON.stringify({ ...release, ...metadata, id: 43 }),
+          }),
+        })
+        const writes = result.log.match(/--method (PATCH|POST)/g) ?? []
+        expect(readdirSync(directory).filter(name => name.startsWith('desktop-upload.'))).toEqual([])
+        if (scenario === 'patch-file') {
+          expect(readFileSync(source, 'utf8')).toBe('replacement')
+          expect(readFileSync(join(directory, 'observed'))).toEqual(original)
+          expect(result.code, result.stderr).toBe(0)
+        } else if (scenario === 'manual-target' || scenario === 'final-assets') {
+          expect(writes).toHaveLength(1 + assets.length)
+          expect(result.code === 0, result.stderr).toBe(scenario === 'manual-target')
+          expect(() => readFileSync(receiptPath)).toThrow()
+        } else {
+          expect(writes).toEqual(scenario === 'patch-assets' ? ['--method PATCH'] : [])
+          expect(result.code).not.toBe(0)
+          expect(() => readFileSync(receiptPath)).toThrow()
+        }
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    })
+
+  test.each(['missing', 'changed', 'draft', 'downgrade', 'future'])('official smoke binds the staged comparison and draft: %s', async scenario => {
+    const directory = mkdtempSync(join(tmpdir(), 'release-comparison-'))
     try {
+      const { run, prepare, receiptPath, bundle, evidence, releaseSha } = draftFixture(directory, false)
+      const prepared = prepare()
+      expect(prepared.code, prepared.stderr).toBe(0)
+      const result = run('Upload verified desktop draft')
+      expect(result.code, result.stderr).toBe(0)
+      const config = { bundle, version: '1.2.3', sha: releaseSha, macos: 'unsigned', phase: 'smoke', previous: '1.2.2' }
+      const report = join(evidence, 'comparison.json')
+      const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'))
+      if (scenario === 'missing') rmSync(report)
+      if (scenario === 'changed') {
+        const comparison = JSON.parse(readFileSync(report, 'utf8'))
+        writeFileSync(report, JSON.stringify({ ...comparison, coverage_base_sha: '8'.repeat(40) }))
+      }
+      if (scenario === 'draft') receipt.release_id = 43
+      if (scenario === 'downgrade') {
+        delete receipt.schema_version
+        delete receipt.comparison
+      }
+      if (scenario === 'future') receipt.schema_version = 999
+      writeFileSync(receiptPath, JSON.stringify(receipt))
+      await expect(verifyDesktopUpgrade(config)).rejects.toThrow(/comparison|draft|schema_version/)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test.each([false, true])('draft lookup and staging bind the existing release ID to verified remote bytes (signed: %s)', async signed => {
+    const directory = mkdtempSync(join(tmpdir(), 'release-identity-'))
+    try {
+      const { run, receiptPath, bundle, payloads, assets, previous, evidence, release, metadata, releaseSha, workflowSha } =
+        draftFixture(directory, signed)
       const lookup = 'Verify existing release record'
       const found = run(lookup)
       expect(found.code, found.stderr).toBe(0)
@@ -1511,12 +1750,40 @@ fi
 
       const verify = 'Verify desktop staging inputs'
       const upload = 'Upload verified desktop draft'
+      const reported = run('Report release comparison ranges')
+      expect(reported.code, reported.stderr).toBe(0)
       const prepared = run(verify)
       expect(prepared.code, prepared.stderr).toBe(0)
+      const comparison = join(evidence, 'comparison.json')
+      const ranges = readFileSync(comparison, 'utf8')
+      if (signed) {
+        for (const report of [comparison, join(evidence, 'previous.json')]) {
+          const original = readFileSync(report, 'utf8')
+          const changed = run(upload, { DRIFT_REPORT: report })
+          expect(changed.log).toContain('assets?name=latest.yml')
+          expect(changed.code, report).not.toBe(0)
+          expect(() => readFileSync(receiptPath)).toThrow()
+          writeFileSync(report, original)
+        }
+      } else {
+        for (const field of ['candidate_sha', 'previous_release_sha', 'coverage_base_sha', 'missing']) {
+          if (field === 'missing') rmSync(comparison)
+          else writeFileSync(comparison, JSON.stringify({ ...JSON.parse(ranges), [field]: '5'.repeat(40) }))
+          const changed = run(upload)
+          expect(changed.log, field).not.toContain('--method')
+          expect(changed.code, field).not.toBe(0)
+          expect(() => readFileSync(receiptPath)).toThrow()
+        }
+        writeFileSync(comparison, ranges)
+        const wrongBase = run(upload, { COVERAGE_BASE_SHA: '6'.repeat(40) })
+        expect(wrongBase.log).not.toContain('--method')
+        expect(wrongBase.code).not.toBe(0)
+      }
       const uploaded = run(upload)
       expect(uploaded.code, uploaded.stderr).toBe(0)
       const stagedReceipt = readFileSync(receiptPath, 'utf8')
       expect(JSON.parse(stagedReceipt)).toEqual({
+        schema_version: 1, comparison: JSON.parse(ranges),
         tag: 'v1.2.3', release_sha: releaseSha, workflow_sha: workflowSha,
         run_id: 123, run_attempt: 2, release_id: 42, metadata, assets,
       })
@@ -1555,6 +1822,7 @@ fi
       expect(resumed.log).not.toContain('--method')
       expect(resumed.log.match(/releases\/42\/assets\?/g)).toHaveLength(2)
       expect(JSON.parse(readFileSync(receiptPath, 'utf8'))).toEqual({
+        schema_version: 1, comparison: JSON.parse(ranges),
         tag: 'v1.2.3', release_sha: releaseSha, workflow_sha: workflowSha,
         run_id: 123, run_attempt: 3, release_id: 42, metadata, assets,
       })
@@ -1733,7 +2001,8 @@ fi
     expect(publishJob).toContain('Validate standard update metadata set')
     const upload = extractStep(publishJob ?? '', 'Upload verified desktop draft')
     expect(upload).toContain('desktop-assets.json')
-    expect(upload).toContain('--input "artifacts/$directory/$asset_name"')
+    expect(upload).toContain('--input "$snapshot/$directory/$asset_name"')
+    expect(upload).not.toContain('--input "artifacts/')
     expect(upload).not.toContain('artifacts/release-assets/*')
     expect(upload).not.toContain('artifacts/update-metadata-standard/*')
     expect(publishJob).not.toContain('merge-multiple: true')
@@ -1977,13 +2246,17 @@ fi
     const receipt = index('Upload official draft checksum receipt')
     const verify = index('Verify desktop staging inputs')
     expect(index('Validate standard update metadata set')).toBeLessThan(verify)
+    expect(index('Report release comparison ranges')).toBeLessThan(verify)
     expect(verify).toBeLessThan(upload)
     for (const step of [steps[verify], steps[upload]]) {
       expect(step.env.OFFICIAL_RELEASE).toBe('${{ inputs.official_release }}')
+      expect(step.env.RELEASE_ID).toBe('${{ steps.release.outputs.release_id }}')
       expect(step.env.PREVIOUS_RELEASE).toBe('${{ needs.release-contract.outputs.previous }}')
+      expect(step.env.COVERAGE_BASE_SHA).toBe('${{ needs.release-verify-gate.outputs.coverage_base_sha }}')
       expect(step.env.RELEASE_SHA).toBe('${{ needs.release-contract.outputs.release_sha }}')
-      expect(step.run).toContain('await stagingAssets("artifacts", process.env)')
     }
+    expect(steps[verify].run).toContain('await stagingAssets("artifacts", process.env)')
+    expect(steps[upload].run).toContain('await stagingAssets(process.argv[1], process.env)')
     expect(receipt).toBeGreaterThan(upload)
     expect(steps[receipt]).toMatchObject({
       if: 'inputs.official_release == true',
@@ -2019,6 +2292,7 @@ fi
       expect(help.exitCode, help.stderr.toString()).toBe(0)
       for (const guidance of [body, help.stdout.toString()]) {
         expect(guidance).toContain('evidence/previous.json')
+        expect(guidance).toContain('evidence/comparison.json')
         expect(guidance).toContain('evidence/upgrade-')
         expect(guidance).not.toContain('desktop-release-artifacts')
       }
@@ -2417,6 +2691,8 @@ esac
     expect(contract.steps.indexOf(restore)).toBeLessThan(contract.steps.indexOf(freeze))
     expect(contract.steps.indexOf(freeze)).toBeLessThan(contract.steps.indexOf(archive))
     expect(freeze.env.RELEASE_SHA).toBe('${{ steps.checkout.outputs.commit }}')
+    expect(freeze.env.OFFICIAL_RELEASE).toBe('${{ inputs.official_release }}')
+    expect(freeze.env.CANDIDATE_DRAFT_ID).toBe('${{ inputs.release_id }}')
     expect(contract.outputs.previous).toBe('${{ steps.freeze.outputs.previous }}')
     expect(contract.outputs.previous_release_sha).toBe('${{ steps.freeze.outputs.previous_release_sha }}')
     const steps = build.steps
@@ -2509,19 +2785,32 @@ printf %s "$BYTES" > "$2"
         GITHUB_ACTIONS: 'true', RUNNER_TEMP: dir, PLATFORM: 'linux', ARCH: process.arch, APP_VERSION: '1.10.0',
         RELEASE_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '12', GITHUB_RUN_ATTEMPT: '1', PEELED: 'b'.repeat(40),
       }
-      const resolve = (pages: unknown[], attempt = '1', peeled = env.PEELED) => {
+      const resolve = (pages: unknown[], attempt = '1', peeled = env.PEELED, draftId = '') => {
         writeFileSync(output, '')
         return Bun.spawnSync(['/bin/bash', '-eo', 'pipefail', '-c', freeze.run], {
-          cwd: dir, env: { ...env, GITHUB_RUN_ATTEMPT: attempt, PEELED: peeled, PAGES: JSON.stringify(pages) },
+          cwd: dir, env: { ...env, GITHUB_RUN_ATTEMPT: attempt, PEELED: peeled, PAGES: JSON.stringify(pages),
+            OFFICIAL_RELEASE: String(!!draftId), CANDIDATE_DRAFT_ID: draftId },
         })
       }
       expect(resolve([[]]).exitCode).not.toBe(0)
+      const draft = { ...prior, tag_name: 'v1.10.0', id: 78, draft: true, assets: [] }
+      const official = (pages: unknown[], id = '78', attempt = '1') => resolve(pages, attempt, env.PEELED, id)
+      for (const matching of [[], [{ ...draft, id: 79 }], [draft, draft], [{ ...draft, draft: false }]]) {
+        expect(official([[prior], matching]).exitCode, JSON.stringify(matching)).not.toBe(0)
+        expect(readFileSync(output, 'utf8')).toBe('')
+      }
+      expect(official([[prior], [draft]]).exitCode).toBe(0)
+      expect(JSON.parse(readFileSync(join(dir, 'previous.json'), 'utf8')).candidate_draft_id).toBe(78)
+      expect(official([], '78', '2').exitCode).toBe(0)
+      expect(official([], '79', '2').exitCode).not.toBe(0)
+      rmSync(join(dir, 'previous.json'))
       const first = resolve([[{ ...prior, tag_name: 'v1.10.0' }], [prior]])
       expect(first.exitCode, first.stderr.toString()).toBe(0)
       const frozen = JSON.parse(readFileSync(join(dir, 'previous.json'), 'utf8'))
       expect(frozen).toMatchObject({ ...prior, candidate_sha: env.RELEASE_SHA, previous_release_sha: env.PEELED, run_id: 12 })
       const initial = readFileSync(output, 'utf8')
       expect(initial).toContain('previous_release_sha=' + env.PEELED)
+      expect(official([], '78', '2').exitCode).not.toBe(0)
       writeFileSync(join(dir, 'gh'), '#!/bin/sh\nexit 2\n')
       expect(resolve([], '2').exitCode).toBe(0)
       expect(readFileSync(output, 'utf8')).toBe(initial)

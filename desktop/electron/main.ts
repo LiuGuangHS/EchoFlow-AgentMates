@@ -29,7 +29,7 @@ import { startSiteNetworkBridge, SITE_NETWORK_FORWARD_TIMEOUT_MS, type SiteNetwo
 import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostWanted, P2PTerminator } from './services/p2pTerminator'
 import type { BrowserWindowTarget } from '../src/lib/desktopHost/types'
 import type { AntigravityRequest, DesktopLaunchAtLogin, DesktopPublicAccessConfiguration, DesktopPublicAccessStatus } from '../src/lib/desktopHost/types'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
+import { app, autoUpdater as nativeAutoUpdater, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
@@ -962,6 +962,16 @@ function getUpdaterService() {
     },
   }, {
     updateConfigPath: !smokeUpdater && app.isPackaged ? path.join(process.resourcesPath, 'app-update.yml') : undefined,
+    relaunchAppImage(execPath) {
+      const previous = process.env.APPIMAGE_SILENT_INSTALL
+      process.env.APPIMAGE_SILENT_INSTALL = 'true'
+      try {
+        app.relaunch({ execPath, args: withoutLoginSwitch(desktopRelaunchArgs) })
+      } finally {
+        if (previous === undefined) delete process.env.APPIMAGE_SILENT_INSTALL
+        else process.env.APPIMAGE_SILENT_INSTALL = previous
+      }
+    },
     log: message => appendHostDiagnostic(diagnosticsFile, `[updater] ${message}`),
     // The self-hosted metadata mirror is tried first, then the GitHub feed,
     // and the installer bytes are fetched from the download feed fallbacks.
@@ -988,6 +998,7 @@ function getUpdaterService() {
           }
         })()),
   })
+  app.once('before-quit', () => updaterService?.cancelInstall())
   return updaterService
 }
 
@@ -1307,10 +1318,15 @@ function registerIpcHandlers() {
     const outcomes = await Promise.all([...pending, echoFlowLoginView.whenAccountSettled(endpoint)])
     return outcomes.some(Boolean)
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.configImportTake, event =>
-    BrowserWindow.fromWebContents(event.sender) === mainWindow ? deepLinkHandler.take() : null)
-  registerHandler(ELECTRON_IPC_CHANNELS.configImportAck, event => {
-    if (BrowserWindow.fromWebContents(event.sender) === mainWindow) deepLinkHandler.ack()
+  const canReceiveConfigImport = (event: Electron.IpcMainInvokeEvent) =>
+    !isQuitting && mainWindow && !mainWindow.isDestroyed() &&
+    event.sender === mainWindow.webContents && event.senderFrame === event.sender.mainFrame
+  registerHandler(ELECTRON_IPC_CHANNELS.configImportTake, (event, payload) => {
+    if (!canReceiveConfigImport(event)) return null
+    return payload === 'withReceipt' ? deepLinkHandler.takeWithReceipt() : deepLinkHandler.take()
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.configImportAck, (event, payload) => {
+    if (canReceiveConfigImport(event)) deepLinkHandler.ack(payload as number | undefined)
   })
   ipcMain.on(ELECTRON_INTERNAL_CHANNELS.previewMessageFromView, (event, raw) => {
     // Workspace pages and the legacy singleton preview share one preload, so the
@@ -1569,14 +1585,16 @@ function registerIpcHandlers() {
     saveDialog(currentWindow(event), payload as Parameters<typeof saveDialog>[1]))
   registerHandler(ELECTRON_IPC_CHANNELS.updateCheck, (_event, payload) =>
     getUpdaterService().checkForUpdates(payload as Parameters<ElectronUpdaterService['checkForUpdates']>[0]))
-  registerHandler(ELECTRON_IPC_CHANNELS.updateDownload, event => {
+  registerHandler(ELECTRON_IPC_CHANNELS.updateDownload, (event, selectionId) => {
     const sender = event.sender
     return getUpdaterService().downloadUpdate(payload => {
       if (!sender.isDestroyed()) sender.send(ELECTRON_EVENT_CHANNELS.updateDownloadEvent, payload)
-    }, { subscriberKey: `webContents:${sender.id}` })
+    }, { subscriberKey: `webContents:${sender.id}`, selectionId: selectionId as string | undefined })
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, () => getUpdaterService().stageDownloadedUpdate())
-  registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async () => {
+  registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, (_event, selectionId) =>
+    getUpdaterService().stageDownloadedUpdate(selectionId as string | undefined))
+  registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async (_event, selectionId) => {
+    if (typeof selectionId === 'string') getUpdaterService().assertSelection(selectionId)
     await publicAccessManager?.stop()
     // stopAll() hands the runtime's children off without tracking them, so the
     // before-quit stopAllAndWait() finds nothing left to wait for and the app
@@ -1593,15 +1611,25 @@ function registerIpcHandlers() {
       )
     }
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall, () => getUpdaterService().cancelInstall())
-  registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch, () => {
+  registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall, (_event, selectionId) =>
+    getUpdaterService().cancelInstall(selectionId as string | undefined))
+  registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch, (_event, selectionId) => {
     const updater = getUpdaterService()
-    if (updater.hasStagedUpdate()) {
+    if (typeof selectionId === 'string' || updater.hasStagedUpdate()) {
       const restore = restoreDesktopLaunchEnvironment(app.getPath('userData'))
+      let result
       try {
-        updater.quitAndInstallDownloadedUpdate()
-        isQuitting = true
+        result = updater.quitAndInstallDownloadedUpdate(undefined, typeof selectionId === 'string' ? selectionId : undefined)
       } finally { restore() }
+      if (result && typeof result === 'object') {
+        return result.then(() => {
+          isQuitting = true
+          nativeAutoUpdater.emit('before-quit-for-update')
+          app.quit()
+        })
+      }
+      if (result !== 'pending') isQuitting = true
+      if (result === 'appimage') app.quit()
       return
     }
     restartDesktop()

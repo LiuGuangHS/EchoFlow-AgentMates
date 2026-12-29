@@ -370,6 +370,16 @@ export function getImageUnsupportedErrorMessage(): string {
 // (e.g. "nginx/1.18.0") without bloating the transcript.
 const REQUEST_TOO_LARGE_DETAIL_CHARS = 500
 
+// Keep this request's normalized media decision local to its error. Persisted
+// messages and callers without a measured payload still use the history.
+const rejectedRequestMedia = new WeakMap<AssistantMessage, boolean>()
+
+export function didRejectedRequestContainMedia(
+  message: AssistantMessage,
+): boolean | undefined {
+  return rejectedRequestMedia.get(message)
+}
+
 /**
  * Rough size of a request that was rejected as too large. Only measured on the
  * 413 error path, never while sending. Base64 media dominates real payloads, so
@@ -407,12 +417,14 @@ function measureBlock(block: unknown): RequestPayloadSize {
     content?: unknown
   }
   if (type === 'image' || type === 'document') {
-    const bytes =
+    const sourceBytes =
       typeof source?.data === 'string'
         ? source.data.length
         : typeof source?.url === 'string'
           ? source.url.length
           : 0
+    // File references and structured documents also occupy the request body.
+    const bytes = sourceBytes || Buffer.byteLength(JSON.stringify(block))
     return { totalBytes: bytes, mediaBytes: bytes }
   }
   if (type === 'text' && typeof text === 'string') return measureContent(text)
@@ -963,12 +975,14 @@ export function getAssistantMessageFromError(
     const size = options?.messagesForAPI
       ? measureRequestPayload(options.messagesForAPI)
       : undefined
-    return createAssistantAPIErrorMessage({
+    const rejection = createAssistantAPIErrorMessage({
       content: getRequestTooLargeErrorMessage(size),
       error: 'invalid_request',
       errorDetails: `request_too_large: ${(error.message ?? '').slice(0, REQUEST_TOO_LARGE_DETAIL_CHARS)}`,
       businessErrorCode: BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE,
     })
+    if (size) rejectedRequestMedia.set(rejection, size.mediaBytes > 0)
+    return rejection
   }
 
   // Check for tool_use/tool_result concurrency error

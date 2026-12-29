@@ -11,7 +11,7 @@ test('WhatsApp answers help once per direct chat and guides new senders through 
     const env = createSandboxedTestEnvironment(home, { ADAPTER_SERVER_URL: 'ws://127.0.0.1:1' })
     const auth = join(env.CLAUDE_CONFIG_DIR, 'whatsapp-auth', 'default')
     await mkdir(auth, { recursive: true })
-    await writeFile(join(auth, 'creds.json'), JSON.stringify({ registered: true, me: { id: 'fixture' } }))
+    await writeFile(join(auth, 'creds.json'), JSON.stringify({ registered: true, me: { id: '123:1@s.whatsapp.net' } }))
     const chats = ['101@s.whatsapp.net', '202@lid']
     await writeFile(join(env.CLAUDE_CONFIG_DIR, 'adapters.json'), JSON.stringify({
       whatsapp: { allowedUsers: chats },
@@ -27,6 +27,7 @@ test('WhatsApp answers help once per direct chat and guides new senders through 
       const { handleIncomingMessage, useWhatsAppSocket, bridge, dedup } = await import(${JSON.stringify(runtime)})
       const replies = []
       useWhatsAppSocket({
+        user: { id: '123:1@s.whatsapp.net' },
         sendMessage: async (jid, message) => { replies.push([jid, message.text]) },
         readMessages: async () => {}, sendPresenceUpdate: async () => {},
       })

@@ -13,6 +13,8 @@ import {
 } from './subagentRunService.js'
 import { SessionService, sessionService, type MessageEntry } from './sessionService.js'
 import { cleanupOldSessionFiles } from '../../utils/cleanup.js'
+import { getClaudeTempDir } from '../../utils/permissions/filesystem.js'
+import { workflowService } from './workflowService.js'
 
 let tmpDir: string | null = null
 
@@ -282,25 +284,37 @@ describe('subagentRunService helpers', () => {
     })
   })
 
+  function transcriptMessage(index: number): MessageEntry {
+    return {
+      id: String(index),
+      type: 'assistant',
+      content: `Reply ${index}`,
+      timestamp: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    }
+  }
+
   it('does not truncate transcripts with at most 1000 messages', () => {
-    const messages = Array.from({ length: 1000 }, (_, index) => ({ id: String(index) }))
+    const messages = Array.from({ length: 1000 }, (_, index) => transcriptMessage(index))
 
     const result = truncateSubagentMessages(messages)
 
     expect(result).toEqual({ messages, truncated: false })
   })
 
-  it('truncates long transcripts to first 50 and latest 950 entries', () => {
-    const messages = Array.from({ length: 1200 }, (_, index) => ({ id: String(index) }))
+  it.each([
+    { length: 1001, tailStart: 51, last: 1000 },
+    { length: 1200, tailStart: 250, last: 1199 },
+  ])('truncates $length messages to first 50 and latest 950 entries', ({ length, tailStart, last }) => {
+    const messages = Array.from({ length }, (_, index) => transcriptMessage(index))
 
     const result = truncateSubagentMessages(messages)
 
     expect(result.truncated).toBe(true)
     expect(result.messages).toHaveLength(1000)
-    expect(result.messages[0]).toEqual({ id: '0' })
-    expect(result.messages[49]).toEqual({ id: '49' })
-    expect(result.messages[50]).toEqual({ id: '250' })
-    expect(result.messages[999]).toEqual({ id: '1199' })
+    expect(result.messages[0]).toEqual(transcriptMessage(0))
+    expect(result.messages[49]).toEqual(transcriptMessage(49))
+    expect(result.messages[50]).toEqual(transcriptMessage(tailStart))
+    expect(result.messages[999]).toEqual(transcriptMessage(last))
   })
 })
 
@@ -1871,6 +1885,63 @@ describe('getSubagentRunByAgentId', () => {
       tmpDir = null
     }
     delete process.env.CLAUDE_CONFIG_DIR
+  })
+
+  it.each([
+    ['stopped', { state: 'error', error: 'compile error' }, 'failed'],
+    ['stopped', { state: 'error', blocked: true }, 'failed'],
+    ['stopped', { state: 'error', skipped: true }, 'stopped'],
+    ['stopped', { state: 'done' }, 'completed'],
+    ['completed', { state: 'error' }, 'failed'],
+    ['completed', { state: 'done', skipped: true }, 'stopped'],
+    ['completed', { state: 'error', skipped: true, error: 'skipped by user' }, 'stopped'],
+    ['completed', { state: 'error', skipped: true }, 'stopped'],
+    ['failed', { state: 'error', skipped: true }, 'stopped'],
+    ['failed', { state: 'progress', startedAt: 12 }, 'stopped'],
+    ['failed', { state: 'error', error: 'worker crashed' }, 'failed'],
+  ] as const)('separates workflow %s from member %j', async (status, member, expected) => {
+    const dir = await setupTmpConfigDir()
+    const session = '12345678-bbbb-cccc-dddd-ffffffffffff'
+    const project = '-tmp-member'
+    const runId = 'wf_review1'
+    const agentId = 'worker'
+    const folder = path.join(dir, 'projects', project, session)
+    const outputRoot = path.join(getClaudeTempDir(), path.basename(dir))
+    const outputFile = path.join(outputRoot, session, 'tasks', 'task-review.output')
+    try {
+      await fs.mkdir(path.dirname(outputFile), { recursive: true })
+      await fs.mkdir(path.join(folder, 'workflows'), { recursive: true })
+      await fs.writeFile(path.join(folder, 'workflows', 'review.wf_review1.js'), 'return 1')
+      await writeSessionFile(project, session, [{
+        type: 'agentmates-task-notification',
+        taskNotification: {
+          taskId: 'task-review', toolUseId: 'tool-review', workflowRunId: runId, outputFile,
+          status, summary: 'whole workflow', timestamp: '2026-08-10T01:01:00.000Z',
+        },
+      }])
+      await writeSubagentTranscriptFile(project, session, agentId, [{
+        type: 'assistant', message: { role: 'assistant', content: 'review' },
+        uuid: 'review', timestamp: '2026-08-10T01:00:30.000Z',
+      }])
+      await fs.writeFile(path.join(folder, 'subagents', 'agent-worker.meta.json'), JSON.stringify({
+        workflow: { runId, agentIndex: 1, name: 'review' },
+      }))
+      const entry = { type: 'workflow_agent', index: 1, label: 'Review' }
+      const current = { ...entry, agentId, ...member }
+      const stale = { ...entry, agentId: 'retired', state: 'error', error: 'old error' }
+      for (const workflowProgress of [[current], [stale, current], [current, stale]]) {
+        await fs.writeFile(outputFile, JSON.stringify({ workflowRunId: runId, workflowProgress }))
+        const result = await getSubagentRunByAgentId(session, agentId)
+        expect(result).toMatchObject({ status: expected, agentId, canSendMessage: false })
+        const state = await workflowService.getAgentRunState(session, agentId)
+        expect(state?.run.status).toBe(status)
+        expect(state?.run.progress?.[0]).toMatchObject({ agentId })
+        if ('skipped' in member) expect(state?.agent.skipped).toBe(true)
+        if ('error' in member) expect(state?.agent.error).toBe(member.error)
+      }
+    } finally {
+      await fs.rm(outputRoot, { recursive: true, force: true })
+    }
   })
 
   it('reads a run that has no parent Agent tool call', async () => {

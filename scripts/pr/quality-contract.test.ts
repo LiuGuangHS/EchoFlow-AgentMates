@@ -2,7 +2,10 @@ import { describe, expect, test } from 'bun:test'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { buildChangePlan, evaluateChangePolicy } from './change-policy'
 import { contractSuites, runContractTests } from './contract-tests'
+import { localCheckCommands } from './local-checks'
+import { buildModuleGraph, dependentsOf } from './module-graph'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const oauthFile = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
@@ -18,6 +21,55 @@ test('the base contract exposes the required behaviors for the next change', () 
     'desktop consumes live and cold Read approvals after a phone write (after receipt)',
   )
 })
+
+test('ExitPlanMode changes select the cross-device approval contract with all three delivery outcomes', () => {
+  for (const file of [
+    approvalFile, 'mobile/src/ui/approvalData.ts', 'mobile/src/core/sessionTransport.ts',
+    'src/server/ws/handler.ts', 'src/server/services/conversationService.ts', 'desktop/src/stores/chatStore.ts',
+  ]) {
+    const { result, selectedBy } = buildChangePlan([file], [], { dependencyGraph: false })
+    expect(selectedBy.chatContract, file).toBe('path')
+    expect(localCheckCommands(result.checks), file).toContainEqual(['bun', 'run', 'check:chat-contract'])
+  }
+  for (const tool of ['Read', 'AskUserQuestion', 'ExitPlanMode']) {
+    for (const outcome of ['dropped', 'before receipt', 'after receipt']) {
+      expect(contractSuites.chat[approvalFile]).toContain(
+        `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`,
+      )
+    }
+  }
+})
+
+test('the ExitPlanMode approval screens select the handoff through their importers', () => {
+  const screens = ['mobile/src/ui/Approval.tsx', 'mobile/src/ui/decision/PlanDecision.tsx']
+  const graph = buildModuleGraph(process.cwd(), [approvalFile, ...screens])
+  for (const file of screens) {
+    const result = evaluateChangePolicy([file], [], dependentsOf([file], graph))
+    expect(localCheckCommands(result.checks), file).toContainEqual(['bun', 'run', 'check:chat-contract'])
+  }
+})
+
+test.each(['dropped', 'before receipt', 'after receipt'])(
+  'passing neighbors cannot cover an unexecuted ExitPlanMode handoff (%s)', async outcome => {
+    const root = mkdtempSync(join(tmpdir(), 'plan-handoff-'))
+    try {
+      const path = join(root, approvalFile)
+      mkdirSync(dirname(path), { recursive: true })
+      const required = `desktop consumes live and cold ExitPlanMode approvals after a phone write (${outcome})`
+      const neighbors = contractSuites.chat[approvalFile].filter(name => name !== required)
+      for (const missing of ['', `test.skip(${JSON.stringify(required)}, () => {})`]) {
+        writeFileSync(path, `
+          import { test } from 'bun:test'
+          for (const name of ${JSON.stringify(neighbors)}) test(name, () => {})
+          ${missing}
+        `)
+        await expect(runContractTests(root, [approvalFile], 'bun')).rejects.toThrow(`${approvalFile}: ${required}`)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
 
 function runContractScript(root: string, lane: 'provider' | 'chat') {
   const result = Bun.spawnSync([process.execPath, '--no-env-file', `scripts/pr/run-${lane}-contract-tests.ts`], {
@@ -108,7 +160,7 @@ test('chat contracts require fresh results for every file and the first turn', (
     const handoff = `
       import { expect, test } from 'bun:test'
       import { resolve } from 'node:path'
-      for (const tool of ['Read', 'AskUserQuestion']) {
+      for (const tool of ['Read', 'AskUserQuestion', 'ExitPlanMode']) {
         test.each(['dropped', 'before receipt', 'after receipt'])(
           'desktop consumes live and cold ' + tool + ' approvals after a phone write (%s)',
           () => expect(import.meta.path).toBe(resolve('${approvalFile}')),
@@ -154,9 +206,10 @@ test('chat contracts require fresh results for every file and the first turn', (
     expect(run().code).toBe(0)
     const script = join(root, 'scripts/pr/run-chat-contract-tests.ts')
     const source = readFileSync(script, 'utf8')
-    const socketFile = 'src/server/__tests__/websocket-handler.test.ts'
-    writeFileSync(script, source.replace('suites.entries()', `suites.filter(s => !s.files.includes('${socketFile}')).entries()`))
-    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing required chat contract suite: ${socketFile}`) })
+    for (const file of ['src/server/__tests__/websocket-handler.test.ts', approvalFile]) {
+      writeFileSync(script, source.replace('suites.entries()', `suites.filter(s => !s.files.includes('${file}')).entries()`))
+      expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing required chat contract suite: ${file}`) })
+    }
     writeFileSync(script, source)
     writeFileSync(approval, 'process.exit(0)')
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing contract report for ${approvalFile}`) })
@@ -349,6 +402,7 @@ describe('feature quality contract', () => {
     expect(buildSidecars).not.toContain("Bun.spawn(['rustc'")
     expect(buildSidecars).toContain("process.platform")
     expect(buildSidecars).toContain("process.arch")
+    expect(buildSidecars).toMatch(/'scripts\/scan-missing-imports\.ts'\),\s*'--check'/)
   })
 
   test('uses one native packaging producer before all artifact and Electron host checks', () => {
@@ -358,9 +412,11 @@ describe('feature quality contract', () => {
 
     // Packaging already builds Electron; retain every other standalone host check.
     expect(electronChecks.at(-1)).toBe('bun run build:electron')
+    expect(desktop['typecheck:electron']).toBe('node ../node_modules/typescript/bin/tsc -p electron/tsconfig.json')
+    expect(desktop['test:compiled-sidecar-smoke'].split(' ')).toContain('scripts/scan-missing-imports.test.ts')
     expect(electronChecks.slice(0, -1)).toEqual([
       'bun run test:package:dir',
-      'node ./node_modules/typescript/bin/tsc -p electron/tsconfig.json',
+      'bun run typecheck:electron',
       'bun test ./electron',
     ])
     expect(desktop['electron:build'].split(' && ')).toEqual([

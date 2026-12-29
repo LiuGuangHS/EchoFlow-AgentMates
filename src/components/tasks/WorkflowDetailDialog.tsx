@@ -3,7 +3,9 @@ import React, { useCallback, useMemo, useState } from 'react'
 import { useElapsedTime } from '../../hooks/useElapsedTime.js'
 import type { KeyboardEvent } from '../../ink/events/keyboard-event.js'
 import { Box, Text } from '../../ink.js'
+import { AppStoreContext, type AppState } from '../../state/AppState.js'
 import type { LocalWorkflowTaskState } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
+import type { TaskState } from '../../tasks/types.js'
 import type { DeepImmutable } from '../../types/utils.js'
 import { getLargeWorkflowWarning } from '../../utils/workflows/enabled.js'
 import type {
@@ -16,6 +18,7 @@ import { getTaskStatusColor, getTaskStatusIcon } from './taskStatusUtils.js'
 
 type Props = {
   workflow: DeepImmutable<LocalWorkflowTaskState>
+  getAppState?: () => AppState
   onDone: () => void
   onBack?: () => void
   onKill?: () => void
@@ -44,6 +47,55 @@ type PhaseGroup = {
   agents: WorkflowAgentEvent[]
 }
 
+export function workflowTarget(workflow: DeepImmutable<LocalWorkflowTaskState>) {
+  const { id, workflowRunId, abortController } = workflow
+  return { id, workflowRunId, abortController }
+}
+
+export function matchesWorkflow(
+  task: DeepImmutable<TaskState> | undefined,
+  target: Pick<DeepImmutable<LocalWorkflowTaskState>, 'id' | 'workflowRunId' | 'abortController'>,
+): task is DeepImmutable<LocalWorkflowTaskState> {
+  // Settling a run clears its controllers, but the final detail stays readable.
+  return (
+    task?.type === 'local_workflow' &&
+    task.id === target.id &&
+    task.workflowRunId === target.workflowRunId &&
+    (task.status !== 'running' || task.abortController === target.abortController)
+  )
+}
+
+type AgentSelection = {
+  agent: WorkflowAgentEvent
+  controller?: AbortController
+}
+
+function sameAgent(agent: WorkflowAgentEvent, selected: WorkflowAgentEvent) {
+  return (
+    agent.index === selected.index &&
+    agent.phaseIndex === selected.phaseIndex &&
+    agent.label === selected.label &&
+    agent.queuedAt === selected.queuedAt &&
+    (selected.startedAt === undefined || agent.startedAt === selected.startedAt) &&
+    (selected.agentId === undefined || agent.agentId === selected.agentId)
+  )
+}
+
+function activeAgentKey(
+  workflow: DeepImmutable<LocalWorkflowTaskState>,
+  selection: AgentSelection,
+) {
+  const { agent, controller } = selection
+  if (workflow.status !== 'running' || !controller || controller.signal.aborted) return
+  const key = agentKey(workflow.workflowRunId, agent.index)
+  if (workflow.agentControllers?.get(key) !== controller) return
+  const active = workflow.workflowProgress.some(
+    row => row.type === 'workflow_agent' && sameAgent(row, agent) &&
+      (row.state === 'start' || row.state === 'progress'),
+  )
+  return active ? key : undefined
+}
+
 /**
  * Live progress view for one dynamic workflow run.
  *
@@ -54,6 +106,7 @@ type PhaseGroup = {
  */
 export function WorkflowDetailDialog({
   workflow,
+  getAppState,
   onDone,
   onBack,
   onKill,
@@ -65,21 +118,23 @@ export function WorkflowDetailDialog({
   onToggleSaveScope,
   ultracode,
 }: Props): React.ReactNode {
+  const store = React.useContext(AppStoreContext)
+  const readState = getAppState ?? store?.getState
   const elapsed = useElapsedTime(
     workflow.startTime,
     workflow.status === 'running',
     1000,
     0,
+    workflow.endTime,
   )
   const [selectedPhase, setSelectedPhase] = useState<number | null>(null)
-  const [selectedAgentIndex, setSelectedAgentIndex] = useState<number | null>(
-    null,
-  )
+  // Only an explicit back or open changes the scope of a destructive shortcut.
+  const [selection, setSelection] = useState<AgentSelection | 'unavailable' | null>(null)
   const [cursor, setCursor] = useState(0)
   const [filter, setFilter] = useState<AgentFilter>('all')
 
   const { phases, orphanAgents, logs } = useMemo(
-    () => groupProgress(workflow.workflowProgress as WorkflowProgressEvent[]),
+    () => groupProgress(workflow.workflowProgress),
     [workflow.workflowProgress],
   )
 
@@ -96,10 +151,33 @@ export function WorkflowDetailDialog({
     [activePhase, filter],
   )
 
-  const selectedAgent =
-    selectedAgentIndex === null
-      ? null
-      : (visibleAgents.find(agent => agent.index === selectedAgentIndex) ?? null)
+  const member = selection === 'unavailable' ? null : selection
+  const selectedAgent = member && visibleAgents.find(agent => sameAgent(agent, member.agent))
+  if (member && !selectedAgent) {
+    setSelection('unavailable')
+  } else if (member && selectedAgent) {
+    // Pin newly published identity fields. Only a known queued row can acquire
+    // its first controller after selection. Never follow a replacement.
+    const startedFromQueue =
+      member.agent.state === 'start' &&
+      selectedAgent.state === 'progress' &&
+      member.agent.queuedAt !== undefined
+    if (
+      startedFromQueue ||
+      member.agent.agentId !== selectedAgent.agentId ||
+      member.agent.startedAt !== selectedAgent.startedAt
+    ) {
+      const key = agentKey(workflow.workflowRunId, selectedAgent.index)
+      setSelection({
+        agent: selectedAgent,
+        controller: startedFromQueue && !member.controller
+          ? workflow.agentControllers?.get(key)
+          : member.controller,
+      })
+    }
+  }
+  const canControlAgent = member && activeAgentKey(workflow, member) !== undefined
+  const stopRun = selection === null && workflow.status === 'running' ? onKill : undefined
 
   const rowCount =
     activePhase === null
@@ -129,19 +207,26 @@ export function WorkflowDetailDialog({
               : phases
           const target = rows[cursor]
           if (target) {
+            setSelection(null)
             setSelectedPhase(target.index)
             setCursor(0)
           }
           return
         }
         const target = visibleAgents[cursor]
-        if (target) setSelectedAgentIndex(target.index)
+        if (target) {
+          setSelection({
+            agent: target,
+            controller: workflow.agentControllers?.get(agentKey(workflow.workflowRunId, target.index)),
+          })
+        }
         return
       }
       if (key === 'escape' || key === 'left') {
         event.preventDefault()
-        if (selectedAgentIndex !== null) {
-          setSelectedAgentIndex(null)
+        setSelection(null)
+        if (selectedAgent) {
+          setCursor(visibleAgents.indexOf(selectedAgent))
           return
         }
         if (selectedPhase !== null) {
@@ -162,23 +247,24 @@ export function WorkflowDetailDialog({
         setCursor(0)
         return
       }
-      if (key === 'x') {
+      if (key === 'x' || key === 'r' || (key === 'p' && onPause)) {
         event.preventDefault()
-        if (selectedAgent && onSkipAgent) {
-          onSkipAgent(agentKey(workflow.workflowRunId, selectedAgent.index))
-          return
+        const current = readState ? readState().tasks[workflow.id] : workflow
+        if (!matchesWorkflow(current, workflow) || current.status !== 'running') return
+        if (key === 'p') {
+          onPause?.()
+        } else if (member) {
+          // The harness mutates the controller map between progress renders.
+          const target = activeAgentKey(current, member)
+          if (!target) {
+            setSelection('unavailable')
+            return
+          }
+          const action = key === 'x' ? onSkipAgent : onRetryAgent
+          action?.(target)
+        } else if (key === 'x') {
+          stopRun?.()
         }
-        if (workflow.status === 'running' && onKill) onKill()
-        return
-      }
-      if (key === 'r' && selectedAgent && onRetryAgent) {
-        event.preventDefault()
-        onRetryAgent(agentKey(workflow.workflowRunId, selectedAgent.index))
-        return
-      }
-      if (key === 'p' && workflow.status === 'running' && onPause) {
-        event.preventDefault()
-        onPause()
         return
       }
       if (key === 'tab' && onToggleSaveScope) {
@@ -199,9 +285,9 @@ export function WorkflowDetailDialog({
     [
       activePhase,
       cursor,
+      member,
       onBack,
       onDone,
-      onKill,
       onPause,
       onRetryAgent,
       onSave,
@@ -209,13 +295,13 @@ export function WorkflowDetailDialog({
       onToggleSaveScope,
       orphanAgents,
       phases,
+      readState,
       rowCount,
       selectedAgent,
-      selectedAgentIndex,
       selectedPhase,
+      stopRun,
       visibleAgents,
-      workflow.status,
-      workflow.workflowRunId,
+      workflow,
     ],
   )
 
@@ -246,7 +332,7 @@ export function WorkflowDetailDialog({
         <Box marginTop={1}>
           <Text color={statusColor}>{`${statusIcon} ${workflow.status}`}</Text>
           <Text dimColor>
-            {`  ·  ${workflow.agentCount} agents  ·  ${formatTokens(workflow.totalTokens)} tok  ·  ${workflow.totalToolCalls} tools  ·  ${formatElapsed(elapsed)}`}
+            {`  ·  ${workflow.agentCount} agents  ·  ${formatTokens(workflow.totalTokens)} tok  ·  ${workflow.totalToolCalls} tools  ·  ${elapsed}`}
           </Text>
         </Box>
         {workflow.error ? (
@@ -257,7 +343,8 @@ export function WorkflowDetailDialog({
         {largeWarning ? (
           <Box marginTop={1}>
             <Text color="warning">
-              {`⚠ Large workflow — ${describeLargeWarning(largeWarning)}. Press x to stop.`}
+              {`⚠ Large workflow — ${describeLargeWarning(largeWarning)}.`}
+              {stopRun ? ' Press x to stop.' : ''}
             </Text>
           </Box>
         ) : null}
@@ -301,12 +388,12 @@ export function WorkflowDetailDialog({
         {workflow.status === 'running' && onPause ? (
           <KeyboardShortcutHint shortcut="p" action="pause" />
         ) : null}
-        {selectedAgent && onSkipAgent ? (
+        {canControlAgent && onSkipAgent ? (
           <KeyboardShortcutHint shortcut="x" action="skip agent" />
-        ) : workflow.status === 'running' && onKill ? (
+        ) : stopRun ? (
           <KeyboardShortcutHint shortcut="x" action="stop" />
         ) : null}
-        {selectedAgent && onRetryAgent ? (
+        {canControlAgent && onRetryAgent ? (
           <KeyboardShortcutHint shortcut="r" action="restart" />
         ) : null}
         {onSave ? (
@@ -563,10 +650,4 @@ function formatTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`
   return String(tokens)
-}
-
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  return `${minutes}m ${seconds % 60}s`
 }

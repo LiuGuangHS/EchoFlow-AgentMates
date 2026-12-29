@@ -5,11 +5,11 @@ import {
   setSdkAgentProgressSummariesEnabled,
   switchSession,
 } from '../../bootstrap/state.js'
-import type { AppState } from '../../state/AppState.js'
-import { IDLE_SPECULATION_STATE } from '../../state/AppStateStore.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { type AppState, getDefaultAppState } from '../../state/AppStateStore.js'
 import { createTaskStateBase } from '../../Task.js'
 import type { CustomAgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
-import type { SessionId } from '../../types/ids.js'
+import { asSessionId } from '../../types/ids.js'
 import {
   dequeue,
   getCommandQueue,
@@ -17,9 +17,11 @@ import {
 } from '../../utils/messageQueueManager.js'
 import { drainSdkEvents } from '../../utils/sdkEventQueue.js'
 import { _clearOutputsForTest } from '../../utils/task/diskOutput.js'
+import { createAgentId } from '../../utils/uuid.js'
 import {
   backgroundAgentTask,
   enqueueAgentNotification,
+  isLocalAgentTask,
   type LocalAgentTaskState,
   registerAgentForeground,
   registerAsyncAgent,
@@ -52,41 +54,24 @@ function makeHarness(ownerAgentId?: string) {
     retain: false,
     diskLoaded: false,
   }
-  let state = {
+  const context = createToolUseContext({
+    ...getDefaultAppState(),
     tasks: { [taskId]: task },
-    speculation: IDLE_SPECULATION_STATE,
-  } as unknown as AppState
-  return {
-    taskId,
-    get state() {
-      return state
-    },
-    setAppState(updater: (prev: AppState) => AppState) {
-      state = updater(state)
-    },
-  }
+  })
+  return { taskId, getAppState: context.getAppState, setAppState: context.setAppState }
 }
 
-function makeEmptyHarness() {
-  let state = {
-    tasks: {},
-    speculation: IDLE_SPECULATION_STATE,
-  } as unknown as AppState
-  return {
-    get state() {
-      return state
-    },
-    setAppState(updater: (prev: AppState) => AppState) {
-      state = updater(state)
-    },
-  }
+function localTask(state: AppState, taskId: string) {
+  const task = state.tasks[taskId]
+  if (!isLocalAgentTask(task)) throw new Error(`Expected local agent task ${taskId}`)
+  return task
 }
 
 beforeEach(() => {
   resetStateForTests()
   resetCommandQueue()
   setIsInteractive(false)
-  switchSession('local-agent-owner-test' as SessionId)
+  switchSession(asSessionId('local-agent-owner-test'))
   drainSdkEvents()
 })
 
@@ -116,7 +101,8 @@ describe('enqueueAgentNotification ownership', () => {
   })
 
   test('routes a nested terminal to its parent and emits owned SDK metadata', () => {
-    const harness = makeHarness('parent-agent')
+    const ownerAgentId = createAgentId('parent-agent')
+    const harness = makeHarness(ownerAgentId)
 
     enqueueAgentNotification({
       taskId: harness.taskId,
@@ -128,7 +114,7 @@ describe('enqueueAgentNotification ownership', () => {
     })
 
     expect(getCommandQueue()).toHaveLength(1)
-    expect(getCommandQueue()[0]?.agentId).toBe('parent-agent')
+    expect(getCommandQueue()[0]?.agentId).toBe(ownerAgentId)
     expect(String(getCommandQueue()[0]?.value)).toContain(
       '<result>Ownership verified</result>',
     )
@@ -138,12 +124,12 @@ describe('enqueueAgentNotification ownership', () => {
         task_id: 'nested-agent',
         tool_use_id: 'toolu_agent',
         status: 'completed',
-        owner_agent_id: 'parent-agent',
+        owner_agent_id: ownerAgentId,
       }),
     ])
     expect(
-      dequeue((command) => command.agentId === 'parent-agent')?.agentId,
-    ).toBe('parent-agent')
+      dequeue(command => command.agentId === ownerAgentId)?.agentId,
+    ).toBe(ownerAgentId)
     expect(getCommandQueue()).toEqual([])
   })
 
@@ -157,10 +143,8 @@ describe('enqueueAgentNotification ownership', () => {
       harness.setAppState,
     )
 
-    expect(
-      (harness.state.tasks[harness.taskId] as LocalAgentTaskState).progress
-        ?.summary,
-    ).toBe('Checked provider ownership')
+    expect(localTask(harness.getAppState(), harness.taskId).progress?.summary)
+      .toBe('Checked provider ownership')
     expect(drainSdkEvents()).toEqual([
       expect.objectContaining({
         subtype: 'task_progress',
@@ -174,7 +158,7 @@ describe('enqueueAgentNotification ownership', () => {
 
 describe('Agent task registration ownership', () => {
   test('persists the immediate owner for async and foreground registrations', async () => {
-    const harness = makeEmptyHarness()
+    const harness = createToolUseContext(getDefaultAppState())
     const asyncTask = registerAsyncAgent({
       agentId: 'async-owned-agent',
       description: 'Async owned task',
@@ -186,10 +170,8 @@ describe('Agent task registration ownership', () => {
     })
 
     expect(asyncTask.ownerAgentId).toBe('parent-agent-run')
-    expect(
-      (harness.state.tasks['async-owned-agent'] as LocalAgentTaskState)
-        .ownerAgentId,
-    ).toBe('parent-agent-run')
+    expect(localTask(harness.getAppState(), 'async-owned-agent').ownerAgentId)
+      .toBe('parent-agent-run')
     asyncTask.unregisterCleanup?.()
 
     const foreground = registerAgentForeground({
@@ -201,16 +183,14 @@ describe('Agent task registration ownership', () => {
       toolUseId: 'toolu_foreground_owned',
       ownerAgentId: 'parent-agent-run',
     })
-    const foregroundTask = harness.state.tasks[
-      'foreground-owned-agent'
-    ] as LocalAgentTaskState
+    const foregroundTask = localTask(harness.getAppState(), 'foreground-owned-agent')
 
     expect(foregroundTask.ownerAgentId).toBe('parent-agent-run')
     foregroundTask.unregisterCleanup?.()
     expect(
       backgroundAgentTask(
         foreground.taskId,
-        () => harness.state,
+        harness.getAppState,
         harness.setAppState,
       ),
     ).toBe(true)

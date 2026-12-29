@@ -8,6 +8,7 @@ import { get3PModelCapabilityOverride } from './modelSupportOverrides.js'
 import { getConfiguredModelContextWindow } from './modelContextWindows.js'
 import {
   getProviderRouteForModel,
+  getRequestProviderRoute,
   readProviderEnv,
   withAgentProviderRoute,
   withRequestProviderRoute,
@@ -253,6 +254,23 @@ describe('provider route scope', () => {
 
     expect(inside).toEqual([8192, 128000])
     expect(getMaxOutputTokensForModel('deepseek-v4-pro')).toBe(128000)
+  })
+
+  test('keeps yielded request values distinct from the final Agent result across awaits', async () => {
+    async function* request() {
+      yield readProviderEnv('ANTHROPIC_BASE_URL')
+      await Promise.resolve()
+      return getRequestProviderRoute()
+    }
+    async function* agent() {
+      return yield* withRequestProviderRoute(route.model, request())
+    }
+
+    const run: AsyncGenerator<string | undefined, ProviderRoute | undefined> = withAgentProviderRoute(route, agent())
+    expect(await run.next()).toEqual({ done: false, value: route.env.ANTHROPIC_BASE_URL })
+    expect(readProviderEnv('ANTHROPIC_BASE_URL')).toBe('https://session.example/anthropic')
+    expect(await run.next()).toEqual({ done: true, value: route })
+    expect(getProviderRouteForModel(route.model)).toBeUndefined()
   })
 
   test('closes the wrapped generator inside the route when the consumer stops early', async () => {

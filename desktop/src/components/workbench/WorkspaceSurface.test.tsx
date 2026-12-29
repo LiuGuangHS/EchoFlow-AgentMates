@@ -61,6 +61,7 @@ vi.mock('../../api/review', () => ({
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { getTerminalRuntime, isTerminalRuntimeCurrent } from '../../lib/terminalRuntime'
 import { WorkspaceSurface, useWorkspaceBrowserEventBridge } from './WorkspaceSurface'
 import { WorkspaceHeaderProvider } from '../layout/WorkspaceHeaderContext'
 import { TabBar } from '../layout/TabBar'
@@ -80,6 +81,7 @@ beforeEach(() => {
   useTabStore.setState({ tabs: [], activeTabId: SESSION })
   mocks.subscribeWorkspaceBrowserEvents.mockReset()
   mocks.subscribeWorkspaceBrowserEvents.mockResolvedValue(() => {})
+  mocks.closeSideChat.mockReset()
   mocks.releaseWorkspaceBrowserTab.mockClear()
   mocks.isWorkspaceBrowserAvailable.mockReturnValue(false)
   Object.values(mocks.workspaceBrowserHost).forEach(mock => mock.mockClear())
@@ -179,6 +181,24 @@ describe('WorkspaceSurface', () => {
     const tabs = useWorkspaceStore.getState().getTabs(SESSION, 'side')
     expect(tabs).toHaveLength(1)
     expect(tabs[0]).toMatchObject({ kind: 'terminal', cwd: '/repo' })
+  })
+
+  it('replaces the terminal host even when undo close restores the same tab id in one render', () => {
+    const store = useWorkspaceStore.getState()
+    const id = store.openTarget(SESSION, { kind: 'terminal', cwd: '/repo' })!
+    const view = renderSurface()
+    const original = screen.getByTestId('workspace-terminal-host-1')
+    try {
+      act(() => {
+        store.closeTab(SESSION, id)
+        store.reopenClosedTab(SESSION)
+      })
+      expect(screen.getByTestId(`workspace-terminal-${id}`)).toContainElement(screen.getByTestId('workspace-terminal-exited-1'))
+      expect(screen.getByTestId('workspace-terminal-host-1')).not.toBe(original)
+    } finally {
+      view.unmount()
+      store.clearSession(SESSION)
+    }
   })
 
   it.each(['side', 'bottom'] as const)('opens a non-replacing menu from + in the %s dock', (dock) => {
@@ -662,6 +682,199 @@ describe('useWorkspaceBrowserEventBridge', () => {
   })
 })
 
+
+describe('side chat close confirmation', () => {
+  const store = useWorkspaceStore.getState()
+
+  function openChat() {
+    return store.openTarget(SESSION, { kind: 'side-chat', sideChatId: 'side-child' })!
+  }
+
+  function openBrowser() {
+    const id = store.openTarget(SESSION, { kind: 'browser' })!
+    return store.getTab(SESSION, id) as WorkspaceBrowserTab
+  }
+
+  function requestClose(tabId: string, name: string) {
+    fireEvent.contextMenu(screen.getByTestId(`workspace-tab-${tabId}`))
+    fireEvent.click(screen.getByRole('menuitem', { name }))
+    return within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' })
+  }
+
+  function expectExpired(confirm: HTMLElement) {
+    const before = store.getSession(SESSION)
+    fireEvent.click(confirm)
+    expect(mocks.closeSideChat).not.toHaveBeenCalled()
+    expect(mocks.releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    expect(store.getSession(SESSION)).toEqual(before)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  }
+
+  afterEach(() => {
+    cleanup()
+    store.clearSession(SESSION)
+  })
+
+  it('rejects a background popup added to the right, then accepts a fresh confirmation once', async () => {
+    const anchor = openBrowser()
+    const child = openChat()
+    renderHook(() => useWorkspaceBrowserEventBridge(true))
+    renderSurface()
+    const confirm = requestClose(anchor.id, 'Close to the right')
+    await act(async () => {
+      mocks.subscribeWorkspaceBrowserEvents.mock.calls[0]![0]({
+        type: 'new-window', tabId: anchor.browserTabId, url: 'https://popup.test/',
+      })
+    })
+    const popup = store.getTabs(SESSION, 'side')[2] as WorkspaceBrowserTab
+    expect(popup).toMatchObject({ url: 'https://popup.test/' })
+    expect(store.getSession(SESSION).activeSideTabId).toBe(child)
+    expectExpired(confirm)
+
+    const fresh = requestClose(anchor.id, 'Close to the right')
+    fireEvent.click(fresh)
+    fireEvent.click(fresh)
+    expect(mocks.closeSideChat.mock.calls).toEqual([['side-child']])
+    expect(mocks.releaseWorkspaceBrowserTab.mock.calls).toEqual([[popup.browserTabId]])
+    expect(store.getTabs(SESSION, 'side')).toEqual([anchor])
+    expect(store.getSession(SESSION).closed).toHaveLength(1)
+    act(() => { store.reopenClosedTab(SESSION) })
+    expect(store.getTabs(SESSION, 'side').map(tab => tab.id)).toEqual([anchor.id, popup.id])
+  })
+
+  it.each(['Close others', 'Close all'])('invalidates %s when the same targets change order', (name) => {
+    const anchor = openBrowser()
+    openChat()
+    const last = openBrowser()
+    renderSurface()
+    const confirm = requestClose(anchor.id, name)
+    act(() => store.moveTab(SESSION, last.id, 1))
+    expectExpired(confirm)
+  })
+
+  it('does not revive an old confirmation when the anchor moves back before React repaints', () => {
+    const anchor = openBrowser()
+    openChat()
+    renderSurface()
+    const confirm = requestClose(anchor.id, 'Close others')
+    act(() => {
+      store.moveTab(SESSION, anchor.id, 1)
+      store.moveTab(SESSION, anchor.id, 0)
+      fireEvent.click(confirm)
+    })
+    expect(mocks.closeSideChat).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('consumes a confirmation before a release can trigger another click', () => {
+    const chat = openChat()
+    const page = openBrowser()
+    renderSurface()
+    const confirm = requestClose(chat, 'Close all')
+    mocks.closeSideChat.mockImplementationOnce(async () => { fireEvent.click(confirm) })
+    fireEvent.click(confirm)
+    expect(mocks.closeSideChat.mock.calls).toEqual([['side-child']])
+    expect(mocks.releaseWorkspaceBrowserTab.mock.calls).toEqual([[page.browserTabId]])
+    expect(store.getSession(SESSION).closed).toHaveLength(1)
+  })
+
+  it('cannot confirm a cancelled close before the dialog unmounts', () => {
+    const chat = openChat()
+    renderSurface()
+    const confirm = requestClose(chat, 'Close')
+    act(() => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+      fireEvent.click(confirm)
+    })
+    expect(mocks.closeSideChat).not.toHaveBeenCalled()
+    expect(store.getTab(SESSION, chat)).not.toBeNull()
+  })
+
+  it('rejects a restored terminal with the same tab id before React repaints', () => {
+    const anchor = openBrowser()
+    openChat()
+    const id = store.openTarget(SESSION, { kind: 'terminal', cwd: '/repo' })!
+    const original = store.getTab(SESSION, id)
+    renderSurface()
+    const confirm = requestClose(anchor.id, 'Close to the right')
+    act(() => {
+      store.closeTab(SESSION, id)
+      store.reopenClosedTab(SESSION)
+      const restored = store.getTab(SESSION, id)
+      if (restored?.kind !== 'terminal' || original?.kind !== 'terminal') throw new Error('expected terminal')
+      expect(restored.runtimeId).not.toBe(original.runtimeId)
+      const runtime = getTerminalRuntime(restored.runtimeId, 'idle')
+      fireEvent.click(confirm)
+      expect(isTerminalRuntimeCurrent(runtime)).toBe(true)
+    })
+    expect(mocks.closeSideChat).not.toHaveBeenCalled()
+    expect(store.getSession(SESSION).closed).toHaveLength(0)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('binds Close others to the original browser anchor even when it is excluded from the targets', () => {
+    const anchor = openBrowser()
+    openChat()
+    renderSurface()
+    const confirm = requestClose(anchor.id, 'Close others')
+    act(() => {
+      store.closeTab(SESSION, anchor.id)
+      store.reopenClosedTab(SESSION)
+    })
+    expect(store.getTab(SESSION, anchor.id)).not.toMatchObject({ browserTabId: anchor.browserTabId })
+    mocks.releaseWorkspaceBrowserTab.mockClear()
+    expectExpired(confirm)
+  })
+
+  it('does not follow the anchor into another dock', () => {
+    const anchor = store.openTarget(SESSION, { kind: 'terminal', cwd: '/repo' })!
+    openChat()
+    renderSurface()
+    const confirm = requestClose(anchor, 'Close all')
+    act(() => store.moveTabToDock(SESSION, anchor, 'bottom'))
+    expectExpired(confirm)
+  })
+
+  it('rejects a keyboard close if the same tab now belongs to a different side chat', () => {
+    const tabId = openChat()
+    renderSurface()
+    act(() => { window.dispatchEvent(new CustomEvent('workspace-close-request', { detail: { sessionId: SESSION, tabId } })) })
+    const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' })
+    const current = store.getSession(SESSION)
+    const tabs = current.tabs.map(tab => tab.kind === 'side-chat' ? { ...tab, sideChatId: 'replacement' } : tab)
+    act(() => store.replaceAll({ [SESSION]: { ...current, tabs } }))
+    expectExpired(confirm)
+    expect(screen.getByTestId('side-chat-surface')).toHaveTextContent('replacement')
+  })
+
+  it('keeps a stable confirmation across title updates and closes ordinary tabs directly', () => {
+    const anchor = openBrowser()
+    openChat()
+    const other = openBrowser()
+    renderSurface()
+    const confirm = requestClose(anchor.id, 'Close others')
+    act(() => store.updateBrowserTab(SESSION, other.browserTabId, { title: 'Loaded' }))
+    fireEvent.click(confirm)
+    expect(mocks.closeSideChat.mock.calls).toEqual([['side-child']])
+    expect(mocks.releaseWorkspaceBrowserTab.mock.calls).toEqual([[other.browserTabId]])
+    fireEvent.click(screen.getByTestId(`workspace-tab-close-${anchor.id}`))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mocks.releaseWorkspaceBrowserTab).toHaveBeenLastCalledWith(anchor.browserTabId)
+    expect(store.getTabs(SESSION, 'side')).toHaveLength(0)
+  })
+
+  it('closes other tabs directly when the side chat is the tab being kept', () => {
+    const chat = openChat()
+    const other = openBrowser()
+    renderSurface()
+    fireEvent.contextMenu(screen.getByTestId(`workspace-tab-${chat}`))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Close others' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mocks.closeSideChat).not.toHaveBeenCalled()
+    expect(mocks.releaseWorkspaceBrowserTab.mock.calls).toEqual([[other.browserTabId]])
+    expect(store.getTabs(SESSION, 'side').map(tab => tab.id)).toEqual([chat])
+  })
+})
 
 it('places side chat in the workspace tabs and confirms destructive close', () => {
   const id = useWorkspaceStore.getState().openTarget(SESSION, { kind: 'side-chat', sideChatId: 'side-child' })!

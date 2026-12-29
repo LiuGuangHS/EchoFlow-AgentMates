@@ -1,7 +1,8 @@
 import { feature } from 'bun:bundle'
-import type {
-  ElicitResult,
-  JSONRPCMessage,
+import {
+  type ElicitResult,
+  isJSONRPCNotification,
+  type JSONRPCMessage,
 } from '@modelcontextprotocol/sdk/types.js'
 import { randomUUID } from 'crypto'
 import type { AssistantMessage } from 'src//types/message.js'
@@ -11,19 +12,29 @@ import type {
   SDKMessage,
   SDKUserMessage,
 } from 'src/entrypoints/agentSdkTypes.js'
-import { SDKControlElicitationResponseSchema } from 'src/entrypoints/sdk/controlSchemas.js'
-import type {
-  SDKControlRequest,
-  SDKControlResponse,
-  StdinMessage,
-  StdoutMessage,
+import {
+  SDKControlElicitationResponseSchema,
+  SDKControlMcpMessageResponseSchema,
+} from 'src/entrypoints/sdk/controlSchemas.js'
+import { HookJSONOutputSchema } from 'src/entrypoints/sdk/coreSchemas.js'
+import {
+  isFutureControlRequest,
+  isSDKMessage,
+  isStdinMessage,
+  normalizeSDKInput,
+  type FutureControlRequest,
+  type SDKControlRequest,
+  type SDKControlResponse,
+  type StdinMessage,
+  type StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js'
 import type { Tool, ToolUseContext } from 'src/Tool.js'
-import { type HookCallback, hookJSONOutputSchema } from 'src/types/hooks.js'
+import type { HookCallback } from 'src/types/hooks.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
 import { AbortError } from 'src/utils/errors.js'
+import { lazySchema } from 'src/utils/lazySchema.js'
 import {
   type Output as PermissionToolOutput,
   permissionPromptToolResultToPermissionDecision,
@@ -38,7 +49,6 @@ import { writeToStdout } from 'src/utils/process.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
 import { z } from 'zod/v4'
 import { notifyCommandLifecycle } from '../utils/commandLifecycle.js'
-import { normalizeControlMessageKeys } from '../utils/controlMessageCompat.js'
 import { executePermissionRequestHooks } from '../utils/hooks.js'
 import {
   applyPermissionUpdates,
@@ -70,6 +80,16 @@ const NETWORK_RUNTIME_ENV_KEYS = new Set([
   'ALL_PROXY',
   'NO_PROXY',
 ])
+
+// A control acknowledgement can omit the body or leave either wrapper empty.
+// A nonempty message still goes through the SDK's JSON-RPC validator.
+const mcpNotificationResponseSchema = lazySchema(() =>
+  SDKControlMcpMessageResponseSchema().or(
+    z.strictObject({ mcp_response: z.strictObject({}).optional() })
+      .optional()
+      .transform<undefined>(() => undefined),
+  ),
+)
 
 function parsePermissionSuggestions(value: unknown): PermissionUpdate[] | undefined {
   const parsed = permissionSuggestionsSchema().safeParse(value)
@@ -134,11 +154,22 @@ function buildRequiresActionDetails(
   }
 }
 
-type PendingRequest<T> = {
-  resolve: (result: T) => void
+type PendingRequest = {
+  resolve: (result: unknown) => void
   reject: (error: unknown) => void
-  schema?: z.Schema
   request: SDKControlRequest
+}
+
+type CliInput = StdinMessage | Extract<SDKMessage, { type: 'user' | 'assistant' | 'system' }>
+type StructuredInput = CliInput | FutureControlRequest
+
+// Bridge replay adds history to the stdin protocol. Only these turns reach
+// the message mapper. Other SDK output (including results) is never input.
+function isCliInput(message: { type: unknown }): message is CliInput {
+  if (message.type === 'user' || message.type === 'assistant' || message.type === 'system') {
+    return isSDKMessage(message)
+  }
+  return isStdinMessage(message)
 }
 
 /**
@@ -151,8 +182,8 @@ type PendingRequest<T> = {
 const MAX_RESOLVED_TOOL_USE_IDS = 1000
 
 export class StructuredIO {
-  readonly structuredInput: AsyncGenerator<StdinMessage | SDKMessage>
-  private readonly pendingRequests = new Map<string, PendingRequest<unknown>>()
+  readonly structuredInput: AsyncGenerator<StructuredInput>
+  private readonly pendingRequests = new Map<string, PendingRequest>()
 
   // CCR external_metadata read back on worker start; null when the
   // transport doesn't restore. Assigned by RemoteIO.
@@ -313,16 +344,7 @@ export class StructuredIO {
     if (response.response.subtype === 'error') {
       request.reject(new Error(response.response.error))
     } else {
-      const result = response.response.response
-      if (request.schema) {
-        try {
-          request.resolve(request.schema.parse(result))
-        } catch (error) {
-          request.reject(error)
-        }
-      } else {
-        request.resolve({})
-      }
+      request.resolve(response.response.response)
     }
   }
 
@@ -348,17 +370,68 @@ export class StructuredIO {
     this.onControlRequestResolved = callback
   }
 
+  private takePendingRequest(requestId: string): PendingRequest | undefined {
+    const request = this.pendingRequests.get(requestId)
+    if (!request) return undefined
+    this.trackResolvedToolUseId(request.request)
+    this.pendingRequests.delete(requestId)
+    // The stdin peer won the race. Cancel the stale prompt on the bridge.
+    if (request.request.request.subtype === 'can_use_tool') {
+      this.onControlRequestResolved?.(requestId)
+    }
+    return request
+  }
+
   private async processLine(
     line: string,
-  ): Promise<StdinMessage | SDKMessage | undefined> {
+  ): Promise<StructuredInput | undefined> {
     // Skip empty lines (e.g. from double newlines in piped stdin)
     if (!line) {
       return undefined
     }
     try {
-      const message = normalizeControlMessageKeys(jsonParse(line)) as
-        | StdinMessage
-        | SDKMessage
+      const message = normalizeSDKInput(jsonParse(line))
+      if (!message) return undefined
+      const deliveryId = 'uuid' in message && typeof message.uuid === 'string' && message.uuid.trim()
+        ? message.uuid
+        : undefined
+      // Responses, including duplicates and orphans, don't always reach print.ts.
+      if (message.type === 'control_response' && deliveryId) {
+        notifyCommandLifecycle(deliveryId, 'completed')
+      }
+      if (!isCliInput(message)) {
+        if (message.type === 'control_request') {
+          // Let the command loop reply to unknown commands from newer hosts.
+          if (isFutureControlRequest(message)) return message
+          if ('request_id' in message && typeof message.request_id === 'string' && message.request_id.trim()) {
+            this.outbound.enqueue({
+              type: 'control_response',
+              response: { subtype: 'error', request_id: message.request_id, error: 'Invalid control request' },
+            })
+          } else if (deliveryId) {
+            // CCR can acknowledge delivery even when the sender omitted the
+            // separate request ID needed for an SDK response.
+            logForDebugging('Ignoring control_request without a request ID', { level: 'warn' })
+          } else {
+            exitWithMessage('Error: Missing request ID on control_request')
+          }
+          if (deliveryId) notifyCommandLifecycle(deliveryId, 'completed')
+          return undefined
+        }
+        if (message.type === 'control_response' && 'response' in message) {
+          const response = message.response
+          if (
+            response && typeof response === 'object' &&
+            'request_id' in response && typeof response.request_id === 'string'
+          ) {
+            this.takePendingRequest(response.request_id)?.reject(new Error('Invalid control response'))
+          }
+          return undefined
+        }
+        if (message.type === 'user') exitWithMessage('Error: Invalid user message')
+        logForDebugging(`Ignoring invalid or unknown message type: ${message.type}`, { level: 'warn' })
+        return undefined
+      }
       if (message.type === 'keep_alive') {
         // Silently ignore keep-alive messages
         return undefined
@@ -368,10 +441,26 @@ export class StructuredIO {
         // Used by bridge session runner for auth token refresh
         // (CLAUDE_CODE_SESSION_ACCESS_TOKEN) which must be readable
         // by the REPL process itself, not just child Bash commands.
-        const keys = Object.keys(message.variables)
-        for (const [key, value] of Object.entries(message.variables)) {
+        const { variables } = message
+        const keys = Object.keys(variables)
+        const grantId = process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
+        const updatesToken = Object.hasOwn(variables, 'CLAUDE_CODE_OAUTH_TOKEN')
+        // A bound desktop login rotates as one unit. A token-only update
+        // would silently inherit the old grant and account from process.env.
+        if (grantId && process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' &&
+            (updatesToken || Object.hasOwn(variables, 'CLAUDE_CODE_ACCOUNT_UUID') ||
+              Object.hasOwn(variables, 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID'))) {
+          if (!variables.CLAUDE_CODE_OAUTH_TOKEN?.trim() ||
+              variables.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID !== grantId ||
+              variables.CLAUDE_CODE_ACCOUNT_UUID !== (process.env.CLAUDE_CODE_ACCOUNT_UUID ?? '')) {
+            return undefined
+          }
+        }
+        const auth = updatesToken ? await import('../utils/auth.js') : undefined
+        for (const [key, value] of Object.entries(variables)) {
           process.env[key] = value
         }
+        auth?.onOAuthTokenEnvUpdated()
         if (keys.some(key => NETWORK_RUNTIME_ENV_KEYS.has(key.toUpperCase()))) {
           const { clearProxyCache, configureGlobalAgents } = await import(
             '../utils/proxy.js'
@@ -379,28 +468,13 @@ export class StructuredIO {
           clearProxyCache()
           configureGlobalAgents()
         }
-        if (Object.hasOwn(message.variables, 'CLAUDE_CODE_OAUTH_TOKEN')) {
-          const { clearOAuthTokenCache } = await import('../utils/auth.js')
-          clearOAuthTokenCache()
-        }
         logForDebugging(
           `[structuredIO] applied update_environment_variables: ${keys.join(', ')}`,
         )
         return undefined
       }
       if (message.type === 'control_response') {
-        // Close lifecycle for every control_response, including duplicates
-        // and orphans — orphans don't yield to print.ts's main loop, so this
-        // is the only path that sees them. uuid is server-injected into the
-        // payload.
-        const uuid =
-          'uuid' in message && typeof message.uuid === 'string'
-            ? message.uuid
-            : undefined
-        if (uuid) {
-          notifyCommandLifecycle(uuid, 'completed')
-        }
-        const request = this.pendingRequests.get(message.response.request_id)
+        const request = this.takePendingRequest(message.response.request_id)
         if (!request) {
           // Check if this tool_use was already resolved through the normal
           // permission flow. Duplicate control_response deliveries (e.g. from
@@ -426,61 +500,16 @@ export class StructuredIO {
           }
           return undefined // Ignore responses for requests we don't know about
         }
-        this.trackResolvedToolUseId(request.request)
-        this.pendingRequests.delete(message.response.request_id)
-        // Notify the bridge when the SDK consumer resolves a can_use_tool
-        // request, so it can cancel the stale permission prompt on claude.ai.
-        if (
-          request.request.request.subtype === 'can_use_tool' &&
-          this.onControlRequestResolved
-        ) {
-          this.onControlRequestResolved(message.response.request_id)
-        }
-
         if (message.response.subtype === 'error') {
           request.reject(new Error(message.response.error))
           return undefined
         }
-        const result = message.response.response
-        if (request.schema) {
-          try {
-            request.resolve(request.schema.parse(result))
-          } catch (error) {
-            request.reject(error)
-          }
-        } else {
-          request.resolve({})
-        }
+        request.resolve(message.response.response)
         // Propagate control responses when replay is enabled
         if (this.replayUserMessages) {
           return message
         }
         return undefined
-      }
-      if (
-        message.type !== 'user' &&
-        message.type !== 'control_request' &&
-        message.type !== 'assistant' &&
-        message.type !== 'system'
-      ) {
-        logForDebugging(`Ignoring unknown message type: ${message.type}`, {
-          level: 'warn',
-        })
-        return undefined
-      }
-      if (message.type === 'control_request') {
-        if (!message.request) {
-          exitWithMessage(`Error: Missing request on control_request`)
-        }
-        return message
-      }
-      if (message.type === 'assistant' || message.type === 'system') {
-        return message
-      }
-      if (message.message.role !== 'user') {
-        exitWithMessage(
-          `Error: Expected message role 'user', got '${message.message.role}'`,
-        )
       }
       return message
     } catch (error) {
@@ -497,7 +526,7 @@ export class StructuredIO {
 
   private async sendRequest<Response>(
     request: SDKControlRequest['request'],
-    schema: z.Schema,
+    schema: z.ZodType<Response>,
     signal?: AbortSignal,
     requestId: string = randomUUID(),
   ): Promise<Response> {
@@ -539,16 +568,15 @@ export class StructuredIO {
     try {
       return await new Promise<Response>((resolve, reject) => {
         this.pendingRequests.set(requestId, {
-          request: {
-            type: 'control_request',
-            request_id: requestId,
-            request,
-          },
+          request: message,
           resolve: result => {
-            resolve(result as Response)
+            try {
+              resolve(schema.parse(result))
+            } catch (error) {
+              reject(error)
+            }
           },
           reject,
-          schema,
         })
       })
     } finally {
@@ -707,7 +735,7 @@ export class StructuredIO {
               input,
               tool_use_id: toolUseID || undefined,
             },
-            hookJSONOutputSchema(),
+            HookJSONOutputSchema(),
             abort,
           )
           return result
@@ -815,18 +843,26 @@ export class StructuredIO {
   async sendMcpMessage(
     serverName: string,
     message: JSONRPCMessage,
-  ): Promise<JSONRPCMessage> {
-    const response = await this.sendRequest<{ mcp_response: JSONRPCMessage }>(
+  ): Promise<JSONRPCMessage | undefined> {
+    const response = await this.sendRequest(
       {
         subtype: 'mcp_message',
         server_name: serverName,
         message,
       },
-      z.object({
-        mcp_response: z.any() as z.Schema<JSONRPCMessage>,
-      }),
+      isJSONRPCNotification(message)
+        ? mcpNotificationResponseSchema()
+        : SDKControlMcpMessageResponseSchema(),
     )
-    return response.mcp_response
+    const reply = response?.mcp_response
+    if (
+      'method' in message &&
+      'id' in message &&
+      (!reply || 'method' in reply || reply.id !== message.id)
+    ) {
+      throw new Error('MCP response does not match the request')
+    }
+    return reply
   }
 }
 

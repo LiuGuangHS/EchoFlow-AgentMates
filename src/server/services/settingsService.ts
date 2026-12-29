@@ -9,12 +9,12 @@
  */
 
 import * as fs from 'fs/promises'
-import { randomBytes } from 'node:crypto'
 import * as path from 'path'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { normalizeJsonObject, readRecoverableJsonFile } from './recoverableJsonFile.js'
-import { ensurePersistentStorageUpgraded } from './persistentStorageMigrations.js'
+import { assertJsonFileUnchanged, normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
+import { ensurePersistentStorageUpgraded, ensureSettingsFileUpgraded } from './persistentStorageMigrations.js'
+import { assertProviderSettingsReady } from './providerSettingsCommit.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { addFileGlobRuleToGitignore } from '../../utils/git/gitignore.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
@@ -34,6 +34,13 @@ export type PermissionMode = (typeof VALID_PERMISSION_MODES)[number]
 
 export function isValidPermissionMode(mode: unknown): mode is PermissionMode {
   return typeof mode === 'string' && VALID_PERMISSION_MODES.includes(mode as PermissionMode)
+}
+
+export function modelSelection(id: string) {
+  // Colons also occur in vendor IDs (for example, a version or a routing tag).
+  return id.length > 3 && /:1m$/i.test(id)
+    ? { model: id.slice(0, -3), modelContext: id.slice(-2) }
+    : { model: id, modelContext: undefined }
 }
 
 export class SettingsService {
@@ -83,14 +90,26 @@ export class SettingsService {
   // ---------------------------------------------------------------------------
 
   /** 安全读取 JSON 文件，文件不存在时返回空对象 */
-  private async readJsonFile(filePath: string): Promise<Record<string, unknown>> {
-    await ensurePersistentStorageUpgraded()
-    return readRecoverableJsonFile({
+  private async readJsonFile(filePath: string, snapshot?: JsonFileSnapshot): Promise<Record<string, unknown>> {
+    if (!snapshot) await ensurePersistentStorageUpgraded()
+    const root = this.getConfigDir()
+    const managed = filePath === path.join(getEchoFlowInternalDir(root), 'settings.json')
+    const providerSettings = managed || filePath === this.getUserSettingsPath()
+    if (managed) await ensureSettingsFileUpgraded('settings.json')
+    if (providerSettings) await assertProviderSettingsReady(root)
+    const source = snapshot ?? {}
+    const value = await readRecoverableJsonFile({
       filePath,
       label: 'settings',
+      snapshot: source,
       defaultValue: {},
       normalize: normalizeJsonObject,
     })
+    if (providerSettings && !snapshot) {
+      await assertProviderSettingsReady(root)
+      await assertJsonFileUnchanged(filePath, source.raw)
+    }
+    return value
   }
 
   /** 获取合并后的设置（user + project） */
@@ -165,15 +184,20 @@ export class SettingsService {
   // 写入（原子写入：先写临时文件，再 rename）
   // ---------------------------------------------------------------------------
 
-  /** 原子写入 JSON 文件 */
+  /** 同一路径在进程内顺序排队，取得跨进程写锁后才读取本次更新的基线。 */
   private async withWriteLock(
     filePath: string,
-    task: () => Promise<void>,
+    task: (current: Record<string, unknown>, previous: Buffer | undefined) => Promise<void>,
   ): Promise<void> {
     const previousWrite = SettingsService.writeLocks.get(filePath) ?? Promise.resolve()
     const nextWrite = previousWrite
       .catch(() => {})
-      .then(task)
+      .then(() => ensurePersistentStorageUpgraded())
+      .then(() => withJsonFileLease(filePath, async () => {
+        const snapshot: JsonFileSnapshot = {}
+        const current = await this.readJsonFile(filePath, snapshot)
+        await task(current, snapshot.raw)
+      }))
 
     SettingsService.writeLocks.set(filePath, nextWrite)
 
@@ -189,29 +213,21 @@ export class SettingsService {
   private async writeJsonFile(
     filePath: string,
     data: Record<string, unknown>,
+    previous: Buffer | undefined,
+    commitProvider?: CommitJsonUpdate,
   ): Promise<void> {
-    const dir = path.dirname(filePath)
-    const contents = JSON.stringify(data, null, 2) + '\n'
     let lastError: unknown
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`
       try {
-        await fs.mkdir(dir, { recursive: true })
-        await fs.writeFile(tmpFile, contents, 'utf-8')
-        await fs.rename(tmpFile, filePath)
+        if (attempt > 0) await fs.mkdir(path.dirname(filePath), { recursive: true })
+        await publishJsonFile(filePath, previous, data, commitProvider)
         resetSettingsCache()
         return
       } catch (err) {
+        if (err instanceof ApiError) throw err
         lastError = err
-        await fs.unlink(tmpFile).catch(() => {})
-
-        if (
-          (err as NodeJS.ErrnoException).code !== 'ENOENT' ||
-          attempt === 1
-        ) {
-          break
-        }
+        if (commitProvider || (err as NodeJS.ErrnoException).code !== 'ENOENT') break
       }
     }
 
@@ -221,7 +237,7 @@ export class SettingsService {
   }
 
   /** 更新用户级设置（顶层浅合并，并保留桌面终端的未知子字段） */
-  async updateUserSettings(settings: Record<string, unknown>): Promise<void> {
+  async updateUserSettings(settings: Record<string, unknown>, commitProvider?: CommitJsonUpdate): Promise<void> {
     if (Object.hasOwn(settings, 'outputLimitRetry')) {
       const value = settings.outputLimitRetry
       if (value !== 'auto' && value !== 'on' && value !== 'off') {
@@ -250,8 +266,7 @@ export class SettingsService {
       }
     }
     const filePath = this.getUserSettingsPath()
-    await this.withWriteLock(filePath, async () => {
-      const current = await this.readJsonFile(filePath)
+    await this.withWriteLock(filePath, async (current, previous) => {
       const merged = Object.assign({}, current, settings)
       const currentDesktopTerminal = normalizeJsonObject(current.desktopTerminal)
       const updatedDesktopTerminal = normalizeJsonObject(settings.desktopTerminal)
@@ -262,7 +277,7 @@ export class SettingsService {
           updatedDesktopTerminal,
         )
       }
-      await this.writeJsonFile(filePath, merged)
+      await this.writeJsonFile(filePath, merged, previous, commitProvider)
       if (Object.hasOwn(settings, 'nextPromptSuggestionsEnabled') && merged.nextPromptSuggestionsEnabled !== true) {
         const pending = SettingsService.suggestions
         SettingsService.suggestions = new AbortController()
@@ -276,10 +291,13 @@ export class SettingsService {
    * preserving unrelated user env keys. The provider picker writes all aliases
    * as one locked update so two settings actions cannot lose each other's env.
    */
-  async updateOfficialModelMapping(models: ModelMapping): Promise<void> {
+  async updateOfficialModelMapping(
+    models: ModelMapping,
+    selectMain = true,
+    commitProvider?: CommitJsonUpdate,
+  ): Promise<void> {
     const filePath = this.getUserSettingsPath()
-    await this.withWriteLock(filePath, async () => {
-      const current = await this.readJsonFile(filePath)
+    await this.withWriteLock(filePath, async (current, previous) => {
       const env: Record<string, unknown> = {
         ...normalizeJsonObject(current.env),
         ANTHROPIC_MODEL: models.main,
@@ -293,13 +311,10 @@ export class SettingsService {
         delete env.ANTHROPIC_DEFAULT_FABLE_MODEL
       }
 
-      const next: Record<string, unknown> = {
-        ...current,
-        model: models.main,
-        env,
-      }
-      delete next.modelContext
-      await this.writeJsonFile(filePath, next)
+      // Read the pick inside the lock so an alias edit keeps a concurrent selection and tier.
+      const empty = current.model == null || (typeof current.model === 'string' && !current.model.trim())
+      const selection = selectMain || empty ? modelSelection(models.main) : undefined
+      await this.writeJsonFile(filePath, { ...current, ...selection, env }, previous, commitProvider)
     })
   }
 
@@ -309,10 +324,9 @@ export class SettingsService {
     projectRoot?: string,
   ): Promise<void> {
     const filePath = this.getProjectSettingsPath(projectRoot)
-    await this.withWriteLock(filePath, async () => {
-      const current = await this.readJsonFile(filePath)
+    await this.withWriteLock(filePath, async (current, previous) => {
       const merged = Object.assign({}, current, settings)
-      await this.writeJsonFile(filePath, merged)
+      await this.writeJsonFile(filePath, merged, previous)
     })
   }
 
@@ -323,10 +337,9 @@ export class SettingsService {
   ): Promise<void> {
     const root = projectRoot || this.projectRoot
     const filePath = this.getLocalSettingsPath(projectRoot)
-    await this.withWriteLock(filePath, async () => {
-      const current = await this.readJsonFile(filePath)
+    await this.withWriteLock(filePath, async (current, previous) => {
       const merged = Object.assign({}, current, settings)
-      await this.writeJsonFile(filePath, merged)
+      await this.writeJsonFile(filePath, merged, previous)
     })
     if (root) {
       void addFileGlobRuleToGitignore('.claude/settings.local.json', root)
@@ -353,8 +366,7 @@ export class SettingsService {
     } | null,
   ): Promise<void> {
     const filePath = this.getUserSettingsPath()
-    await this.withWriteLock(filePath, async () => {
-      const current = await this.readJsonFile(filePath)
+    await this.withWriteLock(filePath, async (current, previous) => {
       const overrides = { ...(normalizeJsonObject(current.builtInAgentOverrides) ?? {}) }
 
       const entry = { ...(normalizeJsonObject(overrides[agentType]) ?? {}) }
@@ -387,7 +399,7 @@ export class SettingsService {
       } else {
         merged.builtInAgentOverrides = overrides
       }
-      await this.writeJsonFile(filePath, merged)
+      await this.writeJsonFile(filePath, merged, previous)
     })
   }
 

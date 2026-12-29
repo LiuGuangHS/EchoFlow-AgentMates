@@ -8,6 +8,7 @@ import {
   isLinkableFilePath,
   matchFilePath,
   matchGitHubRef,
+  parseFileActionHref,
   parseFileHref,
   parseFilePathRef,
   splitTextByFilePaths,
@@ -275,6 +276,31 @@ describe('parseFilePathRef / isFilePathOnly', () => {
     expect(parseFileHref('src/My File.ts#L7')).toMatchObject({ path: 'src/My File.ts', line: 7 })
     expect(parseFileHref('notes about plan')).toBeNull()
     expect(parseFileHref('a.md?b')).toBeNull()
+  })
+})
+
+describe('explicit file action destinations', () => {
+  it.each([
+    ['./out/表%20格.parquet:42:8', 'out/表 格.parquet'],
+    ['file:///C:/exports/100%2520.exe#L5', 'C:/exports/100%20.exe'],
+    ['file:///tmp/reports%23L1.data', '/tmp/reports#L1.data'],
+    ['C:\\work\\report.parquet', 'C:/work/report.parquet'],
+    ['data.parquet', 'data.parquet'],
+  ])('decodes %s once without promoting it to an openable file', (href, path) => {
+    expect(parseFileActionHref(href)).toBe(path)
+    expect(parseFileHref(path)).toBeNull()
+    expect(isLinkableFilePath(path)).toBe(false)
+  })
+
+  it.each([
+    '', '#overview', 'about', 'folder/', 'file://host/share/report.parquet',
+    'file:////host/report.parquet', '//server/share/report.parquet', '\\\\server\\share\\data.exe',
+    'https://host/file.exe', 'mailto:test@example.com', 'javascript:payload.exe', 'data:bin.exe',
+    'file:relative.exe', '~/out/data.exe', '../escape.exe', 'reports/%2e%2e/escape.exe',
+    '%2f%2fserver/share/data.exe', 'invalid%00name.exe', 'file:///work/%0a.exe',
+    'bad%ZZ.exe', 'report.parquet?download', 'output.zip', 'src/app.ts:43',
+  ])('keeps %s out of the restricted path menu', href => {
+    expect(parseFileActionHref(href)).toBeNull()
   })
 })
 

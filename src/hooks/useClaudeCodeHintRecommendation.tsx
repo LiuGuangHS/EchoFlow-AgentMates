@@ -21,7 +21,7 @@ type UseClaudeCodeHintRecommendationResult = {
   recommendation: PluginHintRecommendation | null;
   handleResponse: (response: 'yes' | 'no' | 'disable') => void;
 };
-export function useClaudeCodeHintRecommendation() {
+export function useClaudeCodeHintRecommendation(): UseClaudeCodeHintRecommendationResult {
   const $ = _c(11);
   const pendingHint = React.useSyncExternalStore(subscribeToPendingHint, getPendingHintSnapshot);
   const {
@@ -63,7 +63,7 @@ export function useClaudeCodeHintRecommendation() {
   React.useEffect(t0, t1);
   let t2;
   if ($[4] !== addNotification || $[5] !== clearRecommendation || $[6] !== recommendation) {
-    t2 = response => {
+    t2 = (response: 'yes' | 'no' | 'disable') => {
       if (!recommendation) {
         return;
       }
@@ -89,7 +89,7 @@ export function useClaudeCodeHintRecommendation() {
                 scope: "user",
                 trigger: "hint"
               });
-              if (!result.success) {
+              if (result.success === false) {
                 throw new Error(result.error);
               }
             });

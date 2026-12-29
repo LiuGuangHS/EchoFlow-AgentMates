@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { PRODUCT_CLI_COMMAND } from './productIdentity.generated.js'
 
 let tempDir: string | null = null
 
@@ -76,6 +77,40 @@ test.serial('in-process shutdown waits for stdout drain and callback before exit
     await rm(isolatedDir, { recursive: true, force: true })
   }
 })
+
+test.each(['', '项目 "A" \\ 进度'])('interactive shutdown prints the installed resume command for title %j', async title => {
+  tempDir = await mkdtemp(join(tmpdir(), 'agentmates-resume-hint-'))
+  const sessionId = crypto.randomUUID()
+  const code = `
+    import { mkdirSync, writeFileSync } from 'node:fs'
+    import { dirname } from 'node:path'
+    const { setIsInteractive, setOriginalCwd, switchSession } = await import('./src/bootstrap/state.ts')
+    const { getTranscriptPath, restoreSessionMetadata } = await import('./src/utils/sessionStorage.ts')
+    const { gracefulShutdown } = await import('./src/utils/gracefulShutdown.ts')
+    setOriginalCwd(process.env.HOME)
+    switchSession(${JSON.stringify(sessionId)})
+    setIsInteractive(true)
+    const file = getTranscriptPath()
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, '')
+    restoreSessionMetadata({ customTitle: ${JSON.stringify(title)} })
+    Object.defineProperty(process.stdout, 'isTTY', { value: true })
+    await gracefulShutdown(0, 'prompt_input_exit')
+  `
+  const child = Bun.spawn([process.execPath, '--no-env-file', '--preload', resolve('preload.ts'), '-e', code], {
+    env: createSandboxedTestEnvironment(tempDir, {
+      CI: '1', ECHOFLOW_SKIP_DOTENV: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1',
+    }),
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 10_000,
+  })
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ])
+  expect(exitCode, stderr).toBe(0)
+  const arg = title ? JSON.stringify(title) : sessionId
+  expect(Bun.stripANSI(stdout).trim()).toBe(`Resume this session with:\n${PRODUCT_CLI_COMMAND} --resume ${arg}`)
+}, 15_000)
 
 test('subprocess shutdown exits only after pending stdout is flushed', async () => {
   tempDir = await mkdtemp(join(tmpdir(), 'agentmates-shutdown-drain-'))

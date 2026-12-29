@@ -6,15 +6,18 @@
  *        `category` applies to the catalog scope only; an unknown key yields an empty page.
  * GET  /api/market/skills/{source}/{slug}       — full detail (description, files, security) ?owner=
  * GET  /api/market/skills/{source}/{slug}/file  — file content ?path=SKILL.md&owner=
- * POST /api/market/install                      — body {id: "source:slug", owner?}
+ * POST /api/market/install                      — body {id: "source:slug", owner?, reviewId?, acknowledged?}
  *        `owner` pins a ClawHub slug (not unique across owners) to the copy the
  *        reader picked; it is ignored for SkillHub.
- * POST /api/market/uninstall                    — body {id: "source:slug"}
+ * POST /api/market/uninstall                    — body {id, uninstallToken, owner? | local: true}
+ *        ClawHub requires the installed owner. Use ?refresh=false for local removal without a registry read.
+ * POST /api/market/uninstall-local              — body {dirName, instanceId} from /api/skills/detail
  * GET  /api/market/status                       — per-source health
  */
 
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { installMarketSkill, uninstallMarketSkill } from '../services/market/installService.js'
+import { installMarketSkill, uninstallLocalMarketSkill, uninstallMarketSkill, type InstallReview } from '../services/market/installService.js'
+import { recoverMarketRemovals, verifyMarketInstallation } from '../services/market/installationIdentity.js'
 import {
   getMarketFileContent,
   getMarketSkillDetail,
@@ -29,6 +32,7 @@ import {
   MARKET_SOURCES,
   MarketUpstreamError,
   parseSkillId,
+  sanitizeDirName,
   type MarketScope,
   type MarketSource,
 } from '../services/market/types.js'
@@ -87,6 +91,20 @@ function parseIdFromBody(body: Record<string, unknown>): { source: MarketSource;
   return parsed
 }
 
+function parseInstallReview({ reviewId, acknowledged }: Record<string, unknown>): InstallReview {
+  if (acknowledged !== undefined && typeof acknowledged !== 'boolean') {
+    throw ApiError.badRequest('Invalid market acknowledgement')
+  }
+  const review: InstallReview = { acknowledged: acknowledged === true }
+  if (reviewId !== undefined) {
+    if (typeof reviewId !== 'string' || !/^[a-f0-9]{64}$/.test(reviewId)) {
+      throw ApiError.badRequest('Invalid market review id')
+    }
+    review.reviewId = reviewId
+  }
+  return review
+}
+
 export async function handleMarketApi(
   req: Request,
   url: URL,
@@ -106,6 +124,7 @@ export async function handleMarketApi(
       const scope = parseScope(url.searchParams.get('scope'))
       const category = url.searchParams.get('category')?.trim()
 
+      await recoverMarketRemovals()
       const result = await listMarketSkills({
         q: url.searchParams.get('q')?.trim() || undefined,
         scope,
@@ -116,15 +135,25 @@ export async function handleMarketApi(
         cursor: url.searchParams.get('cursor') || undefined,
         limit,
       })
-      return Response.json(result)
+      const items = await Promise.all(result.items.map(item => verifyMarketInstallation(item)))
+      return Response.json({
+        ...result,
+        items: installed === 'installed' ? items.filter(item => item.installState === 'installed') : items,
+      })
     }
 
     if (method === 'GET' && sub === 'skills' && segments[3] && segments[4] && !segments[5]) {
       const source = parsePathSource(segments[3])
       const slug = parseSlug(segments[4])
       const owner = parseOwner(url.searchParams.get('owner'), source)
+      const dirName = sanitizeDirName(slug)
+      if (dirName) await recoverMarketRemovals(dirName)
       const { skill, sourceStatus } = await getMarketSkillDetail(source, slug, { owner })
-      return Response.json({ skill, sourceStatus })
+      if (skill.slug !== slug || skill.source !== source || (owner && skill.author.handle && skill.author.handle !== owner)) {
+        throw new ApiError(502, 'Market returned a different skill', MARKET_ERROR_CODES.upstreamBadResponse)
+      }
+      const resolved = owner && !skill.author.handle ? { ...skill, author: { ...skill.author, handle: owner } } : skill
+      return Response.json({ skill: await verifyMarketInstallation(resolved, true), sourceStatus })
     }
 
     if (method === 'GET' && sub === 'skills' && segments[3] && segments[4] && segments[5] === 'file') {
@@ -146,13 +175,32 @@ export async function handleMarketApi(
     if (method === 'POST' && sub === 'install') {
       const body = await parseJsonBody(req)
       const { source, slug } = parseIdFromBody(body)
-      const result = await installMarketSkill(source, slug, parseOwner(body.owner, source))
+      const owner = parseOwner(body.owner, source)
+      const result = await installMarketSkill(source, slug, owner, req.signal, parseInstallReview(body))
       return Response.json({ ok: true, installedPath: result.installedPath, skill: result.skill })
     }
 
+    // Older hosts ignore extra fields on /uninstall. Use a distinct route and omit the market id entirely.
+    if (method === 'POST' && sub === 'uninstall-local' && segments.length === 3) {
+      const body = await parseJsonBody(req)
+      if (Object.keys(body).length !== 2 || typeof body.dirName !== 'string' || typeof body.instanceId !== 'string') {
+        throw ApiError.badRequest('Expected a local installation confirmation')
+      }
+      const removedPath = await uninstallLocalMarketSkill(body.dirName, body.instanceId)
+      return Response.json({ ok: true, removedPath })
+    }
+
     if (method === 'POST' && sub === 'uninstall') {
-      const { source, slug } = parseIdFromBody(await parseJsonBody(req))
-      const result = await uninstallMarketSkill(source, slug)
+      const body = await parseJsonBody(req)
+      if ('instanceId' in body || 'dirName' in body) {
+        throw ApiError.badRequest('Local installation confirmations require /api/market/uninstall-local')
+      }
+      const { source, slug } = parseIdFromBody(body)
+      const result = await uninstallMarketSkill(source, slug, {
+        owner: parseOwner(body.owner, source),
+        local: body.local === true,
+        uninstallToken: typeof body.uninstallToken === 'string' ? body.uninstallToken : undefined,
+      }, url.searchParams.get('refresh') !== 'false')
       return Response.json({ ok: true, removedPath: result.removedPath, skill: result.skill })
     }
 

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
 import { AdapterMigrationLifecycle, adapterMigrationLifecycle } from '../migration-lifecycle.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../../src/shared/brandCompatibility'
 
@@ -13,6 +15,7 @@ const mediaOrigin = 'http://media.fixture.test'
 const signalNames = ['SIGINT', 'SIGTERM'] as const
 const fixtureEnv = {
   ADAPTER_SERVER_URL: 'ws://127.0.0.1:1', ECHOFLOW_LOCAL_ACCESS_TOKEN: '',
+  ECHOFLOW_IM_CARD_REQUEST_TIMEOUT_MS: '15000',
   DINGTALK_CLIENT_ID: 'fixture-client', DINGTALK_CLIENT_SECRET: 'fixture-secret',
   DINGTALK_PERMISSION_CARD_TEMPLATE_ID: 'tpl-fixture.schema', DINGTALK_STREAM_ENDPOINT: '',
 }
@@ -31,7 +34,7 @@ let originalFetch: typeof fetch
 let runtime: typeof import('../../dingtalk/runtime.js')
 let calls: Call[]
 // Per-test hook that can answer a request before the default fixture does.
-let override: ((call: Call) => Response | undefined) | null
+let override: ((call: Call, signal?: AbortSignal | null) => Response | Promise<Response> | undefined) | null
 const spyOnWarnings = () => spyOn(console, 'warn').mockImplementation(() => {})
 let warn: ReturnType<typeof spyOnWarnings>
 let listeners: Record<string, Listener>
@@ -64,6 +67,7 @@ beforeEach(async () => {
     warn,
   )
   Object.defineProperty(adapterMigrationLifecycle, 'isQuiescing', { get: () => lifecycle.isQuiescing, configurable: true })
+  Object.defineProperty(adapterMigrationLifecycle, 'signal', { get: () => lifecycle.signal, configurable: true })
   savedSignals = captureSignals()
 
   calls = []
@@ -78,7 +82,7 @@ beforeEach(async () => {
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
     }
     calls.push(call)
-    const custom = override?.(call)
+    const custom = override?.(call, init?.signal)
     if (custom) return custom
     if (url.origin === 'http://127.0.0.1:1' && url.pathname === '/api/sessions/power-activity-lease') return Response.json({ ok: true })
     if (url.href === 'https://api.dingtalk.com/v1.0/oauth2/accessToken') return Response.json({ accessToken: 'fixture-access-token', expireIn: 7200 })
@@ -102,6 +106,7 @@ afterEach(async () => {
     runtime?.dedup.destroy()
     for (const spy of spies.splice(0).reverse()) spy.mockRestore()
     delete (adapterMigrationLifecycle as { isQuiescing?: boolean }).isQuiescing
+    delete (adapterMigrationLifecycle as { signal?: AbortSignal }).signal
     for (const [signal, saved] of savedSignals) {
       for (const listener of process.listeners(signal)) {
         if (!saved.has(listener)) process.removeListener(signal, listener)
@@ -132,6 +137,8 @@ const webhookTexts = () => calls
   .filter(call => call.origin === new URL(webhook).origin).map(call => call.body.markdown.text as string)
 const cardCalls = () => calls.filter(call => call.path.startsWith('/v1.0/card'))
 const cardRoutes = () => cardCalls().map(call => `${call.method} ${call.path}`)
+const finalFrames = () => cardCalls().filter(call => call.path === '/v1.0/card/streaming' && call.body.isFinalize)
+const completeReply = () => runtime.handleServerMessage(chatId, { type: 'message_complete' })
 
 /** Registers the chat's webhook and AI card target the way a real inbound DM does. */
 async function openChat() {
@@ -186,6 +193,310 @@ test('a streamed text reply is delivered as one AI card to the sender and finali
   expect(finished!.body.cardData.cardParamMap).toMatchObject({ flowStatus: '3', msgContent: 'Hello world' })
   expect(webhookTexts()).toEqual([])
   expect(runtime.getRuntimeState(chatId).state).toBe('idle')
+})
+
+for (const outcome of ['timeout', 'disconnected', 'broken-body', 'stalled-body', 'empty', 'malformed', 408, 409, 500, 502, 504] as const) {
+  test(`an unconfirmed final card frame is never replayed as markdown (${outcome})`, async () => {
+    await openChat()
+    bindOpenSession()
+    process.env.ECHOFLOW_IM_CARD_REQUEST_TIMEOUT_MS = '40'
+    let aborted = false
+    override = (call, signal) => {
+      if (!call.body?.isFinalize) return
+      if (outcome === 'disconnected') throw new TypeError('connection reset after submit')
+      if (outcome === 'broken-body') return new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError('lost acknowledgement body')) },
+      }))
+      if (outcome === 'stalled-body') return new Response(new ReadableStream({
+        cancel() { aborted = true },
+      }))
+      if (outcome === 'empty') return new Response(null)
+      if (outcome === 'malformed') return new Response('not JSON')
+      if (outcome === 'timeout') {
+        return new Promise<Response>((_, reject) => {
+          signal!.addEventListener('abort', () => {
+            aborted = true
+            reject(new DOMException('aborted', 'AbortError'))
+          }, { once: true })
+        })
+      }
+      return new Response('private upstream details', { status: outcome })
+    }
+
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'private final answer' })
+    await Promise.all([completeReply(), completeReply()])
+    await runtime.handleServerMessage(chatId, { type: 'connected' })
+    await completeReply()
+
+    expect(finalFrames().map(call => call.body.content)).toEqual(['private final answer'])
+    expect(webhookTexts()).toEqual([])
+    expect(aborted).toBe(outcome === 'timeout' || outcome === 'stalled-body')
+    expect(runtime.getRuntimeState(chatId).state).toBe('idle')
+    await runtime.handleRobotMessage(dmMessage('/status') as any)
+    const status = webhookTexts().at(-1)!
+    expect(status).toContain('回执未确认')
+    expect(status).toContain(finalFrames()[0]!.body.outTrackId)
+    expect(status).not.toMatch(/private|fixture-access-token|fixture-secret/)
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|fixture-access-token|fixture-secret/)
+  })
+}
+
+for (const status of [200, 400, 403, 429, 503]) {
+  test(`an explicitly rejected final card frame sends markdown once (HTTP ${status})`, async () => {
+    await openChat()
+    override = call => {
+      if (!call.body?.isFinalize) return
+      return status === 200 ? Response.json({ errcode: 130101 }) : new Response('rejected', { status })
+    }
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'fallback answer' })
+    await completeReply()
+    await completeReply()
+
+    expect(finalFrames()).toHaveLength(1)
+    expect(webhookTexts()).toEqual(['fallback answer'])
+    const initial = cardCalls().find(call => call.body.cardData?.cardParamMap.flowStatus === '2')
+    expect(initial!.body.cardData.cardParamMap.msgContent).not.toContain('fallback answer')
+    await runtime.handleRobotMessage(dmMessage('/status') as any)
+    expect(webhookTexts().at(-1)).not.toContain('回执未确认')
+  })
+}
+
+for (const phase of ['2', '3']) {
+  test(`a disconnect updating card status ${phase} only falls back before the final frame`, async () => {
+    await openChat()
+    override = call => {
+      if (call.body?.cardData?.cardParamMap.flowStatus === phase) throw new TypeError('connection lost')
+      return undefined
+    }
+    await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'one answer' })
+    await completeReply()
+    await completeReply()
+    expect(finalFrames()).toHaveLength(phase === '2' ? 0 : 1)
+    expect(webhookTexts()).toEqual(phase === '2' ? ['one answer'] : [])
+    await runtime.handleRobotMessage(dmMessage('/status') as any)
+    expect(webhookTexts().at(-1)).not.toContain('回执未确认')
+  })
+}
+
+test('a rate-limited final frame retries the same card once and retains its lost receipt', async () => {
+  await openChat()
+  override = call => {
+    if (!call.body?.isFinalize) return
+    if (finalFrames().length === 1) return new Response('QpsLimit', { status: 403 })
+    throw new TypeError('reset after retry')
+  }
+  const text = 'a'.repeat(250)
+  await runtime.handleServerMessage(chatId, { type: 'content_delta', text })
+  await waitFor(() => cardCalls().some(call => call.body.isFinalize === false), 'partial card')
+  await completeReply()
+  await completeReply()
+  const id = cardCalls()[0]!.body.outTrackId
+  expect(finalFrames().map(call => [call.body.outTrackId, call.body.content])).toEqual([[id, text], [id, text]])
+  expect(webhookTexts()).toEqual([])
+  await runtime.handleRobotMessage(dmMessage('/status') as any)
+  expect(webhookTexts().at(-1)).toContain(id)
+})
+
+test('a blocked receipt directory falls back before submitting any final frame', async () => {
+  await openChat()
+  await mkdir(getEchoFlowInternalDir(), { recursive: true })
+  const blocked = join(getEchoFlowInternalDir(), 'dingtalk-delivery')
+  await writeFile(blocked, 'existing fixture')
+  await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'unsent answer' })
+  await completeReply()
+  await completeReply()
+  expect(finalFrames()).toEqual([])
+  expect(webhookTexts()).toEqual(['unsent answer'])
+  await runtime.handleRobotMessage(dmMessage('/status') as any)
+  expect(webhookTexts().at(-1)).toContain('无法读取钉钉卡片回执')
+  expect(await Bun.file(blocked).text()).toBe('existing fixture')
+})
+
+test('an unconfirmed final card frame leaves the interrupting permission actionable', async () => {
+  await openChat()
+  override = call => call.body?.isFinalize ? new Response(null, { status: 504 }) : undefined
+  await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'before permission' })
+  await requestPermission('req-interrupt')
+  await requestPermission('req-interrupt')
+  expect(finalFrames()).toHaveLength(1)
+  expect(webhookTexts()).toHaveLength(1)
+  expect(webhookTexts()[0]).toContain('/allow req-interrupt')
+  await runtime.handleRobotMessage(dmMessage('/allow req-interrupt') as any)
+  expect(permissionResponse).toHaveBeenCalledTimes(1)
+})
+
+test('late receipt loss stays with the original binding and does not suppress an identical next turn', async () => {
+  await openChat()
+  bindOpenSession()
+  const reply = { type: 'content_delta', text: 'same answer' }
+  const receipt = Promise.withResolvers<Response>()
+  override = call => call.body?.isFinalize ? receipt.promise : undefined
+  await runtime.handleServerMessage(chatId, reply)
+  const first = completeReply()
+  try {
+    await waitFor(() => finalFrames().length === 1, 'first submission')
+    runtime.prepareNewSession(chatId)
+    runtime.sessionStore.set(chatId, 'sess-2', root)
+    override = null
+    await runtime.handleServerMessage(chatId, reply)
+  } finally {
+    receipt.reject(new TypeError('lost receipt'))
+    await first
+  }
+  await completeReply()
+  expect(webhookTexts()).toEqual([])
+  expect(finalFrames().map(call => call.body.content)).toEqual(['same answer', 'same answer'])
+  const [original, next] = finalFrames().map(call => call.body.outTrackId)
+  expect(next).not.toBe(original)
+  await runtime.handleRobotMessage(dmMessage('/status') as any)
+  expect(webhookTexts().at(-1)).not.toContain('回执未确认')
+  runtime.sessionStore.set(chatId, 'sess-1', root)
+  await runtime.handleRobotMessage(dmMessage('状态') as any)
+  expect(webhookTexts().at(-1)).toContain(original)
+  expect(webhookTexts().at(-1)).not.toContain(next)
+})
+
+test('releasing a socket during card creation does not deliver a stale card to the next binding', async () => {
+  await openChat()
+  const socket = new AbortController()
+  spies.push(spyOn(runtime.bridge, 'getSessionSignal').mockReturnValue(socket.signal))
+  const creation = Promise.withResolvers<Response>()
+  let creating: AbortSignal | undefined
+  override = (call, signal) => {
+    if (call.method !== 'POST' || call.path !== '/v1.0/card/instances') return
+    creating = signal!
+    return creation.promise
+  }
+  await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'abandoned' })
+  const sending = completeReply()
+  try {
+    await waitFor(() => !!creating, 'draft creation')
+    socket.abort()
+    expect(creating!.aborted).toBe(true)
+    await sending
+  } finally {
+    creation.resolve(Response.json({}))
+    await sending
+  }
+  expect(cardRoutes()).toEqual(['POST /v1.0/card/instances'])
+  expect(webhookTexts()).toEqual([])
+})
+
+test('shutdown releases a submitted card even when the transport ignores abort', async () => {
+  startAdapter()
+  await openChat()
+  const receipt = Promise.withResolvers<Response>()
+  let submitted: AbortSignal | undefined
+  override = (call, signal) => {
+    if (!call.body?.isFinalize) return
+    submitted = signal!
+    return receipt.promise
+  }
+  await runtime.handleServerMessage(chatId, { type: 'content_delta', text: 'closing' })
+  const sending = lifecycle.track(completeReply())
+  try {
+    await waitFor(() => !!submitted, 'card submission')
+    const closing = lifecycle.quiesce()
+    expect(submitted!.aborted).toBe(true)
+    await closing
+    expect(webhookTexts()).toEqual([])
+    expect(disconnect).toHaveBeenCalledTimes(1)
+  } finally {
+    receipt.resolve(Response.json({}))
+    await sending
+  }
+})
+
+test('a socket reconnect drops a stale completion and delivers the next turn on its own card', async () => {
+  let connections = 0
+  let dropSocket: () => void
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, server) {
+      if (!server.upgrade(request)) return new Response(null, { status: 404 })
+    },
+    websocket: {
+      open(socket) {
+        connections++
+        dropSocket = () => socket.close(1011, 'fixture disconnect')
+        if (connections === 2) socket.send(JSON.stringify({ type: 'message_complete' }))
+        socket.send(JSON.stringify({ type: 'content_delta', text: connections === 1 ? 'first' : 'next' }))
+        socket.send(JSON.stringify({ type: 'message_complete' }))
+      },
+      message() {},
+    },
+  })
+  const receipt = Promise.withResolvers<Response>()
+  let submitted: AbortSignal | undefined
+  try {
+    runtime.bridge.destroy()
+    runtime.dedup.destroy()
+    process.env.ADAPTER_SERVER_URL = `ws://127.0.0.1:${server.port}`
+    runtime = await import(`../../dingtalk/runtime.ts?reconnect=${encodeURIComponent(root)}`)
+    override = (call, signal) => {
+      if (call.path === '/api/sessions/sess-1') return Response.json({ workDir: root, permissionMode: 'default' })
+      if (call.path.startsWith('/api/')) return Response.json({ ok: true })
+      if (call.body?.isFinalize && call.body.content === 'first') {
+        submitted = signal!
+        dropSocket()
+        return receipt.promise
+      }
+    }
+    await openChat()
+    runtime.sessionStore.set(chatId, 'sess-1', root)
+    await runtime.handleRobotMessage(dmMessage('question') as any)
+    await waitFor(() => finalFrames().length === 2, 'reconnected reply')
+    expect(connections).toBe(2)
+    expect(runtime.bridge.getSessionId(chatId)).toBe('sess-1')
+    expect(submitted?.aborted).toBe(true)
+    expect(finalFrames().map(call => call.body.content)).toEqual(['first', 'next'])
+    expect(webhookTexts()).toEqual([])
+    await runtime.handleRobotMessage(dmMessage('/status') as any)
+    expect(webhookTexts().at(-1)).toContain(finalFrames()[0]!.body.outTrackId)
+    expect(webhookTexts().at(-1)).not.toContain(finalFrames()[1]!.body.outTrackId)
+  } finally {
+    receipt.resolve(Response.json({}))
+    runtime.bridge.destroy()
+    await server.stop(true)
+  }
+})
+
+test('a process exit during final submission leaves a checkable receipt after restart without replay', async () => {
+  bindOpenSession()
+  const child = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--eval', `
+    import { writeSync } from 'node:fs'
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname
+      if (path.endsWith('/accessToken')) return Response.json({ accessToken: 'child-token' })
+      if (path === '/send') return Response.json({ errcode: 0 })
+      if (path === '/v1.0/card/streaming') {
+        const frame = JSON.parse(init.body)
+        if (frame.isFinalize && frame.content === 'interrupted answer') {
+          writeSync(1, frame.outTrackId)
+          process.exit(0)
+        }
+      }
+      if (path.startsWith('/v1.0/card/') || path.endsWith('/power-activity-lease')) return Response.json({})
+      throw new Error('Unexpected request')
+    }
+    const adapter = await import(${JSON.stringify(new URL('../../dingtalk/runtime.ts', import.meta.url).href)})
+    await adapter.handleRobotMessage(${JSON.stringify(dmMessage('/help'))})
+    await adapter.handleServerMessage(${JSON.stringify(chatId)}, { type: 'content_delta', text: 'interrupted answer' })
+    await adapter.handleServerMessage(${JSON.stringify(chatId)}, { type: 'message_complete' })
+    throw new Error('Final submission not reached')
+  `], {
+    cwd: root, timeout: 5000, killSignal: 'SIGKILL',
+    env: createSandboxedTestEnvironment(root, { ...fixtureEnv, CLAUDE_CONFIG_DIR: root, ADAPTER_ALLOWED_PROJECT_ROOTS: root }),
+  })
+  expect(child.exitCode, child.stderr.toString()).toBe(0)
+  const id = child.stdout.toString().match(/card_\d+_[a-z0-9]+/)?.[0]
+  expect(id).toBeDefined()
+  await runtime.handleRobotMessage(dmMessage('/status') as any)
+  await completeReply()
+  expect(cardCalls()).toEqual([])
+  expect(webhookTexts()).toHaveLength(1)
+  expect(webhookTexts()[0]).toContain(id!)
+  expect(webhookTexts()[0]).not.toMatch(/interrupted answer|child-token/)
 })
 
 test('an empty project picker uses the shared safe fallback without echoing the default path', async () => {

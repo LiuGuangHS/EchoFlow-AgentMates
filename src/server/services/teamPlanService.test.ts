@@ -55,7 +55,64 @@ test('approval launches once and returns frozen selected runtime to executor', a
   release()
   expect((await settle('running')).launch?.memberIds).toEqual({ worker: 'child-1' })
 })
-test('a plan read while the approval is committing does not orphan the launch', async () => {
+test.each(['replacement', 'edit', 'same request', 'other request'])('approval rechecks %s after validation before waking the lead', async change => {
+  const plan = await ready()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const starts: string[] = []
+  const service = new TeamPlanService({
+    validate: async item => {
+      entered.resolve()
+      await release.promise
+      return item
+    },
+    launch: async () => { starts.push('member'); return { memberIds: {} } },
+    stop: async () => {},
+  })
+  const approval = service.approve('review', identity(plan), { startLeader: async id => { starts.push(id) } })
+  try {
+    await Promise.race([entered.promise, approval])
+    if (change === 'replacement') {
+      await writeTeamFileAsync('review', { name: 'review', createdAt: 2, leadAgentId: 'lead', leadSessionId: plan.sessionId, members: [] })
+      expect((await ready()).planId).not.toBe(plan.planId)
+    } else if (change === 'edit') {
+      await replaceTeamPlan('review', identity(plan), { tasks: [{ ...plan.tasks[0]!, subject: 'Revised' }] }, { preserveReview: true })
+    } else {
+      await approveTeamPlan('review', identity(plan), change === 'same request' ? ' request ' : 'other', plan)
+    }
+    const winner = await readTeamPlan('review')
+    release.resolve()
+    if (change === 'same request') expect(await approval).toEqual(winner)
+    else await expect(approval).rejects.toMatchObject({ status: 409 })
+    expect(await readTeamPlan('review')).toEqual(winner)
+    expect(starts).toEqual([])
+  } finally {
+    release.resolve()
+    await approval.catch(() => {})
+  }
+})
+
+test('retry cannot reuse a prior action id to wake the lead on a new review', async () => {
+  const plan = await ready()
+  const service = new TeamPlanService({
+    validate: async item => item,
+    launch: async () => { throw new Error('worker failed before release') },
+    stop: async () => {},
+  })
+  await service.approve('review', identity(plan))
+  const failed = await settle('launch_failed')
+  const pending = await service.action('review', 'retry', identity(failed, 'retry'))
+  const starts: string[] = []
+  for (const id of [' request ', 'retry']) {
+    await expect(service.approve('review', identity(pending, id), {
+      startLeader: async sessionId => { starts.push(sessionId) },
+    })).rejects.toThrow('conflicts with an earlier request')
+  }
+  expect(await readTeamPlan('review')).toEqual(pending)
+  expect(starts).toEqual([])
+})
+
+test.each(['poll', 'replay then poll'])('a plan read while the approval is committing does not orphan the launch: %s', async order => {
   let launches = 0
   const service = new TeamPlanService({ validate: async item => item, launch: async () => {
     launches++
@@ -67,7 +124,10 @@ test('a plan read while the approval is committing does not orphan the launch', 
   // plan already says `launching` but before the launch is registered.
   const approval = spyOn(teamPlanStore, 'approveTeamPlan').mockImplementation(async (...args: Parameters<typeof commit>) => {
     const result = await commit(...args)
-    await service.getForSession('session')
+    if (order === 'replay then poll' && result.committed) {
+      expect(await service.approve('review', identity(plan, ' request '))).toEqual(result.plan)
+    }
+    expect((await service.getForSession('session'))?.state).toBe('launching')
     return result
   })
   try {

@@ -62,7 +62,9 @@ Paired accounts appear under **Paired Users**, where **Unbind** revokes one of t
 
 **Default Project** is the working directory for new IM sessions. With it set, the first message from your phone opens a session in that directory. Left empty, it uses the current user's working directory, usually your home directory. Select a directory here when you need a specific project.
 
-Later messages in the same chat reuse that session, and the mapping survives a Desktop restart. `/new` starts a session in the default working directory. Use `/new <project name or path>` to change directories. `/clear` empties the context while keeping the project binding.
+`/new` starts a session in the default working directory. Use `/new <project name or path>` to change directories. `/clear` empties the context while keeping the project binding.
+
+Builds with account-specific recovery remember a separate session for each platform, bot account, and chat. Use the same account and chat after a restart to resume. If an upgrade prompts you to select a session because the old mapping lacks account information, the old record is preserved. Send `/sessions` to find your conversation and `/resume <number>` to confirm it, or use `/new` to start another session. The new mapping is saved for the current account.
 
 ## Find an old session from your phone
 
@@ -80,7 +82,7 @@ Telegram also keeps its `/resume` project and session button menu. The text comm
 
 Leaving it empty means the default: your home directory (plus the default project, if it is outside home). Most people never need to change it. To narrow it to a few directories, add them to the list in Settings.
 
-The configuration lives in `~/.claude/adapters.json`, and each platform can be narrowed on its own:
+The configuration lives in `adapters.json` in the host's active data directory, and each platform can be narrowed on its own:
 
 ```json
 {

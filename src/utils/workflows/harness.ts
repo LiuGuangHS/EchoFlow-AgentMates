@@ -85,6 +85,16 @@ export type WorkflowSharedCounters = {
   limiter: Limiter
   nextAgentIndex: () => number
   getAgentCount: () => number
+  cache: {
+    previousKey: string
+    exhausted: boolean
+    rootWorkflowName?: string
+    workflowNames?: Map<string, string>
+    legacyCalls?: WorkflowJournalSnapshot['callsInStartOrder']
+  }
+  /** A resume conflict stops dispatch across the whole run, including children. */
+  resumeController?: AbortController
+  resumeError?: Error
 }
 
 /** Counters for a top-level run; nested children are handed the same object. */
@@ -94,6 +104,7 @@ export function createWorkflowSharedCounters(): WorkflowSharedCounters {
     limiter: createLimiter(getWorkflowConcurrency()),
     nextAgentIndex: () => ++agentCount,
     getAgentCount: () => agentCount,
+    cache: { previousKey: '', exhausted: false },
   }
 }
 
@@ -143,9 +154,21 @@ export function createWorkflowHarness(
   let capReported = false
   let budgetReported = false
   let isolationDegradeReported = false
-  /** Journal replay stops permanently at the first cache miss (see resume docs). */
-  let cacheExhausted = false
-  let previousCacheKey = ''
+  const { cache } = shared
+  const parentWorkflowName = cache.rootWorkflowName
+  cache.rootWorkflowName ??= workflowName
+  let legacyKey = ''
+
+  function refuseResume(reason: string): Promise<never> {
+    shared.resumeError ??= new Error(
+      `Cannot resume workflow: ${reason}. Check the journal and agent transcripts before retrying.`,
+    )
+    if (shared.resumeController) {
+      shared.resumeController.abort()
+      return neverResolves()
+    }
+    throw shared.resumeError
+  }
 
   function resolvePhase(title: string, kind: 'meta' | 'script'): number {
     const existing = phaseIndexByTitle.get(title)
@@ -192,6 +215,12 @@ export function createWorkflowHarness(
     rawOpts?: unknown,
   ): Promise<unknown> => {
     if (abortSignal?.aborted) return neverResolves()
+    if (shared.resumeError) throw shared.resumeError
+    // Without a distinct scope, a child could claim a parent call with
+    // the same prompt and position, or re-run it as an apparent edit.
+    if (shared.resumeController && (!journalSnapshot || parentWorkflowName === workflowName)) {
+      return refuseResume('the journal does not identify nested workflow calls')
+    }
     const prompt = coerceToString(rawPrompt)
     const opts = readAgentOptions(rawOpts)
 
@@ -228,14 +257,43 @@ export function createWorkflowHarness(
       })
     }
 
-    const cacheKey = journal
-      ? workflowCacheKey(prompt, opts, previousCacheKey)
+    // Parent and child agents share a single call order, including the first cache miss.
+    const previousKey = cache.previousKey
+    let cacheKey = journal
+      ? workflowCacheKey(prompt, opts, previousKey)
       : undefined
-    if (cacheKey !== undefined) previousCacheKey = cacheKey
+    const expected = journalSnapshot?.chain?.[index - 1]
+    // Older keys can encode absent options as null. Follow that exact
+    // prefix only for an already recorded, otherwise identical default call.
+    if (
+      journal && !cache.legacyCalls && expected?.endsWith('|null') && journalSnapshot?.results.has(expected) &&
+      Object.keys(opts).length === 0 && expected === workflowCacheKey(prompt, null, previousKey)
+    ) {
+      cacheKey = expected
+    }
+    if (cacheKey !== undefined) cache.previousKey = cacheKey
 
-    if (cacheKey !== undefined && !cacheExhausted) {
-      const cached = journalSnapshot?.results.get(cacheKey)
+    if (cacheKey !== undefined && journalSnapshot) {
+      let cached = journalSnapshot.results.get(cacheKey)
+      if (cache.legacyCalls) {
+        // These journals have a key chain per VM. Require the verified worker
+        // at this exact global position and the matching local prefix.
+        legacyKey += cacheKey.slice(previousKey.length)
+        const prior = cache.legacyCalls[index - 1]
+        if (!prior || prior.key !== legacyKey) {
+          return refuseResume(`the legacy journal cannot verify step ${index}`)
+        }
+        cached = prior
+      } else if (journalSnapshot.started.has(cacheKey) || journalSnapshot.invalidated?.has(cacheKey)) {
+        return refuseResume(`step ${index} has an unresolved or superseded attempt`)
+      } else if (cached && (cache.exhausted || (expected !== undefined && expected !== cacheKey))) {
+        return refuseResume(`step ${index} belongs to a different call chain`)
+      }
       if (cached !== undefined) {
+        const recordedName = cache.workflowNames?.get(cached.agentId)
+        if ((parentWorkflowName !== undefined || recordedName !== undefined) && recordedName !== workflowName) {
+          return refuseResume(`the journal cannot identify the workflow for step ${index}`)
+        }
         const now = Date.now()
         emit({
           type: 'workflow_agent',
@@ -257,9 +315,18 @@ export function createWorkflowHarness(
         })
         return cached.result
       }
-      // First miss: every later agent started after this one, so none of their
-      // cached results are valid any more.
-      cacheExhausted = true
+      // An edited script cannot establish that an unresolved action is safe
+      // to repeat, even if a different branch gets here first.
+      if (
+        journalSnapshot.incomplete ||
+        (shared.resumeController && journalSnapshot.started.size) ||
+        expected?.startsWith(cacheKey + '|')
+      ) {
+        return refuseResume(`the journal cannot verify step ${index}`)
+      }
+      // A genuine edit still ends prefix replay. A later collision with an
+      // existing key is not permission to run that action again.
+      cache.exhausted = true
     }
 
     const queuedAt = Date.now()
@@ -284,6 +351,7 @@ export function createWorkflowHarness(
     const agentKey = `${runId}-${index}`
     return runAgentLimiter(async () => {
       if (abortSignal?.aborted) return neverResolves()
+      if (shared.resumeError) throw shared.resumeError
       assertBudget()
 
       const controller = createWorkflowAgentController(abortSignal)
@@ -340,6 +408,7 @@ export function createWorkflowHarness(
           onAgentId: id => {
             if (controller.signal.aborted) return
             agentId = id
+            cache.workflowNames?.set(id, workflowName)
             void journal
               ?.append({ type: 'started', key: cacheKey ?? '', agentId: id })
               .catch(error =>
@@ -570,7 +639,8 @@ function readAgentOptions(raw: unknown): WorkflowAgentOptions {
     opts.stallMs = stallMs
   }
   const schema = readProp(raw, 'schema')
-  if (schema != null && typeof schema === 'object') opts.schema = schema
+  // Keep malformed values so the worker rejects them before dispatch.
+  if (schema != null) opts.schema = schema
   return opts
 }
 

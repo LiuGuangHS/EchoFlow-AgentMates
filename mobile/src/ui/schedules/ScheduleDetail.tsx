@@ -1,18 +1,21 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
-import { router, useFocusEffect } from 'expo-router'
+import { useFocusEffect } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
 import { ApiError } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask, TaskRun } from '../../core/operations'
 import type { scheduleUpdate } from '../../core/scheduleDraft'
 import {
+  legacyTaskMode,
   newestFirst,
   nextRunAt,
+  taskIsActive,
   taskNextRunLabel,
   type RunSummary,
 } from '../../core/schedulesView'
 import { useFocusedResource } from '../../core/useFocusedResource'
+import { openSession } from '../navigation'
 import {
   Button,
   Callout,
@@ -111,9 +114,10 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
     revision: task?.revision,
     legacyTask,
     enabled: task?.enabled,
+    scheduleState: task?.scheduleState,
     runId: latest?.id,
     status: latest?.status,
-  }), [source, task?.id, task?.revision, legacyTask, task?.enabled, latest?.id, latest?.status])
+  }), [source, task?.id, task?.revision, legacyTask, task?.enabled, task?.scheduleState, latest?.id, latest?.status])
   const focused = useRef<typeof snapshot | null>(null)
   const [pending, setPending] = useState<{
     action: 'run' | 'delete'
@@ -147,9 +151,10 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
       closeConfirm(activeConfirm.current)
     }
   }, [snapshot, closeConfirm]))
+  const completed = task?.scheduleState === 'completed'
   const server = useMemo(
-    () => new Map<string, boolean>(task ? [[task.id, task.enabled !== false]] : []),
-    [task]
+    () => new Map<string, boolean>(task && !completed ? [[task.id, taskIsActive(task)]] : []),
+    [task, completed]
   )
   const switches = usePendingSwitches(server)
   const now = useNow(true, latest?.status === 'running' ? 1000 : 30000)
@@ -180,10 +185,10 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
       </ScreenView>
     )
   const name = task.name || '未命名任务'
-  const enabled = switches.value(task.id, task.enabled !== false)
+  const enabled = switches.value(task.id)
   const next = enabled ? nextRunAt(task, new Date(now)) : null
   const toggle = (value: boolean) => {
-    if (!client) return
+    if (!client || !switches.canToggle(task.id)) return
     void resource.run(async (signal) => {
       switches.set(task.id, value)
       try {
@@ -255,7 +260,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   }
   const openRun = (run: RunSummary) => {
     if (run.sessionId) {
-      router.push({ pathname: '/chat/[id]', params: { id: run.sessionId, host: hostId } })
+      openSession(hostId, run.sessionId)
       return
     }
     if (client)
@@ -272,9 +277,14 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   const sheetOpen = !!confirm || editing
   const changed = conflict === source ? '任务状态已变化，请核对最新内容后重新确认。' : ''
   const pageError = connectionError || (sheetOpen ? '' : resource.error || changed)
-  const phoneRunDetail = task.schedule?.kind === 'once' && task.enabled !== false
-    ? '将在此手机上立即运行一次，原定时间不会再次执行。'
-    : '将在此手机上立即运行。可在「最近运行」中查看结果。'
+  let runDetail: string = confirmCopy.run.detail
+  if (local) {
+    runDetail = task.schedule?.kind === 'once' && taskIsActive(task)
+      ? '将在此手机上立即运行一次，原定时间不会再次执行。'
+      : '将在此手机上立即运行。可在「最近运行」中查看结果。'
+  } else if (taskIsActive(task) && legacyTaskMode(task) === 'once') {
+    runDetail += '本次启动后，原定时间不会再次执行。'
+  }
   return (
     <ScreenView>
       <NavBar backLabel="定时任务" />
@@ -289,18 +299,20 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
               size={14}
               extras={[
                 scheduleTarget(task, phoneProject),
-                task.scheduleState === 'completed' ? '已完成' : enabled ? (next ? `下次${taskNextRunLabel(task, next, new Date(now))}` : '') : '已暂停',
+                completed ? '已完成' : enabled ? (next ? `下次${taskNextRunLabel(task, next, new Date(now))}` : '') : '已暂停',
               ]}
             />
           </View>
-          <View style={{ marginTop: 2 }}>
-            <Switch
-              label="启用"
-              value={enabled}
-              disabled={resource.busy || !client}
-              onValueChange={toggle}
-            />
-          </View>
+          {!completed && (
+            <View style={{ marginTop: 2 }}>
+              <Switch
+                label="启用"
+                value={enabled}
+                disabled={resource.busy || !client}
+                onValueChange={toggle}
+              />
+            </View>
+          )}
         </View>
         <InlineError text={pageError} style={{ marginBottom: 12 }} />
         <Card style={{ borderRadius: 16, gap: 6 }}>
@@ -366,7 +378,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
         visible={!!confirm}
         title={confirmCopy[copy].title}
         subject={name}
-        detail={local && copy === 'run' ? phoneRunDetail : confirmCopy[copy].detail}
+        detail={copy === 'run' ? runDetail : confirmCopy.delete.detail}
         confirmTitle={confirmCopy[copy].action}
         destructive={copy === 'delete'}
         busy={resource.busy}

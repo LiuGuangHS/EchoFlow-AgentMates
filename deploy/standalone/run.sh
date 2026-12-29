@@ -9,6 +9,20 @@ bun=${BUN_BIN:-bun}
 entry=src/server/standalone.ts
 gateway_port=${GATEWAY_PORT:-17463}
 case "${1:-start}" in
+  start|health)
+    if [ -n "${CLAUDE_H5_DIST_DIR:-}" ] && [ -f "$CLAUDE_H5_DIST_DIR/../.installing" ]; then
+      # Pin the candidate, even if a rollback later redirects current.
+      ECHOFLOW_STANDALONE_INSTALL_MARKER=$(readlink -f "$CLAUDE_H5_DIST_DIR/../.installing")
+      # Only the installer can release this candidate. Never clear an orphan on restart.
+      if flock -n 8 8<"$ECHOFLOW_STANDALONE_INSTALL_MARKER" && [ -f "$ECHOFLOW_STANDALONE_INSTALL_MARKER" ]; then
+        echo 'Incomplete standalone activation. Re-run install.sh or restore the previous release and backup.' >&2
+        exit 1
+      fi
+      export ECHOFLOW_STANDALONE_INSTALL_MARKER
+    fi
+    ;;
+esac
+case "${1:-start}" in
   start)
     : "${PUBLIC_URL:?Set PUBLIC_URL to the external HTTPS origin}"
     if [ -n "${ANTHROPIC_API_KEY_FILE:-}" ]; then

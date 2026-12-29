@@ -233,7 +233,7 @@ const workspaceCodeShikiTheme: ThemeRegistration = {
     { settings: { foreground: 'var(--color-code-fg)', background: 'transparent' } },
     { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: 'var(--color-code-comment)' } },
     { scope: ['string', 'string.quoted', 'string.template', 'string.other.link'], settings: { foreground: 'var(--color-code-string)' } },
-    { scope: ['string.regexp'], settings: { foreground: 'var(--color-primary-container)' } },
+    { scope: ['string.regexp'], settings: { foreground: 'var(--color-diff-syntax-regexp)' } },
     { scope: ['keyword', 'keyword.control', 'storage', 'storage.type', 'storage.modifier'], settings: { foreground: 'var(--color-code-keyword)' } },
     { scope: ['keyword.operator'], settings: { foreground: 'var(--color-code-keyword)' } },
     { scope: ['entity.name.function', 'support.function', 'meta.function-call'], settings: { foreground: 'var(--color-code-function)' } },
@@ -345,6 +345,9 @@ function getWorkspaceDiffHighlighter() {
     themes: [workspaceDiffShikiTheme, workspaceCodeShikiTheme],
     langs: [],
     engine: createOnigurumaEngine(import('shiki/wasm')),
+  }).catch((error) => {
+    workspaceDiffHighlighterPromise = null
+    throw error
   })
   return workspaceDiffHighlighterPromise
 }
@@ -356,9 +359,12 @@ async function ensureWorkspaceDiffLanguage(highlighter: HighlighterCore, languag
 
   let loading = workspaceDiffLanguagePromises.get(language)
   if (!loading) {
-    loading = loader().then(async (registrations) => {
-      await highlighter.loadLanguage(...registrations)
-    })
+    loading = loader()
+      .then((registrations) => highlighter.loadLanguage(...registrations))
+      .catch((error) => {
+        workspaceDiffLanguagePromises.delete(language)
+        throw error
+      })
     workspaceDiffLanguagePromises.set(language, loading)
   }
   await loading

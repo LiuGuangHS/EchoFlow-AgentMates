@@ -1,44 +1,16 @@
-import { useId, useRef, useState } from 'react'
+import { useId, useRef, useState, type MouseEvent } from 'react'
+import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { SearchField } from '@/components/ui/SearchField'
 import { useDismissable } from '@/hooks/useDismissable'
-import { useTranslation, type TranslationKey } from '@/i18n'
-import { canOpenPhoneSettingsTab, getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { useTranslation } from '@/i18n'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { useSettingsStore } from '@/stores/settingsStore'
 import type { SettingsTab } from '@/stores/uiStore'
+import { settingsNavigation } from './settingsNavigation'
 
-type Group = 'models' | 'preferences' | 'capabilities' | 'access' | 'tools'
-const desktopControls = new Set<TranslationKey>([
-  'settings.general.notificationsTitle', 'settings.general.sidebarPosition',
-  'settings.general.launchAtLogin', 'settings.general.startHidden', 'settings.general.fileLinkAction',
-  'settings.general.autoCompactPercentTitle', 'settings.general.outputLimitRetryTitle',
-])
-const entries: [Group, SettingsTab, TranslationKey, ...TranslationKey[]][] = [
-  ['models', 'providers', 'settings.tab.providers'],
-  ['models', 'runtime', 'settings.tab.runtime', 'settings.runtime.antigravity.name'],
-  ['preferences', 'general', 'settings.tab.general', 'settings.general.appearanceTitle', 'settings.general.languageTitle',
-    'settings.general.responseLangTitle', 'settings.general.outputStyleTitle', 'settings.general.thinkingEnabled',
-    'settings.general.activityDisplay', 'settings.general.completionSound', ...desktopControls],
-  ['preferences', 'network', 'settings.tab.network'],
-  ['preferences', 'data', 'settings.tab.data'],
-  ['preferences', 'voice', 'settings.tab.voice'],
-  ['preferences', 'pets', 'settings.tab.pets'],
-  ['capabilities', 'agents', 'settings.tab.agents'],
-  ['capabilities', 'skills', 'settings.tab.skills'],
-  ['capabilities', 'plugins', 'settings.tab.plugins'],
-  ['capabilities', 'mcp', 'settings.tab.mcp'],
-  ['capabilities', 'memory', 'settings.tab.memory'],
-  ['capabilities', 'computerUse', 'settings.tab.computerUse'],
-  ['capabilities', 'browserUse', 'settings.browserUse.title'],
-  ['access', 'remoteHosts', 'remoteHost.title'],
-  ['access', 'h5Access', 'settings.tab.h5Access'],
-  ['access', 'adapters', 'settings.tab.adapters'],
-  ['tools', 'terminal', 'settings.tab.terminal'],
-  ['tools', 'activity', 'settings.tab.activity'],
-  ['tools', 'trace', 'settings.tab.trace'],
-  ['tools', 'diagnostics', 'settings.tab.diagnostics'],
-  ['tools', 'about', 'settings.tab.about'],
-]
-
-export function SettingsSearch({ onSelect, onLocate }: {
+export function SettingsSearch({ activeTab, phoneAutomation, onSelect, onLocate }: {
+  activeTab?: SettingsTab
+  phoneAutomation?: PhoneAutomation
   onSelect: (tab: SettingsTab) => void
   onLocate?: (tab: SettingsTab, title: string) => void
 }) {
@@ -52,21 +24,38 @@ export function SettingsSearch({ onSelect, onLocate }: {
   useDismissable({ open, refs: [root], closeOnEscape: false, onDismiss: () => setQuery('') })
   const terms = query.toLocaleLowerCase().trim().split(/\s+/)
   const workspace = getPhoneWorkspace()
-  const matches = open ? entries.flatMap(([group, tab, title, ...keys]) => {
-    if (workspace && !canOpenPhoneSettingsTab(tab, workspace)) return []
-    const heading = t(`settings.navGroup.${group}`)
-    const label = t(title)
-    const controls = keys.filter(key => !workspace || !desktopControls.has(key)).map(key => ({ key, text: t(key) }))
-    const haystack = [heading, label, tab, ...controls.map(item => item.text)].join(' ').toLocaleLowerCase()
-    if (!terms.every(term => haystack.includes(term))) return []
-    const match = controls.find(({ text }) => terms.every(term => text.toLocaleLowerCase().includes(term)))
-    const hint = match ?? controls.find(({ text }) => terms.some(term => text.toLocaleLowerCase().includes(term)))
-    const control = match?.key === 'settings.runtime.antigravity.name' ? t('settings.runtime.discovery.title') : match?.text
-    return [{ tab, heading, label: hint?.text ?? label, control }]
+  const autoQuestionEnabled = useSettingsStore(state => state.autoQuestion.enabled)
+  const results = open ? settingsNavigation(workspace, phoneAutomation).flatMap(group => {
+    const heading = t(group.label)
+    return group.entries.flatMap(({ tab, label, controls = [], desktopControls = [] }) => {
+      const title = t(label)
+      const keys = workspace ? controls : [...controls, ...desktopControls]
+      const options = keys.map(key => typeof key === 'string'
+        ? { text: t(key), target: key }
+        : { text: t(key.label), target: key.target })
+      const haystack = [heading, title, tab, ...options.map(item => item.text)].join(' ').toLocaleLowerCase()
+      if (!terms.every(term => haystack.includes(term))) return []
+      const match = options.find(({ text }) => terms.every(term => text.toLocaleLowerCase().includes(term)))
+      const hint = match ?? options.find(({ text }) => terms.some(term => text.toLocaleLowerCase().includes(term)))
+      const target = match?.target === 'settings.general.autoQuestionTimeout' && !autoQuestionEnabled
+        ? 'settings.general.autoQuestionEnabled'
+        : match?.target
+      return [{ tab, heading, label: hint?.text ?? title, control: target && t(target) }]
+    })
   }) : []
+  // Shared controls stay on the current page, with General as their default destination.
+  const preferred = activeTab === 'runtime' ? 'runtime' : 'general'
+  const matches = results.filter(item => !item.control || item.tab === preferred ||
+    !results.some(other => other.tab === preferred && other.control === item.control))
   const active = Math.max(0, Math.min(index, matches.length - 1))
 
-  function select(tab: SettingsTab) {
+  function focusSearch(event?: MouseEvent) {
+    // Keyboard activation has zero clicks, even with a hardware keyboard on a phone.
+    if (workspace && event?.detail) return
+    input.current?.focus({ preventScroll: true })
+  }
+
+  function select(tab: SettingsTab, event?: MouseEvent) {
     const title = matches.find(match => match.tab === tab)?.control
     setQuery('')
     if (title && onLocate) {
@@ -74,7 +63,7 @@ export function SettingsSearch({ onSelect, onLocate }: {
       return
     }
     onSelect(tab)
-    input.current?.focus()
+    focusSearch(event)
   }
 
   return <div ref={root} className="relative min-w-0">
@@ -86,6 +75,7 @@ export function SettingsSearch({ onSelect, onLocate }: {
       clearLabel={t('common.clearSearch')}
       value={query}
       onChange={text => { setQuery(text); setIndex(0) }}
+      onClear={focusSearch}
       role="combobox"
       aria-autocomplete="list"
       aria-expanded={open}
@@ -114,8 +104,8 @@ export function SettingsSearch({ onSelect, onLocate }: {
       className="absolute inset-x-0 top-full z-[var(--z-dropdown)] mt-1 max-h-[55vh] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]">
       {matches.map(({ tab, heading, label }, i) => (
         <div key={tab} id={listId + '-' + i} role="option" aria-selected={active === i}
-          className="cursor-pointer rounded-[var(--radius-sm)] px-2 py-1.5 text-[13px] aria-selected:bg-[var(--color-surface-selected)]"
-          onPointerMove={() => setIndex(i)} onClick={() => select(tab)}>
+          className="min-h-11 cursor-pointer rounded-[var(--radius-sm)] px-2 py-1.5 text-[13px] [overflow-wrap:anywhere] aria-selected:bg-[var(--color-surface-selected)]"
+          onPointerMove={() => setIndex(i)} onClick={event => select(tab, event)}>
           <div className="text-xs text-[var(--color-text-secondary)]">{heading}</div>
           {label}
         </div>

@@ -279,6 +279,9 @@ describe('commands', () => {
     expect(feishu.getRuntimeState(chat)).toMatchObject({ state: 'thinking', pendingPermissionCount: 0 })
     sent = []
     await say('1')
+    await waitFor(() => received.some(item =>
+      item.sessionId === sessionId && item.message.type === 'user_message' && item.message.content === '1',
+    ), 'ordinary input after /clear')
     expect(clientMessages('permission_response')).toEqual([])
   })
 

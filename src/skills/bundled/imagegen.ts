@@ -1,3 +1,4 @@
+import { marked } from 'marked'
 import { getImageGenerationRuntimeConfig } from '../../services/imageGeneration/config.js'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
 import { registerBundledSkill } from '../bundledSkills.js'
@@ -31,7 +32,8 @@ export function registerImagegenSkill(): void {
     userInvocable: true,
     isEnabled: () => isImagegenAvailable(),
     async getPromptForCommand(args) {
-      const parts = [SKILL_BODY.trimStart()]
+      // Preserve the HTML tool prompt, rendering only after parsing the YAML.
+      const parts = [marked.parse(SKILL_BODY, { async: false }).trimStart()]
       if (args) parts.push(`## User request\n\n${args}`)
       return [{ type: 'text', text: parts.join('\n\n') }]
     },

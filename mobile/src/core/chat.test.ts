@@ -66,6 +66,120 @@ const page = (
 })
 
 describe('real WebSocket event state transitions', () => {
+  test('stop acceptance and background cancellation never finish the foreground tool or erase an error', () => {
+    const live = run([
+      { type: 'content_start', blockType: 'tool_use', toolUseId: 'bad', toolName: 'Bash' },
+      { type: 'tool_result', toolUseId: 'bad', content: 'Exit code 2', isError: true },
+      { type: 'content_start', blockType: 'tool_use', toolUseId: 'live', toolName: 'Read' },
+      { type: 'system_notification', subtype: 'task_started', message: '', data: { task_id: 'bg' } },
+    ])
+    const accepted = chatReducer(live, parseServerEvent({ type: 'stop_accepted' })!)
+    expect(accepted.turnActive).toBe(true)
+    expect(accepted.backgroundTaskIds).toEqual(['bg'])
+    const background = chatReducer(accepted, {
+      type: 'system_notification', subtype: 'task_notification', message: '', data: { task_id: 'bg', status: 'killed' },
+    })
+    expect(background.backgroundTaskIds).toEqual([])
+    expect(background.items).toEqual(live.items)
+    const ended = chatReducer(background, { type: 'status', state: 'idle' })
+    expect(ended.turnActive).toBe(false)
+    expect(ended.items).toHaveLength(2)
+    expect(ended.items[0]).toMatchObject({ isError: true, text: 'Exit code 2' })
+    expect(ended.items[1]).toMatchObject({ pending: false, toolUseId: 'live' })
+    expect(ended.items[1]?.result).toBeUndefined()
+  })
+
+  test('a late child result cannot replace a foreground tool with the same id', () => {
+    const state = run([
+      { type: 'tool_use_complete', toolName: 'Read', toolUseId: 'one', input: {} },
+      { type: 'tool_result', toolUseId: 'one', content: 'permission denied', isError: true },
+      { type: 'tool_use_complete', toolName: 'Read', toolUseId: 'one', input: {}, parentToolUseId: 'child' },
+      { type: 'tool_result', toolUseId: 'one', content: 'Interrupted by user', isError: true, parentToolUseId: 'child' },
+    ])
+    expect(state.items.map(item => [item.parentToolUseId, item.text])).toEqual([
+      [undefined, 'permission denied'], ['child', 'Interrupted by user'],
+    ])
+  })
+
+  test('tool fragments stay with their own card before and after a parallel completion', () => {
+    const start = (toolUseId: string) => ({
+      type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId,
+    }) as const
+    const partial = run([
+      start('a/write'), start('b/write'),
+      { type: 'content_delta', toolInput: 'ignore' },
+      { type: 'content_delta', toolUseId: 'missing', toolInput: 'missing' },
+      { type: 'content_delta', toolUseId: 'b/write', toolInput: 'B' },
+      { type: 'content_delta', toolUseId: 'a/write', toolInput: 'A' },
+    ])
+    expect(partial.items.map(item => item.partialInput)).toEqual(['A', 'B'])
+    const next = run([
+      { type: 'tool_use_complete', toolUseId: 'b/write', toolName: 'Write', input: { content: 'final' } },
+      { type: 'content_delta', toolUseId: 'b/write', toolInput: 'late' },
+      { type: 'content_delta', toolInput: '2' },
+    ], partial)
+    expect(next.items.map(item => item.partialInput)).toEqual(['A2', undefined])
+    expect(next.items[1].input).toEqual({ content: 'final' })
+    const restarted = run([start('a/write'), { type: 'content_delta', toolInput: 'fresh' }], next)
+    expect(restarted.items.map(item => item.partialInput)).toEqual(['fresh', undefined])
+    const idle = run([{ type: 'status', state: 'idle' }, { type: 'content_delta', toolUseId: 'a/write', toolInput: 'late' }], restarted)
+    expect(idle.items[0].partialInput).toBe('fresh')
+  })
+
+  test('a fragment cannot pick between a child and foreground tool with the same id', () => {
+    const start = { type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId: 'same' } as const
+    const state = run([
+      start,
+      { ...start, parentToolUseId: 'child' },
+      { type: 'content_delta', toolUseId: 'same', toolInput: 'ambiguous' },
+    ])
+    expect(state.items.map(item => item.partialInput)).toEqual(['', ''])
+    const next = run([
+      { type: 'tool_result', toolUseId: 'same', parentToolUseId: 'child', content: 'done', isError: false },
+      { ...start, parentToolUseId: 'child' },
+      { type: 'content_delta', toolInput: 'foreground' },
+    ], state)
+    expect(next.items.map(item => item.partialInput)).toEqual(['foreground', undefined])
+    expect(next.items[1]?.text).toBe('done')
+  })
+
+  test('a malformed tool fragment identity cannot fall back to the active tool', () => {
+    for (const toolUseId of [42, null, '', '  ']) {
+      expect(parseServerEvent({ type: 'content_delta', toolUseId, toolInput: 'late' })).toBeNull()
+    }
+    const event: ServerEvent = { type: 'content_delta', toolUseId: 'agent/write', toolInput: 'source' }
+    expect(parseServerEvent(JSON.stringify(event))).toEqual(event)
+    expect(parseServerEvent({ type: 'content_delta', toolInput: 'legacy' })).toBeTruthy()
+  })
+
+  test('reconnecting preserves an unfinished preview without routing new fragments into it', () => {
+    const previous = run([
+      { type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId: 'old' },
+      { type: 'content_delta', toolInput: 'before' },
+    ])
+    const reconnected = { ...previous, activeToolId: undefined }
+    const next = run([
+      { type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId: 'new' },
+      { type: 'content_delta', toolUseId: 'old', toolInput: 'late' },
+      { type: 'content_delta', toolInput: 'after' },
+    ], reconnected)
+    expect(next.items.map(item => item.partialInput)).toEqual(['before', 'after'])
+    const done = chatReducer(next, { type: 'tool_result', toolUseId: 'new', content: 'ok', isError: false })
+    expect(done.activeToolId).toBeUndefined()
+  })
+
+  test('an idle snapshot retires partial tools before another turn starts', () => {
+    const state = run([
+      { type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId: 'old' },
+      { type: 'content_delta', toolInput: 'before' },
+      { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] },
+      { type: 'status', state: 'thinking' },
+      { type: 'content_delta', toolUseId: 'old', toolInput: 'late' },
+    ])
+    expect(state.items[0].partialInput).toBe('before')
+    expect(state.activeToolId).toBeUndefined()
+  })
+
   test('approval handoff rejects empty or conflicting request identities before reconciliation', () => {
     const request = { requestId: 'other', apps: [], reason: 'test', requestedFlags: {}, screenshotFiltering: 'native' }
     expect(parseServerEvent({ type: 'computer_use_permission_request', requestId: 'one', request })).toBeNull()
@@ -224,6 +338,77 @@ describe('real WebSocket event state transitions', () => {
         turnActive: false,
       })
     ).toMatchObject({ permissions: [], status: 'idle', turnActive: false })
+  })
+
+  test.each(['old first', 'new first'])('recovers a missed workflow start across Activity after sync (%s)', order => {
+    const task = (task_id: string, status?: string): ServerEvent => ({
+      type: 'system_notification', subtype: status ? 'task_notification' : 'task_started',
+      data: { task_id, workflow_run_id: 'wf', ...(status ? { status } : { task_type: 'local_workflow' }) },
+    })
+    const sync: ServerEvent = { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['new'] }
+    const old = task('old', 'failed')
+    const latest = task('new', 'completed')
+    const state = run([
+      task('old'), { type: 'connected', sessionId: 'session' }, sync, sync,
+      ...(order === 'old first' ? [old, latest] : [latest, old]), task('old'), sync,
+    ])
+    expect(state.workflowRuns).toMatchObject([{ taskId: 'new', status: 'completed', previousTasks: ['old'] }])
+    expect(state.backgroundTaskIds).toEqual([])
+    expect(state.items).toEqual([])
+  })
+
+  test('waits for matching workflow progress before using a new active id and keeps the exact owner', () => {
+    const task = (taskId: string, subtype: string, extra = {}): ServerEvent => ({
+      type: 'system_notification', subtype, data: { taskId, workflowRunId: 'wf', ...extra },
+    })
+    const state = run([
+      task('old', 'task_started'),
+      task('same', 'task_started', { ownerAgentId: 'child' }),
+      { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['same', 'new'] },
+      task('same', 'task_notification', { status: 'failed' }),
+      task('old', 'task_started'),
+    ])
+    expect(state.backgroundTaskIds).toEqual(['same', 'new'])
+    const progress = chatReducer(state, task('new', 'task_progress', {
+      workflowProgress: [{ type: 'workflow_phase', index: 2, title: 'Check' }],
+    }))
+    const current = chatReducer(progress, task('new', 'task_notification', { workflowRunId: 'other', status: 'completed' }))
+    expect(current.workflowRuns).toMatchObject([
+      { taskId: 'new', status: 'running', previousTasks: ['old'], progress: [{ title: 'Check' }] },
+      { taskId: 'same', ownerAgentId: 'child', status: 'running' },
+    ])
+    expect(current.backgroundTaskIds).toEqual(['same', 'new'])
+    const ended = chatReducer(current, task('new', 'task_notification', {
+      status: 'completed', workflowProgress: [{ type: 'workflow_agent', index: 1, label: 'Check', state: 'progress' }],
+    }))
+    expect(ended.workflowRuns?.[0]).toMatchObject({
+      taskId: 'new', status: 'completed', progress: [{ title: 'Check' }, { state: 'done', skipped: true }],
+    })
+    expect(ended.backgroundTaskIds).toEqual(['same'])
+  })
+
+  test('keeps a current workflow active when a delayed snapshot names only a retired attempt', () => {
+    const start = (task_id: string): ServerEvent => ({
+      type: 'system_notification', subtype: 'task_started', data: { task_id, workflow_run_id: 'wf' },
+    })
+    const state = run([start('old'), start('new'), {
+      type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['old'],
+    }])
+    expect(state.backgroundTaskIds).toEqual(['new'])
+    expect(state.workflowRuns).toMatchObject([{ taskId: 'new', status: 'running' }])
+  })
+
+  test('keeps a child workflow separate from ownerless receipts and other sessions', () => {
+    const data = { task_id: 'same', workflow_run_id: 'wf' }
+    const state = run([
+      { type: 'system_notification', subtype: 'task_started', data: { ...data, owner_agent_id: 'child' } },
+      { type: 'system_notification', subtype: 'task_notification', data: { ...data, status: 'completed' } },
+      { type: 'system_notification', subtype: 'task_notification', data: {
+        ...data, session_id: 'elsewhere', owner_agent_id: 'child', status: 'failed',
+      } },
+    ])
+    expect(state.workflowRuns).toMatchObject([{ ownerAgentId: 'child', status: 'running' }])
+    expect(state.backgroundTaskIds).toEqual(['same'])
   })
 
   test('root completion preserves still-running background tasks', () => {
@@ -555,6 +740,38 @@ describe('real WebSocket event state transitions', () => {
 })
 
 describe('paged transcript normalization', () => {
+  test('keeps one stop per boundary across overlapping pages and later successful results', () => {
+    const stop = entry('stop', 'system', { subtype: 'generation_stopped' })
+    const call = entry('call', 'tool_use', [{ type: 'tool_use', id: 'one', name: 'Bash', input: {} }])
+    const older = page([entry('prompt', 'user', 'Run'), call, stop], null)
+    const current = page([stop, { ...stop, id: 'duplicate' }, entry('next', 'user', 'Next'), { ...stop, id: 'again' }], 'cursor')
+    const merged = mergeHistoryPages(current, older)
+    const items = normalizeHistory(merged.messages)
+    expect(items.map(item => [item.type, item.text])).toEqual([
+      ['user', 'Run'], ['tool', ''], ['system', '已停止'], ['user', 'Next'], ['system', '已停止'],
+    ])
+    expect(items[2]).toMatchObject({ id: 'stop:0', sourceMessageId: 'stop', timestamp: stop.timestamp })
+    expect(items[1]?.result).toBeUndefined()
+    const late = entry('result', 'tool_result', [{ type: 'tool_result', tool_use_id: 'one', content: 'completed' }])
+    const settled = normalizeHistory(appendFollowPage(merged, page([late], null)).messages)
+    expect(settled[1]).toMatchObject({ text: 'completed', isError: false })
+    expect(settled.filter(item => item.type === 'system')).toHaveLength(2)
+  })
+
+  test('keeps parent and child results separate and ignores lookalike stop metadata', () => {
+    const tool = entry('tool', 'tool_use', [{ type: 'tool_use', name: 'Bash', id: 'shared', input: {} }])
+    const output = (id: string, content: string) => entry(id, 'tool_result', [{ type: 'tool_result', tool_use_id: 'shared', content, is_error: true }])
+    const items = normalizeHistory([
+      tool, { ...tool, id: 'child-tool', parentToolUseId: 'agent' },
+      output('error', 'Exit code 1'), { ...output('cancel', 'Interrupted by user'), parentToolUseId: 'agent' },
+      entry('plain', 'system', 'ordinary status'), entry('fake', 'assistant', { subtype: 'generation_stopped' }),
+      entry('legacy', 'user', 'generation_stopped'),
+    ])
+    expect(items.map(item => [item.type, item.text])).toEqual([
+      ['tool', 'Exit code 1'], ['tool', 'Interrupted by user'], ['system', 'ordinary status'], ['user', 'generation_stopped'],
+    ])
+  })
+
   test('worker questions show the selected answers and their source, excluding other tool metadata', () => {
     const question = { question: 'Which scope?' }
     const ask = entry('question', 'assistant', [{ type: 'tool_use', id: 'q', name: 'AskUserQuestion', input: { questions: [question] } }])

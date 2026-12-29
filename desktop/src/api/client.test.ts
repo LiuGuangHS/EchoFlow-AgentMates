@@ -5,12 +5,134 @@ import {
   ApiError,
   ApiResponseParseError,
   getApiUrl,
+  getAuthToken,
+  getBaseUrl,
   getDefaultBaseUrl,
   rawRecordDiagnosticEvent,
   setAuthToken,
   setBaseUrl,
 } from './client'
+import { connectionSignal, subscribeConnection } from './connectionLifetime'
+import { wsManager } from './websocket'
 import { browserHost } from '../lib/desktopHost/browserHost'
+import {
+  clearStoredH5Connection, initializeDesktopServerUrl, readStoredH5Connection, saveAndVerifyH5Connection,
+} from '../lib/desktopRuntime'
+
+describe('verified H5 client connections', () => {
+  const a = 'https://server.test/first'
+  const b = 'https://server.test/second'
+  const health = () => Response.json({ status: 'ok' })
+  const verified = () => Response.json({ ok: true })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    history.replaceState({}, '', '/')
+    clearStoredH5Connection()
+    localStorage.clear()
+    setBaseUrl(getDefaultBaseUrl())
+  })
+
+  it('sends exactly one verification when a previous health check completes late', async () => {
+    let finish!: (response: Response) => void
+    const slow = new Promise<Response>(resolve => { finish = resolve })
+    const posts: [string, string | null][] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
+      if (url === a + '/health') return slow
+      if (url === b + '/health') return health()
+      posts.push([String(url), new Headers(options?.headers).get('Authorization')])
+      return verified()
+    })
+    const earlier = saveAndVerifyH5Connection(a, 'fixture-a').catch(error => error)
+    await saveAndVerifyH5Connection(b, 'fixture-b')
+    finish(health())
+    expect.soft(await earlier).toMatchObject({ name: 'AbortError' })
+    expect.soft(posts).toEqual([[b + '/api/h5-access/verify', 'Bearer fixture-b']])
+    expect([getBaseUrl(), getAuthToken()]).toEqual([b, 'fixture-b'])
+    expect(readStoredH5Connection()).toEqual({ serverUrl: b, token: 'fixture-b' })
+  })
+
+  it('publishes the new address and credential together only after a valid verification body', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      String(url).endsWith('/health') ? health() : verified())
+    await saveAndVerifyH5Connection(a, 'fixture-a')
+    const owner = connectionSignal()
+    const changes: [string, string | null, ReturnType<typeof readStoredH5Connection>][] = []
+    const release = subscribeConnection(() => {
+      changes.push([getBaseUrl(), getAuthToken(), readStoredH5Connection()])
+    })
+    const disconnect = vi.spyOn(wsManager, 'disconnectAll')
+    try {
+      for (const failure of [Response.json({ ok: false }), new Response(null, { status: 204 }), new Response(null, { status: 401 })]) {
+        fetch.mockResolvedValueOnce(health()).mockResolvedValueOnce(failure)
+        await expect.soft(saveAndVerifyH5Connection(b, 'fixture-b')).rejects.toMatchObject({ name: 'H5ConnectionRequiredError' })
+        expect.soft([getBaseUrl(), getAuthToken()]).toEqual([a, 'fixture-a'])
+        expect.soft(readStoredH5Connection()).toEqual({ serverUrl: a, token: 'fixture-a' })
+      }
+      expect.soft(owner.aborted).toBe(false)
+      expect.soft(changes).toEqual([])
+      expect.soft(disconnect).not.toHaveBeenCalled()
+      await saveAndVerifyH5Connection(b, 'fixture-b')
+      expect(owner.aborted).toBe(true)
+      expect(changes).toEqual([[b, 'fixture-b', { serverUrl: b, token: 'fixture-b' }]])
+      expect(disconnect).toHaveBeenCalledOnce()
+    } finally {
+      release()
+    }
+  })
+
+  it.each([200, 401])('ignores a late %i from browser startup after a manual connection', async status => {
+    let finish!: (response: Response) => void
+    const slow = new Promise<Response>(resolve => { finish = resolve })
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      if (url === a + '/api/h5-access/verify') return slow
+      return String(url).endsWith('/health') ? health() : verified()
+    })
+    history.replaceState({}, '', '/?serverUrl=' + encodeURIComponent(a) + '&h5Token=fixture-a&keep=yes#anchor')
+    const earlier = initializeDesktopServerUrl().catch(error => error)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    await saveAndVerifyH5Connection(b, 'fixture-b')
+    finish(Response.json({ ok: status === 200 }, { status }))
+    expect.soft(await earlier).toMatchObject({ name: 'AbortError' })
+    expect.soft([getBaseUrl(), getAuthToken()]).toEqual([b, 'fixture-b'])
+    expect.soft(readStoredH5Connection()).toEqual({ serverUrl: b, token: 'fixture-b' })
+    expect(location.href).not.toContain('fixture-')
+    expect(location.search).toContain('keep=yes')
+    expect(location.hash).toBe('#anchor')
+    // AppShell starts bootstrap again when the form succeeds.
+    await expect(initializeDesktopServerUrl()).resolves.toBe(b)
+    expect(fetch.mock.calls.filter(([url]) => url === b + '/api/h5-access/verify')).toHaveLength(1)
+  })
+
+  it('cancels an in-flight verification on disconnect even if the transport ignores abort', async () => {
+    let finish!: (response: Response) => void
+    const slow = new Promise<Response>(resolve => { finish = resolve })
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(health()).mockReturnValueOnce(slow)
+    const pending = saveAndVerifyH5Connection(a, 'fixture-a').catch(error => error)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    clearStoredH5Connection()
+    finish(verified())
+    expect.soft(await pending).toMatchObject({ name: 'AbortError' })
+    expect.soft(fetch.mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+    expect(getAuthToken()).toBeNull()
+    expect(readStoredH5Connection()).toEqual({ serverUrl: null, token: null })
+  })
+
+  it.each([200, 503])('discards an old session GET (%i) without reporting it to a new host', async status => {
+    let finish!: (response: Response) => void
+    const slow = new Promise<Response>(resolve => { finish = resolve })
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      if (url === a + '/api/sessions') return slow
+      return String(url).endsWith('/health') ? health() : verified()
+    })
+    await saveAndVerifyH5Connection(a, 'fixture-a')
+    const pending = api.get('/api/sessions').catch(error => error)
+    await saveAndVerifyH5Connection(b, 'fixture-b')
+    finish(Response.json({ sessions: [], message: 'first server metadata' }, { status }))
+    expect.soft(await pending).toMatchObject({ name: 'AbortError' })
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes('diagnostics'))).toHaveLength(0)
+  })
+})
 
 describe('api diagnostics reporting', () => {
   it.each([

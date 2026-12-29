@@ -1,10 +1,12 @@
 import '@testing-library/jest-dom'
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { WorkspaceChangedFile } from '@/api/sessions'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { sessionsApi, type WorkspaceChangedFile } from '@/api/sessions'
 import { WorkspaceChangesFallback } from '@/components/chat/WorkspaceChangesFallback'
+import * as phoneWorkspace from '@/lib/phoneWorkspace'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useUIStore } from '@/stores/uiStore'
 
 vi.mock('@/lib/workspace/openTarget', () => ({
   workspaceOpen: { file: vi.fn(), review: vi.fn() },
@@ -16,6 +18,102 @@ beforeEach(() => {
 })
 
 describe('WorkspaceChangesFallback', () => {
+  describe('in the embedded phone workspace', () => {
+    const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+    const messages: unknown[] = []
+
+    beforeEach(() => {
+      vi.stubEnv('MODE', 'phone-workspace')
+      const phone = new phoneWorkspace.PhoneWorkspace({ postMessage: data => messages.push(JSON.parse(data)) })
+      phone.connected = true
+      vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(phone)
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      vi.unstubAllEnvs()
+      messages.length = 0
+      useUIStore.setState({ toasts: [] })
+    })
+
+    it('opens the literal workspace filename in the session shown after switching chats', () => {
+      const path = '输出/README #1%2F'
+      const files: WorkspaceChangedFile[] = [{ path, status: 'added', additions: 1, deletions: 0 }]
+      const { rerender } = render(<WorkspaceChangesFallback sessionId="d799a0c2-de22-422b-baf5-d83d5ddd624b" files={files} />)
+      rerender(<WorkspaceChangesFallback sessionId={sessionId} files={files} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Show 1 changed files' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Open current content of ' + path }))
+      expect(messages).toEqual([{ type: 'file', sessionId, path }])
+      expect(workspaceOpen.file).not.toHaveBeenCalled()
+      expect(workspaceOpen.review).not.toHaveBeenCalled()
+    })
+
+    it('opens the cumulative patch separately from current content on this phone', async () => {
+      phoneWorkspace.getPhoneWorkspace()!.projectRoot = '/phone'
+      const path = 'notes/任务 #1%2F.md'
+      const files: WorkspaceChangedFile[] = [{ path, status: 'modified', additions: 1, deletions: 1 }]
+      const status = vi.spyOn(sessionsApi, 'getWorkspaceStatus').mockRejectedValue(new Error('status already loaded'))
+      const turn = vi.spyOn(sessionsApi, 'getTurnCheckpointDiff').mockRejectedValue(new Error('no turn snapshot'))
+      const diff = vi.spyOn(sessionsApi, 'getWorkspaceDiff').mockResolvedValue({
+        state: 'ok', path, diff: '@@ -1 +1 @@\n-before\n+after',
+      })
+      render(<WorkspaceChangesFallback sessionId={sessionId} files={files} />)
+      const disclosure = screen.getByRole('button', { name: 'Show 1 changed files' })
+      expect(disclosure).toHaveClass('min-h-11')
+      fireEvent.click(disclosure)
+      const file = screen.getByRole('button', { name: 'Open current content of ' + path })
+      expect(file).toHaveClass('h-11')
+      const changes = screen.getByRole('button', { name: path + ' diff' })
+      expect(changes).toHaveClass('min-h-11', 'min-w-11')
+      expect(diff).not.toHaveBeenCalled()
+      fireEvent.click(changes)
+      expect(await screen.findByRole('grid', { name: path + ' diff' })).toHaveTextContent('after')
+      expect(changes).toHaveAttribute('aria-expanded', 'true')
+      expect(diff).toHaveBeenCalledExactlyOnceWith(sessionId, path)
+      expect(status).not.toHaveBeenCalled()
+      expect(turn).not.toHaveBeenCalled()
+      expect(messages).toEqual([])
+      fireEvent.click(changes)
+      expect(screen.queryByRole('grid')).toBeNull()
+      fireEvent.click(file)
+      expect(messages).toEqual([{ type: 'file', sessionId, path }])
+      expect(workspaceOpen.review).not.toHaveBeenCalled()
+    })
+
+    it('forgets the open patch when the conversation changes, including late reads for the same path', async () => {
+      phoneWorkspace.getPhoneWorkspace()!.projectRoot = '/phone'
+      const path = 'tasks.md'
+      const files: WorkspaceChangedFile[] = [{ path, status: 'added', additions: 1, deletions: 0 }]
+      let finish!: (result: Awaited<ReturnType<typeof sessionsApi.getWorkspaceDiff>>) => void
+      const diff = vi.spyOn(sessionsApi, 'getWorkspaceDiff')
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+        .mockResolvedValue({ state: 'ok', path, diff: '@@ -0,0 +1 @@\n+second' })
+      const { rerender } = render(<WorkspaceChangesFallback sessionId={sessionId} files={files} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Show 1 changed files' }))
+      fireEvent.click(screen.getByRole('button', { name: 'tasks.md diff' }))
+      const next = 'd799a0c2-de22-422b-baf5-d83d5ddd624b'
+      rerender(<WorkspaceChangesFallback sessionId={next} files={files} />)
+      expect(diff).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('button', { name: 'tasks.md diff' }))
+      expect(await screen.findByRole('grid')).toHaveTextContent('second')
+      await act(async () => { finish({ state: 'ok', path, diff: '@@ -0,0 +1 @@\n+first' }) })
+      expect(screen.getByRole('grid')).toHaveTextContent('second')
+      expect(diff).toHaveBeenLastCalledWith(next, path)
+    })
+
+    it.each([undefined, '/phone'])('reports a rejected path without opening a desktop tab (root %s)', projectRoot => {
+      phoneWorkspace.getPhoneWorkspace()!.projectRoot = projectRoot
+      const path = '../outside.md'
+      render(<WorkspaceChangesFallback sessionId={sessionId} files={[{ path, status: 'modified', additions: 1, deletions: 0 }]} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Show 1 changed files' }))
+      expect(screen.queryByRole('button', { name: path + ' diff' })).toBeNull()
+      fireEvent.click(screen.getByTitle(path))
+      expect(useUIStore.getState().toasts.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('outside.md') })
+      expect(messages).toEqual([])
+      expect(workspaceOpen.file).not.toHaveBeenCalled()
+    })
+  })
+
   it('opens current workspace file content without attributing changes to a turn or offering undo', () => {
     const files: WorkspaceChangedFile[] = [
       { path: 'src/retained.ts', status: 'modified', additions: 1, deletions: 0 },

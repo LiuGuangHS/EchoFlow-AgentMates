@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
@@ -28,7 +28,8 @@ import {
   type ProjectEditorSubmission,
 } from '@/components/layout/ProjectEditorModal'
 import { invalidateRecentProjectsCache } from '../../lib/recentProjectsCache'
-import { useDismissable } from '@/hooks/useDismissable'
+import { useDismissable, type DismissReason } from '@/hooks/useDismissable'
+import { isImeComposing, pickerInputHandlers } from '@/lib/ime'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { Spinner } from '@/components/ui/Spinner'
@@ -201,7 +202,11 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const [contextSourceWorkDir, setContextSourceWorkDir] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [menuOpen, setMenuOpen] = useState(false)
+  // A retained chat can be hidden while its portal is still on document.body.
+  // Each opening owns its callbacks, even when the next one uses the same path.
+  const [menu, setMenu] = useState<{ workDir: string } | null>(null)
+  const menuOpen = visible && !disabled && menu?.workDir === workDir
+  const activeMenuRef = useRef<typeof menu>(null)
   const [view, setView] = useState<MenuView>('root')
   /**
    * Path just chosen from the directory view, held until its repository
@@ -216,10 +221,20 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const [createBranchError, setCreateBranchError] = useState<string | null>(null)
   const [projectCreateOpen, setProjectCreateOpen] = useState(false)
   const [projectCreateFolder, setProjectCreateFolder] = useState('')
-  const [menuPos, setMenuPos] = useState<{ top: number; left: number; direction: 'up' | 'down'; maxHeight: number } | null>(null)
+  const [menuPos, setMenuPos] = useState<{
+    top: number
+    left: number
+    width: number
+    direction: 'up' | 'down'
+    maxHeight: number
+  } | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const pillRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const previousViewRef = useRef<MenuView>('root')
+  const directoryRowRef = useRef<HTMLButtonElement>(null)
+  const branchRowRef = useRef<HTMLButtonElement>(null)
+  const newBranchRowRef = useRef<HTMLButtonElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
   /** Read after an await to tell whether the directory moved on under us. */
@@ -270,10 +285,12 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       margin: VIEWPORT_GUTTER,
       minHeight: MENU_MIN_HEIGHT,
     })
-    const maxLeft = Math.max(VIEWPORT_GUTTER, window.innerWidth - MENU_WIDTH - VIEWPORT_GUTTER)
+    const width = Math.min(MENU_WIDTH, Math.max(0, window.innerWidth - 2 * VIEWPORT_GUTTER))
+    const maxLeft = Math.max(VIEWPORT_GUTTER, window.innerWidth - width - VIEWPORT_GUTTER)
     setMenuPos({
       top: edge,
       left: Math.min(Math.max(rect.left, VIEWPORT_GUTTER), maxLeft),
+      width,
       direction,
       maxHeight,
     })
@@ -445,7 +462,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }, [branch, context, onBranchChange, setAutomaticBranch, useWorktree, workDir])
 
   const closeMenu = useCallback(() => {
-    setMenuOpen(false)
+    setMenu(null)
     setView('root')
     setBranchFilter('')
     setRevealAfterPick(null)
@@ -453,13 +470,54 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     setCreateBranchError(null)
   }, [])
 
-  // The directory list is one of this menu's own views now, so there is no
-  // second portalled dropdown to exempt from outside-click handling.
+  useLayoutEffect(() => {
+    if (!menuOpen) {
+      if (menu) closeMenu()
+      return
+    }
+    activeMenuRef.current = menu
+    return () => { activeMenuRef.current = null }
+  }, [menu, menuOpen, closeMenu])
+
+  const isGitReady = context?.state === 'ok'
+  // Without a repository, the directory list is the first and only view.
+  const canGoBack = view !== 'root' && (view !== 'directory' || isGitReady)
+  const goBack = useCallback(() => {
+    if (view === 'newBranch') {
+      setNewBranchName('')
+      setCreateBranchError(null)
+      setView('branch')
+    } else {
+      setView('root')
+    }
+  }, [view])
+
+  const dismissMenu = useCallback((reason: DismissReason) => {
+    if (reason === 'escape' && !isMobileBrowser) {
+      if (canGoBack) {
+        goBack()
+        return
+      }
+      pillRef.current?.focus({ preventScroll: true })
+    }
+    closeMenu()
+  }, [isMobileBrowser, canGoBack, goBack, closeMenu])
+
   useDismissable({
     open: menuOpen,
     refs: [rootRef, menuRef],
-    onDismiss: closeMenu,
+    onDismiss: dismissMenu,
   })
+
+  // Portal events bubble through this owner before the document listeners.
+  // Consume Escape once, after the focused control and the IME have handled it.
+  const handleMenuKeyDown = (event: React.KeyboardEvent) => {
+    if (!menuOpen || event.key !== 'Escape') return
+    event.stopPropagation()
+    if (event.defaultPrevented || isImeComposing(event.nativeEvent)) return
+    event.preventDefault()
+    dismissMenu('escape')
+  }
 
   useEffect(() => {
     if (!menuOpen) return
@@ -473,10 +531,23 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     }
   }, [menuOpen, view, updateMenuPos])
 
-  useEffect(() => {
-    if (!menuOpen || view !== 'branch') return
-    requestAnimationFrame(() => searchRef.current?.focus())
-  }, [menuOpen, view])
+  useLayoutEffect(() => {
+    const from = previousViewRef.current
+    previousViewRef.current = view
+    if (!menuOpen) return
+    if (view === 'branch') {
+      if (from === 'newBranch' && !isMobileBrowser) {
+        newBranchRowRef.current?.focus()
+        return
+      }
+      const frame = requestAnimationFrame(() => searchRef.current?.focus())
+      return () => cancelAnimationFrame(frame)
+    }
+    if (view === 'root' && !isMobileBrowser) {
+      if (from === 'branch') branchRowRef.current?.focus()
+      if (from === 'directory') directoryRowRef.current?.focus()
+    }
+  }, [menuOpen, view, isMobileBrowser])
 
   useEffect(() => {
     setSelectedIndex(0)
@@ -542,15 +613,10 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     setView('newBranch')
   }
 
-  const leaveNewBranchView = () => {
-    setNewBranchName('')
-    setCreateBranchError(null)
-    setView('branch')
-  }
-
   const createBranch = async () => {
     const name = newBranchName.trim()
-    if (creatingBranch || context?.state !== 'ok') return
+    if (!menu || activeMenuRef.current !== menu || creatingBranch) return
+    if (contextSourceWorkDir !== workDir || context?.state !== 'ok') return
     if (!name) {
       setCreateBranchError(t('repoLaunch.newBranchErrorInvalid'))
       return
@@ -565,10 +631,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
         name,
         from: selectedBranch?.name ?? null,
       })
-      // Adopting a result for a directory the user has since left would put one
-      // repo's branch list and selection under another repo's path — the same
-      // reason the `workDir` effect carries a `cancelled` flag.
-      if (latestWorkDirRef.current !== requestWorkDir) return
+      if (activeMenuRef.current !== menu) return
       // Drop any background refresh still in flight: it read the repository
       // before this branch existed and would take it out of the list again.
       contextRequestRef.current += 1
@@ -596,7 +659,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       // Keeping the menu open made a successful create look like a no-op.
       closeMenu()
     } catch (err) {
-      if (latestWorkDirRef.current !== requestWorkDir) return
+      if (activeMenuRef.current !== menu) return
       const code = err instanceof Error && 'body' in err
         ? (err as { body?: { error?: string } }).body?.error
         : undefined
@@ -621,6 +684,8 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }
 
   const handleWorkDirChange = (path: string) => {
+    // A native folder dialog can outlive the chat that opened it.
+    if (!menu || activeMenuRef.current !== menu) return
     if (path === workDir) {
       // Re-picking the current directory changes nothing and fires no context
       // request, so there is nothing to wait for. The parent is not told either:
@@ -634,6 +699,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     // Hold the menu open on the root view. If the new directory turns out to
     // be a repo, its branch and worktree rows appear right where the eye
     // already is; if it does not, `revealAfterPick` closes the menu instead.
+    setMenu({ workDir: path })
     setRevealAfterPick(path)
     setView('root')
   }
@@ -671,16 +737,10 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       event.preventDefault()
       const candidate = filteredBranches[selectedIndex]
       if (candidate) selectBranch(candidate)
-      return
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      setView('root')
     }
   }
 
   const message = stateMessage(context, error)
-  const isGitReady = context?.state === 'ok'
   const isLaunchReady = !workDir || (
     !loading &&
     (!!context || !!error) &&
@@ -851,6 +911,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
    */
   const branchCreateRow = (
     <button
+      ref={newBranchRowRef}
       type="button"
       onClick={openNewBranchView}
       className={rowClassName}
@@ -871,6 +932,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       }}
     >
       <Input
+        {...pickerInputHandlers({})}
         label={t('repoLaunch.newBranchNameLabel')}
         placeholder={t('repoLaunch.newBranchPlaceholder')}
         value={newBranchName}
@@ -886,7 +948,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
         disabled={creatingBranch}
       />
       <div className="flex items-center justify-end gap-2">
-        <Button type="button" variant="ghost" size="base" onClick={leaveNewBranchView}>
+        <Button type="button" variant="ghost" size="base" onClick={goBack}>
           {t('common.cancel')}
         </Button>
         <Button
@@ -933,6 +995,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const rootView = (
     <div role="menu" aria-label={t('repoLaunch.launchLocation')} className={`flex flex-col gap-0.5 ${isMobileBrowser ? 'p-1.5' : ''}`}>
       <button
+        ref={directoryRowRef}
         type="button"
         role="menuitem"
         onClick={() => setView('directory')}
@@ -955,6 +1018,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
 
       {isGitReady && (
         <button
+          ref={branchRowRef}
           type="button"
           role="menuitem"
           onClick={() => {
@@ -1033,12 +1097,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     />
   )
 
-  /**
-   * Only offered once there is a repo behind the pill. Without one the root
-   * view is a single directory row, so going "back" to it would land on the
-   * empty shell this view exists to skip.
-   */
-  const canGoBack = view !== 'root' && (view !== 'directory' || isGitReady)
   // The dropdown names the current view, the sheet names the destination.
   const viewTitle = t(VIEW_TITLES[view])
   const backButton = canGoBack ? (
@@ -1047,7 +1105,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       size={isMobileBrowser ? 'base' : 'sm'}
       className={isMobileBrowser ? 'self-start min-h-11' : 'min-h-7'}
       icon={<ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />}
-      onClick={view === 'newBranch' ? leaveNewBranchView : () => setView('root')}
+      onClick={goBack}
     >
       {isMobileBrowser
         ? t(view === 'newBranch' ? 'repoLaunch.selectBranch' : 'repoLaunch.launchLocation')
@@ -1059,21 +1117,22 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     <button
       ref={pillRef}
       type="button"
-      disabled={disabled}
+      disabled={disabled || !visible}
       aria-haspopup="menu"
       aria-expanded={menuOpen}
       aria-controls={menuOpen ? menuId : undefined}
       aria-label={`${t('repoLaunch.launchLocation')}: ${summary || t('dirPicker.selectProject')}`}
       title={pillTitle}
       onClick={() => {
-        const opening = !menuOpen
-        setMenuOpen(opening)
-        setBranchFilter('')
-        setRevealAfterPick(null)
+        if (menuOpen) {
+          closeMenu()
+          return
+        }
+        setMenu({ workDir })
         // Open on the view that has something in it. With no repo context
         // there is no branch row and no worktree cards, so the root view would
         // be a lone "Directory" line — one click spent on nothing.
-        if (opening) setView(isGitReady ? 'root' : 'directory')
+        setView(isGitReady ? 'root' : 'directory')
       }}
       className={pillClassName}
     >
@@ -1113,10 +1172,11 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     </button>
   )
 
-  const menuClassName = 'flex w-[400px] flex-col overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]'
+  const menuClassName = 'flex flex-col overflow-y-auto [overflow-wrap:anywhere] rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]'
   const menuStyle = {
     position: 'fixed' as const,
     left: menuPos?.left,
+    width: menuPos?.width,
     maxHeight: menuPos?.maxHeight,
     ...(menuPos?.direction === 'down'
       ? { top: menuPos.top }
@@ -1127,6 +1187,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   return (
     <div
       ref={rootRef}
+      onKeyDown={handleMenuKeyDown}
       // `shrink` in the toolbar: a long branch name must cost the pill its own
       // width, never the width of "+" or the permission selector beside it.
       className={`flex min-w-0 flex-col ${isToolbar ? 'shrink gap-0' : 'gap-1.5'}`}

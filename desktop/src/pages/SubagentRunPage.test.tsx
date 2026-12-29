@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { SubagentRunResponse } from '../api/subagents'
+import * as phone from '../lib/phoneWorkspace'
 import { useSettingsStore } from '../stores/settingsStore'
 import { setComposerText } from '../components/chat/composerTestUtils'
 import type { ReconstructedWorkflowRun } from '../types/workflow'
@@ -641,6 +642,29 @@ describe('SubagentRunPage', () => {
       expect(useChatStore.getState().sessions[tabId]?.agentStreamRevision).toBe(newerSession.agentStreamRevision)
     },
   )
+
+  it.each([
+    [{ state: 'error', skipped: true, startedAt: 10 }, 'Interrupted'],
+    [{ state: 'error', skipped: true, error: 'skipped by user' }, 'Skipped'],
+    [{ state: 'error', skipped: true, queuedAt: 5 }, 'Not started'],
+    [{ state: 'error', error: 'compile error' }, 'Failed'],
+    [{ state: 'done', cached: true }, 'Cached'],
+  ] as const)('shows the workflow member outcome %s as %s on the transcript', async (event, label) => {
+    vi.mocked(subagentsApi.getRunByAgent).mockResolvedValue(subagentRun({ agentId: 'worker', status: 'stopped' }))
+    const store = useWorkflowStore.getState()
+    store.handleTaskEvent('session-1', 'task_notification', {
+      task_id: 'review', workflow_run_id: 'wf_review', status: 'stopped',
+      workflow_progress: [{ type: 'workflow_agent', agentId: 'worker', index: 1, label: 'Worker', ...event }],
+    })
+    render(<SubagentRunPage sourceSessionId="session-1" toolUseId="agent:worker" title="Reviewer" />)
+    const header = (await screen.findByRole('heading', { name: 'Reviewer' })).parentElement!
+    expect(await within(header).findByText(label)).toBeInTheDocument()
+    if ('error' in event && !('skipped' in event)) expect(await screen.findByText(event.error)).toBeInTheDocument()
+    expect(screen.queryByText('skipped by user')).toBeNull()
+    await waitFor(() => expect(
+      useChatStore.getState().sessions['__subagent__session-1__agent:worker']?.chatState,
+    ).toBe('idle'))
+  })
 
   it('uses live workflow progress instead of sealing a running agent as completed', async () => {
     vi.mocked(subagentsApi.getRunByAgent).mockResolvedValue(subagentRun({
@@ -1568,6 +1592,56 @@ describe('SubagentRunPage', () => {
     const panel = await screen.findByTestId('session-activity-panel')
     expect(within(panel).getByText('Keep the early teammate checklist')).toBeInTheDocument()
     expect(within(panel).queryByText('Never leak the early shared task')).not.toBeInTheDocument()
+  })
+
+  it.each(['local', 'LAN', 'public'])('streams a read-only Android member on %s and unsubscribes on completion', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (device === 'local') workspace.projectRoot = '/projects'
+    workspace.remote = device === 'public'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const leadSessionId = 'phone-lead-' + device
+    const member = {
+      agentId: 'worker@phone', name: 'worker', role: 'worker', status: 'running' as const,
+      sessionId: device === 'local' ? undefined : 'worker-cli',
+    }
+    const ownerAgentIds = device === 'public' ? ['worker-fragment'] : []
+    const targetAgentId = ownerAgentIds[0] ?? member.sessionId ?? member.agentId
+    const team = { name: 'phone', leadSessionId, incarnationId: 'phone-run-' + device, createdAt: '1234', members: [member] }
+    const tabId = memberSessionId(member.agentId, team.incarnationId)
+    onTestFinished(() => {
+      mock.mockRestore()
+      useChatStore.getState().clearMessages(leadSessionId)
+      useChatStore.getState().clearMessages(tabId)
+    })
+    getMemberTranscriptMock.mockResolvedValue({ memberSessionId: member.sessionId, ownerAgentIds, messages: [] })
+    useTeamStore.getState().openMemberSession(member, team)
+    render(<TeamMemberRunPage tabId={tabId} leadSessionId={leadSessionId} agentId={member.agentId} title="worker" />)
+    const conversation = await screen.findByTestId('team-member-conversation')
+    expect.soft(screen.getByTestId('team-member-readonly-note')).toHaveTextContent(/^Read only$/)
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    const send = (createdAt: number, text: string, target = targetAgentId) => {
+      act(() => useChatStore.getState().handleServerMessage(leadSessionId, {
+        type: 'agent_run_event', targetAgentId: target, runAgentId: 'worker-fragment', streamId: text,
+        targetAgentScopeId: JSON.stringify([team.name, leadSessionId, createdAt]),
+        event: { type: 'thinking', text },
+      }))
+    }
+    send(1000, 'Earlier run')
+    expect(conversation).not.toHaveTextContent('Earlier run')
+    if (member.sessionId) {
+      send(1234, 'Reused alias', member.agentId)
+      expect(conversation).not.toHaveTextContent('Reused alias')
+    }
+    send(1234, 'Current run')
+    expect(conversation).toHaveTextContent('Current run')
+    expect(useChatStore.getState().sessions[leadSessionId]?.messages ?? []).toEqual([])
+
+    act(() => useTeamStore.setState({ activeTeam: { ...team, members: [{ ...member, status: 'completed' }] } }))
+    expect(screen.getByTestId('team-member-readonly-note')).toHaveTextContent('This archived execution is read-only')
+    send(1234, 'Late update')
+    expect(conversation).not.toHaveTextContent('Late update')
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(sendMemberMessageMock).not.toHaveBeenCalled()
   })
 
   it('isolates member streams while viewing A and after entering B in the same tab', async () => {

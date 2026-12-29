@@ -2,7 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { setDisclosure, getDisclosure, clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import * as phone from '@/lib/phoneWorkspace'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import {
   MessageList,
@@ -24,8 +24,11 @@ import {
   type VirtualRenderItemMetric,
 } from './virtualHeightCache'
 import { setComposerText, stubRangeGeometry } from './composerTestUtils'
+import { ChatInput } from './ChatInput'
 import { relativizeWorkspacePath } from './CurrentTurnChangeCard'
 import { sessionsApi } from '../../api/sessions'
+import { wsManager } from '../../api/websocket'
+import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
 import { ApiError } from '../../api/client'
 import { subagentsApi, type SubagentRunResponse } from '../../api/subagents'
 import { teamsApi } from '../../api/teams'
@@ -70,10 +73,13 @@ async function waitForProgrammaticScrollReset() {
 }
 
 function mockClampedScrollTop() {
-  vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) {
-    const clamped = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight))
-    Reflect.set(Element.prototype, 'scrollTop', clamped, this)
+  // Spying on both accessors can restore the first spy with the second descriptor.
+  // Keep jsdom's native per-element storage and clamp only the write.
+  const setter = vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) {
+    const top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight))
+    Reflect.set(Element.prototype, 'scrollTop', top, this)
   })
+  onTestFinished(() => setter.mockRestore())
 }
 
 function makeSessionState(overrides: Partial<PerSessionState> = {}): PerSessionState {
@@ -1631,6 +1637,87 @@ describe('MessageList nested tool calls', () => {
     expect(scrollTop).not.toBe(600)
   })
 
+  it('keeps same-tool member questions separate from each other and an older result', () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const receive = useChatStore.getState().handleServerMessage
+    useChatStore.setState({ askUserQuestionDrafts: {}, sessions: { [ACTIVE_TAB]: makeSessionState({
+      messages: [{ id: 'old', type: 'tool_result', toolUseId: 'shared', content: 'old result', isError: false, timestamp: 1 }],
+    }) } })
+    for (const name of ['alpha', 'beta']) {
+      receive(ACTIVE_TAB, {
+        type: 'permission_request', toolName: 'AskUserQuestion', toolUseId: 'shared', requestId: name,
+        displayName: 'Sam', agentId: name + '@team', input: { question: name + ' scope?' },
+      })
+    }
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const fields = screen.getAllByRole('textbox')
+    expect(fields).toHaveLength(2)
+    expect(screen.getByText(/alpha@team/)).toBeVisible()
+    expect(screen.getByText(/beta@team/)).toBeVisible()
+    fireEvent.change(fields[0]!, { target: { value: 'keep alpha' } })
+    fireEvent.change(fields[1]!, { target: { value: 'only beta' } })
+    fireEvent.click(screen.getAllByRole('button', { name: /^submit$/i })[1]!)
+    expect(send.mock.calls.filter(([, frame]) => frame.type === 'permission_response')).toEqual([[ACTIVE_TAB, {
+      type: 'permission_response', requestId: 'beta', allowed: true,
+      updatedInput: { question: 'beta scope?', answers: { 'beta scope?': 'only beta' } },
+    }]])
+    act(() => receive(ACTIVE_TAB, { type: 'permission_resolved', permissionType: 'tool', requestId: 'beta', allowed: true }))
+    expect(screen.getByDisplayValue('keep alpha')).toBeVisible()
+    act(() => receive(ACTIVE_TAB, {
+      type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [],
+    }))
+    expect(screen.queryByText(/old result/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /^submit$/i })).toBeDisabled()
+    expect(send.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(0)
+  })
+
+  it('restores live member approval cards even if the cold transcript has no matching tool rows', () => {
+    const receive = useChatStore.getState().handleServerMessage
+    const frame = (toolName: string) => ({
+      type: 'permission_request', toolName, toolUseId: 'shared', requestId: toolName,
+      displayName: 'Sam', agentId: toolName + '@team', input: { question: 'Current?', file_path: '/fixture' },
+    } as const)
+    receive(ACTIVE_TAB, frame('Read'))
+    receive(ACTIVE_TAB, frame('AskUserQuestion'))
+    const restored = useChatStore.getState().sessions[ACTIVE_TAB]!
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...restored, messages: [] } } })
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    expect(screen.getByText(/Read@team/)).toBeVisible()
+    expect(screen.getByText(/AskUserQuestion@team/)).toBeVisible()
+    expect(screen.getByRole('textbox')).toBeEnabled()
+
+    const read = screen.getByText(/Read@team/)
+    const editor = screen.getByRole('textbox')
+    act(() => receive(ACTIVE_TAB, frame('Read')))
+    expect(screen.getByText(/Read@team/)).toBe(read)
+    expect(screen.getByRole('textbox')).toBe(editor)
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]?.messages).toEqual([])
+  })
+
+  it('leaves cold member questions in place when only the second deadline is cancelled', () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const receive = useChatStore.getState().handleServerMessage
+    const frame = (id: string) => ({
+      type: 'permission_request', toolName: 'AskUserQuestion', requestId: id, toolUseId: 'shared',
+      agentId: id + '@team', displayName: 'Sam', input: { question: 'Scope?' }, autoAnswerDeadline: 300,
+    } as const)
+    useChatStore.setState({ askUserQuestionDrafts: {}, sessions: { [ACTIVE_TAB]: makeSessionState() } })
+    receive(ACTIVE_TAB, frame('alpha'))
+    receive(ACTIVE_TAB, frame('beta'))
+    const restored = useChatStore.getState().sessions[ACTIVE_TAB]!
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...restored, messages: [] } } })
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const beta = screen.getAllByRole('textbox')[1]!
+    beta.focus()
+    fireEvent.change(beta, { target: { value: 'only beta' } })
+    act(() => receive(ACTIVE_TAB, { ...frame('beta'), autoAnswerDeadline: null }))
+    expect(screen.getAllByRole('textbox')[1]).toBe(beta)
+    expect(beta).toHaveFocus()
+    expect(send.mock.calls).toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'beta' }]])
+    fireEvent.click(screen.getAllByRole('button', { name: /^submit$/i })[1]!)
+    expect(send).toHaveBeenLastCalledWith(ACTIVE_TAB, expect.objectContaining({ requestId: 'beta', allowed: true }))
+  })
+
   it('filters duplicate unresolved AskUserQuestion cards while a matching permission is pending', () => {
     const messages: UIMessage[] = [
       {
@@ -2705,7 +2792,12 @@ describe('MessageList nested tool calls', () => {
     expect(screen.queryByText('Generating content')).toBeNull()
   })
 
-  it('renders saved memory events with an entrypoint to memory settings', () => {
+  it.each(['desktop', 'local', 'paired'])('shows saved memory events and links only to accessible settings on %s', mode => {
+    if (mode !== 'desktop') {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      if (mode === 'local') workspace.projectRoot = '/app/project'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    }
     useChatStore.setState({
       sessions: {
         [ACTIVE_TAB]: makeSessionState({
@@ -2729,6 +2821,10 @@ describe('MessageList nested tool calls', () => {
     expect(screen.getByText('Saved 1 memory file(s)')).toBeTruthy()
     expect(screen.getByText('preferences.md')).toBeTruthy()
 
+    if (mode === 'paired') {
+      expect(screen.queryByText('Open Memory')).toBeNull()
+      return
+    }
     const openButton = screen.getByText('Open Memory').closest('button')
     expect(openButton).toBeTruthy()
     fireEvent.click(openButton!)
@@ -7404,6 +7500,53 @@ describe('MessageList nested tool calls', () => {
     expect(screen.queryByText('stale.txt')).toBeNull()
   })
 
+  it('keeps a live-only phone file out of the frozen turn and preserves conversation rollback', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/phone'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    vi.mocked(sessionsApi.getTurnCheckpoints).mockImplementation(async (_id, _options, frozen) => ({
+      checkpoints: [{
+        target: { targetUserMessageId: 'user-1', userMessageIndex: 0, userMessageCount: 1 },
+        code: frozen
+          ? { available: false, filesChanged: [], insertions: 0, deletions: 0 }
+          : { available: true, filesChanged: ['/phone/note.txt'], insertions: 1, deletions: 0 },
+      }],
+    }))
+    vi.mocked(sessionsApi.getWorkspaceStatus).mockResolvedValue({
+      state: 'ok', workDir: '/phone', repoName: null, branch: null, isGitRepo: false,
+      changedFiles: [{ path: 'note.txt', status: 'added', additions: 1, deletions: 0 }],
+    })
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages: [
+      { id: 'user-1', type: 'user_text', content: 'Write a note', timestamp: 1 },
+      { id: 'assistant-1', type: 'assistant_text', content: 'Done', timestamp: 2 },
+    ] }) } })
+    render(<MessageList />)
+    expect(await screen.findByRole('button', { name: 'Roll back conversation' })).toBeVisible()
+    expect(screen.queryByRole('region', { name: 'Turn changed files' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Workspace changed files' })).toBeNull()
+  })
+
+  it('keeps recorded phone files readable when another frozen file is unavailable', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/phone'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    vi.mocked(sessionsApi.getTurnCheckpoints).mockResolvedValue({ checkpoints: [{
+      target: { targetUserMessageId: 'user-1', userMessageIndex: 0, userMessageCount: 1 },
+      workDir: '/phone', restoreAvailable: false, unverifiedChangeSources: ['file-history:missing.txt'],
+      code: { available: false, filesChanged: ['/phone/recorded.ts'], insertions: 1, deletions: 0 },
+    }] })
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages: [
+      { id: 'user-1', type: 'user_text', content: 'Create two files', timestamp: 1 },
+      { id: 'assistant-1', type: 'assistant_text', content: 'Done', timestamp: 2 },
+    ] }) } })
+    render(<MessageList />)
+    const card = within(await screen.findByRole('region', { name: 'Turn changed files' }))
+    fireEvent.click(card.getByRole('button', { name: 'Show 1 changed files' }))
+    expect(card.getByRole('button', { name: 'Open recorded.ts in workspace' })).toBeVisible()
+    expect(card.getByRole('button', { name: 'Roll back conversation' })).toBeVisible()
+    expect(card.queryByRole('button', { name: 'Undo current turn changes' })).toBeNull()
+  })
+
   it('keeps successful turn checkpoints authoritative when workspace status also contains cumulative changes', async () => {
     vi.mocked(sessionsApi.getTurnCheckpoints).mockResolvedValue({ checkpoints: [{
       target: { targetUserMessageId: 'user-1', userMessageIndex: 0, userMessageCount: 1 },
@@ -8067,6 +8210,7 @@ describe('MessageList nested tool calls', () => {
       ],
     })
     const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue({
+      restoreRevision: 'revision-live',
       target: {
         targetUserMessageId: 'transcript-user-1',
         userMessageIndex: 0,
@@ -8111,13 +8255,16 @@ describe('MessageList nested tool calls', () => {
     await screen.findByText('live.ts')
     fireEvent.click(screen.getByRole('button', { name: 'Undo current turn changes' }))
     const dialog = await screen.findByRole('dialog', { name: 'Undo current turn?' })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Undo current turn' }))
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Undo current turn' }))
 
     await waitFor(() => {
       expect(rewind).toHaveBeenCalledWith(ACTIVE_TAB, {
         targetUserMessageId: 'transcript-user-1',
         userMessageIndex: 0,
+        expectedUserMessageCount: 1,
+        expectedLastUserMessageId: 'transcript-user-1',
         expectedContent: '实时这一轮',
+        expectedRestoreRevision: 'revision-live',
         mode: 'both',
       })
     })
@@ -8399,37 +8546,42 @@ describe('MessageList nested tool calls', () => {
     })
     vi.spyOn(sessionsApi, 'rewind')
       .mockResolvedValueOnce({
+        previewToken: 'both-turns',
+        restoreRevision: 'revision-history',
+        lastUserMessageId: 'user-2',
         target: {
           targetUserMessageId: 'user-1',
           userMessageIndex: 0,
-          userMessageCount: 1,
+          userMessageCount: 2,
         },
         conversation: {
-          messagesRemoved: 2,
+          messagesRemoved: 4,
         },
         code: {
           available: true,
-          filesChanged: ['src/App.tsx'],
-          insertions: 1,
+          filesChanged: ['src/first.ts', 'src/second.ts'],
+          insertions: 2,
           deletions: 0,
         },
+        unverifiedChangeSources: ['Bash'],
       })
       .mockResolvedValueOnce({
         target: {
           targetUserMessageId: 'user-1',
           userMessageIndex: 0,
-          userMessageCount: 1,
+          userMessageCount: 2,
         },
         conversation: {
-          messagesRemoved: 2,
-          removedMessageIds: ['user-1', 'assistant-1'],
+          messagesRemoved: 4,
+          removedMessageIds: ['user-1', 'assistant-1', 'user-2', 'assistant-2'],
         },
         code: {
           available: true,
-          filesChanged: ['src/App.tsx'],
-          insertions: 1,
+          filesChanged: ['src/first.ts', 'src/second.ts'],
+          insertions: 2,
           deletions: 0,
         },
+        unverifiedChangeSources: ['Bash'],
       })
     const reloadHistory = vi.fn().mockResolvedValue(undefined)
     const queueComposerPrefill = vi.fn()
@@ -8479,12 +8631,18 @@ describe('MessageList nested tool calls', () => {
     await expandChangedFileCards()
     const historicalCard = (await screen.findByText('first.ts')).closest('section')
     expect(historicalCard).toBeTruthy()
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
     fireEvent.click(within(historicalCard as HTMLElement).getByRole('button', { name: 'Rewind to before this turn' }))
 
-    expect(sessionsApi.rewind).not.toHaveBeenCalled()
     const dialog = await screen.findByRole('dialog', { name: 'Rewind to before this turn?' })
+    expect(sessionsApi.rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, {
+      targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: prompt, dryRun: true,
+      expectedUserMessageCount: 2, expectedLastUserMessageId: 'user-2',
+    }, expect.any(AbortSignal))
+    expect(await within(dialog).findByText('src/second.ts')).toBeTruthy()
+    expect(within(dialog).getByText(/Bash/)).toBeTruthy()
     expect(
-      within(dialog).getByText(
+      await within(dialog).findByText(
         'This will rewind the conversation to before this turn and restore tracked files for that checkpoint.',
       ),
     ).toBeTruthy()
@@ -8495,16 +8653,71 @@ describe('MessageList nested tool calls', () => {
       expect(sessionsApi.rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, {
         targetUserMessageId: 'user-1',
         userMessageIndex: 0,
+        expectedUserMessageCount: 2,
+        expectedLastUserMessageId: 'user-2',
         expectedContent: prompt,
+        previewToken: 'both-turns',
+        expectedRestoreRevision: 'revision-history',
         mode: 'both',
       })
     })
-    expect(reloadHistory).toHaveBeenCalledWith(ACTIVE_TAB)
+    expect(reloadHistory).toHaveBeenCalledWith(ACTIVE_TAB, expect.objectContaining({
+      messages: useChatStore.getState().sessions[ACTIVE_TAB]!.messages,
+      rewoundMessageId: 'user-1',
+    }), { requireApplied: true })
     expect(useWorkspaceStore.getState().getTab(ACTIVE_TAB, reviewTabId)).toBeNull()
     expect(queueComposerPrefill).toHaveBeenCalledWith(ACTIVE_TAB, {
       text: prompt,
       attachments: undefined,
     })
+  })
+
+  it('direct Undo discards a cancelled preview and leaves the prompt and review intact on conflict', async () => {
+    const target = { targetUserMessageId: 'user-1', userMessageIndex: 0, userMessageCount: 1 }
+    const code = { available: true, filesChanged: ['src/file.ts'], insertions: 1, deletions: 0 }
+    const preview = {
+      target, code, previewToken: 'first', restoreRevision: 'first-files', conversation: { messagesRemoved: 2 },
+    }
+    let finishPreview!: (value: typeof preview) => void
+    const pending = new Promise<typeof preview>(resolve => { finishPreview = resolve })
+    vi.spyOn(sessionsApi, 'getTurnCheckpoints').mockResolvedValue({ checkpoints: [{ target, code }] })
+    const rewind = vi.spyOn(sessionsApi, 'rewind')
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce({ ...preview, previewToken: 'second', restoreRevision: 'second-files' })
+      .mockRejectedValueOnce(new ApiError(409, { error: 'REWIND_PREVIEW_CHANGED', message: 'Review again' }))
+    const reloadHistory = vi.fn()
+    const queueComposerPrefill = vi.fn()
+    const prune = vi.spyOn(useWorkspaceStore.getState(), 'pruneTurnReviewTabs')
+    useChatStore.setState({
+      reloadHistory,
+      queueComposerPrefill,
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({ messages: [
+          { id: 'user-1', type: 'user_text', content: 'Change one file', timestamp: 1 },
+          { id: 'assistant-1', type: 'assistant_text', content: 'Done', timestamp: 2 },
+        ] }),
+      },
+    })
+    render(<MessageList />)
+    const open = await screen.findByRole('button', { name: 'Undo current turn changes' })
+    fireEvent.click(open)
+    const loading = await screen.findByRole('dialog', { name: 'Undo current turn?' })
+    expect(within(loading).queryByRole('button', { name: 'Undo current turn' })).toBeNull()
+    expect((within(loading).getByRole('button', { name: 'Roll back conversation only' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(within(loading).getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(open)
+    const dialog = await screen.findByRole('dialog', { name: 'Undo current turn?' })
+    await act(async () => { finishPreview(preview) })
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Undo current turn' }))
+    expect(await screen.findByText('Review again')).toBeTruthy()
+    expect(rewind).toHaveBeenCalledTimes(3)
+    expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, expect.objectContaining({
+      previewToken: 'second', expectedRestoreRevision: 'second-files', mode: 'both',
+    }))
+    expect(screen.getByText('Change one file')).toBeTruthy()
+    expect(reloadHistory).not.toHaveBeenCalled()
+    expect(queueComposerPrefill).not.toHaveBeenCalled()
+    expect(prune).not.toHaveBeenCalled()
   })
 
   it('offers a conversation-only rewind when the checkpoint cannot restore the files', async () => {
@@ -8562,7 +8775,7 @@ describe('MessageList nested tool calls', () => {
 
     const dialog = await screen.findByRole('dialog', { name: 'Undo current turn?' })
     expect(
-      within(dialog).getByText(/the files cannot be restored safely/i),
+      await within(dialog).findByText(/the files cannot be restored safely/i),
     ).toBeTruthy()
     // The code-restoring action must be gone — offering it would fail server-side.
     expect(within(dialog).queryByRole('button', { name: 'Undo current turn' })).toBeNull()
@@ -8575,11 +8788,16 @@ describe('MessageList nested tool calls', () => {
       expect(rewind).toHaveBeenCalledWith(ACTIVE_TAB, {
         targetUserMessageId: 'user-1',
         userMessageIndex: 0,
+        expectedUserMessageCount: 1,
+        expectedLastUserMessageId: 'user-1',
         expectedContent: '做一个页面',
         mode: 'conversation',
       })
     })
-    expect(reloadHistory).toHaveBeenCalledWith(ACTIVE_TAB)
+    expect(reloadHistory).toHaveBeenCalledWith(ACTIVE_TAB, expect.objectContaining({
+      messages: useChatStore.getState().sessions[ACTIVE_TAB]!.messages,
+      rewoundMessageId: 'user-1',
+    }), { requireApplied: true })
   })
 
   it('hides the file-change card after a Bash-only turn completes without checkpointed files', async () => {
@@ -8653,6 +8871,7 @@ describe('MessageList nested tool calls', () => {
   })
 
   it('rewinds a failed continue through the authoritative conversation-only target', async () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
     resetWorkspaceFileStatsForTests()
     vi.spyOn(sessionsApi, 'statWorkspaceFiles').mockResolvedValue({
       files: [{ path: 'src/kept.ts', state: 'file' }],
@@ -8752,12 +8971,13 @@ describe('MessageList nested tool calls', () => {
 
     await expandChangedFileCards()
     expect(await screen.findByText('kept.ts')).toBeTruthy()
+    expect(send.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(2)
     const conversationUndo = await screen.findByRole('button', { name: 'Roll back conversation' })
     expect(screen.getByText('Provider request failed')).toBeTruthy()
     fireEvent.click(conversationUndo)
 
     const dialog = await screen.findByRole('dialog', { name: 'Undo current turn?' })
-    expect(within(dialog).getByText(
+    expect(await within(dialog).findByText(
       'This will rewind the conversation to before this turn. Files on disk will not be changed.',
     )).toBeTruthy()
     expect(within(dialog).queryByRole('button', { name: 'Undo current turn' })).toBeNull()
@@ -8774,6 +8994,8 @@ describe('MessageList nested tool calls', () => {
       expect(rewind).toHaveBeenCalledWith(ACTIVE_TAB, {
         targetUserMessageId: 'transcript-user-failed-continue',
         userMessageIndex: 1,
+        expectedUserMessageCount: 2,
+        expectedLastUserMessageId: 'transcript-user-failed-continue',
         expectedContent: 'continue',
         mode: 'conversation',
       })
@@ -10611,6 +10833,30 @@ describe('Agent Teams chat projection', () => {
     }
   }
 
+  it.each(['team_update', 'team_workbench_updated'] as const)(
+    'loads the first phone workbench from %s after missing team_created',
+    async type => {
+      useTeamStore.getState().clearTeam()
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+      const timeline = reusedTeamTimeline(100_000, 'run-a')
+      const read = vi.spyOn(teamsApi, 'getWorkbenchForSession').mockResolvedValue(timeline)
+      const update = { teamName: 'reused-team', incarnationId: 'run-a', createdAt: 100_000 }
+      const chat = useChatStore.getState()
+      if (type === 'team_update') {
+        chat.handleServerMessage('socket-session', {
+          type, ...update, leadSessionId: ACTIVE_TAB,
+          members: [{ agentId: 'reader', role: 'reader', status: 'idle' }],
+        })
+      } else {
+        chat.handleServerMessage(ACTIVE_TAB, { type, ...update })
+      }
+
+      expect(read).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, { teamName: 'reused-team', incarnationId: 'run-a' })
+      await waitFor(() => expect(useTeamStore.getState().workbenchesBySession[ACTIVE_TAB]?.snapshots.at(-1)?.version).toBe('run-a'))
+      expect(useTeamStore.getState().workbenchesBySession['socket-session']).toBeUndefined()
+    },
+  )
+
   function withholdLatestCreate(includeThird = false, bResultAt?: number) {
     setReusedTeamTranscript(false, includeThird, bResultAt)
     const session = useChatStore.getState().sessions[ACTIVE_TAB]!
@@ -11046,11 +11292,9 @@ describe('MessageList agent card activity', () => {
       unobserve(target: Element) { observers.delete(target) }
     })
     let scrollHeight = 1000
-    const scrollTops = new WeakMap<HTMLElement, number>()
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400)
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => scrollHeight)
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return scrollTops.get(this) ?? 0 })
-    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { scrollTops.set(this, Math.max(0, Math.min(value, scrollHeight - 400))) })
+    mockClampedScrollTop()
     let resolveActivity!: (run: SubagentRunResponse) => void
     vi.spyOn(subagentsApi, 'getRunByTool').mockImplementation(() => new Promise((resolve) => { resolveActivity = resolve }))
     const view = renderDispatchedAgent()
@@ -11271,13 +11515,33 @@ describe('MessageList edit and resend', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
   }
 
+  function conversationUndoButton() {
+    return waitFor(() => {
+      const button = within(screen.getByRole('dialog')).getByRole('button', { name: 'Roll back conversation only' })
+      expect(button).toBeEnabled()
+      return button
+    })
+  }
+
+  const firstSelector = {
+    targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: 'Build a page',
+    expectedUserMessageCount: 1, expectedLastUserMessageId: 'user-1',
+  }
+  const firstPreview = { ...firstSelector, dryRun: true }
+
   let restoreRangeGeometry = () => {}
-  afterEach(() => { restoreRangeGeometry() })
+  afterEach(() => {
+    const timer = useChatStore.getState().sessions[ACTIVE_TAB]?.elapsedTimer
+    if (timer) clearInterval(timer)
+    restoreRangeGeometry()
+    vi.restoreAllMocks()
+  })
 
   beforeEach(() => {
     vi.restoreAllMocks()
     restoreRangeGeometry = stubRangeGeometry()
     resetSessionScrollSnapshotsForTests()
+    vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
     useSettingsStore.setState({ locale: 'en', chatSendBehavior: 'enter' })
     useUIStore.setState({ toasts: [] })
     useTabStore.setState({ activeTabId: ACTIVE_TAB, tabs: [{ sessionId: ACTIVE_TAB, title: 'Test', type: 'session' as const, status: 'idle' }] })
@@ -11293,6 +11557,442 @@ describe('MessageList edit and resend', () => {
       isGitRepo: false,
       changedFiles: [],
     })
+  })
+
+  it.each(['preview', 'confirmation', 'replay then idle', 'stop before replay', 'background task', 'undo'] as const)(
+    'keeps a new turn and its approvals intact during stale %s',
+    async (stage) => {
+      const transport = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      const { sendMessage, reloadHistory } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+      useChatStore.setState({ stopGeneration: useChatStore.getInitialState().stopGeneration })
+      const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+      let finishPreview!: (value: RewindResult) => void
+      render(<MessageList />)
+      if (stage === 'undo') {
+        fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+        await conversationUndoButton()
+      } else {
+        rewind.mockReturnValueOnce(new Promise(resolve => { finishPreview = resolve }))
+        typeAndSend(await openEditorFor('Build a page'), 'Draft for A')
+        expect(rewind).toHaveBeenCalledOnce()
+        if (stage === 'confirmation') {
+          await act(async () => finishPreview(rewindResult({
+            restoreRevision: 'reviewed-files',
+            code: { available: true, filesChanged: ['a.ts'], insertions: 1, deletions: 0 },
+          })))
+          expect(screen.getByRole('dialog', { name: 'Edit and resend?' })).toBeInTheDocument()
+        }
+      }
+
+      const store = useChatStore.getState()
+      act(() => {
+        if (stage === 'background task') {
+          const task = {
+            taskId: 'shell', status: 'running', taskType: 'local_bash', description: 'watch', startedAt: 1, updatedAt: 2,
+          } as const
+          useChatStore.setState({ sessions: {
+            [ACTIVE_TAB]: { ...store.sessions[ACTIVE_TAB]!, backgroundAgentTasks: { shell: task } },
+          } })
+          return
+        }
+        store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'thinking', stopTurnId: 'turn-B' })
+        if (stage === 'preview') return
+        if (stage === 'stop before replay') {
+          store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' })
+          return
+        }
+        store.handleServerMessage(ACTIVE_TAB, { type: 'user_message_replay', content: 'New B', messageUuid: 'turn-B' })
+        if (stage === 'replay then idle') {
+          store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' })
+        } else {
+          store.handleServerMessage(ACTIVE_TAB, { type: 'permission_request', requestId: 'approval-B', toolName: 'Read', input: {} })
+        }
+      })
+      if (stage === 'confirmation' || stage === 'undo') {
+        const dialog = screen.queryByRole('dialog')
+        if (dialog) {
+          const name = stage === 'undo' ? 'Roll back conversation only' : 'Roll back conversation only and send'
+          await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name })) })
+        }
+      } else {
+        await act(async () => finishPreview(rewindResult()))
+      }
+      const stops = transport.mock.calls.filter(([, frame]) => frame.type === 'stop_generation')
+      if (stops.length) await act(async () => store.handleServerMessage(ACTIVE_TAB, { type: 'stop_accepted' }))
+      expect(stops).toEqual([])
+      expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(reloadHistory).not.toHaveBeenCalled()
+      expect(sendMessage).not.toHaveBeenCalled()
+      if (stage === 'confirmation' || stage === 'undo') {
+        expect(store.getSession(ACTIVE_TAB).pendingPermission?.requestId).toBe('approval-B')
+      }
+      if (stage !== 'undo') expect(screen.getByRole('textbox', { name: 'Edited message' }).textContent).toBe('Draft for A')
+    },
+  )
+
+  const fileChange = { available: true, filesChanged: ['src/edit.ts'], insertions: 1, deletions: 1 }
+
+  it.each(['cancel', 'switch', 'unmount'])('invalidates a pending file undo on %s', async action => {
+    const { reloadHistory, sendMessage, stopGeneration } = setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    useChatStore.setState(state => ({ sessions: { ...state.sessions, branch: makeSessionState({ messages: oneTurn }) } }))
+    let finish!: (value: RewindResult) => void
+    const rewind = vi.spyOn(sessionsApi, 'rewind')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue(rewindResult({ code: fileChange, restoreRevision: 'new-preview' }))
+    const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+    const open = async () => fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
+    await open()
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.getByRole('status')).toHaveTextContent(/checking/i)
+    expect(dialog.queryByRole('button', { name: 'Undo current turn' })).toBeNull()
+    expect(rewind).toHaveBeenCalledOnce()
+    const signal = rewind.mock.calls[0]![2]
+    if (action === 'cancel') fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    if (action === 'switch') view.rerender(<MessageList sessionId="branch" />)
+    if (action === 'unmount') view.unmount()
+    expect(signal?.aborted).toBe(true)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    if (action !== 'unmount') await open()
+    await act(async () => finish(rewindResult({ code: fileChange, restoreRevision: 'old-preview' })))
+    expect(rewind.mock.calls.every(([, body]) => body.dryRun)).toBe(true)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(reloadHistory).not.toHaveBeenCalled()
+    if (action === 'unmount') return
+    const current = within(screen.getByRole('dialog'))
+    fireEvent.click(await current.findByRole('button', { name: 'Undo current turn' }))
+    await waitFor(() => expect(rewind).toHaveBeenCalledTimes(3))
+    expect(rewind).toHaveBeenLastCalledWith(action === 'switch' ? 'branch' : ACTIVE_TAB,
+      expect.objectContaining({ mode: 'both', expectedRestoreRevision: 'new-preview' }))
+  })
+
+  it.each(['failed', 'unrestorable', 'no revision', 'wrong target'])(
+    'never offers file restoration after a %s undo preview',
+    async scenario => {
+      const { reloadHistory, sendMessage } = setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+      const rewind = vi.spyOn(sessionsApi, 'rewind')
+      if (scenario === 'failed') rewind.mockRejectedValueOnce(new Error('Check the backup and try again'))
+      else rewind.mockResolvedValueOnce(rewindResult({
+        code: fileChange,
+        restoreAvailable: scenario !== 'unrestorable',
+        restoreRevision: scenario === 'no revision' ? undefined : 'stale-preview',
+        ...(scenario === 'wrong target' && { lastUserMessageId: 'other' }),
+      }))
+      render(<MessageList />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
+      const dialog = within(screen.getByRole('dialog'))
+      await waitFor(() => expect(dialog.queryByRole('status')).toBeNull())
+      if (scenario === 'failed') expect(dialog.getByRole('alert')).toHaveTextContent('Check the backup and try again')
+      expect(dialog.queryByRole('button', { name: 'Undo current turn' })).toBeNull()
+      expect(dialog.getByRole('button', { name: 'Roll back conversation only' })).toBeEnabled()
+      expect(rewind).toHaveBeenCalledOnce()
+      expect(reloadHistory).not.toHaveBeenCalled()
+      expect(sendMessage).not.toHaveBeenCalled()
+
+      if (scenario !== 'failed' && scenario !== 'wrong target') return
+      rewind.mockResolvedValueOnce(rewindResult({
+        lastUserMessageId: scenario === 'wrong target' ? 'other' : 'user-1',
+        previewToken: 'rechecked', restoreRevision: 'files-only',
+      })).mockResolvedValue(rewindResult({ mode: 'conversation' }))
+      fireEvent.click(dialog.getByRole('button', { name: 'Roll back conversation only' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, firstPreview)
+      if (scenario === 'wrong target') {
+        expect(rewind).toHaveBeenCalledTimes(2)
+        expect(reloadHistory).not.toHaveBeenCalled()
+      } else {
+        expect(rewind).toHaveBeenCalledTimes(3)
+        expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, {
+          ...firstSelector, mode: 'conversation', previewToken: 'rechecked',
+        })
+        expect(reloadHistory).toHaveBeenCalledOnce()
+      }
+      expect(sendMessage).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['undo', 'resend'])('preserves the review and draft after a file conflict on %s', async action => {
+    const { reloadHistory, sendMessage, queueComposerPrefill } = setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    const reviewId = useWorkspaceStore.getState().openTarget(ACTIVE_TAB, {
+      kind: 'review', source: { kind: 'turn', turnKey: 'user-1', userMessageIndex: 0 },
+    })!
+    const message = 'Files changed after the rewind preview. Review the changes again or rewind the conversation only.'
+    const rewind = vi.spyOn(sessionsApi, 'rewind')
+      .mockResolvedValueOnce(rewindResult({ code: fileChange, restoreRevision: 'bound-preview' }))
+      .mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT', message }))
+    render(<MessageList />)
+    if (action === 'undo') fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
+    else typeAndSend(await openEditorFor('Build a page'), 'Keep my revised prompt')
+    const confirm = action === 'undo' ? 'Undo current turn' : 'Roll back code and conversation and send'
+    fireEvent.click(await within(await screen.findByRole('dialog')).findByRole('button', { name: confirm }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB,
+      expect.objectContaining({ expectedRestoreRevision: 'bound-preview', mode: 'both' }))
+    if (action === 'undo') expect(screen.getByRole('alert')).toHaveTextContent(message)
+    else {
+      expect(useUIStore.getState().toasts.at(-1)?.message).toContain(message)
+      expect(screen.getByRole('textbox', { name: 'Edited message' })).toHaveTextContent('Keep my revised prompt')
+    }
+    expect(useWorkspaceStore.getState().getTab(ACTIVE_TAB, reviewId)).toBeTruthy()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(reloadHistory).not.toHaveBeenCalled()
+    expect(queueComposerPrefill).not.toHaveBeenCalled()
+  })
+
+  it('drops a stale undo dialog before loading a branch with identical message ids', async () => {
+    const shared = checkpoint('user-1', 0, 1)
+    setup(oneTurn, [shared])
+    useChatStore.setState(state => ({ sessions: { ...state.sessions, branch: makeSessionState({ messages: oneTurn }) } }))
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    await conversationUndoButton()
+    let release!: (response: { checkpoints: Checkpoint[] }) => void
+    vi.mocked(sessionsApi.getTurnCheckpoints).mockReturnValue(new Promise(resolve => { release = resolve }))
+    view.rerender(<MessageList sessionId="branch" />)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+    expect(screen.queryByRole('button', { name: 'Roll back conversation' })).toBeNull()
+    await act(async () => release({ checkpoints: [shared] }))
+    expect(await screen.findByRole('button', { name: 'Roll back conversation' })).toBeEnabled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('does not start the undo after leaving the session while Stop is pending', async () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    useChatStore.setState(state => ({
+      stopGeneration: useChatStore.getInitialState().stopGeneration,
+      sessions: { ...state.sessions, branch: makeSessionState({ messages: oneTurn }) },
+    }))
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+    const undo = await screen.findByRole('button', { name: 'Roll back conversation' })
+    const store = useChatStore.getState()
+    act(() => store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'thinking', stopTurnId: 'A' }))
+    fireEvent.click(undo)
+    fireEvent.click(await conversationUndoButton())
+    expect(send).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, {
+      type: 'stop_generation', target: { sessionId: ACTIVE_TAB, turnId: 'A', forRewind: true },
+    })
+    view.rerender(<MessageList sessionId="branch" />)
+    await act(async () => store.handleServerMessage(ACTIVE_TAB, { type: 'stop_accepted' }))
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+  })
+
+  it('keeps a late undo failure out of the new branch and its confirmation', async () => {
+    setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    useChatStore.setState(state => ({ sessions: { ...state.sessions, branch: makeSessionState({ messages: oneTurn }) } }))
+    let fail!: (error: Error) => void
+    const rewind = vi.spyOn(sessionsApi, 'rewind')
+      .mockResolvedValue(rewindResult())
+      .mockResolvedValueOnce(rewindResult({ previewToken: 'original' }))
+      .mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject }))
+    const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    fireEvent.click(await conversationUndoButton())
+    expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, firstPreview)
+    expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, expect.objectContaining({
+      mode: 'conversation', previewToken: 'original',
+    }))
+    view.rerender(<MessageList sessionId="branch" />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    await conversationUndoButton()
+    await act(async () => fail(new Error('source file changed externally')))
+    expect(screen.queryByText('source file changed externally')).toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Undo current turn?' })).toBeInTheDocument()
+    expect(rewind).toHaveBeenCalledTimes(3)
+    expect(rewind).toHaveBeenLastCalledWith('branch', firstPreview)
+  })
+
+  it('restores the selection, session and skill once and sends only the recovered files after manual submit', async () => {
+    const skill = 'Use the Skill tool with skill: "tools:review" for this request.'
+    const quote = 'Referenced chat context:\nAssistant message:\n```\nuse a mutex\n```'
+    const modelContent = `@"/repo/notes.pdf" ${quote}\n\nCompare @Review with ${skill}`
+    const file = { type: 'file', name: 'notes.pdf', path: '/repo/notes.pdf' } as const
+    setup([{
+      id: 'user-1', type: 'user_text', content: 'Compare @Review with @review', timestamp: 1, modelContent,
+      attachments: [file, { type: 'file', name: 'Assistant message', referenceKind: 'chat-selection', quote: 'use a mutex' }],
+      sessionReferences: [{ sessionId: 'review-b' }],
+    }, oneTurn[1]!], [checkpoint('user-1', 0, 1)])
+    useSessionStore.setState({ sessions: ['review-a', 'review-b'].map(id => ({
+      id, title: 'Review', messageCount: 1, projectPath: '/repo', workDir: '/repo', workDirExists: true,
+      createdAt: '2026-01-01', modifiedAt: '2026-01-01',
+    })) })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    const { sendMessage, queueComposerPrefill } = useChatStore.getInitialState()
+    useChatStore.setState({ sendMessage, queueComposerPrefill })
+    const wire = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    render(<><MessageList /><ChatInput compact /></>)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    fireEvent.click(await conversationUndoButton())
+    const composer = within(screen.getByTestId('chat-input-shell'))
+    const editor = composer.getByRole('textbox')
+    await waitFor(() => expect(editor).toHaveTextContent('Compare'))
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, { ...firstPreview, expectedContent: modelContent })
+    expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, {
+      targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: modelContent, mode: 'conversation',
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'user-1',
+    })
+    expect(wire).not.toHaveBeenCalled()
+    expect(editor.querySelector('[data-mention-kind="session"]')).toHaveAttribute('data-mention-id', 'review-b')
+    expect(editor.querySelector('[data-mention-kind="skill"]')).toHaveAttribute('data-mention-id', 'tools:review')
+    expect(composer.getByText('notes.pdf')).toBeVisible()
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(wire).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, {
+      type: 'user_message', content: `${quote}\n\nCompare @Review with ${skill}`,
+      attachments: [expect.objectContaining(file)], sessionReferences: [{ sessionId: 'review-b' }],
+    })
+  })
+
+  it('preserves a live draft typed during rollback and pauses the recovered prompt', async () => {
+    const { sendMessage, reloadHistory } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    useChatStore.setState({ queueComposerPrefill: useChatStore.getInitialState().queueComposerPrefill })
+    let finish!: () => void
+    reloadHistory.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+    vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<><MessageList /><ChatInput compact /></>)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    fireEvent.click(await conversationUndoButton())
+    await waitFor(() => expect(reloadHistory).toHaveBeenCalledOnce())
+    setComposerText('keep my new question')
+    await act(async () => finish())
+    const composer = within(screen.getByTestId('chat-input-shell'))
+    expect(composer.getByRole('textbox')).toHaveTextContent('keep my new question')
+    expect(composer.getByTestId('pending-user-message')).toHaveTextContent('Build a page')
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]?.queuedUserMessages).toMatchObject([{ paused: true }])
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('removes the original session identity when the edited prompt replaces its pill with literal text', async () => {
+    const { sendMessage } = setup([{
+      id: 'user-1', type: 'user_text', content: 'Compare @review', timestamp: 1,
+      sessionReferences: [{ sessionId: 'review' }],
+    }, oneTurn[1]!], [checkpoint('user-1', 0, 1)])
+    vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList />)
+    const editor = await openEditorFor('Compare @review')
+    expect(editor.querySelector('[data-mention-id="review"]')).toBeInTheDocument()
+    typeAndSend(editor, 'Compare @review')
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledOnce())
+    expect(sendMessage.mock.calls[0]![3].sessionReferences).toBeUndefined()
+  })
+
+  it('never substitutes a different checkpoint for a known transcript id at the same index', async () => {
+    setup(oneTurn, [checkpoint('wrong-id', 0, 1)])
+    render(<MessageList />)
+    await screen.findByText('Build a page')
+    await act(async () => { await Promise.resolve() })
+    expect(screen.queryByRole('button', { name: 'Roll back conversation' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+  })
+
+  it.each(['local', 'lan', 'remote'])('uses the %s undo choices and returns the original team prompt to the composer', async host => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (host === 'local') workspace.projectRoot = '/project'
+    workspace.remote = host === 'remote'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const local = host === 'local'
+    const code = { available: true, filesChanged: ['src/file.ts'], insertions: 1, deletions: 0 }
+    const original = '@"/project/file.ts" ' + withAgentTeamRequest('Use the Skill tool with skill: "review" for this request. Check this')
+    const { sendMessage, reloadHistory } = setup([
+      {
+        id: 'live-user', type: 'user_text', transcriptMessageId: 'user-1', content: 'Check this',
+        modelContent: original, sessionReferences: [{ sessionId: 'source' }], timestamp: 1,
+      },
+      oneTurn[1]!,
+    ], [checkpoint('user-1', 0, 1, { code, unverifiedChangeSources: ['Bash'] })], { historyWindowed: true })
+    useChatStore.setState({ queueComposerPrefill: useChatStore.getInitialState().queueComposerPrefill })
+    reloadHistory.mockImplementation(async () => useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState() } }))
+    const mode = local ? 'conversation' : 'both'
+    const selector = {
+      targetUserMessageId: 'user-1', expectedContent: original,
+      ...(local ? { mode: 'conversation' } : { userMessageIndex: 0, expectedUserMessageCount: 1, expectedLastUserMessageId: 'user-1' }),
+    }
+    const rewind = vi.spyOn(sessionsApi, 'rewind')
+      .mockResolvedValueOnce(rewindResult({
+        code, previewToken: 'team-preview', restoreRevision: 'team-files', unverifiedChangeSources: ['Bash'],
+      }))
+      .mockResolvedValue(rewindResult({
+        mode, code, conversation: { messagesRemoved: 2, removedMessageIds: ['user-1', 'assistant-1'] },
+      }))
+    render(<MessageList />)
+
+    const card = await screen.findByRole('region', { name: 'Turn changed files' })
+    const undo = within(card).getByRole('button', { name: local ? 'Roll back conversation' : 'Undo current turn changes' })
+    if (local) {
+      expect(undo).toHaveAttribute('title', 'Files on disk will not be changed.')
+      expect(card).not.toHaveTextContent('Undo restores')
+    }
+    fireEvent.click(undo)
+    await conversationUndoButton()
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(
+      ACTIVE_TAB, { ...selector, dryRun: true }, ...(local ? [] : [expect.any(AbortSignal)]),
+    )
+    const dialog = within(await screen.findByRole('dialog', { name: 'Undo current turn?' }))
+    if (local) {
+      expect(dialog.queryByRole('button', { name: 'Undo current turn' })).toBeNull()
+      expect(dialog.getByText(/Files on disk will not be changed/)).toBeVisible()
+    } else {
+      expect(dialog.getByText(/restore tracked files/)).toBeVisible()
+    }
+    const confirm = dialog.getByRole('button', { name: local ? 'Roll back conversation only' : 'Undo current turn' })
+    act(() => { confirm.click(); confirm.click() })
+    await waitFor(() => expect(reloadHistory).toHaveBeenCalledOnce())
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, {
+      ...selector, mode, previewToken: 'team-preview',
+      ...(!local && { expectedRestoreRevision: 'team-files' }),
+    })
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]?.composerPrefill).toMatchObject({
+      text: '@review Check this', agentTeam: true, sessionReferences: [{ sessionId: 'source' }],
+      attachments: [{ path: '/project/file.ts' }], mentions: [{ kind: 'skill', id: 'review' }],
+    })
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('preserves an approval arriving during undo history refresh and keeps the prompt unsent', async () => {
+    const { sendMessage, queueComposerPrefill } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    useChatStore.setState({ reloadHistory: useChatStore.getInitialState().reloadHistory })
+    const permission = { requestId: 'late', toolName: 'Read', input: {} }
+    vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    vi.spyOn(sessionsApi, 'getFullHistory').mockImplementationOnce(async () => {
+      useChatStore.setState(state => ({ sessions: {
+        [ACTIVE_TAB]: { ...state.sessions[ACTIVE_TAB]!, pendingPermission: permission },
+      } }))
+      return { messages: [] }
+    })
+    render(<MessageList />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    fireEvent.click(await conversationUndoButton())
+    await waitFor(() => expect(queueComposerPrefill).toHaveBeenCalledWith(ACTIVE_TAB, expect.objectContaining({ text: 'Build a page' })))
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]?.pendingPermission).toEqual(permission)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts.some(toast => toast.type === 'success')).toBe(false)
+  })
+
+  it.each([
+    { change: 'new turn', state: { historyMutationEpoch: 1 } },
+    { change: 'reconnect', state: { awaitingReconnectSync: true } },
+    { change: 'new approval', state: { pendingPermission: { requestId: 'new', toolName: 'Read', input: {} } } },
+    { change: 'new launch', state: { isPreparingTurn: true } },
+  ])('rejects an open undo confirmation after a $change', async ({ state }) => {
+    const { sendMessage, queueComposerPrefill, stopGeneration } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    const confirm = await conversationUndoButton()
+    await act(async () => {
+      useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages: oneTurn, ...state }) } })
+      confirm.click()
+    })
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(queueComposerPrefill).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
   })
 
   it('offers edit only on prompts the rewind API can target', async () => {
@@ -11395,9 +12095,11 @@ describe('MessageList edit and resend', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, {
       targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: 'Build a page', dryRun: true,
+      expectedLastUserMessageId: 'user-1',
     })
     expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, {
       targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: 'Build a page', mode: 'conversation',
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'user-1',
     })
   })
 
@@ -11430,9 +12132,11 @@ describe('MessageList edit and resend', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, {
       targetUserMessageId: 'transcript-1', userMessageIndex: 0, expectedContent: 'Build a pgae', dryRun: true,
+      expectedLastUserMessageId: 'transcript-1',
     })
     expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, {
       targetUserMessageId: 'transcript-1', userMessageIndex: 0, expectedContent: 'Build a pgae', mode: 'conversation',
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'transcript-1',
     })
     expect(sendMessage).toHaveBeenCalledWith(ACTIVE_TAB, 'Build a page', [], expect.objectContaining({ displayContent: 'Build a page' }))
   })
@@ -11445,6 +12149,36 @@ describe('MessageList edit and resend', () => {
     await screen.findByText('Running prompt')
     await act(async () => { await Promise.resolve() })
     expect(screen.queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+  })
+
+  it.each(['local', 'paired'])('keeps a %s phone prompt with unknown delivery until replay supplies its id', async host => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (host === 'local') workspace.projectRoot = '/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const { sendMessage } = setup([
+      { id: 'live-1', type: 'user_text', content: 'Unconfirmed', awaitingReplay: true, timestamp: 1 },
+    ], [])
+    render(<MessageList />)
+    const bubble = (await screen.findByText('Unconfirmed')).closest('[data-message-shell="user"]') as HTMLElement
+    expect(within(bubble).queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]!.messages).toMatchObject([{ id: 'live-1', awaitingReplay: true }])
+  })
+
+  it.each([true, false])('keeps a phone prompt with unknown delivery until replay identifies it (local %s)', async local => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (local) workspace.projectRoot = '/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const prompt = { id: 'pending', type: 'user_text' as const, content: 'Awaiting replay', timestamp: 1 }
+    const { sendMessage } = setup([{ ...prompt, awaitingReplay: true }], [])
+    render(<MessageList />)
+    await screen.findByText(prompt.content)
+    expect(screen.queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+    act(() => useChatStore.setState({ sessions: {
+      [ACTIVE_TAB]: makeSessionState({ messages: [{ ...prompt, transcriptMessageId: 'saved' }] }),
+    } }))
+    expect(await screen.findByRole('button', { name: 'Edit and resend' })).toBeEnabled()
+    expect(sendMessage).not.toHaveBeenCalled()
   })
 
   it('replaces a prompt the CLI never acknowledged without any rewind', async () => {
@@ -11493,9 +12227,11 @@ describe('MessageList edit and resend', () => {
     expect(rewind).toHaveBeenCalledTimes(2)
     expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, {
       targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: 'Build a page', dryRun: true,
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'user-1',
     })
     expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, {
       targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: 'Build a page', mode: 'conversation',
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'user-1',
     })
     expect(sendMessage).toHaveBeenCalledWith(ACTIVE_TAB, 'Build a landing page', [], {
       displayContent: 'Build a landing page',
@@ -11526,7 +12262,9 @@ describe('MessageList edit and resend', () => {
     const { sendMessage } = setup(threeTurns, [
       checkpoint('user-1', 0, 3), checkpoint('user-2', 1, 3), checkpoint('user-3', 2, 3),
     ])
-    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult({
+      target: { targetUserMessageId: 'user-1', userMessageIndex: 0, userMessageCount: 3 },
+    }))
     render(<MessageList />)
 
     const textbox = await openEditorFor('First prompt')
@@ -11557,9 +12295,12 @@ describe('MessageList edit and resend', () => {
     })])
     const rewind = vi.spyOn(sessionsApi, 'rewind')
       .mockResolvedValueOnce(rewindResult({
+        restoreRevision: 'revision-edit',
+        target: { targetUserMessageId: 'transcript-1', userMessageIndex: 0, userMessageCount: 1 },
         code: { available: true, filesChanged: ['src/a.ts'], insertions: 1, deletions: 0 },
       }))
       .mockResolvedValueOnce(rewindResult({
+        target: { targetUserMessageId: 'transcript-1', userMessageIndex: 0, userMessageCount: 1 },
         code: { available: true, filesChanged: ['src/a.ts'], insertions: 1, deletions: 0 },
         mode: 'both',
       }))
@@ -11577,9 +12318,12 @@ describe('MessageList edit and resend', () => {
     expect(rewind).toHaveBeenCalledTimes(2)
     expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, {
       targetUserMessageId: 'transcript-1', userMessageIndex: 0, expectedContent: 'Edit the file', dryRun: true,
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'transcript-1',
     })
     expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, {
       targetUserMessageId: 'transcript-1', userMessageIndex: 0, expectedContent: 'Edit the file', mode: 'both',
+      expectedRestoreRevision: 'revision-edit',
+      expectedUserMessageCount: 1, expectedLastUserMessageId: 'transcript-1',
     })
     expect(useUIStore.getState().toasts).toEqual([
       expect.objectContaining({ type: 'success', message: 'Rewound 2 messages and restored tracked files.' }),

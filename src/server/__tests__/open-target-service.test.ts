@@ -5,6 +5,8 @@ import { homedir, tmpdir } from 'node:os'
 import {
   createOpenTargetService,
   MAX_NATIVE_APPLICATIONS,
+  type NativeApplication,
+  type OpenTargetIconResult,
   parseDarwinApplicationListOutput,
 } from '../services/openTargetService.js'
 
@@ -22,19 +24,12 @@ function createService(
     dirNames?: Record<string, string[]>
     textFiles?: Record<string, string | null>
     launchResult?: { code: number; stdout: string; stderr: string }
-    iconData?: Uint8Array
+    iconData?: OpenTargetIconResult['data']
     ttlMs?: number
     now?: { value: number }
     nativeApplications?: {
       defaultApplicationPath: string | null
-      applications: Array<{
-        appPath: string
-        bundleId: string | null
-        displayName: string
-        isDefault: boolean
-        useCount?: number | null
-        canonicalPath?: string | null
-      }>
+      applications: Array<Omit<NativeApplication, 'useCount'> & { useCount?: number | null }>
     }
   } = {},
 ) {
@@ -72,10 +67,13 @@ function createService(
       convertedIcons.push({ iconPath, size })
       return options.iconData ?? new Uint8Array([1, 2, 3])
     },
-    listApplicationsForFile: async () => options.nativeApplications ?? {
-      defaultApplicationPath: null,
-      applications: [],
-    },
+    listApplicationsForFile: async () => ({
+      defaultApplicationPath: options.nativeApplications?.defaultApplicationPath ?? null,
+      applications: options.nativeApplications?.applications.map(app => ({
+        ...app,
+        useCount: app.useCount ?? null,
+      })) ?? [],
+    }),
   })
 
   return {
@@ -1029,6 +1027,30 @@ describe('openTargetService', () => {
     await state.service.getTargetIcon('explorer')
 
     expect(state.convertedIcons).toEqual([{ iconPath: explorerPath, size: 64 }])
+  })
+
+  it('serves the bytes of a desktop entry PNG without sending it through a converter', async () => {
+    const dir = await makeDir()
+    try {
+      const path = join(dir, 'icon.png')
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN2sAAAAASUVORK5CYII=', 'base64')
+      await writeFile(path, png)
+      const service = createOpenTargetService({
+        platform: 'linux',
+        commandExists: async command => command === 'code',
+        resolveCommand: async command => command === 'code' ? '/usr/bin/code' : null,
+        pathExists: async target => target === path,
+        readDirNames: async directory => directory === '/usr/share/applications' ? ['code.desktop'] : [],
+        readTextFile: async file => file === '/usr/share/applications/code.desktop'
+          ? `[Desktop Entry]\nName=Visual Studio Code\nExec=/usr/bin/code %F\nIcon=${path}`
+          : null,
+      })
+      const icon = await service.getTargetIcon('vscode')
+      expect(icon.contentType).toBe('image/png')
+      expect(icon.data).toEqual(png)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('extracts Linux target icons from matching desktop entries', async () => {

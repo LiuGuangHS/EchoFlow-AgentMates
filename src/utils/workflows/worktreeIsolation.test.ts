@@ -1,44 +1,27 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createServerTestSandbox } from '../../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import {
   getCwdState,
   getOriginalCwd,
   setCwdState,
   setOriginalCwd,
 } from '../../bootstrap/state.js'
-import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
-import {
-  getEmptyToolPermissionContext,
-  type ToolUseContext,
-} from '../../Tool.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import * as agents from '../../tools/AgentTool/runAgent.js'
 import { resetGitFileWatcher } from '../git/gitFilesystem.js'
+import { hasPermissionsToUseTool } from '../permissions/permissions.js'
 import { resetSettingsCache } from '../settings/settingsCache.js'
 import { createWorkflowSharedCounters } from './harness.js'
-import type {
-  WorkflowAgentRunParams,
-  WorkflowAgentRunResult,
+import {
+  runWorkflowAgent,
+  type WorkflowAgentRunParams,
+  type WorkflowAgentRunResult,
 } from './runWorkflowAgent.js'
+import { executeWorkflowScript, prepareWorkflowScript } from './runtime.js'
 import type { WorkflowAgentEvent, WorkflowProgressEvent } from './types.js'
-
-const spawnedWorktreePaths: Array<string | undefined> = []
-const runAgentMock = mock((params: { worktreePath?: string }) => {
-  spawnedWorktreePaths.push(params.worktreePath)
-  return (async function* () {})()
-})
-const runAgentModule = await import('../../tools/AgentTool/runAgent.js')
-mock.module('../../tools/AgentTool/runAgent.js', () => ({
-  // Preserve every sibling export: the worker tool pool pulls other symbols
-  // out of this module while the agent definition is assembled.
-  ...runAgentModule,
-  runAgent: runAgentMock,
-}))
-
-const { runWorkflowAgent } = await import('./runWorkflowAgent.js')
-const { executeWorkflowScript, prepareWorkflowScript } = await import(
-  './runtime.js'
-)
 
 const SCRIPT = [
   "export const meta = { name: 'iso', description: 'isolation probe' }",
@@ -47,7 +30,8 @@ const SCRIPT = [
   "return 'done'",
 ].join('\n')
 
-let tempDir: string
+let tempDir = ''
+let savedWorkingDirectory: string
 let savedCwdState: string
 let savedOriginalCwd: string
 let savedConfigDir: string | undefined
@@ -93,35 +77,23 @@ function enterWorkspace(dir: string): void {
   process.chdir(dir)
 }
 
-function context(): ToolUseContext {
-  return {
-    abortController: new AbortController(),
-    options: {
-      tools: [],
-      mainLoopModel: 'test-model',
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    getAppState: () => ({
-      toolPermissionContext: getEmptyToolPermissionContext(),
-      mcp: { tools: [] },
-    }),
-  } as unknown as ToolUseContext
+function context() {
+  return createToolUseContext(getDefaultAppState(), { mainLoopModel: 'test-model' })
 }
-
-const canUseTool = (() => {}) as unknown as CanUseToolFn
 
 async function runScript(): Promise<{
   outcome: Awaited<ReturnType<typeof executeWorkflowScript>>
   events: WorkflowProgressEvent[]
 }> {
   const prepared = prepareWorkflowScript(SCRIPT)
-  if (!prepared.ok) throw new Error(prepared.error)
+  if (prepared.ok === false) throw new Error(prepared.error)
   const events: WorkflowProgressEvent[] = []
   let seq = 0
   const outcome = await executeWorkflowScript({
     vmScript: prepared.vmScript,
+    workflowName: prepared.meta.name,
     toolUseContext: context(),
-    canUseTool,
+    canUseTool: hasPermissionsToUseTool,
     runId: 'wf_isolatio-abc',
     shared: createWorkflowSharedCounters(),
     onProgress: event => events.push(event),
@@ -148,31 +120,37 @@ function agentEvents(events: WorkflowProgressEvent[]): WorkflowAgentEvent[] {
 function degradeLogs(events: WorkflowProgressEvent[]): string[] {
   return events
     .filter(event => event.type === 'workflow_log')
-    .map(event => (event as { message: string }).message)
+    .map(event => event.message)
     .filter(message => message.includes('worktree isolation unavailable'))
 }
 
-async function runOneAgent(): Promise<WorkflowAgentRunResult> {
-  return runWorkflowAgent({
+async function runOneAgent() {
+  using dispatch = spyOn(agents, 'runAgent').mockImplementation(async function* () {})
+  const result = await runWorkflowAgent({
     prompt: 'inspect the workspace',
     opts: { isolation: 'worktree' },
     toolUseContext: context(),
-    canUseTool,
+    canUseTool: hasPermissionsToUseTool,
     runId: 'wf_isolatio-abc',
     abortController: new AbortController(),
     onAgentId: () => {},
     onProgress: () => {},
   })
+  return {
+    result,
+    spawnedWorktreePaths: dispatch.mock.calls.map(([params]) => params.worktreePath),
+  }
 }
 
 describe('workflow agent worktree isolation', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    savedWorkingDirectory = process.cwd()
     savedCwdState = getCwdState()
     savedOriginalCwd = getOriginalCwd()
     savedConfigDir = process.env.CLAUDE_CONFIG_DIR
-    spawnedWorktreePaths.length = 0
 
-    tempDir = mkdtempSync(join(tmpdir(), 'agentmates-wf-isolation-'))
+    // The non-repository cases must also be outside any ancestor .git.
+    tempDir = await createServerTestSandbox()
     // A real ~/.claude carrying a WorktreeCreate hook would make isolation
     // "available" everywhere and quietly invert the non-git expectations.
     process.env.CLAUDE_CONFIG_DIR = join(tempDir, 'claude-config')
@@ -181,20 +159,21 @@ describe('workflow agent worktree isolation', () => {
   })
 
   afterEach(() => {
-    process.chdir(savedOriginalCwd)
+    process.chdir(savedWorkingDirectory)
     setCwdState(savedCwdState)
     setOriginalCwd(savedOriginalCwd)
     resetGitFileWatcher()
     resetSettingsCache()
     if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
     else process.env.CLAUDE_CONFIG_DIR = savedConfigDir
-    rmSync(tempDir, { recursive: true, force: true })
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true })
+    tempDir = ''
   })
 
   test('runs the agent in the workspace directory when there is no repository', async () => {
     enterWorkspace(createPlainDir())
 
-    const result = await runOneAgent()
+    const { result, spawnedWorktreePaths } = await runOneAgent()
 
     expect(result.worktreePath).toBeUndefined()
     expect(spawnedWorktreePaths).toEqual([undefined])
@@ -204,7 +183,7 @@ describe('workflow agent worktree isolation', () => {
     const repoDir = createRepo()
     enterWorkspace(repoDir)
 
-    const result = await runOneAgent()
+    const { result, spawnedWorktreePaths } = await runOneAgent()
 
     expect(result.worktreePath).toContain(
       join('.claude', 'worktrees', 'agent-'),

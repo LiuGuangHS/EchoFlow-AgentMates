@@ -1,6 +1,30 @@
-import { describe, expect, test } from 'bun:test'
-import { buildSessionContext, createComputerUseEscapeHandler, dispatchComputerUseCall } from './wrapper.js'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { z } from 'zod/v4'
+import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
 import type { ToolUseContext } from '../../Tool.js'
+import { buildMcpToolName } from '../../services/mcp/mcpStringUtils.js'
+import { type AppState, getDefaultAppState } from '../../state/AppStateStore.js'
+import { MCPTool } from '../../tools/MCPTool/MCPTool.js'
+import * as debugModule from '../debug.js'
+import { CLI_HOST_BUNDLE_ID, COMPUTER_USE_MCP_SERVER_NAME, getCliComputerUseCapabilities } from './common.js'
+import * as lockModule from './computerUseLock.js'
+import { createCodexEngine } from './executor.js'
+import * as gateModule from './gates.js'
+import * as helperBridge from './helperBridge.js'
+import * as hostAdapterModule from './hostAdapter.js'
+import {
+  buildSessionContext,
+  createComputerUseEscapeHandler,
+  dispatchComputerUseCall,
+  withComputerUseToolContext,
+} from './wrapper.js'
+
+function makeContext(computerUseMcpState?: AppState['computerUseMcpState']): ToolUseContext {
+  return {
+    ...createToolUseContext({ ...getDefaultAppState(), computerUseMcpState }),
+    sendOSNotification() {},
+  }
+}
 
 describe('Computer Use session authorization', () => {
   test('enables every supported app without exposing a runtime permission callback', () => {
@@ -18,10 +42,8 @@ describe('Computer Use session authorization', () => {
 })
 
 describe('Computer Use CLI dispatch boundary', () => {
-  const context = () => ({ abortController: new AbortController() }) as ToolUseContext
-
   test('pins cancellation to this call rather than the latest queued context', async () => {
-    const callContext = context()
+    const callContext = makeContext()
     const result = await dispatchComputerUseCall(async (_tool, _args, signal) => {
       expect(signal).toBe(callContext.abortController.signal)
       callContext.abortController.abort()
@@ -36,7 +58,7 @@ describe('Computer Use CLI dispatch boundary', () => {
     const result = await dispatchComputerUseCall(async () => ({
       structuredContent: summary,
       content: [{ type: 'text', text: 'Current app state' }],
-    }), 'sequence', {}, context())
+    }), 'sequence', {}, makeContext())
     expect(result.data).toContainEqual({ type: 'text', text: JSON.stringify(summary) })
     expect(result.mcpMeta?.structuredContent).toEqual(summary)
   })
@@ -48,7 +70,7 @@ describe('Computer Use CLI dispatch boundary', () => {
         isError: true,
         structuredContent: summary,
         content: [{ type: 'text', text: 'Inspect state before retrying; do not replay completed steps.' }],
-      }), 'sequence', {}, context())
+      }), 'sequence', {}, makeContext())
       throw new Error('failed tool was returned as success')
     } catch (error) {
       expect(String(error)).toContain(JSON.stringify(summary))
@@ -58,16 +80,9 @@ describe('Computer Use CLI dispatch boundary', () => {
 })
 
 test('queued CLI calls keep their AppState accessors isolated', async () => {
-  let release!: () => void
-  const waiting = new Promise<void>(resolve => { release = resolve })
-  const firstContext = {
-    abortController: new AbortController(),
-    getAppState: () => ({ computerUseMcpState: { selectedDisplayId: 1 } }),
-  } as ToolUseContext
-  const secondContext = {
-    abortController: new AbortController(),
-    getAppState: () => ({ computerUseMcpState: { selectedDisplayId: 2 } }),
-  } as ToolUseContext
+  const { promise: waiting, resolve: release } = Promise.withResolvers<void>()
+  const firstContext = makeContext({ selectedDisplayId: 1 })
+  const secondContext = makeContext({ selectedDisplayId: 2 })
   const session = buildSessionContext()
   const first = dispatchComputerUseCall(async () => {
     await waiting
@@ -84,36 +99,30 @@ test('queued CLI calls keep their AppState accessors isolated', async () => {
 
 test('a host Escape callback aborts its turn outside any dispatch async context', async () => {
   const turnController = new AbortController()
-  const nextController = new AbortController()
+  const nextTurn = makeContext()
   const onEscape = createComputerUseEscapeHandler(turnController)
-  await dispatchComputerUseCall(async () => ({ content: [] }), 'click', {}, {
-    abortController: nextController,
-  } as ToolUseContext)
+  await dispatchComputerUseCall(async () => ({ content: [] }), 'click', {}, nextTurn)
   // Simulate a host callback delivered after the promise context has gone away.
   onEscape()
   expect(turnController.signal.aborted).toBe(true)
-  expect(nextController.signal.aborted).toBe(false)
+  expect(nextTurn.abortController.signal.aborted).toBe(false)
 })
 
-import { withComputerUseToolContext } from './wrapper.js'
-
 test('CU async contexts preserve each originating turn cancellation across concurrent awaits', async () => {
-  const first = new AbortController()
-  const second = new AbortController()
+  const first = makeContext()
+  const second = makeContext()
   const shared = buildSessionContext()
-  let resume!: () => void
-  let ready!: () => void
-  const pending = new Promise<void>(resolve => { resume = resolve })
-  const started = new Promise<void>(resolve => { ready = resolve })
-  const firstRun = withComputerUseToolContext({ abortController: first } as ToolUseContext, async () => {
+  const { promise: pending, resolve: resume } = Promise.withResolvers<void>()
+  const { promise: started, resolve: ready } = Promise.withResolvers<void>()
+  const firstRun = withComputerUseToolContext(first, async () => {
     expect(shared.isAborted?.()).toBe(false)
     ready()
     await pending
     expect(shared.isAborted?.()).toBe(true)
   })
   await started
-  await withComputerUseToolContext({ abortController: second } as ToolUseContext, async () => {
-    first.abort()
+  await withComputerUseToolContext(second, async () => {
+    first.abortController.abort()
     await Promise.resolve()
     expect(shared.isAborted?.()).toBe(false)
   })
@@ -121,20 +130,20 @@ test('CU async contexts preserve each originating turn cancellation across concu
   await firstRun
 })
 
-import { spyOn } from 'bun:test'
-import * as hostAdapterModule from './hostAdapter.js'
-import * as lockModule from './computerUseLock.js'
-import * as gateModule from './gates.js'
-import * as debugModule from '../debug.js'
-import type { ComputerUseHostAdapter } from '../../vendor/computer-use-mcp/types.js'
-import type { CodexComputerEngine, ComputerExecutor } from '../../vendor/computer-use-mcp/executor.js'
-
 test('real CU call wrapper delivers sequence metadata/images and releases fresh locks cancelled during acquisition', async () => {
   // Narrow, restored spies only; a separately imported wrapper keeps its cached
   // binder out of other tests. No helper command, real lock, user config or UI.
+  const callTool = await loadToolCaller()
+  using helper = spyOn(helperBridge, 'callHelper').mockRejectedValue(new Error('Unexpected native helper call'))
+  const adapter = hostAdapterModule.createComputerUseHostAdapter({ platform: 'darwin' })
+  adapter.logger = { silly() {}, debug() {}, info() {}, warn() {}, error() {} }
+  adapter.ensureOsPermissions = async () => ({ granted: true })
+  adapter.isDisabled = () => false
+  adapter.executor.capabilities = { ...getCliComputerUseCapabilities('darwin'), hostBundleId: CLI_HOST_BUNDLE_ID }
   const engineCalls: string[] = []
   let failInput = false
-  const engine = {
+  adapter.executor.engine = {
+    ...createCodexEngine(),
     async resolveTarget() {
       engineCalls.push('resolve')
       return { pid: 420, bundleId: 'com.test.blender', launchTime: 100, executablePath: '/fixture/Blender' }
@@ -149,14 +158,7 @@ test('real CU call wrapper delivers sequence metadata/images and releases fresh 
         elementCount: 0, truncated: false, durationMs: 1, axText: 'Fixture state',
         screenshot: { base64: 'Zml4dHVyZS1wbmc=', width: 1, height: 1 } }
     },
-  } as unknown as CodexComputerEngine
-  const adapter = {
-    serverName: 'computer-use',
-    logger: { silly() {}, debug() {}, info() {}, warn() {}, error() {} },
-    executor: { capabilities: { platform: 'darwin', screenshotFiltering: 'native' }, engine } as ComputerExecutor,
-    ensureOsPermissions: async () => ({ granted: true }),
-    isDisabled: () => false,
-  } as ComputerUseHostAdapter
+  }
   const adapterSpy = spyOn(hostAdapterModule, 'getComputerUseHostAdapter').mockReturnValue(adapter)
   const checkSpy = spyOn(lockModule, 'checkComputerUseLock').mockResolvedValue({ kind: 'held_by_self' })
   const acquireSpy = spyOn(lockModule, 'tryAcquireComputerUseLock').mockResolvedValue({ kind: 'acquired', fresh: true })
@@ -166,26 +168,28 @@ test('real CU call wrapper delivers sequence metadata/images and releases fresh 
   try {
     const moduleUrl = new URL('./wrapper.tsx', import.meta.url)
     moduleUrl.search = '?cu-wrapper-delivery-fixture'
-    const wrapper = await import(moduleUrl.href) as typeof import('./wrapper.js')
-    const makeContext = (abortController = new AbortController()) => ({
-      abortController, getAppState: () => ({ computerUseMcpState: undefined }),
-      setAppState() {}, sendOSNotification() {},
-    }) as unknown as ToolUseContext
-    const call = wrapper.getComputerUseMCPToolOverrides('sequence').call
+    const wrapper: typeof import('./wrapper.js') = await import(moduleUrl.href)
+    const sequence = {
+      ...MCPTool,
+      name: buildMcpToolName(COMPUTER_USE_MCP_SERVER_NAME, 'sequence'),
+      ...wrapper.getComputerUseMCPToolOverrides('sequence'),
+    }
     const args = { app: 'Fixture Blender', steps: [{ tool: 'press_key', key: 'a b c' }] }
-    const delivered = await call(args, makeContext())
-    const blocks = delivered.data as Array<Record<string, any>>
+    const delivered = await callTool(sequence, args, makeContext())
+    const blocks = z.array(z.looseObject({ type: z.string(), text: z.string().optional() })).parse(delivered.data)
     expect(engineCalls).toEqual(['resolve', 'pressKey', 'getAppState'])
-    expect(JSON.parse(blocks[0]!.text)).toMatchObject({ status: 'completed', completedSteps: 1, resultUnknown: false })
+    const summary = delivered.mcpMeta?.structuredContent
+    expect(summary).toMatchObject({ status: 'completed', completedSteps: 1, resultUnknown: false })
+    expect(blocks[0]).toEqual({ type: 'text', text: JSON.stringify(summary) })
     expect(blocks.find(block => block.type === 'image')).toEqual({
       type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'Zml4dHVyZS1wbmc=' },
     })
-    expect(blocks.some(block => block.type === 'text' && block.text.includes('Fixture state'))).toBe(true)
+    expect(blocks.some(block => block.type === 'text' && block.text?.includes('Fixture state'))).toBe(true)
 
     // The wrapper must deliver the actual error and structured partial outcome,
     // not replace it with a generic successful Computer Use result.
     failInput = true
-    const failed = await call(args, makeContext()).then(() => '', error => String(error))
+    const failed = await callTool(sequence, args, makeContext()).then(() => '', error => String(error))
     expect(failed).toContain('fixture response failure after dispatch')
     expect(failed).toContain('"completedSteps":0')
     expect(failed).toContain('"failedStepIndex":0')
@@ -193,33 +197,34 @@ test('real CU call wrapper delivers sequence metadata/images and releases fresh 
     expect(debugSpy).toHaveBeenCalled()
 
     // Real buildSessionContext acquire callback, with only file-lock IO mocked.
-    let enterAcquire!: () => void
-    let finishAcquire!: () => void
-    const entered = new Promise<void>(resolve => { enterAcquire = resolve })
-    const holdAcquire = new Promise<void>(resolve => { finishAcquire = resolve })
+    const { acquireCuLock } = wrapper.buildSessionContext()
+    if (!acquireCuLock) throw new Error('Missing Computer Use lock acquisition')
+    const { promise: entered, resolve: enterAcquire } = Promise.withResolvers<void>()
+    const { promise: holdAcquire, resolve: finishAcquire } = Promise.withResolvers<void>()
     acquireSpy.mockImplementation(async () => {
       enterAcquire()
       await holdAcquire
       return { kind: 'acquired', fresh: true }
     })
-    const abort = new AbortController()
-    const acquiring = wrapper.withComputerUseToolContext(makeContext(abort), () => wrapper.buildSessionContext().acquireCuLock!())
+    const cancelled = makeContext()
+    const acquiring = wrapper.withComputerUseToolContext(cancelled, acquireCuLock)
     await entered
-    abort.abort()
+    cancelled.abortController.abort()
     finishAcquire()
     await expect(acquiring).rejects.toThrow('cancelled during lock acquisition')
     expect(releaseSpy).toHaveBeenCalledTimes(1)
 
     const callsBefore = acquireSpy.mock.calls.length
-    await expect(wrapper.withComputerUseToolContext(makeContext(abort), () => wrapper.buildSessionContext().acquireCuLock!()))
+    await expect(wrapper.withComputerUseToolContext(cancelled, acquireCuLock))
       .rejects.toThrow('cancelled before lock acquisition')
     expect(acquireSpy.mock.calls.length).toBe(callsBefore)
 
     // A normal reentrant acquisition continues and does not release another
     // operation's existing session lock.
     acquireSpy.mockResolvedValue({ kind: 'acquired', fresh: false })
-    await wrapper.withComputerUseToolContext(makeContext(), () => wrapper.buildSessionContext().acquireCuLock!())
+    await wrapper.withComputerUseToolContext(makeContext(), acquireCuLock)
     expect(releaseSpy).toHaveBeenCalledTimes(1)
+    expect(helper).not.toHaveBeenCalled()
   } finally {
     for (const spy of [adapterSpy, checkSpy, acquireSpy, releaseSpy, coordSpy, debugSpy]) spy.mockRestore()
   }

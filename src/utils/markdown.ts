@@ -105,7 +105,7 @@ export function formatToken(
           )
         }
       }
-      return highlight.highlight(token.text, { language }) + EOL
+      return highlight.highlight(token.text, { language, theme }) + EOL
     }
     case 'codespan': {
       // inline code

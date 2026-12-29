@@ -2,20 +2,21 @@ import { c as _c } from "react/compiler-runtime";
 import { randomUUID } from 'crypto';
 import figures from 'figures';
 import * as React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useInterval } from 'usehooks-ts';
 import { useRegisterOverlay } from '../../context/overlayContext.js';
+import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 import { stringWidth } from '../../ink/stringWidth.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- raw j/k/arrow dialog navigation
 import { Box, Text, useInput } from '../../ink.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
 import { useShortcutDisplay } from '../../keybindings/useShortcutDisplay.js';
-import { type AppState, useAppState, useSetAppState } from '../../state/AppState.js';
+import { type AppState, type AppStateStore, useAppState, useAppStateStore } from '../../state/AppState.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js';
 import { AGENT_COLOR_TO_THEME_COLOR } from '../../tools/AgentTool/agentColorManager.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { execFileNoThrow } from '../../utils/execFileNoThrow.js';
-import { truncateToWidth } from '../../utils/format.js';
+import { truncateToWidth, wrapText } from '../../utils/format.js'
 import { getNextPermissionMode } from '../../utils/permissions/getNextPermissionMode.js';
 import { getModeColor, type PermissionMode, permissionModeFromString, permissionModeSymbol } from '../../utils/permissions/PermissionMode.js';
 import { jsonStringify } from '../../utils/slowOperations.js';
@@ -23,8 +24,8 @@ import { IT2_COMMAND, isInsideTmuxSync } from '../../utils/swarm/backends/detect
 import { ensureBackendsRegistered, getBackendByType, getCachedBackend } from '../../utils/swarm/backends/registry.js';
 import type { PaneBackendType } from '../../utils/swarm/backends/types.js';
 import { getSwarmSocketName, TMUX_COMMAND } from '../../utils/swarm/constants.js';
-import { addHiddenPaneId, removeHiddenPaneId, removeMemberFromTeam, setMemberMode, setMultipleMemberModes } from '../../utils/swarm/teamHelpers.js';
-import { listTasks, type Task, unassignTeammateTasks } from '../../utils/tasks.js';
+import { mutateTeamFileAsync, readTeamFile, setMemberMode, setMultipleMemberModes, type TeamFile } from '../../utils/swarm/teamHelpers.js'
+import { getCanonicalTeamTaskListId, listTasks, unassignTeammateTasks, withTaskListLifecycleLock } from '../../utils/tasks.js'
 import { getTeammateStatuses, type TeammateStatus, type TeamSummary } from '../../utils/teamDiscovery.js';
 import { createModeSetRequestMessage, sendShutdownRequestToMailbox, writeToMailbox } from '../../utils/teammateMailbox.js';
 import { Dialog } from '../design-system/Dialog.js';
@@ -33,209 +34,190 @@ type Props = {
   initialTeams?: TeamSummary[];
   onDone: () => void;
 };
-type DialogLevel = {
-  type: 'teammateList';
-  teamName: string;
-} | {
-  type: 'teammateDetail';
-  teamName: string;
-  memberName: string;
-};
+type Member = TeamFile['members'][number]
+type Teammate = TeammateStatus & { team: TeamFile; member: Member; spawnedAt?: number }
+type Selection = { target?: Teammate; detail: boolean }
 
-/**
- * Dialog for viewing teammates in the current team
- */
-export function TeamsDialog({
-  initialTeams,
-  onDone
-}: Props): React.ReactNode {
-  // Register as overlay so CancelRequestHandler doesn't intercept escape
-  useRegisterOverlay('teams-dialog');
+function sameTeam(team: TeamFile | null, expected: TeamFile): team is TeamFile {
+  return team !== null && team.name === expected.name && team.createdAt === expected.createdAt &&
+    team.leadAgentId === expected.leadAgentId && team.leadSessionId === expected.leadSessionId
+}
 
-  // initialTeams is derived from teamContext in PromptInput (no filesystem I/O)
-  const setAppState = useSetAppState();
+function sameMember(member: Member, expected: Member) {
+  return member.agentId === expected.agentId && member.name === expected.name &&
+    member.tmuxPaneId === expected.tmuxPaneId && member.backendType === expected.backendType &&
+    member.joinedAt === expected.joinedAt && member.sessionId === expected.sessionId
+}
 
-  // Initialize dialogLevel with first team name if available
-  const firstTeamName = initialTeams?.[0]?.name ?? '';
-  const [dialogLevel, setDialogLevel] = useState<DialogLevel>({
-    type: 'teammateList',
-    teamName: firstTeamName
-  });
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const [refreshKey, setRefreshKey] = useState(0);
+function indexOfTarget(teammates: Teammate[], target?: Teammate) {
+  if (!target) return -1
+  return teammates.findIndex(t => t.spawnedAt === target.spawnedAt &&
+    sameTeam(t.team, target.team) && sameMember(t.member, target.member))
+}
 
-  // initialTeams is now always provided from PromptInput (derived from teamContext)
-  // No filesystem I/O needed here
+// Pane spawns update AppState before publishing the new team file.
+function matchesContext(target: Teammate, context: AppState['teamContext']) {
+  if (context?.teamName !== target.team.name) return false
+  const tracked = context.teammates[target.agentId]
+  if (tracked && tracked.name !== target.name) return false
+  return tracked?.spawnedAt === target.spawnedAt &&
+    (tracked?.tmuxPaneId === undefined || tracked.tmuxPaneId === target.tmuxPaneId)
+}
 
-  const teammateStatuses = useMemo(() => {
-    return getTeammateStatuses(dialogLevel.teamName);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    // biome-ignore lint/correctness/useExhaustiveDependencies: intentional
-  }, [dialogLevel.teamName, refreshKey]);
+// Mailboxes use names, tasks use names or IDs, and pane backends use pane IDs.
+// Reject ambiguous destinations even if one row still matches the selection.
+function currentMember(team: TeamFile | null, target: Teammate, context: AppState['teamContext']) {
+  if (!sameTeam(team, target.team) || !matchesContext(target, context)) return
+  if (!target.agentId || !target.name || (target.backendType && !target.tmuxPaneId)) return
+  const [member, duplicate] = team.members.filter(m =>
+    m.agentId === target.agentId || m.name === target.name ||
+    (target.backendType && m.tmuxPaneId === target.tmuxPaneId),
+  )
+  if (member && !duplicate && sameMember(member, target.member)) return member
+}
 
-  // Periodically refresh to pick up mode changes from teammates
-  useInterval(() => {
-    setRefreshKey(k => k + 1);
-  }, 1000);
-  const currentTeammate = useMemo(() => {
-    if (dialogLevel.type !== 'teammateDetail') return null;
-    return teammateStatuses.find(t => t.name === dialogLevel.memberName) ?? null;
-  }, [dialogLevel, teammateStatuses]);
+function readTeammates(teamName: string, context: AppState['teamContext']): Teammate[] {
+  const team = teamName ? readTeamFile(teamName) : null
+  if (!team || team.name !== teamName) return []
+  // Discovery supplies display state but omits join and session identity.
+  const members = new Map(team.members.map(m => [m.agentId, m]))
+  return getTeammateStatuses(team).flatMap(status => {
+    const member = members.get(status.agentId)
+    if (!member || member.name !== status.name || member.tmuxPaneId !== status.tmuxPaneId) return []
+    return [{ ...status, member, team, spawnedAt: context?.teammates[status.agentId]?.spawnedAt }]
+  })
+}
 
-  // Get isBypassPermissionsModeAvailable from AppState
-  const isBypassAvailable = useAppState(s => s.toolPermissionContext.isBypassPermissionsModeAvailable);
-  const goBackToList = (): void => {
-    setDialogLevel({
-      type: 'teammateList',
-      teamName: dialogLevel.teamName
-    });
-    setSelectedIndex(0);
-  };
+export function TeamsDialog({ initialTeams, onDone }: Props): React.ReactNode {
+  useRegisterOverlay('teams-dialog', true)
+  const store = useAppStateStore()
+  const teamContext = useAppState(s => s.teamContext)
+  const isBypassAvailable = useAppState(s => s.toolPermissionContext.isBypassPermissionsModeAvailable)
+  const teamName = initialTeams?.[0]?.name ?? ''
+  const [refreshKey, setRefreshKey] = useState(0)
+  const refresh = () => setRefreshKey(k => k + 1)
+  useInterval(refresh, 1000)
+  const teammates = useMemo(() => readTeammates(teamName, teamContext), [teamName, teamContext, refreshKey])
+  const [selection, setSelection] = useState<Selection>(() => ({ target: teammates[0], detail: false }))
+  const { target, detail } = selection
+  const selectedIndex = indexOfTarget(teammates, target)
+  const selected = teammates[selectedIndex]
 
-  // Handler for confirm:cycleMode - cycle teammate permission modes
-  const handleCycleMode = useCallback(() => {
-    if (dialogLevel.type === 'teammateDetail' && currentTeammate) {
-      // Detail view: cycle just this teammate
-      void cycleTeammateMode(currentTeammate, dialogLevel.teamName, isBypassAvailable)
-        .then(() => setRefreshKey(k => k + 1))
-        .catch(error => logForDebugging(`[TeamsDialog] Failed to change teammate mode: ${error}`))
-    } else if (dialogLevel.type === 'teammateList' && teammateStatuses.length > 0) {
-      // List view: cycle all teammates in tandem
-      void cycleAllTeammateModes(teammateStatuses, dialogLevel.teamName, isBypassAvailable)
-        .then(() => setRefreshKey(k => k + 1))
-        .catch(error => logForDebugging(`[TeamsDialog] Failed to change teammate modes: ${error}`))
-    }
-  }, [dialogLevel, currentTeammate, teammateStatuses, isBypassAvailable]);
+  // Losing a row disarms shortcuts until the user explicitly navigates again.
+  // A queued key or a late completion must not act on a different view.
+  const active = useRef<Selection | null>(selection)
+  useLayoutEffect(() => {
+    active.current = selection
+    if (target && !selected) setSelection({ detail: false })
+    return () => { active.current = null }
+  }, [selection, selected, target])
 
-  // Use keybindings for mode cycling
+  // Ink batches keys from the same read. Accumulate arrows immediately but
+  // accept commands only once the corresponding selection has been rendered.
+  function select(next: Selection) {
+    active.current = next
+    setSelection(next)
+  }
+
+  function goBackToList() {
+    if (active.current === selection) select({ target, detail: false })
+  }
+
+  function close() {
+    if (active.current !== selection) return
+    active.current = null
+    onDone()
+  }
+
+  function canAct(targets: Teammate[]) {
+    if (active.current !== selection) return false
+    const team = readTeamFile(teamName)
+    const context = store.getState().teamContext
+    const stale = targets.find(t => !currentMember(team, t, context))
+    if (!stale) return true
+    if (stale === selected) select({ detail: false })
+    refresh()
+    return false
+  }
+
   useKeybindings({
-    'confirm:cycleMode': handleCycleMode
-  }, {
-    context: 'Confirmation'
-  });
-  useInput((input, key) => {
-    // Handle left arrow to go back
+    'confirm:cycleMode': () => {
+      if (!selected || !canAct(detail ? [selected] : teammates)) return
+      const change = detail
+        ? cycleTeammateMode(selected, teamName, isBypassAvailable)
+        : cycleAllTeammateModes(teammates, teamName, isBypassAvailable)
+      void change.then(refresh)
+        .catch(error => logForDebugging(`[TeamsDialog] Failed to change teammate modes: ${error}`))
+    },
+  }, { context: 'Confirmation' })
+
+  useInput((input, key, event) => {
     if (key.leftArrow) {
-      if (dialogLevel.type === 'teammateDetail') {
-        goBackToList();
-      }
-      return;
+      if (detail) goBackToList()
+      return
     }
-
-    // Handle up/down navigation
     if (key.upArrow || key.downArrow) {
-      const maxIndex = getMaxIndex();
-      if (key.upArrow) {
-        setSelectedIndex(prev => Math.max(0, prev - 1));
-      } else {
-        setSelectedIndex(prev => Math.min(maxIndex, prev + 1));
-      }
-      return;
+      if (detail || !active.current || active.current.detail || !teammates.length) return
+      const cursor = indexOfTarget(teammates, active.current.target)
+      const index = key.upArrow ? Math.max(0, cursor - 1) : Math.min(teammates.length - 1, cursor + 1)
+      select({ target: teammates[index], detail: false })
+      return
     }
 
-    // Handle Enter to drill down or view output
+    const all = !detail && (input === 'p' || input === 'H')
+    if (!key.return && !all && input !== 's' && input !== 'k' && input !== 'h') return
+    if (!selected || !canAct(all ? teammates : [selected])) {
+      event?.stopImmediatePropagation()
+      return
+    }
     if (key.return) {
-      if (dialogLevel.type === 'teammateList' && teammateStatuses[selectedIndex]) {
-        setDialogLevel({
-          type: 'teammateDetail',
-          teamName: dialogLevel.teamName,
-          memberName: teammateStatuses[selectedIndex].name
-        });
-      } else if (dialogLevel.type === 'teammateDetail' && currentTeammate) {
-        // View output - switch to tmux pane
-        void viewTeammateOutput(currentTeammate.tmuxPaneId, currentTeammate.backendType);
-        onDone();
+      if (detail) {
+        void viewTeammateOutput(selected.tmuxPaneId, selected.backendType)
+        close()
+      } else {
+        select({ target: selected, detail: true })
       }
-      return;
+      return
     }
 
-    // Handle 'k' to kill teammate
     if (input === 'k') {
-      if (dialogLevel.type === 'teammateList' && teammateStatuses[selectedIndex]) {
-        void killTeammate(teammateStatuses[selectedIndex].tmuxPaneId, teammateStatuses[selectedIndex].backendType, dialogLevel.teamName, teammateStatuses[selectedIndex].agentId, teammateStatuses[selectedIndex].name, setAppState).then(() => {
-          setRefreshKey(k => k + 1);
-          // Adjust selection if needed
-          setSelectedIndex(prev => Math.max(0, Math.min(prev, teammateStatuses.length - 2)));
-        }).catch(error => logForDebugging(`[TeamsDialog] Failed to remove teammate: ${error}`))
-      } else if (dialogLevel.type === 'teammateDetail' && currentTeammate) {
-        void killTeammate(currentTeammate.tmuxPaneId, currentTeammate.backendType, dialogLevel.teamName, currentTeammate.agentId, currentTeammate.name, setAppState)
-          .then(goBackToList)
-          .catch(error => logForDebugging(`[TeamsDialog] Failed to remove teammate: ${error}`))
-      }
-      return;
+      void killTeammate(selected, store).then(() => {
+        refresh()
+        if (detail) goBackToList()
+      }).catch(error => logForDebugging(`[TeamsDialog] Failed to remove teammate: ${error}`))
+      return
     }
 
-    // Handle 's' for shutdown of selected teammate
     if (input === 's') {
-      if (dialogLevel.type === 'teammateList' && teammateStatuses[selectedIndex]) {
-        const teammate = teammateStatuses[selectedIndex];
-        void sendShutdownRequestToMailbox(teammate.name, dialogLevel.teamName, 'Graceful shutdown requested by team lead');
-      } else if (dialogLevel.type === 'teammateDetail' && currentTeammate) {
-        void sendShutdownRequestToMailbox(currentTeammate.name, dialogLevel.teamName, 'Graceful shutdown requested by team lead');
-        goBackToList();
-      }
-      return;
+      void sendShutdownRequestToMailbox(selected.name, teamName, 'Graceful shutdown requested by team lead')
+        .catch(error => logForDebugging(`[TeamsDialog] Failed to request shutdown: ${error}`))
+      if (detail) goBackToList()
+      return
     }
 
-    // Handle 'h' to hide/show individual teammate (only for backends that support it)
-    if (input === 'h') {
-      const backend = getCachedBackend();
-      const teammate = dialogLevel.type === 'teammateList' ? teammateStatuses[selectedIndex] : dialogLevel.type === 'teammateDetail' ? currentTeammate : null;
-      if (teammate && backend?.supportsHideShow) {
-        void toggleTeammateVisibility(teammate, dialogLevel.teamName).then(() => {
-          // Force refresh of teammate statuses
-          setRefreshKey(k => k + 1);
-        });
-        if (dialogLevel.type === 'teammateDetail') {
-          goBackToList();
-        }
-      }
-      return;
+    if (input === 'h' && getCachedBackend()?.supportsHideShow) {
+      void toggleTeammateVisibility(selected, teamName).then(refresh)
+      if (detail) goBackToList()
+      return
     }
 
-    // Handle 'H' to hide/show all teammates (only for backends that support it)
-    if (input === 'H' && dialogLevel.type === 'teammateList') {
-      const backend = getCachedBackend();
-      if (backend?.supportsHideShow && teammateStatuses.length > 0) {
-        // If any are visible, hide all. Otherwise, show all.
-        const anyVisible = teammateStatuses.some(t => !t.isHidden);
-        void Promise.all(teammateStatuses.map(t => anyVisible ? hideTeammate(t, dialogLevel.teamName) : showTeammate(t, dialogLevel.teamName))).then(() => {
-          // Force refresh of teammate statuses
-          setRefreshKey(k => k + 1);
-        });
-      }
-      return;
+    if (input === 'H' && getCachedBackend()?.supportsHideShow) {
+      const toggle = teammates.some(t => !t.isHidden) ? hideTeammate : showTeammate
+      void Promise.all(teammates.map(t => toggle(t, teamName))).then(refresh)
+      return
     }
 
-    // Handle 'p' to prune (kill) all idle teammates
-    if (input === 'p' && dialogLevel.type === 'teammateList') {
-      const idleTeammates = teammateStatuses.filter(t => t.status === 'idle');
-      if (idleTeammates.length > 0) {
-        void Promise.all(idleTeammates.map(t => killTeammate(t.tmuxPaneId, t.backendType, dialogLevel.teamName, t.agentId, t.name, setAppState))).then(() => {
-          setRefreshKey(k => k + 1);
-          setSelectedIndex(prev => Math.max(0, Math.min(prev, teammateStatuses.length - idleTeammates.length - 1)));
-        }).catch(error => logForDebugging(`[TeamsDialog] Failed to remove idle teammates: ${error}`))
-      }
-      return;
+    if (input === 'p') {
+      const idle = teammates.filter(t => t.status === 'idle')
+      void Promise.all(idle.map(t => killTeammate(t, store, true))).then(refresh)
+        .catch(error => logForDebugging(`[TeamsDialog] Failed to remove idle teammates: ${error}`))
     }
+  })
 
-    // Note: Mode cycling (shift+tab) is handled via useKeybindings with confirm:cycleMode action
-  });
-  function getMaxIndex(): number {
-    if (dialogLevel.type === 'teammateList') {
-      return Math.max(0, teammateStatuses.length - 1);
-    }
-    return 0;
+  if (detail && selected) {
+    return <TeammateDetailView teammate={selected} teamName={teamName} onCancel={goBackToList} />
   }
-
-  // Render based on dialog level
-  if (dialogLevel.type === 'teammateList') {
-    return <TeamDetailView teamName={dialogLevel.teamName} teammates={teammateStatuses} selectedIndex={selectedIndex} onCancel={onDone} />;
-  }
-  if (dialogLevel.type === 'teammateDetail' && currentTeammate) {
-    return <TeammateDetailView teammate={currentTeammate} teamName={dialogLevel.teamName} onCancel={goBackToList} />;
-  }
-  return null;
+  return <TeamDetailView teamName={teamName} teammates={teammates} selectedIndex={selectedIndex} onCancel={close} />
 }
 type TeamDetailViewProps = {
   teamName: string;
@@ -275,6 +257,11 @@ function TeamDetailView(t0) {
   } else {
     t3 = $[7];
   }
+  if (selectedIndex < 0) {
+    return <>{t3}<Box marginLeft={1}><Text dimColor>
+      {teammates.length > 0 && `${figures.arrowUp}/${figures.arrowDown} select · `}Esc close
+    </Text></Box></>
+  }
   let t4;
   if ($[8] !== cycleModeShortcut) {
     t4 = <Box marginLeft={1}><Text dimColor={true}>{figures.arrowUp}/{figures.arrowDown} select · Enter view · k kill · s shutdown · p prune idle{supportsHideShow && " \xB7 h hide/show \xB7 H hide/show all"}{" \xB7 "}{cycleModeShortcut} sync cycle modes for all · Esc close</Text></Box>;
@@ -298,79 +285,40 @@ type TeammateListItemProps = {
   teammate: TeammateStatus;
   isSelected: boolean;
 };
-function TeammateListItem(t0) {
-  const $ = _c(21);
-  const {
-    teammate,
-    isSelected
-  } = t0;
-  const isIdle = teammate.status === "idle";
-  const shouldDim = isIdle && !isSelected;
-  let modeSymbol;
-  let t1;
-  if ($[0] !== teammate.mode) {
-    const mode = teammate.mode ? permissionModeFromString(teammate.mode) : "default";
-    modeSymbol = permissionModeSymbol(mode);
-    t1 = getModeColor(mode);
-    $[0] = teammate.mode;
-    $[1] = modeSymbol;
-    $[2] = t1;
-  } else {
-    modeSymbol = $[1];
-    t1 = $[2];
-  }
-  const modeColor = t1;
-  const t2 = isSelected ? "suggestion" : undefined;
-  const t3 = isSelected ? figures.pointer + " " : "  ";
-  let t4;
-  if ($[3] !== teammate.isHidden) {
-    t4 = teammate.isHidden && <Text dimColor={true}>[hidden] </Text>;
-    $[3] = teammate.isHidden;
-    $[4] = t4;
-  } else {
-    t4 = $[4];
-  }
-  let t5;
-  if ($[5] !== isIdle) {
-    t5 = isIdle && <Text dimColor={true}>[idle] </Text>;
-    $[5] = isIdle;
-    $[6] = t5;
-  } else {
-    t5 = $[6];
-  }
-  let t6;
-  if ($[7] !== modeColor || $[8] !== modeSymbol) {
-    t6 = modeSymbol && <Text color={modeColor}>{modeSymbol} </Text>;
-    $[7] = modeColor;
-    $[8] = modeSymbol;
-    $[9] = t6;
-  } else {
-    t6 = $[9];
-  }
-  let t7;
-  if ($[10] !== teammate.model) {
-    t7 = teammate.model && <Text dimColor={true}> ({teammate.model})</Text>;
-    $[10] = teammate.model;
-    $[11] = t7;
-  } else {
-    t7 = $[11];
-  }
-  let t8;
-  if ($[12] !== shouldDim || $[13] !== t2 || $[14] !== t3 || $[15] !== t4 || $[16] !== t5 || $[17] !== t6 || $[18] !== t7 || $[19] !== teammate.name) {
-    t8 = <Text color={t2} dimColor={shouldDim}>{t3}{t4}{t5}{t6}@{teammate.name}{t7}</Text>;
-    $[12] = shouldDim;
-    $[13] = t2;
-    $[14] = t3;
-    $[15] = t4;
-    $[16] = t5;
-    $[17] = t6;
-    $[18] = t7;
-    $[19] = teammate.name;
-    $[20] = t8;
-  } else {
-    t8 = $[20];
-  }
-  return t8;
+function useTeamContentWidth() {
+  // The prompt's Dialog uses Pane with two cells of padding on each side.
+  return Math.max(1, useTerminalSize().columns - 4)
+}
+
+// Ink's hard wrap can split joined emoji. Only pre-wrap oversized words,
+// leaving spaces, explicit line breaks and ordinary word wrapping to Ink.
+function wrapTeamText(text: string, width: number) {
+  return text.replace(/\S+/gu, word =>
+    stringWidth(word) > width ? wrapText(word, width).join('\n') : word,
+  )
+}
+
+function TeammateListItem({ teammate, isSelected }: TeammateListItemProps) {
+  const width = useTeamContentWidth()
+  const pointer = isSelected ? figures.pointer + ' ' : '  '
+  const idle = teammate.status === 'idle'
+  const flags = (teammate.isHidden ? '[hidden] ' : '') + (idle ? '[idle] ' : '')
+  const mode = teammate.mode ? permissionModeFromString(teammate.mode) : 'default'
+  const symbol = permissionModeSymbol(mode)
+  const modeLabel = symbol && symbol + ' '
+  const name = '@' + teammate.name
+  const moveStatus = (flags || symbol) && stringWidth(pointer + flags + modeLabel + name) > width
+  const status = <>
+    {flags && <Text dimColor>{flags}</Text>}
+    {symbol && <Text color={getModeColor(mode)}>{modeLabel}</Text>}
+  </>
+  return (
+    <Text color={isSelected ? 'suggestion' : undefined} dimColor={idle && !isSelected}>
+      {pointer}{!moveStatus && status}{wrapTeamText(name, width - stringWidth(pointer))}
+      {teammate.model && <Text dimColor> {wrapTeamText(`(${teammate.model})`, width)}</Text>}
+      {moveStatus && <>{'\n  '}{status}</>}
+    </Text>
+  )
 }
 type TeammateDetailViewProps = {
   teammate: TeammateStatus;
@@ -378,7 +326,8 @@ type TeammateDetailViewProps = {
   onCancel: () => void;
 };
 function TeammateDetailView(t0) {
-  const $ = _c(39);
+  const $ = _c(40);
+  const width = useTeamContentWidth()
   const {
     teammate,
     teamName,
@@ -450,7 +399,7 @@ function TeammateDetailView(t0) {
   } else {
     subtitleParts = $[10];
   }
-  const subtitle = subtitleParts.join(" \xB7 ") || undefined;
+  const subtitle = wrapTeamText(subtitleParts.join(' · '), width) || undefined
   let modeSymbol;
   let t5;
   if ($[11] !== teammate.mode) {
@@ -474,10 +423,11 @@ function TeammateDetailView(t0) {
   } else {
     t6 = $[16];
   }
+  const displayName = wrapTeamText('@' + teammate.name, width - (modeSymbol ? stringWidth(modeSymbol) + 1 : 0))
   let t7;
-  if ($[17] !== teammate.name || $[18] !== themeColor) {
-    t7 = themeColor ? <ThemedText color={themeColor}>{`@${teammate.name}`}</ThemedText> : `@${teammate.name}`;
-    $[17] = teammate.name;
+  if ($[17] !== displayName || $[18] !== themeColor) {
+    t7 = themeColor ? <ThemedText color={themeColor}>{displayName}</ThemedText> : displayName
+    $[17] = displayName
     $[18] = themeColor;
     $[19] = t7;
   } else {
@@ -502,8 +452,16 @@ function TeammateDetailView(t0) {
     t9 = $[24];
   }
   let t10;
-  if ($[25] !== promptExpanded || $[26] !== teammate.prompt) {
-    t10 = teammate.prompt && <Box flexDirection="column"><Text bold={true}>Prompt</Text><Text>{promptExpanded ? teammate.prompt : truncateToWidth(teammate.prompt, 80)}{stringWidth(teammate.prompt) > 80 && !promptExpanded && <Text dimColor={true}> (p to expand)</Text>}</Text></Box>;
+  if ($[25] !== promptExpanded || $[26] !== teammate.prompt || $[39] !== width) {
+    const prompt = teammate.prompt
+    t10 = prompt && <Box flexDirection="column">
+      <Text bold>Prompt</Text>
+      <Text>
+        {wrapTeamText(promptExpanded ? prompt : truncateToWidth(prompt, 80), width)}
+        {!promptExpanded && stringWidth(prompt) > 80 && <Text dimColor> (p to expand)</Text>}
+      </Text>
+    </Box>
+    $[39] = width
     $[25] = promptExpanded;
     $[26] = teammate.prompt;
     $[27] = t10;
@@ -524,7 +482,7 @@ function TeammateDetailView(t0) {
   }
   let t12;
   if ($[34] !== cycleModeShortcut) {
-    t12 = <Box marginLeft={1}><Text dimColor={true}>{figures.arrowLeft} back · Esc close · k kill · s shutdown{getCachedBackend()?.supportsHideShow && " \xB7 h hide/show"}{" \xB7 "}{cycleModeShortcut} cycle mode</Text></Box>;
+    t12 = <Box marginLeft={1}><Text dimColor={true}>{figures.arrowLeft}/Esc back · k kill · s shutdown{getCachedBackend()?.supportsHideShow && " \xB7 h hide/show"}{" \xB7 "}{cycleModeShortcut} cycle mode</Text></Box>;
     $[34] = cycleModeShortcut;
     $[35] = t12;
   } else {
@@ -547,63 +505,66 @@ function _temp2(task_0) {
 function _temp(prev) {
   return !prev;
 }
-async function killTeammate(paneId: string, backendType: PaneBackendType | undefined, teamName: string, teammateId: string, teammateName: string, setAppState: (f: (prev: AppState) => AppState) => void): Promise<void> {
-  // Kill the pane using the backend that created it (handles -s / -L flags correctly).
-  // Wrapped in try/catch so cleanup (removeMemberFromTeam, unassignTeammateTasks,
-  // setAppState) always runs — matches useInboxPoller.ts error isolation.
+async function killTeammate(target: Teammate, store: AppStateStore, idleOnly = false): Promise<void> {
+  const { tmuxPaneId: paneId, backendType, team: { name: teamName }, agentId, name } = target
+  function removable(team: TeamFile | null) {
+    const member = currentMember(team, target, store.getState().teamContext)
+    if (idleOnly && member?.isActive !== false) return
+    return member
+  }
+
   if (backendType) {
     try {
-      // Use ensureBackendsRegistered (not detectAndGetBackend) — this process may
-      // be a teammate that never ran detection, but we only need class imports
-      // here, not subprocess probes that could throw in a different environment.
-      await ensureBackendsRegistered();
-      await getBackendByType(backendType).killPane(paneId, !isInsideTmuxSync());
+      // Registration can yield while the same pane is assigned to another member.
+      await ensureBackendsRegistered()
+      if (!removable(readTeamFile(teamName))) return
+      await getBackendByType(backendType).killPane(paneId, !isInsideTmuxSync())
     } catch (error) {
-      logForDebugging(`[TeamsDialog] Failed to kill pane ${paneId}: ${error}`);
+      // A closed pane still needs roster and task cleanup.
+      logForDebugging(`[TeamsDialog] Failed to kill pane ${paneId}: ${error}`)
     }
   } else {
-    // backendType undefined: old team files predating this field, or in-process.
-    // Old tmux-file case is a migration gap — the pane is orphaned. In-process
-    // teammates have no pane to kill, so this is correct for them.
-    logForDebugging(`[TeamsDialog] Skipping pane kill for ${paneId}: no backendType recorded`);
+    logForDebugging(`[TeamsDialog] Skipping pane kill for ${paneId}: no backendType recorded`)
   }
-  // Remove from team config file
-  await removeMemberFromTeam(teamName, paneId)
 
-  // Unassign tasks and build notification message
-  const {
-    notificationMessage
-  } = await unassignTeammateTasks(teamName, teammateId, teammateName, 'terminated');
-
-  // Update AppState to keep status line in sync and notify the lead
-  setAppState(prev => {
-    if (!prev.teamContext?.teammates) return prev;
-    if (!(teammateId in prev.teamContext.teammates)) return prev;
-    const {
-      [teammateId]: _,
-      ...remainingTeammates
-    } = prev.teamContext.teammates;
-    return {
-      ...prev,
-      teamContext: {
-        ...prev.teamContext,
-        teammates: remainingTeammates
-      },
-      inbox: {
-        messages: [...prev.inbox.messages, {
-          id: randomUUID(),
-          from: 'system',
-          text: jsonStringify({
-            type: 'teammate_terminated',
-            message: notificationMessage
-          }),
-          timestamp: new Date().toISOString(),
-          status: 'pending' as const
-        }]
+  const taskListId = getCanonicalTeamTaskListId(teamName)
+  await withTaskListLifecycleLock(taskListId, async () => {
+    // Compare and remove inside the same file lock. Pane-only removal can
+    // delete a replacement or the first of several legacy members with no pane.
+    let removed = false
+    await mutateTeamFileAsync(teamName, team => {
+      const member = removable(team)
+      if (!member) return
+      team.members.splice(team.members.indexOf(member), 1)
+      if (team.hiddenPaneIds && !team.members.some(m => m.tmuxPaneId === paneId)) {
+        team.hiddenPaneIds = team.hiddenPaneIds.filter(id => id !== paneId)
       }
-    };
-  });
-  logForDebugging(`[TeamsDialog] Removed ${teammateId} from teamContext`);
+      removed = true
+    })
+    if (!removed || !matchesContext(target, store.getState().teamContext)) return
+
+    const team = readTeamFile(teamName)
+    if (!sameTeam(team, target.team) || team.members.some(m => m.agentId === agentId || m.name === name)) return
+    const { notificationMessage } = await unassignTeammateTasks(taskListId, agentId, name, 'terminated')
+    store.setState(prev => {
+      if (!prev.teamContext?.teammates[agentId] || !matchesContext(target, prev.teamContext)) return prev
+      const { [agentId]: _, ...remainingTeammates } = prev.teamContext.teammates
+      return {
+        ...prev,
+        teamContext: { ...prev.teamContext, teammates: remainingTeammates },
+        inbox: {
+          messages: [...prev.inbox.messages, {
+            id: randomUUID(),
+            from: 'system',
+            text: jsonStringify({ type: 'teammate_terminated', message: notificationMessage }),
+            timestamp: new Date().toISOString(),
+            status: 'pending' as const,
+          }],
+        },
+      }
+    })
+    logForDebugging(`[TeamsDialog] Removed ${agentId} from team ${teamName}`)
+  })
 }
 async function viewTeammateOutput(paneId: string, backendType: PaneBackendType | undefined): Promise<void> {
   if (backendType === 'iterm2') {

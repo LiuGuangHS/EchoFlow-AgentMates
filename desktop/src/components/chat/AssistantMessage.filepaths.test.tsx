@@ -14,9 +14,10 @@ vi.mock('../../lib/workspace/openTarget', () => ({
   },
   openWorkspaceTarget: vi.fn(),
 }))
+const serverUrl = vi.hoisted(() => vi.fn(() => 'http://127.0.0.1:4321'))
 vi.mock('../../lib/desktopRuntime', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
-  getServerBaseUrl: () => 'http://127.0.0.1:4321',
+  getServerBaseUrl: serverUrl,
 }))
 
 const ensureTargets = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
@@ -71,12 +72,21 @@ vi.mock('../../lib/clipboard', () => ({ copyTextToClipboard }))
 vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn().mockResolvedValue(undefined) }))
 
 const openPath = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const showItemInFolder = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const hostStatus = vi.hoisted(() => vi.fn())
 vi.mock('../../lib/desktopHost', () => ({
-  getDesktopHost: () => ({ shell: { openPath } }),
+  getDesktopHost: () => ({
+    kind: 'electron',
+    isDesktop: true,
+    capabilities: { shell: true },
+    remoteHosts: hostStatus.getMockImplementation() ? { request: hostStatus } : undefined,
+    shell: { openPath, showItemInFolder },
+  }),
 }))
 
 vi.mock('../../i18n', () => ({
   useTranslation: () => (k: string, v?: Record<string, string>) => (v?.target ? `${k}:${v.target}` : k),
+  t: (key: string, vars?: { name: string }) => vars ? `${key}:${vars.name}` : key,
 }))
 
 vi.mock('../../stores/settingsStore', () => ({
@@ -88,16 +98,21 @@ vi.mock('../../stores/settingsStore', () => ({
 
 import { AssistantMessage } from './AssistantMessage'
 import { ToastContainer } from '@/components/layout/Toast'
+import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { resetDiskListingCacheForTests } from '../../hooks/useDiskConfirmedTargets'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
 import * as phoneWorkspace from '../../lib/phoneWorkspace'
 import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
+import { endConnection } from '../../api/connectionLifetime'
 
 afterEach(() => {
   cleanup()
   useUIStore.setState({ toasts: [] })
   openPath.mockClear()
+  showItemInFolder.mockReset().mockResolvedValue(undefined)
+  hostStatus.mockReset()
+  serverUrl.mockReset()
   openBrowser.mockReset()
   ensureTargets.mockReset().mockResolvedValue(undefined)
   getTargetsForPath.mockReset().mockResolvedValue(openTargets)
@@ -246,6 +261,19 @@ describe('AssistantMessage file references', () => {
   )
 
   describe('pending file menu', () => {
+    it('drops ordinary open targets after a nested scroll and accepts a new lookup', async () => {
+      const finish = delayNextTargets()
+      const { container } = render(<AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />)
+      const trigger = screen.getByRole('link')
+      fireEvent.contextMenu(trigger)
+      fireEvent.scroll(container)
+      await finish()
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.contextMenu(trigger)
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.copyPath' }))
+      expect(copyTextToClipboard).toHaveBeenCalledWith('/work/docs/guide.md')
+    })
+
     it('cancels on Escape before the targets arrive', async () => {
       const finish = delayNextTargets()
       render(<AssistantMessage sessionId="s1" content="[open](docs/guide.md)" />)
@@ -568,7 +596,8 @@ describe('AssistantMessage file references', () => {
     expect(screen.queryByRole('link', { name: 'desktop/src/lib/foo.ts:42' })).toBeNull()
   })
 
-  it('reports an unsupported Markdown file on right-click without offering to open it', async () => {
+  it('reports an unsupported Markdown file outside accessible roots without offering to open it', async () => {
+    statWorkspaceFiles.mockResolvedValueOnce({ files: [{ path: '/work/reports/data.parquet', state: 'unavailable' }] })
     render(<AssistantMessage sessionId="s1" content="[dataset](reports/data.parquet)" />)
     render(<ToastContainer />)
     fireEvent.contextMenu(screen.getByRole('link', { name: 'dataset' }))
@@ -580,6 +609,286 @@ describe('AssistantMessage file references', () => {
     expect(openPath).not.toHaveBeenCalled()
     expect(openBrowser).not.toHaveBeenCalled()
     expect(openPreviewFn).not.toHaveBeenCalled()
+    expect(showItemInFolder).not.toHaveBeenCalled()
+    expect(copyTextToClipboard).not.toHaveBeenCalled()
+  })
+
+  describe('file actions without a preview', () => {
+    const content = '[dataset](reports/data.parquet)'
+    const path = '/work/reports/data.parquet'
+    const link = () => screen.getByRole('link', { name: 'dataset' })
+    const item = (name: string) => screen.findByRole('menuitem', { name })
+
+    afterEach(() => {
+      expect(getTargetsForPath).not.toHaveBeenCalled()
+      expect(getWorkspaceFile).not.toHaveBeenCalled()
+      expect(openTargetFn).not.toHaveBeenCalled()
+      expect(openPath).not.toHaveBeenCalled()
+      expect(openBrowser).not.toHaveBeenCalled()
+      expect(openPreviewFn).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      [content, path],
+      ['[dataset](file:///work/My%20data.parquet#L2)', '/work/My data.parquet'],
+      ['[dataset](C:/work/setup.exe)', 'C:/work/setup.exe'],
+      ['输出目录：`/work/QA%20root`\n[dataset](literal%2520name.parquet:4:2)', '/work/QA%20root/literal%20name.parquet'],
+    ])('copies and reveals only the confirmed path of %s', async (markdown, expected) => {
+      render(<AssistantMessage sessionId="s1" content={markdown} />)
+      fireEvent.click(link())
+      expect(statWorkspaceFiles).not.toHaveBeenCalled()
+      fireEvent.contextMenu(link())
+      const items = await screen.findAllByRole('menuitem')
+      expect(items.map(button => button.textContent)).toEqual(['openWith.copyPath', 'openWith.revealIn.default'])
+      expect(statWorkspaceFiles.mock.calls[0]?.slice(0, 2)).toEqual(['s1', [expected]])
+      expect(showItemInFolder).not.toHaveBeenCalled()
+      expect(copyTextToClipboard).not.toHaveBeenCalled()
+      fireEvent.click(items[0]!)
+      await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(expected))
+      fireEvent.contextMenu(link())
+      fireEvent.click(await item('openWith.revealIn.default'))
+      await waitFor(() => expect(showItemInFolder).toHaveBeenCalledWith(expected))
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    it.each([{ key: 'ContextMenu' }, { key: 'F10', shiftKey: true }, { key: 'Enter' }])('opens from $key and returns focus on Escape', async keys => {
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      link().focus()
+      expect(fireEvent.keyDown(link(), keys)).toBe(false)
+      const copy = await item('openWith.copyPath')
+      await waitFor(() => expect(copy).toHaveFocus())
+      fireEvent.keyDown(copy, { key: 'ArrowDown' })
+      const reveal = await item('openWith.revealIn.default')
+      expect(reveal).toHaveFocus()
+      fireEvent.keyDown(reveal, { key: 'Escape' })
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(link()).toHaveFocus()
+      expect(showItemInFolder).not.toHaveBeenCalled()
+    })
+
+    it('copies a confirmed remote path without exposing a local file manager', async () => {
+      serverUrl.mockReturnValue('https://remote.example')
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const copy = await item('openWith.copyPath')
+      expect(screen.getAllByRole('menuitem')).toHaveLength(1)
+      fireEvent.click(copy)
+      await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+      expect(showItemInFolder).not.toHaveBeenCalled()
+    })
+
+    it('does not probe the local workspace for a desktop switched to a remote host', async () => {
+      hostStatus.mockResolvedValue({ connection: { activeId: 'remote', generation: 2 } })
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      await act(async () => { fireEvent.contextMenu(link()) })
+      expect(hostStatus).toHaveBeenCalledWith({ action: 'status' })
+      expect(statWorkspaceFiles).not.toHaveBeenCalled()
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('drops a confirmed file if the host changes during lookup', async () => {
+      hostStatus.mockResolvedValueOnce({ connection: { activeId: 'local', generation: 1 } })
+        .mockResolvedValue({ connection: { activeId: 'remote', generation: 2 } })
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      await act(async () => { fireEvent.contextMenu(link()) })
+      expect(statWorkspaceFiles).toHaveBeenCalledOnce()
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    it('checks access again before revealing a file that may have been replaced', async () => {
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const reveal = await item('openWith.revealIn.default')
+      statWorkspaceFiles.mockResolvedValueOnce({ files: [{ path, state: 'unavailable' }] })
+      await act(async () => { fireEvent.click(reveal) })
+      expect(showItemInFolder).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toHaveLength(1)
+    })
+
+    it.each([
+      ['s2', content],
+      ['s1', '输出目录：`//server/share`\n' + content],
+      ['s1', '[dataset](reports/%2E%2E/escape.parquet)'],
+      ['s1', '[dataset](reports/%00name.parquet)'],
+      ['s1', '[dataset](//server/share/data.parquet)'],
+      ['s1', '[dataset](file://server/share/data.parquet)'],
+      ['s1', '[dataset](javascript:run.exe)'],
+    ])('does not probe unresolved or unsafe links in %s for %s', async (sessionId, markdown) => {
+      render(<AssistantMessage sessionId={sessionId} content={markdown} />)
+      await act(async () => { fireEvent.contextMenu(screen.getByText('dataset')) })
+      expect(statWorkspaceFiles).not.toHaveBeenCalled()
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('ignores an old menu after switching hosts and back while selecting reveal', async () => {
+      const local = { activeId: 'local', generation: 1 }
+      hostStatus.mockResolvedValue({ connection: local })
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const reveal = await item('openWith.revealIn.default')
+      hostStatus.mockResolvedValue({ connection: { ...local, generation: 3 } })
+      await act(async () => { fireEvent.click(reveal) })
+      expect(showItemInFolder).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    function delayNextStat() {
+      let finish!: () => void
+      statWorkspaceFiles.mockReturnValueOnce(new Promise(resolve => {
+        finish = () => resolve({ files: [{ path, state: 'file' }] })
+      }))
+      return finish
+    }
+
+    it.each(['session', 'connection', 'Escape', 'scroll', 'resize', 'hidden panel'])('cancels a pending stat on %s', async change => {
+      const finish = delayNextStat()
+      const view = render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      await waitFor(() => expect(statWorkspaceFiles).toHaveBeenCalledOnce())
+      if (change === 'session') view.rerender(<AssistantMessage sessionId="s2" content={content} />)
+      if (change === 'connection') endConnection()
+      if (change === 'Escape') fireEvent.keyDown(link(), { key: 'Escape' })
+      if (change === 'scroll') fireEvent.scroll(view.container)
+      if (change === 'resize') fireEvent.resize(window)
+      if (change === 'hidden panel') await act(async () => { view.container.classList.add('hidden') })
+      expect(statWorkspaceFiles.mock.calls[0]?.[2].aborted).toBe(true)
+      view.container.classList.remove('hidden')
+      await act(async () => { finish() })
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    it('dismisses the portal while its panel is retained and requires a fresh menu on return', async () => {
+      const { container } = render(<AssistantMessage sessionId="s1" content={content} />)
+      const trigger = link()
+      fireEvent.contextMenu(trigger)
+      await item('openWith.copyPath')
+      await act(async () => { container.setAttribute('aria-hidden', 'true') })
+      expect(screen.queryByRole('menu')).toBeNull()
+      await act(async () => { fireEvent.contextMenu(trigger) })
+      expect(statWorkspaceFiles).toHaveBeenCalledOnce()
+      container.removeAttribute('aria-hidden')
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.contextMenu(trigger)
+      fireEvent.click(await item('openWith.copyPath'))
+      await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+    })
+
+    it('dismisses the portal when the rendered link is removed', async () => {
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      await item('openWith.copyPath')
+      await act(async () => { link().remove() })
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('rechecks the panel on selection before the visibility observer runs', async () => {
+      hostStatus.mockResolvedValue({ connection: { activeId: 'local', generation: 1 } })
+      const { container } = render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const copy = await item('openWith.copyPath')
+      hostStatus.mockClear()
+      container.setAttribute('inert', '')
+      fireEvent.click(copy)
+      await act(async () => { container.removeAttribute('inert') })
+      expect(hostStatus).not.toHaveBeenCalled()
+      expect(copyTextToClipboard).not.toHaveBeenCalled()
+    })
+
+    it.each(['hide and return', 'unmount'])('cancels the reveal recheck on %s', async change => {
+      const view = render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      const reveal = await item('openWith.revealIn.default')
+      const finish = delayNextStat()
+      await act(async () => { fireEvent.click(reveal) })
+      const signal = statWorkspaceFiles.mock.calls[1]?.[2]
+      expect(signal.aborted).toBe(false)
+      if (change === 'unmount') view.unmount()
+      else await act(async () => {
+        view.container.hidden = true
+        view.container.hidden = false
+      })
+      expect(signal.aborted).toBe(true)
+      await act(async () => { finish() })
+      expect(showItemInFolder).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
+
+    it.each(['switch', 'close'])('invalidates a pending side-chat copy on host tab %s even after return', async change => {
+      const { activeTabId, tabs } = useTabStore.getState()
+      const status = { connection: { activeId: 'local', generation: 1 } }
+      hostStatus.mockResolvedValue(status)
+      const parent = { sessionId: 'parent', title: 'Parent', type: 'session', status: 'idle' } as const
+      useTabStore.setState({ activeTabId: parent.sessionId, tabs: [parent] })
+      try {
+        render(<section data-side-chat-id="s1"><AssistantMessage sessionId="s1" content={content} /></section>)
+        fireEvent.contextMenu(link())
+        const copy = await item('openWith.copyPath')
+        let finish!: () => void
+        hostStatus.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(status) }))
+        fireEvent.click(copy)
+        act(() => {
+          if (change === 'close') useTabStore.setState({ tabs: [] })
+          else useTabStore.setState({ activeTabId: null })
+          useTabStore.setState({ activeTabId: parent.sessionId, tabs: [parent] })
+        })
+        await act(async () => { finish() })
+        expect(copyTextToClipboard).not.toHaveBeenCalled()
+        fireEvent.contextMenu(link())
+        fireEvent.click(await item('openWith.copyPath'))
+        await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+      } finally {
+        useTabStore.setState({ activeTabId, tabs })
+      }
+    })
+
+    it('dismisses an open menu on session change', async () => {
+      const view = render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      await item('openWith.copyPath')
+      view.rerender(<AssistantMessage sessionId="s2" content={content} />)
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it('dismisses an open menu on disconnect and accepts a new lookup', async () => {
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      await item('openWith.copyPath')
+      act(() => { endConnection() })
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.contextMenu(link())
+      fireEvent.click(await item('openWith.copyPath'))
+      await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+    })
+
+    it('checks again on retry after a failed lookup or missing file', async () => {
+      statWorkspaceFiles.mockRejectedValueOnce(new Error('offline')).mockImplementationOnce(nothingOnDisk)
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      for (const count of [1, 2]) {
+        fireEvent.contextMenu(link())
+        await waitFor(() => expect(useUIStore.getState().toasts).toHaveLength(count))
+        expect(screen.queryByRole('menu')).toBeNull()
+      }
+      fireEvent.contextMenu(link())
+      fireEvent.click(await item('openWith.copyPath'))
+      await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith(path))
+    })
+
+    it('reports clipboard and file manager failures and allows another attempt', async () => {
+      copyTextToClipboard.mockResolvedValueOnce(false)
+      showItemInFolder.mockRejectedValueOnce(new Error('removed'))
+      render(<AssistantMessage sessionId="s1" content={content} />)
+      fireEvent.contextMenu(link())
+      fireEvent.click(await item('openWith.copyPath'))
+      await waitFor(() => expect(useUIStore.getState().toasts[0]?.message).toBe('common.copyFailed'))
+      fireEvent.contextMenu(link())
+      fireEvent.click(await item('openWith.revealIn.default'))
+      await waitFor(() => expect(useUIStore.getState().toasts[1]?.message).toContain('data.parquet'))
+      fireEvent.contextMenu(link())
+      fireEvent.click(await item('openWith.revealIn.default'))
+      await waitFor(() => expect(showItemInFolder).toHaveBeenCalledTimes(2))
+    })
   })
 
   it('offers the open-with menu on right-click, including the copy entries', async () => {

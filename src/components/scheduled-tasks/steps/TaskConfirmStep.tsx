@@ -3,13 +3,13 @@ import { Box, Text } from '../../../ink.js'
 import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import { cronToHuman } from '../../../utils/cron.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
-import { useWizard } from '../../wizard/useWizard.js'
-import type { ScheduledTaskWizardData } from '../types.js'
+import type { ScheduledTaskStepProps } from '../types.js'
 
-export function TaskConfirmStep(): ReactNode {
-  const { goNext, goBack, wizardData } =
-    useWizard<ScheduledTaskWizardData>()
-
+export function TaskConfirmStep({
+  goNext,
+  goBack,
+  wizardData,
+}: ScheduledTaskStepProps): ReactNode {
   useKeybinding('confirm:no', goBack, { context: 'Settings' })
   useKeybinding('settings:close', goNext, { context: 'Settings' })
 

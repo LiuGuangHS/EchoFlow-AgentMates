@@ -8,7 +8,8 @@ import { handleStopHooks } from '../../query/stopHooks.js'
 import * as api from '../../services/api/claude.js'
 import type { AppState } from '../../state/AppState.js'
 import type { ToolUseContext } from '../../Tool.js'
-import { executeStopHooks } from '../hooks.js'
+import { toArray } from '../generators.js'
+import { executePreToolHooks, executeStopHooks } from '../hooks.js'
 import * as queue from '../messageQueueManager.js'
 import * as shell from '../ShellCommand.js'
 import { addFunctionHook, addSessionHook } from './sessionHooks.js'
@@ -69,6 +70,28 @@ async function collect(timeout?: number) {
   }
   return results
 }
+
+test('PreToolUse reports a shared input serialization failure for each matching command', async () => {
+  const commands = ['echo first', 'echo second']
+  for (const command of commands) {
+    addSessionHook(context.setAppState, thread, 'PreToolUse', 'Read', { type: 'command', command })
+  }
+  const toJSON = mock(() => { throw new Error('unserializable fixture') })
+  const results = await toArray(executePreToolHooks('Read', 'tool-1', { toJSON }, context))
+  expect(toJSON).toHaveBeenCalledTimes(1)
+  const errors = results.flatMap(({ message }) =>
+    message?.type === 'attachment' ? [message.attachment] : [],
+  )
+  expect(errors).toHaveLength(2)
+  for (const command of commands) {
+    expect(errors).toContainEqual(expect.objectContaining({
+      type: 'hook_error_during_execution',
+      content: 'Failed to prepare hook input: unserializable fixture',
+      command,
+    }))
+  }
+  expect(results.some(result => result.blockingError || result.preventContinuation)).toBe(false)
+})
 
 test('an already stopped turn never starts a Goal evaluator', async () => {
   const { query, output } = deferredEvaluator()

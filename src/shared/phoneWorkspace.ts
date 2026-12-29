@@ -2,6 +2,33 @@
 export const phonePages = ['hosts', 'settings', 'dashboard', 'phone'] as const
 export type PhonePage = typeof phonePages[number]
 export type PhoneSettingsTab = 'providers' | 'general'
+export type PhoneWorkspaceTarget =
+  | { type: 'session'; sessionId: string; title?: string }
+  | { type: 'scheduled' }
+  | { type: 'new'; workDir?: string }
+export type PhoneDraft = { composer: string; attachments?: string }
+export type PhoneImage = { name: string; data: string }
+export type PhoneImageSource = 'camera' | 'photos'
+export type PhonePreferences = Record<string, string>
+
+// The WebView has a single origin. Mirror only desktop UI preferences and keep
+// project/session references bound to the selected device. Credentials stay in Expo.
+const appearanceKeys = new Set([
+  'agentmates.persistence.schemaVersion', 'agentmates-locale', 'agentmates-theme-preferences',
+  'agentmates-theme', 'agentmates-light-theme', 'agentmates-dark-theme', 'agentmates-follow-system-theme',
+  'agentmates-chat-appearance', 'agentmates-tab-behavior', 'agentmates-voice-input-device',
+  'echoflow-activity-display', 'echoflow-completion-sound', 'echoflow-sidebar-position', 'echoflow-file-link-action',
+])
+const deviceKeys = new Set([
+  'agentmates-open-tabs', 'agentmates-active-settings-tab', 'agentmates-session-runtime', 'agentmates.workspace',
+  'agentmates-sidebar-project-order', 'agentmates-sidebar-pinned-projects', 'agentmates-sidebar-hidden-projects',
+  'agentmates-sidebar-collapsed-projects', 'agentmates-sidebar-project-organization', 'agentmates-sidebar-project-sort',
+])
+
+export function phonePreferenceScope(key: string) {
+  if (appearanceKeys.has(key)) return 'appearance'
+  if (deviceKeys.has(key)) return 'device'
+}
 export const PHONE_MESSAGE_LIMIT_BYTES = { lan: 8 * 1024 * 1024, remote: 1024 * 1024 } as const
 // Only the string port needs base64. Expo sends the original WAV to the paired computer.
 export const PHONE_VOICE_MAX_BYTES = 4 * 1024 * 1024
@@ -9,9 +36,14 @@ export type PhoneVoiceUpload = { providerId: string; language: string; wavBase64
 export type PhoneMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 export type WorkspaceRequest =
   | { type: 'hello' | 'ready' | 'failed' }
-  | { type: 'draft'; composer: string | null; attachments?: string }
+  | { type: 'draft'; origin?: string; composer: string | null; attachments?: string }
+  | { type: 'sessionDraft'; sessionId: string; composer: string | null; attachments?: string; fromProject?: string }
+  | { type: 'preference'; key: string; value: string | null }
   | { type: 'files'; sessionId: string }
   | { type: 'file'; sessionId: string; path: string }
+  | { type: 'pickImages'; id: number; source: PhoneImageSource }
+  // The existing socket id identifies the session. Expo owns the viewer and all controls.
+  | { type: 'browser'; id: number; target?: { runId: string; tabId: string } }
   | { type: 'navigate'; page: PhonePage }
   | { type: 'external'; url: string }
   | { type: 'backEnabled'; enabled: boolean }
@@ -21,9 +53,15 @@ export type WorkspaceRequest =
   | { type: 'send'; id: number; data: string }
 
 export type WorkspaceEvent =
-  | { type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; voice?: boolean; composer?: string; attachments?: string }
+  | {
+    type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; voice?: boolean; browserViewer?: boolean; photoPicker?: boolean
+    composer?: string; attachments?: string; drafts?: Record<string, PhoneDraft>; activeDraft?: string
+    sessionDrafts?: Record<string, PhoneDraft>; preferences?: PhonePreferences
+  }
   | { type: 'back' }
   | { type: 'settings'; tab: PhoneSettingsTab }
+  | { type: 'target'; target: PhoneWorkspaceTarget }
+  | { type: 'workspaceImported'; sessionId: string; path: string }
   | { type: 'response'; id: number; status: number; body?: unknown }
   | { type: 'open' | 'closed'; id: number }
   | { type: 'message'; id: number; data: string }
@@ -50,6 +88,7 @@ const mobileReads = new Set([
   '/api/effort', '/api/permissions/mode', '/api/sessions', '/api/sessions/mobile-status',
   '/api/sessions/prompt-history', '/api/sessions/recent-projects', '/api/skills/commands', '/api/skills/mentions',
   '/api/agents', '/api/workflows', '/api/scheduled-tasks', '/api/scheduled-tasks/runs',
+  '/api/activity-stats', '/api/activity-stats/7d', '/api/activity-stats/30d', '/api/activity-stats/rolling',
 ])
 const mobilePuts = new Set([
   '/api/models/current', '/api/effort', '/api/permissions/mode', '/api/settings/user', '/api/providers/reorder',
@@ -65,7 +104,11 @@ function isTeamPathSegment(value: string): boolean {
 }
 
 /** Business API shared by the phone sidecar and the bundled renderer. */
-export function isPhoneWorkspaceRoute(method: string, path: string): boolean {
+export function isPhoneWorkspaceRoute(method: string, path: string, local = true): boolean {
+  if (local && path.startsWith('/api/memory/')) {
+    if (method === 'PUT') return path === '/api/memory/file'
+    return method === 'GET' && ['/api/memory/projects', '/api/memory/files', '/api/memory/file'].includes(path)
+  }
   const session = /^\/api\/sessions\/([^/]+)(?:\/(.+))?$/.exec(path)
   if (session && idPattern.test(session[1]!)) {
     const part = session[2]
@@ -77,7 +120,7 @@ export function isPhoneWorkspaceRoute(method: string, path: string): boolean {
       /^background-tasks\/[\w-]{1,128}\/output$/.test(part) ||
       /^subagents\/by-(?:tool|agent)\/[\w-]{1,256}$/.test(part)
   }
-  const plan = /^\/api\/teams\/([^/]+)\/plan(?:\/(approve|return|cancel|retry|end|pause|resume))?$/.exec(path)
+  const plan = /^\/api\/teams\/([^/]+)\/plan(?:\/(approve|return|cancel|retry|end|pause|resume|recover))?$/.exec(path)
   if (plan) return method === (plan[2] ? 'POST' : 'PATCH') && isTeamPathSegment(plan[1]!)
   if (method === 'POST') {
     return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/prompt-history' ||
@@ -93,7 +136,7 @@ export function isPhoneWorkspaceRoute(method: string, path: string): boolean {
     if (provider) return idPattern.test(provider[1]!)
   }
   if (method !== 'GET') return false
-  if (/^\/api\/scheduled-tasks\/(?:[a-f0-9]{8}\/runs|runs\/[a-f0-9]{24})$/.test(path)) return true
+  if (/^\/api\/scheduled-tasks\/(?:[a-f0-9]{8}\/runs|runs\/(?:[a-f0-9]{12}){1,2})$/.test(path)) return true
   const team = /^\/api\/teams\/session\/([^/]+)\/(?:plan|workbench)$/.exec(path)
   if (team) return idPattern.test(team[1]!)
   const member = /^\/api\/teams\/([^/]+)\/members\/([^/]+)\/transcript$/.exec(path)

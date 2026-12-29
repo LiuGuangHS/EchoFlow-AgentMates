@@ -7,6 +7,7 @@ import * as path from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { fileURLToPath } from 'url'
 import { isInBundledMode } from './bundledMode.js'
+import { isMobileSidecar, resolveBundledCliPathFromExecPath } from './desktopBundledCli.js'
 import { logForDebugging } from './debug.js'
 import { isEnvDefinedFalsy } from './envUtils.js'
 import { execFileNoThrow } from './execFileNoThrow.js'
@@ -182,9 +183,13 @@ const getRipgrepConfig = memoize((): RipgrepConfig => {
     return packagedConfig
   }
 
-  // In bundled (native) mode, ripgrep is statically compiled into bun-internal
-  // and dispatches based on argv[0]. We spawn ourselves with argv0='rg'.
-  if (isInBundledMode()) {
+  // Only bun-internal dispatches rg by argv[0]. Our standalone sidecars
+  // embed WASM assets but cannot serve as a search executable.
+  if (
+    isInBundledMode() &&
+    !isMobileSidecar() &&
+    resolveBundledCliPathFromExecPath() !== process.execPath
+  ) {
     return {
       mode: 'embedded',
       command: process.execPath,
@@ -248,12 +253,15 @@ export class RipgrepTimeoutError extends Error {
   }
 }
 
+// Embedded ripgrep uses spawn, whose errors need not carry execFile's cmd.
+type RipgrepError = Error & Pick<ExecFileException, 'code' | 'signal'>
+
 function ripGrepRaw(
   args: string[],
   target: string,
   abortSignal: AbortSignal,
   callback: (
-    error: ExecFileException | null,
+    error: RipgrepError | null,
     stdout: string,
     stderr: string,
   ) => void,
@@ -341,7 +349,7 @@ function ripGrepRaw(
         // 0 = matches found, 1 = no matches (both are success)
         callback(null, stdout, stderr)
       } else {
-        const error: ExecFileException = new Error(
+        const error: RipgrepError = new Error(
           `ripgrep exited with code ${code}`,
         )
         error.code = code ?? undefined
@@ -355,8 +363,7 @@ function ripGrepRaw(
       settled = true
       clearTimeout(timeoutId)
       clearTimeout(killTimeoutId)
-      const error: ExecFileException = err
-      callback(error, stdout, stderr)
+      callback(err, stdout, stderr)
     })
 
     return child
@@ -515,7 +522,7 @@ export async function ripGrep(
 
   return new Promise((resolve, reject) => {
     const handleResult = (
-      error: ExecFileException | null,
+      error: RipgrepError | null,
       stdout: string,
       stderr: string,
       isRetry: boolean,
@@ -541,7 +548,10 @@ export async function ripGrep(
       // Critical errors that indicate ripgrep is broken, not "no matches"
       // These should be surfaced to the user rather than silently returning empty results
       const CRITICAL_ERROR_CODES = ['ENOENT', 'EACCES', 'EPERM']
-      if (CRITICAL_ERROR_CODES.includes(error.code as string)) {
+      if (
+        typeof error.code === 'string' &&
+        CRITICAL_ERROR_CODES.includes(error.code)
+      ) {
         reject(error)
         return
       }
@@ -692,7 +702,7 @@ let ripgrepStatus: {
  * Returns current configuration immediately, with working status if available
  */
 export function getRipgrepStatus(): {
-  mode: 'system' | 'builtin' | 'embedded' | 'unavailable'
+  mode: RipgrepConfig['mode']
   path: string
   working: boolean | null // null if not yet tested
 } {

@@ -49,6 +49,28 @@ describe('usePdfDocument', () => {
     expect(doc.pageSize).toHaveBeenCalledTimes(3)
   })
 
+  it('measures a long document in bounded batches and preserves every page’s position', async () => {
+    const { engine, opens } = createControllablePdfEngine()
+    const sizes = Array.from({ length: 1024 }, (_, index) => ({ width: 500 + index, height: 700 }))
+    const doc = createFakePdfDocument({ sizes })
+    let active = 0
+    let peak = 0
+    vi.mocked(doc.pageSize).mockImplementation(async (page) => {
+      active++
+      peak = Math.max(peak, active)
+      await Promise.resolve()
+      active--
+      return sizes[page - 1]!
+    })
+    const { result } = mount(engine)
+    await waitFor(() => expect(opens).toHaveLength(1))
+    await act(async () => opens[0]!.resolve(doc))
+
+    expect(peak).toBeLessThanOrEqual(8)
+    expect(doc.pageSize).toHaveBeenCalledTimes(1024)
+    expect(result.current.current?.sizes).toEqual(sizes)
+  })
+
   it('gives the engine a copy of the bytes: pdf.js detaches what it is given, and the blob is opened again later', async () => {
     const opened: Uint8Array[] = []
     const engine: PdfEngine = {
@@ -94,7 +116,7 @@ describe('usePdfDocument', () => {
 
     it('closes a document whose pages cannot be measured instead of leaking it', async () => {
       const { engine, opens } = createControllablePdfEngine()
-      const doc = createFakePdfDocument({ pages: 2 })
+      const doc = createFakePdfDocument({ pages: 1024 })
       vi.mocked(doc.pageSize).mockRejectedValue(new Error('Invalid page request'))
       const { result } = mount(engine)
       await waitFor(() => expect(opens).toHaveLength(1))
@@ -102,6 +124,7 @@ describe('usePdfDocument', () => {
       await act(async () => opens[0]!.resolve(doc))
 
       await waitFor(() => expect(result.current.error?.kind).toBe('invalid'))
+      expect(vi.mocked(doc.pageSize).mock.calls.length).toBeLessThanOrEqual(8)
       expect(doc.destroy).toHaveBeenCalledTimes(1)
       expect(result.current.current).toBeNull()
     })
@@ -229,6 +252,8 @@ describe('usePdfDocument', () => {
       await act(async () => opens[1]!.resolve(measuring))
       await waitFor(() => expect(finishMeasuring).toHaveLength(2))
       rerender({ blob: bytes(3) }) // overtaken mid-measure
+      expect(measuring.destroy).toHaveBeenCalledTimes(1)
+      expect(first.destroy).not.toHaveBeenCalled()
       await waitFor(() => expect(opens).toHaveLength(3))
       await act(async () => finishMeasuring.forEach((finish) => finish()))
 
@@ -250,6 +275,45 @@ describe('usePdfDocument', () => {
   })
 
   describe('when the viewer goes away', () => {
+    it('discards a late byte read before opening anything', async () => {
+      const { engine } = createControllablePdfEngine()
+      const blob = bytes(1)
+      let finish!: (data: ArrayBuffer) => void
+      const reading = new Promise<ArrayBuffer>((resolve) => { finish = resolve })
+      vi.spyOn(blob, 'arrayBuffer').mockReturnValue(reading)
+      const { unmount } = mount(engine, blob)
+      expect(blob.arrayBuffer).toHaveBeenCalledOnce()
+
+      unmount()
+      await act(async () => finish(new ArrayBuffer(1)))
+
+      expect(engine.open).not.toHaveBeenCalled()
+    })
+
+    it('releases a long document even if just one early page is stuck, and stops dispatching', async () => {
+      const { engine, opens } = createControllablePdfEngine()
+      const doc = createFakePdfDocument({ pages: 1024 })
+      let finish!: () => void
+      const stuck = new Promise<void>((resolve) => { finish = resolve })
+      vi.mocked(doc.pageSize).mockImplementation(async (page) => {
+        if (page === 2) await stuck
+        return LETTER
+      })
+      const { unmount } = mount(engine)
+      await waitFor(() => expect(opens).toHaveLength(1))
+      await act(async () => opens[0]!.resolve(doc))
+      const sent = vi.mocked(doc.pageSize).mock.calls.length
+      expect(doc.pageSize).toHaveBeenCalledWith(2)
+      unmount()
+      const closed = vi.mocked(doc.destroy).mock.calls.length
+      await act(async () => finish())
+
+      expect(sent).toBeLessThanOrEqual(8)
+      expect(closed).toBe(1)
+      expect(doc.pageSize).toHaveBeenCalledTimes(sent)
+      expect(doc.destroy).toHaveBeenCalledTimes(1)
+    })
+
     it('closes the document on screen', async () => {
       const { engine, opens } = createControllablePdfEngine()
       const doc: FakePdfDocument = createFakePdfDocument({ pages: 2 })
@@ -261,6 +325,23 @@ describe('usePdfDocument', () => {
       unmount()
 
       expect(doc.destroy).toHaveBeenCalledTimes(1)
+    })
+
+    it('closes a measured document even when the viewer exits before React commits it', async () => {
+      const { engine, opens } = createControllablePdfEngine()
+      const doc = createFakePdfDocument({ pages: 1 })
+      const { result, unmount } = mount(engine)
+      await waitFor(() => expect(opens).toHaveLength(1))
+
+      await act(async () => {
+        opens[0]!.resolve(doc)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(doc.pageSize).toHaveBeenCalledOnce()
+        expect(result.current.current).toBeNull()
+        unmount()
+      })
+
+      expect(doc.destroy).toHaveBeenCalledOnce()
     })
 
     it('closes a document that finishes opening after it left', async () => {

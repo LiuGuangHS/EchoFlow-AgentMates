@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type {
   SDKAssistantMessage,
-  SDKCompactBoundaryMessage,
   SDKMessage,
   SDKUserMessage,
 } from 'src/entrypoints/agentSdkTypes.js'
@@ -9,6 +8,31 @@ import { EMPTY_USAGE } from '../entrypoints/sdk/sdkUtilityTypes.js'
 import { PrintPartialOutputTracker } from './partialOutput.js'
 
 describe('PrintPartialOutputTracker', () => {
+  test('recovers partial text from older assistant frames and skips malformed extensions', () => {
+    const tracker = new PrintPartialOutputTracker()
+    const frame = assistant('response-a', '')
+    tracker.observe({
+      ...frame,
+      message: {
+        id: 'response-a',
+        content: [
+          { type: 'text', text: 'first' },
+          null,
+          { type: 'text', text: 52 },
+          { type: 'provider_extension' },
+          { type: 'text', text: ' second' },
+        ],
+      },
+    })
+    tracker.observe({ ...frame, message: { content: [] } })
+    tracker.observe({ ...frame, message: { id: 'invalid', content: null } })
+    tracker.observe(assistant('synthetic-error', 'API Error: failed', 'unknown'))
+
+    expect(tracker.formatResult('API Error: failed', true)).toBe(
+      'first second\nAPI Error: failed',
+    )
+  })
+
   test('combines completed text blocks from the failed response', () => {
     const tracker = new PrintPartialOutputTracker()
 
@@ -146,5 +170,5 @@ function compactBoundary(): SDKMessage {
       trigger: 'auto',
       pre_tokens: 1,
     },
-  } as SDKCompactBoundaryMessage
+  }
 }

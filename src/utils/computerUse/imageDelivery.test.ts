@@ -1,19 +1,40 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { createContext, runInContext } from 'node:vm'
 import sharp from 'sharp'
-import type { ToolUseContext } from '../../Tool.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import type { Tool } from '../../Tool.js'
 import * as imageProcessor from '../../tools/FileReadTool/imageProcessor.js'
 import { MCPTool } from '../../tools/MCPTool/MCPTool.js'
 import { frameAppStateEnvelope } from '../../vendor/computer-use-mcp/toolCalls.js'
 import { anthropicToOpenaiChat } from '../../server/proxy/transform/anthropicToOpenaiChat.js'
 import { anthropicToOpenaiResponses } from '../../server/proxy/transform/anthropicToOpenaiResponses.js'
-import type { AnthropicContentBlock, AnthropicRequest } from '../../server/proxy/transform/types.js'
+import type { AnthropicRequest } from '../../server/proxy/transform/types.js'
 import { dispatchComputerUseCall } from './wrapper.js'
 import { REPL_BOOTSTRAP_SOURCE } from '../../vendor/computer-use-mcp/replApi.js'
 
 // Opaque fixture bytes: an unreadable header must not prevent image delivery
 // or cause the transport to resize or relabel the screenshot.
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0x4a, 0x46, 0xff, 0xd9]).toString('base64')
+
+function makeContext() {
+  return createToolUseContext(getDefaultAppState())
+}
+
+function mapToolResult(
+  data: Awaited<ReturnType<typeof dispatchComputerUseCall>>['data'],
+  toolUseId: string,
+) {
+  // The CLI calls the registered Tool mapper with the Computer Use override's
+  // output. Only its text and image blocks belong in these protocol fixtures.
+  const tool: Pick<Tool, 'mapToolResultToToolResultBlockParam'> = MCPTool
+  const result = tool.mapToolResultToToolResultBlockParam(data, toolUseId)
+  const { content } = result
+  if (!Array.isArray(content) || !content.every(block => block.type === 'text' || block.type === 'image')) {
+    throw new Error('Expected Computer Use text and image blocks')
+  }
+  return { ...result, content }
+}
 
 let restoreProcessor: (() => void) | undefined
 beforeEach(() => {
@@ -32,16 +53,16 @@ test('a JPEG native screenshot keeps its bytes and MIME through the real CLI too
   })
   const result = await dispatchComputerUseCall(async () => nativeResult, 'js', {
     code: 'await app.getAXStateAndScreenshot()',
-  }, { abortController: new AbortController() } as ToolUseContext)
-  const toolResult = MCPTool.mapToolResultToToolResultBlockParam(result.data as never, 'cu-shot')
-  const image = (toolResult.content as AnthropicContentBlock[]).find(block => block.type === 'image')
+  }, makeContext())
+  const toolResult = mapToolResult(result.data, 'cu-shot')
+  const image = toolResult.content.find(block => block.type === 'image')
   expect(image).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: jpeg } })
 
   const request: AnthropicRequest = {
     model: 'fixture', max_tokens: 100,
     messages: [
       { role: 'assistant', content: [{ type: 'tool_use', id: 'cu-shot', name: 'computer_use', input: {} }] },
-      { role: 'user', content: [toolResult as AnthropicContentBlock] },
+      { role: 'user', content: [toolResult] },
     ],
   }
   for (const converted of [anthropicToOpenaiChat(request), anthropicToOpenaiResponses(request)]) {
@@ -56,9 +77,7 @@ test('older native helpers without screenshot MIME retain their PNG transport co
     pid: 42, elementCount: 0, truncated: false, durationMs: 1, axText: 'App=Fixture',
     screenshot: { base64: 'iVBORw==', width: 1, height: 1 },
   })
-  const result = await dispatchComputerUseCall(async () => nativeResult, 'js', {}, {
-    abortController: new AbortController(),
-  } as ToolUseContext)
+  const result = await dispatchComputerUseCall(async () => nativeResult, 'js', {}, makeContext())
   expect(result.data).toContainEqual({
     type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw==' },
   })
@@ -89,9 +108,7 @@ test('every visible native observation carries the actual image pixel grid throu
     await runInContext('cua.getApp("Fixture").then(value => { globalThis.app = value })', realm)
     emitted.length = 0
     await runInContext(`(async () => { ${code} })()`, realm)
-    const result = await dispatchComputerUseCall(async () => ({ content: emitted }), 'js', { code }, {
-      abortController: new AbortController(),
-    } as ToolUseContext)
+    const result = await dispatchComputerUseCall(async () => ({ content: emitted }), 'js', { code }, makeContext())
     const imageIndex = result.data.findIndex(block => block.type === 'image')
     const caption = result.data[imageIndex - 1]
     expect(caption?.type).toBe('text')
@@ -101,12 +118,12 @@ test('every visible native observation carries the actual image pixel grid throu
     expect(result.data[imageIndex]).toEqual({
       type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data },
     })
-    const toolResult = MCPTool.mapToolResultToToolResultBlockParam(result.data as never, 'cu-shot')
+    const toolResult = mapToolResult(result.data, 'cu-shot')
     const request: AnthropicRequest = {
       model: 'fixture', max_tokens: 100,
       messages: [
         { role: 'assistant', content: [{ type: 'tool_use', id: 'cu-shot', name: 'computer_use', input: {} }] },
-        { role: 'user', content: [toolResult as AnthropicContentBlock] },
+        { role: 'user', content: [toolResult] },
       ],
     }
     for (const converted of [anthropicToOpenaiChat(request), anthropicToOpenaiResponses(request)]) {
@@ -117,9 +134,7 @@ test('every visible native observation carries the actual image pixel grid throu
 
     emitted.length = 0
     await runInContext('app.getScreenshot({emit:false})', realm)
-    const silent = await dispatchComputerUseCall(async () => ({ content: emitted }), 'js', {}, {
-      abortController: new AbortController(),
-    } as ToolUseContext)
+    const silent = await dispatchComputerUseCall(async () => ({ content: emitted }), 'js', {}, makeContext())
     expect(silent.data).toEqual([])
   }
 })
@@ -131,7 +146,7 @@ test('multiple images have independent numbered dimensions without changing thei
     { type: 'image', data: first, mimeType: 'image/jpeg' },
     { type: 'text', text: 'A second observation follows.\n' },
     { type: 'image', data: second, mimeType: 'image/png' },
-  ] }), 'js', {}, { abortController: new AbortController() } as ToolUseContext)
+  ] }), 'js', {}, makeContext())
   expect(result.data).toHaveLength(5)
   const captions = result.data.filter(block => block.type === 'text').map(block => block.text)
   expect(captions[0]).toContain('Image 1: 1084×752 pixels')
@@ -139,12 +154,12 @@ test('multiple images have independent numbered dimensions without changing thei
   expect(captions[2]).toContain('bottom-right (79,119)')
   expect(result.data[1]).toMatchObject({ source: { data: first } })
   expect(result.data[4]).toMatchObject({ source: { data: second, media_type: 'image/png' } })
-  const toolResult = MCPTool.mapToolResultToToolResultBlockParam(result.data as never, 'cu-multi')
+  const toolResult = mapToolResult(result.data, 'cu-multi')
   const request: AnthropicRequest = {
     model: 'fixture', max_tokens: 100,
     messages: [
       { role: 'assistant', content: [{ type: 'tool_use', id: 'cu-multi', name: 'computer_use', input: {} }] },
-      { role: 'user', content: [toolResult as AnthropicContentBlock] },
+      { role: 'user', content: [toolResult] },
     ],
   }
   for (const converted of [anthropicToOpenaiChat(request), anthropicToOpenaiResponses(request)]) {
@@ -163,7 +178,7 @@ test('Windows screenshot hints describe image pixels without changing action uni
       expect(name).toBe(toolName)
       expect(input).toBe(args)
       return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] }
-    }, toolName, args, { abortController: new AbortController() } as ToolUseContext)
+    }, toolName, args, makeContext())
     const caption = result.data[0]
     const text = caption?.type === 'text' ? caption.text : ''
     expect(text).toContain('Image 1: 200×100 pixels')
@@ -178,7 +193,7 @@ test('unreadable image dimensions preserve the receipt and do not invent a pixel
   const result = await dispatchComputerUseCall(async () => ({ content: [
     { type: 'text', text: 'Action completed.' },
     { type: 'image', data: jpeg, mimeType: 'image/jpeg' },
-  ] }), 'js', {}, { abortController: new AbortController() } as ToolUseContext)
+  ] }), 'js', {}, makeContext())
   expect(result.data).toEqual([
     { type: 'text', text: 'Action completed.' },
     { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: jpeg } },

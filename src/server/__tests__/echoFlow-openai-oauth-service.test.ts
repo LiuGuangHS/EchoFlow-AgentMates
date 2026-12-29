@@ -3,6 +3,7 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import * as os from 'os'
@@ -270,10 +271,10 @@ describe('EchoFlowOpenAIOAuthService — session management', () => {
     const session = await service.startSession({ serverPort: 54321 })
     const started = Promise.withResolvers<void>()
     const finish = Promise.withResolvers<Response>()
-    globalThis.fetch = (async () => {
+    globalThis.fetch = offlineFetch(async () => {
       started.resolve()
       return finish.promise
-    }) as typeof fetch
+    })
     const exchange = service.completeSession('fixture-code', session.state).catch(error => error)
 
     try {
@@ -427,9 +428,9 @@ describe('EchoFlowOpenAIOAuthService — session management', () => {
     const originalFetch = globalThis.fetch
     const session = await service.startSession({ serverPort: 54321 })
 
-    globalThis.fetch = (async () => {
+    globalThis.fetch = offlineFetch(async () => {
       return new Response('bad request', { status: 400 })
-    }) as typeof fetch
+    })
 
     try {
       const res = await getLocalCallback(

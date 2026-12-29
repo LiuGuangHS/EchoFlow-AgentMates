@@ -107,7 +107,7 @@ export type TreeSelectProps<T> = {
  * It handles expand/collapse state, keyboard navigation, and renders the tree as a flat list
  * using the Select component.
  */
-export function TreeSelect(t0) {
+export function TreeSelect<T>(t0: TreeSelectProps<T>) {
   const $ = _c(48);
   const {
     nodes,
@@ -129,37 +129,14 @@ export function TreeSelect(t0) {
   const layout = t1 === undefined ? "expanded" : t1;
   const isDisabled = t2 === undefined ? false : t2;
   const hideIndexes = t3 === undefined ? false : t3;
-  let t4;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = new Set();
-    $[0] = t4;
-  } else {
-    t4 = $[0];
-  }
-  const [internalExpandedIds, setInternalExpandedIds] = React.useState(t4);
+  const [internalExpandedIds, setInternalExpandedIds] = React.useState(() => new Set<string | number>());
   const isProgrammaticFocusRef = React.useRef(false);
-  const lastFocusedIdRef = React.useRef(null);
-  let t5;
-  if ($[1] !== internalExpandedIds || $[2] !== isNodeExpanded) {
-    t5 = nodeId => {
-      if (isNodeExpanded) {
-        return isNodeExpanded(nodeId);
-      }
-      return internalExpandedIds.has(nodeId);
-    };
-    $[1] = internalExpandedIds;
-    $[2] = isNodeExpanded;
-    $[3] = t5;
-  } else {
-    t5 = $[3];
-  }
-  const isExpanded = t5;
-  let result;
-  if ($[4] !== isExpanded || $[5] !== nodes) {
-    result = [];
-    function traverse(node, depth, parentId) {
+  const lastFocusedIdRef = React.useRef<string | number | null>(null);
+  const flattenedNodes = React.useMemo(() => {
+    const result: FlattenedNode<T>[] = [];
+    function traverse(node: TreeNode<T>, depth: number, parentId?: string | number): void {
       const hasChildren = !!node.children && node.children.length > 0;
-      const nodeIsExpanded = isExpanded(node.id);
+      const nodeIsExpanded = isNodeExpanded ? isNodeExpanded(node.id) : internalExpandedIds.has(node.id);
       result.push({
         node,
         depth,
@@ -176,13 +153,8 @@ export function TreeSelect(t0) {
     for (const node_0 of nodes) {
       traverse(node_0, 0);
     }
-    $[4] = isExpanded;
-    $[5] = nodes;
-    $[6] = result;
-  } else {
-    result = $[6];
-  }
-  const flattenedNodes = result;
+    return result;
+  }, [internalExpandedIds, isNodeExpanded, nodes]);
   const defaultGetParentPrefix = _temp;
   const defaultGetChildPrefix = _temp2;
   const parentPrefixFn = getParentPrefix ?? defaultGetParentPrefix;
@@ -221,7 +193,7 @@ export function TreeSelect(t0) {
   } else {
     t7 = $[12];
   }
-  const options = t7;
+  const options: OptionWithDescription<string | number>[] = t7;
   let map;
   if ($[13] !== flattenedNodes) {
     map = new Map();
@@ -231,7 +203,7 @@ export function TreeSelect(t0) {
   } else {
     map = $[14];
   }
-  const nodeMap = map;
+  const nodeMap: Map<string | number, TreeNode<T>> = map;
   let t8;
   if ($[15] !== flattenedNodes) {
     t8 = nodeId_0 => flattenedNodes.find(fn_0 => fn_0.node.id === nodeId_0);
@@ -276,8 +248,8 @@ export function TreeSelect(t0) {
   const toggleExpand = t9;
   let t10;
   if ($[21] !== findFlattenedNode || $[22] !== focusNodeId || $[23] !== isDisabled || $[24] !== nodeMap || $[25] !== onFocus || $[26] !== toggleExpand) {
-    t10 = e => {
-      if (!focusNodeId || isDisabled) {
+    t10 = (e: KeyboardEvent) => {
+      if (focusNodeId === undefined || isDisabled) {
         return;
       }
       const flatNode_2 = findFlattenedNode(focusNodeId);

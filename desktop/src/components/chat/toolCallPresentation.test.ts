@@ -28,6 +28,29 @@ describe('toolVerb', () => {
 })
 
 describe('countDiffLines', () => {
+  it.each([
+    ['a\nb\nc', 'x\na\nb\nc', 1, 0],
+    ['a\nb\nc', 'b\nc', 0, 1],
+    ['', '', 0, 0],
+    ['a', '', 0, 1],
+    ['a\r\nb\r\n', 'a\nb\n', 0, 0],
+    ['a', 'a\n', 0, 0],
+    ['a\n', 'a\n\n', 1, 0],
+    ['', '\n', 1, 0],
+    ['a\nb\na\n', 'a\na\n', 0, 1],
+    ['a\nb', 'a\n b', 1, 1],
+  ] as const)('counts edits from %j to %j without shifting unchanged rows', (before, after, additions, deletions) => {
+    expect(countDiffLines(before, after)).toEqual({ additions, deletions })
+  })
+
+  it('keeps exact one-sided totals and omits counts when a comparison is too expensive', () => {
+    const text = 'line\n'.repeat(2048)
+    expect(countDiffLines('', text)).toEqual({ additions: 2048, deletions: 0 })
+    expect(countDiffLines(text, '')).toEqual({ additions: 0, deletions: 2048 })
+    expect(countDiffLines(text, 'new\n'.repeat(2048))).toBeNull()
+    expect(countDiffLines('x'.repeat(500_000), 'y')).toBeNull()
+  })
+
   it('does not count a deletion for a brand-new file', () => {
     // Write diffs against ''. Splitting '' yields [''], which used to report a
     // phantom "−1" on every new file.

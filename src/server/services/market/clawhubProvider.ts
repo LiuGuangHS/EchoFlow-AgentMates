@@ -24,6 +24,7 @@ import {
   detectMarketLanguage,
   MARKET_ERROR_CODES,
   MARKET_LIMITS,
+  MARKET_OWNER_PATTERN,
   MarketUpstreamError,
   meaningfulChangelog,
   skillId,
@@ -36,28 +37,31 @@ import {
   type SecurityStatus,
 } from './types.js'
 
-type ClawhubListItem = {
+type ClawhubIdentity = {
   slug: string
+  ownerHandle?: string
+  owner?: { handle?: string; displayName?: string; image?: string }
+  version?: string | null
+  latestVersion?: { version?: string }
+}
+
+type ClawhubListItem = ClawhubIdentity & {
   displayName?: string
   summary?: string
   description?: string
   topics?: string[]
   stats?: { downloads?: number; installs?: number; stars?: number }
   updatedAt?: number
-  latestVersion?: { version?: string }
   metadata?: unknown
 }
 
-type ClawhubSearchResult = {
-  slug: string
+type ClawhubSearchResult = ClawhubIdentity & {
   source?: string
   install?: { kind?: string }
   displayName?: string
   summary?: string
   downloads?: number
   updatedAt?: number
-  ownerHandle?: string
-  owner?: { handle?: string; displayName?: string; image?: string }
 }
 
 type ClawhubDetail = {
@@ -68,6 +72,8 @@ type ClawhubDetail = {
 }
 
 type ClawhubVersionDetail = {
+  skill?: ClawhubIdentity
+  owner?: { handle?: string }
   version?: {
     version?: string
     license?: string
@@ -219,6 +225,20 @@ function mapSecurity(security?: ClawhubSecurity): {
   return { status: clean ? 'benign' : 'flagged', reports }
 }
 
+function normalizeAuthor(item: ClawhubIdentity): NormalizedSkill['author'] {
+  const handle = item.owner?.handle || item.ownerHandle
+  if (typeof handle !== 'string' || !MARKET_OWNER_PATTERN.test(handle) ||
+      (item.ownerHandle && item.ownerHandle !== handle)) return { handle: '' }
+  return { handle, displayName: item.owner?.displayName, avatarUrl: item.owner?.image }
+}
+
+function releaseOf(item: ClawhubIdentity, latest?: string): string | undefined {
+  const versions = [latest, item.latestVersion?.version, item.version].filter(Boolean)
+  const version = versions[0]
+  if (typeof version !== 'string' || !version.trim()) return undefined
+  return versions.every(value => value === version) ? version : undefined
+}
+
 function normalizeListItem(item: ClawhubListItem): NormalizedSkill {
   return {
     id: skillId('clawhub', item.slug),
@@ -226,14 +246,14 @@ function normalizeListItem(item: ClawhubListItem): NormalizedSkill {
     slug: item.slug,
     name: item.displayName || item.slug,
     summary: item.summary || '',
-    author: { handle: '' },
+    author: normalizeAuthor(item),
     stats: {
       downloads: item.stats?.downloads ?? 0,
       installs: item.stats?.installs,
       stars: item.stats?.stars,
     },
     tags: Array.isArray(item.topics) ? item.topics.filter((t): t is string => typeof t === 'string') : [],
-    version: item.latestVersion?.version,
+    version: releaseOf(item),
     updatedAt: item.updatedAt,
     securityStatus: 'unknown',
     installState: 'installable',
@@ -247,11 +267,8 @@ function normalizeSearchResult(result: ClawhubSearchResult): NormalizedSkill {
     slug: result.slug,
     name: result.displayName || result.slug,
     summary: result.summary || '',
-    author: {
-      handle: result.owner?.handle || result.ownerHandle || '',
-      displayName: result.owner?.displayName,
-      avatarUrl: result.owner?.image,
-    },
+    author: normalizeAuthor(result),
+    version: releaseOf(result),
     stats: { downloads: result.downloads ?? 0 },
     tags: [],
     updatedAt: result.updatedAt,
@@ -262,6 +279,36 @@ function normalizeSearchResult(result: ClawhubSearchResult): NormalizedSkill {
 
 export function resetClawhubOwnerCacheForTests(): void {
   ownerCache.clear()
+}
+
+function checkedOwner(data: ClawhubDetail | ClawhubVersionDetail, expected?: string): string | undefined {
+  const handles = [data.owner?.handle, data.skill?.owner?.handle, data.skill?.ownerHandle].filter(Boolean)
+  const owner = expected || handles[0]
+  if (handles.some(handle => typeof handle !== 'string' || !MARKET_OWNER_PATTERN.test(handle) || handle !== owner)) {
+    throw new MarketUpstreamError('clawhub', MARKET_ERROR_CODES.upstreamBadResponse, 'clawhub returned a conflicting owner')
+  }
+  return owner
+}
+
+async function fetchSkill(slug: string) {
+  const url = new URL(`/api/v1/skills/${encodeURIComponent(slug)}`, getProviderBase('clawhub'))
+  const data = await clawhubFetchJson<ClawhubDetail>(url, slug)
+  if (data.skill?.slug !== slug) {
+    throw new MarketUpstreamError('clawhub', MARKET_ERROR_CODES.upstreamBadResponse, 'clawhub detail does not match the requested skill')
+  }
+  const request = requestedOwner.getStore()
+  const owner = checkedOwner(data, request?.slug === slug ? request.owner : undefined)
+  return { data, owner, version: releaseOf(data.skill, data.latestVersion?.version) }
+}
+
+async function fetchVersion(slug: string, version: string, owner?: string) {
+  const url = new URL(`/api/v1/skills/${encodeURIComponent(slug)}/versions/${encodeURIComponent(version)}`, getProviderBase('clawhub'))
+  const data = await withClawhubOwner(slug, owner, () => clawhubFetchJson<ClawhubVersionDetail>(url, slug))
+  checkedOwner(data, owner)
+  if ((data.skill?.slug && data.skill.slug !== slug) || (data.version?.version && data.version.version !== version)) {
+    throw new MarketUpstreamError('clawhub', MARKET_ERROR_CODES.upstreamBadResponse, 'clawhub version does not match the requested release')
+  }
+  return data.version
 }
 
 export const clawhubProvider: MarketProvider = {
@@ -303,29 +350,21 @@ export const clawhubProvider: MarketProvider = {
     return { items: nativeResults.slice(0, limit).map(normalizeSearchResult) }
   },
 
-  async detail(slug): Promise<NormalizedSkillDetail> {
-    const base = getProviderBase('clawhub')
-    const data = await clawhubFetchJson<ClawhubDetail>(
-      new URL(`/api/v1/skills/${encodeURIComponent(slug)}`, base),
-      slug,
-    )
-    if (!data.skill?.slug) {
-      throw new MarketUpstreamError('clawhub', MARKET_ERROR_CODES.upstreamBadResponse, 'clawhub detail missing skill')
+  async detail(slug, options): Promise<NormalizedSkillDetail> {
+    const { data, owner, version } = await fetchSkill(slug)
+    // A pinned read may display its requested owner. Installation requires registry evidence.
+    if (options?.requireOwner && !checkedOwner(data)) {
+      throw new MarketUpstreamError('clawhub', MARKET_ERROR_CODES.upstreamBadResponse, 'clawhub detail missing owner')
     }
-
-    const version = data.latestVersion?.version || data.skill.latestVersion?.version
     let files: ProviderFileEntry[] = []
     let license: string | undefined = data.latestVersion?.license
     let security: { status: SecurityStatus; reports: SecurityReport[] } = { status: 'unknown', reports: [] }
     if (version) {
       try {
-        const versionDetail = await clawhubFetchJson<ClawhubVersionDetail>(
-          new URL(`/api/v1/skills/${encodeURIComponent(slug)}/versions/${encodeURIComponent(version)}`, base),
-          slug,
-        )
-        files = versionDetail.version?.files ?? []
-        license = versionDetail.version?.license || license
-        security = mapSecurity(versionDetail.version?.security)
+        const release = await fetchVersion(slug, version, owner)
+        files = release?.files ?? []
+        license = release?.license || license
+        if (owner) security = mapSecurity(release?.security)
       } catch {
         // Version detail is best-effort; the skill detail is still useful without files.
       }
@@ -346,7 +385,6 @@ export const clawhubProvider: MarketProvider = {
     }
 
     const item = normalizeListItem(data.skill)
-    const owner = data.owner?.handle
     const changelog = meaningfulChangelog(data.latestVersion?.changelog)
     const publishedAt = data.latestVersion?.createdAt
     return {
@@ -357,7 +395,7 @@ export const clawhubProvider: MarketProvider = {
         : {}),
       ...(owner ? { pageUrl: `${CLAWHUB_SITE}/${encodeURIComponent(owner)}/${encodeURIComponent(item.slug)}` } : {}),
       author: {
-        handle: data.owner?.handle || '',
+        handle: owner || '',
         displayName: data.owner?.displayName,
         avatarUrl: data.owner?.image,
       },
@@ -379,21 +417,10 @@ export const clawhubProvider: MarketProvider = {
   },
 
   async listFiles(slug, version): Promise<ProviderFileEntry[]> {
-    const base = getProviderBase('clawhub')
-    let resolvedVersion = version
-    if (!resolvedVersion) {
-      const data = await clawhubFetchJson<ClawhubDetail>(
-        new URL(`/api/v1/skills/${encodeURIComponent(slug)}`, base),
-        slug,
-      )
-      resolvedVersion = data.latestVersion?.version || data.skill?.latestVersion?.version
-    }
-    if (!resolvedVersion) return []
-    const versionDetail = await clawhubFetchJson<ClawhubVersionDetail>(
-      new URL(`/api/v1/skills/${encodeURIComponent(slug)}/versions/${encodeURIComponent(resolvedVersion)}`, base),
-      slug,
-    )
-    return versionDetail.version?.files ?? []
+    const target = version ? { version, owner: clawhubOwnerFor(slug) } : await fetchSkill(slug)
+    if (!target.version) return []
+    const release = await fetchVersion(slug, target.version, target.owner)
+    return release?.files ?? []
   },
 
   async fetchFile(slug, filePath): Promise<{ content: string; size: number }> {

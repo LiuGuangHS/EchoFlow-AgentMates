@@ -650,7 +650,7 @@ export function LogSelector(t0) {
     }
     t29 = t30;
   }
-  const treeNodes = t29;
+  const treeNodes: LogTreeNode[] = t29;
   let t30;
   bb3: {
     if (isResumeWithRenameEnabled) {

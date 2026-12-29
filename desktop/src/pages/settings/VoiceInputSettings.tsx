@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { isVoiceCaptureSupported } from '@/features/voiceInput/recorder'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { Button } from '@/components/ui/Button'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
@@ -29,6 +30,7 @@ const TEST_MAX_SECONDS = 30
  */
 export function VoiceInputSettings() {
   const t = useTranslation()
+  const paired = !!getPhoneWorkspace()
   const catalog = useVoiceInputStore(state => state.catalog)
   const storeError = useVoiceInputStore(state => state.error)
   const loadCatalog = useVoiceInputStore(state => state.loadCatalog)
@@ -45,7 +47,7 @@ export function VoiceInputSettings() {
   const header = (
     <SettingsPageHeader
       title={t('settings.tab.voice')}
-      description={t('voice.settings.description')}
+      description={t(paired ? 'voice.settings.pairedDescription' : 'voice.settings.description')}
     />
   )
 
@@ -89,9 +91,9 @@ export function VoiceInputSettings() {
     <div className="w-full min-w-0">
       {header}
 
-      <VoiceModelList catalog={catalog} />
-      <VoiceCorrectionSettings catalog={catalog} />
-      <VoiceVocabularySettings catalog={catalog} />
+      <VoiceModelList catalog={catalog} readOnly={paired} />
+      {!paired && <VoiceCorrectionSettings catalog={catalog} />}
+      {!paired && <VoiceVocabularySettings catalog={catalog} />}
 
       <SettingsSection title={t('voice.settings.mic.title')} description={t('voice.settings.mic.description')}>
         <SettingsGroup>
@@ -153,9 +155,9 @@ export function VoiceInputSettings() {
         </SettingsGroup>
       </SettingsSection>
 
-      {captureSupported ? <VoiceShortcutSettings /> : null}
+      {captureSupported && !paired ? <VoiceShortcutSettings /> : null}
 
-      <SettingsSection title={t('voice.settings.test.title')} description={t('voice.settings.test.description')}>
+      <SettingsSection title={t('voice.settings.test.title')} description={paired ? undefined : t('voice.settings.test.description')}>
         <SettingsGroup>
           <SettingsBlock className="p-4">
             <VoiceTranscriptionTest

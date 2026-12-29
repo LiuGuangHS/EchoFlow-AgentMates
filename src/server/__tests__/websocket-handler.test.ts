@@ -13,15 +13,18 @@ import {
   __resolveRuntimeRestartWorkDirForTests,
   assertSessionCanDiscardPlaceholder,
   closeSessionConnection,
+  drainSessionWritesForMigration,
   ensureCliSessionStartedForControl,
   getActiveSessionIds,
   getSessionTurnState,
   getRuntimeSettings,
   handleWebSocket,
+  listMobileSessionActivity,
   stopSessionTurn,
   submitScheduledTaskTurn,
   __registerPendingSessionStartupForTests,
   translateCliMessage,
+  withSessionRewind,
   type WebSocketData,
 } from '../ws/handler.js'
 import { dshBaselineCapabilities } from '../runtime/capabilitySnapshot.js'
@@ -32,6 +35,7 @@ import {
   __setDisconnectGraceMsForTests,
 } from '../ws/disconnectGraceConfig.js'
 import { conversationService } from '../services/conversationService.js'
+import * as questionDecision from '../services/autoQuestionDecisionService.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { computerUseApprovalService } from '../services/computerUseApprovalService.js'
@@ -307,6 +311,18 @@ describe('translateCliMessage usage mapping', () => {
       displayName: 'researcher',
     }])
   })
+
+  it('takes permission identity only from a non-empty SDK agent_id', () => {
+    for (const agent_id of ['  sam@alpha  ', undefined, '  ', null, 42]) {
+      expect(translateCliMessage({
+        type: 'control_request', request_id: 'ask',
+        request: { subtype: 'can_use_tool', tool_name: 'Read', input: {}, display_name: 'sam', agent_id },
+      }, 'session-1')).toEqual([{
+        type: 'permission_request', requestId: 'ask', toolName: 'Read', input: {}, displayName: 'sam',
+        ...(agent_id === '  sam@alpha  ' && { agentId: 'sam@alpha' }),
+      }])
+    }
+  })
 })
 
 describe('WebSocket handler session title lifecycle', () => {
@@ -511,6 +527,18 @@ describe('WebSocket approval maintenance gate', () => {
     mock.restore()
   })
 
+  it('does not broadcast a retryable rejection for a stale response to an uncertain question', () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const requestId = 'claimed'
+    spyOn(conversationService, 'isPermissionResponsePending').mockReturnValue(true)
+    const respond = spyOn(conversationService, 'respondToPermission')
+    migrationMaintenance.begin()
+    handleWebSocket.message(ws, JSON.stringify({ type: 'permission_response', requestId, allowed: false }))
+    expect(respond).not.toHaveBeenCalled()
+    expect(ws.sent).toEqual([])
+  })
+
   it.each(['tool', 'computer_use'] as const)('rejects %s approval for every submitting client without consuming the pending owner', async (permissionType) => {
     const sessionId = `maintenance-approval-${crypto.randomUUID()}`
     const first = makeClientSocket(sessionId)
@@ -639,6 +667,7 @@ describe('WebSocket approval maintenance gate', () => {
 
 describe('WebSocket handler session isolation', () => {
   afterEach(() => {
+    migrationMaintenance.resetForTests()
     __resetWebSocketHandlerStateForTests()
     __resetDisconnectGraceMsForTests()
     mock.restore()
@@ -785,7 +814,162 @@ describe('WebSocket handler session isolation', () => {
     const messages = ws.sent.map(payload => JSON.parse(payload))
     const complete = messages.findLastIndex(message => message.type === 'message_complete')
     expect(complete).toBeGreaterThan(-1)
-    expect(messages.slice(complete + 1)).toContainEqual({ type: 'permission_request', requestId: 'worker-request', toolName: 'Read', input: {}, displayName: 'researcher' })
+    const prompt = { type: 'permission_request', requestId: 'worker-request', toolName: 'Read', input: {}, displayName: 'researcher', agentId: 'researcher@team' }
+    expect(messages.slice(0, complete).filter(message => message.type === 'permission_request')).toEqual([prompt, prompt])
+    expect(messages.slice(complete + 1)).toContainEqual(prompt)
+  })
+
+  it('binds mobile decisions to the pending SDK instance across replacement, reconnect and attachment work', async () => {
+    const sessionId = crypto.randomUUID()
+    const sessions = (conversationService as any).sessions
+    const ws = makeClientSocket(sessionId)
+    const send = mock(() => 1)
+    const install = (tool: string) => {
+      sessions.set(sessionId, {
+        pendingPermissionRequests: new Map(), sdkMessages: [], outputCallbacks: [],
+        sdkSocket: { send }, cliRuntime: { cliRuntimeId: 'bundled' },
+      })
+      conversationService.handleSdkPayload(sessionId, JSON.stringify({
+        type: 'control_request', request_id: 'same',
+        request: { subtype: 'can_use_tool', tool_name: tool, tool_use_id: 'same', input: {}, request_instance_id: 'forged' },
+      }))
+      handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+      const prompt = ws.sent.map(raw => JSON.parse(raw)).findLast(frame => frame.type === 'permission_request')
+      const row = listMobileSessionActivity().find(item => item.id === sessionId)
+      const instance = row && 'requestInstanceId' in row ? row.requestInstanceId : undefined
+      expect(instance).toBeString()
+      expect(instance).not.toBe('forged')
+      expect(prompt?.requestInstanceId).toBe(instance)
+      return prompt.requestInstanceId
+    }
+    const answer = (requestInstanceId: unknown, attachments?: unknown[]) =>
+      handleWebSocket.message(ws, JSON.stringify({
+        type: 'permission_response', requestId: 'same', allowed: true, requestInstanceId, attachments,
+      }))
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({ autoQuestion: { enabled: false } } as never)
+    const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
+    try {
+      const old = install('Read')
+      handleWebSocket.open(ws)
+      const next = install('Read')
+      expect(next).not.toBe(old)
+      ws.sent.length = 0
+      for (const invalid of [old, null, '', 0, 'forged']) answer(invalid, [{}])
+      expect(prepare).not.toHaveBeenCalled()
+      expect(send).not.toHaveBeenCalled()
+      expect(ws.sent.map(raw => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+        type: 'permission_request', requestId: 'same', requestInstanceId: next,
+      }))
+      answer(next)
+      answer(next)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(ws.sent.map(raw => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+        type: 'permission_resolved', requestId: 'same', requestInstanceId: next,
+      }))
+      const question = install('AskUserQuestion')
+      handleWebSocket.message(ws, JSON.stringify({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: old }))
+      expect(sessions.get(sessionId).pendingPermissionRequests.get('same').autoAnswerCancelled).toBeUndefined()
+      answer(question, [{}])
+      expect(prepare).toHaveBeenCalledTimes(1)
+      const replacement = install('AskUserQuestion')
+      await flushMicrotasks()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(sessions.get(sessionId).pendingPermissionRequests.get('same').autoAnswerCancelled).toBeUndefined()
+      handleWebSocket.message(ws, JSON.stringify({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: replacement }))
+      expect(sessions.get(sessionId).pendingPermissionRequests.get('same').autoAnswerCancelled).toBe(true)
+      answer(replacement)
+      expect(send).toHaveBeenCalledTimes(2)
+      install('Read')
+      answer(undefined)
+      expect(send).toHaveBeenCalledTimes(3)
+      const uncertain = install('Read')
+      send.mockImplementationOnce(() => { throw new Error('lost receipt') })
+      answer(uncertain)
+      answer(uncertain)
+      expect(send).toHaveBeenCalledTimes(4)
+      const fresh = install('Read')
+      answer(uncertain)
+      expect(send).toHaveBeenCalledTimes(4)
+      answer(fresh)
+      expect(send).toHaveBeenCalledTimes(5)
+    } finally {
+      sessions.delete(sessionId)
+    }
+  })
+
+  it('keeps same-name worker permissions distinct on delivery, countdown, cancellation and sync', async () => {
+    const sessionId = crypto.randomUUID()
+    const sessions = (conversationService as any).sessions
+    const live = makeClientSocket(sessionId)
+    const cold = makeClientSocket(sessionId)
+    const fixture = () => ({
+      sdkToken: 'test', sdkMessages: [], pendingPermissionRequests: new Map(), outputCallbacks: [],
+      cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    const workers = ['alpha', 'beta'].map(teamName => ({
+      id: crypto.randomUUID(), teamName, sent: [] as string[],
+    }))
+    const prompts = (ws: typeof live, requestId: string) => ws.sent.map(raw => JSON.parse(raw))
+      .filter(frame => frame.type === 'permission_request' && frame.requestId === requestId)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+    sessions.set(sessionId, fixture())
+    try {
+      handleWebSocket.open(live)
+      for (const { id, teamName, sent } of workers) {
+        sessions.set(id, {
+          ...fixture(), teamWorker: { parentSessionId: sessionId, name: 'sam', teamName },
+          sdkSocket: { send: (line: string) => sent.push(JSON.parse(line).response.request_id) },
+        })
+        const sdk = makeSdkSocket(id, 'test')
+        for (const tool of ['Read', 'AskUserQuestion']) {
+          handleWebSocket.message(sdk, JSON.stringify({
+            type: 'control_request', request_id: teamName + tool,
+            request: { subtype: 'can_use_tool', tool_name: tool, tool_use_id: tool, input: {}, agent_id: 'wrong' },
+          }))
+        }
+      }
+      await flushMicrotasks()
+      handleWebSocket.message(live, JSON.stringify({ type: 'ask_user_question_activity', requestId: 'betaAskUserQuestion' }))
+      handleWebSocket.open(cold)
+      handleWebSocket.message(cold, JSON.stringify({ type: 'sync_state' }))
+      for (const { teamName } of workers) {
+        const deadlines = prompts(live, teamName + 'AskUserQuestion').map(frame => frame.autoAnswerDeadline)
+        expect(deadlines).toEqual([undefined, expect.any(Number), ...(teamName === 'beta' ? [null] : [])])
+        for (const tool of ['Read', 'AskUserQuestion']) {
+          const requestId = teamName + tool
+          const initial = prompts(live, requestId)
+          const restored = prompts(cold, requestId)
+          expect(initial.length).toBeGreaterThan(0)
+          expect(restored).toHaveLength(2)
+          expect(initial[0].requestInstanceId).toBeString()
+          for (const frame of [...initial, ...restored]) {
+            expect(frame).toMatchObject({ agentId: 'sam@' + teamName, displayName: 'sam', toolUseId: tool, requestInstanceId: initial[0].requestInstanceId })
+          }
+          expect(restored).toEqual([initial.at(-1), initial.at(-1)])
+          const other = prompts(live, (teamName === 'alpha' ? 'beta' : 'alpha') + tool)[0]
+          const response = { type: 'permission_response', requestId, allowed: true, agentId: 'wrong' }
+          handleWebSocket.message(makeClientSocket(sessionId), JSON.stringify({ ...response, requestInstanceId: other.requestInstanceId }))
+          expect(conversationService.hasPendingPermissionRequest(sessionId, requestId)).toBe(true)
+          const decision = JSON.stringify({ ...response, requestInstanceId: initial[0].requestInstanceId })
+          handleWebSocket.message(cold, decision)
+          handleWebSocket.message(live, decision)
+        }
+      }
+      for (const { teamName, sent } of workers) expect(sent).toEqual([teamName + 'Read', teamName + 'AskUserQuestion'])
+      expect(conversationService.getPendingPermissionRequests(sessionId)).toEqual([])
+    } finally {
+      for (const { id } of workers) {
+        for (const pending of sessions.get(id)?.pendingPermissionRequests.values() ?? []) {
+          ;(conversationService as any).clearAutoAnswerWait(pending)
+        }
+        sessions.delete(id)
+      }
+      sessions.delete(sessionId)
+    }
   })
 
   it('replays pending permission requests when a client reconnects', () => {
@@ -839,6 +1023,86 @@ describe('WebSocket handler session isolation', () => {
       computerUseRequestIds: [],
       turnActive: false,
     })
+  })
+
+  it('blocks ambiguous actions and keeps a colliding request through partial settlement', async () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const workers = [crypto.randomUUID(), crypto.randomUUID()]
+    const send = mock(() => 1)
+    const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
+    const raw = JSON.stringify({
+      type: 'control_request', request_id: 'shared',
+      request: { subtype: 'can_use_tool', tool_name: 'Read', input: {} },
+    })
+    const answer = JSON.stringify({
+      type: 'permission_response', requestId: 'shared', allowed: true, agentId: 'sam@second',
+      attachments: [{ type: 'image' }],
+    })
+    const messages = (type: string) => ws.sent.map(line => JSON.parse(line)).filter(frame => frame.type === type)
+    const fixture = () => ({
+      pendingPermissionRequests: new Map(), sdkMessages: [], outputCallbacks: [], sdkSocket: { send },
+      cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    sessions.set(sessionId, fixture())
+    try {
+      handleWebSocket.open(ws)
+      workers.forEach((worker, index) => {
+        sessions.set(worker, {
+          ...fixture(), teamWorker: { name: 'sam', teamName: index ? 'second' : 'first', parentSessionId: sessionId },
+        })
+        conversationService.handleSdkPayload(worker, raw)
+      })
+      expect(messages('permission_request').at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
+      for (const frame of messages('permission_request')) {
+        handleWebSocket.message(ws, JSON.stringify({ ...JSON.parse(answer), requestInstanceId: frame.requestInstanceId }))
+      }
+      handleWebSocket.message(ws, answer)
+      const cancel = JSON.stringify({ type: 'control_cancel_request', request_id: 'shared' })
+      conversationService.handleSdkPayload(workers[0]!, cancel)
+      expect(messages('permission_resolved')).toHaveLength(0)
+      handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+      expect(messages('permission_request').at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
+      handleWebSocket.message(ws, answer)
+      await flushMicrotasks()
+      expect(prepare).not.toHaveBeenCalled()
+      expect(send).not.toHaveBeenCalled()
+      conversationService.handleSdkPayload(workers[1]!, cancel)
+      expect(messages('permission_resolved')).toHaveLength(1)
+    } finally {
+      for (const id of [sessionId, ...workers]) sessions.delete(id)
+    }
+  })
+
+  it('respects an SDK cancellation received inside an accepted permission send', () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const send = mock(() => {
+      conversationService.handleSdkPayload(sessionId, JSON.stringify({ type: 'control_cancel_request', request_id: 'ask' }))
+      return -1
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    sessions.set(sessionId, {
+      pendingPermissionRequests: new Map([['ask', { toolName: 'Read', input: {} }]]),
+      sdkMessages: [], sdkSocket: { send }, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    try {
+      handleWebSocket.open(ws)
+      const answer = JSON.stringify({ type: 'permission_response', requestId: 'ask', allowed: true })
+      handleWebSocket.message(ws, answer)
+      handleWebSocket.message(ws, answer)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(ws.sent.map(line => JSON.parse(line)).filter(frame => frame.type === 'permission_resolved')).toEqual([
+        { type: 'permission_resolved', requestId: 'ask', permissionType: 'tool' },
+      ])
+    } finally {
+      sessions.delete(sessionId)
+    }
   })
 
   it('rejects plan mode for lean sessions before inactive persistence or active transition', async () => {
@@ -964,6 +1228,49 @@ describe('WebSocket handler session isolation', () => {
       }
     })
   }
+
+  it.each(['current', 'stopped'])('only a current user turn can take over a withdrawn team startup: %s', async state => {
+    const sessionId = `withdrawn-team-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    const preparing = deferred()
+    const withdraw = deferred()
+    let running = false
+    const workDir = process.env.TMPDIR || '/tmp'
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(workDir)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/fixture.jsonl`, projectDir: workDir, workDir, transcriptMessageCount: 1, customTitle: 'Existing title',
+      runtimeProviderId: 'deepseek', runtimeModelId: 'deepseek-v4-pro', permissionMode: 'default',
+    })
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    mockSavedDeepSeekProvider()
+    spyOn(ProviderService.prototype, 'getProvider').mockResolvedValue(null)
+    spyOn(conversationService, 'hasSession').mockImplementation(() => running)
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+    const start = spyOn(conversationService, 'startSession').mockImplementation(async () => { running = true })
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.open(ws)
+    const control = ensureCliSessionStartedForControl(sessionId, new URL('http://127.0.0.1/api/teams/t/plan/approve'), async () => {
+      preparing.resolve()
+      await withdraw.promise
+    })
+    try {
+      await preparing.promise
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Independent input' }))
+      await flushMicrotasks(60)
+      expect(getSessionTurnState(sessionId)).toBe('running')
+      expect(start).not.toHaveBeenCalled()
+      if (state === 'stopped') handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation' }))
+    } finally {
+      withdraw.resolve()
+      await control
+      await drainSessionWritesForMigration()
+      await flushMicrotasks(100)
+    }
+    expect(start).toHaveBeenCalledTimes(state === 'current' ? 1 : 0)
+    expect(send).toHaveBeenCalledTimes(state === 'current' ? 1 : 0)
+  })
 
   it('starts a control-requested CLI on the local endpoint even when the request came through the phone listener', async () => {
     const sessionId = `control-remote-start-${crypto.randomUUID()}`
@@ -4121,8 +4428,9 @@ describe('WebSocket handler session isolation', () => {
       spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
       request({ type: 'permission_response', requestId: 'plan', allowed: true, runtimeOverride: { providerId: null, modelId: 'claude-sonnet-5' } })
       await flushMicrotasks(30)
-      expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId)
-      result(true)
+      expect(conversationService.sendInterrupt).toHaveBeenCalledTimes(1)
+      expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId, 'lead-only')
+      for (const frame of interruptedPlanFrames()) emit(frame)
       for (let attempt = 0; attempt < 20 && !restart.mock.calls.length; attempt++) await Bun.sleep(5)
       await flushMicrotasks(30)
       expect(restart).toHaveBeenCalledTimes(1)
@@ -5014,7 +5322,7 @@ describe('WebSocket handler session isolation', () => {
     const question = { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }
     const requests = new Map([['q', question]])
     const send = mock(() => { throw new Error('receipt lost') })
-    sessions.set(sessionId, { pendingPermissionRequests: requests, sdkSocket: { send } })
+    sessions.set(sessionId, { pendingPermissionRequests: requests, sdkSocket: { send }, outputCallbacks: [] })
     const image = Promise.withResolvers<never>()
     spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([]).mockReturnValueOnce(image.promise)
     const answer = {
@@ -5057,6 +5365,7 @@ describe('WebSocket handler session isolation', () => {
       const received: unknown[] = []
       sessions.set(sessionId, {
         pendingPermissionRequests: new Map([[requestId, { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }]]),
+        outputCallbacks: [],
         sdkSocket: { send(line: string) {
           attempts++
           if (failure !== 'before receipt') received.push(JSON.parse(line))
@@ -5115,6 +5424,39 @@ describe('WebSocket handler session isolation', () => {
     await flushMicrotasks()
     expect(send).toHaveBeenCalledTimes(1)
     expect(first.sent.map(raw => JSON.parse(raw)).some(frame => frame.approvalOutcome === 'rejected')).toBe(false)
+  })
+
+  it.each(['ready', 'failed'])('ignores a late %s attachment once the SDK owner has claimed the question', async outcome => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const requestId = 'question'
+    const sessions = (conversationService as any).sessions
+    const question = { toolName: 'AskUserQuestion', input: {}, autoAnswerCancelled: true }
+    const send = mock(() => { throw new Error('unknown delivery') })
+    const image = Promise.withResolvers<[]>()
+    const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockReturnValue(image.promise)
+    const answer = JSON.stringify({
+      type: 'permission_response', requestId, allowed: true,
+      attachmentAttemptId: 'late', attachments: [{ type: 'image' }],
+    })
+    sessions.set(sessionId, { pendingPermissionRequests: new Map([[requestId, question]]), sdkSocket: { send }, outputCallbacks: [] })
+    try {
+      handleWebSocket.message(ws, answer)
+      expect(() => conversationService.respondToPermission(sessionId, requestId, true)).toThrow('unknown delivery')
+      const respond = spyOn(conversationService, 'respondToPermission')
+      if (outcome === 'failed') image.reject(new Error('late image error'))
+      else image.resolve([])
+      await flushMicrotasks()
+      handleWebSocket.message(ws, answer)
+      await flushMicrotasks()
+      expect(prepare).toHaveBeenCalledTimes(1)
+      expect(respond).not.toHaveBeenCalled()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(ws.sent).toEqual([])
+    } finally {
+      image.resolve([])
+      sessions.delete(sessionId)
+    }
   })
 
   it('ignores a computer-use decision sent on another session with the same request ID', () => {
@@ -5388,7 +5730,7 @@ describe('WebSocket handler session isolation', () => {
     expect((await getRuntimeSettings(sessionId)).openAIFastMode).toBe(true)
     expect(start).not.toHaveBeenCalled()
     expect(respond).toHaveBeenCalled()
-    expect(conversationService.setModel).toHaveBeenCalledWith(sessionId, 'future-codex-model')
+    expect(conversationService.setModel).toHaveBeenCalledWith(sessionId, 'future-codex-model', undefined, expect.any(AbortSignal))
   })
 
   it('does not accept a Fast mode flag on non-OAuth runtime selections', async () => {
@@ -5451,7 +5793,7 @@ describe('WebSocket handler session isolation', () => {
     }))
     await flushMicrotasks(30)
 
-    expect(conversationService.setModel).toHaveBeenCalledWith(sessionId, 'deepseek-v4-flash')
+    expect(conversationService.setModel).toHaveBeenCalledWith(sessionId, 'deepseek-v4-flash', undefined, expect.any(AbortSignal))
     expect(conversationService.respondToPermission).toHaveBeenCalledWith(
       sessionId,
       'perm-plan-1',
@@ -5528,7 +5870,266 @@ describe('WebSocket handler session isolation', () => {
     expect(approve).not.toHaveBeenCalled()
   })
 
-  it('approves ExitPlanMode with a cross-provider switch via restart and auto-continue', async () => {
+  function openPlanApproval() {
+    const sessionId = crypto.randomUUID()
+    const requestId = crypto.randomUUID()
+    const client = makeClientSocket(sessionId)
+    const sdk = makeSdkSocket(sessionId, 'fixture')
+    const sdkSend = spyOn(sdk, 'send').mockReturnValue(1)
+    const sessions = (conversationService as unknown as { sessions: Map<string, object> }).sessions
+    const session = (exitCode: number | null = null) => ({
+      sdkToken: 'fixture', sdkSocket: null, pendingOutbound: [], outputCallbacks: [],
+      cliRuntime: { cliRuntimeId: 'bundled' }, workDir: '/tmp', sdkMessages: [],
+      proc: { exitCode, kill: mock(() => {}) },
+      pendingPermissionRequests: new Map(), pendingControlRequests: new Map(),
+    })
+    const lead = session()
+    sessions.set(sessionId, lead)
+    const launch = {
+      filePath: '/tmp/plan-session.jsonl', projectDir: '/tmp', workDir: '/tmp',
+      transcriptMessageCount: 1, customTitle: null,
+      runtimeProviderId: 'deepseek', runtimeModelId: 'deepseek-v4-pro',
+    }
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(launch)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    const metadata = spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue()
+    const start = spyOn(conversationService, 'startSession').mockImplementation(async id => {
+      sessions.set(id, session())
+    })
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    const decision = {
+      type: 'permission_response', requestId, allowed: true,
+      runtimeOverride: { providerId: null, modelId: 'claude-sonnet-5' },
+      permissionUpdates: [{ type: 'setMode', destination: 'session', mode: 'acceptEdits' }],
+    }
+    handleWebSocket.open(sdk)
+    handleWebSocket.open(client)
+    __markActiveTurnForTests(sessionId)
+    handleWebSocket.message(sdk, JSON.stringify({
+      type: 'control_request', request_id: requestId,
+      request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Test plan' } },
+    }))
+    expect(conversationService.getPendingPermissionToolName(sessionId, requestId)).toBe('ExitPlanMode')
+    return {
+      sessionId, requestId, sdk, sdkSend, client, metadata, start, send, decision, launch, sessions, lead,
+      frames: () => client.sent.map(raw => JSON.parse(raw)),
+      dispose: () => { sessions.delete(sessionId) },
+    }
+  }
+
+  function interruptedPlanFrames() {
+    return [{
+      type: 'user', parent_tool_use_id: null,
+      message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] },
+    }, {
+      type: 'result', subtype: 'success', is_error: false, result: '', stop_reason: 'tool_use',
+    }]
+  }
+
+  function emitPlanInterruption(sdk: ReturnType<typeof makeSdkSocket>) {
+    for (const frame of interruptedPlanFrames()) handleWebSocket.message(sdk, JSON.stringify(frame))
+  }
+
+  it.each(['dropped interrupt', 'ordinary success', 'replayed text', 'child result', 'timeout'] as const)(
+    'does not auto-continue an approved plan after %s', async outcome => {
+      const f = openPlanApproval()
+      let expire: (() => void) | undefined
+      mockTimeout((callback, delay) => {
+        if (delay === 10_000) expire = callback
+        return 1
+      })
+      f.sdkSend.mockImplementation(raw =>
+        outcome === 'dropped interrupt' && JSON.parse(String(raw)).request?.subtype === 'interrupt' ? 0 : 1)
+      try {
+        handleWebSocket.message(f.client, JSON.stringify(f.decision))
+        await flushMicrotasks(50)
+        expect(f.sdkSend).toHaveBeenCalledTimes(2)
+        const [sentinel, result] = interruptedPlanFrames()
+        if (outcome === 'dropped interrupt') emitPlanInterruption(f.sdk)
+        if (outcome === 'ordinary success') {
+          handleWebSocket.message(f.sdk, JSON.stringify({ ...result, stop_reason: 'end_turn', result: 'Already complete' }))
+        }
+        if (outcome === 'replayed text') {
+          handleWebSocket.message(f.sdk, JSON.stringify({ ...sentinel, isReplay: true }))
+          handleWebSocket.message(f.sdk, JSON.stringify(result))
+        }
+        if (outcome === 'child result') {
+          for (const frame of interruptedPlanFrames()) {
+            handleWebSocket.message(f.sdk, JSON.stringify({ ...frame, parent_tool_use_id: 'child' }))
+          }
+        }
+        expire?.()
+        await migrationMaintenance.drain()
+        handleWebSocket.message(f.client, JSON.stringify(f.decision))
+        await flushMicrotasks(40)
+        expect(f.frames().filter(frame => frame.type === 'permission_resolved')).toHaveLength(1)
+        expect(f.sdkSend).toHaveBeenCalledTimes(2)
+        expect(f.start).not.toHaveBeenCalled()
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.metadata).toHaveBeenCalledWith(f.sessionId, expect.objectContaining({
+          permissionMode: 'acceptEdits', runtimeModelId: 'claude-sonnet-5',
+        }))
+      } finally {
+        f.dispose()
+      }
+    },
+  )
+
+  it.each(['restart', 'explicit Stop'] as const)(
+    'keeps approved workers alive through a lead model interrupt until %s', async phase => {
+      const f = openPlanApproval()
+      const workerId = crypto.randomUUID()
+      const kill = mock(() => {})
+      const paused = mock(() => false)
+      const removeListener = conversationService.addTeamRuntimeListener({ leadInterrupted: paused })
+      f.sessions.set(workerId, {
+        teamWorker: { parentSessionId: f.sessionId, memberId: 'reader', planId: 'test-plan' },
+        pendingPermissionRequests: new Map(), pendingControlRequests: new Map(),
+        proc: { kill, exited: Promise.resolve(0) }, outputDrain: Promise.resolve(),
+      })
+      try {
+        handleWebSocket.message(f.client, JSON.stringify(f.decision))
+        await flushMicrotasks(50)
+        expect(f.sdkSend).toHaveBeenCalledTimes(2)
+        expect(JSON.parse(String(f.sdkSend.mock.calls[1]![0])).request.subtype).toBe('interrupt')
+        expect(paused).not.toHaveBeenCalled()
+        expect(kill).not.toHaveBeenCalled()
+        if (phase === 'explicit Stop') handleWebSocket.message(f.client, JSON.stringify({ type: 'stop_generation' }))
+        emitPlanInterruption(f.sdk)
+        await migrationMaintenance.drain()
+        await conversationService.waitForTeamWorkersStopped(f.sessionId)
+        expect(paused).toHaveBeenCalledTimes(phase === 'restart' ? 0 : 1)
+        expect(kill).toHaveBeenCalledTimes(phase === 'restart' ? 0 : 1)
+        expect(conversationService.hasSession(workerId)).toBe(phase === 'restart')
+        expect(f.start).toHaveBeenCalledTimes(phase === 'restart' ? 1 : 0)
+        expect(f.send).toHaveBeenCalledTimes(phase === 'restart' ? 1 : 0)
+      } finally {
+        removeListener()
+        f.sessions.delete(workerId)
+        f.dispose()
+      }
+    },
+  )
+
+  it.each(['before approval', 'after approval'] as const)(
+    'does not switch a plan to the default provider when its selection disappears %s', async phase => {
+      mockSavedDeepSeekProvider()
+      const f = openPlanApproval()
+      f.launch.runtimeProviderId = 'planning-provider'
+      const remove = () => spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+        activeId: null, providers: [], providerOrder: [],
+      })
+      try {
+        if (phase === 'before approval') remove()
+        handleWebSocket.message(f.client, JSON.stringify({
+          ...f.decision, runtimeOverride: { providerId: 'deepseek', modelId: 'deepseek-v4-flash' },
+        }))
+        for (let i = 0; i < 100 && !f.sdkSend.mock.calls.length && !f.frames().some(frame => frame.type === 'error'); i++) {
+          await Bun.sleep(5)
+        }
+        if (phase === 'after approval') {
+          expect(f.sdkSend).toHaveBeenCalledTimes(2)
+          remove()
+          emitPlanInterruption(f.sdk)
+          await migrationMaintenance.drain()
+          expect(f.frames()).toContainEqual(expect.objectContaining({ code: 'CLI_RESTART_FAILED' }))
+        } else {
+          expect(f.sdkSend).not.toHaveBeenCalled()
+          expect(f.frames()).toContainEqual(expect.objectContaining({ approvalOutcome: 'rejected' }))
+          expect(f.metadata).not.toHaveBeenCalled()
+        }
+        expect(f.start).not.toHaveBeenCalled()
+        expect(f.send).not.toHaveBeenCalled()
+      } finally {
+        f.dispose()
+      }
+    },
+  )
+
+  it.each([
+    'offline', 'dropped', 'Stop before write', 'Stop after write', 'exit before write', 'incomplete receipt',
+  ] as const)(
+    'handles an ExitPlanMode model control at %s without replay', async phase => {
+      mockSavedDeepSeekProvider()
+      const f = openPlanApproval()
+      const stop = () => handleWebSocket.message(f.client, JSON.stringify({ type: 'stop_generation' }))
+      const setModel = conversationService.setModel.bind(conversationService)
+      const model = spyOn(conversationService, 'setModel').mockImplementation((...args) => {
+        const result = setModel(...args)
+        if (phase === 'Stop before write') stop()
+        if (phase === 'exit before write') f.lead.proc.exitCode = 1
+        return result
+      })
+      if (phase === 'offline') handleWebSocket.close(f.sdk, 1006, 'detached')
+      const written: string[] = []
+      f.sdkSend.mockImplementation(raw => {
+        const frame = JSON.parse(String(raw))
+        const kind = frame.request?.subtype ?? frame.response?.response?.behavior
+        if (kind === 'set_model' && phase === 'dropped') return 0
+        written.push(kind)
+        if (kind === 'set_model' && phase === 'Stop after write') stop()
+        if (kind === 'set_model' && phase === 'incomplete receipt') {
+          queueMicrotask(() => handleWebSocket.message(f.sdk, JSON.stringify({
+            type: 'control_response', response: { request_id: frame.request_id },
+          })))
+        }
+        return 1
+      })
+      try {
+        handleWebSocket.message(f.client, JSON.stringify({
+          ...f.decision, runtimeOverride: { providerId: 'deepseek', modelId: 'deepseek-v4-flash' },
+        }))
+        await flushMicrotasks(60)
+        if (phase === 'offline') handleWebSocket.open(f.sdk)
+        handleWebSocket.message(f.client, JSON.stringify({ type: 'sync_state' }))
+        const snapshot = f.frames().filter(frame => frame.type === 'permission_request').at(-1)
+        const uncertain = phase === 'Stop after write' || phase === 'incomplete receipt'
+        expect(Boolean(snapshot?.submitting)).toBe(uncertain)
+        expect(f.frames()).toContainEqual(expect.objectContaining({
+          requestId: f.requestId, approvalOutcome: uncertain ? 'uncertain' : 'rejected',
+        }))
+        handleWebSocket.message(f.client, JSON.stringify({
+          type: 'permission_response', requestId: f.requestId, allowed: false,
+        }))
+        expect(model).toHaveBeenCalledTimes(1)
+        if (phase === 'exit before write') expect(written).toEqual([])
+        else expect(written.filter(kind => kind !== 'interrupt')).toEqual(uncertain ? ['set_model'] : ['deny'])
+        expect(f.metadata).not.toHaveBeenCalled()
+      } finally {
+        f.dispose()
+      }
+    },
+  )
+
+  it('keeps an offline ExitPlanMode decision pending for an explicit retry', async () => {
+    const f = openPlanApproval()
+    try {
+      handleWebSocket.close(f.sdk, 1006, 'detached')
+      handleWebSocket.message(f.client, JSON.stringify(f.decision))
+      await flushMicrotasks(40)
+      expect(f.frames()).toContainEqual(expect.objectContaining({
+        code: 'PERMISSION_RESPONSE_DROPPED', approvalOutcome: 'rejected', requestId: f.requestId,
+      }))
+      expect(f.frames().some(frame => frame.type === 'permission_resolved')).toBe(false)
+      expect(f.metadata).not.toHaveBeenCalled()
+      expect(f.start).not.toHaveBeenCalled()
+      handleWebSocket.open(f.sdk)
+      expect(f.sdkSend).not.toHaveBeenCalled()
+      handleWebSocket.message(f.client, JSON.stringify({
+        type: 'permission_response', requestId: f.requestId, allowed: false,
+      }))
+      expect(f.sdkSend).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(String(f.sdkSend.mock.calls[0]![0])).response.response.behavior).toBe('deny')
+    } finally {
+      f.dispose()
+    }
+  })
+
+  it.each([
+    'first attempt', 'retry after refusal', 'deferred selection', 'explicit Stop', 'new input', 'close', 'clear', 'migration',
+    'synchronous result', 'close during startup', 'Stop during startup', 'queued input after restart failure',
+    'input during validation',
+  ])('handles cross-provider ExitPlanMode approval on %s', async attempt => {
     const sessionId = `plan-cross-provider-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
     const second = makeClientSocket(sessionId)
@@ -5538,16 +6139,25 @@ describe('WebSocket handler session isolation', () => {
     spyOn(conversationService, 'hasSession').mockImplementation(() => sessionRunning)
     spyOn(conversationService, 'getPendingPermissionToolName').mockImplementation(() => pending ? 'ExitPlanMode' : undefined)
     spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp')
-    spyOn(conversationService, 'respondToPermission').mockImplementation(() => {
+    const respond = spyOn(conversationService, 'respondToPermission').mockImplementation(() => {
       pending = false
       return true
     })
-    spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
+    const interrupt = spyOn(conversationService, 'sendInterrupt').mockReturnValue(true)
     spyOn(conversationService, 'stopSession').mockImplementation(() => {
       sessionRunning = false
     })
     spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
-    spyOn(conversationService, 'startSession').mockImplementation(async () => {
+    const starting = deferred()
+    const releaseStartup = deferred()
+    let startupSignal: AbortSignal | undefined
+    spyOn(conversationService, 'startSession').mockImplementation(async (_id, _cwd, _url, options) => {
+      if (attempt.endsWith('during startup')) {
+        startupSignal = options?.startupSignal
+        starting.resolve()
+        await releaseStartup.promise
+      }
+      if (attempt === 'queued input after restart failure') throw new Error('fixture launch failed')
       sessionRunning = true
     })
     spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
@@ -5571,24 +6181,78 @@ describe('WebSocket handler session isolation', () => {
     spyOn(conversationService, 'removeOutputCallback').mockImplementation((_sid, callback) => {
       outputCallbacks.delete(callback)
     })
+    const emitInterruptedResult = () => {
+      for (const frame of interruptedPlanFrames()) {
+        for (const callback of [...outputCallbacks]) callback(frame)
+      }
+    }
+    if (attempt === 'synchronous result') interrupt.mockImplementation(() => {
+      emitInterruptedResult()
+      return true
+    })
 
     handleWebSocket.open(ws)
     handleWebSocket.open(second)
     // The approval bar sits on an active turn: the CLI is blocked waiting for
     // this permission, so stop_generation must interrupt it before restart.
     __markActiveTurnForTests(sessionId)
+    const permissionUpdates = attempt === 'first attempt'
+      ? undefined
+      : [{ type: 'setMode', destination: 'session', mode: 'acceptEdits' }]
     const decision = JSON.stringify({
       type: 'permission_response',
       requestId: 'perm-plan-2',
       allowed: true,
+      permissionUpdates,
       runtimeOverride: {
         providerId: null,
         modelId: 'claude-sonnet-5',
       },
     })
+    if (attempt === 'deferred selection') {
+      handleWebSocket.message(ws, JSON.stringify({
+        type: 'set_runtime_config', providerId: null, modelId: 'claude-sonnet-5',
+      }))
+      await flushMicrotasks(30)
+      expect(sessionService.appendSessionMetadata).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        runtimeProviderId: null, runtimeModelId: 'claude-sonnet-5',
+      }))
+      expect(conversationService.startSession).not.toHaveBeenCalled()
+    }
+    if (attempt === 'retry after refusal') {
+      respond.mockReturnValueOnce(false)
+      handleWebSocket.message(ws, decision)
+      await flushMicrotasks(30)
+      expect(ws.sent.map(payload => JSON.parse(payload))).toContainEqual(expect.objectContaining({
+        type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', approvalOutcome: 'rejected',
+      }))
+      expect(sessionService.appendSessionMetadata).not.toHaveBeenCalled()
+      expect(conversationService.sendInterrupt).not.toHaveBeenCalled()
+      expect(conversationService.stopSession).not.toHaveBeenCalled()
+      expect(respond).toHaveBeenCalledTimes(1)
+      respond.mockClear()
+      ws.sent.length = 0
+    }
+    const validation = deferred()
+    const validating = deferred()
+    if (attempt === 'input during validation') {
+      const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+      spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async () => {
+        validating.resolve()
+        await validation.promise
+        return launchInfo
+      })
+    }
     handleWebSocket.message(ws, decision)
     handleWebSocket.message(second, decision)
     handleWebSocket.message(second, JSON.stringify({ type: 'permission_response', requestId: 'perm-plan-2', allowed: false }))
+    if (attempt === 'input during validation') {
+      await validating.promise
+      handleWebSocket.message(second, JSON.stringify({ type: 'user_message', content: 'Review only.' }))
+      await flushMicrotasks(30)
+      expect(conversationService.sendMessage).not.toHaveBeenCalled()
+      validation.resolve()
+    }
     await flushMicrotasks(30)
 
     expect(consoleError).not.toHaveBeenCalled()
@@ -5605,18 +6269,71 @@ describe('WebSocket handler session isolation', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
+      permissionUpdates,
     )
-    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId)
+    expect(conversationService.sendInterrupt).toHaveBeenCalledWith(sessionId, 'lead-only')
 
+    if (attempt === 'explicit Stop') handleWebSocket.message(second, JSON.stringify({ type: 'stop_generation' }))
+    if (attempt === 'new input' || attempt === 'queued input after restart failure') {
+      handleWebSocket.message(second, JSON.stringify({ type: 'user_message', content: 'Review only.' }))
+    }
+    if (attempt === 'close') closeSessionConnection(sessionId)
+    if (attempt === 'clear') {
+      spyOn(sessionService, 'clearSessionTranscript').mockResolvedValue()
+      handleWebSocket.message(second, JSON.stringify({ type: 'user_message', content: '/clear' }))
+    }
+    if (attempt === 'migration') {
+      migrationMaintenance.begin()
+      const drained = mock(() => {})
+      void migrationMaintenance.drain().then(drained)
+      await flushMicrotasks(20)
+      expect(drained).not.toHaveBeenCalled()
+    }
+    await flushMicrotasks(20)
     // The CLI writes the interrupted result, then the restart runs.
-    for (const callback of outputCallbacks) {
-      callback({ type: 'result', subtype: 'success', is_error: false })
+    if (attempt !== 'synchronous result') emitInterruptedResult()
+    if (attempt.endsWith('during startup')) {
+      await starting.promise
+      if (attempt === 'close during startup') closeSessionConnection(sessionId)
+      else handleWebSocket.message(second, JSON.stringify({ type: 'stop_generation' }))
+      releaseStartup.resolve()
+      await flushMicrotasks(50)
+      expect(startupSignal?.aborted).toBe(true)
+      expect(respond).toHaveBeenCalledTimes(1)
+      expect(conversationService.sendMessage).not.toHaveBeenCalled()
+      return
     }
     await flushMicrotasks(30)
     await new Promise((resolve) => setTimeout(resolve, 100))
     await flushMicrotasks(30)
 
+    if (attempt === 'queued input after restart failure') {
+      expect(respond).toHaveBeenCalledTimes(1)
+      expect(conversationService.startSession).toHaveBeenCalledTimes(1)
+      expect(conversationService.sendMessage).not.toHaveBeenCalled()
+      expect(second.sent.map(payload => JSON.parse(payload))).toContainEqual(expect.objectContaining({
+        code: 'USER_TURN_FAILED', retryable: true,
+      }))
+      return
+    }
+    if (['explicit Stop', 'close', 'clear', 'migration'].includes(attempt)) {
+      expect(conversationService.respondToPermission).toHaveBeenCalledTimes(1)
+      expect(conversationService.startSession).not.toHaveBeenCalled()
+      expect(conversationService.sendMessage).not.toHaveBeenCalled()
+      if (attempt === 'clear') expect(sessionService.clearSessionTranscript).toHaveBeenCalledTimes(1)
+      if (attempt === 'close') expect(sessionService.appendSessionMetadata).not.toHaveBeenCalled()
+      if (attempt === 'migration') await migrationMaintenance.drain()
+      if (attempt === 'explicit Stop') {
+        handleWebSocket.message(second, JSON.stringify({ type: 'user_message', content: 'Review only.' }))
+        await flushMicrotasks(100)
+        await new Promise(resolve => setTimeout(resolve, 75))
+        expect(conversationService.startSession).toHaveBeenCalledWith(sessionId, '/tmp', expect.any(String),
+          expect.objectContaining({ providerId: null, model: 'claude-sonnet-5' }))
+        expect(conversationService.sendMessage).toHaveBeenCalledTimes(1)
+        expect(conversationService.sendMessage).toHaveBeenCalledWith(sessionId, 'Review only.', undefined, expect.any(Object))
+      }
+      return
+    }
     handleWebSocket.message(second, decision)
     await flushMicrotasks(30)
     expect(conversationService.respondToPermission).toHaveBeenCalledTimes(1)
@@ -5624,6 +6341,9 @@ describe('WebSocket handler session isolation', () => {
     expect(conversationService.stopSession).toHaveBeenCalledTimes(1)
     expect(conversationService.startSession).toHaveBeenCalledTimes(1)
     expect(conversationService.sendMessage).toHaveBeenCalledTimes(1)
+    if (permissionUpdates) {
+      expect(sessionService.appendSessionMetadata).toHaveBeenCalledWith(sessionId, expect.objectContaining({ permissionMode: 'acceptEdits' }))
+    }
     // A runtime restart replaces only the lead's process; approved team
     // members are independent processes and keep working.
     expect(conversationService.stopSession).toHaveBeenCalledWith(sessionId, { keepTeamWorkers: true })
@@ -5638,7 +6358,8 @@ describe('WebSocket handler session isolation', () => {
     )
     expect(conversationService.sendMessage).toHaveBeenCalledWith(
       sessionId,
-      'The plan is approved. Continue with the implementation.',
+      attempt === 'new input' || attempt === 'input during validation'
+        ? 'Review only.' : 'The plan is approved. Continue with the implementation.',
       undefined,
       expect.objectContaining({ canSend: expect.any(Function) }),
     )
@@ -5677,7 +6398,7 @@ describe('WebSocket handler session isolation', () => {
     }))
     await flushMicrotasks(30)
 
-    expect(conversationService.setModel).toHaveBeenCalledWith(sessionId, 'deepseek-v4-flash')
+    expect(conversationService.setModel).toHaveBeenCalledWith(sessionId, 'deepseek-v4-flash', undefined, expect.any(AbortSignal))
     expect(conversationService.respondToPermission).not.toHaveBeenCalled()
     expect(sessionService.appendSessionMetadata).not.toHaveBeenCalled()
     expect(ws.sent.map((payload) => JSON.parse(payload))).toContainEqual({
@@ -6652,6 +7373,121 @@ describe('WebSocket handler session isolation', () => {
     expect(ws.sent.map(payload => JSON.parse(payload)).filter(message => message.type === 'error')).toEqual([])
   })
 
+  it('returns a superseded CLI prompt only to its sender and keeps the replacement running', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    const delivered = deferred<string>()
+    const send = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, _text, _files, options) => {
+      options?.onCommitted?.()
+      delivered.resolve(options!.messageUuid!)
+      return true
+    })
+    handleWebSocket.open(first)
+    handleWebSocket.open(second)
+    const clientMessageId = crypto.randomUUID()
+    const winner = crypto.randomUUID()
+    const prompt = (id: string, path: string) => JSON.stringify({
+      type: 'user_message', content: 'same', clientMessageId: id, attachments: [{ type: 'file', path }],
+    })
+    handleWebSocket.message(first, prompt(clientMessageId, '/first.txt'))
+    handleWebSocket.message(second, prompt(winner, '/second.txt'))
+    const committed = await delivered.promise
+    handleWebSocket.message(first, JSON.stringify({ type: 'sync_state' }))
+    const frames = first.sent.map(raw => JSON.parse(raw))
+    const winningFrames = second.sent.map(raw => JSON.parse(raw))
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]?.[2]).toEqual([{ type: 'file', path: '/second.txt' }])
+    expect(winningFrames).toContainEqual(expect.objectContaining({ type: 'status', clientMessageId: winner, stopTurnId: committed }))
+    expect(frames.find(frame => frame.clientMessageId === clientMessageId && frame.type === 'status')?.stopTurnId).toEqual(expect.any(String))
+    expect(frames.filter(frame => frame.type === 'error')).toEqual([
+      expect.objectContaining({ code: 'RUNTIME_BUSY', clientMessageId }),
+    ])
+    expect(frames).not.toContainEqual({ type: 'status', state: 'idle' })
+    expect(frames).toContainEqual(expect.objectContaining({ type: 'session_state', turnState: 'running', stopTurnId: committed }))
+    expect(winningFrames.filter(frame => frame.type === 'error')).toEqual([])
+    expect(winningFrames.some(frame => frame.clientMessageId === clientMessageId)).toBe(false)
+    expect(frames.some(frame => frame.clientMessageId === winner)).toBe(false)
+  })
+
+  it.each(['committed', 'unknown', 'vetoed'] as const)('only returns an in-flight CLI input after a proven veto (%s)', async outcome => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    const started = deferred()
+    const release = deferred()
+    const replacement = deferred()
+    spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, text, _files, options) => {
+      if (text === 'guide') {
+        options?.onCommitted?.()
+        replacement.resolve()
+        return true
+      }
+      if (outcome === 'committed') options?.onCommitted?.()
+      started.resolve()
+      await release.promise
+      if (outcome === 'unknown') throw new Error('lost write acknowledgement')
+      return outcome === 'committed' || !!options?.canSend?.()
+    })
+    handleWebSocket.open(ws)
+    const clientMessageId = crypto.randomUUID()
+    const refusals = () => ws.sent.map(raw => JSON.parse(raw)).filter(frame => frame.code === 'RUNTIME_BUSY')
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'original', clientMessageId }))
+    await started.promise
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'guide', clientMessageId: crypto.randomUUID() }))
+    await replacement.promise
+    expect(refusals()).toEqual([])
+    release.resolve()
+    await flushMicrotasks()
+    expect(refusals().map(frame => frame.clientMessageId)).toEqual(outcome === 'vetoed' ? [clientMessageId] : [])
+    expect(getSessionTurnState(sessionId)).toBe('running')
+  })
+
+  it('does not redirect a refusal when the CLI sender disconnects and a new window opens', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const replacement = makeClientSocket(sessionId)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    const started = deferred()
+    const release = deferred()
+    const committed = deferred()
+    const send = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, text, _files, options) => {
+      if (text === 'waiting') {
+        started.resolve()
+        await release.promise
+        return !!options?.canSend?.()
+      }
+      options?.onCommitted?.()
+      committed.resolve()
+      return true
+    })
+    handleWebSocket.open(first)
+    handleWebSocket.open(replacement)
+    handleWebSocket.message(first, JSON.stringify({ type: 'user_message', content: 'waiting', clientMessageId: 'original' }))
+    await started.promise
+    handleWebSocket.close(first, 1006, 'window closed')
+    const reopened = makeClientSocket(sessionId)
+    handleWebSocket.open(reopened)
+    handleWebSocket.message(replacement, JSON.stringify({ type: 'user_message', content: 'next', clientMessageId: 'next' }))
+    await committed.promise
+    release.resolve()
+    await flushMicrotasks()
+    expect(await send.mock.results[0]!.value).toBe(false)
+    const after = [...first.sent, ...reopened.sent, ...replacement.sent].map(raw => JSON.parse(raw))
+    expect(after.some(frame => frame.code === 'RUNTIME_BUSY')).toBe(false)
+    expect(getSessionTurnState(sessionId)).toBe('running')
+  })
+
   it('does not let an older failed handler clear a newer active turn', async () => {
     const sessionId = `concurrent-user-message-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)
@@ -6688,7 +7524,9 @@ describe('WebSocket handler session isolation', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(customTitleCalls).toBe(2)
 
-    const turnIds = ws.sent.map(payload => JSON.parse(payload)).filter(frame => frame.stopTurnId).map(frame => frame.stopTurnId)
+    const frames = ws.sent.map(payload => JSON.parse(payload))
+    expect(frames.some(frame => 'clientMessageId' in frame || frame.code === 'RUNTIME_BUSY')).toBe(false)
+    const turnIds = frames.filter(frame => frame.stopTurnId).map(frame => frame.stopTurnId)
     expect(turnIds).toHaveLength(2)
     expect(turnIds[1]).not.toBe(turnIds[0])
     rejectFirst(new Error('older metadata request failed'))
@@ -6986,15 +7824,26 @@ describe('resumable streams over the real session handler', () => {
     ['AskUserQuestion', 'pending'], ['AskUserQuestion', 'before receipt'], ['AskUserQuestion', 'after receipt'],
     ['AskUserQuestion', 'image rejected'],
     ['Read', 'dropped'], ['AskUserQuestion', 'dropped'],
-  ])('a cold phone sends only actionable %s decisions after desktop handoff (%s)', async (toolName, outcome) => {
+    ['AskUserQuestion', 'auto before receipt'], ['AskUserQuestion', 'auto after receipt'],
+    ['AskUserQuestion', 'worker before receipt'], ['AskUserQuestion', 'worker after receipt'],
+    ['AskUserQuestion', 'auto dropped'], ['AskUserQuestion', 'worker dropped'],
+  ])('a cold phone sends only actionable %s decisions after desktop handoff (%s)', async (toolName, scenario) => {
     const sessionId = crypto.randomUUID()
+    const worker = scenario.startsWith('worker ')
+    const ownerId = worker ? crypto.randomUUID() : sessionId
+    const outcome = scenario.replace(/^(auto|worker) /, '')
+    const automatic = outcome !== scenario
     const requestId = 'approval'
     const question = toolName === 'AskUserQuestion'
     const uncertain = outcome === 'before receipt' || outcome === 'after receipt'
     const input = question
       ? { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] }
       : { file_path: 'fixture.txt' }
-    const pending = new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]])
+    const pending = new Map([[requestId, {
+      toolName, input, autoAnswerCancelled: !automatic,
+      ...(automatic && { autoAnswerDeadline: Date.now() - 1 }),
+      ...(worker && { agentId: 'reader@fixture', displayName: 'reader' }),
+    }]])
     const received: unknown[] = []
     const dropped = outcome === 'dropped'
     let dropNext = dropped
@@ -7040,13 +7889,31 @@ describe('resumable streams over the real session handler', () => {
       onState() {}, onConnection() {}, onError(error) { throw error },
     })
     const sessions = (conversationService as any).sessions
-    sessions.set(sessionId, {
+    const owner = {
       pendingPermissionRequests: pending, sdkSocket: { send: sdkSend },
-      outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
-    })
+      outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' }, sdkMessages: [],
+      ...(worker && { teamWorker: { parentSessionId: sessionId, name: 'reader', teamName: 'fixture' } }),
+    }
+    sessions.set(ownerId, owner)
+    if (worker) {
+      sessions.set(sessionId, {
+        pendingPermissionRequests: new Map(), outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+      })
+    }
     try {
       handleWebSocket.open(desktop)
-      if (outcome !== 'pending') {
+      if (automatic) {
+        const history = { messages: [{ type: 'user', content: 'Choose blue.' }] }
+        spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+        spyOn(sessionService, 'getSessionHistoryPage').mockResolvedValue(history as never)
+        spyOn(sessionService, 'getSubagentTranscript').mockResolvedValue(history as never)
+        spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+        const decide = spyOn(questionDecision, 'decideAutoQuestionAnswers').mockResolvedValue({ 'Which?': 'blue' })
+        await (conversationService as any).autoAnswerQuestion(ownerId, owner, requestId, pending.get(requestId))
+        expect(decide).toHaveBeenCalledTimes(1)
+        expect(sdkSend).toHaveBeenCalledTimes(1)
+        expect(received).toHaveLength(outcome === 'after receipt' ? 1 : 0)
+      } else if (outcome !== 'pending') {
         handleWebSocket.message(desktop, JSON.stringify({
           type: 'permission_response', requestId, allowed: true,
           ...(question && {
@@ -7077,6 +7944,11 @@ describe('resumable streams over the real session handler', () => {
       await flushMicrotasks()
       expect(phone.connection).toBe('ready')
       expect(phone.state.permissions).toMatchObject([{ requestId, toolName }])
+      if (worker) {
+        expect(replay.map(frame => frame.agentId)).toEqual(['reader@fixture', 'reader@fixture'])
+        expect(phone.state.permissions[0]).toMatchObject({ agentId: 'reader@fixture' })
+        expect(frames(desktop).filter(frame => frame.type === 'permission_request').at(-1)?.agentId).toBe('reader@fixture')
+      }
       const notification = notificationPermissionResponse(phone.state, 'allow', requestId)
       const answer = decisionResponse({ requestId, toolName, input, allowed: true, answers: { 'Which?': 'red' } })
       const sent = phone.send(answer)
@@ -7090,17 +7962,22 @@ describe('resumable streams over the real session handler', () => {
       expect(notification).toEqual(question || uncertain ? null : answer)
       expect(replay.map(frame => !!frame.submitting)).toEqual([uncertain, uncertain])
       expect(sdkSend).toHaveBeenCalledTimes(dropped ? 2 : 1)
-      if (dropped && question) {
+      if (dropped && question && !automatic) {
         expect(replay.map(frame => frame.rejectedAttachmentAttemptId)).toEqual(['desktop-image', 'desktop-image'])
       }
       expect(received).toHaveLength(outcome === 'before receipt' ? 0 : 1)
       if (question && received.length) {
         expect(received[0]).toMatchObject({
           updatedInput: { answers: { 'Which?': uncertain ? 'blue' : 'red' } },
-          ...(uncertain && { contentBlocks: [image] }),
+          ...(uncertain && !automatic && { contentBlocks: [image] }),
         })
       }
-      if (outcome !== 'pending') {
+      if (automatic) {
+        const live = frames(desktop).filter(frame => frame.type === 'permission_request').at(-1)
+        expect(live?.autoAnswerDeadline).toBeNull()
+        expect(!!live?.submitting).toBe(uncertain)
+        expect(replay.map(frame => frame.autoAnswerDeadline)).toEqual([null, null])
+      } else if (outcome !== 'pending') {
         expect(frames(desktop).find(frame => frame.type === 'error')).toMatchObject({
           requestId, permissionType: 'tool', approvalOutcome: uncertain ? 'uncertain' : 'rejected',
         })
@@ -7122,6 +7999,23 @@ describe('resumable streams over the real session handler', () => {
       const snapshot = frames(peer).find(frame => frame.type === 'permission_requests_snapshot')
       expect(snapshot?.toolRequestIds).toEqual(uncertain ? [requestId] : [])
       deliver()
+      if (uncertain) {
+        const rewind = () => withSessionRewind(sessionId, undefined, async () => true)
+        await expect(rewind()).rejects.toThrow('The session is active')
+        const terminal = outcome === 'before receipt'
+          ? { type: 'control_cancel_request', request_id: requestId }
+          : { type: 'control_response', response: { request_id: requestId, response: { behavior: 'allow' } } }
+        conversationService.handleSdkPayload(ownerId, JSON.stringify(terminal))
+        await expect(rewind()).resolves.toBe(true)
+        conversationService.handleSdkPayload(ownerId, JSON.stringify({
+          type: 'control_request', request_id: requestId, request: { subtype: 'can_use_tool', tool_name: toolName, input },
+        }))
+        deliver()
+        expect(phone.state.permissions).toEqual([])
+        expect(phone.send(answer)).toBe(false)
+        expect(decisions).toEqual([])
+        expect(sdkSend).toHaveBeenCalledTimes(1)
+      }
     } finally {
       // ApprovalHandoff keeps unresolved requests across page disposal.
       try {
@@ -7130,6 +8024,7 @@ describe('resumable streams over the real session handler', () => {
         deliver()
       } finally {
         phone.dispose()
+        if (worker) sessions.delete(ownerId)
         sessions.delete(sessionId)
       }
     }

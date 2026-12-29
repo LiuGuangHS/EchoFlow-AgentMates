@@ -1,3 +1,4 @@
+import { isWindowsPathLike, normalizePathKey } from '../../../src/shared/projectPath'
 import type { CreateSessionInput } from './types'
 
 export type RecentProject = {
@@ -59,8 +60,14 @@ export function projectDirectory(path: string) {
 
 export function projectKey(path: string) {
   const dir = projectDirectory(path)
-  if (!/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(dir)) return dir
-  return dir.replace(/\\/g, '/').toLowerCase()
+  // A bare drive designator is relative to the current directory on that drive.
+  return dir.length > 2 && isWindowsPathLike(dir) ? normalizePathKey(dir) : dir
+}
+
+/** 只折叠草稿的比较键，提交时仍用用户选择的原路径。 */
+export function newTaskDraftKey(hostId: string, path = '') {
+  const directory = projectKey(path.trim())
+  return directory ? `${hostId}:new:${directory}` : `${hostId}:new`
 }
 
 /** Recent projects, with a typed directory listed first when it is not one of them. */

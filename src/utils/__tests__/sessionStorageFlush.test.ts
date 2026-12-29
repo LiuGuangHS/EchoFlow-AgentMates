@@ -18,7 +18,15 @@ import {
   resetProjectForTesting,
   writeAgentMetadata,
 } from '../sessionStorage.js'
-import { createAssistantMessage, normalizeMessagesForAPI } from '../messages.js'
+import {
+  dequeue,
+  enqueue,
+  getCommandQueue,
+  popAllEditable,
+  remove,
+  resetCommandQueue,
+} from '../messageQueueManager.js'
+import { createAssistantMessage, createUserMessage, normalizeMessagesForAPI } from '../messages.js'
 import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import { asAgentId, asSessionId, type SessionId } from '../../types/ids.js'
 import type { CustomTitleMessage } from '../../types/logs.js'
@@ -250,6 +258,138 @@ describe('sessionStorage flush', () => {
     expect(cliTranscript).not.toContain('must remain filtered outside desktop')
   })
 
+  describe('UUID resume timestamp ties', () => {
+    const sessionId = crypto.randomUUID()
+    const timestamp = '2026-12-01T08:00:00.000Z'
+    const prompt = {
+      type: 'user', uuid: crypto.randomUUID(), parentUuid: null,
+      message: { role: 'user', content: 'question' },
+    }
+    const reply = {
+      type: 'assistant', uuid: crypto.randomUUID(), parentUuid: prompt.uuid,
+      message: { role: 'assistant', id: 'reply', content: [{ type: 'text', text: 'answer' }] },
+    }
+    const other = {
+      ...reply, uuid: crypto.randomUUID(), message: { ...reply.message, id: 'other' },
+    }
+
+    async function resume(rows: object[]) {
+      const previousSession = getSessionId()
+      const previousDir = getSessionProjectDir()
+      const file = path.join(tmpDir, sessionId + '.jsonl')
+      const bytes = rows.map(row => JSON.stringify({
+        sessionId, cwd: tmpDir, isSidechain: false, version: '1.0.0', userType: 'external', timestamp, ...row,
+      })).join('\n') + '\n'
+      await fs.writeFile(file, bytes)
+      try {
+        switchSession(asSessionId(sessionId), tmpDir)
+        const log = await getLastSessionLog(sessionId)
+        expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+        return { messages: log?.messages.map(m => m.uuid), leaf: log?.leafUuid, summary: log?.summary }
+      } finally {
+        clearSessionMessagesCache()
+        switchSession(previousSession, previousDir)
+      }
+    }
+
+    it('recovers the child and its summary in either physical order', async () => {
+      for (const rows of [[prompt, reply], [reply, prompt]]) {
+        const log = await resume([
+          ...rows,
+          { type: 'summary', leafUuid: reply.uuid, summary: 'reply summary' },
+          { type: 'summary', leafUuid: prompt.uuid, summary: 'older summary' },
+        ])
+        expect(log).toEqual({ messages: [prompt.uuid, reply.uuid], leaf: reply.uuid, summary: 'reply summary' })
+      }
+    })
+
+    it('follows the old progress bridge to the tip, even with a later sidechain', async () => {
+      const progress = { type: 'progress', uuid: crypto.randomUUID(), parentUuid: prompt.uuid }
+      const next = { ...prompt, uuid: crypto.randomUUID(), parentUuid: reply.uuid }
+      const log = await resume([
+        prompt, progress, { ...reply, parentUuid: progress.uuid }, next,
+        { ...other, parentUuid: next.uuid, isSidechain: true, timestamp: '2026-12-01T08:00:00.001Z' },
+      ])
+      expect(log.messages).toEqual([prompt.uuid, reply.uuid, next.uuid])
+    })
+
+    it('keeps stable sibling order and never jumps to a disconnected branch', async () => {
+      const root = { ...prompt, uuid: crypto.randomUUID(), parentUuid: null }
+      const log = await resume([prompt, root, reply, other])
+      expect(log.messages).toEqual([prompt.uuid, reply.uuid])
+      expect((await resume([prompt, other, reply])).leaf).toBe(other.uuid)
+      expect((await resume([prompt, root])).leaf).toBe(prompt.uuid)
+    })
+
+    it('uses the first tied conversation leaf, including through out-of-order intermediate messages', async () => {
+      const tip = { ...prompt, uuid: crypto.randomUUID(), parentUuid: reply.uuid }
+      const system = { type: 'system', subtype: 'turn_duration', uuid: crypto.randomUUID(), parentUuid: tip.uuid }
+      expect((await resume([prompt, tip, reply, system])).messages).toEqual([prompt.uuid, reply.uuid, tip.uuid])
+      expect((await resume([prompt, reply, other, tip])).leaf).toBe(other.uuid)
+    })
+
+    it('prefers the requested session on ties while retaining inherited ancestors and unstamped history', async () => {
+      const foreign = { ...reply, sessionId: crypto.randomUUID() }
+      expect((await resume([prompt, foreign])).messages).toEqual([prompt.uuid])
+      expect((await resume([foreign, prompt])).messages).toEqual([prompt.uuid])
+      const inherited = { ...prompt, sessionId: foreign.sessionId }
+      expect((await resume([inherited, reply])).messages).toEqual([prompt.uuid, reply.uuid])
+      const legacy = [prompt, reply].map(row => ({ ...row, sessionId: undefined, isSidechain: undefined }))
+      expect((await resume(legacy)).messages).toEqual([prompt.uuid, reply.uuid])
+      expect((await resume([prompt, legacy[1]!])).messages).toEqual([prompt.uuid, reply.uuid])
+    })
+
+    it('keeps parallel blocks and results local when a message id is reused', async () => {
+      const foreign = crypto.randomUUID()
+      const sibling = { ...reply, uuid: crypto.randomUUID() }
+      const result = {
+        type: 'user', parentUuid: reply.uuid,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read', content: 'text' }] },
+      }
+      const log = await resume([
+        prompt, reply, sibling,
+        { ...reply, uuid: crypto.randomUUID(), sessionId: foreign },
+        { ...reply, uuid: crypto.randomUUID(), isSidechain: true },
+        { ...result, uuid: crypto.randomUUID(), sessionId: foreign },
+        { ...result, uuid: crypto.randomUUID(), isSidechain: true },
+        { type: 'summary', leafUuid: reply.uuid, summary: 'selected leaf' },
+        { type: 'summary', leafUuid: sibling.uuid, summary: 'parallel block' },
+      ])
+      expect(log.messages).toEqual([prompt.uuid, reply.uuid, sibling.uuid])
+      expect(log.leaf).toBe(reply.uuid)
+      expect(log.summary).toBe('selected leaf')
+    })
+
+    it('keeps the tied descendant when the clock briefly moved backwards', async () => {
+      const older = { ...reply, timestamp: '2026-12-01T07:59:59.999Z' }
+      const leaf = { ...prompt, uuid: crypto.randomUUID(), parentUuid: reply.uuid }
+      const log = await resume([prompt, older, leaf])
+      expect(log.messages).toEqual([prompt.uuid, reply.uuid, leaf.uuid])
+    })
+
+    it('keeps strict time precedence on either side of the millisecond', async () => {
+      const older = { ...reply, timestamp: '2026-12-01T07:59:59.999Z' }
+      const newer = { ...reply, timestamp: '2026-12-01T08:00:00.001Z' }
+      expect((await resume([prompt, older])).messages).toEqual([prompt.uuid])
+      expect((await resume([newer, prompt])).messages).toEqual([prompt.uuid, reply.uuid])
+      const offset = { ...reply, timestamp: '2026-12-01T09:00:00+01:00' }
+      expect((await resume([prompt, offset])).leaf).toBe(reply.uuid)
+      const system = { type: 'system', subtype: 'turn_duration', uuid: crypto.randomUUID(), parentUuid: reply.uuid }
+      expect((await resume([prompt, reply, { ...system, timestamp: newer.timestamp }])).leaf).toBe(system.uuid)
+    })
+
+    it('keeps old missing parents, invalid times and unrelated cycles out of the chosen branch', async () => {
+      const missing = { ...reply, parentUuid: crypto.randomUUID() }
+      const invalid = { ...reply, timestamp: 'unknown' }
+      expect((await resume([prompt, missing])).leaf).toBe(prompt.uuid)
+      expect((await resume([prompt, invalid])).leaf).toBe(prompt.uuid)
+      expect((await resume([{ ...reply, isSidechain: true }])).messages).toBeUndefined()
+      const loop = { ...reply, parentUuid: other.uuid }
+      const loopBack = { ...other, parentUuid: loop.uuid }
+      expect((await resume([prompt, loop, loopBack])).messages).toEqual([prompt.uuid])
+    })
+  })
+
   it('resumes legacy JSONL across consecutive progress entries and appends after both tool results', async () => {
     const sessionId = crypto.randomUUID()
     const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`)
@@ -313,6 +453,119 @@ describe('sessionStorage flush', () => {
     } finally {
       clearSessionMessagesCache()
       switchSession(previousSession, previousDir)
+    }
+  })
+
+  const keptUuid = 'cccccccc-1111-4111-8111-cccccccccccc'
+  const system = { type: 'system' }
+  it.each([
+    { kind: 'an object', row: system, root: keptUuid, removedUuids: { 0: keptUuid, length: 1 } },
+    // A string was iterated character by character, matching short legacy IDs.
+    { kind: 'a string', row: system, root: 'x', removedUuids: 'xyz' },
+    { kind: 'a non-string element', row: system, root: keptUuid, removedUuids: [keptUuid, null] },
+    { kind: 'a malformed UUID', row: system, root: keptUuid, removedUuids: [keptUuid, 'not-a-uuid'] },
+    {
+      kind: 'a user message extension',
+      row: { type: 'user', message: { role: 'user', content: 'also keep' } },
+      root: keptUuid,
+      removedUuids: [keptUuid],
+    },
+  ])('ignores $kind in legacy JSONL removal data but replays a valid snip', async fixture => {
+    const { root, removedUuids } = fixture
+    const sessionId = crypto.randomUUID()
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`)
+    const preserved = crypto.randomUUID()
+    const first = crypto.randomUUID()
+    const second = crypto.randomUUID()
+    const boundary = crypto.randomUUID()
+    const leaf = crypto.randomUUID()
+    const rows = [
+      { type: 'user', uuid: root, parentUuid: null, message: { role: 'user', content: 'keep' } },
+      { ...fixture.row, uuid: preserved, parentUuid: root, snipMetadata: { removedUuids } },
+      { type: 'user', uuid: first, parentUuid: preserved, message: { role: 'user', content: 'remove A' } },
+      { type: 'user', uuid: second, parentUuid: first, message: { role: 'user', content: 'remove B' } },
+      {
+        type: 'system', uuid: boundary, parentUuid: second, futureField: 'retained',
+        snipMetadata: { removedUuids: [first, second], futureMetadata: 42 },
+      },
+      { type: 'user', uuid: leaf, parentUuid: boundary, message: { role: 'user', content: 'continue' } },
+    ]
+    const legacy = rows.map((row, index) => JSON.stringify({
+      sessionId, cwd: tmpDir, userType: 'external', version: '1.0.0', isSidechain: false,
+      timestamp: new Date(1_700_000_000_000 + index).toISOString(), ...row,
+    })).join('\n') + '\n'
+    await fs.writeFile(transcriptPath, legacy)
+
+    const { loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+    const resumed = await loadMessagesFromJsonlPath(transcriptPath)
+    expect(resumed.messages).toHaveLength(4)
+    expect(resumed.messages).toMatchObject([
+      { uuid: root },
+      { uuid: preserved, snipMetadata: { removedUuids } },
+      { uuid: boundary },
+      { uuid: leaf },
+    ])
+
+    const { messages } = await loadTranscriptFile(transcriptPath)
+    expect(messages.size).toBe(4)
+    expect(messages.has(first)).toBe(false)
+    expect(messages.has(second)).toBe(false)
+    expect(messages.get(boundary)).toMatchObject({
+      parentUuid: preserved, futureField: 'retained',
+      snipMetadata: { removedUuids: [first, second], futureMetadata: 42 },
+    })
+    expect(await fs.readFile(transcriptPath, 'utf8')).toBe(legacy)
+  })
+
+  it('restores only editable queue items and records each operation in the session', async () => {
+    const transcriptPath = getTranscriptPathForSession(getSessionId())
+    resetCommandQueue()
+    try {
+      await recordTranscript([createUserMessage({ content: 'start queue' })])
+      enqueue({ mode: 'task-notification', value: 'notification' })
+      enqueue({ mode: 'prompt', value: 'hidden', isMeta: true })
+      enqueue({ mode: 'prompt', value: 'draft' })
+
+      const restored = popAllEditable('', 0)
+      expect(restored).toEqual({ text: 'draft', cursorOffset: 5, images: [] })
+      expect(popAllEditable('', 0)).toBeUndefined()
+      expect(getCommandQueue().map(command => command.value)).toEqual(['notification', 'hidden'])
+      expect(dequeue()?.value).toBe('notification')
+      remove(getCommandQueue())
+      await flushSessionStorage()
+
+      const entries = (await fs.readFile(transcriptPath, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line))
+        .filter(entry => entry.type === 'queue-operation')
+      expect(entries.map(entry => [entry.operation, entry.content])).toEqual([
+        ['enqueue', 'notification'],
+        ['enqueue', 'hidden'],
+        ['enqueue', 'draft'],
+        ['popAll', 'draft'],
+        ['dequeue', undefined],
+        ['remove', undefined],
+      ])
+      for (const entry of entries) {
+        expect(entry.sessionId).toBe(getSessionId())
+        expect(new Date(entry.timestamp).toISOString()).toBe(entry.timestamp)
+      }
+    } finally {
+      resetCommandQueue()
+      await flushSessionStorage()
+    }
+  })
+
+  it('does not advance the cursor for an empty queued item', async () => {
+    resetCommandQueue()
+    try {
+      enqueue({ mode: 'prompt', value: '' })
+      enqueue({ mode: 'bash', value: 'echo' })
+      expect(popAllEditable('text', 1)).toEqual({ text: 'echo\ntext', cursorOffset: 6, images: [] })
+    } finally {
+      resetCommandQueue()
+      await flushSessionStorage()
     }
   })
 

@@ -278,6 +278,118 @@ describe('background session turn admission', () => {
     expect(getSessionTurnState(f.sessionId)).toBe('idle')
   })
 
+  it.each(['reserve', 'launch', 'before send', 'after send'])('a scheduled turn keeps the reserving host through %s', async phase => {
+    const f = scheduledFixture()
+    const release = mock(async () => {})
+    const events: string[] = []
+    const unsubscribe = observeSessionTurns(event => { events.push(event.type) })
+    const replacement = mock(async () => { throw new Error('replacement is full') })
+    let disposeReplacement: (() => void) | undefined
+    const replace = () => {
+      disposeReplacement = turnEvents.registerSessionTurnAdmissionGuard(replacement, async () => false)
+    }
+    let attempts = 0
+    let ownsReservation: boolean | undefined
+    const dispose = turnEvents.registerSessionTurnAdmissionGuard(async (_id, canAdmit) => {
+      if (++attempts === 1) throw new ApiError(409, 'Full', 'SESSION_WORKER_CAPACITY')
+      if (phase === 'reserve') replace()
+      ownsReservation = canAdmit()
+      return { release }
+    })
+    const writes = mock(() => {})
+    if (phase === 'launch') {
+      spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async () => {
+        replace()
+        return null
+      })
+    }
+    f.control.mockImplementationOnce(async (_id, _request, _ms, _signal, canSend, beforeSend) => {
+      if (!canSend?.()) throw new Error('cancelled before receipt')
+      await beforeSend?.()
+      if (!canSend?.()) throw new Error('cancelled before write')
+      writes()
+      if (phase === 'after send') replace()
+      return { status: 'queued' }
+    })
+    try {
+      const submission = submitScheduledTaskTurn(f.sessionId, 'Check', {
+        serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occurrence',
+        signal: new AbortController().signal,
+        scheduledTask: { taskId: 'task', runId: 'run', scheduledFor: '2026-10-26T01:00:00Z', taskName: 'Check' },
+        beforeSend: async () => {
+          if (phase === 'before send') replace()
+          return true
+        },
+      })
+      if (phase === 'after send') {
+        expect(await submission).toEqual({ status: 'queued' })
+        expect(writes).toHaveBeenCalledTimes(1)
+        expect(release).not.toHaveBeenCalled()
+      } else {
+        await expect(submission).rejects.toThrow()
+        expect(writes).not.toHaveBeenCalled()
+        expect(release).toHaveBeenCalledTimes(1)
+        expect(getSessionTurnState(f.sessionId)).toBe('idle')
+        expect(events).not.toContain('input-committed')
+        if (phase !== 'before send') expect(events).not.toContain('user-input')
+      }
+      expect(attempts).toBe(2)
+      expect(ownsReservation).toBe(phase !== 'reserve')
+      expect(replacement).not.toHaveBeenCalled()
+      expect(f.interrupt).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+      disposeReplacement?.()
+      dispose()
+      f.drained.abort()
+    }
+  })
+
+  it.each(['available', 'cancelled', 'waiting abort', 'host replacement', 'user stop'])('a scheduled turn losing the last worker slot waits before writing until %s', async outcome => {
+    const f = scheduledFixture()
+    const controller = new AbortController()
+    const capacity = new ApiError(409, 'No free worker', 'SESSION_WORKER_CAPACITY')
+    const firstAdmission = Promise.withResolvers<void>()
+    let attempts = 0
+    const replacement = mock(async () => ({ release: async () => {} }))
+    let releaseHost: (() => void) | undefined
+    const dispose = turnEvents.registerSessionTurnAdmissionGuard(async () => {
+      if (++attempts === 1) {
+        firstAdmission.resolve()
+        throw capacity
+      }
+      return { release: async () => {} }
+    })
+    try {
+      const submission = submitScheduledTaskTurn(f.sessionId, 'Check', {
+        serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occurrence', signal: controller.signal,
+        scheduledTask: { taskId: 'task', runId: 'run', scheduledFor: '2026-10-26T01:00:00Z', taskName: 'Check' },
+      })
+      await firstAdmission.promise
+      expect(f.control).not.toHaveBeenCalled()
+      if (outcome !== 'available') {
+        if (outcome !== 'cancelled') await new Promise(resolve => setImmediate(resolve))
+        if (outcome === 'host replacement') releaseHost = turnEvents.registerSessionTurnAdmissionGuard(replacement)
+        else if (outcome === 'user stop') stopSessionTurn(f.sessionId)
+        else controller.abort()
+        await expect(submission).rejects.toThrow()
+        expect(attempts).toBe(1)
+        expect(replacement).not.toHaveBeenCalled()
+        expect(f.interrupt).not.toHaveBeenCalled()
+        expect(f.control).not.toHaveBeenCalled()
+        expect(getSessionTurnState(f.sessionId)).toBe('idle')
+      } else {
+        expect(await submission).toEqual({ status: 'queued' })
+        expect(attempts).toBe(2)
+        expect(f.control).toHaveBeenCalledTimes(1)
+      }
+    } finally {
+      releaseHost?.()
+      dispose()
+      f.drained.abort()
+    }
+  })
+
   it('uses the shared control turn without any renderer and observes completion', async () => {
     const callbacks = fixture()
     const control = spyOn(conversationService, 'requestControl').mockResolvedValue({ status: 'queued' })
@@ -324,6 +436,58 @@ describe('background session turn admission', () => {
     const sent: any[] = []
     return { data: { sessionId, connectedAt: Date.now(), channel: 'client' as const, sdkToken: null, serverHost: '127.0.0.1', serverPort: 1234 }, send: mock((value: string) => { sent.push(JSON.parse(value)); return 1 }), close: mock(() => {}), sent }
   }
+
+  it.each(['unreadable', 'missing', 'legacy'])('handles a cold %s session without changing its project authority', async source => {
+    fixture()
+    const { ensureCliSessionStartedForControl } = await import('../ws/handler.js')
+    const id = source === 'legacy' ? 'named-live-channel' : crypto.randomUUID()
+    const lookup = spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(null)
+    if (source === 'unreadable') lookup.mockRejectedValue(new Error('Storage unavailable'))
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const attempt = ensureCliSessionStartedForControl(id, new URL('http://127.0.0.1:1234'))
+    if (source === 'legacy') {
+      await attempt
+      expect(start).toHaveBeenCalledTimes(1)
+      expect(start.mock.calls[0]?.[3]?.resumeInterruptedTurn).toBe(false)
+    } else {
+      await expect(attempt).rejects.toMatchObject({ code: source === 'missing' ? 'SESSION_DELETED' : 'WORKDIR_INVALID' })
+      expect(start).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(['registered', 'initially absent'])('revokes a %s admission when the host changes while preparing a manual input', async mode => {
+    fixture()
+    const release = mock(async () => {})
+    const dispose = mode === 'registered'
+      ? turnEvents.registerSessionTurnAdmissionGuard(async () => ({ release })) : undefined
+    let disposeReplacement: (() => void) | undefined
+    const writes = mock(() => {})
+    const send = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, _text, _attachments, options) => {
+      disposeReplacement = turnEvents.registerSessionTurnAdmissionGuard(async () => { throw new Error('full') })
+      if (mode === 'initially absent') disposeReplacement()
+      if (!options?.canSend?.()) return false
+      writes()
+      return true
+    })
+    const events: string[] = []
+    const unsubscribe = observeSessionTurns(event => { events.push(event.type) })
+    try {
+      const ws = userSocket('stale-worker')
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Inspect' }))
+      for (let i = 0; i < 70; i++) await Promise.resolve()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(writes).not.toHaveBeenCalled()
+      expect(events).toEqual(['user-input'])
+      expect(ws.sent).toContainEqual(expect.objectContaining({ type: 'error', code: 'SESSION_ADMISSION_CHANGED', retryable: true }))
+      expect(getSessionTurnState('stale-worker')).toBe('idle')
+      expect(release).toHaveBeenCalledTimes(mode === 'registered' ? 1 : 0)
+    } finally {
+      unsubscribe()
+      disposeReplacement?.()
+      dispose?.()
+    }
+  })
 
   it('rejects a capacity-denied manual turn before SDK delivery without reporting worker failure', async () => {
     fixture()

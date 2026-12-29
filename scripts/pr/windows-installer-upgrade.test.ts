@@ -6,8 +6,10 @@ import { join, resolve } from 'node:path'
 import { parse, stringify } from 'yaml'
 import { selectUpgradePackages, verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
 import { DIRECT_GITHUB_RELEASE_FEED_URL } from '../../desktop/electron/services/updateFeed'
+import { PRODUCT_IDENTITY } from '../../desktop/src/lib/productIdentity.generated'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
+import { releaseAssetBytes } from './release-asset-fixture'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const version = '1.10.0'
@@ -79,7 +81,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     'linux-x86_64.AppImage', 'linux-amd64.deb', 'linux-x86_64.rpm',
     'linux-arm64.AppImage', 'linux-arm64.deb', 'linux-aarch64.rpm',
   ]) {
-    writeFileSync(join(payloads, prefix + suffix), prefix + suffix)
+    writeFileSync(join(payloads, prefix + suffix), releaseAssetBytes(prefix + suffix))
   }
   expect(readdirSync(payloads)).toHaveLength(18)
   const oldAssets = []
@@ -93,13 +95,14 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     oldAssets.push({ name: oldName, state: 'uploaded', digest: 'sha256:' + previousSha256 })
     const url = prefix + update
     if (macos === 'signed' || !target.startsWith('macos')) {
-      const file = { url, size: url.length, sha512: createHash('sha512').update(url).digest('base64') }
+      const bytes = readFileSync(join(payloads, url))
+      const file = { url, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
       writeFileSync(join(raw, channel.slice(0, -4) + '-' + target + '.yml'), stringify({ version: candidate, files: [file] }))
     }
     const snapshot = Object.fromEntries(['settings', 'providers', 'sessions', 'skills', 'agents', 'memory',
       'pets', 'customRoot', 'attachments', 'subagents', 'tasks'].map(key => [key, hash(key)]))
     writeFileSync(join(directory, 'upgrade.json'), JSON.stringify({
-      schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, installerSha256: hash(prefix + installer),
+      schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, installerSha256: hash(readFileSync(join(payloads, prefix + installer))),
       previousSha256, previousVersion: previous, freshVersion: candidate, upgradedVersion: candidate,
       relaunchVersion: candidate, interrupted: true, retryVersion: candidate,
       before: snapshot, after: snapshot, relaunched: snapshot, recovered: snapshot,
@@ -135,7 +138,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
       const path = join(evidence, target, 'upgrade.json')
       const feed = {
         metadataUrl: DIRECT_GITHUB_RELEASE_FEED_URL + channel, metadataSha256: hash(readFileSync(join(metadata, channel))),
-        downloadUrl: DIRECT_GITHUB_RELEASE_FEED_URL + prefix + update, downloadedSha256: hash(prefix + update),
+        downloadUrl: DIRECT_GITHUB_RELEASE_FEED_URL + prefix + update, downloadedSha256: hash(readFileSync(join(payloads, prefix + update))),
         restartedVersion: candidate,
       }
       writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), feed }))
@@ -453,6 +456,19 @@ test.each(['signed', 'unsigned'] as const)('artifacts require the exact %s paylo
   await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Unexpected or missing')
 })
 
+test.each(['zip', 'dmg'])('rejects a cross-architecture macOS %s map even with its own matching receipt', async extension => {
+  const macos = extension === 'zip' ? 'signed' : 'unsigned'
+  fixture(macos)
+  const config = { bundle, version, sha, phase: 'artifacts', macos }
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ phase: 'artifacts' })
+  const path = join(payloads, prefix + 'mac-x64.' + extension + '.blockmap')
+  const other = readFileSync(join(payloads, prefix + 'mac-arm64.' + extension + '.blockmap'))
+  writeFileSync(path, other)
+  receipt()
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow(extension + '.blockmap')
+  expect(readFileSync(path)).toEqual(other)
+})
+
 test('checks the flat bundle through the offline CLI and rejects modified blockmaps', () => {
   fixture()
   rmSync(evidence, { recursive: true })
@@ -542,6 +558,35 @@ test('requires ordinary-user Windows upgrade evidence tied to the original insta
   report.checks['previous-version-upgrade'] = { ...upgrade, source: { ...upgrade.source, sha256: hash('wrong') } }
   writeFileSync(path, JSON.stringify(report))
   await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Windows installer report mismatch')
+})
+
+test.each(['candidate_version', 'run_id'])('does not downgrade a partial frozen receipt with %s to legacy evidence', async field => {
+  const config = fixture('unsigned', '0.8.0', false, '0.8.1')
+  const path = join(evidence, 'previous.json')
+  const original = JSON.parse(readFileSync(path, 'utf8'))
+  writeFileSync(path, JSON.stringify({ ...original, id: 42, [field]: field === 'run_id' ? 1 : config.version }))
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('previous_release_sha')
+})
+
+test('cross-checks the comparison report with the frozen release and keeps the coverage base independent', async () => {
+  const config = fixture('signed', '0.8.0', false, '0.8.1')
+  const path = join(evidence, 'previous.json')
+  const legacy = JSON.parse(readFileSync(path, 'utf8'))
+  const frozen = { ...legacy, id: 42, previous_release_sha: 'c'.repeat(40), candidate_sha: sha, candidate_version: config.version, run_id: 1 }
+  const comparison = { coverage_base_sha: 'd'.repeat(40), previous_release_sha: frozen.previous_release_sha, candidate_sha: sha }
+  const report = join(evidence, 'comparison.json')
+  writeFileSync(path, JSON.stringify(frozen))
+  writeFileSync(report, JSON.stringify(comparison))
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ previous: '0.8.0' })
+  rmSync(report)
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('comparison.json')
+  for (const change of [{ candidate_sha: 'e'.repeat(40) }, { previous_release_sha: 'e'.repeat(40) }, { coverage_base_sha: null }]) {
+    writeFileSync(report, JSON.stringify({ ...comparison, ...change }))
+    await expect(verifyDesktopUpgrade(config)).rejects.toThrow('comparison.json')
+  }
+  writeFileSync(report, JSON.stringify(comparison))
+  writeFileSync(path, JSON.stringify(legacy))
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('previous.json')
 })
 
 test('binds the Windows target, installed version and reopened session to the candidate receipt', async () => {
@@ -692,6 +737,47 @@ test.each(['signed', 'unsigned'] as const)('checks published feed origins, hashe
     writeFileSync(path, JSON.stringify({ ...record, feed: { ...record.feed, ...change } }))
     await expect(verifyDesktopUpgrade(config)).rejects.toThrow('linux-arm64')
   }
+})
+
+test.each(['0.7.7', '0.8.0'])('accepts the original update request URLs only from the pinned legacy client (previous %s)', async previous => {
+  const config = fixture('unsigned', previous, true, '0.8.1')
+  const path = join(evidence, 'windows-x64', 'upgrade.json')
+  const record = JSON.parse(readFileSync(path, 'utf8'))
+  const originalRepo = PRODUCT_IDENTITY.legacyRepoUrls[0] + '/releases/latest/download/'
+  const metadataUrl = PRODUCT_IDENTITY.legacyDocsUrls[0] + '/update/latest.yml'
+  const downloadUrl = originalRepo + 'EchoFlow-AgentMates-0.8.1-win-x64.exe'
+  const checkFeed = (change: Partial<Record<'metadataUrl' | 'downloadUrl' | 'downloadedSha256' | 'restartedVersion', string>>) => {
+    writeFileSync(path, JSON.stringify({ ...record, feed: { ...record.feed, ...change } }))
+    return verifyDesktopUpgrade(config)
+  }
+  for (const request of [
+    { metadataUrl }, { downloadUrl },
+    { metadataUrl: originalRepo + 'latest.yml', downloadUrl: 'https://gh-proxy.org/' + downloadUrl },
+  ]) {
+    if (previous === '0.7.7') await expect(checkFeed(request)).resolves.toMatchObject({ officialFeeds: 'reports-only' })
+    else await expect(checkFeed(request)).rejects.toThrow('Official update evidence mismatch for windows-x64')
+  }
+  for (const request of [
+    { metadataUrl: metadataUrl + '?other' }, { downloadUrl: downloadUrl.replace('win-x64', 'win-arm64') },
+    { metadataUrl, downloadUrl, downloadedSha256: hash('wrong') }, { metadataUrl, downloadUrl, restartedVersion: previous },
+  ]) {
+    await expect(checkFeed(request)).rejects.toThrow('Official update evidence mismatch for windows-x64')
+  }
+})
+
+test('limits old domain evidence to the correct AppImage channel and excludes signed macOS', async () => {
+  const config = fixture('signed', '0.7.7', true, '0.8.1')
+  const original = PRODUCT_IDENTITY.legacyDocsUrls[0] + '/update/'
+  const checkChannel = (target: string, channel: string) => {
+    const path = join(evidence, target, 'upgrade.json')
+    const record = JSON.parse(readFileSync(path, 'utf8'))
+    record.feed.metadataUrl = original + channel
+    writeFileSync(path, JSON.stringify(record))
+    return verifyDesktopUpgrade(config)
+  }
+  await expect(checkChannel('linux-arm64', 'latest-linux.yml')).rejects.toThrow('Official update evidence mismatch for linux-arm64')
+  await expect(checkChannel('linux-arm64', 'latest-linux-arm64.yml')).resolves.toMatchObject({ officialFeeds: 'reports-only' })
+  await expect(checkChannel('macos-arm64', 'latest-mac.yml')).rejects.toThrow('Official update evidence mismatch for macos-arm64')
 })
 
 test('rejects duplicate release entries, a nested asset and an unexpected unsigned macOS channel', async () => {

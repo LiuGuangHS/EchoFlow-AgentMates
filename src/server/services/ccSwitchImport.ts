@@ -898,11 +898,11 @@ export async function readCcSwitchProviders(
   let reason: CcSwitchUnavailableReason | undefined
 
   const sqliteResult = await readProvidersFromSqlite(path.join(configDir, CC_SWITCH_DB_FILE))
-  if (sqliteResult.ok) {
+  if (sqliteResult.ok === false) {
+    reason = sqliteResult.reason
+  } else {
     rows = sqliteResult.rows
     source = 'sqlite'
-  } else {
-    reason = sqliteResult.reason
   }
 
   // The legacy JSON store is only trustworthy when there is no database at
@@ -912,12 +912,12 @@ export async function readCcSwitchProviders(
   // stale base URLs — as a normal, successful scan. Report the failure instead.
   if (rows === null && reason === 'not-found') {
     const legacyResult = await readProvidersFromLegacyJson(configDir)
-    if (legacyResult.ok) {
+    if (legacyResult.ok === false) {
+      reason = legacyResult.reason
+    } else {
       rows = legacyResult.rows
       source = 'json'
       reason = undefined
-    } else {
-      reason = legacyResult.reason
     }
   }
 

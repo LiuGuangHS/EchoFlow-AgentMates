@@ -1,8 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { rawRecordDiagnosticEvent } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
+import { sessionCollaborationApi } from '../api/sessionCollaboration'
 import { PhoneWorkspace } from '../lib/phoneWorkspace'
+import type { WorkspaceEvent, WorkspaceRequest } from '../../../src/shared/phoneWorkspace'
+import { ContentRouter } from '../components/layout/ContentRouter'
 
 const originalRangeGetClientRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
 const originalRangeGetBoundingClientRect = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect')
@@ -12,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   appendPrompt: vi.fn(async () => ({ ok: true })),
   optimizeDraft: vi.fn(),
   listSessions: vi.fn(),
+  getGitInfo: vi.fn(),
   getRepositoryContext: vi.fn(),
   getMessages: vi.fn(),
   getSlashCommands: vi.fn(),
@@ -26,6 +32,8 @@ const mocks = vi.hoisted(() => ({
   getProviderAuthStatus: vi.fn(),
   wsClearHandlers: vi.fn(),
   wsConnect: vi.fn(),
+  firstOpen: vi.fn(async (_id: string, _signal?: AbortSignal) => true),
+  synchronized: vi.fn(() => true),
   wsOnMessage: vi.fn(),
   wsSend: vi.fn(),
   wsDisconnect: vi.fn(),
@@ -34,6 +42,7 @@ const mocks = vi.hoisted(() => ({
   webviewUnlisten: vi.fn(),
   isMobile: false,
   workspace: null as { projectRoot?: string } | null,
+  usePhoneSocket: false,
   isTauriRuntime: false,
   voiceSupported: vi.fn(() => false),
   voiceStartRecording: vi.fn(),
@@ -50,7 +59,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../lib/phoneWorkspace', async importOriginal => ({
   ...await importOriginal<typeof import('../lib/phoneWorkspace')>(),
   getPhoneWorkspace: () => mocks.workspace,
+  getPhoneTransport: () => mocks.usePhoneSocket ? mocks.workspace : null,
 }))
+
+vi.mock('./ActiveSession', () => ({ ActiveSession: () => null }))
+vi.mock('../components/workbench/WorkspaceBrowserGuestLayer', () => ({ WorkspaceBrowserGuestLayer: () => null }))
 
 vi.mock('../api/client', async (importOriginal) => ({
   ...await importOriginal<typeof import('../api/client')>(),
@@ -63,6 +76,7 @@ vi.mock('../api/sessions', () => ({
     appendPrompt: mocks.appendPrompt,
     optimizeDraft: mocks.optimizeDraft,
     list: mocks.listSessions,
+    getGitInfo: mocks.getGitInfo,
     getRepositoryContext: mocks.getRepositoryContext,
     getMessages: mocks.getMessages,
     getSlashCommands: mocks.getSlashCommands,
@@ -125,10 +139,14 @@ vi.mock('../api/cliTasks', () => ({
   },
 }))
 
-vi.mock('../api/websocket', () => ({
-  wsManager: {
+vi.mock('../api/websocket', async importOriginal => {
+  const { wsManager } = await importOriginal<typeof import('../api/websocket')>()
+  const stub = {
     clearHandlers: mocks.wsClearHandlers,
     connect: mocks.wsConnect,
+    isConnected: () => true,
+    waitForInitialOpen: mocks.firstOpen,
+    isSynchronized: mocks.synchronized,
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
       handler('connecting')
       return () => {}
@@ -136,8 +154,9 @@ vi.mock('../api/websocket', () => ({
     onMessage: mocks.wsOnMessage,
     send: mocks.wsSend,
     disconnect: mocks.wsDisconnect,
-  },
-}))
+  }
+  return { get wsManager() { return mocks.usePhoneSocket ? wsManager : stub } }
+})
 
 vi.mock('../hooks/useMobileViewport', () => ({
   useMobileViewport: () => mocks.isMobile,
@@ -175,20 +194,28 @@ vi.mock('@/components/layout/ProjectEditorModal', () => ({
   ProjectEditorModal: () => null,
 }))
 
-vi.mock('../components/controls/PermissionModeSelector', () => ({
-  PermissionModeSelector: ({ compact, value, onChange, menuAlign }: { compact?: boolean; value?: string; onChange?: (mode: string) => void; menuAlign?: string }) => (
-    <button
-      type="button"
-      data-testid="permission-mode-selector"
-      data-compact={compact ? 'true' : 'false'}
-      data-menu-align={menuAlign}
-      aria-label={`Permission mode: ${value ?? 'default'}`}
-      onClick={() => onChange?.('auto')}
-    >
-      {value ?? 'default'}
-    </button>
-  ),
-}))
+vi.mock('../components/controls/PermissionModeSelector', async importOriginal => {
+  const React = await vi.importActual<typeof import('react')>('react')
+  const { PermissionModeSelector } = await importOriginal<typeof import('../components/controls/PermissionModeSelector')>()
+  return {
+    PermissionModeSelector: React.forwardRef<React.ComponentRef<typeof PermissionModeSelector>, React.ComponentProps<typeof PermissionModeSelector>>((props, ref) => {
+      if (mocks.usePhoneSocket) return <PermissionModeSelector {...props} ref={ref} />
+      const { compact, value, onChange, menuAlign } = props
+      return (
+        <button
+          type="button"
+          data-testid="permission-mode-selector"
+          data-compact={compact ? 'true' : 'false'}
+          data-menu-align={menuAlign}
+          aria-label={`Permission mode: ${value ?? 'default'}`}
+          onClick={() => onChange?.('auto')}
+        >
+          {value ?? 'default'}
+        </button>
+      )
+    }),
+  }
+})
 
 vi.mock('../components/controls/ModelSelector', async () => {
   const React = await vi.importActual<typeof import('react')>('react')
@@ -209,8 +236,11 @@ vi.mock('../components/controls/ModelSelector', async () => {
 })
 
 import { EmptySession } from './EmptySession'
+import { ChatInput } from '../components/chat/ChatInput'
 import { ApiError } from '../api/client'
+import { wsManager } from '../api/websocket'
 import { useChatStore } from '../stores/chatStore'
+import { installHiddenSessionRelease } from '../stores/hiddenSessionRelease'
 import { useProviderStore } from '../stores/providerStore'
 import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -335,6 +365,7 @@ describe('EmptySession', () => {
     useWorkflowStore.setState(initialWorkflowState, true)
 
     mocks.createSession.mockResolvedValue({ sessionId: 'draft-session' })
+    mocks.getGitInfo.mockResolvedValue(null)
     mocks.getRepositoryContext.mockResolvedValue(okRepositoryContext())
     mocks.listSessions.mockResolvedValue({
       sessions: [{
@@ -408,9 +439,181 @@ describe('EmptySession', () => {
     apiFormat: 'anthropic' as const, hasApiKey: true, models: { main: 'ready-model', haiku: '', sonnet: '', opus: '' },
   }
 
+  function phoneDrafts(projectRoot?: string) {
+    const workspace = new PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = projectRoot
+    workspace.remote = !projectRoot
+    mocks.workspace = workspace
+    mocks.isMobile = true
+    useSettingsStore.setState({ agentTeamsEnabled: true })
+    useProviderStore.setState({ providers: [phoneProvider], activeId: phoneProvider.id, hasLoadedProviders: true })
+    return workspace
+  }
+
+  async function openDraft(origin: string) {
+    await act(async () => useUIStore.getState().startNewSessionDraft(origin))
+  }
+
+  it.each([true, false])('restores all Android project draft fields after A/B/A and reactivates A (local=%s)', async local => {
+    const workspace = phoneDrafts(local ? '/projects' : undefined)
+    const a = '/projects/A'
+    const b = '/projects/B'
+    workspace.saveNewDraft({
+      input: 'inspect @notes.md', workDir: a, team: true,
+      attachments: [{ id: 'file1', type: 'file', name: 'guide.md', data: 'data:text/plain;base64,YQ==' }],
+      mentions: [{ label: 'notes.md', path: a + '/notes.md', tokenOrdinal: 0, isDirectory: false }],
+    }, a)
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('inspect @notes.md')
+    fireEvent.click(screen.getByRole('button', { name: 'Fix the failing tests' }))
+    await openDraft(b)
+    expect(getComposerText()).toBe('')
+    expect(screen.queryByText('guide.md')).toBeNull()
+    expect(document.querySelector('.composer-mention')).toBeNull()
+    expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+    setComposerText('only B')
+
+    await openDraft(a)
+    expect(getComposerText()).toBe('inspect @notes.md\nFix the failing tests')
+    expect(screen.getByText('guide.md')).toBeVisible()
+    expect(document.querySelector('.composer-mention')).toHaveAttribute('data-mention-path', a + '/notes.md')
+    expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+    expect(workspace.newDraft?.input).toBe(getComposerText())
+    expect(workspace.getProjectDraft(b)?.input).toBe('only B')
+    await openDraft(b)
+    expect(getComposerText()).toBe('only B')
+    setComposerText('')
+    expect(workspace.getProjectDraft(b)).toBeUndefined()
+    expect(workspace.newDraft).toBeUndefined()
+    expect(workspace.getProjectDraft(a)?.attachments[0]?.name).toBe('guide.md')
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps Android origin A when changing its send target to B, including on cold restore and send', async () => {
+    const workspace = phoneDrafts('/projects')
+    mocks.createSession.mockResolvedValueOnce({ sessionId: 'redirected-project' })
+    const a = '/projects/A'
+    const b = '/projects/B'
+    workspace.saveNewDraft({ input: 'only B', workDir: b, attachments: [], mentions: [], team: false }, b)
+    await openDraft(a)
+    const first = render(<ContentRouter />)
+    setComposerText('from A')
+    const composer = getComposerElement()
+    fireEvent.click(screen.getByRole('button', { name: 'A' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), { target: { value: 'B' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    await openDraft(a)
+    expect(getComposerElement()).toBe(composer)
+    expect(workspace.getProjectDraft(b)?.input).toBe('only B')
+    expect(workspace.getProjectDraft(a)).toMatchObject({ input: 'from A', workDir: b })
+    await openDraft(b)
+    expect(getComposerText()).toBe('only B')
+    await openDraft(a)
+    first.unmount()
+    useUIStore.setState({ newSessionDraft: null })
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('from A')
+    expect(screen.getByRole('button', { name: 'B' })).toBeVisible()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ workDir: b }))
+    expect(mocks.wsSend).toHaveBeenCalledWith('redirected-project', expect.objectContaining({ content: 'from A' }))
+    expect(workspace.getProjectDraft(a)).toBeUndefined()
+    expect(workspace.getProjectDraft(b)?.input).toBe('only B')
+  })
+
+  it('keeps an Android team-only draft with no selected directory distinct from the filesystem root', async () => {
+    const workspace = phoneDrafts()
+    workspace.saveNewDraft({ input: '', workDir: '', attachments: [], mentions: [], team: true }, '')
+    render(<ContentRouter />)
+    expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+    await openDraft('/')
+    expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+    setComposerText('root')
+    await openDraft('')
+    expect(getComposerText()).toBe('')
+    expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+    expect(useUIStore.getState().newSessionDraft?.hasContent).toBe(true)
+    expect(workspace.getProjectDraft('/')?.input).toBe('root')
+  })
+
+  it('restores a paired Android project with an explicitly cleared send directory', async () => {
+    const workspace = phoneDrafts()
+    const origin = 'C:\\Dev\\Notes'
+    workspace.saveNewDraft({ input: 'no target', origin, workDir: '', attachments: [], mentions: [], team: false }, origin)
+    await openDraft('c:/dev/notes/')
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('no target')
+    expect(useUIStore.getState().newSessionDraft?.workDir).toBe('')
+    expect(mocks.draftCommands).toHaveBeenCalledWith(undefined, false)
+    await openDraft('')
+    expect(getComposerText()).toBe('')
+    expect(workspace.getProjectDraft(origin)?.input).toBe('no target')
+  })
+
+  it('leaves an inactive Android draft unopened after clearing the active project until explicitly selected', async () => {
+    const workspace = phoneDrafts()
+    const unselected = { input: 'no folder', workDir: '', team: false, attachments: [], extra: { source: 'old' } }
+    workspace.saveNewDraft(unselected, '')
+    workspace.saveNewDraft({ input: 'to clear', workDir: '/project', team: false, attachments: [] }, '/project')
+    workspace.saveNewDraft(undefined, '/project')
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('')
+    expect(workspace.newDraft).toBeUndefined()
+    await openDraft('')
+    expect(getComposerText()).toBe('no folder')
+    setComposerText('updated')
+    expect(workspace.newDraft).toMatchObject({ input: 'updated', extra: unselected.extra })
+  })
+
+  it('keeps a legacy Android draft missing its directory separate from an explicit device root', async () => {
+    const workspace = phoneDrafts('/projects')
+    const started = workspace.start()
+    onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+    window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
+      type: 'welcome', name: 'Local', projectRoot: '/projects',
+      composer: JSON.stringify({ input: 'legacy' }),
+    }) }))
+    await started
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('legacy')
+    expect(workspace.getProjectDraft('')?.workDir).toBe('/projects')
+    await openDraft('/projects')
+    expect(getComposerText()).toBe('')
+    setComposerText('root')
+    await openDraft('')
+    expect(getComposerText()).toBe('legacy')
+    expect(workspace.getProjectDraft('/projects')?.input).toBe('root')
+  })
+
+  it.each(['B', 'reopened A', 'edited A'])('keeps the newer Android draft in %s when an old creation completes', async current => {
+    const workspace = phoneDrafts('/projects')
+    let complete!: (value: { sessionId: string }) => void
+    mocks.createSession.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    await openDraft('/projects/A')
+    render(<ContentRouter />)
+    setComposerText('submitted')
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledTimes(1))
+    if (current !== 'edited A') {
+      await openDraft('/projects/B')
+      setComposerText('new B')
+      if (current === 'reopened A') await openDraft('/projects/A')
+    }
+    if (current !== 'B') setComposerText('new A')
+    await act(async () => complete({ sessionId: 'old-task' }))
+    expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toEqual([
+      ['old-task', expect.objectContaining({ content: 'submitted' })],
+    ])
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(getComposerText()).toBe(current === 'B' ? 'new B' : 'new A')
+    expect(workspace.newDraft?.input).toBe(getComposerText())
+    expect(workspace.getProjectDraft('/projects/A')?.input).toBe(current === 'B' ? undefined : 'new A')
+    if (current !== 'edited A') expect(workspace.getProjectDraft('/projects/B')?.input).toBe('new B')
+  })
+
   it.each([
     { local: true, input: '/doctor', message: 'This CLI or platform does not support this action.' },
-    { local: false, input: '/plugins', message: 'Change on the computer' },
+    { local: false, input: '/memory', message: 'Change on the computer' },
     { local: true, input: '/context', message: 'No active session selected.' },
     { local: false, input: '/status', message: 'No active session selected.' },
     { local: false, input: '/cost', message: 'No active session selected.' },
@@ -433,6 +636,27 @@ describe('EmptySession', () => {
     expect(useUIStore.getState().pendingSettingsTab).toBeNull()
     expect(useTabStore.getState().activeTabId).not.toBe('__settings__')
     expect(mocks.getProviderAuthStatus).not.toHaveBeenCalled()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { input: '/plugins', tab: 'plugins' },
+    { input: '/skills', tab: 'skills' },
+  ])('opens reachable Android settings for $input while retaining the project attachment', async ({ input, tab }) => {
+    const workspace = phoneDrafts()
+    workspace.saveNewDraft({
+      input, workDir: '/project', mentions: [], team: false,
+      attachments: [{ id: 'note', type: 'file', name: 'note.md', data: 'data:text/plain;base64,YQ==' }],
+    }, '/project')
+    useUIStore.getState().startNewSessionDraft()
+    render(<EmptySession draftRevision={useUIStore.getState().newSessionDraft!.revision} />)
+    const run = screen.getByRole('button', { name: 'Run' })
+    await waitFor(() => expect(run).toBeEnabled())
+    fireEvent.click(run)
+    expect(useUIStore.getState().pendingSettingsTab).toBe(tab)
+    expect(useTabStore.getState().activeTabId).toBe('__settings__')
+    expect(workspace.getProjectDraft('/project')).toMatchObject({ input: '', attachments: [{ name: 'note.md' }] })
     expect(mocks.createSession).not.toHaveBeenCalled()
     expect(mocks.wsSend).not.toHaveBeenCalled()
   })
@@ -468,7 +692,9 @@ describe('EmptySession', () => {
     setComposerText('/help')
     fireEvent.click(run)
     expect(await screen.findByText('/config')).toBeVisible()
-    for (const command of ['/doctor', '/memory', '/plugin', '/skills', '/mcp', '/save-workflow', '/btw', '/status', '/cost', '/context']) {
+    expect(screen.getByText('/plugin')).toBeVisible()
+    expect(screen.getByText('/skills')).toBeVisible()
+    for (const command of ['/doctor', '/memory', '/mcp', '/save-workflow', '/btw', '/status', '/cost', '/context']) {
       expect(screen.queryByText(command)).toBeNull()
     }
     setComposerText('/model')
@@ -549,8 +775,542 @@ describe('EmptySession', () => {
     expect(sent[0]![1].content).toContain('Agent Team')
     expect(sent[0]![1].attachments[0].name).toBe('guide.md')
     expect(workspace.newDraft).toBeUndefined()
-    expect(post).toHaveBeenLastCalledWith({ type: 'draft', composer: null })
+    const handoff = post.mock.calls.at(-1)![0]
+    expect(handoff).toMatchObject({ type: 'sessionDraft', sessionId: 'restored-draft', fromProject: '/app/project/Notes' })
+    expect(handoff).not.toHaveProperty('attachments')
+    expect(JSON.parse(handoff.composer)).toMatchObject({ input: 'inspect @notes.md', agentTeam: true, pendingFirstSend: sent[0]![1].content })
+    expect(workspace.getProjectDraft('/app/project/Notes')).toBeUndefined()
+    expect(workspace.getSessionDraft('restored-draft')).toBeUndefined()
+    expect(workspace.getPendingFirstDraft('restored-draft')?.attachments[0]?.name).toBe('guide.md')
+    expect(post.mock.invocationCallOrder.at(-1)).toBeLessThan(mocks.wsSend.mock.invocationCallOrder.at(-1)!)
   })
+
+  describe('Android first send', () => {
+    const sessionId = 'phone-first-send'
+    let release: () => void
+    beforeEach(() => {
+      const { agentTeamsEnabled, permissionMode } = useSettingsStore.getState()
+      const key = 'agentmates-session-runtime'
+      const previous = localStorage.getItem(key)
+      localStorage.removeItem(key)
+      useSettingsStore.setState({ agentTeamsEnabled: true })
+      return () => {
+        useSettingsStore.setState({ agentTeamsEnabled, permissionMode })
+        if (previous === null) localStorage.removeItem(key)
+        else localStorage.setItem(key, previous)
+      }
+    })
+
+    async function run(remote: boolean, team = false, repository?: RepositoryContextResult) {
+      vi.useFakeTimers()
+      mocks.usePhoneSocket = true
+      release = installHiddenSessionRelease(useChatStore)
+      mocks.isMobile = true
+      mocks.createSession.mockResolvedValue({ sessionId })
+      mocks.getRepositoryContext.mockResolvedValue(repository ?? notGitRepositoryContext())
+      mocks.listSessions.mockResolvedValue({ sessions: [], total: 0 })
+      const outbound: WorkspaceRequest[] = []
+      const device = { name: 'Fixture', remote, projectRoot: remote ? undefined : '/app/project' }
+      const saved: { composer?: string, attachments?: string } = {
+        composer: JSON.stringify({ input: 'review this', workDir: device.projectRoot ?? repository?.workDir ?? '', team }),
+        attachments: JSON.stringify([{ id: 'file', type: 'file', name: 'notes.md', data: 'data:text/plain;base64,YQ==' }]),
+      }
+      const workspace = new PhoneWorkspace({ postMessage: data => {
+        const message: WorkspaceRequest = JSON.parse(data)
+        outbound.push(message)
+        if (message.type !== 'draft') return
+        saved.composer = message.composer ?? undefined
+        if (message.composer === null) saved.attachments = undefined
+        else if (message.attachments !== undefined) saved.attachments = message.attachments
+      } })
+      const receive = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+      const started = workspace.start()
+      receive({ type: 'welcome', ...device, ...saved })
+      await started
+      mocks.workspace = workspace
+      useProviderStore.setState({ providers: [phoneProvider], activeId: phoneProvider.id, hasLoadedProviders: true })
+      useUIStore.getState().startNewSessionDraft()
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<EmptySession draftRevision={useUIStore.getState().newSessionDraft!.revision} />) })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      const connects = () => outbound.filter(message => message.type === 'connect')
+      const frames = () => outbound.filter(message => message.type === 'send').map(message => JSON.parse(message.data))
+      const clears = () => outbound.filter(message => message.type === 'draft' && message.composer === null)
+      const showRetry = async () => {
+        expect(clears()).toHaveLength(0)
+        const switchTo = async (id: string) => {
+          await act(async () => { view.rerender(<StrictMode><ChatInput sessionId={id} /></StrictMode>) })
+        }
+        await switchTo(sessionId)
+        expect(getComposerText()).toBe('review this')
+        expect(clears()).toHaveLength(0)
+        return switchTo
+      }
+      const restore = async () => {
+        await act(async () => { window.dispatchEvent(new Event('pagehide')) })
+        const next = new PhoneWorkspace({ postMessage: vi.fn() })
+        const ready = next.start()
+        receive({ type: 'welcome', ...device, ...saved })
+        await ready
+        return next.newDraft
+      }
+      expect(connects()).toHaveLength(1)
+      return { workspace, receive, connects, frames, clears, showRetry, restore, view, id: connects()[0]!.id }
+    }
+
+    afterEach(() => {
+      cleanup()
+      release()
+      for (const id of wsManager.getConnectedSessionIds()) useChatStore.getState().disconnectSession(id)
+      window.dispatchEvent(new Event('pagehide'))
+      mocks.usePhoneSocket = false
+      vi.useRealTimers()
+    })
+
+    it('cancels the pending team request when its chip is removed before open', async () => {
+      const { receive, frames, id, restore } = await run(true, true)
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Agent Teams' }))
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      expect(await restore()).toMatchObject({ input: 'review this', team: false, attachments: [{ name: 'notes.md' }] })
+    })
+
+    it('does not launch in the former permission mode after the user selects Ask before open', async () => {
+      useSettingsStore.setState({ permissionMode: 'bypassPermissions' })
+      const selection = { providerId: phoneProvider.id, modelId: phoneProvider.models.main }
+      useSessionRuntimeStore.getState().setSelection('__draft__', selection)
+      const { receive, connects, frames, id, clears } = await run(true)
+      expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'bypassPermissions' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Bypass' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: /Ask permissions/ }))
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      expect(useUIStore.getState().newSessionDraft?.hasContent).toBe(true)
+      expect(useSessionStore.getState().activeSessionId).toBeNull()
+      expect(getComposerText()).toBe('review this')
+      expect(clears()).toHaveLength(0)
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toMatchObject(selection)
+      mocks.createSession.mockResolvedValueOnce({ sessionId: 'revised-permission' })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.createSession).toHaveBeenLastCalledWith(expect.objectContaining({ permissionMode: 'default' }))
+      expect(connects()[1]).toMatchObject({ sessionId: 'revised-permission' })
+      await act(async () => { receive({ type: 'open', id: connects()[1]!.id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toHaveLength(1)
+      expect(clears()).toHaveLength(1)
+    })
+
+    it('restores a refused first turn with its team and attachment on returning to this device', async () => {
+      const { receive, frames, id, restore } = await run(false, true)
+      await act(async () => {
+        receive({ type: 'open', id })
+        receive({ type: 'message', id, data: '{"type":"antigravity_session","state":"resume"}' })
+      })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      expect(await restore()).toMatchObject({
+        input: 'review this', team: true, workDir: '/app/project', attachments: [{ name: 'notes.md' }],
+      })
+    })
+
+    it('keeps edits to a timed-out first turn on the device even when the WebView is replaced', async () => {
+      const { showRetry, restore } = await run(true)
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+      await showRetry()
+      setComposerText('revised after timeout')
+      expect(await restore()).toMatchObject({ input: 'revised after timeout', attachments: [{ name: 'notes.md' }] })
+    })
+
+    it('keeps a manual first-turn retry editable until reconnect sync and sends it only on a fresh click', async () => {
+      const { workspace, receive, connects, frames, clears, showRetry, id } = await run(true)
+      await act(async () => { receive({ type: 'closed', id }) })
+      await showRetry()
+      const retry = () => fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      retry()
+      expect(getComposerText()).toBe('review this')
+      expect(clears()).toHaveLength(0)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000)
+        receive({ type: 'open', id: connects()[1]!.id })
+      })
+      retry()
+      expect(getComposerText()).toBe('review this')
+      await act(async () => {
+        receive({ type: 'message', id: connects()[1]!.id, data: '{"type":"session_state","turnState":"idle"}' })
+      })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      retry()
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: 'review this', attachments: [expect.objectContaining({ name: 'notes.md' })] }),
+      ])
+      expect(clears()).toHaveLength(1)
+      expect(mocks.createSession).toHaveBeenCalledTimes(1)
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('review this')
+    })
+
+    it('never clears a newer native draft when the old attempt completes', async () => {
+      const { workspace, receive, id, restore } = await run(true)
+      workspace.saveNewDraft({ input: 'next draft', workDir: '', team: false, attachments: [] })
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(await restore()).toMatchObject({ input: 'next draft', attachments: [] })
+    })
+
+    it('keeps team state on its own tab and restores it only for the retry', async () => {
+      const { receive, showRetry, id, frames } = await run(true, true)
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.phoneFirstTurn).toEqual({ team: true })
+      const switchTo = await showRetry()
+      expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+      await switchTo('unrelated')
+      expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+      await switchTo(sessionId)
+      expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+      await act(async () => { receive({ type: 'open', id }) })
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: expect.stringContaining('Agent Team') }),
+      ])
+    })
+
+    it('keeps a returned team draft editable across a project switch until manual send on the new connection', async () => {
+      const { workspace, receive, showRetry, frames, connects, clears } = await run(true, true)
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      const switchTo = await showRetry()
+      const workDir = '/workspace/project'
+      const newId = 'phone-other-project'
+      mocks.createSession.mockResolvedValueOnce({ sessionId: newId, workDir })
+      fireEvent.click(screen.getByRole('button', { name: /^Location/ }))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pick project' })) })
+      expect(useTabStore.getState().activeTabId).toBe(newId)
+      await switchTo(newId)
+      expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeFalsy()
+      expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+      expect(workspace.newDraft).toMatchObject({ workDir, team: true })
+      const retry = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      await retry()
+      expect(getComposerText()).toBe('review this')
+      expect(clears()).toHaveLength(0)
+      await act(async () => { receive({ type: 'open', id: connects()[1]!.id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      await retry()
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: expect.stringContaining('Agent Team'), attachments: [expect.objectContaining({ name: 'notes.md' })] }),
+      ])
+      expect(clears()).toHaveLength(1)
+    })
+
+    it('keeps the already created branch on manual retry if Git info is unavailable', async () => {
+      const { receive, id, showRetry, frames } = await run(true, false, okRepositoryContext())
+      expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ repository: { branch: 'main', worktree: false } }))
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      await showRetry()
+      await act(async () => { receive({ type: 'open', id }) })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.createSession).toHaveBeenCalledTimes(1)
+      expect(frames().filter(frame => frame.type === 'user_message')).toHaveLength(1)
+    })
+
+    it.each(['team', 'permission'])('cancels a manual retry after a %s change while resolving the launch branch', async change => {
+      useSettingsStore.setState({ permissionMode: 'bypassPermissions' })
+      const { receive, id, showRetry, frames, workspace } = await run(true, change === 'team', okRepositoryContext())
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      mocks.getGitInfo.mockResolvedValue({ workDir: '/workspace/project', branch: 'main' })
+      await showRetry()
+      await act(async () => { receive({ type: 'open', id }) })
+      let finish!: (context: RepositoryContextResult) => void
+      mocks.getRepositoryContext.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      if (change === 'team') {
+        fireEvent.click(screen.getByRole('button', { name: 'Remove Agent Teams' }))
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Bypass' }))
+        fireEvent.click(screen.getByRole('menuitem', { name: /Ask permissions/ }))
+        expect(frames()).toContainEqual({ type: 'set_permission_mode', mode: 'default' })
+      }
+      mocks.getRepositoryContext.mockResolvedValue(okRepositoryContext())
+      await act(async () => { finish(okRepositoryContext()) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      expect(workspace.newDraft).toMatchObject({ input: 'review this', team: false })
+      if (change === 'permission') {
+        await act(async () => { receive({ type: 'message', id, data: '{"type":"permission_mode_changed","mode":"default"}' }) })
+      }
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: 'review this' }),
+      ])
+    })
+
+    it.each(['opening', 'reconnecting', 'offline'])('cancels a retry across a network change during branch resolution (%s)', async change => {
+      const { receive, id, showRetry, frames, clears, connects } = await run(true, false, okRepositoryContext())
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      mocks.getGitInfo.mockResolvedValue({ workDir: '/workspace/project', branch: 'main' })
+      await showRetry()
+      if (change !== 'opening') await act(async () => { receive({ type: 'open', id }) })
+      let finish!: (context: RepositoryContextResult) => void
+      const resolving = new Promise<RepositoryContextResult>(resolve => { finish = resolve })
+      mocks.getRepositoryContext.mockReturnValue(resolving)
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      await act(async () => {
+        if (change === 'opening') receive({ type: 'open', id })
+        if (change === 'reconnecting') {
+          receive({ type: 'closed', id })
+          await vi.advanceTimersByTimeAsync(1000)
+          receive({ type: 'open', id: connects()[1]!.id })
+          receive({ type: 'message', id: connects()[1]!.id, data: '{"type":"session_state","turnState":"idle"}' })
+        }
+        if (change === 'offline') {
+          window.dispatchEvent(new Event('offline'))
+          window.dispatchEvent(new Event('online'))
+        }
+        finish(okRepositoryContext())
+      })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      expect(getComposerText()).toBe('review this')
+      expect(clears()).toHaveLength(0)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toHaveLength(1)
+    })
+
+    it('keeps a manual retry editable when launching an isolated worktree needs a new socket', async () => {
+      const workDir = '/workspace/project'
+      const newId = 'phone-worktree'
+      const { receive, id, showRetry, frames, connects, clears } = await run(true, true, okRepositoryContext())
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      mocks.getGitInfo.mockImplementation(async id => id === newId ? null : { workDir, branch: 'main' })
+      const switchTo = await showRetry()
+      await act(async () => { receive({ type: 'open', id }) })
+      mocks.createSession.mockResolvedValueOnce({ sessionId: newId, workDir })
+      fireEvent.click(screen.getByRole('button', { name: /^Location/ }))
+      fireEvent.click(screen.getByRole('menuitemradio', { name: /Isolated worktree/ }))
+      fireEvent.keyDown(document, { key: 'Escape' })
+      const retry = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      await retry()
+      expect(useTabStore.getState().activeTabId).toBe(newId)
+      await switchTo(newId)
+      expect(getComposerElement()).toHaveAttribute('contenteditable', 'true')
+      expect(getComposerText()).toBe('review this')
+      expect(clears()).toHaveLength(0)
+      await act(async () => { receive({ type: 'open', id: connects()[1]!.id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      await retry()
+      expect(mocks.createSession).toHaveBeenCalledTimes(2)
+      expect(frames().filter(frame => frame.type === 'user_message')).toHaveLength(1)
+      expect(clears()).toHaveLength(1)
+    })
+
+    it('honors a team removal on a returned draft even if a new draft has taken the device slot', async () => {
+      const { workspace, receive, showRetry, id, frames, restore } = await run(true, true)
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      const switchTo = await showRetry()
+      workspace.saveNewDraft({ input: 'next', workDir: '', attachments: [], team: false })
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Agent Teams' }))
+      await switchTo('unrelated')
+      await switchTo(sessionId)
+      expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+      await act(async () => { receive({ type: 'open', id }) })
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: 'review this' }),
+      ])
+      expect(await restore()).toMatchObject({ input: 'next' })
+    })
+
+    it('keeps a hidden draft reachable from New Session when the user navigates away before open', async () => {
+      const { receive, view, frames, id } = await run(true)
+      const revision = useUIStore.getState().newSessionDraft!.revision
+      await act(async () => {
+        useTabStore.getState().openTab('elsewhere', 'Other session')
+        view.rerender(<EmptySession draftRevision={revision} visible={false} />)
+      })
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      expect(useTabStore.getState().activeTabId).toBe('elsewhere')
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ revision, hasContent: true })
+    })
+
+    it('retains a last edit if the phone view closes immediately during the handshake', async () => {
+      const { restore } = await run(true)
+      setComposerText('latest before switch')
+      const draft = await restore()
+      expect(draft).toMatchObject({ input: 'latest before switch', attachments: [{ name: 'notes.md' }] })
+    })
+
+    it('leaves a new device draft alone when the previous session is retried', async () => {
+      const { workspace, receive, showRetry, frames, id, restore } = await run(true)
+      await act(async () => { window.dispatchEvent(new Event('offline')) })
+      await showRetry()
+      workspace.saveNewDraft({ input: 'next draft', workDir: '', team: false, attachments: [] })
+      setComposerText('retry the old session')
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([])
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: 'retry the old session' }),
+      ])
+      expect(await restore()).toMatchObject({ input: 'next draft', attachments: [] })
+    })
+
+    it.each([false, true])('returns a draft for manual send when the original socket closes before open (remote=%s)', async remote => {
+      const { receive, connects, frames, id } = await run(remote)
+      await act(async () => {
+        receive({ type: 'closed', id })
+        await vi.advanceTimersByTimeAsync(1000)
+        receive({ type: 'open', id: connects()[1]!.id })
+        receive({ type: 'open', id })
+      })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(useChatStore.getState().getSession(sessionId)).toMatchObject({
+        chatState: 'idle', isPreparingTurn: false, messages: [],
+        composerDraft: { input: 'review this', attachments: [{ name: 'notes.md' }] },
+      })
+    })
+
+    it('cancels a first send across an offline/online transition even if the original socket later opens', async () => {
+      const { receive, frames, id } = await run(true)
+      await act(async () => {
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+        receive({ type: 'open', id })
+      })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('review this')
+    })
+
+    it('cancels a first send if connectivity changed while creating the session', async () => {
+      mocks.createSession.mockImplementationOnce(async () => {
+        window.dispatchEvent(new Event('offline'))
+        return { sessionId }
+      })
+      const { receive, frames, id } = await run(true)
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('review this')
+    })
+
+    it('preserves the unsent draft when the store refuses the first turn on open', async () => {
+      const { receive, frames, id } = await run(true)
+      await act(async () => {
+        receive({ type: 'open', id })
+        receive({ type: 'message', id, data: '{"type":"antigravity_session","state":"resume"}' })
+      })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(mocks.appendPrompt).not.toHaveBeenCalled()
+      expect(useChatStore.getState().getSession(sessionId)).toMatchObject({
+        isPreparingTurn: false, composerDraft: { input: 'review this', attachments: [{ name: 'notes.md' }] },
+      })
+    })
+
+    it('cancels on Wi-Fi to cellular without a socket close or an offline event', async () => {
+      const original = Object.getOwnPropertyDescriptor(navigator, 'connection')
+      const connection = Object.assign(new EventTarget(), { type: 'wifi' })
+      Object.defineProperty(navigator, 'connection', { configurable: true, value: connection })
+      onTestFinished(() => {
+        if (original) Object.defineProperty(navigator, 'connection', original)
+        else Reflect.deleteProperty(navigator, 'connection')
+      })
+      const { workspace, receive, frames, id } = await run(true)
+      await act(async () => { connection.dispatchEvent(new Event('change')) })
+      expect(workspace.newDraft?.input).toBe('review this')
+      await act(async () => {
+        connection.type = 'cellular'
+        connection.dispatchEvent(new Event('change'))
+        receive({ type: 'open', id })
+      })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('review this')
+    })
+
+    it('keeps edits made during the handshake and ignores a late open', async () => {
+      const { receive, frames, id } = await run(true)
+      setComposerText('revised', 7)
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('revised')
+    })
+
+    it('releases a stalled handshake and keeps the original draft editable', async () => {
+      const { receive, frames, id } = await run(true)
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+      expect(useChatStore.getState().getSession(sessionId)).toMatchObject({
+        isPreparingTurn: false, composerDraft: { input: 'review this' },
+      })
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+    })
+
+    it('keeps the phone draft through the first handshake, then sends once after the runtime config', async () => {
+      const { workspace, receive, frames, connects, clears, id } = await run(true)
+      expect(workspace.newDraft?.input).toBe('review this')
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(workspace.newDraft).toBeUndefined()
+      expect(frames()[0]).toMatchObject({ type: 'set_runtime_config', providerId: phoneProvider.id })
+      await act(async () => {
+        receive({ type: 'closed', id })
+        await vi.advanceTimersByTimeAsync(1000)
+        receive({ type: 'open', id: connects()[1]!.id })
+      })
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({ content: 'review this', attachments: [expect.objectContaining({ name: 'notes.md' })] }),
+      ])
+      expect(useChatStore.getState().getSession(sessionId).composerDraft).toBeNull()
+      expect(clears()).toHaveLength(1)
+    })
+  })
+
+  it.each(['closed', 'offline', 'replaced', 'ready', 'refused', 'unknown'] as const)(
+    'keeps the original Android session through the first socket handshake (%s)', async outcome => {
+      const workspace = phoneDrafts('/projects')
+      const sessionId = 'first-session'
+      mocks.createSession.mockResolvedValueOnce({ sessionId })
+      await openDraft('/projects/A')
+      render(<ContentRouter />)
+      setComposerText('first attempt')
+      const opened = Promise.withResolvers<boolean>()
+      mocks.firstOpen.mockImplementationOnce(() => opened.promise)
+      const run = screen.getByRole('button', { name: 'Run' })
+      fireEvent.click(run)
+      fireEvent.click(run)
+      await waitFor(() => expect(mocks.firstOpen).toHaveBeenCalledOnce())
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(true)
+      const sent = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(sent()).toEqual([])
+      expect(workspace.hasSessionDraft(sessionId)).toBe(true)
+      if (outcome === 'offline') {
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+      }
+      if (outcome === 'replaced') mocks.synchronized.mockReturnValueOnce(false)
+      if (outcome === 'refused') {
+        useChatStore.setState(state => ({ sessions: {
+          [sessionId]: { ...state.sessions[sessionId]!, antigravity: { state: 'pending' } },
+        } }))
+      }
+      if (outcome === 'unknown') {
+        mocks.wsSend.mockImplementation((_id, frame) => {
+          if (frame.type === 'user_message') throw Error('write interrupted')
+        })
+        onTestFinished(() => { mocks.wsSend.mockReset() })
+      }
+      await act(async () => opened.resolve(outcome !== 'closed'))
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(false)
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(workspace.getProjectDraft('/projects/A')).toBeUndefined()
+      expect(workspace.firstDraftSessionIds()).toEqual([sessionId])
+      if (outcome === 'ready' || outcome === 'unknown') {
+        expect(sent()).toHaveLength(1)
+        expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('first attempt')
+      } else {
+        expect(sent()).toEqual([])
+        expect(workspace.getSessionDraft(sessionId)?.input).toBe('first attempt')
+        expect(workspace.getSessionDraft(sessionId)?.phoneFirstTurn?.team).toBe(false)
+        expect(useChatStore.getState().sessions[sessionId]?.composerDraft?.input).toBe('first attempt')
+        expect(workspace.getPendingFirstDraft(sessionId)).toBeUndefined()
+      }
+      workspace.saveSessionDraft(sessionId)
+      expect(workspace.hasSessionDraft(sessionId)).toBe(false)
+    },
+  )
 
   it.each([true, false])('keeps desktop starters and the actual composer in the Android workspace (local=%s)', async local => {
     mocks.isMobile = true
@@ -1559,6 +2319,140 @@ describe('EmptySession', () => {
     }))
   })
 
+  describe('pending first-message files', () => {
+    it('starts a new scene without carrying over a file that already finished reading', async () => {
+      render(<EmptySession />)
+      setComposerText('private draft')
+      const file = new File(['private'], 'private.txt', { type: 'text/plain' })
+      fireEvent.drop(screen.getByTestId('empty-session-composer-panel'), {
+        dataTransfer: { types: ['Files'], files: [file] },
+      })
+      expect(await screen.findByText('private.txt')).toBeInTheDocument()
+      act(() => useUIStore.getState().seedSceneDraft('new scene'))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.wsSend).toHaveBeenCalledWith('draft-session', {
+        type: 'user_message', content: 'new scene', attachments: [],
+      })
+    })
+
+    it.each([
+      ['drop', 'project'], ['paste', 'project'], ['select', 'project'], ['picker', 'project'],
+      ['drop', 'scene'], ['paste', 'revision'], ['drop', 'send'], ['paste', 'replace'], ['drop', 'typing'],
+    ] as const)('checks a delayed %s after %s at the outgoing frame', async (source, change) => {
+      const readers: FileReader[] = []
+      const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(function (this: FileReader) {
+        readers.push(this)
+      })
+      onTestFinished(() => read.mockRestore())
+      useUIStore.getState().startNewSessionDraft()
+      const revision = useUIStore.getState().newSessionDraft!.revision
+      const view = render(<EmptySession draftRevision={revision} />)
+      setComposerText('draft', 5)
+      const file = new File(['late'], 'late.txt', { type: 'text/plain' })
+      const transfer = { types: ['Files'], files: [file], getData: () => '' }
+      const picker = view.container.querySelector<HTMLInputElement>('input[type="file"]')!
+      const select = () => fireEvent.change(picker, { target: { files: [file] } })
+      if (source === 'drop') {
+        fireEvent.drop(screen.getByTestId('empty-session-composer-panel'), { dataTransfer: transfer })
+      } else if (source === 'paste') {
+        fireEvent.paste(getComposerElement(), { clipboardData: transfer })
+      } else {
+        const open = vi.spyOn(picker, 'click')
+        onTestFinished(() => open.mockRestore())
+        fireEvent.click(screen.getByLabelText('Open composer tools'))
+        fireEvent.click(screen.getByText('Add files or photos'))
+        expect(open).toHaveBeenCalledOnce()
+        if (source === 'select') select()
+      }
+      expect(readers).toHaveLength(source === 'picker' ? 0 : 1)
+      const send = async () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      if (change === 'project') {
+        await pickProject()
+        expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/workspace/project')
+      } else if (change === 'scene') {
+        act(() => useUIStore.getState().seedSceneDraft('draft'))
+        expect(useUIStore.getState().pendingSceneDraft).toBeNull()
+      } else if (change === 'revision') {
+        act(() => {
+          useUIStore.setState({ newSessionDraft: null })
+          useUIStore.getState().startNewSessionDraft()
+        })
+        view.rerender(<EmptySession draftRevision={useUIStore.getState().newSessionDraft!.revision} />)
+      } else if (change === 'send') {
+        await send()
+        expect(getComposerText()).toBe('')
+        setComposerText('next')
+      } else if (change === 'replace') {
+        setComposerText('different')
+      } else {
+        const editor = getComposerView()
+        act(() => editor.dispatch(editor.state.tr.insertText(' continued')))
+      }
+      await act(async () => {
+        if (source === 'picker') select()
+        for (const reader of readers) {
+          Object.defineProperty(reader, 'result', { value: 'data:text/plain;base64,bGF0ZQ==' })
+          reader.dispatchEvent(new Event('load'))
+        }
+      })
+      if (change === 'send') {
+        expect(screen.queryByTestId('composer-attachment-tray')).toBeNull()
+      } else {
+        await send()
+      }
+      const frames = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(frames).toEqual([['draft-session', expect.objectContaining({
+        content: change === 'typing' ? 'draft continued' : change === 'replace' ? 'different' : 'draft',
+        attachments: change === 'typing' ? [expect.objectContaining({ name: 'late.txt' })] : [],
+      })]])
+    })
+  })
+
+  it.each([true, false])('returns focus after removing the last image only to a visible draft (visible=%s)', async visible => {
+    const workspace = new PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.newDraft = {
+      input: 'draft', workDir: '', mentions: [], team: false,
+      attachments: [{ id: 'shot', type: 'image', name: 'draft.png', data: 'data:image/png;base64,AAAA' }],
+    }
+    mocks.workspace = workspace
+    useUIStore.getState().startNewSessionDraft()
+    const revision = useUIStore.getState().newSessionDraft!.revision
+    render(<EmptySession draftRevision={revision} visible={visible} />)
+    const remove = await screen.findByRole('button', { name: 'Remove draft.png' })
+    const editor = getComposerView()
+    const focus = vi.spyOn(editor, 'focus')
+    onTestFinished(() => { focus.mockRestore() })
+    remove.focus()
+    fireEvent.click(remove)
+    await Promise.resolve()
+    expect(remove).not.toBeInTheDocument()
+    expect(focus).toHaveBeenCalledTimes(visible ? 1 : 0)
+    if (visible) expect(editor.dom).toHaveFocus()
+    else expect(editor.dom).not.toHaveFocus()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('adds the phone camera result to the same project draft without creating a session', async () => {
+    const workspace = phoneDrafts('/projects')
+    workspace.photoPicker = true
+    const pick = vi.fn().mockResolvedValue([{ name: 'photo.jpg', data: 'cGl4ZWxz' }])
+    workspace.pickImages = pick
+    await openDraft('/projects/Alpha')
+    render(<ContentRouter />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    fireEvent.click(screen.getByText('Add files or photos'))
+    fireEvent.click(screen.getByText('Take photo'))
+    await waitFor(() => expect(workspace.getProjectDraft('/projects/Alpha')?.attachments).toMatchObject([
+      { type: 'image', name: 'photo.jpg', mimeType: 'image/jpeg', data: 'data:image/jpeg;base64,cGl4ZWxz' },
+    ]))
+    expect(pick).toHaveBeenCalledExactlyOnceWith('camera', expect.any(AbortSignal))
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    await openDraft('/projects/Beta')
+    expect(screen.queryByRole('button', { name: 'Remove photo.jpg' })).toBeNull()
+    await openDraft('/projects/Alpha')
+    expect(screen.getByRole('button', { name: 'Remove photo.jpg' })).toBeVisible()
+  })
+
   it('uses native desktop file paths for draft attachments', async () => {
     mocks.isTauriRuntime = true
     window.desktopHost = {
@@ -1800,6 +2694,22 @@ describe('EmptySession', () => {
     expect(panel).not.toHaveClass('overflow-hidden')
   })
 
+  it('keeps the unsent document when the connection changes during provider lookup', async () => {
+    const auth = Promise.withResolvers<{ hasAuth: boolean }>()
+    mocks.getProviderAuthStatus.mockReturnValueOnce(auth.promise)
+    render(<EmptySession />)
+    setComposerText('belongs to the previous server')
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    await waitFor(() => expect(mocks.getProviderAuthStatus).toHaveBeenCalledOnce())
+    await act(async () => {
+      endConnection()
+      auth.resolve({ hasAuth: true })
+    })
+    expect(mocks.createSession).not.toHaveBeenCalled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    expect(getComposerText()).toBe('belongs to the previous server')
+  })
+
   it('keeps the submitting draft model when auth completes after a newer selection', async () => {
     let completeAuth!: (value: { hasAuth: boolean }) => void
     mocks.getProviderAuthStatus.mockImplementationOnce(() => new Promise(resolve => { completeAuth = resolve }))
@@ -1929,6 +2839,132 @@ describe('EmptySession', () => {
     fireEvent.click(screen.getByRole('button', { name: /Run/i }))
     await waitFor(() => expect(mocks.createSession).toHaveBeenCalled())
     expect(mocks.createSession.mock.calls[0]![0]).not.toHaveProperty('agentProfile')
+  })
+
+  describe('first-message session references', () => {
+    const title = 'Auth review'
+    const frames = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+    const run = async () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+
+    async function selectSession(id: string) {
+      const list = vi.spyOn(sessionCollaborationApi, 'list').mockResolvedValue({
+        sessions: ['id-a', 'id-b'].map(sessionId => ({
+          sessionId, title, cwd: '/repo', status: 'idle', updatedAt: '2026-12-01T00:00:00Z',
+        })),
+      })
+      onTestFinished(() => list.mockRestore())
+      setComposerText('@Auth', 5)
+      const options = await screen.findAllByRole('option', { name: title })
+      expect(options).toHaveLength(2)
+      await act(async () => { fireEvent.click(screen.getByTitle(id)) })
+      expect(document.querySelector('[data-mention-kind="session"]')).toHaveAttribute('data-mention-id', id)
+    }
+
+    it.each(['id-a', 'id-b'])('uses the selected ID %s even when the project changes and creation is delayed', async id => {
+      let finish!: (result: { sessionId: string }) => void
+      mocks.createSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      render(<EmptySession />)
+      await selectSession(id)
+      await pickProject()
+      await run()
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      expect(frames()).toHaveLength(0)
+      setComposerText('later text')
+      await act(async () => finish({ sessionId: 'new-session' }))
+      expect(frames()).toEqual([['new-session', {
+        type: 'user_message', content: '@Auth review', attachments: [], sessionReferences: [{ sessionId: id }],
+      }]])
+      expect(useChatStore.getState().sessions['new-session']?.messages.find(row => row.type === 'user_text'))
+        .toMatchObject({ content: '@Auth review', sessionReferences: [{ sessionId: id }] })
+      expect(useChatStore.getState().sessions['new-session']?.composerDraft)
+        .toEqual({ input: 'later text', mentions: [], attachments: [] })
+    })
+
+    it.each(['unchanged', 'retyped', 'removed file'])('keeps a refused first message after a delayed creation (%s)', async edit => {
+      let finish!: (result: { sessionId: string }) => void
+      mocks.createSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      mocks.wsConnect.mockImplementationOnce((sessionId: string) => {
+        useChatStore.getState().handleServerMessage(sessionId, { type: 'antigravity_session', state: 'resume' })
+      })
+      render(<EmptySession />)
+      await selectSession('id-b')
+      const file = new File(['first'], 'first.txt', { type: 'text/plain' })
+      fireEvent.drop(screen.getByTestId('empty-session-composer-panel'), {
+        dataTransfer: { types: ['Files'], files: [file] },
+      })
+      expect(await screen.findByText(file.name)).toBeVisible()
+      await run()
+      // Retyping the same label as plain text must not restore the old pill.
+      if (edit === 'retyped') setComposerText('@Auth review ')
+      if (edit === 'removed file') fireEvent.click(screen.getByRole('button', { name: 'Remove first.txt' }))
+      await act(async () => finish({ sessionId: 'draft-session' }))
+
+      const session = useChatStore.getState().sessions['draft-session']!
+      expect(frames()).toHaveLength(0)
+      expect(session.messages).toHaveLength(0)
+      expect(mocks.appendPrompt).not.toHaveBeenCalled()
+      const mentions = [{ kind: 'session', id: 'id-b', label: title, tokenOrdinal: 0 }]
+      const attachments = [{ name: file.name, data: 'data:text/plain;base64,Zmlyc3Q=' }]
+      if (edit === 'retyped') {
+        expect(session.composerDraft).toEqual({ input: '@Auth review ', mentions: [], attachments: [] })
+        expect(session.queuedUserMessages).toMatchObject([{
+          paused: true, content: '@Auth review', composer: { text: '@Auth review ', mentions },
+          attachments, sessionReferences: [{ sessionId: 'id-b' }],
+        }])
+      } else {
+        expect(session.composerDraft).toMatchObject({
+          input: '@Auth review ', mentions, attachments: edit === 'removed file' ? [] : attachments,
+        })
+        expect(session.queuedUserMessages).toHaveLength(0)
+      }
+    })
+
+    it.each(['plain text', 'removed pill'])('sends an identical label as literal text after %s', async source => {
+      render(<EmptySession />)
+      if (source === 'removed pill') await selectSession('id-b')
+      setComposerText('@Auth review')
+      expect(document.querySelector('[data-mention-kind="session"]')).toBeNull()
+      await run()
+      expect(frames()).toEqual([['draft-session', { type: 'user_message', content: '@Auth review', attachments: [] }]])
+    })
+
+    it('transfers the unsent pill to the runtime chooser', async () => {
+      mocks.isTauriRuntime = true
+      render(<EmptySession />)
+      await selectSession('id-b')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Choose agent' })) })
+      expect(frames()).toHaveLength(0)
+      expect(useChatStore.getState().sessions['draft-session']?.composerDraft).toMatchObject({
+        input: '@Auth review ', mentions: [{ kind: 'session', id: 'id-b', label: title, tokenOrdinal: 0 }],
+      })
+    })
+
+    it('checks the reference bytes before creating a session and keeps an oversized draft editable', async () => {
+      const access = vi.spyOn(await import('../lib/publicAccessRuntime'), 'isPublicAccessRuntime').mockReturnValue(true)
+      onTestFinished(() => access.mockRestore())
+      render(<EmptySession />)
+      await selectSession('id-a')
+      const file = { type: 'file', name: 'limit.txt', mimeType: 'text/plain', data: 'data:text/plain;base64,' }
+      const literal = { type: 'user_message', content: '@Auth review', attachments: [file] }
+      const remaining = 1024 * 1024 - new TextEncoder().encode(JSON.stringify(literal)).length
+      // Fill the remaining space with complete base64 groups. Only the literal frame fits.
+      const upload = new File([new Uint8Array(Math.floor(remaining / 4) * 3)], file.name, { type: file.mimeType })
+      fireEvent.drop(screen.getByTestId('empty-session-composer-panel'), {
+        dataTransfer: { types: ['Files'], files: [upload] },
+      })
+      expect(await screen.findByText(file.name)).toBeVisible()
+      await run()
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(frames()).toHaveLength(0)
+      expect(document.querySelector('[data-mention-id="id-a"]')).toBeInTheDocument()
+      expect(screen.getByText(file.name)).toBeVisible()
+      setComposerText('@Auth review')
+      await run()
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      expect(frames()).toHaveLength(1)
+      expect(frames()[0]![1].sessionReferences).toBeUndefined()
+      expect(frames()[0]![1].attachments[0].name).toBe(file.name)
+    })
   })
 
   it.each(['file', 'skill'] as const)('preserves %s reference metadata through mode selection and submission', async (kind) => {
@@ -2678,6 +3714,21 @@ describe('EmptySession', () => {
       ])
     })
 
+    it('hands an armed phone team draft to the workspace without submitting a first turn', async () => {
+      const workspace = phoneDrafts('/projects')
+      const origin = '/projects/A'
+      workspace.saveNewDraft({ input: '', workDir: origin, attachments: [], mentions: [], team: true }, origin)
+      await openDraft(origin)
+      const draft = useUIStore.getState().newSessionDraft!
+      render(<EmptySession draftRevision={draft.revision} draftOrigin={origin} initialWorkDir={origin} />)
+      expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+      await act(async () => useUIStore.getState().requestDraftWorkspace('toggle-side'))
+      await waitFor(() => expect(useChatStore.getState().sessions['draft-session']?.composerPrefill)
+        .toMatchObject({ text: '', agentTeam: true, mode: 'replace' }))
+      expect(workspace.getProjectDraft(origin)).toBeUndefined()
+      expect(mocks.wsSend).not.toHaveBeenCalledWith('draft-session', expect.objectContaining({ type: 'user_message' }))
+    })
+
     it('assigns a session and carries text, attachments and file pills when a workspace control is used', async () => {
       mocks.isTauriRuntime = true
       mocks.createSession.mockResolvedValue({ sessionId: 'materialized-session' })
@@ -3263,4 +4314,93 @@ describe('EmptySession', () => {
     })
   })
 
+  describe('paired first-message runtime', () => {
+    const account = {
+      ...phoneProvider, id: 'catalog', name: 'Catalog', hasApiKey: false, hasModelCatalog: true,
+      presetId: 'zhipuglm',
+    }
+    const extra = { id: 'glm-5.3', name: 'Extra', description: '', context: '' }
+
+    beforeEach(() => {
+      const previous = useSettingsStore.getState()
+      const stored = localStorage.getItem('agentmates-session-runtime')
+      onTestFinished(() => {
+        useSettingsStore.setState(previous, true)
+        if (stored === null) localStorage.removeItem('agentmates-session-runtime')
+        else localStorage.setItem('agentmates-session-runtime', stored)
+      })
+      phoneDrafts()
+      useProviderStore.setState({ activeId: account.id, providers: [account] })
+      useSettingsStore.setState({ activeProviderName: account.name, effortLevel: 'high', availableModels: [] })
+    })
+
+    it.each([
+      { levels: ['low', 'xhigh'], expected: 'xhigh' },
+      { levels: ['high', 'xhigh'], expected: 'high' },
+      { levels: ['low'], expected: 'low' },
+      { levels: [], expected: undefined },
+    ] as const)('sends the current off-slot model with catalog levels $levels', async ({ levels, expected }) => {
+      useSettingsStore.setState({
+        currentModel: { ...extra, supportedReasoningEfforts: [...levels], defaultReasoningEffort: 'xhigh' },
+      })
+      render(<EmptySession />)
+      setComposerText('first')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+
+      const runtime = { providerId: account.id, modelId: extra.id, ...(expected ? { effortLevel: expected } : {}) }
+      expect(mocks.wsSend.mock.calls).toEqual([
+        ['draft-session', { type: 'set_runtime_config', ...runtime }],
+        ['draft-session', { type: 'prewarm_session' }],
+        ['draft-session', expect.objectContaining({ type: 'user_message', content: 'first' })],
+      ])
+      expect(useSessionRuntimeStore.getState().selections['draft-session']).toEqual(runtime)
+    })
+
+    it('uses the matching account list for a current model without effort metadata', async () => {
+      useSettingsStore.setState({
+        currentModel: extra,
+        availableModels: [{ ...extra, supportedReasoningEfforts: ['low', 'xhigh'], defaultReasoningEffort: 'xhigh' }],
+      })
+      render(<EmptySession />)
+      setComposerText('first')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.wsSend).toHaveBeenNthCalledWith(1, 'draft-session', {
+        type: 'set_runtime_config', providerId: account.id, modelId: extra.id, effortLevel: 'xhigh',
+      })
+    })
+
+    it('moves a real picker choice into the first frame without applying the active provider defaults', async () => {
+      const { ModelSelector } = await vi.importActual<typeof import('../components/controls/ModelSelector')>(
+        '../components/controls/ModelSelector',
+      )
+      const { modelsApi } = await import('../api/models')
+      const reply = { hasAuth: true, models: [{ ...extra, supportedReasoningEfforts: ['low' as const, 'xhigh' as const] }] }
+      const catalog = vi.spyOn(modelsApi, 'catalog').mockResolvedValue(reply)
+      onTestFinished(() => { catalog.mockRestore() })
+      mocks.getProviderAuthStatus.mockImplementation(async id => ({ hasAuth: id === account.id }))
+      useProviderStore.setState({ providers: [phoneProvider, account], activeId: phoneProvider.id })
+      useSettingsStore.setState({ activeProviderName: phoneProvider.name, currentModel: null })
+      const picker = render(<ModelSelector runtimeKey="__draft__" compact />)
+      fireEvent.click(screen.getByRole('button', { name: /ready-model/ }))
+      fireEvent.click(await screen.findByRole('option', { name: /Extra/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Effort: Low' }))
+      fireEvent.keyDown(screen.getByRole('slider', { name: 'Effort' }), { key: 'ArrowRight' })
+      const runtime = { providerId: account.id, modelId: extra.id, effortLevel: 'xhigh' }
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toEqual(runtime)
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      picker.unmount()
+
+      render(<EmptySession />)
+      setComposerText('chosen')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.getProviderAuthStatus).toHaveBeenLastCalledWith(account.id)
+      expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'set_runtime_config')).toEqual([
+        ['draft-session', { type: 'set_runtime_config', ...runtime }],
+      ])
+      expect(mocks.wsSend).toHaveBeenLastCalledWith('draft-session', expect.objectContaining({ type: 'user_message', content: 'chosen' }))
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toBeUndefined()
+      expect(useSessionRuntimeStore.getState().selections['draft-session']).toEqual(runtime)
+      expect(useProviderStore.getState().activeId).toBe(phoneProvider.id)
+    })
+  })
 })

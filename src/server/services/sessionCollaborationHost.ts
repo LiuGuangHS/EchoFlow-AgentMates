@@ -70,6 +70,9 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
     // Previously emitted lifecycle events belong before this new reservation.
     await eventTail
     return (await getSessionCollaborationService()).admitUserTurn(sessionId, canAdmit)
+  }, async sessionId => {
+    await eventTail
+    return (await getSessionCollaborationService()).hasWorkerCapacity(sessionId)
   })
   let disposed = false
   const removeObserver = observeSessionTurns(event => {

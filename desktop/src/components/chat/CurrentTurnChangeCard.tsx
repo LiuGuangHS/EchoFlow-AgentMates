@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { FileTypeIcon } from '@/components/ui/FileTypeIcon'
+import { cx } from '@/lib/cx'
 import { describeFileType, isPreviewableChangedFile, type OpenWithItem } from '../../lib/openWithItems'
 import { buildOpenWithMenuItems } from '../../lib/openWithMenuItems'
 import { openWithContextForWorkspaceFile } from '../../lib/openWithContextForHref'
@@ -20,7 +21,7 @@ import { isDelimitedTextFile, isWorkspaceDocumentFile, isWorkspacePreviewableFil
 import { openLocalFileWithSystem, reportOpenFailure } from '../../lib/systemFileOpen'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
-import { isPhoneWorkspaceMode } from '../../lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '../../lib/phoneWorkspace'
 import { MobileTurnDiffSheet } from './MobileTurnDiffSheet'
 
 type CurrentTurnChangeCardProps = {
@@ -77,11 +78,12 @@ export function CurrentTurnChangeCard({
     ? files.slice(0, COLLAPSED_COUNT)
     : files
   const restoreAvailable = checkpoint.restoreAvailable !== false
+  const conversationOnly = Boolean(getPhoneWorkspace()?.projectRoot)
   // Undo restores every file listed above, but a turn that also ran a writing
   // shell command may have touched files no checkpoint captured. Say so instead
   // of withholding the undo — the listed files are still exactly reversible.
   const unverifiedChangeSources = checkpoint.unverifiedChangeSources ?? []
-  const hasUnverifiedChanges = restoreAvailable && unverifiedChangeSources.length > 0
+  const hasUnverifiedChanges = !conversationOnly && restoreAvailable && unverifiedChangeSources.length > 0
 
   const openChangedFile = useCallback((event: ReactMouseEvent<HTMLButtonElement>, fileEntry: ChangedFileEntry) => {
     if (isMobile) {
@@ -168,21 +170,35 @@ export function CurrentTurnChangeCard({
   const cardLabel = isLatest
     ? t('chat.turnChangesLatestCardLabel')
     : t('chat.turnChangesHistoricalCardLabel')
-  const subtitle = !restoreAvailable
-    ? t('chat.turnChangesConversationOnlySubtitle')
-    : hasUnverifiedChanges
-      ? t('chat.turnChangesPartialCoverageSubtitle', {
-          sources: unverifiedChangeSources.join(', '),
-        })
-      : isLatest
-        ? t('chat.turnChangesLatestSubtitle')
-        : t('chat.turnChangesCurrentWorkspaceDiff')
-  const undoLabel = isLatest
-    ? t('chat.turnChangesLatestUndo')
-    : t('chat.turnChangesHistoricalUndo')
-  const undoAria = isLatest
-    ? t('chat.turnChangesLatestUndoAria')
-    : t('chat.turnChangesHistoricalUndoAria')
+  const subtitle = conversationOnly
+    ? t('chat.editResendFilesUntouched')
+    : !restoreAvailable
+      ? t('chat.turnChangesConversationOnlySubtitle')
+      : hasUnverifiedChanges
+        ? t('chat.turnChangesPartialCoverageSubtitle', {
+            sources: unverifiedChangeSources.join(', '),
+          })
+        : isLatest
+          ? t('chat.turnChangesLatestSubtitle')
+          : t('chat.turnChangesCurrentWorkspaceDiff')
+  const undoLabel = conversationOnly
+    ? t('chat.conversationRewindAction')
+    : isLatest
+      ? t('chat.turnChangesLatestUndo')
+      : t('chat.turnChangesHistoricalUndo')
+  const undoAria = conversationOnly
+    ? undoLabel
+    : isLatest
+      ? t('chat.turnChangesLatestUndoAria')
+      : t('chat.turnChangesHistoricalUndoAria')
+  const disclosureChevron = (
+    <ChevronRight
+      size={14}
+      strokeWidth={1.75}
+      aria-hidden="true"
+      className={cx('pointer-events-none shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 motion-reduce:transition-none', expanded && 'rotate-90')}
+    />
+  )
 
   return (
     <section
@@ -192,10 +208,9 @@ export function CurrentTurnChangeCard({
       className="mt-2.5 w-full overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]"
       aria-label={cardLabel}
     >
-      {/* One 40px line. The disclosure's hit area is stretched over the whole
-          row (its ::after), so the trailing chevron toggles too; the undo
-          button is lifted above that layer to keep its own click. */}
-      <div className="relative flex h-10 items-center gap-2 pl-3 pr-2">
+      {/* On touch screens undo can wrap. Keep the disclosure's chevron and
+          stretched hit area inside its own button, clear of the undo row. */}
+      <div className={cx('relative flex items-center gap-x-2 pl-3 pr-2', isMobile ? 'flex-wrap py-1' : 'h-10')}>
         <button
           type="button"
           data-chat-disclosure="true"
@@ -207,14 +222,22 @@ export function CurrentTurnChangeCard({
             setOpenWith(null)
             onExpandedChange(!expanded)
           }}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] focus-visible:outline-none after:absolute after:inset-0 after:rounded-[var(--radius-lg)] focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--color-border-focus)]"
+          className={cx(
+            'flex items-center gap-2 text-left text-[13px] focus-visible:outline-none after:absolute after:inset-0 after:rounded-[var(--radius-lg)] focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--color-border-focus)]',
+            isMobile ? 'relative min-h-11 min-w-11 grow basis-40' : 'min-w-0 flex-1',
+          )}
         >
           <FileDiff size={15} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-          <span className="truncate font-medium text-[var(--color-text-primary)]">
-            {t('chat.turnChangesTitle', { count: files.length })}
+          <span className={isMobile ? 'flex min-w-0 flex-wrap items-center gap-x-2' : 'contents'}>
+            <span className={cx('font-medium text-[var(--color-text-primary)]', !isMobile && 'truncate')}>
+              {t('chat.turnChangesTitle', { count: files.length })}
+            </span>
+            <span className={cx('flex gap-x-2 font-mono text-xs tabular-nums', isMobile ? 'min-w-0 flex-wrap' : 'shrink-0')}>
+              <span className="text-[var(--color-diff-added-text)]">+{checkpoint.code.insertions}</span>
+              <span className="text-[var(--color-diff-removed-text)]">-{checkpoint.code.deletions}</span>
+            </span>
           </span>
-          <span className="shrink-0 font-mono text-xs tabular-nums text-[var(--color-diff-added-text)]">+{checkpoint.code.insertions}</span>
-          <span className="shrink-0 font-mono text-xs tabular-nums text-[var(--color-diff-removed-text)]">-{checkpoint.code.deletions}</span>
+          {isMobile && disclosureChevron}
         </button>
 
         {/* Never disabled: rolling the conversation back is always possible, even
@@ -228,17 +251,12 @@ export function CurrentTurnChangeCard({
           onClick={onUndo}
           aria-label={undoAria}
           title={subtitle}
-          className="relative shrink-0"
+          className={cx('relative shrink-0', isMobile && 'ml-auto min-h-11 min-w-11 max-w-full')}
           icon={<Undo2 size={13} strokeWidth={1.75} aria-hidden="true" />}
         >
           {isUndoing ? t('chat.turnChangesUndoing') : undoLabel}
         </Button>
-        <ChevronRight
-          size={14}
-          strokeWidth={1.75}
-          aria-hidden="true"
-          className={`pointer-events-none shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 motion-reduce:transition-none ${expanded ? 'rotate-90' : ''}`}
-        />
+        {!isMobile && disclosureChevron}
       </div>
 
       {/* A partial checkpoint changes what undo will do, so that one stays in
@@ -250,7 +268,7 @@ export function CurrentTurnChangeCard({
         </div>
       )}
 
-      <div id={filesId} hidden={!expanded}>
+      <div id={filesId} hidden={!expanded} className={isMobile ? '[&_button]:min-h-11' : undefined}>
         {expanded && <div className="border-t border-[var(--color-border)] py-1">
           {visibleFiles.map((fileEntry) => {
             const fileName = fileEntry.displayPath.split('/').pop() || fileEntry.displayPath
@@ -258,7 +276,7 @@ export function CurrentTurnChangeCard({
             const typeInfo = describeFileType(fileEntry.displayPath)
             const workspacePreviewable = isWorkspacePreviewableFile(fileEntry.displayPath) || !!workspaceMediaKind(fileEntry.displayPath)
             return (
-              <div key={fileEntry.apiPath} className={`flex ${isMobile ? 'h-11' : 'h-8'} items-center gap-0.5 px-1.5`}>
+              <div key={fileEntry.apiPath} className="flex items-center gap-0.5 px-1.5">
                 <button
                   type="button"
                   id={`turn-change-opener-${checkpoint.target.targetUserMessageId}-${encodeURIComponent(fileEntry.apiPath)}`}
@@ -271,22 +289,26 @@ export function CurrentTurnChangeCard({
                     { path: fileEntry.displayPath },
                   )}
                   title={fileEntry.displayPath}
-                  className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-sm)] px-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+                  className={cx(
+                    'flex flex-1 items-center gap-2 rounded-[var(--radius-sm)] px-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+                    isMobile ? 'h-11 min-w-11' : 'h-8 min-w-0',
+                  )}
                 >
                   <FileTypeIcon path={fileEntry.displayPath} size={14} />
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs text-[var(--color-text-tertiary)]">
-                    {directory}
-                    <span className="font-medium text-[var(--color-text-primary)]">{fileName}</span>
+                  <span className={cx('min-w-0 flex-1 font-mono text-xs text-[var(--color-text-tertiary)]', !isMobile && 'truncate')}>
+                    {!isMobile && directory}
+                    <span className={cx('font-medium text-[var(--color-text-primary)]', isMobile && 'block truncate')}>{fileName}</span>
+                    {isMobile && directory && <span className="block truncate">{directory}</span>}
                   </span>
-                  <span className="shrink-0 text-[11px] text-[var(--color-text-tertiary)]">
+                  <span className={cx('shrink-0 text-[11px] text-[var(--color-text-tertiary)]', isMobile && 'max-w-1/4 truncate')}>
                     {typeInfo.ext || t(typeInfo.categoryKey as Parameters<typeof t>[0])}
                   </span>
                   <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
                 </button>
                 <IconButton
-                  icon={<Ellipsis size={14} strokeWidth={1.75} aria-hidden="true" />}
+                  icon={<Ellipsis size={isMobile ? 18 : 14} strokeWidth={1.75} aria-hidden="true" />}
                   label={t('openWith.title')}
-                  size="xs"
+                  size={isMobile ? '2xl' : 'xs'}
                   tone="muted"
                   onClick={(event) => handleOpenWith(event, fileEntry)}
                 />

@@ -1,11 +1,10 @@
 import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
-import * as fs from 'node:fs/promises'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import * as path from 'node:path'
-import { randomBytes } from 'node:crypto'
 import { ApiError } from '../middleware/errorHandler.js'
-import { normalizeJsonObject, readRecoverableJsonFile } from './recoverableJsonFile.js'
-import { ensurePersistentStorageUpgraded } from './persistentStorageMigrations.js'
+import { assertJsonFileUnchanged, normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
+import { assertSupportedSchema, CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION, ensureSettingsFileUpgraded } from './persistentStorageMigrations.js'
+import { assertProviderSettingsReady } from './providerSettingsCommit.js'
 
 export class ManagedSettingsService {
   private static writeLocks = new Map<string, Promise<void>>()
@@ -27,7 +26,10 @@ export class ManagedSettingsService {
     task: () => Promise<T>,
   ): Promise<T> {
     const previousWrite = ManagedSettingsService.writeLocks.get(filePath) ?? Promise.resolve()
-    const nextWrite = previousWrite.catch(() => {}).then(task)
+    const nextWrite = previousWrite.then(async () => {
+      await ensureSettingsFileUpgraded('settings.json')
+      return withJsonFileLease(filePath, task)
+    })
     const trackedWrite = nextWrite.then(() => {}, () => {})
 
     ManagedSettingsService.writeLocks.set(filePath, trackedWrite)
@@ -41,29 +43,26 @@ export class ManagedSettingsService {
     }
   }
 
-  private async writeSettings(settings: Record<string, unknown>, filePath: string): Promise<void> {
-    const dir = path.dirname(filePath)
-    const contents = JSON.stringify(settings, null, 2) + '\n'
-    const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`
-
-    await fs.mkdir(dir, { recursive: true })
-
-    try {
-      await fs.writeFile(tmpFile, contents, 'utf-8')
-      await fs.rename(tmpFile, filePath)
-    } catch (error) {
-      await fs.unlink(tmpFile).catch(() => {})
-      throw ApiError.internal(`Failed to write settings.json: ${error}`)
-    }
+  async readSettings(filePath = this.getSettingsPath()): Promise<Record<string, unknown>> {
+    await ensureSettingsFileUpgraded('settings.json')
+    const snapshot: JsonFileSnapshot = {}
+    const value = await this.readSnapshot(filePath, snapshot)
+    await assertProviderSettingsReady(this.getConfigDir())
+    await assertJsonFileUnchanged(filePath, snapshot.raw)
+    return value
   }
 
-  async readSettings(filePath = this.getSettingsPath()): Promise<Record<string, unknown>> {
-    await ensurePersistentStorageUpgraded()
+  private async readSnapshot(filePath: string, snapshot: JsonFileSnapshot): Promise<Record<string, unknown>> {
+    await assertProviderSettingsReady(this.getConfigDir())
     return readRecoverableJsonFile({
       filePath,
+      snapshot,
       label: `${PRODUCT_NAME} managed settings`,
       defaultValue: {},
-      normalize: normalizeJsonObject,
+      normalize(value) {
+        assertSupportedSchema(value, CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION)
+        return normalizeJsonObject(value)
+      },
     })
   }
 
@@ -76,12 +75,20 @@ export class ManagedSettingsService {
       result: T
     },
     onCommitted?: (previous: Record<string, unknown>, next: Record<string, unknown>) => void,
+    commitProvider?: CommitJsonUpdate,
   ): Promise<T> {
     const filePath = this.getSettingsPath()
     return this.withWriteLock(filePath, async () => {
-      const current = await this.readSettings(filePath)
+      const snapshot: JsonFileSnapshot = {}
+      const current = await this.readSnapshot(filePath, snapshot)
       const { settings, result } = await updater(current)
-      await this.writeSettings(settings, filePath)
+      assertSupportedSchema(settings, CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION)
+      try {
+        await publishJsonFile(filePath, snapshot.raw, settings, commitProvider)
+      } catch (error) {
+        if (error instanceof ApiError) throw error
+        throw ApiError.internal(`Failed to write settings.json: ${error}`)
+      }
       // Notify before releasing the lock: later mutations must not overtake revocation.
       onCommitted?.(current, settings)
       return result

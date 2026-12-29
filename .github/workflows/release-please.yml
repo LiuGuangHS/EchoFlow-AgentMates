@@ -47,6 +47,7 @@ jobs:
     outputs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       release_sha: ${{ steps.resolve.outputs.release_sha }}
+      release_id: ${{ steps.resolve.outputs.release_id }}
     steps:
       - name: Checkout main release history
         uses: actions/checkout@v5
@@ -89,17 +90,20 @@ jobs:
             git show "$EXPECTED_SHA:release-notes/$RELEASE_TAG.md" > "$notes"
             test -s "$notes"
           fi
+          read_draft_id() {
+            gh api "$api/releases?per_page=100" --paginate --slurp |
+              jq -er 'select(length > 0 and all(.[]; type == "array")) | [.[][] | select(.tag_name == env.RELEASE_TAG)] |
+                if length == 0 then "absent" else
+                  select(length == 1) | .[0] | select(.draft == true and (env.JOINT_ANDROID != "true" or .assets == [])) |
+                  .id | select(type == "number" and . > 0 and floor == .)
+                end'
+          }
           if [[ -z "$STAGED_ARTIFACT_ID" ]]; then
-            drafts=$(gh api "$api/releases?per_page=100" --paginate --slurp |
-              jq -ce '[.[][] | select(.tag_name == env.RELEASE_TAG)]')
-            if [[ "$drafts" != '[]' || "$PREPARE_DRAFT" != true ]]; then
-              jq -e 'length == 1 and (.[0] | .draft == true and (.id | type == "number" and . > 0 and floor == .))' <<< "$drafts" >/dev/null
-              if [[ "${JOINT_ANDROID:-false}" == true ]]; then
-                jq -e '.[0].assets == []' <<< "$drafts" >/dev/null
-              fi
-            fi
+            release_id=$(read_draft_id)
+            [[ "$release_id" != absent || ( "$PREPARE_DRAFT" == true && "$GITHUB_RUN_ATTEMPT" == 1 ) ]]
           fi
           if [[ "$PREPARE_DRAFT" == true ]] && ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
             release_sha=$(gh api --method POST "$api/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$EXPECTED_SHA" --jq '.object.sha')
           else
             release_sha=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
@@ -108,11 +112,18 @@ jobs:
             echo "::error::Release tag does not peel to its expected release SHA."
             exit 1
           fi
-          if [[ "$PREPARE_DRAFT" == true && "$drafts" == '[]' ]]; then
+          if [[ "$PREPARE_DRAFT" == true && "$release_id" == absent ]]; then
+            current=$(read_draft_id)
+            [[ "$current" == absent ]]
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --notes-file "$notes"
+            release_id=$(read_draft_id)
+            [[ "$release_id" != absent ]]
           fi
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
+          if [[ -z "$STAGED_ARTIFACT_ID" ]]; then
+            echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          fi
 
   desktop-repair:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.windows_repair || inputs.desktop_repair)
@@ -173,6 +184,7 @@ jobs:
       macos_signing: ${{ vars.MACOS_SIGNING_MODE || 'unsigned' }}
       release_tag: ${{ needs.resolve-release.outputs.release_tag }}
       release_sha: ${{ needs.resolve-release.outputs.release_sha }}
+      release_id: ${{ needs.resolve-release.outputs.release_id }}
       draft: false
     secrets: inherit
 
@@ -254,6 +266,22 @@ jobs:
           release_id=$(jq -er --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$workflow_sha" '
             select(.run_id == $id and .run_attempt == $attempt and .workflow_sha == $head and .tag == env.RELEASE_TAG and .release_sha == env.RELEASE_SHA) |
             .release_id | select(type == "number" and . > 0 and floor == .)' <<< "$receipt")
+          # Joint verification already checks both reports. The earliest desktop archives contain only the receipt.
+          if [[ "${JOINT_ANDROID:-false}" != true ]] && {
+            grep -q '^evidence/' <<< "$entries" || jq -e 'has("schema_version") or has("comparison")' <<< "$receipt" >/dev/null
+          }; then
+            for report in previous comparison; do
+              unzip -p "$archive" "evidence/$report.json" | jq -ces 'select(length == 1) | .[0]' > "$temp/$report.json"
+            done
+            jq -e --slurpfile previous "$temp/previous.json" --slurpfile comparison "$temp/comparison.json" '
+              $previous[0] as $p | $comparison[0] as $c |
+              $p.run_id == .run_id and $p.candidate_sha == .release_sha and ("v" + $p.candidate_version) == .tag and
+              $c.candidate_sha == .release_sha and $c.previous_release_sha == $p.previous_release_sha and
+              ($c.previous_release_sha | test("^[0-9a-f]{40}$")) and ($c.coverage_base_sha | test("^[0-9a-f]{40}$")) and
+              (if has("schema_version") or has("comparison") or ($p | has("candidate_draft_id")) then
+                .schema_version == 1 and .comparison == $c and $p.candidate_draft_id == .release_id
+              else true end)' <<< "$receipt" >/dev/null
+          fi
           expected=$(jq -ce '.assets | select(type == "array" and length > 0 and all(.[];
             (.name | type == "string" and length > 0) and (.digest | test("^sha256:[0-9a-f]{64}$")) and .state == "uploaded")) |
             map({name, digest, state})' <<< "$receipt")
@@ -266,24 +294,27 @@ jobs:
               select({name, body, prerelease} == $metadata[0]) | .draft | tostring'
           }
 
-          # Re-resolve the remote tag, including annotated tags, inside the mutation lock.
-          target=$(gh api "${api}/git/ref/tags/${RELEASE_TAG}" | jq -ce '.object')
-          for depth in {1..10}; do
-            [ "$(jq -r '.type' <<< "$target")" = tag ] || break
-            tag_sha=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' <<< "$target")
-            target=$(gh api "${api}/git/tags/${tag_sha}" | jq -ce '.object')
-          done
-          jq -e '.type == "commit" and .sha == env.RELEASE_SHA' <<< "$target" >/dev/null
-          actual=$(gh api "${release_path}/assets?per_page=100" --paginate --slurp |
-            jq -ce '[.[][] | {name, digest, state}] | sort_by(.name)')
-          if [ "$actual" != "$expected" ]; then
-            echo '::error::Release assets changed after staging. A matching receipt is required for promotion.'
-            exit 1
-          fi
-          draft=$(gh api "$release_path" | release_draft_state) || {
-            echo '::error::Release identity or metadata does not match the staging receipt.'
-            exit 1
+          verify_release() {
+            local target depth tag_sha actual
+            target=$(gh api "${api}/git/ref/tags/${RELEASE_TAG}" | jq -ce '.object')
+            for depth in {1..10}; do
+              [ "$(jq -r '.type' <<< "$target")" = tag ] || break
+              tag_sha=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' <<< "$target")
+              target=$(gh api "${api}/git/tags/${tag_sha}" | jq -ce '.object')
+            done
+            jq -e '.type == "commit" and .sha == env.RELEASE_SHA' <<< "$target" >/dev/null
+            draft=$(gh api "$release_path" | release_draft_state) || {
+              echo '::error::Release identity or metadata does not match the staging receipt.'
+              exit 1
+            }
+            actual=$(gh api "${release_path}/assets?per_page=100" --paginate --slurp |
+              jq -ce 'select(length > 0 and all(.[]; type == "array")) | [.[][] | {name, digest, state}] | sort_by(.name)')
+            if [ "$actual" != "$expected" ]; then
+              echo '::error::Release assets changed after staging. A matching receipt is required for promotion.'
+              exit 1
+            fi
           }
+          verify_release
           if [ "$draft" = true ]; then
             # GitHub defaults newly published releases to latest, even for an older version.
             make_latest=true
@@ -291,8 +322,7 @@ jobs:
               latest_tag=$(jq -er 'select(.draft == false and .prerelease == false and (.id | type == "number" and . > 0 and floor == .)) |
                 .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$latest")
               if [[ "${JOINT_ANDROID:-false}" == true ]]; then
-                jq -e --argjson latest "$latest" '.android_build.previous |
-                  .release_id == $latest.id and .tag == $latest.tag_name' <<< "$receipt" >/dev/null
+                bun --no-env-file scripts/joint-release.ts --previous "$temp/joint" <<< "$latest"
               fi
               if [ "$latest_tag" = "$RELEASE_TAG" ] || [ "$(printf '%s\n' "$RELEASE_TAG" "$latest_tag" | LC_ALL=C sort -V | tail -n 1)" = "$latest_tag" ]; then
                 make_latest=false
@@ -301,8 +331,12 @@ jobs:
               cat "$temp/latest-error" >&2
               exit 1
             fi
+            verify_release
+            [ "$draft" = true ]
             published=$(gh api --method PATCH "$release_path" -F draft=false -f "make_latest=${make_latest}" | release_draft_state)
             [ "$published" = false ]
+            verify_release
+            [ "$draft" = false ]
           fi
           printf 'release_tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 

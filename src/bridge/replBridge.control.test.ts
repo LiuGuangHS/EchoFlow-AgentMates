@@ -2,12 +2,35 @@ import '../../preload.ts'
 import axios from 'axios'
 import { feature } from 'bun:bundle'
 import { expect, spyOn, test } from 'bun:test'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createSandboxedTestEnvironment, removeTestSandbox } from '../../scripts/pr/test-environment.js'
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import { withTimeout } from '../utils/sleep.js'
 import * as pointer from './bridgePointer.js'
 import { initBridgeCore } from './replBridge.js'
 import * as device from './trustedDevice.js'
 import type { WorkResponse } from './types.js'
+
+test('remote control preflight, session lifetime and worker label use the verified app state', () => {
+  // The two feature flags are folded at load time. Only this offline fixture
+  // needs those branches, including when the assistant entitlement is denied.
+  const sandbox = mkdtempSync(join(tmpdir(), 'bridge-mode-'))
+  try {
+    const child = Bun.spawnSync([
+      process.execPath, '--no-env-file', '--no-install', '--preload', './preload.ts',
+      '--feature=BRIDGE_MODE', '--feature=KAIROS', './tests/fixtures/replBridge.tsx',
+    ], {
+      cwd: join(import.meta.dir, '../..'),
+      env: createSandboxedTestEnvironment(sandbox),
+      timeout: 12_000,
+    })
+    expect(child.exitCode, child.stderr.toString()).toBe(0)
+  } finally {
+    removeTestSandbox(sandbox, 'bridge-mode')
+  }
+}, 15_000)
 
 test('initBridgeCore answers hook initialization and session policy denials on the dispatched session', async () => {
   const baseUrl = 'https://bridge.invalid'

@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { ELECTRON_EVENT_CHANNELS } from '../ipc/channels'
+import { readUnversionedPreference, writeUnversionedPreference } from './localePreference'
 import { resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 
 const TERMINAL_CONFIG_FILE = 'terminal-config.json'
@@ -317,25 +318,18 @@ export function readDesktopTerminalConfig(
   }
 }
 
+function isTerminalConfig(value: Record<string, unknown>): value is TerminalConfig {
+  return !Object.hasOwn(value, 'bash_path') || value.bash_path === null || typeof value.bash_path === 'string'
+}
+
 function loadTerminalConfig(app: TerminalAppLike | undefined, env: NodeJS.ProcessEnv): TerminalConfig {
   const configPath = terminalConfigPath(app, env)
   if (!configPath) return {}
   try {
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as unknown
-    if (!isRecord(parsed)) return {}
-    const config: TerminalConfig = { ...parsed }
-    if (typeof config.bash_path !== 'string' && config.bash_path !== null) delete config.bash_path
-    return config
+    return readUnversionedPreference(configPath, isTerminalConfig) ?? {}
   } catch {
     return {}
   }
-}
-
-function saveTerminalConfig(app: TerminalAppLike | undefined, env: NodeJS.ProcessEnv, config: TerminalConfig) {
-  const configPath = terminalConfigPath(app, env)
-  if (!configPath) throw new Error('terminal config path is unavailable')
-  fs.mkdirSync(path.dirname(configPath), { recursive: true })
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2))
 }
 
 export function resolveTerminalCwd(
@@ -589,9 +583,11 @@ export class ElectronTerminalService {
   }
 
   setBashPath(value: string | null): void {
-    const config = loadTerminalConfig(this.app, this.env)
-    config.bash_path = normalizeTerminalBashPath(value, this.isFile)
-    saveTerminalConfig(this.app, this.env, config)
+    const configPath = terminalConfigPath(this.app, this.env)
+    if (!configPath) throw new Error('terminal config path is unavailable')
+    writeUnversionedPreference(configPath, isTerminalConfig, {
+      bash_path: normalizeTerminalBashPath(value, this.isFile),
+    })
   }
 
   resolveShell(): string {

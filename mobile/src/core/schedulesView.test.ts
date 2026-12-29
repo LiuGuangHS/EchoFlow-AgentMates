@@ -44,6 +44,36 @@ test('schedule captions cover desktop frequencies without changing their meaning
   expect(scheduleParts('0 9 1,15 * *')).toBeNull()
 })
 
+test('旧计划摘要只在完整快照中区分单次与循环，保留匹配条件', () => {
+  const task = { id: 'old', name: '检查', prompt: '检查', createdAt: 0, cron: '0 9 * * *' }
+  for (const once of [task, { ...task, recurring: false }]) {
+    expect(taskScheduleParts(once)).toEqual({ repeat: '仅一次', time: '09:00' })
+    expect(taskScheduleParts({ ...once, cron: '0 9 * * 0' })).toEqual({ repeat: '仅一次 · 周日', time: '09:00' })
+    expect(taskScheduleParts({ ...once, cron: '0 9 * * 1-5' })).toEqual({ repeat: '仅一次 · 工作日', time: '09:00' })
+    expect(taskScheduleParts({ ...once, cron: '0 9 31 * *' })).toEqual({ repeat: '仅一次 · 31 号', time: '09:00' })
+    for (const cron of ['*/7 * * * *', '13 */5 * * *', '00 09  13 * 5'])
+      expect(taskScheduleParts({ ...once, cron })).toEqual({ repeat: '仅一次', time: cron })
+  }
+  expect(taskScheduleParts({ ...task, recurring: true })).toEqual({ repeat: '每天', time: '09:00' })
+  expect(taskScheduleParts({ ...task, recurring: true, cron: '0 9 * * 0' })).toEqual({ repeat: '每周日', time: '09:00' })
+  const projected = { id: task.id, name: task.name, cron: task.cron, promptPreview: task.prompt, revision: 3 }
+  for (const partial of [projected, { ...projected, prompt: task.prompt }, { ...projected, createdAt: 0 }])
+    expect(taskScheduleParts(partial)).toEqual(scheduleParts(task.cron))
+})
+
+test('旧计划摘要原样显示含星期 7 的表达式，结构化和独立字符串仍可识别周日', () => {
+  for (const days of ['7', '07', '1,7', '0,7', '7,0', '5-7']) {
+    const cron = '00 09 * * ' + days
+    const task = { id: 'old', prompt: '检查', createdAt: 1, cron }
+    expect(taskScheduleParts(task)).toEqual({ repeat: '仅一次', time: cron })
+    expect(taskScheduleParts({ ...task, recurring: true })).toBeNull()
+    const schedule = { kind: 'cron' as const, timeZone: 'UTC', expression: cron }
+    expect(taskScheduleParts({ ...task, schedule, cron: '0 1 * * *', recurring: false })).toEqual(scheduleParts(cron))
+    expect(taskScheduleParts({ cron })).toEqual(scheduleParts(cron))
+  }
+  expect(scheduleParts('0 9 * * 0,7')).toEqual({ repeat: '每周日', time: '09:00' })
+})
+
 test('next run rolls to tomorrow once today has passed, and skips weekends for workdays', () => {
   expect(nextRunAt('0 9 * * *', at(23, 8, 59))).toEqual(at(23, 9))
   // Exactly at the trigger minute counts as already fired.
@@ -179,6 +209,25 @@ test('explicit plans display their own timezone and use server occurrences, incl
   const boundary = new Date('2035-10-26T23:00:00Z')
   expect(taskNextRunLabel(task, new Date(schedule.runAt), boundary)).toBe('今天 09:00')
   expect(latestRunLine(run({}), task, boundary).text.endsWith('下次今天 09:00')).toBe(true)
+})
+
+test('only an unclaimed legacy one-time plan can supply its own next run', () => {
+  const now = new Date('2035-10-26T23:00:00Z')
+  const schedule = { kind: 'once' as const, runAt: '2035-10-27T09:00:00+08:00', timeZone: 'Asia/Shanghai' }
+  const task = { id: 'once', prompt: 'check', cron: '', createdAt: 0, schedule }
+  const lastFiredAt = '2035-10-26T22:00:00Z'
+  expect(nextRunAt(task, now)).toEqual(new Date('2035-10-27T01:00:00Z'))
+  expect(latestRunLine(run({}), task, now).text).toEndWith('下次今天 09:00')
+  expect(nextRunAt({ ...task, lastFiredAt }, now)).toBeNull()
+  expect(nextRunAt({ ...task, revision: 1 }, now)).toBeNull()
+  expect(nextRunAt({ ...task, scheduleState: 'active' }, now)).toBeNull()
+  const claimed = { ...task, revision: 2, scheduleState: 'active' as const, lastFiredAt }
+  expect(nextRunAt(claimed, now)).toBeNull()
+  expect(latestRunLine(run({}), claimed, now).text).not.toContain('下次')
+  const nextRun = Date.parse('2035-10-27T02:00:00Z')
+  expect(nextRunAt({ ...claimed, nextRunAt: nextRun }, now)).toEqual(new Date(nextRun))
+  expect(nextRunAt({ ...claimed, scheduleState: 'paused', nextRunAt: nextRun }, now)).toBeNull()
+  expect(nextRunAt({ ...claimed, nextRunAt: now.getTime() }, now)).toBeNull()
 })
 
 test('latest run per task keeps the newest start', () => {

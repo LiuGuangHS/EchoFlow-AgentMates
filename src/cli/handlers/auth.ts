@@ -1,5 +1,8 @@
 /* eslint-disable custom-rules/no-process-exit -- CLI subcommand handler intentionally exits */
 
+import { mkdir } from 'node:fs/promises'
+import { isDeepStrictEqual } from 'node:util'
+import { clearTrustedDeviceTokenCache } from '../../bridge/trustedDevice.js'
 import {
   clearAuthRelatedCaches,
   performLogout,
@@ -11,15 +14,20 @@ import {
 import { getSSLErrorHint } from '../../services/api/errorUtils.js'
 import { fetchAndStoreClaudeCodeFirstTokenDate } from '../../services/api/firstTokenDate.js'
 import {
-  createAndStoreApiKey,
   fetchAndStoreUserRoles,
   refreshOAuthToken,
+  requestConsoleApiKey,
+  sameOAuthAccount,
   shouldUseClaudeAIAuth,
-  storeOAuthAccountInfo,
 } from '../../services/oauth/client.js'
 import { getOauthProfileFromOauthToken } from '../../services/oauth/getOauthProfile.js'
 import { OAuthService } from '../../services/oauth/index.js'
-import type { OAuthTokens } from '../../services/oauth/types.js'
+import {
+  type OAuthTokens,
+  parseStoredOAuthTokens,
+  sameOAuthGrant,
+  type StoredOAuthTokens,
+} from '../../services/oauth/types.js'
 import { OpenAIOAuthService } from '../../services/openaiAuth/index.js'
 import { getOpenAIOAuthTokens } from '../../services/openaiAuth/storage.js'
 import type { OpenAIOAuthTokens } from '../../services/openaiAuth/types.js'
@@ -32,37 +40,191 @@ import {
   getOauthAccountInfo,
   getSubscriptionType,
   isUsing3PServices,
+  type LoginConfig,
   removeApiKey,
-  saveOAuthTokensIfNeeded,
+  sameConfiguredLogin,
+  saveApiKey,
   validateForceLoginOrg,
 } from '../../utils/auth.js'
-import { saveGlobalConfig } from '../../utils/config.js'
+import { readApiKeyFromMacOSKeychain } from '../../utils/authPortable.js'
+import {
+  type AccountInfo,
+  getGlobalConfig,
+  refreshGlobalConfigFromDisk,
+  saveGlobalConfig,
+} from '../../utils/config.js'
 import { logForDebugging } from '../../utils/debug.js'
-import { isRunningOnHomespace } from '../../utils/envUtils.js'
-import { errorMessage } from '../../utils/errors.js'
+import { getClaudeConfigHomeDir, isRunningOnHomespace } from '../../utils/envUtils.js'
+import { errorMessage, getErrnoCode } from '../../utils/errors.js'
+import * as lockfile from '../../utils/lockfile.js'
 import { logError } from '../../utils/log.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
 import { PRODUCT_CLI_COMMAND } from '../../utils/productIdentity.generated.js'
+import { getSecureStorage } from '../../utils/secureStorage/index.js'
+import type { SecureStorageData } from '../../utils/secureStorage/types.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
+import { sleep } from '../../utils/sleep.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
   buildAccountProperties,
   buildAPIProviderProperties,
 } from '../../utils/status.js'
 
-/**
- * Shared post-token-acquisition logic. Saves tokens, fetches profile/roles,
- * and sets up the local auth state.
- */
-export async function installOAuthTokens(tokens: OAuthTokens): Promise<void> {
-  // Clear old state before saving new credentials
-  await performLogout({ clearOnboarding: false })
+function sameLoginFields(current: SecureStorageData | null, expected: SecureStorageData | null) {
+  return isDeepStrictEqual(current?.claudeAiOauth, expected?.claudeAiOauth) &&
+    current?.trustedDeviceToken === expected?.trustedDeviceToken
+}
 
-  // Reuse pre-fetched profile if available, otherwise fetch fresh
+// A login changes accounts. Replace the grant and retire the previous Bridge
+// device together, without deleting the credentials before the write succeeds.
+function replaceLoginGrant(
+  grant: StoredOAuthTokens | null,
+  expected: { config: LoginConfig; storage: SecureStorageData },
+): (() => void) | undefined {
+  if (
+    grant &&
+    (!grant.expiresAt ||
+      grant.expiresAt <= Date.now() ||
+      !sameOAuthGrant(parseStoredOAuthTokens(grant), grant))
+  ) {
+    throw new Error('Claude OAuth login requires a valid, unexpired grant.')
+  }
+
+  clearOAuthTokenCache()
+  clearTrustedDeviceTokenCache()
+  const storage = getSecureStorage()
+  const previous = storage.read()
+  if (
+    !sameConfiguredLogin(getGlobalConfig(), expected.config) ||
+    !sameLoginFields(previous, expected.storage)
+  ) {
+    throw new Error('OAuth login changed during sign-in.')
+  }
+  const next = { ...previous }
+  if (!grant && !next.claudeAiOauth && !next.trustedDeviceToken) return
+  delete next.trustedDeviceToken
+  if (grant) {
+    next.claudeAiOauth = grant
+  } else {
+    delete next.claudeAiOauth
+  }
+
+  function restorePreviousLogin() {
+    // Console logins share an empty OAuth slot. Check the config even when
+    // the secure store reports a failure after clearing the old credentials.
+    refreshGlobalConfigFromDisk()
+    if (!sameConfiguredLogin(getGlobalConfig(), expected.config)) return
+    clearOAuthTokenCache()
+    const current = storage.read()
+    if (!current || !sameLoginFields(current, next)) return
+    const restored = storage.update({
+      ...current,
+      claudeAiOauth: previous?.claudeAiOauth,
+      trustedDeviceToken: previous?.trustedDeviceToken,
+    })
+    clearOAuthTokenCache()
+    clearTrustedDeviceTokenCache()
+    const visible = storage.read()
+    if (!restored.success || !visible || !sameLoginFields(visible, previous)) {
+      throw new Error('Failed to save OAuth credentials and verify the previous login.')
+    }
+  }
+
+  try {
+    const storageResult = storage.update(next)
+    clearOAuthTokenCache()
+    if (!storageResult.success) throw new Error('Failed to save OAuth credentials.')
+
+    // A fallback write can be shadowed by the previous keychain entry.
+    // Read storage directly because an env/FD token can override it.
+    const visible = storage.read()
+    if (!visible || !sameLoginFields(visible, next)) {
+      throw new Error('Could not verify the saved OAuth credentials.')
+    }
+    if (storageResult.warning) {
+      logEvent('tengu_oauth_storage_warning', {
+        warning:
+          storageResult.warning as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+    }
+    return restorePreviousLogin
+  } catch (error) {
+    // Both chmod and a verification read can fail after publication.
+    restorePreviousLogin()
+    throw error
+  }
+}
+
+export async function installOAuthTokens(
+  tokens: OAuthTokens,
+  completion?: 'cli' | (() => void),
+): Promise<void> {
+  const assertCurrentLogin = typeof completion === 'function' ? completion : undefined
+  assertCurrentLogin?.()
+  const { profile: prefetchedProfile, tokenAccount, ...grant } = tokens
+  const loginWithClaudeAi = shouldUseClaudeAIAuth(grant.scopes)
+  // setup-token returns its access token directly. A normal Claude login
+  // needs a renewable grant, whereas Console persists an API key instead.
+  if (loginWithClaudeAi && !grant.refreshToken?.trim()) {
+    throw new Error('Claude OAuth login requires a refresh token.')
+  }
+
+  const directory = getClaudeConfigHomeDir()
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  // A refresh can hold this lock through both exchange (15s) and profile
+  // lookup (10s). Recheck SDK ownership between retries, before any writes.
+  async function acquireLoginLock(onCompromised: (error: Error) => void) {
+    for (let attempt = 0; ; attempt++) {
+      assertCurrentLogin?.()
+      try {
+        return await lockfile.lock(directory, { onCompromised })
+      } catch (error) {
+        if (getErrnoCode(error) !== 'ELOCKED' || attempt >= 30) throw error
+        await sleep(Math.min(50 * 2 ** attempt, 1000))
+      }
+    }
+  }
+
+  const initial = await lockfile.withLease(acquireLoginLock, async () => {
+    assertCurrentLogin?.()
+    const keychainKey = await readApiKeyFromMacOSKeychain()
+    assertCurrentLogin?.()
+    refreshGlobalConfigFromDisk()
+    clearOAuthTokenCache()
+    const stored = getSecureStorage().read()
+    const { oauthAccount, primaryApiKey } = getGlobalConfig()
+    return {
+      keychainKey,
+      config: { oauthAccount, primaryApiKey },
+      storage: { claudeAiOauth: stored?.claudeAiOauth, trustedDeviceToken: stored?.trustedDeviceToken },
+    }
+  })
   const profile =
-    tokens.profile ?? (await getOauthProfileFromOauthToken(tokens.accessToken))
+    prefetchedProfile ?? (await getOauthProfileFromOauthToken(grant.accessToken))
+  assertCurrentLogin?.()
+  if (
+    profile && tokenAccount &&
+    (profile.account.uuid !== tokenAccount.uuid ||
+      (tokenAccount.organizationUuid && profile.organization.uuid !== tokenAccount.organizationUuid))
+  ) {
+    throw new Error('OAuth token and profile identify different accounts or organizations')
+  }
+
+  // Flush under the old identity, as in performLogout.
+  const { flushTelemetry } = await import('../../utils/telemetry/instrumentation.js')
+  await flushTelemetry()
+  assertCurrentLogin?.()
+  const consoleKey = loginWithClaudeAi ? null : await requestConsoleApiKey(grant.accessToken)
+  assertCurrentLogin?.()
+  if (!loginWithClaudeAi && !consoleKey) {
+    throw new Error(
+      'Unable to create API key. The server accepted the request but did not return a key.',
+    )
+  }
+
+  let account: AccountInfo | undefined
   if (profile) {
-    storeOAuthAccountInfo({
+    account = {
       accountUuid: profile.account.uuid,
       emailAddress: profile.account.email,
       organizationUuid: profile.organization.uuid,
@@ -73,47 +235,107 @@ export async function installOAuthTokens(tokens: OAuthTokens): Promise<void> {
       subscriptionCreatedAt:
         profile.organization.subscription_created_at ?? undefined,
       accountCreatedAt: profile.account.created_at,
-    })
-  } else if (tokens.tokenAccount) {
+    }
+  } else if (tokenAccount) {
     // Fallback to token exchange account data when profile endpoint fails
-    storeOAuthAccountInfo({
-      accountUuid: tokens.tokenAccount.uuid,
-      emailAddress: tokens.tokenAccount.emailAddress,
-      organizationUuid: tokens.tokenAccount.organizationUuid,
-    })
-  }
-
-  const storageResult = saveOAuthTokensIfNeeded(tokens)
-  clearOAuthTokenCache()
-
-  if (storageResult.warning) {
-    logEvent('tengu_oauth_storage_warning', {
-      warning:
-        storageResult.warning as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-    })
-  }
-
-  // Roles and first-token-date may fail for limited-scope tokens (e.g.
-  // inference-only from setup-token). They're not required for core auth.
-  await fetchAndStoreUserRoles(tokens.accessToken).catch(err =>
-    logForDebugging(String(err), { level: 'error' }),
-  )
-
-  if (shouldUseClaudeAIAuth(tokens.scopes)) {
-    await fetchAndStoreClaudeCodeFirstTokenDate().catch(err =>
-      logForDebugging(String(err), { level: 'error' }),
-    )
-  } else {
-    // API key creation is critical for Console users — let it throw.
-    const apiKey = await createAndStoreApiKey(tokens.accessToken)
-    if (!apiKey) {
-      throw new Error(
-        'Unable to create API key. The server accepted the request but did not return a key.',
-      )
+    account = {
+      accountUuid: tokenAccount.uuid,
+      emailAddress: tokenAccount.emailAddress,
+      organizationUuid: tokenAccount.organizationUuid,
     }
   }
 
-  await clearAuthRelatedCaches()
+  const installed = loginWithClaudeAi ? grant : null
+  function ownsGrant() {
+    clearOAuthTokenCache()
+    return sameLoginFields(getSecureStorage().read(), { claudeAiOauth: installed ?? undefined })
+  }
+
+  function ownsInstalledLogin(published: LoginConfig) {
+    refreshGlobalConfigFromDisk()
+    if (!sameConfiguredLogin(getGlobalConfig(), published)) return false
+    clearOAuthTokenCache()
+    const current = getSecureStorage().read()?.claudeAiOauth
+    return installed ? sameOAuthGrant(parseStoredOAuthTokens(current), installed) : !current
+  }
+
+  const { published, roles } = await lockfile.withLease(acquireLoginLock, async lease => {
+    assertCurrentLogin?.()
+    refreshGlobalConfigFromDisk()
+    const sameIdentity = account
+      ? sameOAuthAccount(account, initial.config.oauthAccount)
+      : !initial.config.oauthAccount && installed !== null &&
+        sameOAuthGrant(parseStoredOAuthTokens(initial.storage.claudeAiOauth), installed)
+    const restorePreviousLogin = replaceLoginGrant(installed, initial)
+    const login = {
+      account,
+      resetFirstTokenDate: !sameIdentity,
+      ownsGrant,
+      assertCurrent(current: LoginConfig, keychainKey?: string | null) {
+        lease.assertHeld()
+        assertCurrentLogin?.()
+        if (
+          (keychainKey !== undefined && keychainKey !== initial.keychainKey) ||
+          !sameConfiguredLogin(current, initial.config) ||
+          !ownsGrant()
+        ) {
+          throw new Error('OAuth login changed while saving credentials.')
+        }
+      },
+    }
+    try {
+      if (consoleKey) await saveApiKey(consoleKey, login)
+      else await removeApiKey(login)
+    } catch (error) {
+      restorePreviousLogin?.()
+      throw error
+    }
+
+    const published = { oauthAccount: account, primaryApiKey: getGlobalConfig().primaryApiKey }
+    if (!ownsInstalledLogin(published)) {
+      throw new Error('OAuth login changed before fetching roles.')
+    }
+    try {
+      assertCurrentLogin?.()
+      // Capture the account before cleanup yields. Wait for the network outside the lock.
+      const roles = fetchAndStoreUserRoles(grant.accessToken).catch(err =>
+        logForDebugging(String(err), { level: 'error' }),
+      )
+      return { published, roles }
+    } finally {
+      // A cancelled SDK listener can still own a committed login. Invalidate
+      // its predecessor's caches before another sign-in can publish.
+      await clearAuthRelatedCaches()
+    }
+  })
+
+  assertCurrentLogin?.()
+  await roles
+
+  assertCurrentLogin?.()
+  if (loginWithClaudeAi && ownsInstalledLogin(published)) {
+    await fetchAndStoreClaudeCodeFirstTokenDate(grant, assertCurrentLogin).catch(err =>
+      logForDebugging(String(err), { level: 'error' }),
+    )
+  }
+
+  if (completion === 'cli') {
+    const orgResult = await validateForceLoginOrg()
+    if (!orgResult.valid) {
+      process.stderr.write(orgResult.message + '\n')
+      process.exit(1)
+    }
+  }
+
+  // A peer may have replaced this login during roles, metadata or org validation.
+  if (completion) {
+    const expectedKeychainKey = published.primaryApiKey ? null : consoleKey
+    const keychainKey = await readApiKeyFromMacOSKeychain()
+    assertCurrentLogin?.()
+    if (!ownsInstalledLogin(published) || keychainKey !== expectedKeychainKey) {
+      throw new Error('OAuth login changed before completion.')
+    }
+  }
 }
 
 export async function installOpenAIOAuthTokens(
@@ -220,13 +442,7 @@ export async function authLogin({
       logEvent('tengu_login_from_refresh_token', {})
 
       const tokens = await refreshOAuthToken(envRefreshToken, { scopes })
-      await installOAuthTokens(tokens)
-
-      const orgResult = await validateForceLoginOrg()
-      if (!orgResult.valid) {
-        process.stderr.write(orgResult.message + '\n')
-        process.exit(1)
-      }
+      await installOAuthTokens(tokens, 'cli')
 
       // Mark onboarding complete — interactive paths handle this via
       // the Onboarding component, but the env var path skips it.
@@ -270,13 +486,7 @@ export async function authLogin({
       },
     )
 
-    await installOAuthTokens(result)
-
-    const orgResult = await validateForceLoginOrg()
-    if (!orgResult.valid) {
-      process.stderr.write(orgResult.message + '\n')
-      process.exit(1)
-    }
+    await installOAuthTokens(result, 'cli')
 
     logEvent('tengu_oauth_success', { loginWithClaudeAi })
 

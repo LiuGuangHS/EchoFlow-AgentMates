@@ -1,12 +1,15 @@
 import { StrictMode } from 'react'
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 import '@testing-library/jest-dom'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useSettingsStore } from '../stores/settingsStore'
+import { useWorkspaceStore } from '../stores/workspaceStore'
+import { WorkspaceSurface } from '../components/workbench/WorkspaceSurface'
+import type { TerminalSpawnResult } from '../api/terminal'
 
 import { useUIStore } from '../stores/uiStore'
 
@@ -17,6 +20,7 @@ import { browserHost } from '../lib/desktopHost/browserHost'
 import { useChatAppearanceStore } from '../stores/chatAppearanceStore'
 
 import { settingsApi } from '../api/settings'
+import { endConnection } from '../api/connectionLifetime'
 
 const terminalMocks = vi.hoisted(() => {
   const terminalInstance = {
@@ -57,6 +61,8 @@ const terminalMocks = vi.hoisted(() => {
   }
 })
 
+vi.mock('@/lib/workspace/useWorkspaceFileWatch', () => ({ useWorkspaceFileWatch: () => null }))
+
 vi.mock('@xterm/xterm', () => ({
   Terminal: vi.fn(function () { return terminalMocks.terminalInstance }),
 }))
@@ -84,6 +90,16 @@ vi.mock('../api/terminal', () => ({
 import { TerminalSettings } from './TerminalSettings'
 
 const realSetDesktopTerminal = useSettingsStore.getState().setDesktopTerminal
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
 
 describe('TerminalSettings', () => {
   afterEach(() => {
@@ -182,6 +198,260 @@ describe('TerminalSettings', () => {
     expect(runtime.restart).toBeNull()
   })
 
+  describe('workspace terminal lifecycle', () => {
+    const session = 'terminal-workspace'
+    const store = useWorkspaceStore.getState()
+    const terminal = terminalMocks.terminalInstance
+    const shell = { session_id: 7, shell: '/bin/sh', cwd: '/repo' }
+
+    function openTerminal(dock: 'side' | 'bottom' = 'side', cwd = '/repo') {
+      const id = store.openTarget(session, { kind: 'terminal', dock, cwd })!
+      const tab = store.getTab(session, id)
+      if (tab?.kind !== 'terminal') throw new Error('Expected terminal tab')
+      return { id, runtime: getTerminalRuntime(tab.runtimeId, 'idle') }
+    }
+
+    function selectAction(id: string, name: string) {
+      fireEvent.contextMenu(screen.getByTestId(`workspace-tab-${id}`))
+      fireEvent.click(screen.getByRole('menuitem', { name }))
+    }
+
+    function typeInput(value: string) {
+      fireEvent.input(screen.getByRole('textbox'), { target: { value } })
+    }
+
+    beforeEach(() => {
+      terminalMocks.available = true
+      terminal.open.mockImplementation((host: HTMLElement) => {
+        const element = document.createElement('div')
+        element.append(document.createElement('textarea'))
+        host.append(element)
+        terminal.element = element
+      })
+      terminal.write.mockImplementation((data: string) => terminal.element!.append(data))
+      terminal.onData.mockImplementation((send: (data: string) => void) => {
+        const input = terminal.element!.querySelector('textarea')!
+        const listener = () => send(input.value)
+        input.addEventListener('input', listener)
+        return { dispose: () => input.removeEventListener('input', listener) }
+      })
+      terminal.dispose.mockImplementation(() => terminal.element?.remove())
+    })
+
+    afterEach(() => {
+      cleanup()
+      store.clearSession(session)
+      terminal.open.mockReset()
+      terminal.write.mockReset()
+      terminal.onData.mockReset()
+      terminal.dispose.mockReset()
+      vi.unstubAllGlobals()
+    })
+
+    it.each([
+      { dock: 'side', pending: false },
+      { dock: 'bottom', pending: false },
+      { dock: 'side', pending: true },
+    ] as const)('isolates a reopened stopped tab in $dock (spawn pending: $pending)', async ({ dock, pending }) => {
+      const start = deferred<TerminalSpawnResult>()
+      if (pending) terminalMocks.spawn.mockReturnValueOnce(start.promise)
+      const a = openTerminal(dock)
+      const b = openTerminal(dock, '/other')
+      store.closeTab(session, b.id)
+      render(<StrictMode><WorkspaceSurface sessionId={session} dock={dock} cwd="/repo" /></StrictMode>)
+      await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(1))
+      const input = screen.getByRole('textbox')
+      const requestId = terminalMocks.spawn.mock.calls[0]![0].requestId
+      terminalMocks.onOutput.mock.calls[0]![0]({ requestId, session_id: 7, data: 'history' })
+      selectAction(a.id, 'Reopen closed tab')
+      await act(async () => {
+        start.resolve(shell)
+        await a.runtime.startPromise
+      })
+      expect(screen.getByTestId('workspace-terminal-exited-2')).toBeInTheDocument()
+      const restored = screen.getByTestId('workspace-terminal-host-2')
+      const stray = restored.querySelector('textarea')
+      if (stray) fireEvent.input(stray, { target: { value: 'wrong shell' } })
+      expect(terminalMocks.write).not.toHaveBeenCalled()
+      expect(restored).toBeEmptyDOMElement()
+      expect(terminalMocks.resize).not.toHaveBeenCalled()
+      expect(terminalMocks.kill).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByTestId(`workspace-tab-${a.id}`))
+      expect(screen.getByTestId('workspace-terminal-host-1')).toHaveTextContent('history')
+      expect(screen.getByRole('textbox')).toBe(input)
+      typeInput('still running')
+      expect(terminalMocks.write.mock.calls).toEqual([[7, 'still running']])
+      fireEvent.click(screen.getByTestId(`workspace-tab-close-${a.id}`))
+      expect(terminalMocks.kill.mock.calls).toEqual([[7]])
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+    })
+
+    it('attaches a pending restart to the new dock while the old shell is stopping', async () => {
+      const { id, runtime } = openTerminal()
+      render(<>
+        <WorkspaceSurface sessionId={session} dock="side" cwd="/repo" />
+        <WorkspaceSurface sessionId={session} dock="bottom" cwd="/repo" />
+      </>)
+      await waitFor(() => expect(runtime.status).toBe('running'))
+      const stop = deferred<void>()
+      terminalMocks.kill.mockReturnValueOnce(stop.promise)
+      terminalMocks.spawn.mockResolvedValueOnce({ ...shell, session_id: 8 })
+      selectAction(id, 'Restart')
+      await waitFor(() => expect(terminalMocks.kill).toHaveBeenCalledWith(7))
+      selectAction(id, 'Move to bottom panel')
+      await act(async () => {
+        stop.resolve()
+        await runtime.startPromise
+      })
+      expect(screen.getByTestId('workspace-surface-bottom')).toContainElement(screen.getByRole('textbox'))
+      typeInput('moved')
+      expect(terminalMocks.write.mock.calls).toEqual([[8, 'moved']])
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(2)
+      expect(terminalMocks.kill.mock.calls).toEqual([[7]])
+    })
+
+    it('waits for an explicit restart when a background start failed while another tab was active', async () => {
+      const start = deferred<TerminalSpawnResult>()
+      terminalMocks.spawn.mockReturnValueOnce(start.promise)
+      const { id, runtime } = openTerminal()
+      store.closeTab(session, openTerminal('side', '/other').id)
+      render(<WorkspaceSurface sessionId={session} dock="side" cwd="/repo" />)
+      await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(1))
+      selectAction(id, 'Reopen closed tab')
+      await act(async () => {
+        start.reject(new Error('start failed'))
+        await runtime.startPromise
+      })
+      expect(screen.queryByText('start failed')).toBeNull()
+      fireEvent.click(screen.getByTestId(`workspace-tab-${id}`))
+      await act(async () => { await runtime.startPromise })
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('start failed')).toBeInTheDocument()
+      expect(screen.getByTestId('workspace-terminal-exited-1')).toBeInTheDocument()
+      selectAction(id, 'Restart')
+      await act(async () => { await runtime.startPromise })
+      expect(screen.queryByText('start failed')).toBeNull()
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(2)
+      typeInput('retry')
+      expect(terminalMocks.write.mock.calls).toEqual([[7, 'retry']])
+    })
+
+    it('closes during a restart without stopping the same PTY twice or starting its replacement', async () => {
+      const { id, runtime } = openTerminal()
+      render(<WorkspaceSurface sessionId={session} dock="side" cwd="/repo" />)
+      await waitFor(() => expect(runtime.status).toBe('running'))
+      const stop = deferred<void>()
+      terminalMocks.kill.mockReturnValueOnce(stop.promise)
+      selectAction(id, 'Restart')
+      await waitFor(() => expect(terminalMocks.kill).toHaveBeenCalledWith(7))
+      const pending = runtime.startPromise
+      fireEvent.click(screen.getByTestId(`workspace-tab-close-${id}`))
+      await act(async () => {
+        stop.resolve()
+        await pending
+      })
+      expect(terminalMocks.kill.mock.calls).toEqual([[7]])
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps a late restart from focusing a hidden dock with nonzero dimensions', async () => {
+      const { id, runtime } = openTerminal('bottom')
+      const view = render(<WorkspaceSurface sessionId={session} dock="bottom" cwd="/repo" />)
+      const host = screen.getByTestId('workspace-terminal-host-1')
+      Object.defineProperties(host, { clientWidth: { value: 800 }, clientHeight: { value: 400 } })
+      await waitFor(() => expect(runtime.status).toBe('running'))
+      const start = deferred<TerminalSpawnResult>()
+      terminalMocks.spawn.mockReturnValueOnce(start.promise)
+      selectAction(id, 'Restart')
+      await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(2))
+      view.rerender(<WorkspaceSurface sessionId={session} dock="bottom" cwd="/repo" visible={false} />)
+      terminalMocks.resize.mockClear()
+      await act(async () => {
+        start.resolve({ ...shell, session_id: 8 })
+        await runtime.startPromise
+      })
+      expect(terminal.focus).not.toHaveBeenCalled()
+      expect(terminalMocks.resize).not.toHaveBeenCalled()
+      view.rerender(<WorkspaceSurface sessionId={session} dock="bottom" cwd="/repo" />)
+      await waitFor(() => expect(terminalMocks.resize).toHaveBeenCalledWith(8, 80, 24))
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(2)
+    })
+
+    it('releases a late spawn once after closing its tab, leaving the restored tab stopped', async () => {
+      const start = deferred<TerminalSpawnResult>()
+      const offOutput = vi.fn()
+      const offExit = vi.fn()
+      terminalMocks.spawn.mockReturnValueOnce(start.promise)
+      terminalMocks.onOutput.mockResolvedValueOnce(offOutput)
+      terminalMocks.onExit.mockResolvedValueOnce(offExit)
+      const { id, runtime } = openTerminal()
+      render(<WorkspaceSurface sessionId={session} dock="side" cwd="/repo" />)
+      await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(1))
+      const pending = runtime.startPromise
+      fireEvent.click(screen.getByTestId(`workspace-tab-close-${id}`))
+      act(() => { store.reopenClosedTab(session) })
+      await act(async () => {
+        start.resolve(shell)
+        await pending
+      })
+      expect(screen.getByTestId('workspace-terminal-exited-1')).toBeInTheDocument()
+      expect(screen.getByTestId('workspace-terminal-host-1')).toBeEmptyDOMElement()
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+      expect(terminalMocks.kill.mock.calls).toEqual([[7]])
+      expect(offOutput).toHaveBeenCalledTimes(1)
+      expect(offExit).toHaveBeenCalledTimes(1)
+      expect(terminal.dispose).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([8, 7])('ignores old input and a late write failure after restarting into PTY %i', async (nextId) => {
+      const { id, runtime } = openTerminal()
+      render(<WorkspaceSurface sessionId={session} dock="side" cwd="/repo" />)
+      await waitFor(() => expect(runtime.status).toBe('running'))
+      const oldInput = terminal.onData.mock.calls[0]![0]
+      const write = deferred<void>()
+      terminalMocks.write.mockReturnValueOnce(write.promise)
+      typeInput('old')
+      terminalMocks.spawn.mockResolvedValueOnce({ ...shell, session_id: nextId })
+      selectAction(id, 'Restart')
+      await act(async () => { await runtime.startPromise })
+      await act(async () => { write.reject(new Error('late write')) })
+      oldInput('delayed input')
+      typeInput('new')
+      expect(runtime).toMatchObject({ status: 'running', error: null, nativeSessionId: nextId })
+      expect(store.getTab(session, id)).toMatchObject({ status: 'live' })
+      expect(screen.queryByTestId('workspace-terminal-exited-1')).toBeNull()
+      expect(terminalMocks.write.mock.calls).toEqual([[7, 'old'], [nextId, 'new']])
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(2)
+      expect(terminalMocks.kill.mock.calls).toEqual([[7]])
+    })
+
+    it.each(['exit', 'close', 'running'])('only reports a write failure for the current shell (%s)', async (state) => {
+      const { id, runtime } = openTerminal()
+      render(<WorkspaceSurface sessionId={session} dock="side" cwd="/repo" />)
+      await waitFor(() => expect(runtime.status).toBe('running'))
+      const write = deferred<void>()
+      terminalMocks.write.mockReturnValueOnce(write.promise)
+      typeInput('once')
+      if (state === 'exit') {
+        act(() => terminalMocks.onExit.mock.calls[0]![0]({ session_id: 7, code: 0 }))
+        expect(screen.getByTestId('workspace-terminal-exited-1')).toBeInTheDocument()
+        typeInput('after exit')
+      }
+      if (state === 'close') fireEvent.click(screen.getByTestId(`workspace-tab-close-${id}`))
+      await act(async () => { write.reject(new Error('write failed')) })
+      if (state === 'running') {
+        expect(screen.getByText('write failed')).toBeInTheDocument()
+        expect(runtime.status).toBe('error')
+      } else {
+        expect(runtime.error).toBeNull()
+        if (state === 'exit') expect(runtime.status).toBe('exited')
+      }
+      expect(terminalMocks.write.mock.calls).toEqual([[7, 'once']])
+      expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+    })
+  })
+
   it('offers independent terminal typography on macOS and saves through desktopTerminal', async () => {
     const chatAppearance = useChatAppearanceStore.getState().appearance
     const save = useSettingsStore.getState().setDesktopTerminal
@@ -256,6 +526,39 @@ describe('TerminalSettings', () => {
     await waitFor(() => expect(settingsApi.updateUser).toHaveBeenLastCalledWith({ desktopTerminal: {
       startupShell: 'custom', customShellPath: 'C:\\new-shell.exe', fontFamily: 'Menlo', fontSize: 13,
     } }))
+  })
+
+  it('retires a shell save queued behind a font write when the connection changes', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    const font = deferred<{ ok: true }>()
+    const write = vi.spyOn(settingsApi, 'updateUser').mockReturnValueOnce(font.promise).mockResolvedValue({ ok: true })
+    useSettingsStore.setState({ setDesktopTerminal: realSetDesktopTerminal })
+    render(<TerminalSettings showPreferences />)
+    fireEvent.change(screen.getByRole('textbox', { name: 'Terminal font family' }), { target: { value: 'Alpha' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save font settings' }))
+    await waitFor(() => expect(write).toHaveBeenCalledOnce())
+    fireEvent.click(screen.getByRole('button', { name: 'System default' }))
+    fireEvent.click(screen.getByRole('option', { name: /PowerShell 7/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save shell' }))
+    expect(write).toHaveBeenCalledOnce()
+    await act(async () => endConnection())
+    try {
+      expect(screen.getByRole('textbox', { name: 'Terminal font family' })).toBeEnabled()
+    } finally {
+      await act(async () => font.resolve({ ok: true }))
+    }
+    expect(write).toHaveBeenCalledOnce()
+    expect(screen.queryByText('Font settings saved')).not.toBeInTheDocument()
+    expect(screen.queryByText('Saved. Restart or open a new terminal to apply it.')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'System default' })).toBeEnabled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'System default' }))
+    fireEvent.click(screen.getByRole('option', { name: /PowerShell 7/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save shell' }))
+    await screen.findByText('Saved. Restart or open a new terminal to apply it.')
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(write.mock.calls[1]?.[0].desktopTerminal).toMatchObject({ startupShell: 'pwsh' })
+    expect(write.mock.calls[1]?.[0].desktopTerminal?.fontFamily).not.toBe('Alpha')
   })
 
   it('updates hidden terminal typography without shrinking its PTY and applies changes on reattach', async () => {
@@ -449,31 +752,59 @@ describe('TerminalSettings', () => {
     expect(help).toHaveTextContent('agentmates plugin install')
   })
 
-  it('lets the settings page keep scrolling when the terminal is not focused', async () => {
+  it('scrolls the settings page once per wheel and lets xterm consume focus and boundary events', async () => {
     terminalMocks.available = true
-    const container = document.createElement('div')
-    container.style.overflowY = 'auto'
-    let scrollTop = 0
+    const { unmount } = render(
+      <StrictMode>
+        <div data-testid="settings-scroll" style={{ overflowY: 'auto' }}>
+          <TerminalSettings showPreferences />
+        </div>
+      </StrictMode>,
+    )
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    const container = screen.getByTestId('settings-scroll')
     Object.defineProperty(container, 'clientHeight', { configurable: true, value: 100 })
     Object.defineProperty(container, 'scrollHeight', { configurable: true, value: 300 })
-    Object.defineProperty(container, 'scrollTop', {
-      configurable: true,
-      get: () => scrollTop,
-      set: (value) => { scrollTop = value },
+    const input = document.createElement('textarea')
+    screen.getByTestId('settings-terminal-host').append(input)
+    const terminalWheel = vi.fn((event: WheelEvent) => event.preventDefault())
+    input.addEventListener('wheel', terminalWheel, { passive: false })
+
+    // jsdom omits both imperative and default scrolling. Model both so that
+    // an ineffective preventDefault in a passive listener counts twice.
+    Object.defineProperty(container, 'scrollBy', {
+      value: ({ top }: ScrollToOptions) => { container.scrollTop += top ?? 0 },
     })
-    const scrollBy = vi.fn(({ top }: ScrollToOptions) => {
-      scrollTop += Number(top ?? 0)
-    })
-    Object.defineProperty(container, 'scrollBy', { configurable: true, value: scrollBy })
-    document.body.appendChild(container)
+    const wheel = (deltaY: number) => {
+      if (fireEvent.wheel(input, { deltaY, cancelable: true })) container.scrollTop += deltaY
+    }
+    wheel(48)
+    expect(container.scrollTop).toBe(48)
+    wheel(-24)
+    expect(container.scrollTop).toBe(24)
+    expect(terminalWheel).not.toHaveBeenCalled()
 
-    render(<TerminalSettings />, { container })
-    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalled())
+    input.focus()
+    wheel(48)
+    expect(container.scrollTop).toBe(24)
+    expect(terminalWheel).toHaveBeenCalledOnce()
+    input.blur()
+    container.scrollTop = 200
+    wheel(48)
+    expect(container.scrollTop).toBe(200)
+    expect(terminalWheel).toHaveBeenCalledTimes(2)
+    wheel(-48)
+    expect(container.scrollTop).toBe(152)
+    expect(terminalWheel).toHaveBeenCalledTimes(2)
+    container.scrollTop = 0
+    wheel(-48)
+    expect(container.scrollTop).toBe(0)
+    expect(terminalWheel).toHaveBeenCalledTimes(3)
 
-    fireEvent.wheel(screen.getByTestId('settings-terminal-frame'), { deltaY: 48 })
-
-    expect(scrollBy).toHaveBeenCalledWith({ top: 48, left: 0 })
-    expect(scrollTop).toBe(48)
+    input.removeEventListener('wheel', terminalWheel)
+    unmount()
+    await waitFor(() => expect(terminalMocks.terminalInstance.dispose).toHaveBeenCalledOnce())
+    expect(terminalMocks.kill).toHaveBeenCalledWith(7)
   })
 
   it('starts in the provided cwd when embedded in a project session', async () => {
@@ -674,6 +1005,47 @@ describe('TerminalSettings', () => {
 
     expect(screen.getAllByText('Startup shell')).toHaveLength(2)
     expect(screen.getByText('Use for new terminal sessions and after restart.')).toBeInTheDocument()
+  })
+
+  it('discards the old shell menu on connection replacement without restarting the terminal', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    terminalMocks.available = true
+    render(<TerminalSettings showPreferences />)
+    await waitFor(() => expect(terminalMocks.spawn).toHaveBeenCalledTimes(1))
+    const save = useSettingsStore.getState().setDesktopTerminal
+    const trigger = () => screen.getByRole('button', { name: 'System default' })
+    fireEvent.click(trigger())
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    act(() => {
+      endConnection()
+      fireEvent.keyDown(list, { key: 'Enter' })
+    })
+    expect(list).not.toBeInTheDocument()
+    expect(trigger()).toBeEnabled()
+    expect(save).not.toHaveBeenCalled()
+
+    fireEvent.click(trigger())
+    fireEvent.click(screen.getByRole('option', { name: /PowerShell 7/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save shell' }))
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    expect(save).toHaveBeenCalledWith({ startupShell: 'pwsh', customShellPath: '' })
+    expect(terminalMocks.spawn).toHaveBeenCalledTimes(1)
+    expect(terminalMocks.kill).not.toHaveBeenCalled()
+  })
+
+  it('invalidates unsaved shell edits and the old Save action on connection replacement', () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+    render(<TerminalSettings showPreferences />)
+    fireEvent.click(screen.getByRole('button', { name: 'System default' }))
+    fireEvent.click(screen.getByRole('option', { name: /PowerShell 7/ }))
+    const save = screen.getByRole('button', { name: 'Save shell' })
+    act(() => {
+      endConnection()
+      fireEvent.click(save)
+    })
+    expect(useSettingsStore.getState().setDesktopTerminal).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'System default' })).toBeEnabled()
   })
 
   it('saves a custom Windows bash path from the terminal settings panel', async () => {

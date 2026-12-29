@@ -13,6 +13,15 @@ const originalEnv = {
   CLAUDE_CODE_ENTRYPOINT: process.env.CLAUDE_CODE_ENTRYPOINT,
   CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
   CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST,
+  CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
+  CLAUDE_CODE_ACCOUNT_UUID: process.env.CLAUDE_CODE_ACCOUNT_UUID,
+  CLAUDE_CODE_USER_EMAIL: process.env.CLAUDE_CODE_USER_EMAIL,
+  CLAUDE_CODE_ORGANIZATION_UUID: process.env.CLAUDE_CODE_ORGANIZATION_UUID,
+  ECHOFLOW_CLAUDE_OAUTH_GRANT_ID: process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID,
+  ANTHROPIC_CUSTOM_HEADERS: process.env.ANTHROPIC_CUSTOM_HEADERS,
+  ANTHROPIC_UNIX_SOCKET: process.env.ANTHROPIC_UNIX_SOCKET,
+  anthropic_custom_headers: process.env.anthropic_custom_headers,
+  claude_code_account_uuid: process.env.claude_code_account_uuid,
   ECHOFLOW_LOCAL_ACCESS_TOKEN: readLegacyProductEnv('LOCAL_ACCESS_TOKEN'),
   ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
@@ -45,6 +54,15 @@ describe('managedEnv', () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'managed-env-'))
     process.env.CLAUDE_CONFIG_DIR = tmpDir
     delete process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST
+    delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+    delete process.env.CLAUDE_CODE_ACCOUNT_UUID
+    delete process.env.CLAUDE_CODE_USER_EMAIL
+    delete process.env.CLAUDE_CODE_ORGANIZATION_UUID
+    delete process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
+    delete process.env.ANTHROPIC_CUSTOM_HEADERS
+    delete process.env.ANTHROPIC_UNIX_SOCKET
+    delete process.env.anthropic_custom_headers
+    delete process.env.claude_code_account_uuid
     deleteEnvWithLegacy(process.env, 'AGENT_TEAMS_ENABLED')
     deleteEnvWithLegacy(process.env, 'AGENT_TEAMS_DEFAULT')
     process.env.CLAUDE_CODE_ENTRYPOINT = 'sdk-cli'
@@ -67,6 +85,15 @@ describe('managedEnv', () => {
     await fs.rm(tmpDir, { recursive: true, force: true })
     restoreEnv('CLAUDE_CONFIG_DIR')
     restoreEnv('CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST')
+    restoreEnv('CLAUDE_CODE_OAUTH_TOKEN')
+    restoreEnv('CLAUDE_CODE_ACCOUNT_UUID')
+    restoreEnv('CLAUDE_CODE_USER_EMAIL')
+    restoreEnv('CLAUDE_CODE_ORGANIZATION_UUID')
+    restoreEnv('ECHOFLOW_CLAUDE_OAUTH_GRANT_ID')
+    restoreEnv('ANTHROPIC_CUSTOM_HEADERS')
+    restoreEnv('ANTHROPIC_UNIX_SOCKET')
+    restoreEnv('anthropic_custom_headers')
+    restoreEnv('claude_code_account_uuid')
     restoreEnv('ECHOFLOW_LOCAL_ACCESS_TOKEN')
     restoreEnv('ECHOFLOW_AGENT_TEAMS_ENABLED')
     restoreEnv('ECHOFLOW_AGENT_TEAMS_DEFAULT')
@@ -81,6 +108,31 @@ describe('managedEnv', () => {
     restoreEnv('ECHOFLOW_IMAGE_PROTOCOL')
     restoreEnv('CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS')
   })
+
+  test.each([applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables])(
+    'loads a PowerShell managed file and rejects damaged UTF-8 in %p', async apply => {
+      const file = path.join(tmpDir, 'echoflow-code', 'settings.json')
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      const bytes = Buffer.concat([Buffer.from('{"env":{"ANTHROPIC_MODEL":"'), Buffer.from([0xff]), Buffer.from('"}}')])
+      await fs.writeFile(file, bytes)
+      apply()
+      expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+      expect(await fs.readFile(file)).toEqual(bytes)
+      await fs.writeFile(file, '\uFEFF{"env":{"ANTHROPIC_MODEL":"real-model"}}')
+      apply()
+      expect(process.env.ANTHROPIC_MODEL).toBe('real-model')
+    },
+  )
+
+  test.each([applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables])(
+    'blocks an uncommitted provider route before applying process settings in %p', async apply => {
+      const file = path.join(tmpDir, 'echoflow-code', 'settings.json')
+      await writeJson(file, { env: { ANTHROPIC_MODEL: 'uncommitted' } })
+      await writeJson(path.join(path.dirname(file), 'providers.json.pending'), { version: 2 })
+      expect(() => apply()).toThrow(/pending/i)
+      expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+    },
+  )
 
   test.each(['0', '1', undefined])('protects the General team preference %j through settings application', async (enabled) => {
     await writeJson(path.join(tmpDir, 'echoflow-code', 'settings.json'), {
@@ -133,6 +185,54 @@ describe('managedEnv', () => {
 
     const health = await fetch(new URL('/health', baseUrl.origin))
     expect(health.status).toBe(200)
+  })
+
+  test('a bound desktop UUID cannot be combined with a settings email and organization', async () => {
+    await writeJson(path.join(tmpDir, 'echoflow-code', 'settings.json'), { env: {
+      CLAUDE_CODE_USER_EMAIL: 'previous@example.test',
+      CLAUDE_CODE_ORGANIZATION_UUID: 'previous-org',
+    } })
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
+    process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'desktop-token'
+    process.env.CLAUDE_CODE_ACCOUNT_UUID = 'current-account'
+    process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID = 'desktop-grant'
+    for (const apply of [applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables]) {
+      apply()
+      expect(process.env.CLAUDE_CODE_ACCOUNT_UUID).toBe('current-account')
+      expect(process.env.CLAUDE_CODE_USER_EMAIL).toBeUndefined()
+      expect(process.env.CLAUDE_CODE_ORGANIZATION_UUID).toBeUndefined()
+    }
+  })
+
+  test('keeps the desktop OAuth identity and route through both settings passes without a profile UUID', async () => {
+    await writeJson(path.join(tmpDir, 'echoflow-code', 'settings.json'), { env: {
+      CLAUDE_CODE_ENTRYPOINT: 'sdk-cli',
+      CLAUDE_CODE_ACCOUNT_UUID: 'unrelated-profile',
+      ECHOFLOW_CLAUDE_OAUTH_GRANT_ID: 'unrelated-grant',
+      CLAUDE_CODE_OAUTH_TOKEN: 'unrelated-token',
+      ANTHROPIC_BASE_URL: 'https://other.invalid',
+      ANTHROPIC_CUSTOM_HEADERS: 'Authorization: Bearer unrelated',
+      ANTHROPIC_UNIX_SOCKET: '/tmp/unrelated.sock',
+      anthropic_custom_headers: 'Authorization: Bearer unrelated',
+      claude_code_account_uuid: 'other-account',
+    } })
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
+    process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'desktop-token'
+    process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID = 'desktop-grant'
+    for (const apply of [applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables]) {
+      apply()
+      expect(process.env.CLAUDE_CODE_ENTRYPOINT).toBe('claude-desktop')
+      expect(process.env.CLAUDE_CODE_ACCOUNT_UUID).toBeUndefined()
+      expect(process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID).toBe('desktop-grant')
+      expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('desktop-token')
+      expect(process.env.ANTHROPIC_BASE_URL).toBeUndefined()
+      expect(process.env.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined()
+      expect(process.env.ANTHROPIC_UNIX_SOCKET).toBeUndefined()
+      expect(process.env.anthropic_custom_headers).toBeUndefined()
+      expect(process.env.claude_code_account_uuid).toBeUndefined()
+    }
   })
 
   test('does not let settings replace host-owned provider routing credentials', async () => {

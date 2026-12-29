@@ -109,6 +109,13 @@ function isDocumentVisible() {
   return typeof document === 'undefined' || document.visibilityState !== 'hidden'
 }
 
+// An embedded chat can belong to a different tab, and the phone deliberately
+// hides the trigger itself. Its containing surface owns the portalled details.
+function isComposerVisible(trigger: HTMLButtonElement | null) {
+  return isDocumentVisible() && !!trigger?.parentElement &&
+    !trigger.parentElement.closest('[hidden], [inert], [aria-hidden="true"], .hidden')
+}
+
 /**
  * The toolbar's context ring: an outline-colored track with an arc drawn to
  * `percentage`. `null` means no reading yet (track only); `loading` swaps the
@@ -201,16 +208,19 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   const updatedAt = runtimeUsage?.usageUpdatedAt ?? cached?.updatedAt ?? null
   const cachedRuntime = cached?.snapshotRevision?.runtimeSelectionKey === runtimeSelectionKey &&
     cached.snapshotRevision.refreshNonce === refreshNonce ? cached.runtimeUsage : undefined
-  const activeRuntime: Props['runtimeUsage'] = runtimeUsage ?? cachedRuntime
-  const hasRuntimeUsage = Boolean(activeRuntime)
+  // A window-only inspection can win the race with usageOnly. Keep the
+  // request for the bill alive until the runtime supplies the missing cost.
+  const hasRuntimeTotals = Boolean(runtimeUsage?.sessionUsage ?? runtimeUsage?.cost ?? cachedRuntime?.cost)
   const inspectionModel = cached?.model ?? null
   const [usage, setUsage] = useState<{
     sessionId: string
     runtimeSelectionKey: string
     refreshNonce: number
-    snapshot: SessionUsageSnapshot
+    snapshot?: SessionUsageSnapshot
+    runtimeUsage?: SessionInspectionResponse['runtimeUsage']
   } | null>(null)
-  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [detailsSession, setDetailsSession] = useState<string | undefined | null>(null)
+  const detailsOpen = detailsSession === sessionId
   const [popoverPosition, setPopoverPosition] = useState<PopoverPosition | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
@@ -220,7 +230,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   revisionRef.current = { runtimeSelectionKey, refreshNonce, messageCount, contentRevision, chatState }
 
   const closeDetails = useCallback(() => {
-    setDetailsOpen(false)
+    setDetailsSession(null)
   }, [])
 
   const refresh = useCallback(async (mode: 'restore' | 'auto' | 'manual' | 'force' = 'manual'): Promise<boolean> => {
@@ -280,17 +290,29 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   useEffect(() => {
     if (typeof document === 'undefined') return
     const refreshIfVisible = () => {
-      if (!isDocumentVisible()) return
+      if (!isDocumentVisible()) return closeDetails()
       void refresh('restore')
     }
     document.addEventListener('visibilitychange', refreshIfVisible)
     return () => document.removeEventListener('visibilitychange', refreshIfVisible)
-  }, [refresh])
+  }, [closeDetails, refresh])
+
+  useEffect(() => {
+    if (!detailsOpen) return
+    const trigger = triggerRef.current
+    const observer = new MutationObserver(() => {
+      if (!isComposerVisible(trigger)) closeDetails()
+    })
+    for (let parent = trigger?.parentElement; parent; parent = parent.parentElement) {
+      observer.observe(parent, { attributeFilter: ['hidden', 'inert', 'aria-hidden', 'class'] })
+    }
+    return () => observer.disconnect()
+  }, [closeDetails, detailsOpen])
 
   useEffect(() => {
     if (chatState === 'idle') return
     const timer = setInterval(() => {
-      void refresh('auto')
+      if (isComposerVisible(triggerRef.current)) void refresh('auto')
     }, ACTIVE_REFRESH_MS)
     return () => clearInterval(timer)
   }, [chatState, messageCount, refresh])
@@ -300,7 +322,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
   // sits next to, and closing the panel takes the timer with it — nothing runs in the
   // background, and a hidden document skips its ticks rather than queueing them.
   useEffect(() => {
-    if (!detailsOpen || !sessionId || hasRuntimeUsage) return
+    if (!detailsOpen || !sessionId || hasRuntimeTotals) return
     if (typeof sessionsApi.getSessionUsage !== 'function') return
     let cancelled = false
     // The poll interval is shorter than the request deadline, so a slow server would otherwise
@@ -310,12 +332,16 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     const controller = new AbortController()
 
     const load = () => {
-      if (inFlight || !isDocumentVisible()) return
+      if (inFlight || !isComposerVisible(triggerRef.current)) return
       inFlight = true
       void sessionsApi.getSessionUsage(sessionId, controller.signal)
         .then((inspection) => {
-          if (cancelled || !inspection.usage) return
-          setUsage({ sessionId, runtimeSelectionKey, refreshNonce, snapshot: inspection.usage })
+          if (cancelled || (!inspection.usage && !inspection.runtimeUsage)) return
+          if (inspection.runtimeUsage?.cost) clearInterval(timer)
+          setUsage({
+            sessionId, runtimeSelectionKey, refreshNonce,
+            snapshot: inspection.usage, runtimeUsage: inspection.runtimeUsage,
+          })
         })
         .catch(() => {
           // A failed poll (CLI busy, control timeout) leaves the last good numbers on screen.
@@ -327,20 +353,17 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         })
     }
 
-    load()
     const timer = setInterval(load, USAGE_POLL_MS)
+    load()
     return () => {
       cancelled = true
       controller.abort()
       clearInterval(timer)
     }
-  }, [detailsOpen, sessionId, hasRuntimeUsage, runtimeSelectionKey, refreshNonce])
+  }, [detailsOpen, sessionId, hasRuntimeTotals, runtimeSelectionKey, refreshNonce])
 
-  // If the presentation mode flips (Workbench drag, H5 resize), drop any open
-  // shell so we don't leave a desktop popover stranded on a sheet layout.
-  useEffect(() => {
-    setDetailsOpen(false)
-  }, [preferSheet])
+  // Returning to the same session or layout never reopens a dismissed panel.
+  useEffect(closeDetails, [closeDetails, preferSheet, sessionId])
 
   const details = useMemo(() => {
     if (!context) return []
@@ -393,7 +416,6 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     breakdown: t('contextIndicator.breakdown'),
     sessionCacheHit: t('contextIndicator.sessionCacheHit'),
     sessionSpeed: t('contextIndicator.sessionSpeed'),
-    sessionCost: t('contextIndicator.sessionCost'),
     input: t('slash.inspector.usage.input'),
     output: t('slash.inspector.usage.output'),
     sessionSpeedUnit: t('contextIndicator.sessionSpeedUnit'),
@@ -404,10 +426,15 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     request: t('trace.request'),
   }), [t])
 
-  const displayUsage = usage && usage.sessionId === sessionId && usage.runtimeSelectionKey === runtimeSelectionKey &&
-    usage.refreshNonce === refreshNonce ? usage.snapshot : null
-  const sessionTotals = runtimeUsage?.sessionUsage ?? cachedRuntime?.sessionUsage
-  const sessionCost = runtimeUsage?.cost ?? cachedRuntime?.cost
+  const polled = usage && usage.sessionId === sessionId && usage.runtimeSelectionKey === runtimeSelectionKey &&
+    usage.refreshNonce === refreshNonce ? usage : undefined
+  const displayUsage = polled?.snapshot
+  const activeRuntime: Props['runtimeUsage'] = runtimeUsage ?? cachedRuntime ?? polled?.runtimeUsage
+  const sessionTotals = runtimeUsage?.sessionUsage ?? cachedRuntime?.sessionUsage ?? polled?.runtimeUsage?.sessionUsage
+  const cost = runtimeUsage?.cost ?? cachedRuntime?.cost ?? polled?.runtimeUsage?.cost
+  const sessionCost = cost && Number.isFinite(cost.amount) && cost.amount >= 0 &&
+    typeof cost.currency === 'string' && /^[A-Z]{3}$/.test(cost.currency)
+    ? `${cost.amount} ${cost.currency}` : undefined
   const sessionStats = useMemo<ContextUsageSessionStats | null>(() => {
     if (activeRuntime) {
       const latency = deriveRequestLatency(activeRuntime)
@@ -417,20 +444,27 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         sessionTotals,
         cacheHitRate: null,
         tokensPerSecond: null,
-        costDisplay: sessionCost ? `${sessionCost.amount} ${sessionCost.currency}` : '--',
+        costLabel: t('contextIndicator.sessionCost'),
+        costDisplay: sessionCost ?? t('slash.inspector.status.unknown'),
       }
     }
     if (!displayUsage) return null
     const metrics = deriveSessionUsageMetrics(displayUsage)
     // A streaming request can emit its first token before its usage is finalized.
     if (metrics.totalTokens === 0 && !metrics.ttftCount) return null
+    // CLI totals include fallback rates for unpriced models. The snapshot
+    // identifies neither those models nor a subtotal we could show instead.
+    const estimate = displayUsage.hasUnknownModelCost ? undefined : firstNonEmpty(displayUsage.costDisplay)
     return {
       latency: metrics,
       cacheHitRate: metrics.cacheHitRate,
       tokensPerSecond: metrics.tokensPerSecond,
-      costDisplay: displayUsage.costDisplay,
+      costLabel: estimate ? t('settings.activity.estimatedCost') : t('contextIndicator.sessionCost'),
+      costDisplay: estimate || t('slash.inspector.status.unknown'),
+      costNotice: displayUsage.hasUnknownModelCost && displayUsage.models?.length > 1
+        ? t('slash.inspector.usage.unknownCost') : undefined,
     }
-  }, [displayUsage, activeRuntime, sessionCost, sessionTotals])
+  }, [displayUsage, activeRuntime, sessionCost, sessionTotals, t])
 
   const detailsBody = (
     <ContextUsageDetails
@@ -510,17 +544,13 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     stopEscapePropagation: true,
   })
 
-  const handleTriggerClick = () => {
-    setDetailsOpen((open) => !open)
+  const openDetails = useCallback(() => {
+    if (!isComposerVisible(triggerRef.current)) return
+    setDetailsSession(sessionId)
     void refresh('manual')
-  }
+  }, [refresh, sessionId])
 
-  useImperativeHandle(handleRef, () => ({
-    open: () => {
-      setDetailsOpen(true)
-      void refresh('manual')
-    },
-  }), [refresh])
+  useImperativeHandle(handleRef, () => ({ open: openDetails }), [openDetails])
 
   return (
     <div className="relative pointer-events-auto">
@@ -533,7 +563,7 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
         aria-label={ariaLabel}
         aria-expanded={detailsOpen}
         aria-haspopup="dialog"
-        onClick={handleTriggerClick}
+        onClick={detailsOpen ? closeDetails : openDetails}
         title={t('contextIndicator.title')}
         data-testid="context-usage-indicator"
         // Desktop: a 28px toolbar control showing the ring and the percentage

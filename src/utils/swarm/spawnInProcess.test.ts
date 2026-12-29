@@ -45,9 +45,7 @@ async function withKillFixture(run: (fixture: {
   const terminated = spyOn(sdk, 'emitTaskTerminatedSdk').mockImplementation(() => {})
   const evictOutput = spyOn(diskOutput, 'evictTaskOutput').mockResolvedValue(undefined)
   const unregister = spyOn(tracing, 'unregisterAgent').mockImplementation(() => {})
-  const timer = spyOn(globalThis, 'setTimeout').mockImplementation(
-    (() => 0 as unknown as ReturnType<typeof setTimeout>) as typeof setTimeout,
-  )
+  const timer = spyOn(globalThis, 'setTimeout')
   try {
     await run({
       setAppState: update => { state = update(state) },
@@ -60,6 +58,9 @@ async function withKillFixture(run: (fixture: {
       timer,
     })
   } finally {
+    for (const result of timer.mock.results) {
+      if (result.type === 'return') clearTimeout(result.value)
+    }
     for (const mock of [remove, terminated, evictOutput, unregister, timer]) mock.mockRestore()
     if (originalHome === undefined) delete process.env.HOME
     else process.env.HOME = originalHome

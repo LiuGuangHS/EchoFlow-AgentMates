@@ -118,6 +118,22 @@ describe('electron desktop host', () => {
     await browserHost.configImport.ack()
     expect(await browserHost.configImport.onPending(handler)).toBeTypeOf('function')
   })
+  it('passes only the config import receipt back to the same channel pair', async () => {
+    const pending = { invalid: true, receipt: 42 }
+    const invoke = vi.fn().mockResolvedValueOnce(pending).mockResolvedValue(undefined)
+    const { configImport } = createElectronHost({ invoke, subscribe: vi.fn() })
+    const delivery = await configImport.takeWithReceipt!()
+    expect(delivery).toEqual(pending)
+    await configImport.ack(delivery!.receipt)
+    for (const invalid of [0, -1, 1.5, NaN, Infinity, 2 ** 53, '42', null, pending]) {
+      await expect(configImport.ack(invalid as never)).rejects.toThrow('Invalid Electron IPC payload')
+    }
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.configImportTake, 'withReceipt'],
+      [ELECTRON_IPC_CHANNELS.configImportAck, 42],
+    ])
+  })
+
   it('only exposes validated configuration, status and cancellation for idle power actions', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined)
     const subscribe = vi.fn()
@@ -587,6 +603,29 @@ describe('electron desktop host', () => {
     await expect(host.notifications.ackAction(payload)).resolves.toBe(true)
 
     expect(invoke).toHaveBeenCalledWith(ELECTRON_IPC_CHANNELS.notificationActionAck, payload)
+  })
+
+  it('binds Electron update actions to the identity returned by that check', async () => {
+    const selectionId = 'a'.repeat(64)
+    const invoke = vi.fn().mockResolvedValueOnce({ version: '1.2.3', selectionId })
+    const { updates } = createElectronHost({ invoke, subscribe: vi.fn() })
+    const update = await updates.check()
+    await update!.download()
+    await updates.prepareInstall(update!.selectionId)
+    await update!.install()
+    await updates.relaunch(update!.selectionId)
+    await update!.close()
+    expect(invoke.mock.calls.slice(1)).toEqual([
+      [ELECTRON_IPC_CHANNELS.updateDownload, selectionId],
+      [ELECTRON_IPC_CHANNELS.updatePrepareInstall, selectionId],
+      [ELECTRON_IPC_CHANNELS.updateInstall, selectionId],
+      [ELECTRON_IPC_CHANNELS.updateRelaunch, selectionId],
+      [ELECTRON_IPC_CHANNELS.updateCancelInstall, selectionId],
+    ])
+    for (const [channel] of invoke.mock.calls.slice(1)) {
+      expect(validateElectronIpcPayload(channel, '1.2.3')).toBe(false)
+      expect(validateElectronIpcPayload(channel, null)).toBe(false)
+    }
   })
 
   it('wraps Electron update metadata with download/install methods', async () => {

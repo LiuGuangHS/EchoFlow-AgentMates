@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'bun
 import { getIsInteractive, getSessionId, setIsInteractive } from '../bootstrap/state.js'
 import { StdinMessageSchema, StdoutMessageSchema } from '../entrypoints/sdk/controlSchemas.js'
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
-import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
+import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
 import { emitAgentToolActivitiesForMessage } from '../tools/AgentTool/agentToolUtils.js'
 import { createAssistantMessage, createUserMessage } from '../utils/messages.js'
@@ -179,28 +179,14 @@ describe('headless Agent stream outbound binding', () => {
       [],
       [],
       [],
-      (() => undefined) as unknown as CanUseToolFn,
+      unexpectedToolCall,
       {},
       () => appState,
       update => {
         appState = update(appState)
       },
       [],
-      {
-        verbose: undefined,
-        jsonSchema: undefined,
-        permissionPromptToolName: undefined,
-        allowedTools: undefined,
-        thinkingConfig: undefined,
-        maxTurns: undefined,
-        maxBudgetUsd: undefined,
-        taskBudget: undefined,
-        systemPrompt: undefined,
-        appendSystemPrompt: undefined,
-        userSpecifiedModel: undefined,
-        fallbackModel: undefined,
-        outputFormat: 'stream-json',
-      },
+      streamJsonOptions,
     )
     const iterator = output[Symbol.asyncIterator]()
 
@@ -209,7 +195,7 @@ describe('headless Agent stream outbound binding', () => {
       streamId: 'joined-stream',
       targetAgentId: 'joined-agent',
     }, { kind: 'complete' })
-    const sentinel = { type: 'agent-run-stream-test-sentinel' } as never
+    const sentinel: StdoutMessage = { type: 'keep_alive', uuid: crypto.randomUUID() }
     remote.outbound.enqueue(sentinel)
 
     const beforeSentinel = []

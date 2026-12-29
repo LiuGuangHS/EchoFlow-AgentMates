@@ -122,9 +122,6 @@ export async function runWorkflowAgent(
   abortController.signal.throwIfAborted()
   const agentDefinition = resolveAgentDefinition(toolUseContext, opts)
   const schemaTool = buildSchemaTool(opts?.schema)
-  if (schemaTool && 'error' in schemaTool) {
-    throw new Error(`agent({schema}): ${schemaTool.error}`)
-  }
 
   const appState = toolUseContext.getAppState()
   const workerPermissionContext = {
@@ -139,7 +136,7 @@ export async function runWorkflowAgent(
         ...basePool.filter(
           tool => !toolMatchesName(tool, SYNTHETIC_OUTPUT_TOOL_NAME),
         ),
-        schemaTool.tool,
+        schemaTool,
       ]
     : [...basePool]
 
@@ -291,24 +288,26 @@ function resolveAgentDefinition(
   // instruction so the two contracts don't fight.
   const basePrompt = match.getSystemPrompt({
     toolUseContext: { options: toolUseContext.options },
-  } as never)
+  })
   return {
     ...match,
     getSystemPrompt: () =>
       `${basePrompt}\n${workflowStructuredOutputNote(schemaToolName)}`,
-  } as AgentDefinition
+  }
 }
 
-function buildSchemaTool(
-  schema: unknown,
-): { tool: Tool } | { error: string } | undefined {
+function isSchemaObject(schema: unknown): schema is Record<string, unknown> {
+  return schema !== null && typeof schema === 'object' && !Array.isArray(schema)
+}
+
+function buildSchemaTool(schema: unknown): Tool | undefined {
   if (schema == null) return undefined
-  if (typeof schema !== 'object' || Array.isArray(schema)) {
-    return { error: 'schema must be a JSON Schema object' }
+  if (!isSchemaObject(schema)) {
+    throw new Error('agent({schema}): schema must be a JSON Schema object')
   }
-  return createSyntheticOutputTool(schema as Record<string, unknown>) as
-    | { tool: Tool }
-    | { error: string }
+  const result = createSyntheticOutputTool(schema)
+  if ('error' in result) throw new Error(`agent({schema}): ${result.error}`)
+  return result.tool
 }
 
 /**

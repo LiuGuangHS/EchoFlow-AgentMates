@@ -1,18 +1,21 @@
 import { TextArea } from '@/components/ui/TextArea'
-import { tasksApi } from '@/api/tasks'
+import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { newTaskRequestId, tasksApi } from '@/api/tasks'
 import { phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { hasPhoneProviderKey } from '@/lib/providerModels'
 import { phoneTaskBinding, type TaskExecution, type TaskNotificationConfig } from '../../../../src/shared/taskSchedule'
-import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate } from '@/lib/scheduledTask'
+import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate, taskIsActive } from '@/lib/scheduledTask'
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { Clock, Info, TriangleAlert } from 'lucide-react'
 import { useTaskStore } from '../../stores/taskStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { Modal } from '@/components/ui/Modal'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
 import { Checkbox } from '@/components/ui/Checkbox'
@@ -21,6 +24,7 @@ import { SelectField } from '@/components/ui/SelectField'
 import { Button } from '@/components/ui/Button'
 import { PromptEditor } from './PromptEditor'
 import { DayOfWeekPicker } from './DayOfWeekPicker'
+import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { useTranslation } from '../../i18n'
 import { buildCron, describeCron, isValidCron, parseCron, type FrequencyKey } from '@/lib/cronDescribe'
 import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
@@ -37,10 +41,132 @@ type Props = {
 const MINUTE_INTERVALS = [5, 10, 15, 20, 30]
 const HOUR_INTERVALS = [1, 2, 3, 4, 6, 8, 12]
 const MINUTE_OFFSETS = [0, 15, 30, 45]
+const DEFAULT_TIME = '09:00'
+
+function includeSavedValue(options: number[], value?: number) {
+  return value === undefined || options.includes(value) ? options : [...options, value].sort((a, b) => a - b)
+}
+
+type TaskEditorDialogProps = Pick<Props, 'open' | 'onClose'> & {
+  title: string
+  touch: boolean
+  width?: number
+  footer?: ReactNode
+  children: ReactNode
+}
+
+export function TaskEditorDialog({ touch, title, open, onClose, width, children, footer }: TaskEditorDialogProps) {
+  const t = useTranslation()
+  const panelRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const footerRef = useRef<HTMLElement>(null)
+
+  // The sheet is portaled outside the app shell. Follow the visible keyboard
+  // edge and pan only the sheet body, keeping the draft and its focus mounted.
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    const body = contentRef.current?.parentElement
+    if (!open || !touch || !panel || !body) return
+    const viewport = window.visualViewport
+    const fit = () => {
+      if ((viewport?.scale ?? 1) !== 1) return
+      const height = viewport?.height || window.innerHeight
+      panel.style.bottom = `calc(100% - ${height + (viewport?.offsetTop ?? 0)}px)`
+      panel.style.maxHeight = `calc(${height}px - 8px - env(safe-area-inset-top, 0px))`
+      const actions = footerRef.current
+      // Leave room for the title and a multi-line input even if actions wrap.
+      const actionHeight = actions?.offsetHeight ?? 0
+      const pin = height - actionHeight >= 240
+      if (actions) actions.style.position = pin ? 'sticky' : 'static'
+      const field = document.activeElement
+      if (!field || !body.contains(field) || actions?.contains(field)) return
+      const bounds = body.getBoundingClientRect()
+      const bottom = bounds.bottom - (pin ? actionHeight : 0) - 8
+      const rect = field.getBoundingClientRect()
+      if (rect.top < bounds.top + 8) body.scrollTop += rect.top - bounds.top - 8
+      else if (rect.bottom > bottom) body.scrollTop += Math.min(rect.bottom - bottom, rect.top - bounds.top - 8)
+    }
+    fit()
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(fit)
+    if (footerRef.current) observer?.observe(footerRef.current)
+    body.addEventListener('focusin', fit)
+    viewport?.addEventListener('resize', fit)
+    viewport?.addEventListener('scroll', fit)
+    window.addEventListener('resize', fit)
+    return () => {
+      observer?.disconnect()
+      body.removeEventListener('focusin', fit)
+      viewport?.removeEventListener('resize', fit)
+      viewport?.removeEventListener('scroll', fit)
+      window.removeEventListener('resize', fit)
+    }
+  }, [open, touch])
+
+  if (!touch) {
+    return <Modal open={open} onClose={onClose} title={title} width={width} footer={footer}>{children}</Modal>
+  }
+  return (
+    <MobileBottomSheet
+      open={open}
+      onClose={onClose}
+      title={<h2 className="text-base font-semibold">{title}</h2>}
+      ariaLabel={title}
+      closeLabel={t('common.close')}
+      panelRef={panelRef}
+      panelClassName="mx-auto max-w-[760px] [&>div:first-child]:py-1 [&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11"
+      contentClassName="overscroll-contain px-4"
+      tall
+    >
+      <div ref={contentRef} className="min-w-0 py-3 [overflow-wrap:anywhere]">{children}</div>
+      {footer && (
+        <footer ref={footerRef} className="bottom-0 bg-[var(--color-surface-container-lowest)] pb-[calc(env(safe-area-inset-bottom,0px)+8px)]">
+          {footer}
+        </footer>
+      )}
+    </MobileBottomSheet>
+  )
+}
 
 export function NewTaskModal({ open, onClose, editTask }: Props) {
+  const [reload, setReload] = useState(0)
+  useLayoutEffect(() => {
+    if (open && !editTask) return subscribeConnection(() => setReload(value => value + 1))
+  }, [open, editTask])
+  if (!open) return null
+  return <TaskForm
+    key={`${editTask?.id}:${reload}`}
+    editTask={editTask}
+    onClose={onClose}
+    onReload={() => setReload(value => value + 1)}
+  />
+}
+
+function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open'> & { onReload: () => void }) {
   const t = useTranslation()
-  const { createTask, updateTask } = useTaskStore()
+  const touch = useTaskTouchLayout()
+  const fieldSize = touch ? 'xl' : 'lg'
+  const actionClass = touch ? 'min-h-11 min-w-11' : undefined
+  const { createTask, updateTask, fetchTasks } = useTaskStore()
+  // Save, pause and resume all belong to the version the user actually opened.
+  const [editTask] = useState(latestTask)
+  const [owner] = useState(connectionSignal)
+  const creation = useRef<{ signature: string; id: string } | null>(null)
+  const [rejected, setRejected] = useState(false)
+  const revision = editTask?.revision ?? 1
+  const completed = editTask?.scheduleState === 'completed'
+  const latestCompleted = latestTask?.scheduleState === 'completed'
+  const active = editTask && taskIsActive(editTask)
+  const changed = editTask && latestTask && (
+    (latestTask.revision ?? 1) !== revision || latestTask.createdAt !== editTask.createdAt ||
+    taskIsActive(latestTask) !== active || latestCompleted !== completed ||
+    latestTask.execution?.kind !== editTask.execution?.kind ||
+    (latestTask.execution?.kind === 'session' && editTask.execution?.kind === 'session' &&
+      latestTask.execution.targetSessionId !== editTask.execution.targetSessionId) ||
+    latestTask.sourceSessionId !== editTask.sourceSessionId || latestTask.folderPath !== editTask.folderPath ||
+    latestTask.model !== editTask.model || latestTask.providerId !== editTask.providerId ||
+    latestTask.permissionMode !== editTask.permissionMode
+  )
+  const conflict = rejected || changed
   // A save can outlive this dialog and the next editor can have the same task ID.
   const mounted = useRef(false)
   useLayoutEffect(() => {
@@ -70,7 +196,8 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   }, [projectRoot, sessions, t])
 
   const isEdit = !!editTask
-  const parsed = editTask ? parseCron(editTask.cron) : null
+  const originalCron = editTask?.schedule?.kind === 'cron' ? editTask.schedule.expression : editTask?.cron
+  const [parsed] = useState(() => originalCron ? parseCron(originalCron, !editTask?.schedule) : null)
 
   const FREQUENCY_OPTIONS: Array<{ value: FrequencyKey | 'once'; label: string }> = [
     { value: 'once', label: t('scheduledChat.once') },
@@ -87,7 +214,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const [description, setDescription] = useState(editTask?.description || '')
   const [prompt, setPrompt] = useState(editTask?.prompt || '')
   const [frequency, setFrequency] = useState<FrequencyKey | 'once'>(editTask?.schedule?.kind === 'once' ? 'once' : parsed?.frequency || 'daily')
-  const [time, setTime] = useState(parsed?.time || '09:00')
+  const [time, setTime] = useState(parsed?.time || DEFAULT_TIME)
   const [initialRuntime] = useState(() => ({
     model: editTask?.model || '',
     providerId: editTask?.providerId,
@@ -105,7 +232,10 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const [notifyChannels, setNotifyChannels] = useState<NotificationChannel[]>(editTask?.notification?.channels || [])
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
-  const [revision] = useState(editTask?.revision)
+  const errorRef = useRef<HTMLParagraphElement>(null)
+  useEffect(() => {
+    if (touch && submitError) errorRef.current?.focus()
+  }, [touch, submitError])
   const [timeZone, setTimeZone] = useState(editTask?.schedule?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [runAt, setRunAt] = useState(() => editTask?.schedule?.kind === 'once' ? dateTimeInZone(editTask.schedule.runAt, editTask.schedule.timeZone) : '')
   const [executionMode, setExecutionMode] = useState<'legacy' | 'session' | 'new-session'>(editTask ? editTask.execution?.kind ?? 'legacy' : 'new-session')
@@ -113,7 +243,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const [notificationPolicy, setNotificationPolicy] = useState<TaskNotificationPolicy>(editTask?.notificationPolicy ?? 'all')
   const [channels, setChannels] = useState<Record<NotificationChannel, boolean>>()
   useEffect(() => {
-    if (!open || projectRoot || !notifyEnabled) return
+    if (projectRoot || !notifyEnabled) return
     const controller = new AbortController()
     tasksApi.notificationCapabilities(controller.signal).then(result => {
       if (!controller.signal.aborted) setChannels(result.channels)
@@ -121,7 +251,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
       if (!controller.signal.aborted) setChannels(undefined)
     })
     return () => controller.abort()
-  }, [open, projectRoot, notifyEnabled])
+  }, [projectRoot, notifyEnabled])
 
   const runAtIso = frequency === 'once'
     ? editTask?.schedule?.kind === 'once' && timeZone === editTask.schedule.timeZone && runAt === dateTimeInZone(editTask.schedule.runAt, timeZone)
@@ -141,15 +271,24 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const [customCron, setCustomCron] = useState(parsed?.customCron || '0 9 * * *')
 
   const showTime = ['daily', 'weekdays', 'specificDays', 'monthly'].includes(frequency)
+  const missingTime = showTime && !time
 
-  const cronValue = buildCron(frequency === 'once' ? 'daily' : frequency, time, {
+  const draftCron = buildCron(frequency === 'once' ? 'daily' : frequency, time || DEFAULT_TIME, {
     minuteInterval, hourInterval, minuteOffset, selectedDays, monthDay, customCron,
   })
+  // Formatting a saved cron (leading zeros, day order) must not re-arm a one-shot.
+  const cronValue = originalCron && parsed && draftCron === buildCron(parsed.frequency, parsed.time, parsed)
+    ? originalCron : draftCron
+  const legacyClock = !!editTask && !editTask.schedule && frequency !== 'once'
 
   // Snapshot the model shown by the picker even when the user never opens it.
   const needsStandaloneRuntime = executionMode === 'new-session' && (
     !editTask || (editTask.execution?.kind === 'session' && !editTask.sourceSessionId)
   )
+  // Only a newly selected standalone runtime gets the editor's creation default.
+  // An omitted permission on a saved task follows settings at execution time.
+  const createWithBypass = needsStandaloneRuntime && editTask?.permissionMode === undefined
+  const permissionMode = executionMode === 'legacy' || createWithBypass ? 'bypassPermissions' : editTask?.permissionMode
   const { providers, activeId, hasLoadedProviders } = useProviderStore()
   const { activeProviderName, currentModel, effortLevel } = useSettingsStore()
   const defaultRuntime = needsStandaloneRuntime && !model
@@ -169,7 +308,8 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
   const canSubmit =
     name.trim() &&
     prompt.trim() &&
-    zoneValid &&
+    !missingTime &&
+    (legacyClock || zoneValid) &&
     !needsWorkspace &&
     phoneBinding !== null &&
     (frequency !== 'once' || onceValid) &&
@@ -178,18 +318,41 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
     (frequency !== 'specificDays' || selectedDays.length > 0) &&
     (!!projectRoot || !notifyEnabled || notifyChannels.length > 0)
 
-  const handleSubmit = async () => {
-    if (!canSubmit) return
+  const submit = async (write: () => Promise<void>) => {
+    if (conflict || isSubmitting) return
     setIsSubmitting(true)
     setSubmitError(null)
     try {
+      await write()
+      if (mounted.current) onClose()
+    } catch (error) {
+      if (!mounted.current) return
+      if (editTask && error instanceof ApiError && error.status === 409) {
+        setRejected(true)
+        await fetchTasks()
+      } else {
+        setSubmitError(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      if (mounted.current) setIsSubmitting(false)
+    }
+  }
+
+  const handleSubmit = () => {
+    if (!canSubmit || (!editTask && owner.aborted)) return
+    return submit(async () => {
       const schedule = frequency === 'once'
         ? { kind: 'once' as const, runAt: runAtIso!, timeZone }
         : { kind: 'cron' as const, expression: cronValue, timeZone }
-      const scheduleChanged = !editTask || !editTask.schedule ||
+      const scheduleChanged = !editTask?.schedule ||
         editTask.schedule.kind !== schedule.kind || editTask.schedule.timeZone !== schedule.timeZone ||
         (schedule.kind === 'once' && editTask.schedule.kind === 'once' && schedule.runAt !== editTask.schedule.runAt) ||
         (schedule.kind === 'cron' && editTask.schedule.kind === 'cron' && schedule.expression !== editTask.schedule.expression)
+      const previousChannels = editTask?.notification?.channels ?? []
+      const notificationChanged = !editTask || notifyEnabled !== !!editTask.notification?.enabled ||
+        (notifyEnabled && (notificationPolicy !== (editTask.notificationPolicy ?? 'all') ||
+          notifyChannels.length !== previousChannels.length ||
+          notifyChannels.some(channel => !previousChannels.includes(channel))))
       // Phone edits keep the original execution binding, even if its model is no longer listed.
       const binding = projectRoot ? phoneBinding : {
         ...(executionMode === 'legacy' ? {} : { execution }),
@@ -197,47 +360,52 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           ...(!editTask || needsStandaloneRuntime || model !== initialRuntime.model || providerId !== initialRuntime.providerId
             ? { model: model || defaultRuntime?.modelId || undefined, providerId: providerId === undefined ? defaultRuntime?.providerId : providerId }
             : {}),
-          permissionMode: 'bypassPermissions',
+          ...(createWithBypass ? { permissionMode } : {}),
           ...(!editTask || needsStandaloneRuntime || folderPath !== initialRuntime.folderPath
             ? { folderPath: folderPath.trim() || undefined }
             : {}),
           useWorktree: useWorktree || undefined,
         } : {}),
-        notificationPolicy: notifyEnabled ? notificationPolicy : 'none' as const,
-        notification: { enabled: notifyEnabled, channels: notifyEnabled ? notifyChannels : [] },
+        ...(notificationChanged ? {
+          notificationPolicy: notifyEnabled ? notificationPolicy : 'none' as const,
+          notification: { enabled: notifyEnabled, channels: notifyEnabled ? notifyChannels : [] },
+        } : {}),
       }
       const payload = {
         name: name.trim(),
         description: description.trim(),
-        ...(!editTask || (frequency !== 'once' && cronValue !== editTask.cron) ? { cron: cronValue } : {}),
+        ...(!editTask || (frequency !== 'once' && cronValue !== originalCron) ? { cron: cronValue } : {}),
         prompt: prompt.trim(),
         ...binding,
-        ...(!scheduleChanged || (executionMode === 'legacy' && !editTask?.schedule && frequency !== 'once') ? {} : {
+        ...(!scheduleChanged || legacyClock ? {} : {
           schedule,
           recurring: frequency !== 'once',
         }),
-        ...(revision !== undefined ? { revision } : {}),
       }
-      if (isEdit) {
-        await updateTask(editTask!.id, payload)
+      if (editTask) {
+        await updateTask(editTask.id, { ...payload, revision })
       } else {
-        await createTask({ ...payload, cron: cronValue, enabled: true, recurring: frequency !== 'once' })
+        const input = { ...payload, cron: cronValue, enabled: true, recurring: frequency !== 'once' }
+        // Retain the key across an unknown outcome only for the same submitted body.
+        const signature = JSON.stringify(input)
+        if (creation.current?.signature !== signature) {
+          creation.current = { signature, id: newTaskRequestId() }
+        }
+        const request = { ...input, requestId: creation.current.id }
+        await createTask(request)
+        creation.current = null
       }
-      if (mounted.current) onClose()
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setIsSubmitting(false)
-    }
+    })
   }
 
   const cronPreview = frequency === 'once' ? `${t('scheduledChat.once')} · ${runAtIso ? formatTaskDate(runAtIso, timeZone) : t('scheduledChat.runAt')}` : frequency === 'customCron' && customCron.trim() && !isValidCron(customCron)
     ? t('newTask.invalidCron')
-    : describeCron(cronValue, t)
+    : describeCron(cronValue, t, legacyClock)
 
   return (
-    <Modal
-      open={open}
+    <TaskEditorDialog
+      touch={touch}
+      open
       onClose={onClose}
       // 760px, per the handoff: the prompt editor's embedded toolbar puts a
       // permission chip, a folder chip and a model picker on one line, which
@@ -245,26 +413,24 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
       width={760}
       title={isEdit ? t('tasks.editTitle') : t('newTask.title')}
       footer={
-        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-4">
+        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-2 sm:pt-4">
           {/* The human-readable schedule reads as the sentence the buttons are
               about to commit to, so it sits with them rather than in the body. */}
-          <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-          <span className="min-w-0 text-[13px] text-[var(--color-text-secondary)]">{cronPreview}</span>
+          {conflict ? <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <span role="alert" className="text-[13px] text-[var(--color-text-primary)]">{t('scheduledChat.changed')}</span>
+            <Button variant="secondary" size="sm" className={actionClass} disabled={isSubmitting} onClick={changed ? onReload : () => void fetchTasks()}>
+              {changed ? t('scheduledChat.reload') : t('common.retry')}
+            </Button>
+          </div> : !missingTime && <>
+            <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+            <span className="min-w-0 max-w-[calc(100%-1.5rem)] text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{cronPreview}</span>
+          </>}
           <div className="ml-auto flex max-w-full flex-wrap justify-end gap-2">
-            {editTask ? <Button variant="secondary" size="base" disabled={isSubmitting} onClick={async () => {
-              setIsSubmitting(true)
-              setSubmitError(null)
-              try {
-                await updateTask(editTask.id, { enabled: editTask.enabled === false, ...(editTask.revision === undefined ? {} : { revision: editTask.revision }) })
-                if (mounted.current) onClose()
-              } catch (error) {
-                setSubmitError(error instanceof Error ? error.message : String(error))
-              } finally {
-                setIsSubmitting(false)
-              }
-            }}>{editTask.enabled === false ? t('scheduledChat.resume') : t('scheduledChat.pause')}</Button> : null}
-            <Button variant="secondary" size="base" onClick={onClose}>{t('common.cancel')}</Button>
-            <Button size="base" onClick={handleSubmit} disabled={!canSubmit} loading={isSubmitting}>
+            {editTask && !completed && !latestCompleted ? <Button variant="secondary" size="base" className={actionClass} disabled={isSubmitting || conflict}
+              onClick={() => submit(() => updateTask(editTask.id, { enabled: !active, revision }))}
+            >{active ? t('scheduledChat.pause') : t('scheduledChat.resume')}</Button> : null}
+            <Button variant="secondary" size="base" className={actionClass} onClick={onClose}>{t('common.cancel')}</Button>
+            <Button size="base" className={actionClass} onClick={handleSubmit} disabled={!canSubmit || conflict} loading={isSubmitting}>
               {isEdit ? t('tasks.saveChanges') : t('newTask.create')}
             </Button>
           </div>
@@ -279,8 +445,9 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
       </div>
 
       <div className="flex flex-col gap-4">
-        {submitError ? <p role="alert" className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
+        {submitError ? <p ref={errorRef} role="alert" tabIndex={-1} className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
         <Input
+          size={fieldSize}
           label={t('newTask.name')}
           required
           value={name}
@@ -289,6 +456,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
         />
 
         <Input
+          size={fieldSize}
           label={t('newTask.description')}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
@@ -296,6 +464,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
         />
 
         <SelectField
+          size={fieldSize}
           label={t('scheduledChat.execution')}
           value={executionMode}
           disabled={phoneEdit}
@@ -307,7 +476,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           ]}
         />
         {executionMode === 'session' ? <>
-          <SelectField label={t('scheduledChat.runIn')} value={targetSessionId} disabled={phoneEdit} onChange={setTargetSessionId} options={[
+          <SelectField size={fieldSize} label={t('scheduledChat.runIn')} value={targetSessionId} disabled={phoneEdit} onChange={setTargetSessionId} options={[
             { value: '', label: t('scheduledChat.selectSession') },
             ...(!sessions.some(session => session.id === targetSessionId) && targetSessionId ? [{ value: targetSessionId, label: targetSessionId }] : []),
             ...sessions.map(session => ({ value: session.id, label: session.title || t('tabs.untitled') })),
@@ -323,6 +492,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
         {executionMode === 'session' || phoneEdit ?
           <TextArea label={t('scheduledChat.prompt')} placeholder={t('newTask.promptPlaceholder')} value={prompt} onChange={event => setPrompt(event.target.value)} />
         : <PromptEditor
+          touch={touch}
           label={t('scheduledChat.prompt')}
           value={prompt}
           onChange={setPrompt}
@@ -334,6 +504,8 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           folderPath={folderPath}
           onFolderPathChange={setFolderPath}
           phoneProjects={phoneProjects}
+          permissionMode={permissionMode}
+          inheritsPermissions={executionMode === 'new-session' && !!editTask?.sourceSessionId}
           useWorktree={useWorktree}
           onUseWorktreeChange={setUseWorktree}
         />}
@@ -349,7 +521,8 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             to reproduce what the platform control draws for free. */}
         <div className="flex flex-wrap items-end gap-2.5">
           <SelectField<FrequencyKey | 'once'>
-            containerClassName="min-w-[220px] flex-1"
+            size={fieldSize}
+            containerClassName="grow basis-[220px]"
             label={t('newTask.frequency')}
             value={frequency}
             onChange={setFrequency}
@@ -363,47 +536,54 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
               own `labelHidden` fields. */}
           {showTime && (
             <Input
+              size={fieldSize}
               type="time"
               aria-label={t('newTask.time')}
+              error={missingTime ? t('newTask.timeRequired') : undefined}
               value={time}
               onChange={(e) => setTime(e.target.value)}
-              containerClassName="w-40"
+              containerClassName="w-full sm:w-40"
               className="font-mono tabular-nums"
             />
           )}
         </div>
 
-        <Input label={t('scheduledChat.zone')} value={timeZone} onChange={event => setTimeZone(event.target.value)} error={!zoneValid ? t('scheduledChat.invalidTime') : undefined} />
-        {frequency === 'once' ? <Input type="datetime-local" label={t('scheduledChat.runAt')} value={runAt} onChange={event => setRunAt(event.target.value)} error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined} /> : null}
+        {legacyClock
+          ? <p className="text-xs text-[var(--color-text-secondary)]">{t('scheduledChat.hostTime')}</p>
+          : <Input size={fieldSize} label={t('scheduledChat.zone')} value={timeZone} onChange={event => setTimeZone(event.target.value)} error={!zoneValid ? t('scheduledChat.invalidTime') : undefined} />}
+        {frequency === 'once' ? <Input size={fieldSize} type="datetime-local" label={t('scheduledChat.runAt')} value={runAt} onChange={event => setRunAt(event.target.value)} error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined} /> : null}
 
         {/* Sub-controls based on frequency */}
         {frequency === 'everyNMinutes' && (
           <SelectField
+            size={fieldSize}
             label={t('newTask.everyNMinutes')}
             labelHidden
             value={String(minuteInterval)}
             onChange={(value) => setMinuteInterval(Number(value))}
-            options={MINUTE_INTERVALS.map((n) => ({ value: String(n), label: t('newTask.intervalMinutes', { n }) }))}
+            options={includeSavedValue(MINUTE_INTERVALS, parsed?.minuteInterval).map((n) => ({ value: String(n), label: t('newTask.intervalMinutes', { n }) }))}
           />
         )}
 
         {frequency === 'everyNHours' && (
-          <div className="flex gap-2.5">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
             <SelectField
-              containerClassName="flex-1"
+              size={fieldSize}
+              containerClassName="min-w-0 sm:flex-[1_1_150px]"
               label={t('newTask.everyNHours')}
               labelHidden
               value={String(hourInterval)}
               onChange={(value) => setHourInterval(Number(value))}
-              options={HOUR_INTERVALS.map((n) => ({ value: String(n), label: t('newTask.intervalHours', { n }) }))}
+              options={includeSavedValue(HOUR_INTERVALS, parsed?.hourInterval).map((n) => ({ value: String(n), label: t('newTask.intervalHours', { n }) }))}
             />
             <SelectField
-              containerClassName="flex-1"
+              size={fieldSize}
+              containerClassName="min-w-0 sm:flex-[1_1_150px]"
               label={t('newTask.atMinute', { m: '00' })}
               labelHidden
               value={String(minuteOffset)}
               onChange={(value) => setMinuteOffset(Number(value))}
-              options={MINUTE_OFFSETS.map((m) => ({
+              options={includeSavedValue(MINUTE_OFFSETS, parsed?.minuteOffset).map((m) => ({
                 value: String(m),
                 label: t('newTask.atMinute', { m: m.toString().padStart(2, '0') }),
               }))}
@@ -412,16 +592,18 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
         )}
 
         {frequency === 'specificDays' && (
-          <DayOfWeekPicker selected={selectedDays} onChange={setSelectedDays} />
+          <DayOfWeekPicker touch={touch} selected={selectedDays} onChange={setSelectedDays} />
         )}
 
         {frequency === 'monthly' && (
           <SelectField
+            size={fieldSize}
             label={t('newTask.monthly')}
             labelHidden
             value={String(monthDay)}
             onChange={(value) => setMonthDay(Number(value))}
-            options={Array.from({ length: 28 }, (_, i) => i + 1).map((d) => ({
+            hint={monthDay > 28 ? t('newTask.shortMonth') : undefined}
+            options={Array.from({ length: 31 }, (_, i) => i + 1).map((d) => ({
               value: String(d),
               label: t('newTask.onMonthDay', { d }),
             }))}
@@ -430,6 +612,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
 
         {frequency === 'customCron' && (
           <Input
+            size={fieldSize}
             aria-label={t('newTask.customCron')}
             value={customCron}
             onChange={(e) => setCustomCron(e.target.value)}
@@ -449,6 +632,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             the channel rows were spelling out by hand. */}
         {!projectRoot && <Card radius="lg" surface="lowest" padding="none" className="flex flex-col gap-3 px-4 py-3.5">
           <Checkbox
+            containerClassName={actionClass}
             label={t('newTask.notifyOnComplete')}
             description={t('newTask.notifyHint')}
             checked={notifyEnabled}
@@ -460,15 +644,16 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
             }}
           />
           {notifyEnabled && (
-            <div className="flex flex-col gap-2 pl-6">
-              <SelectField<TaskNotificationPolicy> label={t('scheduledChat.policy')} value={notificationPolicy} onChange={setNotificationPolicy} options={[
+            <div className="flex min-w-0 flex-col gap-2 sm:pl-6">
+              <SelectField<TaskNotificationPolicy> size={fieldSize} label={t('scheduledChat.policy')} value={notificationPolicy} onChange={setNotificationPolicy} options={[
                 { value: 'important', label: t('scheduledChat.important') },
                 { value: 'all', label: t('scheduledChat.all') },
                 { value: 'failed', label: t('scheduledChat.failed') },
                 { value: 'none', label: t('scheduledChat.none') },
               ]} />
-              <div className="flex flex-wrap items-center gap-4">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <Checkbox
+                  containerClassName={actionClass}
                   size="sm"
                   label={t('newTask.notifyDesktop')}
                   checked={notifyChannels.includes('desktop')}
@@ -479,6 +664,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
                   }}
                 />
                 <Checkbox
+                  containerClassName={actionClass}
                   size="sm"
                   label={
                     <span className="inline-flex items-center gap-1.5">
@@ -495,6 +681,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
                   }}
                 />
                 <Checkbox
+                  containerClassName={actionClass}
                   size="sm"
                   label={
                     <span className="inline-flex items-center gap-1.5">
@@ -527,6 +714,6 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
           )}
         </Card>}
       </div>
-    </Modal>
+    </TaskEditorDialog>
   )
 }

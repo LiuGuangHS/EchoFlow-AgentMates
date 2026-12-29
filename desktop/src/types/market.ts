@@ -42,11 +42,11 @@ export type NormalizedSkill = {
   securityReports?: SecurityReport[]
   requiresApiKey?: boolean
   verified?: boolean
-  upstream?: { source: MarketSource; slug: string }
+  upstream?: { source: MarketSource; slug: string; owner?: string }
   mirrors?: string[]
   installState: InstallState
   notInstallableReason?: NotInstallableReason
-  installedInfo?: { version?: string; installedAt?: string; dirName: string }
+  installedInfo?: { version?: string; installedAt?: string; dirName: string; owner?: string; uninstallToken?: string }
   /** Editor's pick in the curated catalog. */
   featured?: boolean
   /**
@@ -70,6 +70,8 @@ export type MarketFileMeta = {
 }
 
 export type NormalizedSkillDetail = NormalizedSkill & {
+  /** Server-issued identifier of the reviewed release, scan and contents. */
+  reviewId?: string
   description: string
   descriptionFrontmatter?: Record<string, unknown>
   license?: string
@@ -80,6 +82,8 @@ export type NormalizedSkillDetail = NormalizedSkill & {
   /** The skill's page on its registry website. */
   pageUrl?: string
 }
+
+export type MarketInstallReview = { reviewId?: string; acknowledged: boolean }
 
 export type MarketFileContent = {
   path: string

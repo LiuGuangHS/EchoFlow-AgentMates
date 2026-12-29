@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { HISTORY_SCAN_BYTES, readBoundedHistoryPage, streamBoundedHistory } from '../services/boundedSessionHistory.js'
 
 // Checkpoints drop tool output while parsing; everything else stays resident.
 const retainedBudget = 24 * 1024 * 1024
@@ -97,6 +98,315 @@ async function get(sessionId: string, resource: string) {
   const url = new URL(request.url)
   return handleSessionsApi(request, url, url.pathname.split('/').filter(Boolean))
 }
+
+async function rewindFixture(mode: 'conversation' | 'both') {
+  const sessionId = crypto.randomUUID()
+  const keep = crypto.randomUUID()
+  const target = crypto.randomUUID()
+  const directory = join(configDir, 'projects', 'fixture')
+  const file = join(directory, sessionId + '.jsonl')
+  const history = join(configDir, 'file-history', sessionId)
+  const name = sessionId + '.txt'
+  const edited = join(workDir, name)
+  const timestamp = '2026-10-01T08:00:00.000Z'
+  const snapshot = (messageId: string, update = false) => JSON.stringify({
+    type: 'file-history-snapshot', messageId: update ? crypto.randomUUID() : messageId,
+    isSnapshotUpdate: update, snapshot: {
+      messageId, timestamp, trackedFileBackups: messageId === keep ? {} : {
+        [name]: { version: 1, backupTime: timestamp, backupFileName: 'edited@v1' },
+      },
+    },
+  }) + '\n'
+  const retained = snapshot(keep) + row('user', 'read only', { uuid: keep, sessionId })
+  const source = retained + snapshot(target) + row('user', 'edit', { uuid: target, sessionId }) +
+    row('assistant', 'done', { parentUuid: target, sessionId }) + snapshot(target, true)
+  await mkdir(history, { recursive: true })
+  await writeFile(join(history, 'edited@v1'), 'before')
+  await writeFile(edited, 'after')
+  await writeFile(file, source)
+  const submit = (body: object) => {
+    const url = new URL(`http://localhost/api/sessions/${sessionId}/rewind`)
+    const request = new Request(url, {
+      method: 'POST', body: JSON.stringify({ mode, targetUserMessageId: target, ...body }),
+    })
+    return handleSessionsApi(request, url, url.pathname.split('/').filter(Boolean))
+  }
+  const preview = await submit({ dryRun: true })
+  expect(preview.status).toBe(200)
+  const { previewToken } = await preview.json() as { previewToken: string }
+  return { sessionId, directory, file, edited, source, retained, confirm: () => submit({ previewToken }) }
+}
+
+test.each(['conversation', 'both'] as const)('preserves a late primary message during the final %s signature read', async mode => {
+  const { sessionId, directory, file, edited, source, confirm } = await rewindFixture(mode)
+  const addition = row('user', 'arrived while reading child transcripts', { sessionId })
+  const staged = async () => (await readdir(directory)).filter(name => name.startsWith(sessionId + '.jsonl.rewind-'))
+  const signature = sessionService.getSessionMessagesSignature.bind(sessionService)
+  let appended = false
+  const read = spyOn(sessionService, 'getSessionMessagesSignature').mockImplementation(async id => {
+    const result = await signature(id)
+    if (id === sessionId && !appended && (await staged()).length) {
+      appended = true
+      await appendFile(file, addition)
+    }
+    return result
+  })
+  try {
+    const response = await confirm()
+    expect(appended).toBe(true)
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: 'REWIND_PREVIEW_CHANGED' })
+    expect(await readFile(file, 'utf8')).toBe(source + addition)
+    expect(await readFile(edited, 'utf8')).toBe('after')
+    expect(await staged()).toEqual([])
+  } finally {
+    read.mockRestore()
+  }
+})
+
+test('conversation rewind drops the removed prompt’s checkpoints and updates, retaining earlier evidence', async () => {
+  const { file, edited, retained, confirm } = await rewindFixture('conversation')
+  expect((await confirm()).status).toBe(200)
+  expect(await readFile(edited, 'utf8')).toBe('after')
+  expect(await readFile(file, 'utf8')).toBe(retained)
+})
+
+test('conversation rewind preserves original bytes and line endings even across physical read boundaries', async () => {
+  const sessionId = crypto.randomUUID()
+  const target = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const first = row('user', '保留原文', { sessionId }).trimEnd()
+  const kept = Buffer.concat([
+    Buffer.from(first + ' '.repeat(64 * 1024 - 1 - Buffer.byteLength(first)) + '\r\n'),
+    Buffer.from('\r\n' + ' '.repeat(64 * 1024 - 4) + '损坏的记录'),
+    Buffer.from([0xff, 0xc0, 0x0a]),
+    Buffer.from(row('assistant', 'keep', { sessionId }).replace('\n', '\r')),
+  ])
+  const removed = Buffer.from(row('user', 'remove', { uuid: target, sessionId }).trimEnd())
+  const tail = Buffer.from('{"type":"custom-title","customTitle":"未添加换行"}')
+  const padding = Buffer.alloc(64 * 1024 - (kept.length + removed.length + 1) % (64 * 1024), 32)
+  await writeFile(file, Buffer.concat([kept, removed, padding, Buffer.from('\r\n'), tail]))
+  const response = await rewindConversation(sessionId, { targetUserMessageId: target })
+  expect(response.status).toBe(200)
+  const retained = Buffer.concat([kept, tail])
+  const result = await readFile(file)
+  expect(result.subarray(0, retained.length).equals(retained)).toBe(true)
+  // A retained final row without a terminator needs one before its next append.
+  await sessionService.renameSession(sessionId, 'new title')
+  const appended = (await readFile(file)).subarray(retained.length).toString('utf8')
+  expect(appended[0]).toBe('\n')
+  expect(JSON.parse(appended)).toMatchObject({ type: 'custom-title', customTitle: 'new title' })
+})
+
+function rewindConversation(sessionId: string, selector: object) {
+  const url = new URL(`http://localhost/api/sessions/${sessionId}/rewind`)
+  return handleSessionsApi(new Request(url, {
+    method: 'POST', body: JSON.stringify({ mode: 'conversation', ...selector }),
+  }), url, url.pathname.split('/').filter(Boolean))
+}
+
+async function previewAndRewind(sessionId: string, targetUserMessageId: string) {
+  const preview = await rewindConversation(sessionId, { targetUserMessageId, dryRun: true })
+  expect(preview.status).toBe(200)
+  const { previewToken } = await preview.json() as { previewToken: string }
+  expect(previewToken).toBeString()
+  const result = await rewindConversation(sessionId, { targetUserMessageId, previewToken })
+  expect(result.status).toBe(200)
+}
+
+test.each(['snip', 'compact'] as const)('rewind removes a later %s boundary before CLI resume', async kind => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const first = crypto.randomUUID()
+  const reply = crypto.randomUUID()
+  const target = crypto.randomUUID()
+  const boundary = crypto.randomUUID()
+  const prior = JSON.stringify({
+    type: 'system', sessionId, uuid: crypto.randomUUID(), parentUuid: null,
+    snipMetadata: { removedUuids: [crypto.randomUUID()] }, timestamp: '2026-10-01T07:59:00Z',
+  }) + '\n'
+  const kept = prior + row('user', 'first', { sessionId, uuid: first, parentUuid: null }) +
+    row('assistant', 'reply', { sessionId, uuid: reply, parentUuid: first })
+  const control = kind === 'snip'
+    ? { parentUuid: target, snipMetadata: { removedUuids: [first] } }
+    : { subtype: 'compact_boundary', parentUuid: null, logicalParentUuid: target,
+        compactMetadata: { preservedSegment: { headUuid: reply, tailUuid: reply, anchorUuid: boundary } } }
+  const extension = '  ' + JSON.stringify({ type: 'future-extension', sessionId, data: 'keep' }) + '\r\n'
+  await writeFile(file, kept + row('user', 'remove', { sessionId, uuid: target, parentUuid: reply }) +
+    JSON.stringify({ type: 'system', sessionId, uuid: boundary, ...control, timestamp: '2026-10-01T08:01:00Z' }) +
+    '\n' + extension)
+  await previewAndRewind(sessionId, target)
+  expect((await sessionService.getSessionMessages(sessionId)).map(message => message.id)).toEqual([first, reply])
+  const { loadMessagesFromJsonlPath } = await import('../../utils/conversationRecovery.js')
+  const reopened = await loadMessagesFromJsonlPath(file)
+  expect(reopened.messages.map(message => message.uuid)).toEqual([first, reply])
+  expect(await readFile(file, 'utf8')).toBe(kept + extension)
+})
+
+test('rewind keeps earlier context state and session settings without advertising the removed prompt', async () => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const first = crypto.randomUUID()
+  const target = crypto.randomUUID()
+  const record = (type: string, extra: object) => JSON.stringify({ type, sessionId, ...extra }) + '\n'
+  const state = (uuid: string, text: string) => record('last-prompt', { lastPrompt: text }) +
+    record('task-summary', { summary: text }) + record('marble-origami-snapshot', { staged: [], armed: false }) +
+    record('marble-origami-commit', { summaryUuid: uuid, summary: text })
+  const evidence = (uuid: string) => record('attribution-snapshot', { messageId: uuid }) +
+    record('summary', { leafUuid: uuid, summary: uuid })
+  const kept = row('user', 'first', { sessionId, uuid: first }) + state(first, 'first')
+  const tail = record('custom-title', { customTitle: 'renamed' }) + record('session-meta', { workDir }) + evidence(first)
+  await writeFile(file, kept + row('user', 'remove', { sessionId, uuid: target }) +
+    state(target, 'removed') + evidence(target) + tail)
+  await previewAndRewind(sessionId, target)
+  expect(await readFile(file, 'utf8')).toBe(kept + tail)
+  expect(await sessionService.getCustomTitle(sessionId)).toBe('renamed')
+})
+
+test('rewind preview and confirmation enforce the same retained budget before stopping the writer', async () => {
+  const { sessionId } = await createTranscript('too large\n', 0, retainedBudget + 1024 * 1024)
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const original = Bun.file(file).size
+  const { conversationService } = await import('../services/conversationService.js')
+  const stop = spyOn(conversationService, 'stopSessionAndWait')
+  try {
+    for (const dryRun of [true, false]) {
+      const response = await rewindConversation(sessionId, { userMessageIndex: 0, dryRun })
+      expect(response.status).toBe(413)
+      expect(await response.json()).toMatchObject({ error: 'HISTORY_CHECKPOINT_PREVIEW_LIMIT' })
+      expect(Bun.file(file).size).toBe(original)
+    }
+    expect(stop).not.toHaveBeenCalled()
+  } finally {
+    stop.mockRestore()
+  }
+}, 20_000)
+
+for (const size of [380_000, 8_509_008]) {
+  test(`small edits of a ${size}-byte file fit the workspace, phone and export budgets`, async () => {
+    const sessionId = crypto.randomUUID()
+    const file = join(configDir, 'projects', 'fixture', `${sessionId}.jsonl`)
+    const fileName = `${sessionId}.txt`
+    const filePath = join(workDir, fileName)
+    const originalFile = 'old\n' + 'x'.repeat(size - 4)
+    const patch = [{ oldStart: 1, newStart: 1, oldLines: 1, newLines: 1, lines: ['-old', '+new'] }]
+    const result = {
+      filePath, oldString: 'old', newString: 'new', structuredPatch: patch,
+      userModified: false, replaceAll: false, extra: 'after the original',
+    }
+    const prompt = row('user', 'Fix the first line')
+    const turn = [
+      row('assistant', [{ type: 'tool_use', id: 'edit-1', name: 'Edit', input: {
+        file_path: filePath, old_string: 'old', new_string: 'new',
+      } }]),
+      row('user', [{ type: 'tool_result', tool_use_id: 'edit-1', content: 'Updated' }], {
+        toolUseResult: { originalFile, ...result },
+      }),
+      row('assistant', 'Done'),
+    ].join('')
+    await writeFile(filePath, originalFile.replace('old', 'new'))
+    await writeFile(file, prompt)
+    const initial = await sessionService.getSessionHistoryPage(sessionId)
+    await writeFile(file, turn, { flag: 'a' })
+    const follow = await sessionService.getSessionHistoryPage(sessionId, { cursor: initial.page.tailCursor, mediaRefs: true })
+    expect(follow.messages.map(message => message.type)).toEqual(['tool_use', 'tool_result', 'assistant'])
+    expect(follow.page.tailComplete).toBe(true)
+    expect(follow.page.omittedOversizedEntries).toBe(0)
+    const workspace = await get(sessionId, 'workspace/status')
+    expect(workspace.status).toBe(200)
+    expect(await workspace.json()).toMatchObject({
+      isGitRepo: false, changedFiles: [{ path: fileName, status: 'modified', additions: 1, deletions: 1 }],
+    })
+    for (const mode of ['mode=full', 'media=ref', 'mode=page']) {
+      const response = await get(sessionId, 'messages?' + mode)
+      expect(response.status).toBe(200)
+      const json = await response.text()
+      expect(Buffer.byteLength(json)).toBeLessThan(12_000)
+      const page = JSON.parse(json)
+      expect(page.page.historyComplete).toBe(true)
+      expect(page.messages).toHaveLength(4)
+      expect(page.messages[2].content).toEqual([{ type: 'tool_result', tool_use_id: 'edit-1', content: 'Updated' }])
+      expect(page.messages[2].toolUseResult).toEqual(result)
+    }
+    expect(await readFile(file, 'utf8')).toBe(prompt + turn)
+  }, 15_000)
+}
+
+test('keeps unrelated tool output and does not turn oversized answers into edits', async () => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', `${sessionId}.jsonl`)
+  const other = { originalFile: 'answer', filePath: 'user-choice', answers: { first: 'blue' } }
+  const block = [{ type: 'tool_result', tool_use_id: 'ask', content: 'blue' }]
+  await writeFile(file,
+    row('user', block, { toolUseResult: other }) +
+    row('user', block, { toolUseResult: { ...other, originalFile: 'z'.repeat(9 * 1024 * 1024) } }),
+  )
+  const { messages, page } = await sessionService.getSessionHistoryPage(sessionId, { full: true })
+  expect(messages).toHaveLength(1)
+  expect(messages[0]?.toolUseResult).toEqual(other)
+  expect(page.omittedOversizedEntries).toBe(1)
+  expect(page.historyComplete).toBe(false)
+})
+
+test('a large Write keeps UTF-8, the new content and all extensions across interrupted follow reads', async () => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', `${sessionId}.jsonl`)
+  const prompt = row('user', 'Replace a draft')
+  await writeFile(file, prompt)
+  const initial = await sessionService.getSessionHistoryPage(sessionId)
+  const result = {
+    type: 'update', filePath: join(workDir, '写作.md'), content: '确认 ✓', structuredPatch: [],
+    details: { nested: { originalFile: 'kept' }, ['键'.repeat(300)]: 'extension', '\0unselected': true },
+  }
+  const content = [{ type: 'tool_result', tool_use_id: 'write', content: '完成 📄' }]
+  const body = row('user', content, { toolUseResult: { originalFile: '段落\n📄'.repeat(800_000), ...result } })
+  await writeFile(file, body.slice(0, -3), { flag: 'a' })
+  const partial = await sessionService.getSessionHistoryPage(sessionId, { cursor: initial.page.tailCursor })
+  expect(partial.messages).toEqual([])
+  expect(partial.page.omittedOversizedEntries).toBe(0)
+  await writeFile(file, body.slice(-3), { flag: 'a' })
+  const completed = await sessionService.getSessionHistoryPage(sessionId, { cursor: partial.page.tailCursor })
+  expect(completed.messages).toHaveLength(1)
+  expect(completed.messages[0]?.content).toEqual(content)
+  expect(completed.messages[0]?.toolUseResult).toEqual(result)
+  expect(completed.page.omittedOversizedEntries).toBe(0)
+  const again = await sessionService.getSessionHistoryPage(sessionId, { cursor: completed.page.tailCursor })
+  expect(again.messages).toEqual([])
+  const stopped = new AbortController()
+  stopped.abort(new Error('Cancel history'))
+  await expect(sessionService.getSessionHistoryPage(sessionId, { signal: stopped.signal })).rejects.toThrow('Cancel history')
+  const failure = new Error('stop recovery')
+  await expect(streamBoundedHistory(file, entry => {
+    if (entry.toolUseResult) throw failure
+  }, undefined, { projectFileResults: true })).rejects.toBe(failure)
+  expect((await readBoundedHistoryPage(file)).page.omittedOversizedEntries).toBe(1)
+  expect(await readFile(file, 'utf8')).toBe(prompt + body)
+}, 15_000)
+
+test('a file result above the scan ceiling is counted once and paging continues on both sides', async () => {
+  const file = join(configDir, 'projects', 'fixture', `${crypto.randomUUID()}.jsonl`)
+  const large = row('user', [{ type: 'tool_result', tool_use_id: 'big', content: 'OK' }], {
+    toolUseResult: {
+      filePath: 'huge', structuredPatch: [], oldString: 'a', newString: 'b',
+      originalFile: 'a'.repeat(HISTORY_SCAN_BYTES + 10_000),
+    },
+  })
+  await writeFile(file, row('user', 'before'))
+  const initial = await readBoundedHistoryPage(file, { projectFileResults: true })
+  await writeFile(file, large + row('assistant', 'after'), { flag: 'a' })
+  for (const cursor of [undefined, initial.page.tailCursor]) {
+    const first = await readBoundedHistoryPage(file, { cursor, projectFileResults: true })
+    expect(first.page.scannedBytes).toBeLessThanOrEqual(HISTORY_SCAN_BYTES)
+    expect(first.page.omittedOversizedEntries).toBe(1)
+    const next = cursor ? first.page.tailCursor : first.page.nextCursor
+    expect(next).toBeTruthy()
+    const second = await readBoundedHistoryPage(file, { cursor: next!, projectFileResults: true })
+    expect(second.page.omittedOversizedEntries).toBe(0)
+    expect(second.entries.map(item => item.entry.message)).toEqual([
+      cursor ? { role: 'assistant', content: 'after' } : { role: 'user', content: 'before' },
+    ])
+  }
+})
 
 test('QA-005 keeps the full checkpoint limit while retaining bounded workspace files after activity overflow', async () => {
   // Agent calls are retained: their results link subagent transcripts.

@@ -1,6 +1,7 @@
 import { useTranslation } from '../../i18n'
 
 type Props = {
+  touch: boolean
   selected: number[]
   onChange: (days: number[]) => void
 }
@@ -18,7 +19,7 @@ const DAY_KEYS = [
   'newTask.daySat',
 ] as const
 
-export function DayOfWeekPicker({ selected, onChange }: Props) {
+export function DayOfWeekPicker({ selected, onChange, touch }: Props) {
   const t = useTranslation()
 
   const toggle = (day: number) => {
@@ -32,7 +33,11 @@ export function DayOfWeekPicker({ selected, onChange }: Props) {
   }
 
   return (
-    <div className="flex gap-1.5">
+    <div
+      role="group"
+      aria-label={t('newTask.specificDays')}
+      className={touch ? 'grid w-fit grid-cols-4 gap-1 min-[352px]:flex min-[352px]:flex-wrap min-[352px]:gap-0.5' : 'flex flex-wrap gap-1.5'}
+    >
       {DAY_ORDER.map((day) => {
         const isActive = selected.includes(day)
         return (
@@ -42,7 +47,7 @@ export function DayOfWeekPicker({ selected, onChange }: Props) {
             onClick={() => toggle(day)}
             aria-pressed={isActive}
             className={`
-              h-8 w-8 cursor-pointer rounded-full border text-xs font-medium
+              ${touch ? 'size-11' : 'size-8'} shrink-0 cursor-pointer rounded-full border text-xs font-medium
               transition-[background-color,color,border-color] duration-150 ease-out
               focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]
               focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]

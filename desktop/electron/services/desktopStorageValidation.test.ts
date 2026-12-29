@@ -148,6 +148,18 @@ describe('production desktop storage validators', () => {
     expect(JSON.stringify(stored)).toBe(before)
   })
 
+  it.each([
+    [WORKSPACE_STORAGE_KEY, '{"version":2,"sideWidth":640,"bottomHeight":300,"sessions":{},"extra":1}'],
+    ['agentmates-open-tabs', '{"openTabs":[],"activeTabId":null}'],
+    ['agentmates-session-runtime', '{}'],
+  ])('accepts an empty %s saved by the renderer on both cold starts', (key, bytes) => {
+    const stored = snapshot({ [key]: bytes })
+    for (const launch of [1, 2]) {
+      expect(() => validateDesktopStorageSnapshot(stored), `launch ${launch}`).not.toThrow()
+      expect(stored.localStorage[key]).toBe(bytes)
+    }
+  })
+
   it('allows the workspace owner to advance v1 metadata while retaining saved tabs and unknown fields', () => {
     const workspace = { version: 1, unknown: { keep: true }, sessions: { saved: { unknown: 'kept', tabs: [
       { id: 'file', kind: 'file', path: '/fixture', unknown: { preserved: true } },

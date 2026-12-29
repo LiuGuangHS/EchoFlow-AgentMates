@@ -5,6 +5,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 import * as path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { prepareStop } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -19,11 +20,15 @@ import {
   formatPermissionInstructions,
   parsePermissionCommand,
 } from '../common/permission.js'
-import { SessionStore } from '../common/session-store.js'
+import { SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
-import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
+import {
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  type SessionBinding, type SessionRestoreResult,
+} from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { buildWechatPairingNotice } from './pairing-notice.js'
 import { AttachmentStore } from '../common/attachment/attachment-store.js'
@@ -70,21 +75,37 @@ const bridge = new WsBridge(config.serverUrl, 'wechat', undefined, {
     videoJobs.get(chatId)?.abort()
     typingController.stop(chatId)
     typingTickets.delete(chatId)
-    blockBuffers.get(chatId)?.buffer.reset()
-    blockBuffers.delete(chatId)
     const state = getRuntimeState(chatId)
+    const reply = blockBuffers.get(chatId)
+    if (reply) {
+      blockBuffers.delete(chatId)
+      const text = reply.buffer.takePending()
+      const { turnIds, output, bound, batch } = reply
+      if (!state.stopping && turnIds?.length && turnIds === state.turnIds &&
+          batch.sessionId && batch.sessionId === bridge.getSessionId(chatId)) {
+        state.interrupted = { text, turnIds, output, bound, sessionId: batch.sessionId }
+      }
+    }
+    state.turnIds = undefined
     if (!state.pendingPermissionCount) state.state = 'idle'
     state.verb = undefined
   },
 })
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+const sessionStore = new SessionStore(undefined, { platform: 'wechat', accountId })
 const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.wechat)
 const attachmentStore = new AttachmentStore()
 const media = new WechatMediaService(attachmentStore)
 const pendingProjectSelection = new ProjectPicker(httpClient)
 const runtimeStates = new Map<string, ChatRuntimeState>()
-const blockBuffers = new Map<string, { buffer: MessageBuffer; batch: WechatBatch; current: () => boolean }>()
+const blockBuffers = new Map<string, {
+  buffer: MessageBuffer
+  batch: WechatBatch
+  current: () => boolean
+  bound: () => boolean
+  output: WechatOutput
+  turnIds?: string[]
+}>()
 const contextTokens = new Map<string, string>()
 const typingTickets = new Map<string, string>()
 const pendingPermissions = new Map<string, Set<string>>()
@@ -150,6 +171,8 @@ type ChatRuntimeState = {
   model?: string
   pendingPermissionCount: number
   stopping?: boolean
+  turnIds?: string[]
+  interrupted?: { text: string; turnIds: string[]; output: WechatOutput; bound: () => boolean; sessionId: string }
 }
 
 function getRuntimeState(chatId: string): ChatRuntimeState {
@@ -394,11 +417,12 @@ function busyDelivery(chatId: string, batch: WechatBatch): boolean {
     transfers.get(chatId)?.batch.id === batch.id
 }
 
-function deliveryBinding(chatId: string) {
+function deliveryBinding(chatId: string, owner?: string | null) {
   const session = sessionStore.get(chatId)
-  const target = session?.sessionId ?? null
+  const target = owner ?? session?.sessionId ?? null
   const root = httpClient.resolveAllowedProjectPath(session?.workDir)
   const current = () => {
+    if (owner && bridge.getSessionId(chatId) !== owner) return false
     const active = sessionStore.get(chatId)
     return isAllowedUser('wechat', chatId) && (active?.sessionId ?? null) === target &&
       httpClient.resolveAllowedProjectPath(active?.workDir) === root
@@ -533,11 +557,12 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
   return true
 }
 
-function getBlockBuffer(chatId: string): MessageBuffer {
-  const existing = blockBuffers.get(chatId)?.buffer
-  if (existing) return existing
-  const output = new WechatOutput()
-  const { target, root, current: bound } = deliveryBinding(chatId)
+function getBlockBuffer(chatId: string, owner: string | null, resumedOutput?: WechatOutput): MessageBuffer {
+  const existing = blockBuffers.get(chatId)
+  if (existing && (!owner || existing.batch.sessionId === owner)) return existing.buffer
+  existing?.buffer.reset()
+  const output = resumedOutput ?? new WechatOutput()
+  const { target, root, current: bound } = deliveryBinding(chatId, owner)
   const batch = createBatch(target, [])
   const current = () => blockBuffers.get(chatId)?.buffer === buffer && bound()
   const buffer: MessageBuffer = new MessageBuffer(async (text, complete) => {
@@ -570,8 +595,8 @@ function getBlockBuffer(chatId: string): MessageBuffer {
     if (!complete && current() && additions.some(item => item.state !== 'confirmed')) {
       await sendText(chatId, describeDelivery(batch, true), current)
     }
-  }, 3000, 200)
-  blockBuffers.set(chatId, { buffer, batch, current })
+  }, 3000, 200, { flushEmptyOnComplete: true })
+  blockBuffers.set(chatId, { buffer, batch, current, output, bound, turnIds: getRuntimeState(chatId).turnIds })
   return buffer
 }
 
@@ -630,6 +655,8 @@ async function getTypingTicket(chatId: string, status: 'typing' | 'cancel'): Pro
 function discardStoppedReply(chatId: string, runtime: ChatRuntimeState): void {
   if (!runtime.stopping) return
   runtime.stopping = false
+  runtime.turnIds = undefined
+  runtime.interrupted = undefined
   blockBuffers.get(chatId)?.buffer.reset()
   blockBuffers.delete(chatId)
 }
@@ -653,6 +680,8 @@ function clearTransientChatState(chatId: string): void {
   runtime.verb = undefined
   runtime.pendingPermissionCount = 0
   runtime.stopping = false
+  runtime.turnIds = undefined
+  runtime.interrupted = undefined
 }
 
 function enqueueWechat(chatId: string, task: () => Promise<void>, begin: () => void): Promise<void> {
@@ -696,8 +725,7 @@ async function ensureExistingSession(chatId: string): Promise<SessionRestoreResu
 
 async function buildStatusText(chatId: string): Promise<string> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
-  if (result.status === 'missing') return formatImStatus(null)
+  if (result.status !== 'restored') return sessionRestoreNotice(result)
   const stored = result.session
 
   const runtime = getRuntimeState(chatId)
@@ -747,36 +775,46 @@ async function buildStatusText(chatId: string): Promise<string> {
   })
 }
 
-async function ensureSession(chatId: string): Promise<boolean> {
+async function ensureSession(chatId: string): Promise<SessionBinding | false> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'restored') return true
+  if (result.status === 'restored') return captureSessionBinding(chatId, bridge, sessionStore, result)
   if (result.status === 'unavailable') {
-    await sendText(chatId, SESSION_RECONNECT_NOTICE)
+    await sendText(chatId, sessionRestoreNotice(result))
     return false
   }
 
   const workDir = defaultWorkDir
-  if (workDir) return await createSessionForChat(chatId, workDir)
+  if (workDir) return await openSessionForChat(chatId, workDir, null)
 
   await showProjectPicker(chatId)
   return false
 }
 
-async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+async function createSessionForChat(chatId: string, workDir: string, expected?: SessionEntry | null): Promise<boolean> {
+  return Boolean(await openSessionForChat(chatId, workDir, expected))
+}
+
+async function openSessionForChat(
+  chatId: string,
+  workDir: string,
+  expected: SessionEntry | null | undefined,
+): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
   try {
+    const previous = checkSessionBinding(chatId, sessionStore, expected)
     bridge.resetSession(chatId)
     clearTransientChatState(chatId)
     const sessionId = await httpClient.createSession(workDir)
-    sessionStore.set(chatId, sessionId, workDir)
-    bridge.connectSession(chatId, sessionId)
-    bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
+    const target = connectCreatedSession(
+      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
+    )
     const opened = await bridge.waitForOpen(chatId)
     if (!opened) {
       await sendText(chatId, '连接服务器超时，请重试。')
       return false
     }
-    return true
+    target.assertReady()
+    return target
   } catch (err) {
     await sendText(chatId, `无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
     return false
@@ -795,19 +833,20 @@ async function showProjectPicker(chatId: string): Promise<void> {
 
 async function startNewSession(chatId: string, query?: string): Promise<void> {
   sessionSelectionController.clear(chatId)
+  const previous = sessionStore.get(chatId)
   const project = query
     ? await pendingProjectSelection.select(chatId, query, text => sendText(chatId, text))
     : null
   if (query && !project) return
 
+  sessionStore.delete(chatId, previous)
   bridge.resetSession(chatId)
-  sessionStore.delete(chatId)
   clearTransientChatState(chatId)
   pendingProjectSelection.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
-  if (await createSessionForChat(chatId, workDir)) {
+  if (await createSessionForChat(chatId, workDir, null)) {
     const message = project
       ? `已新建会话：${project.projectName}${project.branch ? ` (${project.branch})` : ''}`
       : '已新建会话，可以开始对话了。'
@@ -816,12 +855,22 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 }
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+  const signal = bridge.getSessionSignal(chatId)
+  if (signal?.aborted) return
   const snapshot = msg.type === 'permission_requests_snapshot'
-  const approval = snapshot || msg.type === 'permission_request' || msg.type === 'permission_resolved' ||
-    (msg.type === 'error' && msg.permissionType === 'tool')
-  const owner = approval ? bridge.getSessionId(chatId) : null
-  if (owner && owner !== sessionId(chatId)) return
+  const owner = bridge.getSessionId(chatId)
+  if (owner) {
+    const binding = sessionStore.get(chatId)
+    if (owner !== binding?.sessionId || !matchesSocketBinding(signal, binding)) return
+  }
   const runtime = getRuntimeState(chatId)
+  const interrupted = runtime.interrupted
+  // Only connection metadata and replayed approvals can precede the turn snapshot.
+  if (interrupted && ![
+    'connected', 'browser_activity', 'runtime_turn', 'permission_request', 'input_committed', 'session_title_updated',
+  ].includes(msg.type)) {
+    runtime.interrupted = undefined
+  }
   const settled: string[] = []
   if (syncImPermissionState(chatId, msg, runtime, pendingPermissions, {
     submittingPermissions,
@@ -848,8 +897,24 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
 
     case 'input_turn_start':
-      discardStoppedReply(chatId, runtime)
+    case 'input_turn_snapshot':
+    case 'user_message_replay': {
+      if (msg.type === 'input_turn_start') discardStoppedReply(chatId, runtime)
+      if (msg.type === 'user_message_replay' && runtime.turnIds?.includes(msg.messageUuid)) break
+      const ids: string[] = msg.type === 'user_message_replay'
+        ? (msg.messageUuid ? [msg.messageUuid] : []) : msg.messageUuids
+      const matches = (previous?: string[]) => previous !== undefined && previous.length === ids.length &&
+        ids.every((id, i) => id === previous[i])
+      if (!matches(runtime.turnIds)) runtime.turnIds = ids
+      // A reconnect never reopens the old delivery batch. Only the parser and
+      // unflushed deltas can continue after the server confirms the whole turn.
+      if (msg.type === 'input_turn_snapshot' && interrupted && matches(interrupted.turnIds) &&
+          !runtime.stopping && bridge.getSessionId(chatId) === interrupted.sessionId && interrupted.bound()) {
+        const buffer = getBlockBuffer(chatId, owner, interrupted.output)
+        if (interrupted.text) buffer.append(interrupted.text)
+      }
       break
+    }
 
     case 'status':
       runtime.state = msg.state
@@ -872,7 +937,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
     case 'content_delta':
       if (typeof msg.text === 'string' && msg.text) {
-        getBlockBuffer(chatId).append(msg.text)
+        getBlockBuffer(chatId, owner).append(msg.text)
       }
       break
     case 'tool_use_complete':
@@ -890,8 +955,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       if (submittingPermissions.get(chatId)?.has(requestId)) break
       // A snapshot establishes pending ownership, but says nothing about WeChat delivery.
       const notices = permissionNotices.get(chatId) ?? new Map<string, WechatBatch>()
-      const { target, current } = deliveryBinding(chatId)
-      const session = owner ?? target
+      const { target: session, current } = deliveryBinding(chatId, owner)
       const cached = notices.get(requestId)
       const previous = cached?.sessionId === session
         ? cached
@@ -914,6 +978,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
     }
     case 'message_complete': {
+      runtime.turnIds = undefined
       runtime.state = 'idle'
       runtime.verb = undefined
       typingController.stop(chatId)
@@ -937,6 +1002,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         break
       }
       speech.cancel(chatId)
+      runtime.turnIds = undefined
       runtime.stopping = false
       runtime.state = 'idle'
       runtime.verb = undefined
@@ -979,10 +1045,13 @@ async function routeUserMessage(
     return
   }
 
+  const hasAttachments = mediaCandidates.length > 0
+  const stop = !hasAttachments && (text === '/stop' || text === '停止')
+    ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const video = stop && videoJobs.get(chatId)
   let startVideo: (() => void) | undefined
   await enqueueWechat(chatId, async () => {
     if (!isAllowedUser('wechat', chatId)) return
-    const hasAttachments = mediaCandidates.length > 0
     if (!hasAttachments && await speech.command(chatId, text, background)) return
     if (!hasAttachments && await deliveryCommand(chatId, text, { background, inboxKey })) return
     if (!hasAttachments && (text === '/help' || text === '帮助')) {
@@ -1002,25 +1071,21 @@ async function routeUserMessage(
       await startNewSession(chatId, arg || undefined)
       return
     }
-    if (!hasAttachments && (text === '/stop' || text === '停止')) {
-      videoJobs.get(chatId)?.abort()
-      const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
-        return
-      }
-      const sent = bridge.sendStopGeneration(chatId)
+    if (stop) {
+      video?.abort()
+      const { sent, notice } = await stop(ensureExistingSession, 'wechat', chatId)
       if (sent) {
         getRuntimeState(chatId).stopping = true
         speech.cancel(chatId)
       }
-      await sendText(chatId, sent ? '已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
+      await sendText(chatId, notice)
       return
     }
     if (!hasAttachments && (text === '/clear' || text === '清空')) {
       const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
+      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
+      if (notice) {
+        await sendText(chatId, notice)
         return
       }
       clearTransientChatState(chatId)
@@ -1044,12 +1109,10 @@ async function routeUserMessage(
       return
     }
 
-    const ready = await ensureSession(chatId)
-    if (!ready) return
+    const target = await ensureSession(chatId)
+    if (!target) return
     if (mediaCandidates.some(candidate => candidate.mimeType?.startsWith('video/'))) {
       if (videoJobs.has(chatId)) return sendText(chatId, '已有视频正在处理，请稍后重发或先发送 /cancel。')
-      const target = sessionId(chatId)
-      if (!target) return
       const controller = new AbortController()
       videoJobs.set(chatId, controller)
       startVideo = () => {
@@ -1059,7 +1122,9 @@ async function routeUserMessage(
       }
       return
     }
-    await submitInput(chatId, text, await collectAttachments(chatId, mediaCandidates))
+    const attachments = await collectAttachments(chatId, mediaCandidates)
+    target.assertReady()
+    await submitInput(chatId, text, attachments)
   }, begin ?? (() => {}))
   startVideo?.()
 }
@@ -1080,17 +1145,19 @@ async function submitInput(chatId: string, text: string, attachments: Attachment
 
 async function processVideo(
   chatId: string,
-  target: string,
+  target: SessionBinding,
   text: string,
   candidates: ReturnType<typeof collectWechatMediaCandidates>,
   controller: AbortController,
 ) {
   const signal = AbortSignal.any([controller.signal, adapterMigrationLifecycle.signal])
-  const current = () => !signal.aborted && sessionId(chatId) === target && isAllowedUser('wechat', chatId)
+  const current = () => !signal.aborted && isAllowedUser('wechat', chatId)
   if (!current()) return
   try {
+    target.assertReady()
     const attachments = await collectAttachments(chatId, candidates, signal)
     if (!current()) return
+    target.assertReady()
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(90_000)])
     const result = await analyzeVideos(attachments, httpClient.httpBaseUrl, deadline)
     if (!current()) return
@@ -1099,11 +1166,15 @@ async function processVideo(
       : text
     await enqueue(chatId, async () => {
       if (!current()) return
+      target.assertReady()
       await submitInput(chatId, content, [...attachments, ...result.frames])
-    })
-    if (current() && result.warnings.length) await sendText(chatId, result.warnings.join('\n'))
-  } catch {
-    if (current()) await sendText(chatId, '视频处理未完成，请核对当前会话后再重试。')
+      if (current() && result.warnings.length) {
+        target.assertReady()
+        await sendText(chatId, result.warnings.join('\n'))
+      }
+    }, sendText)
+  } catch (err) {
+    if (current()) await sendText(chatId, err instanceof SessionStoreError ? err.message : '视频处理未完成，请核对当前会话后再重试。')
   }
 }
 

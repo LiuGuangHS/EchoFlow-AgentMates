@@ -29,6 +29,7 @@ import {
   useColors,
 } from '../ui/kit'
 import { LinkRow } from '../ui/files/FileRows'
+import { openWorkspaceFile } from '../ui/navigation'
 import { type } from '../ui/palette'
 import { FileChangeRow, SubtitleLine, TreeRow } from '../ui/results/parts'
 import {
@@ -130,8 +131,7 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
       pathname: '/diff',
       params: { id, host: hostId, source: 'workspace', path: filePath },
     })
-  const openFile = (filePath: string) =>
-    router.push({ pathname: '/file', params: { id, host: hostId, path: filePath } })
+  const openFile = (filePath: string) => openWorkspaceFile(hostId, id, filePath)
   const openChanges = () =>
     router.push({ pathname: '/changes', params: { id, host: hostId } })
 

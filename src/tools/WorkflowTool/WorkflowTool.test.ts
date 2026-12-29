@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
+import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
-import type { AppState } from '../../state/AppState.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { PermissionMode } from '../../types/permissions.js'
-import { resolveScriptForTesting, WorkflowTool } from './WorkflowTool.js'
+import { type Input, resolveScriptForTesting, WorkflowTool } from './WorkflowTool.js'
 
 function makeContext(options: {
   mode?: PermissionMode
@@ -24,17 +25,41 @@ function makeContext(options: {
         }
       : {}),
   }
-  return {
-    options: {
-      isNonInteractiveSession: options.isNonInteractiveSession ?? false,
-    },
-    getAppState: () =>
-      ({
-        toolPermissionContext: permissionContext,
-        ultracode: options.ultracode ?? false,
-      }) as unknown as AppState,
-  } as unknown as ToolUseContext
+  return createToolUseContext({
+    ...getDefaultAppState(),
+    toolPermissionContext: permissionContext,
+    ultracode: options.ultracode ?? false,
+  }, {
+    tools: [WorkflowTool],
+    isNonInteractiveSession: options.isNonInteractiveSession ?? false,
+  })
 }
+
+test('the tool use message identifies the selected source without showing the script body', () => {
+  const script = "export const meta = { name: 'inline-run', description: 'Inspect' }\nreturn 'private'"
+  expect(WorkflowTool.renderToolUseMessage({ scriptPath: 'edited.js', name: 'saved', script })).toBe('edited.js')
+  expect(WorkflowTool.renderToolUseMessage({ name: 'saved', script })).toBe('saved')
+  expect(WorkflowTool.renderToolUseMessage({ script })).toBe('inline-run')
+  expect(WorkflowTool.renderToolUseMessage({ script: 'export const meta =' })).toBeNull()
+  expect(WorkflowTool.renderToolUseMessage({})).toBeNull()
+})
+
+test('the workflow prompt distinguishes a verified prefix from an unresolved start', async () => {
+  const prompt = await WorkflowTool.prompt({
+    getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+    tools: [],
+    agents: [],
+  })
+  expect(prompt).toContain('resumeFromRunId')
+  expect(prompt).toContain('verified prefix')
+  expect(prompt).toContain('started')
+  expect(prompt).toContain('agentId')
+  expect(prompt).not.toContain('100% cache hit')
+  expect(prompt).not.toContain('and everything after it runs live')
+  expect(WorkflowTool.inputSchema.shape.resumeFromRunId.description).toContain('same session and owner')
+  expect(WorkflowTool.inputSchema.shape.resumeFromRunId.description).toContain('verified prefix')
+  expect(WorkflowTool.inputSchema.shape.scriptPath.description).not.toContain('Every Workflow invocation persists')
+})
 
 describe('WorkflowTool.checkPermissions', () => {
   test('asks before starting a run in default mode', async () => {
@@ -118,9 +143,7 @@ describe('resolveScript', () => {
     // Pointing the run at ~/.claude/workflows/<name>.js would make it write
     // back over the user's file, and a later resume would replay whatever that
     // file says rather than what actually ran.
-    expect(
-      (resolved as { scriptPath?: string }).scriptPath,
-    ).toBeUndefined()
+    expect(resolved).not.toHaveProperty('scriptPath')
   })
 
   test('an explicit scriptPath is preserved so a resume reads the edited file', async () => {
@@ -132,51 +155,43 @@ describe('resolveScript', () => {
 })
 
 describe('WorkflowTool.call', () => {
+  const invoke = async (input: Input) => {
+    const callTool = await loadToolCaller()
+    return callTool(WorkflowTool, input, makeContext({ mode: 'bypassPermissions' }))
+  }
+
   test('rejects a call with no script, scriptPath, or name', async () => {
-    await expect(
-      WorkflowTool.call(
-        {},
-        makeContext({ mode: 'bypassPermissions' }),
-        (() => {}) as never,
-        {} as never,
-      ),
-    ).rejects.toThrow('requires one of `script`, `scriptPath`, or `name`')
+    await expect(invoke({})).rejects.toThrow('requires one of `script`, `scriptPath`, or `name`')
   })
 
   test('surfaces the parse error for a script without a leading meta export', async () => {
-    await expect(
-      WorkflowTool.call(
-        { script: 'const x = 1\n' },
-        makeContext({ mode: 'bypassPermissions' }),
-        (() => {}) as never,
-        {} as never,
-      ),
-    ).rejects.toThrow('must be the FIRST statement')
+    await expect(invoke({ script: 'const x = 1\n' })).rejects.toThrow('must be the FIRST statement')
   })
 
   test('points at plain JavaScript when the body has TypeScript syntax', async () => {
-    await expect(
-      WorkflowTool.call(
-        {
-          script:
-            "export const meta = { name: 'x', description: 'y' }\nconst files: string[] = []\n",
-        },
-        makeContext({ mode: 'bypassPermissions' }),
-        (() => {}) as never,
-        {} as never,
-      ),
-    ).rejects.toThrow('plain JavaScript')
+    await expect(invoke({
+      script: "export const meta = { name: 'x', description: 'y' }\nconst files: string[] = []\n",
+    })).rejects.toThrow('plain JavaScript')
   })
 
+  test('valid module syntax that cannot compile inside the workflow fails before registration', async () => {
+    const callTool = await loadToolCaller()
+    const context = makeContext({ mode: 'bypassPermissions' })
+    const script = "export const meta = { name: 'x', description: 'y' }\nexport const extra = 1"
+    await expect(callTool(WorkflowTool, { script }, context)).rejects.toThrow('SyntaxError:')
+    expect(context.getAppState().tasks).toEqual({})
+  })
+
+  test('a cancelled call does not register a background task', async () => {
+    const callTool = await loadToolCaller()
+    const context = makeContext({ mode: 'bypassPermissions' })
+    const script = "export const meta = { name: 'x', description: 'y' }\nreturn 'finished'"
+    context.abortController.abort(new Error('Cancelled by caller'))
+    await expect(callTool(WorkflowTool, { script }, context)).rejects.toThrow('Cancelled by caller')
+    expect(context.getAppState().tasks).toEqual({})
+  })
 
   test('reports a missing named workflow with the available list', async () => {
-    await expect(
-      WorkflowTool.call(
-        { name: 'no-such-workflow' },
-        makeContext({ mode: 'bypassPermissions' }),
-        (() => {}) as never,
-        {} as never,
-      ),
-    ).rejects.toThrow("Unknown workflow 'no-such-workflow'")
+    await expect(invoke({ name: 'no-such-workflow' })).rejects.toThrow("Unknown workflow 'no-such-workflow'")
   })
 })

@@ -2,6 +2,7 @@ import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messag
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 'src/services/analytics/index.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import { setHasUnknownModelCost } from '../bootstrap/state.js'
+import { cacheCreationTokens } from '../services/api/emptyUsage.js'
 import { isFastModeEnabled } from './fastMode.js'
 import {
   CLAUDE_3_5_HAIKU_CONFIG,
@@ -27,10 +28,10 @@ import {
 } from './model/configs.js'
 import {
   firstPartyNameToCanonical,
-  getCanonicalName,
   getDefaultMainLoopModelSetting,
   type ModelShortName,
 } from './model/model.js'
+import { resolveOverriddenModel } from './model/modelStrings.js'
 
 // @see https://platform.claude.com/docs/en/about-claude/pricing
 export type ModelCosts = {
@@ -239,6 +240,47 @@ export const MODEL_COSTS: Record<ModelShortName, ModelCosts> = {
     COST_TIER_5_25,
   [firstPartyNameToCanonical(CLAUDE_OPUS_4_8_CONFIG.firstParty)]:
     COST_TIER_5_25,
+  // Historical transcripts also include models outside the selectable catalog.
+  'claude-opus-4-6': COST_TIER_5_25,
+  'claude-mythos-5': COST_TIER_10_50,
+  'claude-3-haiku': COST_HAIKU_35,
+  'claude-3-opus': COST_TIER_15_75,
+}
+
+const FAST_MODEL_COSTS: Record<string, ModelCosts> = {
+  'claude-opus-5-5': COST_OPUS_55_FAST,
+  'claude-opus-5': COST_TIER_10_50,
+  'claude-opus-4-8': COST_TIER_10_50,
+  'claude-opus-4-7': COST_TIER_30_150,
+  'claude-fable-5-2': COST_FABLE_52_FAST,
+}
+
+/**
+ * Strip the decorations third-party gateways and dated snapshots add to an otherwise standard
+ * model id: `claude-opus-4-8-20260101`, `claude-opus-4-8-r`, `anthropic/claude-sonnet-5`.
+ */
+export function normalizePricingModelId(model: string): string {
+  const trimmed = model.trim().toLowerCase().replace(/\[1m\]$/, '')
+  if (!trimmed) return ''
+  return trimmed.slice(trimmed.lastIndexOf('/') + 1)
+    .replace(/^(?:(?:global|us|eu|apac|jp|au)\.)?anthropic\./, '')
+    .replace(/^(claude-[a-z]+-\d+)\.(\d+)\b/, '$1-$2')
+    .replace(/-(r|thinking|latest)$/, '')
+    .replace(/(?:-v\d+(?::\d+)?|[-@]\d{8}){1,2}$/, '')
+}
+
+export function knownModelCosts(shortName: string, speed?: string): ModelCosts | undefined {
+  if (speed === 'fast' && Object.hasOwn(FAST_MODEL_COSTS, shortName)) {
+    return FAST_MODEL_COSTS[shortName]
+  }
+  return Object.hasOwn(MODEL_COSTS, shortName) ? MODEL_COSTS[shortName] : undefined
+}
+
+// Only the live CLI resolves explicit local aliases. Keep unrecognized
+// provider IDs distinct even if they contain a familiar model name.
+export function getPricingModelName(model: string): string {
+  const id = normalizePricingModelId(resolveOverriddenModel(model))
+  return knownModelCosts(id) ? id : model
 }
 
 /**
@@ -250,7 +292,7 @@ function tokensToUSDCost(modelCosts: ModelCosts, usage: Usage): number {
     (usage.output_tokens / 1_000_000) * modelCosts.outputTokens +
     ((usage.cache_read_input_tokens ?? 0) / 1_000_000) *
       modelCosts.promptCacheReadTokens +
-    ((usage.cache_creation_input_tokens ?? 0) / 1_000_000) *
+    (cacheCreationTokens(usage) / 1_000_000) *
       modelCosts.promptCacheWriteTokens +
     (usage.server_tool_use?.web_search_requests ?? 0) *
       modelCosts.webSearchRequests
@@ -258,28 +300,12 @@ function tokensToUSDCost(modelCosts: ModelCosts, usage: Usage): number {
 }
 
 export function getModelCosts(model: string, usage: Usage): ModelCosts {
-  const shortName = getCanonicalName(model)
-
-  // Check if this is an Opus 4.7 model with fast mode active.
-  if (
-    shortName === firstPartyNameToCanonical(CLAUDE_OPUS_4_6_CONFIG.firstParty)
-  ) {
-    const isFastMode = usage.speed === 'fast'
-    return getOpus46CostTier(isFastMode)
-  }
-
-  if (
-    shortName === firstPartyNameToCanonical(CLAUDE_FABLE_5_2_CONFIG.firstParty) &&
-    usage.speed === 'fast'
-  ) {
-    return COST_FABLE_52_FAST
-  }
-
-  const costs = MODEL_COSTS[shortName]
+  const shortName = getPricingModelName(model)
+  const costs = knownModelCosts(shortName, usage.speed ?? undefined)
   if (!costs) {
     trackUnknownModelCost(model, shortName)
     return (
-      MODEL_COSTS[getCanonicalName(getDefaultMainLoopModelSetting())] ??
+      knownModelCosts(getPricingModelName(getDefaultMainLoopModelSetting())) ??
       DEFAULT_UNKNOWN_MODEL_COST
     )
   }
@@ -287,7 +313,7 @@ export function getModelCosts(model: string, usage: Usage): ModelCosts {
     costs,
     usage.input_tokens +
       (usage.cache_read_input_tokens ?? 0) +
-      (usage.cache_creation_input_tokens ?? 0),
+      cacheCreationTokens(usage),
   )
 }
 
@@ -352,8 +378,7 @@ export function formatModelPricing(costs: ModelCosts): string {
  * Returns undefined if model is not found
  */
 export function getModelPricingString(model: string): string | undefined {
-  const shortName = getCanonicalName(model)
-  const costs = MODEL_COSTS[shortName]
+  const costs = knownModelCosts(getPricingModelName(model))
   if (!costs) return undefined
   return formatModelPricing(costs)
 }

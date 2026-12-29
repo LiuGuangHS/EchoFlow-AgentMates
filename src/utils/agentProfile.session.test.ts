@@ -1,26 +1,35 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, type Mock, spyOn, test } from 'bun:test'
 import * as fsPromises from 'fs/promises'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { loadConversationForResume } from './conversationRecovery.js'
 import { switchSession } from '../bootstrap/state.js'
-import type { SessionId } from '../types/ids.js'
+import { asSessionId } from '../types/ids.js'
 import * as processUtils from './process.js'
-import { assertSessionAgentProfile, getAgentProfile, initializeSessionAgentProfile, readSessionAgentProfile, resetSessionAgentProfileCacheForTesting, setAgentProfile } from './agentProfile.js'
+import {
+  type AgentProfile,
+  assertSessionAgentProfile,
+  getAgentProfile,
+  initializeSessionAgentProfile,
+  readSessionAgentProfile,
+  resetSessionAgentProfileCacheForTesting,
+  setAgentProfile,
+} from './agentProfile.js'
+import { createUserMessage } from './messages.js'
 import { flushSessionStorage, getTranscriptPathForSession, reAppendSessionMetadata, recordTranscript, resetProjectForTesting } from './sessionStorage.js'
 import { LITE_READ_BUF_SIZE } from './sessionStoragePortable.js'
 
 let dir: string
 const saved = { HOME: process.env.HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, TEST_ENABLE_SESSION_PERSISTENCE: process.env.TEST_ENABLE_SESSION_PERSISTENCE }
-const id = '66666666-6666-4666-8666-666666666666'
+const id = asSessionId('66666666-6666-4666-8666-666666666666')
 let path: string
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'profile-session-'))
   process.env.HOME = dir
   process.env.CLAUDE_CONFIG_DIR = join(dir, 'config')
   process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
-  switchSession(id as SessionId, join(dir, 'config', 'projects', 'fixture'))
+  switchSession(id, join(dir, 'config', 'projects', 'fixture'))
   resetProjectForTesting()
   setAgentProfile('standard')
   path = getTranscriptPathForSession(id)
@@ -83,7 +92,7 @@ test('invalid and conflicting stored profiles fail closed', async () => {
 
 test('real transcript writer persists the selected profile and preserves user history', async () => {
   setAgentProfile('lean')
-  await recordTranscript([{ type: 'user', uuid: crypto.randomUUID(), timestamp: new Date().toISOString(), message: { role: 'user', content: 'saved prompt' } } as never])
+  await recordTranscript([createUserMessage({ content: 'saved prompt' })])
   await flushSessionStorage()
   expect(await readSessionAgentProfile(path)).toBe('lean')
   expect(await readFile(path, 'utf8')).toContain('saved prompt')
@@ -130,28 +139,28 @@ describe('bounded profile resolution on resume', () => {
   /** Count opens of, and bytes read from, `file` while `run` executes. */
   async function transcriptReads(file: string, run: () => Promise<unknown>) {
     const realOpen = fsPromises.open
-    const reads = { opens: 0, bytes: 0 }
-    const spy = spyOn(fsPromises, 'open').mockImplementation((async (...args: Parameters<typeof realOpen>) => {
+    const reads: Mock<fsPromises.FileHandle['read']>[] = []
+    const spy = spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
       const handle = await realOpen(...args)
       if (resolve(String(args[0])) === resolve(file)) {
-        reads.opens++
-        const read = handle.read.bind(handle) as (...readArgs: unknown[]) => Promise<{ bytesRead: number }>
-        Object.assign(handle, {
-          read: async (...readArgs: unknown[]) => {
-            const result = await read(...readArgs)
-            reads.bytes += result.bytesRead
-            return result
-          },
-        })
+        reads.push(spyOn(handle, 'read'))
       }
       return handle
-    }) as typeof realOpen)
+    })
     try {
       await run()
+      let bytes = 0
+      for (const read of reads) {
+        for (const result of read.mock.results) {
+          if (result.type !== 'return') throw new Error('Transcript read did not complete')
+          bytes += (await result.value).bytesRead
+        }
+      }
+      return { opens: reads.length, bytes }
     } finally {
       spy.mockRestore()
+      for (const read of reads) read.mockRestore()
     }
-    return reads
   }
 
   test('cost does not grow with transcript size: one open, two fixed windows, history between them unread', async () => {
@@ -164,7 +173,7 @@ describe('bounded profile resolution on resume', () => {
       for (const [name, head, tail, expected] of cases) {
         // A whole-file scan would reject this mid-history record; a bounded read never reaches it.
         await writeSparse(path, size, [...headAndTail(head, tail, size), [size / 2, `\n${meta('not-a-profile')}`]])
-        let profile: string | undefined
+        let profile: AgentProfile | undefined
         const reads = await transcriptReads(path, async () => { profile = await readSessionAgentProfile(path) })
         expect({ name, size, profile, ...reads }).toEqual({ name, size, profile: expected, opens: 1, bytes: 2 * W + 1 })
       }
@@ -223,7 +232,7 @@ describe('bounded profile resolution on resume', () => {
 
   test('CLI-created lean stays lean across a large history and the real compaction re-append', async () => {
     setAgentProfile('lean')
-    await recordTranscript([{ type: 'user', uuid: crypto.randomUUID(), timestamp: new Date().toISOString(), message: { role: 'user', content: 'first' } } as never])
+    await recordTranscript([createUserMessage({ content: 'first' })])
     await flushSessionStorage()
     // A long history without any EOF marker (e.g. the process was killed before exit).
     const late = `\n${message('late')}`
@@ -271,7 +280,7 @@ describe('bounded profile resolution on resume', () => {
     const lean = meta('lean')
     const L = Buffer.byteLength(lean)
     const size = 1 * MB
-    const cases: Array<[name: string, size: number, segments: Array<[number, string]>, expected: string]> = [
+    const cases: Array<[name: string, size: number, segments: Array<[number, string]>, expected: AgentProfile]> = [
       ['record ends on the last head byte', size, [[W - L - 1, `\n${lean}`]], 'lean'],
       ['record crosses the head window end', size, [[W - L, `\n${lean}`]], 'standard'],
       ['record starts on the first tail byte', size, [[size - W - 1, `\n${lean}`]], 'lean'],

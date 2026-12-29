@@ -1,23 +1,20 @@
-import { forwardRef, useState, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
-import { Brain, ChevronDown, FolderOpen, RotateCw } from 'lucide-react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
+import { FolderOpen, RotateCw } from 'lucide-react'
 import {
   useSettingsStore,
-  PHONE_OUTPUT_STYLE_OPTIONS,
   UI_ZOOM_DEFAULT,
   UI_ZOOM_MIN,
   UI_ZOOM_MAX,
   UI_ZOOM_STEP,
   DEFAULT_CLEANUP_PERIOD_DAYS,
   MAX_CLEANUP_PERIOD_DAYS,
-  NETWORK_TIMEOUT_MAX_SECONDS,
 } from '../../stores/settingsStore'
 import { settingsApi } from '../../api/settings'
-import { useTranslation, type TranslationKey } from '../../i18n'
+import { useTranslation } from '../../i18n'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
-import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
+import { AgentAutomationSettings, type PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { Input } from '@/components/ui/Input'
-import { Button, type ButtonProps } from '@/components/ui/Button'
-import { Badge } from '@/components/ui/Badge'
+import { Button } from '@/components/ui/Button'
 import { cx } from '@/lib/cx'
 import {
   SettingsBlock,
@@ -30,13 +27,12 @@ import {
 import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
-import { PermissionModeSelector } from '../../components/controls/PermissionModeSelector'
-import { ReasoningEffortPopover } from '../../components/controls/ReasoningEffortPopover'
+import { AgentPreferences, PickerButton, RuntimeBehaviorSettings, useSettingsConnection } from './RuntimeBehaviorSettings'
 import { isAutoCompactPercent, isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../../types/settings'
 import { useTheme } from '@/features/theme/useTheme'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { ThemeSettings } from './ThemeSettings'
-import type { ThemeMode, NetworkProxyMode, WebSearchMode, ChatSendBehavior, OutputStyleSource, ReasoningEffortLevel } from '../../types/settings'
+import type { ThemeMode, NetworkProxyMode, WebSearchMode, ChatSendBehavior } from '../../types/settings'
 import type { Locale } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -45,10 +41,11 @@ import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
-import { isValidHttpProxyUrl, webSearchModeItems } from '../settings/shared'
+import { NetworkTimeoutField } from './NetworkTimeoutField'
+import { useNetworkDraft } from './useNetworkDraft'
+import { webSearchModeItems } from '../settings/shared'
 import { isTouchH5Document } from '../../lib/touchH5'
-import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
-import { AUTO_QUESTION_TIMEOUT_OPTIONS } from '../../../../src/shared/autoQuestionSettings'
+import { RemoteBrowserSettings } from '../BrowserUseSettings'
 import { ChatAppearanceSettings } from './ChatAppearanceSettings'
 import { TabBehaviorSettings } from './TabBehaviorSettings'
 import { LeanModeSettings } from './LeanModeSettings'
@@ -56,83 +53,31 @@ import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
 
-/**
- * The General settings panel — the largest of the seven, and the one most often
- * edited.
- *
- * Moved verbatim out of `Settings.tsx`. It carries the four output-style label
- * helpers and the network-timeout bounds because nothing else in that file used
- * them; the proxy-URL validator stayed behind in `./shared`, which is what more
- * than one panel reaches for.
- *
- * Laid out on the settings skeleton (`SettingsSection` → `SettingsGroup` →
- * rows): the toggles that used to stand alone are grouped by topic — theme,
- * language, chat appearance, zoom, Agent preferences, notifications, network,
- * WebSearch, trace, retention, storage — in that order.
- */
+// An OS prompt can outlive this panel and the connection that started it.
+let pendingNotificationPrompt: Promise<DesktopNotificationPermission> | undefined
 
-const NETWORK_TIMEOUT_MIN_SECONDS = 30
-const NETWORK_TIMEOUT_STEP_SECONDS = 30
-const BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS = {
-  default: {
-    label: 'settings.general.outputStyleBuiltin.default.label',
-    description: 'settings.general.outputStyleBuiltin.default.description',
-  },
-  Explanatory: {
-    label: 'settings.general.outputStyleBuiltin.explanatory.label',
-    description: 'settings.general.outputStyleBuiltin.explanatory.description',
-  },
-  Learning: {
-    label: 'settings.general.outputStyleBuiltin.learning.label',
-    description: 'settings.general.outputStyleBuiltin.learning.description',
-  },
-} satisfies Record<string, { label: TranslationKey; description: TranslationKey }>
-
-export function GeneralSettings() {
+export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAutomation }) {
   const workspace = getPhoneWorkspace()
   const {
-    currentModel,
-    effortLevel,
-    setEffort,
-    thinkingEnabled,
-    setThinkingEnabled,
-    workflowKeywordTriggerEnabled,
-    setWorkflowKeywordTriggerEnabled,
     nextPromptSuggestionsEnabled,
     setNextPromptSuggestionsEnabled,
-    agentTeamsEnabled,
-    setAgentTeamsEnabled,
     autoCompactPercent,
     setAutoCompactPercent,
     outputLimitRetry,
     setOutputLimitRetry,
     maxConcurrentSubagents,
     setMaxConcurrentSubagents,
-    permissionMode,
-    setPermissionMode,
-    autoDreamEnabled,
-    setAutoDreamEnabled,
-    autoQuestion,
-    setAutoQuestion,
     locale,
     setLocale,
     chatSendBehavior,
     setChatSendBehavior,
-    outputStyle,
-    outputStyles: desktopOutputStyles,
-    outputStyleScope,
-    outputStylesLoading,
-    outputStyleError,
-    fetchOutputStyles,
-    setOutputStyle,
     skipWebFetchPreflight,
     setSkipWebFetchPreflight,
     desktopNotificationsEnabled,
+    desktopNotificationsSaveStatus,
     setDesktopNotificationsEnabled,
     webSearch,
     setWebSearch,
-    network,
-    setNetwork,
     cleanupPeriodDays,
     setCleanupPeriodDays,
     traceCapture,
@@ -146,26 +91,19 @@ export function GeneralSettings() {
     setUiZoom,
     proxyManagedSettingsWarning,
   } = useSettingsStore()
+  const { connection, owner } = useSettingsConnection()
   const { theme, custom, pending: themePending, setTheme, setFollowSystemTheme } = useTheme()
   const followSystemTheme = useUIStore((s) => s.followSystemTheme)
   const lightTheme = useUIStore((s) => s.lightTheme)
   const darkTheme = useUIStore((s) => s.darkTheme)
-  const activeSessionId = useSessionStore((s) => s.activeSessionId)
-  const sessions = useSessionStore((s) => s.sessions)
   const t = useTranslation()
   const [webSearchDraft, setWebSearchDraft] = useState(webSearch)
-  const [networkDraft, setNetworkDraft] = useState(network)
-  const [networkTimeoutInput, setNetworkTimeoutInput] = useState(String(Math.round(network.aiRequestTimeoutMs / 1000)))
-  const [networkSaveError, setNetworkSaveError] = useState<string | null>(null)
-  const [isSavingNetwork, setIsSavingNetwork] = useState(false)
+  const network = useNetworkDraft()
   const [notificationPermission, setNotificationPermission] = useState<DesktopNotificationPermission>('default')
   const [notificationActionRunning, setNotificationActionRunning] = useState(false)
-  const [autoDreamConfirmOpen, setAutoDreamConfirmOpen] = useState(false)
+  const notificationIntent = useRef(0)
   const [promptSuggestionsConfirmOpen, setPromptSuggestionsConfirmOpen] = useState(false)
   const [promptSuggestionsSaving, setPromptSuggestionsSaving] = useState(false)
-  const [autoDreamActionRunning, setAutoDreamActionRunning] = useState(false)
-  const [agentTeamsSaving, setAgentTeamsSaving] = useState(false)
-  const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
   const [compactDraft, setCompactDraft] = useState<string | null>(null)
   const [pendingOutputRetry, setPendingOutputRetry] = useState<typeof outputLimitRetry | null>(null)
   const [outputRetryFailed, setOutputRetryFailed] = useState(false)
@@ -207,14 +145,6 @@ export function GeneralSettings() {
   const activeConfigDir = appMode.activeConfigDir ?? (appMode.mode === 'portable' ? appMode.portableDir : null)
   const configDirSource = appMode.configDirSource ?? (appMode.mode === 'portable' ? 'portable' : 'system')
   const isEnvironmentConfigDir = configDirSource === 'environment'
-  const activeSession = useMemo(
-    () => sessions.find((session) => session.id === activeSessionId),
-    [activeSessionId, sessions],
-  )
-  const outputStyleWorkDir =
-    activeSession?.workDirExists === false
-      ? null
-      : activeSession?.workDir ?? activeSession?.projectRoot ?? null
 
   useEffect(() => {
     setWebSearchDraft(webSearch)
@@ -223,16 +153,6 @@ export function GeneralSettings() {
   useEffect(() => {
     if (!workspace) void ensureOpenTargets()
   }, [ensureOpenTargets, workspace])
-
-  useEffect(() => {
-    if (!workspace) void fetchOutputStyles(outputStyleWorkDir)
-  }, [fetchOutputStyles, outputStyleWorkDir, workspace])
-
-  useEffect(() => {
-    setNetworkDraft(network)
-    setNetworkTimeoutInput(String(Math.round(network.aiRequestTimeoutMs / 1000)))
-    setNetworkSaveError(null)
-  }, [network])
 
   useEffect(() => {
     setRetentionInput(String(cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS))
@@ -299,16 +219,24 @@ export function GeneralSettings() {
     }
   }, [isUiZoomDragging, uiZoom])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (workspace) return
-    let cancelled = false
-    getDesktopNotificationPermission().then((permission) => {
-      if (!cancelled) setNotificationPermission(permission)
-    })
-    return () => {
-      cancelled = true
+    const intent = notificationIntent.current
+    const prompt = pendingNotificationPrompt
+    setNotificationActionRunning(false)
+    const refreshPermission = async () => {
+      // On remount, read the OS state after the previous prompt. Its result
+      // belongs to the old panel and cannot authorize any new side effect.
+      if (prompt) await prompt
+      if (owner.aborted || intent !== notificationIntent.current) return
+      const permission = await getDesktopNotificationPermission()
+      if (!owner.aborted && intent === notificationIntent.current) setNotificationPermission(permission)
     }
-  }, [workspace])
+    void refreshPermission().catch(() => {})
+    return () => {
+      notificationIntent.current++
+    }
+  }, [owner, workspace])
 
   useEffect(() => {
     if (workspace || !isDesktopRuntime()) return
@@ -350,27 +278,6 @@ export function GeneralSettings() {
   const selectedResponseLanguageLabel =
     RESPONSE_LANGUAGES.find(({ value }) => value === responseLanguage)?.label ??
       (workspace ? responseLanguage : RESPONSE_LANGUAGES[0]!.label)
-  const outputStyles = workspace ? PHONE_OUTPUT_STYLE_OPTIONS : desktopOutputStyles
-  const outputStyleItems = outputStyles.map((style) => ({
-    value: style.value,
-    label: getOutputStyleLabel(style, t),
-    description: `${getOutputStyleDescription(style, t)} · ${getOutputStyleSourceLabel(style.source, t)}`,
-  }))
-  const selectedOutputStyle =
-    outputStyles.find((style) => style.value === outputStyle) ?? (workspace ? undefined : outputStyles[0])
-  const selectedOutputStyleLabel = selectedOutputStyle
-    ? getOutputStyleLabel(selectedOutputStyle, t)
-    : outputStyle
-  const selectedOutputStyleDescription = selectedOutputStyle
-    ? getOutputStyleDescription(selectedOutputStyle, t)
-    : ''
-  const outputStyleScopeLabel = !workspace && outputStyleScope === 'localSettings'
-    ? t('settings.general.outputStyleScopeLocal')
-    : t('settings.general.outputStyleScopeUser')
-  const outputStyleScopeHint = outputStyleScope === 'localSettings'
-    ? t('settings.general.outputStyleScopeLocalHint')
-    : t('settings.general.outputStyleScopeUserHint')
-
   const THEMES: Array<{ value: ThemeMode; label: string }> = [
     { value: 'white', label: t('settings.general.appearance.white') },
     { value: 'paper', label: t('settings.general.appearance.paper') },
@@ -415,29 +322,6 @@ export function GeneralSettings() {
     },
   ]
 
-  const effortLabels: Record<ReasoningEffortLevel, string> = {
-    low: t('settings.general.effort.low'),
-    medium: t('settings.general.effort.medium'),
-    high: t('settings.general.effort.high'),
-    xhigh: t('settings.general.effort.xhigh'),
-    max: t('settings.general.effort.max'),
-  }
-  const supportedReasoningEfforts = currentModel?.supportedReasoningEfforts
-  const effortOptions = !currentModel
-    ? []
-    : supportedReasoningEfforts === undefined
-      // Match the new-session selector's compatibility fallback for models
-      // that predate explicit capability metadata. xhigh is opt-in; the other
-      // Claude Code levels remain available until the provider declares it.
-      ? MODEL_REASONING_EFFORTS.filter((level) => level !== 'xhigh')
-      : MODEL_REASONING_EFFORTS.filter((level) => supportedReasoningEfforts.includes(level))
-  const modelDefaultEffort = currentModel?.defaultReasoningEffort
-  const selectedEffort = effortOptions.includes(effortLevel)
-    ? effortLevel
-    : modelDefaultEffort && effortOptions.includes(modelDefaultEffort)
-      ? modelDefaultEffort
-      : effortOptions[0]
-
   const notificationStatusLabel: Record<DesktopNotificationPermission, string> = {
     granted: t('settings.general.notificationsStatusGranted'),
     denied: t('settings.general.notificationsStatusDenied'),
@@ -445,31 +329,63 @@ export function GeneralSettings() {
     unsupported: t('settings.general.notificationsStatusUnsupported'),
   }
 
-  const handleDesktopNotificationsToggle = async (enabled: boolean) => {
-    await setDesktopNotificationsEnabled(enabled)
-    if (!enabled) return
-
+  const handleNotificationAction = async (enabled?: boolean) => {
+    if (owner.aborted) return
+    const manual = enabled === undefined
+    const promptAtStart = pendingNotificationPrompt
+    const intent = ++notificationIntent.current
+    const isCurrent = () => !owner.aborted && intent === notificationIntent.current
+    const canRequest = () => {
+      const { desktopNotificationsEnabled, desktopNotificationsSaveStatus } = useSettingsStore.getState()
+      return isCurrent() && desktopNotificationsEnabled && desktopNotificationsSaveStatus !== 'saving'
+        && (manual || desktopNotificationsSaveStatus !== 'failed')
+    }
     setNotificationActionRunning(true)
     try {
-      const permission = await requestDesktopNotificationPermission()
+      if (!manual) {
+        await setDesktopNotificationsEnabled(enabled)
+        if (!enabled) return
+      }
+      if (!canRequest()) return
+      const existing = promptAtStart ?? pendingNotificationPrompt
+      if (!existing && manual && notificationPermission === 'denied') {
+        await openDesktopNotificationSettings()
+        return
+      }
+
+      // A prompt can finish while the switch is saving. Never replay it or
+      // send a second test notification on behalf of a newer intent.
+      if (existing) await existing
+      if (!canRequest()) return
+      let permission = await getDesktopNotificationPermission()
+      if (!canRequest()) return
+      if (existing || pendingNotificationPrompt) {
+        setNotificationPermission(permission)
+        return
+      }
+      if (permission === 'default') {
+        pendingNotificationPrompt = requestDesktopNotificationPermission()
+        try {
+          permission = await pendingNotificationPrompt
+        } finally {
+          pendingNotificationPrompt = undefined
+        }
+      }
+      if (!canRequest()) return
       setNotificationPermission(permission)
-      if (permission === 'granted' && getDesktopNotificationPlatform() !== 'win32') {
-        void notifyDesktop({
+      if (permission === 'granted' && (manual || getDesktopNotificationPlatform() !== 'win32')) {
+        await notifyDesktop({
           title: t('settings.general.notificationsTestTitle'),
           body: t('settings.general.notificationsTestBody'),
-        })
+        }).catch(() => false)
       }
+      if (manual && permission === 'denied') await openDesktopNotificationSettings()
+    } catch {
+      // The host may already have received the request. Never retry it implicitly.
+      if (isCurrent()) setNotificationPermission('unsupported')
     } finally {
-      setNotificationActionRunning(false)
+      if (isCurrent()) setNotificationActionRunning(false)
     }
-  }
-
-  const handleAutoDreamToggle = (enabled: boolean) => {
-    if (enabled) {
-      setAutoDreamConfirmOpen(true)
-      return
-    }
-    void setAutoDreamEnabled(false)
   }
 
   const handlePromptSuggestionsToggle = (enabled: boolean) => {
@@ -495,68 +411,6 @@ export function GeneralSettings() {
     }
   }
 
-  const confirmAutoDreamEnable = async () => {
-    setAutoDreamActionRunning(true)
-    try {
-      await setAutoDreamEnabled(true)
-      setAutoDreamConfirmOpen(false)
-    } finally {
-      setAutoDreamActionRunning(false)
-    }
-  }
-
-  const handleNotificationPermissionAction = async () => {
-    setNotificationActionRunning(true)
-    try {
-      if (notificationPermission === 'denied') {
-        await openDesktopNotificationSettings()
-      } else {
-        const permission = await requestDesktopNotificationPermission()
-        setNotificationPermission(permission)
-        if (permission === 'granted') {
-          void notifyDesktop({
-            title: t('settings.general.notificationsTestTitle'),
-            body: t('settings.general.notificationsTestBody'),
-          })
-        }
-        if (permission === 'denied') {
-          await openDesktopNotificationSettings()
-        }
-      }
-    } finally {
-      setNotificationActionRunning(false)
-    }
-  }
-
-  const networkProxyUrl = networkDraft.proxy.url.trim()
-  const networkProxyError =
-    networkDraft.proxy.mode === 'manual' && !networkProxyUrl
-      ? t('settings.general.networkProxyUrlRequired')
-      : networkDraft.proxy.mode === 'manual' && !isValidHttpProxyUrl(networkProxyUrl, true)
-        ? t('settings.general.networkProxyUrlInvalid')
-        : null
-  const timeoutSeconds = Math.round(networkDraft.aiRequestTimeoutMs / 1000)
-  const parsedNetworkTimeoutSeconds = (() => {
-    const trimmed = networkTimeoutInput.trim()
-    if (!/^\d+$/.test(trimmed)) return null
-    const seconds = Number(trimmed)
-    if (!Number.isFinite(seconds) || seconds < NETWORK_TIMEOUT_MIN_SECONDS || seconds > NETWORK_TIMEOUT_MAX_SECONDS) return null
-    return seconds
-  })()
-  const networkTimeoutError =
-    networkTimeoutInput.trim().length === 0
-      ? t('settings.general.networkTimeoutRequired')
-      : parsedNetworkTimeoutSeconds === null
-        ? t('settings.general.networkTimeoutRange', {
-            min: String(NETWORK_TIMEOUT_MIN_SECONDS),
-            max: String(NETWORK_TIMEOUT_MAX_SECONDS),
-          })
-        : null
-  const networkDirty =
-    networkDraft.aiRequestTimeoutMs !== network.aiRequestTimeoutMs ||
-    networkDraft.proxy.mode !== network.proxy.mode ||
-    networkDraft.proxy.url.trim() !== network.proxy.url.trim()
-
   const effectiveRetentionDays = cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
   const parsedRetentionDays = (() => {
     const trimmed = retentionInput.trim()
@@ -573,50 +427,6 @@ export function GeneralSettings() {
         : null
   const retentionDirty =
     parsedRetentionDays !== null && parsedRetentionDays !== effectiveRetentionDays
-
-  const setNetworkTimeoutSeconds = (seconds: number) => {
-    const nextSeconds = Math.min(Math.max(Math.round(seconds), NETWORK_TIMEOUT_MIN_SECONDS), NETWORK_TIMEOUT_MAX_SECONDS)
-    setNetworkTimeoutInput(String(nextSeconds))
-    setNetworkDraft((current) => ({
-      ...current,
-      aiRequestTimeoutMs: nextSeconds * 1000,
-    }))
-    setNetworkSaveError(null)
-  }
-
-  const saveNetworkSettings = async () => {
-    if (networkProxyError) {
-      setNetworkSaveError(networkProxyError)
-      return
-    }
-    if (networkTimeoutError || parsedNetworkTimeoutSeconds === null) {
-      setNetworkSaveError(networkTimeoutError ?? t('settings.general.networkTimeoutRange', {
-        min: String(NETWORK_TIMEOUT_MIN_SECONDS),
-        max: String(NETWORK_TIMEOUT_MAX_SECONDS),
-      }))
-      return
-    }
-
-    setIsSavingNetwork(true)
-    setNetworkSaveError(null)
-    try {
-      await setNetwork({
-        aiRequestTimeoutMs: parsedNetworkTimeoutSeconds * 1000,
-        proxy: {
-          mode: networkDraft.proxy.mode,
-          url: networkDraft.proxy.mode === 'manual' ? networkProxyUrl : '',
-        },
-      })
-      addToast({
-        type: 'success',
-        message: t('settings.general.networkSaved'),
-      })
-    } catch (error) {
-      setNetworkSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setIsSavingNetwork(false)
-    }
-  }
 
   /**
    * Changing the retention period deletes transcripts immediately, so the save
@@ -691,30 +501,6 @@ export function GeneralSettings() {
       setRetentionSaveError(error instanceof Error ? error.message : String(error))
     } finally {
       setRetentionActionRunning(false)
-    }
-  }
-
-  const handleAgentTeamsChange = async (enabled: boolean) => {
-    if (agentTeamsSaving) return
-    setAgentTeamsSaving(true)
-    try {
-      await setAgentTeamsEnabled(enabled)
-    } catch {
-      addToast({ type: 'error', message: t('settings.general.agentTeamsSaveFailed') })
-    } finally {
-      setAgentTeamsSaving(false)
-    }
-  }
-
-  const handleOutputStyleChange = async (value: string) => {
-    try {
-      await setOutputStyle(value, outputStyleWorkDir)
-      addToast({
-        type: 'success',
-        message: t('settings.general.outputStyleSaved'),
-      })
-    } catch {
-      // The store exposes outputStyleError below; keep the interaction local.
     }
   }
 
@@ -840,9 +626,15 @@ export function GeneralSettings() {
     </SettingsSection>
   )
 
-  const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === networkDraft.proxy.mode)
+  const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === network.proxy.mode)
   const selectedSendBehavior = CHAT_SEND_BEHAVIORS.find((option) => option.value === chatSendBehavior)
   const reportSaveError = () => addToast({ type: 'error', message: t('publicAccess.genericError') })
+
+  async function saveResponseLanguage(value: string) {
+    if (owner.aborted) return
+    await setResponseLanguage(value)
+    if (!owner.aborted && useSettingsStore.getState().responseLanguage !== value) reportSaveError()
+  }
 
   const preferences = (
     <>
@@ -938,9 +730,10 @@ export function GeneralSettings() {
           </SettingsRow>
           <SettingsRow title={t('settings.general.responseLangTitle')} description={t('settings.general.responseLangDescription')}>
             <Dropdown<string>
+              key={connection}
               items={RESPONSE_LANGUAGES}
               value={responseLanguage}
-              onChange={(value) => void setResponseLanguage(value)}
+              onChange={value => void saveResponseLanguage(value)}
               portal={!!workspace}
               className="max-w-full"
               width="min(280px, calc(100vw - 16px))"
@@ -960,84 +753,34 @@ export function GeneralSettings() {
 
       {!workspace && uiZoomSection}
 
-      {/* The phone workspace keeps its tabs in memory only. */}
-      {!workspace && !isTouchH5Document() && <TabBehaviorSettings />}
+      {(workspace || !isTouchH5Document()) && <TabBehaviorSettings />}
 
       {/* Everything a new session starts from, in one card. */}
-      <SettingsSection
-        title={t('h5Settings.agentPreferences')}
-        description={workspace && !workspace.projectRoot ? t('h5Settings.agentPreferencesHint') : undefined}
-      >
-        <SettingsGroup>
-          <SettingsRow
-            title={t('settings.general.chatSendBehaviorTitle')}
-            description={selectedSendBehavior?.description ?? t('settings.general.chatSendBehaviorDescription')}
-          >
-            <SegmentedControl<ChatSendBehavior>
-              label={t('settings.general.chatSendBehaviorTitle')}
-              size="sm"
-              value={chatSendBehavior}
-              onChange={(value) => void setChatSendBehavior(value).catch(reportSaveError)}
-              items={CHAT_SEND_BEHAVIORS.map(({ value, label }) => ({ value, label }))}
-            />
-          </SettingsRow>
-          {/* The touch composer has no Tab key and never asks for suggestions. */}
-          {!workspace && !isTouchH5Document() && (
-            <SettingsSwitchRow
-              title={t('settings.general.promptSuggestionsEnabled')}
-              description={t('settings.general.promptSuggestionsDescription')}
-              checked={nextPromptSuggestionsEnabled}
-              onChange={handlePromptSuggestionsToggle}
-              disabled={promptSuggestionsSaving}
-            />
-          )}
-          {!workspace && <SettingsRow
-            title={t('settings.general.defaultPermissionTitle')}
-            description={t('settings.general.defaultPermissionHint')}
-          >
-            <PermissionModeSelector
-              value={permissionMode}
-              onChange={(mode) => void setPermissionMode(mode)}
-              workDir={t('settings.general.defaultPermissionScope')}
-              menuPlacement="bottom"
-              menuAlign="right"
-            />
-          </SettingsRow>}
-          <SettingsRow
-            title={t('settings.general.effortDefaultLabel')}
-            description={currentModel
-              ? t('settings.general.effortModelHint', { model: currentModel.name || currentModel.id })
-              : t('settings.general.effortNoModelHint')}
-          >
-            <ReasoningEffortPopover
-              options={effortOptions}
-              value={selectedEffort ?? null}
-              labels={effortLabels}
-              ariaLabel={t('settings.general.effortDefaultLabel')}
-              onChange={(level) => void setEffort(level)}
-            >
-              <Button
-                variant="secondary"
-                size="base"
-                disabled={!selectedEffort}
-                aria-label={selectedEffort
-                  ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] })
-                  : t('settings.general.effortUnavailable')}
-                icon={<Brain size={14} strokeWidth={1.75} aria-hidden="true" />}
-                iconPosition="start"
-              >
-                {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
-                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
-              </Button>
-            </ReasoningEffortPopover>
-          </SettingsRow>
-          <SettingsSwitchRow
-            title={t('settings.general.thinkingEnabled')}
-            description={t('settings.general.thinkingDescription')}
-            help={<SettingsHelpTopic topic="thinking" />}
-            checked={thinkingEnabled}
-            onChange={(enabled) => void setThinkingEnabled(enabled)}
+      <AgentPreferences>
+        <SettingsRow
+          title={t('settings.general.chatSendBehaviorTitle')}
+          description={selectedSendBehavior?.description ?? t('settings.general.chatSendBehaviorDescription')}
+        >
+          <SegmentedControl<ChatSendBehavior>
+            label={t('settings.general.chatSendBehaviorTitle')}
+            size="sm"
+            className="max-sm:grid max-sm:w-full max-sm:grid-cols-1"
+            value={chatSendBehavior}
+            onChange={(value) => void setChatSendBehavior(value).catch(reportSaveError)}
+            items={CHAT_SEND_BEHAVIORS.map(({ value, label }) => ({ value, label }))}
           />
+        </SettingsRow>
+        {/* The touch composer has no Tab key and never asks for suggestions. */}
+        {!workspace && !isTouchH5Document() && (
+          <SettingsSwitchRow
+            title={t('settings.general.promptSuggestionsEnabled')}
+            description={t('settings.general.promptSuggestionsDescription')}
+            checked={nextPromptSuggestionsEnabled}
+            onChange={handlePromptSuggestionsToggle}
+            disabled={promptSuggestionsSaving}
+          />
+        )}
+        <RuntimeBehaviorSettings inline>
           {!workspace && <SettingsRow
             title={t('settings.general.autoCompactPercentTitle')}
             description={t('settings.general.autoCompactPercentDescription')}
@@ -1087,101 +830,39 @@ export function GeneralSettings() {
               onChange={value => void saveOutputRetry(value)}
             />
           </SettingsRow>}
+        </RuntimeBehaviorSettings>
+        {/*
+          Only the editors we detect, never every installed application: the menu
+          offers one editor slot, and this chooses which. Hidden entirely when none
+          are installed — there is nothing to pick between.
+        */}
+        {!workspace && detectedEditors.length > 0 && (
           <SettingsRow
-            title={t('settings.general.outputStyleTitle')}
-            description={selectedOutputStyleDescription || t('settings.general.outputStyleDescription')}
-            footer={(
-              <div className="space-y-1.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge size="sm">{outputStyleScopeLabel}</Badge>
-                  {selectedOutputStyle && (
-                    <Badge size="sm">{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
-                  )}
-                  {!workspace && <span className="min-w-0">{outputStyleScopeHint}</span>}
-                </div>
-                <p>{t('settings.general.outputStyleRestartHint')}</p>
-                {outputStyleError && <p role="alert" className="text-[var(--color-error)]">
-                  {workspace ? t('publicAccess.genericError') : outputStyleError}
-                </p>}
-              </div>
-            )}
+            title={t('settings.general.defaultEditorTitle')}
+            description={t('settings.general.defaultEditorDescription')}
           >
             <Dropdown<string>
-              items={outputStyleItems}
-              value={outputStyle}
-              onChange={(value) => void handleOutputStyleChange(value)}
-              portal={!!workspace}
-              className="max-w-full"
-              width="min(360px, calc(100vw - 16px))"
-              maxHeight={360}
+              items={[
+                { value: '', label: t('settings.general.defaultEditorAuto') },
+                ...detectedEditors.map((target) => ({ value: target.id, label: target.label })),
+              ]}
+              value={editorTargetId ?? ''}
+              onChange={(value) => setEditorTargetId(value || null)}
+              width={240}
+              maxHeight={320}
               align="right"
+              label={t('settings.general.defaultEditorTitle')}
               trigger={
-                <PickerButton
-                  aria-label={t('settings.general.outputStyleSelectLabel')}
-                  disabled={outputStylesLoading}
-                >
-                  {outputStylesLoading && !workspace
-                    ? t('settings.general.outputStyleLoading')
-                    : selectedOutputStyleLabel}
+                <PickerButton aria-label={t('settings.general.defaultEditorTitle')}>
+                  {detectedEditors.find((target) => target.id === editorTargetId)?.label
+                    ?? t('settings.general.defaultEditorAuto')}
                 </PickerButton>
               }
             />
           </SettingsRow>
-          {/*
-            Only the editors we detect, never every installed application: the menu
-            offers one editor slot, and this chooses which. Hidden entirely when none
-            are installed — there is nothing to pick between.
-          */}
-          {!workspace && detectedEditors.length > 0 && (
-            <SettingsRow
-              title={t('settings.general.defaultEditorTitle')}
-              description={t('settings.general.defaultEditorDescription')}
-            >
-              <Dropdown<string>
-                items={[
-                  { value: '', label: t('settings.general.defaultEditorAuto') },
-                  ...detectedEditors.map((target) => ({ value: target.id, label: target.label })),
-                ]}
-                value={editorTargetId ?? ''}
-                onChange={(value) => setEditorTargetId(value || null)}
-                width={240}
-                maxHeight={320}
-                align="right"
-                label={t('settings.general.defaultEditorTitle')}
-                trigger={
-                  <PickerButton aria-label={t('settings.general.defaultEditorTitle')}>
-                    {detectedEditors.find((target) => target.id === editorTargetId)?.label
-                      ?? t('settings.general.defaultEditorAuto')}
-                  </PickerButton>
-                }
-              />
-            </SettingsRow>
-          )}
-          {!workspace && <LeanModeSettings />}
-          <SettingsSwitchRow
-            title={t('settings.general.workflowKeywordEnabled')}
-            description={t('settings.general.workflowKeywordDescription')}
-            help={<SettingsHelpTopic topic="ultracode" />}
-            checked={workflowKeywordTriggerEnabled}
-            onChange={(enabled) => void setWorkflowKeywordTriggerEnabled(enabled).catch(reportSaveError)}
-          />
-          {!workspace && <SettingsSwitchRow
-            title={t('settings.general.agentTeamsEnabled')}
-            help={<SettingsHelpTopic topic="agentTeams" />}
-            description={(
-              <>
-                <span>{t('settings.general.agentTeamsDescription')}</span>{' '}
-                <span>{t('settings.general.agentTeamsHint')}</span>
-              </>
-            )}
-            checked={agentTeamsEnabled}
-            onChange={(enabled) => {
-              // Turning it on costs tokens and time: explain before saving.
-              if (enabled) setAgentTeamsNoticeOpen(true)
-              else void handleAgentTeamsChange(false)
-            }}
-            disabled={agentTeamsSaving}
-          />}
+        )}
+        {!workspace && <LeanModeSettings />}
+        <AgentAutomationSettings inline phoneAutomation={phoneAutomation}>
           {!workspace && <SettingsRow
             title={t('settings.general.subagentConcurrencyTitle')}
             description={t('settings.general.subagentConcurrencyDescription')}
@@ -1219,47 +900,8 @@ export function GeneralSettings() {
               {t('common.save')}
             </Button>
           </SettingsRow>}
-          <SettingsSwitchRow
-            title={t('settings.general.autoQuestionEnabled')}
-            description={t('settings.general.autoQuestionHint')}
-            help={<SettingsHelpTopic topic="autoQuestion" />}
-            checked={autoQuestion.enabled}
-            onChange={(enabled) => void setAutoQuestion({ ...autoQuestion, enabled }).catch(() => {
-              addToast({ type: 'error', message: t('settings.general.autoQuestionSaveFailed') })
-            })}
-          />
-          {autoQuestion.enabled && (
-            <SettingsRow title={t('settings.general.autoQuestionTimeout')} layout="inline">
-              <SelectField
-                label={t('settings.general.autoQuestionTimeout')}
-                labelHidden
-                size="md"
-                className="w-auto min-w-[120px]"
-                value={String(autoQuestion.timeoutMinutes)}
-                options={AUTO_QUESTION_TIMEOUT_OPTIONS.map((minutes) => ({
-                  value: String(minutes),
-                  label: t('settings.general.autoQuestionMinutes', { count: minutes }),
-                }))}
-                onChange={(value) => void setAutoQuestion({
-                  ...autoQuestion,
-                  timeoutMinutes: Number(value),
-                }).catch(() => {
-                  addToast({ type: 'error', message: t('settings.general.autoQuestionSaveFailed') })
-                })}
-              />
-            </SettingsRow>
-          )}
-          {!workspace && <SettingsSwitchRow
-            title={t('settings.general.autoDreamEnabled')}
-            help={<SettingsHelpTopic topic="autoDream" />}
-            description={autoDreamEnabled
-              ? t('settings.general.autoDreamHintOn')
-              : t('settings.general.autoDreamHintOff')}
-            checked={autoDreamEnabled}
-            onChange={handleAutoDreamToggle}
-          />}
-        </SettingsGroup>
-      </SettingsSection>
+        </AgentAutomationSettings>
+      </AgentPreferences>
     </>
   )
 
@@ -1273,7 +915,7 @@ export function GeneralSettings() {
               ? t('settings.general.notificationsHintOn')
               : t('settings.general.notificationsHintOff')}
             checked={desktopNotificationsEnabled}
-            onChange={(enabled) => void handleDesktopNotificationsToggle(enabled)}
+            onChange={(enabled) => void handleNotificationAction(enabled)}
           />
           {desktopNotificationsEnabled && (
             <SettingsRow
@@ -1285,8 +927,8 @@ export function GeneralSettings() {
                   size="base"
                   variant="secondary"
                   className="whitespace-nowrap"
-                  disabled={notificationActionRunning}
-                  onClick={() => void handleNotificationPermissionAction()}
+                  disabled={notificationActionRunning || desktopNotificationsSaveStatus === 'saving'}
+                  onClick={() => void handleNotificationAction()}
                 >
                   {notificationPermission === 'denied'
                     ? t('settings.general.notificationsOpenSettings')
@@ -1306,24 +948,18 @@ export function GeneralSettings() {
           <SettingsBlock>
             <SegmentedControl<NetworkProxyMode>
               label={t('settings.general.networkTitle')}
-              layout="fill"
+              className="w-full [&>button]:flex-1"
               size="sm"
-              value={networkDraft.proxy.mode}
-              onChange={(mode) => {
-                setNetworkDraft((current) => ({
-                  ...current,
-                  proxy: { ...current.proxy, mode },
-                }))
-                setNetworkSaveError(null)
-              }}
-              items={NETWORK_PROXY_MODES.map(({ value, label }) => ({ value, label }))}
+              value={network.proxy.mode}
+              onChange={mode => network.changeProxy({ mode })}
+              items={NETWORK_PROXY_MODES.map(({ value, label }) => ({ value, label, disabled: network.pending }))}
             />
             {selectedProxyMode && (
               <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{selectedProxyMode.description}</p>
             )}
           </SettingsBlock>
 
-          {networkDraft.proxy.mode === 'manual' && (
+          {network.proxy.mode === 'manual' && (
             <SettingsRow
               title={t('settings.general.networkProxyUrl')}
               htmlFor="network-proxy-url"
@@ -1333,87 +969,33 @@ export function GeneralSettings() {
                 size="md"
                 containerClassName="w-full sm:w-[260px]"
                 className="font-mono text-xs"
-                value={networkDraft.proxy.url}
+                value={network.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
                 hint={t('settings.general.networkProxyUrlHint')}
-                error={networkProxyError ?? undefined}
-                onChange={(event) => {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    proxy: { ...current.proxy, url: event.target.value },
-                  }))
-                  setNetworkSaveError(null)
-                }}
+                error={network.proxyError}
+                onChange={event => network.changeProxy({ url: event.currentTarget.value })}
               />
             </SettingsRow>
           )}
 
-          <SettingsRow
-            title={t('settings.general.networkTimeout')}
-            htmlFor="network-timeout-seconds"
-            descriptionId="network-timeout-help"
-            description={networkTimeoutError
-              ? <span className="text-[var(--color-error)]">{networkTimeoutError}</span>
-              : t('settings.general.networkTimeoutHint')}
-          >
-            <Button
-              type="button"
-              size="base"
-              variant="secondary"
-              className="px-2.5 font-mono tabular-nums"
-              aria-label={t('settings.general.networkTimeoutDecrease')}
-              onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) - NETWORK_TIMEOUT_STEP_SECONDS)}
-            >
-              -30
-            </Button>
-            <NumberField
-              id="network-timeout-seconds"
-              unit={t('settings.general.networkTimeoutUnit')}
-              min={NETWORK_TIMEOUT_MIN_SECONDS}
-              max={NETWORK_TIMEOUT_MAX_SECONDS}
-              value={networkTimeoutInput}
-              invalid={!!networkTimeoutError}
-              describedBy="network-timeout-help"
-              onChange={(nextValue) => {
-                if (!/^\d*$/.test(nextValue)) return
-                setNetworkTimeoutInput(nextValue)
-                const seconds = Number(nextValue)
-                if (nextValue.length > 0 && seconds >= NETWORK_TIMEOUT_MIN_SECONDS && seconds <= NETWORK_TIMEOUT_MAX_SECONDS) {
-                  setNetworkDraft((current) => ({
-                    ...current,
-                    aiRequestTimeoutMs: seconds * 1000,
-                  }))
-                }
-                setNetworkSaveError(null)
-              }}
-            />
-            <Button
-              type="button"
-              size="base"
-              variant="secondary"
-              className="px-2.5 font-mono tabular-nums"
-              aria-label={t('settings.general.networkTimeoutIncrease')}
-              onClick={() => setNetworkTimeoutSeconds((parsedNetworkTimeoutSeconds ?? timeoutSeconds) + NETWORK_TIMEOUT_STEP_SECONDS)}
-            >
-              +30
-            </Button>
-          </SettingsRow>
+          <NetworkTimeoutField layout="row" timeout={network.timeout} disabled={network.pending} />
 
           <SettingsBlock className="flex items-center justify-between gap-4">
             <div className="min-w-0 text-xs leading-[1.5]">
               <p className="text-[var(--color-text-tertiary)]">{t('settings.general.networkScopeHint')}</p>
-              {networkSaveError && (
-                <p className="mt-1 text-[var(--color-error)]">{networkSaveError}</p>
+              {network.saveError && (
+                <p id={network.saveErrorId} role="alert" className="mt-1 break-words text-[var(--color-error)]">{network.saveError}</p>
               )}
             </div>
             <Button
               size="base"
               variant="secondary"
               className="shrink-0 whitespace-nowrap"
-              disabled={!networkDirty || !!networkProxyError || !!networkTimeoutError || isSavingNetwork}
-              loading={isSavingNetwork}
-              onClick={() => void saveNetworkSettings()}
+              disabled={!network.canSave}
+              aria-describedby={network.saveErrorId}
+              loading={network.saving}
+              onClick={network.save}
             >
               {t('settings.general.networkSave')}
             </Button>
@@ -1670,15 +1252,6 @@ export function GeneralSettings() {
         </SettingsSection>
       )}
 
-      <AgentTeamsCostDialog
-        open={agentTeamsNoticeOpen}
-        onClose={() => setAgentTeamsNoticeOpen(false)}
-        onConfirm={() => {
-          setAgentTeamsNoticeOpen(false)
-          void handleAgentTeamsChange(true)
-        }}
-      />
-
       <ConfirmDialog
         open={promptSuggestionsConfirmOpen}
         onClose={() => {
@@ -1696,24 +1269,6 @@ export function GeneralSettings() {
         cancelLabel={t('common.cancel')}
         confirmVariant="primary"
         loading={promptSuggestionsSaving}
-      />
-      <ConfirmDialog
-        open={autoDreamConfirmOpen}
-        onClose={() => {
-          if (!autoDreamActionRunning) setAutoDreamConfirmOpen(false)
-        }}
-        onConfirm={() => void confirmAutoDreamEnable()}
-        title={t('settings.general.autoDreamConfirmTitle')}
-        body={(
-          <div className="space-y-2">
-            <p>{t('settings.general.autoDreamConfirmKeepRunning')}</p>
-            <p>{t('settings.general.autoDreamConfirmTokenCost')}</p>
-          </div>
-        )}
-        confirmLabel={t('settings.general.autoDreamConfirmEnable')}
-        cancelLabel={t('common.cancel')}
-        confirmVariant="primary"
-        loading={autoDreamActionRunning}
       />
       <ConfirmDialog
         open={retentionConfirmOpen}
@@ -1750,36 +1305,13 @@ export function GeneralSettings() {
   )
 
   return (
-    <div className={cx(
-      'w-full min-w-0',
-      workspace && '[overflow-wrap:anywhere] [&_[data-setting-controls]_:is(button,select,label)]:min-h-11 [&_[data-setting-controls]>label]:min-w-11',
-    )}>
+    <div className="w-full min-w-0">
       {preferences}
+      {workspace?.remote && <RemoteBrowserSettings />}
       {desktopSections}
     </div>
   )
 }
-
-/**
- * The secondary button a `Dropdown` opens from: current value, then a chevron.
- * Forwards its ref and props because `Dropdown` clones its trigger to attach both.
- */
-const PickerButton = forwardRef<HTMLButtonElement, ButtonProps & { children: ReactNode }>(
-  function PickerButton({ children, className, ...props }, ref) {
-    return (
-      <Button
-        ref={ref}
-        variant="secondary"
-        size="base"
-        className={cx('max-w-[min(240px,100%)] gap-2', className)}
-        {...props}
-      >
-        <span className="min-w-0 truncate">{children}</span>
-        <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-      </Button>
-    )
-  },
-)
 
 /**
  * The swatches are previews, not content, so they keep the size they were drawn
@@ -1889,58 +1421,4 @@ function NumberField({ id, unit, min, max, value, invalid, describedBy, onChange
       </span>
     </div>
   )
-}
-
-function getBuiltInOutputStyleTranslationKeys(style: {
-  value: string
-  source: OutputStyleSource
-}) {
-  if (style.source !== 'built-in') return null
-  return BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS[
-    style.value as keyof typeof BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS
-  ] ?? null
-}
-
-function getOutputStyleLabel(
-  style: {
-    value: string
-    label: string
-    source: OutputStyleSource
-  },
-  t: (key: TranslationKey) => string,
-) {
-  const keys = getBuiltInOutputStyleTranslationKeys(style)
-  return keys ? t(keys.label) : style.label
-}
-
-function getOutputStyleDescription(
-  style: {
-    value: string
-    description: string
-    source: OutputStyleSource
-  },
-  t: (key: TranslationKey) => string,
-) {
-  const keys = getBuiltInOutputStyleTranslationKeys(style)
-  return keys ? t(keys.description) : style.description
-}
-
-function getOutputStyleSourceLabel(
-  source: OutputStyleSource,
-  t: (key: TranslationKey) => string,
-) {
-  switch (source) {
-    case 'built-in':
-      return t('settings.general.outputStyleSourceBuiltIn')
-    case 'userSettings':
-      return t('settings.general.outputStyleSourceUser')
-    case 'projectSettings':
-      return t('settings.general.outputStyleSourceProject')
-    case 'localSettings':
-      return t('settings.general.outputStyleSourceLocal')
-    case 'policySettings':
-      return t('settings.general.outputStyleSourcePolicy')
-    case 'plugin':
-      return t('settings.general.outputStyleSourcePlugin')
-  }
 }

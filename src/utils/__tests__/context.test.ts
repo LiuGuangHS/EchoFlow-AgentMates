@@ -1,5 +1,49 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { calculateCurrentContextTokenTotal, getContextWindowForModel, getModelMaxOutputTokens, hasKnownContextWindow, modelSupports1M } from '../context.js'
+import * as models from '../model/antModels.js'
+import { getModelOptions } from '../model/modelOptions.js'
+import { modelSupportsThinking } from '../thinking.js'
+
+test('the model picker reads the existing override catalog only for its configured user type', () => {
+  const previous = process.env.USER_TYPE
+  using catalog = spyOn(models, 'getAntModels').mockReturnValue([
+    { alias: 'fixture-catalog', label: 'Fixture model', model: 'fixture-id', description: 'Fixture override' },
+  ])
+  try {
+    process.env.USER_TYPE = 'ant'
+    expect(getModelOptions()).toContainEqual({
+      value: 'fixture-catalog', label: 'Fixture model', description: 'Fixture override',
+    })
+    process.env.USER_TYPE = 'external'
+    expect(getModelOptions().some(option => option.value === 'fixture-catalog')).toBe(false)
+  } finally {
+    if (previous === undefined) delete process.env.USER_TYPE
+    else process.env.USER_TYPE = previous
+  }
+})
+
+test('model capabilities share the configured override and fall back when it is absent', () => {
+  const previous = process.env.USER_TYPE
+  const model = 'fixture-capabilities'
+  using resolve = spyOn(models, 'resolveAntModel').mockReturnValue({
+    alias: model, model, label: 'Fixture',
+    contextWindow: 213_000, defaultMaxTokens: 10_000, upperMaxTokensLimit: 30_000,
+  })
+  try {
+    process.env.USER_TYPE = 'ant'
+    expect(getContextWindowForModel(model)).toBe(213_000)
+    expect(getModelMaxOutputTokens(model)).toEqual({ default: 10_000, upperLimit: 30_000 })
+    expect(modelSupportsThinking(model)).toBe(true)
+    resolve.mockReturnValue(undefined)
+    const fallback = getModelMaxOutputTokens(model)
+    process.env.USER_TYPE = 'external'
+    expect(getModelMaxOutputTokens(model)).toEqual(fallback)
+    expect(getContextWindowForModel(model)).toBe(200_000)
+  } finally {
+    if (previous === undefined) delete process.env.USER_TYPE
+    else process.env.USER_TYPE = previous
+  }
+})
 
 describe('calculateCurrentContextTokenTotal', () => {
   test('includes assistant output tokens in the current context total', () => {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import { ApiError } from '../api/client'
 import type { Locale } from '../i18n/locale'
 import terminalSettingsV1 from '../test/fixtures/terminal-settings-v1.json'
@@ -24,6 +25,19 @@ function mockSystemLanguages(languages: string[], language = languages[0] ?? '')
 }
 
 describe('settingsStore locale defaults', () => {
+  const initialLang = document.documentElement.lang
+
+  function installLocaleHost() {
+    const setLocalePreference = vi.fn().mockResolvedValue(undefined)
+    window.desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      isDesktop: true,
+      app: { ...browserHost.app, setLocalePreference },
+    }
+    return window.desktopHost.app
+  }
+
   beforeEach(() => {
     vi.restoreAllMocks()
     vi.resetModules()
@@ -32,6 +46,9 @@ describe('settingsStore locale defaults', () => {
 
   afterEach(() => {
     delete window.desktopHost
+    vi.restoreAllMocks()
+    window.localStorage.clear()
+    document.documentElement.lang = initialLang
   })
 
   it.each([
@@ -81,33 +98,89 @@ describe('settingsStore locale defaults', () => {
     expect(document.documentElement.lang).toBe('ja')
   })
 
+  it.each([
+    [CURRENT_DESKTOP_PERSISTENCE.versionKey, '10'],
+    [LEGACY_STORAGE_KEY_MAP.persistenceVersion, '10'],
+    [CURRENT_DESKTOP_PERSISTENCE.versionKey, 'broken'],
+  ])('keeps a manual change in memory when %s becomes %s before the edit', async (key, version) => {
+    const host = installLocaleHost()
+    const { LOCALE_STORAGE_KEY } = await import('../i18n/locale')
+    localStorage.setItem(LOCALE_STORAGE_KEY, 'zh')
+    const { useSettingsStore } = await import('./settingsStore')
+    localStorage.setItem(key, version)
+    const before = { ...localStorage }
+    useSettingsStore.getState().setLocale('jp')
+    expect(useSettingsStore.getState().locale).toBe('jp')
+    expect(document.documentElement.lang).toBe('ja')
+    expect.soft({ ...localStorage }).toEqual(before)
+    expect.soft(host.setLocalePreference).not.toHaveBeenCalled()
+
+    vi.resetModules()
+    const { initializeLocale } = await import('../i18n/locale')
+    await initializeLocale(host)
+    const restarted = await import('./settingsStore')
+    expect(restarted.useSettingsStore.getState().locale).toBe('zh')
+    expect(document.documentElement.lang).toBe('zh-CN')
+    expect(host.setLocalePreference).not.toHaveBeenCalled()
+  })
+
+  it.each(['pending', 'unknown'])('leaves the %s locale copy untouched on a manual choice', async marker => {
+    const host = installLocaleHost()
+    const { LOCALE_STORAGE_KEY } = await import('../i18n/locale')
+    const { useSettingsStore } = await import('./settingsStore')
+    localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + LOCALE_STORAGE_KEY, marker)
+    useSettingsStore.getState().setLocale('kr')
+    expect(document.documentElement.lang).toBe('ko')
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBeNull()
+    expect(host.setLocalePreference).not.toHaveBeenCalled()
+  })
+
+  it.each([CURRENT_DESKTOP_PERSISTENCE.versionKey, 'agentmates-locale'])('keeps manual changes usable without writing through an unreadable %s', async key => {
+    const host = installLocaleHost()
+    const { useSettingsStore } = await import('./settingsStore')
+    const read = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+      if (name === key) throw new Error('read unavailable')
+      return read.call(this, name)
+    })
+    const write = vi.spyOn(Storage.prototype, 'setItem')
+    useSettingsStore.getState().setLocale('kr')
+    expect(useSettingsStore.getState().locale).toBe('kr')
+    expect(document.documentElement.lang).toBe('ko')
+    expect(write).not.toHaveBeenCalled()
+    expect(host.setLocalePreference).not.toHaveBeenCalled()
+  })
+
+  it('keeps Electron sync available when a supported local write runs out of space', async () => {
+    const host = installLocaleHost()
+    const { useSettingsStore } = await import('./settingsStore')
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => { throw new Error('quota') })
+    useSettingsStore.getState().setLocale('zh-TW')
+    expect(document.documentElement.lang).toBe('zh-TW')
+    expect(host.setLocalePreference).toHaveBeenCalledExactlyOnceWith('zh-TW')
+  })
+
   it('persists a manual desktop choice and restores it after a simulated restart', async () => {
     mockSystemLanguages(['zh-CN'])
-    const setLocalePreference = vi.fn().mockResolvedValue(undefined)
-    window.desktopHost = {
-      ...browserHost,
-      kind: 'electron',
-      isDesktop: true,
-      app: {
-        ...browserHost.app,
-        setLocalePreference,
-      },
-    }
-
+    const host = installLocaleHost()
     const firstLoad = await import('./settingsStore')
     firstLoad.useSettingsStore.getState().setLocale('jp')
 
     await vi.waitFor(() => {
-      expect(setLocalePreference).toHaveBeenCalledWith('jp')
+      expect(host.setLocalePreference).toHaveBeenCalledExactlyOnceWith('jp')
     })
     expect(window.localStorage.getItem('agentmates-locale')).toBe('jp')
 
     vi.resetModules()
     mockSystemLanguages(['ko-KR'])
+    const { initializeLocale } = await import('../i18n/locale')
+    await initializeLocale(host)
     const restarted = await import('./settingsStore')
 
     expect(restarted.useSettingsStore.getState().locale).toBe('jp')
     expect(document.documentElement.lang).toBe('ja')
+    expect(host.setLocalePreference).toHaveBeenCalledTimes(2)
+    expect(host.setLocalePreference).toHaveBeenLastCalledWith('jp')
   })
 
   it('keeps the local choice when desktop persistence fails', async () => {
@@ -139,6 +212,7 @@ describe('settingsStore locale defaults', () => {
 
   it('applies a locale event from another desktop window', async () => {
     mockSystemLanguages(['en-US'])
+    const setLocalePreference = vi.fn().mockResolvedValue(undefined)
     let emitLocale: ((locale: Locale) => void) | undefined
     window.desktopHost = {
       ...browserHost,
@@ -147,6 +221,7 @@ describe('settingsStore locale defaults', () => {
       app: {
         ...browserHost.app,
         getLocalePreference: vi.fn().mockResolvedValue('en'),
+        setLocalePreference,
         onLocaleChanged: vi.fn(async (handler) => {
           emitLocale = handler
           return () => {}
@@ -162,6 +237,8 @@ describe('settingsStore locale defaults', () => {
 
     expect(useSettingsStore.getState().locale).toBe('zh-TW')
     expect(document.documentElement.lang).toBe('zh-TW')
+    expect(localStorage.getItem('agentmates-locale')).toBeNull()
+    expect(setLocalePreference).not.toHaveBeenCalled()
   })
 })
 
@@ -239,6 +316,131 @@ describe('settingsStore Auto mode consent', () => {
 
     expect(updateUser).toHaveBeenCalledWith({ skipAutoPermissionPrompt: true })
     expect(useSettingsStore.getState().autoModeOptInAccepted).toBe(true)
+  })
+})
+
+describe('settingsStore model refresh', () => {
+  function model(id: string) {
+    return { id, name: id, description: '', context: '' }
+  }
+
+  const getCurrent = vi.fn()
+  const setCurrent = vi.fn()
+  const getEffort = vi.fn()
+  const list = vi.fn()
+  beforeEach(() => {
+    vi.resetModules()
+    getCurrent.mockReset().mockResolvedValue({ model: model('a') })
+    setCurrent.mockReset().mockResolvedValue({ ok: true })
+    getEffort.mockReset().mockResolvedValue({ level: 'medium' })
+    list.mockReset().mockResolvedValue({ models: [model('a')], provider: { id: 'a', name: 'A' } })
+    vi.doMock('../api/models', () => ({ modelsApi: { getCurrent, setCurrent, getEffort, list } }))
+    vi.doMock('../api/settings', () => ({
+      settingsApi: {
+        getUser: vi.fn().mockResolvedValue({ language: 'es' }),
+        getPermissionMode: vi.fn().mockResolvedValue({ mode: 'default' }),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: { get: vi.fn().mockResolvedValue({ settings: { enabled: false } }) },
+    }))
+  })
+
+  afterEach(() => {
+    vi.doUnmock('../api/settings')
+    vi.doUnmock('../api/models')
+    vi.doUnmock('../api/h5Access')
+  })
+
+  function holdEffort() {
+    const delayed = createDeferred<{ level: string }>()
+    getEffort.mockReturnValueOnce(delayed.promise)
+    return delayed
+  }
+
+  it('keeps a newer catalog after A → B → A while applying unrelated settings', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await store.getState().fetchAll()
+    store.setState({ responseLanguage: '' })
+    const delayed = holdEffort()
+    const old = store.getState().fetchAll()
+    store.setState({ availableModels: [model('b')], currentModel: model('b'), activeProviderName: 'B' })
+    store.setState({ availableModels: [model('a2')], currentModel: model('a2'), activeProviderName: 'A' })
+    delayed.resolve({ level: 'medium' })
+    await old
+    expect(store.getState()).toMatchObject({
+      availableModels: [model('a2')], currentModel: model('a2'), activeProviderName: 'A',
+      responseLanguage: 'es', isLoading: false,
+    })
+    expect(setCurrent).not.toHaveBeenCalled()
+  })
+
+  it('keeps a selection that finishes before the slowest full refresh read', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const delayed = holdEffort()
+    const old = store.getState().fetchAll()
+    getCurrent.mockResolvedValueOnce({ model: model('chosen') })
+    await store.getState().setModel('chosen')
+    delayed.resolve({ level: 'low' })
+    await old
+    expect(store.getState()).toMatchObject({ currentModel: model('chosen'), availableModels: [model('a')] })
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('chosen')
+  })
+
+  it('leaves a failed pending choice alone and permits a fresh authoritative read', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    store.setState({ currentModel: model('previous') })
+    const put = createDeferred<void>()
+    setCurrent.mockReturnValueOnce(put.promise)
+    const choosing = store.getState().setModel('chosen')
+    await store.getState().fetchAll()
+    put.reject(new Error('offline'))
+    await expect(choosing).rejects.toThrow('offline')
+    expect(store.getState().currentModel?.id).toBe('previous')
+    expect(setCurrent).toHaveBeenCalledOnce()
+    await store.getState().fetchAll()
+    expect(store.getState().currentModel?.id).toBe('a')
+  })
+
+  it.each(['success', 'failure'])('discards a previous connection’s late refresh %s', async outcome => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const delayed = holdEffort()
+    const old = store.getState().fetchAll()
+    endConnection()
+    store.setState({ responseLanguage: 'fr', activeProviderName: 'B', error: null })
+    if (outcome === 'success') delayed.resolve({ level: 'medium' })
+    else delayed.reject(new Error('lost host'))
+    await old.catch(() => {})
+    expect(store.getState()).toMatchObject({
+      responseLanguage: 'fr', activeProviderName: 'B', availableModels: [], currentModel: null,
+      error: null, isLoading: false,
+    })
+  })
+
+  it('does not read back a pending choice on a different host or block its first refresh', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const put = createDeferred<void>()
+    setCurrent.mockReturnValueOnce(put.promise)
+    const choosing = store.getState().setModel('old')
+    endConnection()
+    await store.getState().fetchAll()
+    expect(store.getState().currentModel?.id).toBe('a')
+    put.resolve()
+    await choosing.catch(() => {})
+    expect(getCurrent).toHaveBeenCalledOnce()
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('old')
+  })
+
+  it('keeps a newer refresh when an older request fails after it', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const delayed = holdEffort()
+    const old = store.getState().fetchAll()
+    await store.getState().fetchAll()
+    delayed.reject(new Error('late'))
+    await old.catch(() => {})
+    expect(store.getState()).toMatchObject({ error: null, isLoading: false, currentModel: model('a') })
   })
 })
 
@@ -1554,6 +1756,369 @@ describe('settingsStore Auto-dream persistence', () => {
 
     expect(updateUser).toHaveBeenCalledWith({ autoDreamEnabled: false })
     expect(useSettingsStore.getState().autoDreamEnabled).toBe(false)
+  })
+})
+
+describe('settingsStore connection-bound saves', () => {
+  type Preferences = ReturnType<typeof import('./settingsStore').useSettingsStore.getState>
+  const updateUser = vi.fn()
+  const getUser = vi.fn()
+
+  beforeEach(() => {
+    vi.resetModules()
+    updateUser.mockReset().mockResolvedValue({ ok: true })
+    getUser.mockReset().mockResolvedValue({})
+    vi.doMock('../api/settings', () => ({
+      settingsApi: { updateUser, getUser, getPermissionMode: async () => ({ mode: 'default' }) },
+    }))
+    vi.doMock('../api/models', () => ({
+      modelsApi: {
+        list: async () => ({ models: [] }),
+        getCurrent: async () => ({ model: null }),
+        getEffort: async () => ({ level: 'medium' }),
+      },
+    }))
+    vi.doMock('../api/h5Access', () => ({
+      h5AccessApi: { get: async () => ({ settings: { enabled: false } }) },
+    }))
+  })
+
+  afterEach(() => {
+    vi.doUnmock('../api/settings')
+    vi.doUnmock('../api/models')
+    vi.doUnmock('../api/h5Access')
+  })
+
+  it('keeps the next host’s response language and output style after late failures', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const phone = await import('../lib/phoneWorkspace')
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    const previous = createDeferred<void>()
+    try {
+      updateUser.mockReturnValueOnce(previous.promise).mockReturnValueOnce(previous.promise)
+      const old = Promise.allSettled([
+        store.getState().setResponseLanguage('english'),
+        store.getState().setOutputStyle('Learning'),
+      ])
+      expect(updateUser).toHaveBeenCalledTimes(2)
+      endConnection()
+      store.setState({ responseLanguage: 'fr', outputStyle: 'Explanatory' })
+      previous.reject(new Error('old host error'))
+      await old
+      expect(store.getState()).toMatchObject({
+        responseLanguage: 'fr', outputStyle: 'Explanatory', outputStyleError: null, outputStylesLoading: false,
+      })
+    } finally {
+      host.mockRestore()
+    }
+  })
+
+  const writes = [
+    ['desktopTerminal', (s: Preferences) => s.setDesktopTerminal({ startupShell: 'pwsh' })],
+    ['network', (s: Preferences) => s.setNetwork({ aiRequestTimeoutMs: 90_000, proxy: { mode: 'direct', url: '' } })],
+    ['localRedaction', (s: Preferences) => s.setLocalRedaction({ enabled: true, personalInfo: true, customWords: ['fixture'] })],
+    ['autoQuestion', (s: Preferences) => s.setAutoQuestion({ enabled: true, timeoutMinutes: 10 })],
+    ['autoUpdateEnabled', (s: Preferences) => s.setAutoUpdateEnabled(false)],
+    ['desktopNotificationsEnabled', (s: Preferences) => s.setDesktopNotificationsEnabled(true)],
+    ['leanModeEnabled', (s: Preferences) => s.setLeanModeEnabled(true)],
+    ['autoCompactPercent', (s: Preferences) => s.setAutoCompactPercent(70)],
+    ['outputLimitRetry', (s: Preferences) => s.setOutputLimitRetry('off')],
+  ] as const
+
+  it.each(writes)('never sends a queued %s write after A → B → A', async (key, write) => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setApiConnection } = await import('../api/client')
+    setApiConnection('https://alpha.invalid', null)
+    const result = Promise.allSettled([write(store.getState())])
+    setApiConnection('https://beta.invalid', null)
+    setApiConnection('https://alpha.invalid', null)
+    const [outcome] = await result
+    expect(updateUser).not.toHaveBeenCalled()
+    // GeneralSettings invokes the notification toggle without a rejection handler.
+    if (key === 'desktopNotificationsEnabled') expect(outcome.status).toBe('fulfilled')
+    else expect(outcome).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+  })
+
+  it.each(writes)('isolates late %s replies and lets the next host save immediately', async (key, write) => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const previous = createDeferred<void>()
+    updateUser.mockReturnValueOnce(previous.promise)
+    const old = Promise.allSettled([write(store.getState()), write(store.getState())])
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    endConnection()
+    await store.getState().fetchAll()
+    const fromNewHost = store.getState()[key]
+    const current = Promise.allSettled([write(store.getState())])
+    try {
+      await vi.waitFor(() => expect(updateUser).toHaveBeenCalledTimes(2))
+    } finally {
+      previous.resolve()
+      await Promise.all([old, current])
+    }
+    expect((await current)[0].status).toBe('fulfilled')
+    expect(updateUser).toHaveBeenCalledTimes(2)
+    expect(store.getState()[key]).not.toEqual(fromNewHost)
+    if (key !== 'desktopNotificationsEnabled') {
+      for (const outcome of await old) {
+        expect(outcome).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+      }
+    }
+  })
+
+  it.each(writes)('rolls back a negative %s acknowledgement and accepts a retry', async (key, write) => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const previous = store.getState()[key]
+    updateUser.mockResolvedValueOnce({ ok: false })
+    const [outcome] = await Promise.allSettled([write(store.getState())])
+    expect(outcome.status).toBe(key === 'desktopNotificationsEnabled' ? 'fulfilled' : 'rejected')
+    expect(store.getState()[key]).toEqual(previous)
+    await write(store.getState())
+    expect(updateUser).toHaveBeenCalledTimes(2)
+    expect(store.getState()[key]).toEqual(updateUser.mock.calls[1]?.[0][key])
+  })
+
+  it('distinguishes a failed notification re-enable from the previously confirmed on state', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setDesktopNotificationsEnabled: toggle } = store.getState()
+    const first = createDeferred<void>()
+    const last = createDeferred<void>()
+    updateUser.mockReturnValueOnce(first.promise).mockReturnValueOnce(last.promise)
+    const on = toggle(true)
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    const off = toggle(false)
+    const again = toggle(true)
+    first.resolve()
+    await Promise.all([on, off])
+    const during = store.getState().desktopNotificationsSaveStatus
+    last.reject(new Error('save failed'))
+    await expect(again).resolves.toBeUndefined()
+    expect(during).toBe('saving')
+    expect(store.getState()).toMatchObject({ desktopNotificationsEnabled: true, desktopNotificationsSaveStatus: 'failed' })
+    expect(updateUser.mock.calls).toEqual([[{ desktopNotificationsEnabled: true }], [{ desktopNotificationsEnabled: true }]])
+    await toggle(false)
+    expect(store.getState()).toMatchObject({ desktopNotificationsEnabled: false, desktopNotificationsSaveStatus: 'idle' })
+  })
+
+  it('keeps a new notification save pending while a retired host settles', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const first = createDeferred<void>()
+    const next = createDeferred<void>()
+    updateUser.mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise)
+    const old = store.getState().setDesktopNotificationsEnabled(true)
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    endConnection()
+    const reset = store.getState().desktopNotificationsSaveStatus
+    const current = store.getState().setDesktopNotificationsEnabled(true)
+    first.reject(new Error('old reply'))
+    await old
+    const during = store.getState().desktopNotificationsSaveStatus
+    next.resolve()
+    await current
+    expect(reset).toBe('idle')
+    expect(during).toBe('saving')
+    expect(store.getState()).toMatchObject({ desktopNotificationsEnabled: true, desktopNotificationsSaveStatus: 'idle' })
+  })
+
+  it('keeps accepted edits in order on the same connection and saves unrelated preferences independently', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setApiConnection } = await import('../api/client')
+    setApiConnection('https://alpha.invalid', null)
+    await store.getState().fetchAll()
+    const first = createDeferred<void>()
+    updateUser.mockReturnValueOnce(first.promise)
+    const font = store.getState().setDesktopTerminal({ fontFamily: 'Alpha' })
+    const shell = store.getState().setDesktopTerminal({ startupShell: 'pwsh' })
+    setApiConnection('https://alpha.invalid/', null)
+    try {
+      await store.getState().setOutputLimitRetry('off')
+      expect(updateUser).toHaveBeenCalledTimes(2)
+      expect(updateUser).toHaveBeenLastCalledWith({ outputLimitRetry: 'off' })
+    } finally {
+      first.resolve()
+      await Promise.all([font, shell])
+    }
+    expect(updateUser).toHaveBeenCalledTimes(3)
+    expect(updateUser.mock.calls[2]?.[0].desktopTerminal).toMatchObject({ fontFamily: 'Alpha', startupShell: 'pwsh' })
+    expect(store.getState().outputLimitRetry).toBe('off')
+  })
+
+  it.each(['before', 'during'])('ignores stale network reads started %s a save', async timing => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setNetwork, fetchAll, network } = store.getState()
+    const next = { ...network, aiRequestTimeoutMs: 90_000 }
+    const old = createDeferred<object>()
+    getUser.mockReturnValueOnce(old.promise)
+    const refresh = timing === 'before' ? fetchAll() : null
+    const saving = setNetwork(next)
+    const loading = refresh ?? fetchAll()
+    await saving
+    old.resolve({ network, language: 'fr' })
+    await loading
+    expect(store.getState()).toMatchObject({ network: next, responseLanguage: 'fr' })
+    getUser.mockResolvedValueOnce({ network })
+    await fetchAll()
+    expect(store.getState().network).toEqual(network)
+  })
+
+  it.each([true, false])('orders network writes from both panels and rolls back only unconfirmed changes (second ok: %s)', async ok => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setNetwork, network } = store.getState()
+    const first = createDeferred<void>()
+    const next = { ...network, aiRequestTimeoutMs: 120_000 }
+    updateUser.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ ok })
+    const writes = Promise.allSettled([
+      setNetwork({ ...network, aiRequestTimeoutMs: 90_000 }),
+      setNetwork(next),
+    ])
+    await Promise.resolve()
+    const dispatched = updateUser.mock.calls.length
+    expect(store.getState().network).toEqual(next)
+    first.reject(new Error('earlier save failed'))
+    const [earlier, latest] = await writes
+    expect(dispatched).toBe(1)
+    expect(updateUser.mock.calls.map(([patch]) => patch.network.aiRequestTimeoutMs)).toEqual([90_000, 120_000])
+    expect(earlier.status).toBe('rejected')
+    expect(latest.status).toBe(ok ? 'fulfilled' : 'rejected')
+    expect(store.getState().network).toEqual(ok ? next : network)
+  })
+
+  it('drops a previous network proxy and ignores a late failure after returning to the same host', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setApiConnection } = await import('../api/client')
+    const alpha = { aiRequestTimeoutMs: 60_000, proxy: { mode: 'manual' as const, url: 'http://alpha.invalid:8000' } }
+    setApiConnection('https://alpha.invalid', null)
+    getUser.mockResolvedValueOnce({ network: alpha })
+    await store.getState().fetchAll()
+    const old = createDeferred<void>()
+    updateUser.mockReturnValueOnce(old.promise)
+    const saving = Promise.allSettled([store.getState().setNetwork({ ...alpha, aiRequestTimeoutMs: 90_000 })])
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    setApiConnection('https://beta.invalid', null)
+    const reset = store.getState().network
+    setApiConnection('https://alpha.invalid', null)
+    await store.getState().fetchAll()
+    const next = { aiRequestTimeoutMs: 132_000, proxy: { mode: 'direct' as const, url: '' } }
+    await store.getState().setNetwork(next)
+    old.reject(new Error('retired request'))
+    expect((await saving)[0]).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+    expect(reset).toEqual(store.getInitialState().network)
+    expect(store.getState().network).toEqual(next)
+    expect(updateUser).toHaveBeenCalledTimes(2)
+  })
+
+  it('suspends automatic updates and drops the old proxy until the current connection loads', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setApiConnection } = await import('../api/client')
+    const proxy = { mode: 'manual', url: 'http://alpha.invalid:8080' }
+    getUser.mockResolvedValueOnce({ autoUpdateEnabled: true, updateProxy: proxy })
+    await store.getState().fetchAll()
+    const old = createDeferred<object>()
+    getUser.mockReturnValueOnce(old.promise)
+    const slowRead = store.getState().fetchAll()
+    setApiConnection('https://beta.invalid', null)
+    expect(store.getState()).toMatchObject({ autoUpdateEnabled: false, updateProxy: { mode: 'system', url: '' } })
+    getUser.mockRejectedValueOnce(new Error('offline'))
+    await expect(store.getState().fetchAll()).rejects.toThrow('offline')
+    old.resolve({ autoUpdateEnabled: true, updateProxy: proxy })
+    await slowRead
+    expect(store.getState().autoUpdateEnabled).toBe(false)
+    await store.getState().fetchAll()
+    expect(store.getState().autoUpdateEnabled).toBe(true)
+    expect(updateUser).not.toHaveBeenCalled()
+  })
+
+  it('does not roll back the new update proxy when an old save fails', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const old = createDeferred<void>()
+    updateUser.mockReturnValueOnce(old.promise)
+    const saving = store.getState().setUpdateProxy({ mode: 'manual', url: 'http://alpha.invalid:8080' })
+    endConnection()
+    const proxy = { mode: 'manual', url: 'http://beta.invalid:8080' }
+    getUser.mockResolvedValueOnce({ updateProxy: proxy })
+    await store.getState().fetchAll()
+    old.reject(new Error('old proxy failed'))
+    await expect(saving).rejects.toThrow('old proxy failed')
+    expect(store.getState().updateProxy).toEqual(proxy)
+  })
+
+  it('drops an unconfirmed automatic update opt-in on connection replacement', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    getUser.mockResolvedValueOnce({ autoUpdateEnabled: false })
+    await store.getState().fetchAll()
+    const toggle = store.getState().setAutoUpdateEnabled(true)
+    endConnection()
+    await expect(toggle).rejects.toMatchObject({ name: 'AbortError' })
+    expect(store.getState().autoUpdateEnabled).toBe(false)
+    expect(updateUser).not.toHaveBeenCalled()
+    await store.getState().fetchAll()
+    expect(store.getState().autoUpdateEnabled).toBe(true)
+  })
+
+  it.each(['fulfilled', 'rejected'])('ignores a %s old terminal write when rolling back on B', async outcome => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const previous = createDeferred<void>()
+    updateUser.mockReturnValueOnce(previous.promise)
+    const old = Promise.allSettled([store.getState().setDesktopTerminal({ fontFamily: 'Alpha' })])
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    endConnection()
+    getUser.mockResolvedValueOnce({ desktopTerminal: { startupShell: 'cmd', fontFamily: 'Beta' } })
+    await store.getState().fetchAll()
+    const beta = store.getState().desktopTerminal
+    if (outcome === 'fulfilled') previous.resolve()
+    else previous.reject(new Error('old host error'))
+    await old
+    expect(store.getState().desktopTerminal).toEqual(beta)
+    updateUser.mockRejectedValueOnce(new Error('new host error'))
+    await expect(store.getState().setDesktopTerminal({ fontSize: 22 })).rejects.toThrow('new host error')
+    expect(store.getState().desktopTerminal).toEqual(beta)
+    expect(updateUser).toHaveBeenLastCalledWith({ desktopTerminal: { ...beta, fontSize: 22 } })
+  })
+
+  it('never merges old shell or font values into a partial edit before B loads', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    await store.getState().setDesktopTerminal({ fontFamily: 'Alpha', customShellPath: 'Alpha.exe' })
+    endConnection()
+    await store.getState().setDesktopTerminal({ startupShell: 'cmd' })
+    expect(updateUser.mock.calls[1]?.[0].desktopTerminal).toEqual({ startupShell: 'cmd' })
+    expect(store.getState().desktopTerminal).toMatchObject({ startupShell: 'cmd', fontFamily: '', customShellPath: '' })
+    await store.getState().setDesktopTerminal({ fontFamily: ' Beta ', fontSize: 18 })
+    expect(updateUser.mock.calls[2]?.[0].desktopTerminal).toEqual({ fontFamily: 'Beta', fontSize: 18 })
+  })
+
+  it('keeps newer shell and redaction choices when an older settings read finishes', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const pending = createDeferred<object>()
+    getUser.mockReturnValueOnce(pending.promise)
+    const refresh = store.getState().fetchAll()
+    const redaction = { enabled: true, personalInfo: false, customWords: ['current'] }
+    await store.getState().setLocalRedaction(redaction)
+    await store.getState().setDesktopTerminal({ startupShell: 'cmd' })
+    pending.resolve({ language: 'fr' })
+    await refresh
+    expect(store.getState()).toMatchObject({
+      responseLanguage: 'fr', desktopTerminal: { startupShell: 'cmd' }, localRedaction: redaction,
+    })
+  })
+
+  it('does not acknowledge an explicit negative reply or carry a failed font change into a queued shell save', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setDesktopTerminal } = store.getState()
+    await setDesktopTerminal({ fontFamily: 'Confirmed' })
+    updateUser.mockResolvedValueOnce({ ok: false })
+    const results = await Promise.allSettled([
+      setDesktopTerminal({ fontFamily: 'Rejected' }),
+      setDesktopTerminal({ startupShell: 'pwsh' }),
+    ])
+    expect(results.map(result => result.status)).toEqual(['rejected', 'fulfilled'])
+    expect(updateUser.mock.calls[2]?.[0].desktopTerminal).toMatchObject({ fontFamily: 'Confirmed', startupShell: 'pwsh' })
+    expect(store.getState().desktopTerminal).toMatchObject({ fontFamily: 'Confirmed', startupShell: 'pwsh' })
   })
 })
 

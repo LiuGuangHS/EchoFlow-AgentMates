@@ -126,6 +126,42 @@ describe('Modal', () => {
     await waitFor(() => expect(document.activeElement).toBe(trigger))
   })
 
+  it('bounds Tab to live controls and respects a child that consumed it', () => {
+    render(
+      <Modal open onClose={vi.fn()} title="Editor">
+        <input type="hidden" />
+        <button type="button" onKeyDown={event => event.preventDefault()}>Keep editing</button>
+        <button type="button" tabIndex={-1}>Programmatic only</button>
+        <button type="button" disabled tabIndex={0}>Unavailable</button>
+        <div hidden><button type="button">Hidden</button></div>
+      </Modal>,
+    )
+    const close = screen.getByRole('button', { name: 'Close dialog' })
+    const last = screen.getByRole('button', { name: 'Keep editing' })
+    fireEvent.keyDown(close, { key: 'Tab', shiftKey: true })
+    expect(last).toHaveFocus()
+    fireEvent.keyDown(last, { key: 'Tab' })
+    expect(last).toHaveFocus()
+  })
+
+  it('does not steal focus from a newer dialog when the one underneath is removed', () => {
+    const view = (first: boolean, second: boolean) => (
+      <>
+        <button type="button">Open</button>
+        <Modal open={first} onClose={vi.fn()} title="First">First</Modal>
+        <Modal open={second} onClose={vi.fn()} title="Second">Second</Modal>
+      </>
+    )
+    const { rerender } = render(view(false, false))
+    screen.getByRole('button').focus()
+    rerender(view(true, false))
+    rerender(view(true, true))
+    const next = within(screen.getByRole('dialog', { name: 'Second' })).getByRole('button')
+    expect(next).toHaveFocus()
+    rerender(view(false, true))
+    expect(next).toHaveFocus()
+  })
+
   it('keeps a busy confirmation open for Escape, backdrop, and close-button attempts', async () => {
     const onClose = vi.fn()
     const view = (open: boolean) => (

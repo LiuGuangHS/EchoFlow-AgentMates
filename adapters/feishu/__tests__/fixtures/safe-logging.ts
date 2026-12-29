@@ -37,48 +37,59 @@ const feishu = await import('../../index.js')
 await ready
 Lark.Client.prototype.request = originalRequest
 
-const requestConfig = {
-  method: 'post',
-  url: 'https://fixture.invalid/open-apis/auth/v3/tenant_access_token/internal?token=fixture-url-query',
-  headers: { Authorization: 'Bearer fixture-authorization' },
-  data: JSON.stringify({ app_id: process.env.FEISHU_APP_ID, app_secret: process.env.FEISHU_APP_SECRET }),
+function transportError(path: string, data: unknown) {
+  const config = {
+    method: 'post',
+    url: `https://fixture.invalid${path}?token=fixture-url-query`,
+    headers: { Authorization: 'Bearer fixture-authorization' },
+    data: JSON.stringify({ app_id: process.env.FEISHU_APP_ID, app_secret: process.env.FEISHU_APP_SECRET }),
+  }
+  return new AxiosError('Request failed with status code 400', 'ERR_BAD_REQUEST', config,
+    { body: 'fixture-request-body' }, { status: 400, data, config })
 }
-const error = new AxiosError('Request failed with status code 400', 'ERR_BAD_REQUEST', requestConfig,
-  { body: 'fixture-request-body' },
-  { status: 400, data: { detail: 'fixture-response-body' }, config: requestConfig },
-)
+
+// Both token acquisition and generated methods must propagate the original
+// transport error. Never let Bun print the raw Axios config on a mismatch.
+async function expectTransportError(request: Promise<unknown>, expected: Error) {
+  try {
+    await request
+  } catch (caught) {
+    if (caught === expected) return
+    throw new Error('SDK rejected with a different error')
+  }
+  throw new Error('Expected the SDK request to reject')
+}
+
+const tokenPath = '/open-apis/auth/v3/tenant_access_token/internal'
+const error = transportError(tokenPath, { detail: 'fixture-response-body' })
 let tokenRequests = 0
-Lark.defaultHttpInstance.request = (async (options: { url?: string }) => {
-  if (!options.url?.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+Lark.defaultHttpInstance.request = (async (options: { url?: string; method?: string }) => {
+  if (options.method !== 'POST' || !options.url?.endsWith(tokenPath)) {
     throw new Error('Unexpected fixture transport request')
   }
   tokenRequests++
   throw error
 }) as typeof Lark.defaultHttpInstance.request
 
-try {
-  await feishu.larkClient.request({ method: 'GET', url: '/open-apis/bot/v3/info' })
-  throw new Error('Expected the SDK token request to reject')
-} catch (caught) {
-  if (caught !== error) throw caught
-}
+await expectTransportError(feishu.larkClient.request({ method: 'GET', url: '/open-apis/bot/v3/info' }), error)
 startupWs.logger.error('ws fixture', error)
 dispatcher.logger.error('dispatcher fixture', error, process.env.FEISHU_ENCRYPT_KEY, process.env.FEISHU_VERIFICATION_TOKEN)
 
 // Exercise the SDK's alternate error shape: generated API methods convert an
 // AxiosError to [HTTP summary, response.data] before passing it to their logger.
-const generatedClient = new Lark.Client({
-  appId: process.env.FEISHU_APP_ID!, appSecret: process.env.FEISHU_APP_SECRET!,
-  disableTokenCache: true,
-  logger: feishu.larkClient.logger,
-  httpInstance: { request: async () => { throw error } } as unknown as Lark.HttpInstance,
-})
-try {
-  await generatedClient.im.message.create({
+for (const body of [{ detail: 'fixture-response-body' }, 'fixture-text-response-body']) {
+  const failure = transportError('/open-apis/im/v1/messages', body)
+  const generatedClient = new Lark.Client({
+    appId: process.env.FEISHU_APP_ID!, appSecret: process.env.FEISHU_APP_SECRET!,
+    disableTokenCache: true,
+    logger: feishu.larkClient.logger,
+    httpInstance: { request: async () => { throw failure } } as unknown as Lark.HttpInstance,
+  })
+  await expectTransportError(generatedClient.im.message.create({
     params: { receive_id_type: 'chat_id' },
     data: { receive_id: 'fixture', msg_type: 'text', content: '{}' },
-  })
-} catch (caught) { if (caught !== error) throw caught }
+  }), failure)
+}
 
 feishu.larkClient.im.message.create = async () => { throw error }
 await feishu.handleMessage({

@@ -5,7 +5,7 @@ param(
 )
 
 # Environment:
-#   SKIP_INSTALL=1        Skip root/desktop dependency installation.
+#   SKIP_INSTALL=1        Reuse root, desktop, adapters and mobile dependencies.
 #   REBUILD_NATIVE=1      Rebuild Electron native dependencies before packaging.
 #   SKIP_PACKAGE_SMOKE=1  Skip static package-smoke verification after copying artifacts.
 
@@ -87,38 +87,18 @@ Assert-Command bunx
 Import-VsDevEnvironment
 
 if ($env:SKIP_INSTALL -ne '1') {
-  Write-Step 'Installing root dependencies...'
-  Push-Location $repoRoot
-  try {
-    & bun install
-    if ($LASTEXITCODE -ne 0) {
-      throw "[build-windows-x64] bun install failed in repo root (exit $LASTEXITCODE)"
+  # The renderer and server bundle import adapters. The desktop build exports mobile H5.
+  foreach ($project in '.', 'desktop', 'adapters', 'mobile') {
+    Write-Step "Installing dependencies in $project..."
+    Push-Location (Join-Path $repoRoot $project)
+    try {
+      & bun install --frozen-lockfile
+      if ($LASTEXITCODE -ne 0) {
+        throw "[build-windows-x64] bun install failed in $project (exit $LASTEXITCODE)"
+      }
+    } finally {
+      Pop-Location
     }
-  } finally {
-    Pop-Location
-  }
-
-  Write-Step 'Installing desktop dependencies...'
-  Push-Location $desktopDir
-  try {
-    & bun install
-    if ($LASTEXITCODE -ne 0) {
-      throw "[build-windows-x64] bun install failed in desktop (exit $LASTEXITCODE)"
-    }
-  } finally {
-    Pop-Location
-  }
-
-  # `bun run build` exports the phone app (mobile/) into dist/m as the phone H5.
-  Write-Step 'Installing mobile dependencies...'
-  Push-Location (Join-Path $repoRoot 'mobile')
-  try {
-    & bun install --frozen-lockfile
-    if ($LASTEXITCODE -ne 0) {
-      throw "[build-windows-x64] bun install failed in mobile (exit $LASTEXITCODE)"
-    }
-  } finally {
-    Pop-Location
   }
 }
 

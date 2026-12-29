@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import type { Tool, ToolUseContext } from '../Tool.js'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { buildTool, type Tool, type ToolUseContext } from '../Tool.js'
 import type { QueryParams } from '../query.js'
 import type { OpenAICodexTurnState } from '../services/openaiAuth/turnState.js'
 import { requestTeamPlanTurnPause } from '../utils/swarm/teamPlanTurnBoundary.js'
@@ -61,24 +62,7 @@ afterAll(async () => {
 })
 
 function context(tools: Tool[] = []): ToolUseContext {
-  let state = getDefaultAppState()
-  return {
-    options: {
-      commands: [], debug: false, mainLoopModel: 'gpt-6-astra', tools,
-      verbose: false, thinkingConfig: { type: 'disabled' },
-      mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    abortController: new AbortController(),
-    readFileState: new Map(),
-    getAppState: () => state,
-    setAppState: update => { state = update(state) },
-    setInProgressToolUseIDs: () => {},
-    setResponseLength: () => {},
-    updateFileHistoryState: () => {},
-    updateAttributionState: () => {},
-    messages: [],
-  } as ToolUseContext
+  return createToolUseContext(getDefaultAppState(), { mainLoopModel: 'gpt-6-astra', tools })
 }
 
 function params(
@@ -93,7 +77,7 @@ function params(
     deps: {
       callModel,
       microcompact: async messages => ({ messages }),
-      autocompact: async () => ({}),
+      autocompact: async () => ({ wasCompacted: false }),
       uuid: randomUUID,
     },
   }
@@ -110,17 +94,19 @@ describe('query OpenAI routing state lifetime', () => {
   test('team review submission yields all tool results and ends before another model request without aborting the session', async () => {
     let calls = 0
     let executions = 0
-    const tool = {
+    const tool = buildTool({
       name: 'FixtureSubmitTeamPlan', inputSchema: z.object({}), maxResultSizeChars: 1000,
       isConcurrencySafe: () => false, isReadOnly: () => false, isEnabled: () => true,
       userFacingName: () => 'submit team plan', description: async () => 'fixture',
+      prompt: async () => 'Run the fixture tool',
+      renderToolUseMessage: () => null,
       call: async (_input: unknown, ctx: ToolUseContext) => {
         executions++
         requestTeamPlanTurnPause(ctx.abortController)
         return { data: 'review_pending' }
       },
       mapToolResultToToolResultBlockParam: (data: string, id: string) => ({ type: 'tool_result', tool_use_id: id, content: data }),
-    } as unknown as Tool
+    })
     const ctx = context([tool])
     const model: NonNullable<QueryParams['deps']>['callModel'] = async function* () {
       calls++
@@ -143,10 +129,12 @@ describe('query OpenAI routing state lifetime', () => {
 
   test('keeps routing state through a real tool continuation and resets it for the next user turn', async () => {
     let toolCalls = 0
-    const tool = {
+    const tool = buildTool({
       name: 'FixtureTool', inputSchema: z.object({}), maxResultSizeChars: 1000,
       isConcurrencySafe: () => true, isReadOnly: () => true, isEnabled: () => true,
       userFacingName: () => 'fixture', description: async () => 'fixture',
+      prompt: async () => 'Run the fixture tool',
+      renderToolUseMessage: () => null,
       call: async () => {
         toolCalls++
         return { data: 'fixture-result' }
@@ -154,7 +142,7 @@ describe('query OpenAI routing state lifetime', () => {
       mapToolResultToToolResultBlockParam: (data: string, id: string) => ({
         type: 'tool_result', tool_use_id: id, content: data,
       }),
-    } as unknown as Tool
+    })
     const toolUseContext = context([tool])
     const states: OpenAICodexTurnState[] = []
     let modelCalls = 0

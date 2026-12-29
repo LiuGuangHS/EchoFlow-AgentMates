@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
 import type { RemoteMcpAction, RemoteMcpChoice } from '../../src/lib/desktopHost/remoteHosts'
-import { RemoteHostFault } from './remoteHostConnection'
+import { RemoteHostFault, RemoteSyncNotExecuted } from './remoteHostConnection'
 
 type Candidate = { choice: RemoteMcpChoice; config: unknown; receipt?: string }
 type Send = (path: string, item: RemoteSyncEntry) => Promise<Record<string, unknown>>
@@ -13,7 +13,7 @@ export class RemoteMcpTransfer {
   private candidates = new Map<string, Candidate>()
   private running = false
 
-  constructor(private readonly send: Send) {}
+  constructor(private readonly send: Send, private readonly recoverAddition = false) {}
 
   list(items: RemoteSyncEntry[]) {
     if (this.running) throw new RemoteHostFault('failed')
@@ -22,7 +22,7 @@ export class RemoteMcpTransfer {
     return items.map(({ name, data }) => {
       const id = randomUUID()
       const prior = saved.get(name)
-      const candidate: Candidate = prior && isDeepStrictEqual(prior.config, data)
+      const candidate: Candidate = prior?.choice.operation && isDeepStrictEqual(prior.config, data)
         ? { ...prior, choice: { ...prior.choice, id } }
         : { choice: { id, name, status: 'idle', operation: 'preflight' }, config: data }
       this.candidates.set(id, candidate)
@@ -32,13 +32,17 @@ export class RemoteMcpTransfer {
 
   async run(id: string, operation: RemoteMcpAction) {
     const candidate = this.candidates.get(id)
-    if (!candidate || this.running || candidate.choice.operation !== operation) throw new RemoteHostFault('failed')
+    if (!candidate || this.running) throw new RemoteHostFault('failed')
     const { choice } = candidate
     const preview = operation === 'preflight'
+    // Legacy hosts allow manual apply retries. Checking instead must never replay the write.
+    const checkLegacyApply = preview && choice.operation === 'apply' && choice.unconfirmed
+    if (choice.operation !== operation && !checkLegacyApply) throw new RemoteHostFault('failed')
     const data = preview
-      ? { scope: 'user', action: operation, config: candidate.config }
+      ? { scope: 'user', action: operation, config: candidate.config, ...(this.recoverAddition && { recoverAddition: true }) }
       : { scope: 'user', action: operation, receipt: candidate.receipt }
-    if (operation === 'replace' || operation === 'rollback') choice.operation = 'preflight'
+    // A missing response can follow a committed write. Reconcile before another mutation.
+    if (operation !== 'apply' || this.recoverAddition) choice.operation = 'preflight'
     this.running = true
     try {
       const reply = await this.send(preview ? '/sync/preview' : '/sync/apply', { kind: 'mcp', name: choice.name, data })
@@ -52,8 +56,13 @@ export class RemoteMcpTransfer {
         }
         choice.changes = ['type', 'command', 'args', 'env', 'url', 'headers'].filter(key =>
           Array.isArray(reply.changes) && reply.changes.includes(key))
+        if (choice.unconfirmed && choice.checks.connection !== 'ok') {
+          choice.status = 'failed'
+          return choice
+        }
         if ((reply.status === 'ready' || reply.status === 'conflict' || reply.status === 'added') &&
             choice.checks.connection === 'ok' && typeof reply.receipt === 'string' && receiptPattern.test(reply.receipt)) {
+          delete choice.unconfirmed
           candidate.receipt = reply.receipt
           choice.status = reply.status
           choice.operation = ({ ready: 'apply', conflict: 'replace', added: 'rollback' } as const)[reply.status]
@@ -61,9 +70,11 @@ export class RemoteMcpTransfer {
         }
       }
       if (reply.status === 'added' && operation !== 'rollback') {
+        delete choice.unconfirmed
         choice.status = 'added'
         choice.operation = preview ? undefined : 'rollback'
       } else if (reply.status === 'restored' && operation === 'rollback') {
+        delete choice.unconfirmed
         choice.status = 'restored'
         choice.operation = 'preflight'
       } else if (reply.status === 'unsupported' || reply.status === 'conflict') {
@@ -71,10 +82,12 @@ export class RemoteMcpTransfer {
         choice.operation = 'preflight'
       } else {
         choice.status = 'failed'
+        if (!preview && reply.status !== 'failed') choice.unconfirmed = true
       }
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error
       choice.status = 'failed'
+      if (!preview && !(error instanceof RemoteSyncNotExecuted)) choice.unconfirmed = true
     } finally {
       if (choice.operation === 'preflight') candidate.receipt = undefined
       this.running = false

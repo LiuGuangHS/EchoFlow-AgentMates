@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import WebSocketClient from 'ws'
 import {
   getCwdState,
   getOriginalCwd,
@@ -159,8 +160,8 @@ async function enableH5Access(options: {
 }
 
 async function openLiveSocket(url: string, origin?: string) {
-  const socket = new WebSocket(url, { headers: origin ? { Origin: origin } : {} })
-  const closed = new Promise<CloseEvent>(resolve => socket.addEventListener('close', resolve, { once: true }))
+  const socket = new WebSocketClient(url, { headers: origin ? { Origin: origin } : {} })
+  const closed = new Promise<WebSocketClient.CloseEvent>(resolve => socket.addEventListener('close', resolve, { once: true }))
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => { socket.close(); reject(new Error('Socket did not connect')) }, 2000)
     socket.addEventListener('message', event => {
@@ -366,7 +367,7 @@ describe('remote H5 auth and CORS integration', () => {
 
     function collectFrames(headers: Record<string, string>, submit = false) {
       return new Promise<unknown[]>((resolve, reject) => {
-        const socket = new WebSocket(`${wsBaseUrl}/ws/${sessionId}`, { headers })
+        const socket = new WebSocketClient(`${wsBaseUrl}/ws/${sessionId}`, { headers })
         const frames: unknown[] = []
         const timer = setTimeout(() => {
           socket.close()
@@ -663,7 +664,7 @@ describe('remote H5 auth and CORS integration', () => {
     await restartRemoteServer()
     const token = await enableH5Access({ allowedOrigins: [PHONE_ORIGIN] })
     const stream = 'AAAAAAAAAAAAAAAAAAAAAA'
-    const original = new WebSocket(`${wsBaseUrl}/ws/resume-revoke?token=${token}&stream=${stream}&ack=0`, {
+    const original = new WebSocketClient(`${wsBaseUrl}/ws/resume-revoke?token=${token}&stream=${stream}&ack=0`, {
       headers: { Origin: PHONE_ORIGIN },
     })
     let epoch = ''
@@ -678,7 +679,7 @@ describe('remote H5 auth and CORS integration', () => {
       })
       original.addEventListener('error', () => { clearTimeout(timer); reject(new Error('H5 resume stream upgrade failed')) }, { once: true })
     })
-    const originalClosed = new Promise<CloseEvent>(resolve => original.addEventListener('close', resolve, { once: true }))
+    const originalClosed = new Promise<WebSocketClient.CloseEvent>(resolve => original.addEventListener('close', resolve, { once: true }))
     await attached
     original.close()
     await originalClosed
@@ -686,11 +687,11 @@ describe('remote H5 auth and CORS integration', () => {
     const service = new H5AccessService()
     await service.disable()
     expect((await service.enable()).token).toBe(token)
-    const resumed = new WebSocket(
+    const resumed = new WebSocketClient(
       `${wsBaseUrl}/ws/resume-revoke?token=${token}&stream=${stream}&ack=0&epoch=${epoch}`,
       { headers: { Origin: PHONE_ORIGIN } },
     )
-    const resumedClosed = new Promise<CloseEvent>(resolve => resumed.addEventListener('close', resolve, { once: true }))
+    const resumedClosed = new Promise<WebSocketClient.CloseEvent>(resolve => resumed.addEventListener('close', resolve, { once: true }))
     const refused = new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => { resumed.close(); reject(new Error('Revoked stream resume was not refused')) }, 2000)
       resumed.addEventListener('message', event => {

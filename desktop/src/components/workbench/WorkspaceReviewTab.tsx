@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/Button'
 import { WorkspaceMenuItem } from '@/components/workbench/WorkspaceMenuItem'
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
@@ -36,7 +36,7 @@ import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
 import { formatBytes } from '../../lib/formatBytes'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
-import type { WorkspaceDiffCommentSelection } from '@/components/workspace/WorkspaceDiffSurface'
+import type { WorkspaceDiffCommentSelection, WorkspaceDiffDraft } from '@/components/workspace/WorkspaceDiffSurface'
 import type { WorkspaceDiffMode } from '@/components/workspace/workspaceDiffLayout'
 import { WorkspaceDiffSurface } from '../workspace/WorkspaceDiffSurface'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
@@ -48,8 +48,8 @@ import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { useMenuKeyboard } from './menuKeyboard'
 import { useRovingTree } from './treeKeyboard'
 import { useWorkspaceReviewRefresh } from '@/lib/workspace/useWorkspaceReviewRefresh'
-import { useWorkspaceReviewStore } from '../../stores/workspaceReviewStore'
-import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { isIndexOnlyReviewFile, useWorkspaceReviewStore, type WorkspaceReviewRevertConfirmation } from '../../stores/workspaceReviewStore'
+import { isWorkspaceVisible, useWorkspaceStore } from '../../stores/workspaceStore'
 import {
   reviewSourceKey,
   type WorkspaceReviewSource,
@@ -220,7 +220,11 @@ export function WorkspaceReviewTab({
   const [refError, setRefError] = useState<string | null>(null)
   const [refSubmitting, setRefSubmitting] = useState(false)
   const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set())
-  const [pendingRevert, setPendingRevert] = useState<string[] | null>(null)
+  const [pendingRevert, setPendingRevert] = useState<{
+    scope: string
+    paths: string[]
+    confirmation: WorkspaceReviewRevertConfirmation
+  } | null>(null)
   const [operationError, setOperationError] = useState<string | null>(null)
   const sourceMenuRef = useRef<HTMLDivElement>(null)
   const sourceTriggerRef = useRef<HTMLButtonElement>(null)
@@ -231,6 +235,8 @@ export function WorkspaceReviewTab({
   const source = tab.source
   useWorkspaceReviewRefresh(sessionId, source, active)
   const reviewScope = JSON.stringify([sessionId, tab.id, reviewSourceKey(source)])
+  // A status refresh can unmount every file. Drafts live only in this comparison.
+  const drafts = useMemo(() => new Map<string, WorkspaceDiffDraft>(), [reviewScope])
   const setFileOpen = useCallback((path: string, open: boolean | undefined) => {
     setOpenByScope(current => {
       if (current[reviewScope]?.[path] === open) return current
@@ -244,14 +250,18 @@ export function WorkspaceReviewTab({
   const entry = useWorkspaceReviewStore((state) => state.getEntry(sessionId, source))
   const load = useWorkspaceReviewStore((state) => state.load)
   const loadDiff = useWorkspaceReviewStore((state) => state.loadDiff)
+  const writing = useWorkspaceReviewStore((state) => state.isWriting(sessionId))
   const writable = !entry.readOnly
-  // Computed from the status already on screen, before the write: a deletion of
-  // an untracked file is the one revert outcome Git cannot undo, so the dialog
-  // has to say so and name the files rather than promising a recoverable copy.
-  const revertPlan = useMemo(
-    () => useWorkspaceReviewStore.getState().describeRevert(sessionId, source, pendingRevert ?? []),
-    [pendingRevert, sessionId, source],
-  )
+  const canRevert = active && writable && !writing && !entry.stale && !entry.loading &&
+    entry.error === null && entry.status?.state === 'ok'
+  const discard = canRevert && pendingRevert?.scope === reviewScope ? pendingRevert : null
+  const { deletePaths = [], revertPaths = [] } = discard?.confirmation.plan ?? {}
+
+  // Leaving a review or refreshing it ends the decision, even on a return
+  // to the same tab. Loading an individual diff does not change the status.
+  useLayoutEffect(() => {
+    setPendingRevert(null)
+  }, [reviewScope, canRevert, entry.status])
 
   const closeSourceMenu = useCallback(() => setSourceMenuOpen(false), [])
   const closeRefEditor = useCallback(() => {
@@ -323,6 +333,19 @@ export function WorkspaceReviewTab({
   const files = entry.status?.files ?? []
   const writableFiles = files.filter(file => !file.sessionOnly)
   const untracked = useMemo(() => new Set(entry.status?.untracked ?? []), [entry.status])
+  const canRevertInBulk = (file: ReviewFile) => !untracked.has(file.path) && !isIndexOnlyReviewFile(source, file)
+
+  const requestRevert = (path?: string) => {
+    const store = useWorkspaceReviewStore.getState()
+    if (!canRevert || pendingRevert || store.getEntry(sessionId, source).status !== entry.status) return
+    const paths = path === undefined
+      ? writableFiles.filter(canRevertInBulk).map(file => file.path)
+      : [path]
+    const confirmation = store.prepareRevert(sessionId, source, paths)
+    if (!confirmation || (path === undefined && confirmation.plan.deletePaths.length)) return
+    setOperationError(null)
+    setPendingRevert({ scope: reviewScope, paths, confirmation })
+  }
 
   /**
    * The typed query narrows the content; the change-tree selection does not.
@@ -366,9 +389,10 @@ export function WorkspaceReviewTab({
   const runWrite = useCallback(async (
     operation: 'stage' | 'unstage' | 'revert',
     paths: string[],
+    confirmation?: WorkspaceReviewRevertConfirmation,
   ) => {
     setOperationError(null)
-    const result = await useWorkspaceReviewStore.getState()[operation](sessionId, source, paths)
+    const result = await useWorkspaceReviewStore.getState()[operation](sessionId, source, paths, confirmation)
     if (result.state === 'refused') {
       // A refusal used to be a silent `null`: the button moved and nothing
       // happened, with no way to tell whether it had worked.
@@ -656,6 +680,8 @@ export function WorkspaceReviewTab({
                   source={source}
                   viewed={entry.viewedPaths.includes(file.path)}
                   diff={entry.diffsByPath[file.path]?.diff}
+                  snapshot={entry.status?.snapshot}
+                  drafts={drafts}
                   diffUnavailable={entry.diffsByPath[file.path]?.state === 'missing' || entry.diffsByPath[file.path]?.state === 'error'}
                   diffTruncated={entry.diffsByPath[file.path]?.truncated}
                   diffPartial={entry.diffsByPath[file.path]?.partial}
@@ -664,7 +690,7 @@ export function WorkspaceReviewTab({
                   onReachedView={() => requestDiff(file)}
                   onStage={() => { void runWrite('stage', [file.path]) }}
                   onUnstage={() => { void runWrite('unstage', [file.path]) }}
-                  onRevert={() => setPendingRevert([file.path])}
+                  onRevert={canRevert ? () => requestRevert(file.path) : undefined}
                   onHunk={async (patch) => {
                     const result = await useWorkspaceReviewStore.getState()[source.kind === 'staged' ? 'unstageHunk' : 'stageHunk'](sessionId, source, patch)
                     if (result.state !== 'stale' && result.state !== 'refused' && result.error) setOperationError(result.error)
@@ -694,12 +720,8 @@ export function WorkspaceReviewTab({
                   variant="ghost" size="sm"
                   className="shrink-0 whitespace-nowrap"
                   data-testid="workspace-review-revert-all"
-                  disabled={entry.stale || entry.loading}
-                  onClick={() => setPendingRevert(
-                    // Untracked files are deliberately excluded: a bulk discard
-                    // must not delete files Git has never seen.
-                    writableFiles.filter((file) => !untracked.has(file.path)).map((file) => file.path),
-                  )}
+                  disabled={!canRevert || !writableFiles.some(canRevertInBulk)}
+                  onClick={() => requestRevert()}
                   icon={<Undo2 size={14} strokeWidth={1.75} aria-hidden="true" />}
                 >
                   {t('workspace.review.revertAll')}
@@ -805,26 +827,29 @@ export function WorkspaceReviewTab({
       </div>
 
       <ConfirmDialog
-        open={pendingRevert !== null}
+        open={discard !== null}
         onClose={() => setPendingRevert(null)}
         onConfirm={async () => {
-          const paths = pendingRevert
           setPendingRevert(null)
-          if (paths) await runWrite('revert', paths)
+          const workspace = useWorkspaceStore.getState()
+          const current = workspace.getActiveTab(sessionId, tab.dock)
+          if (!discard || !isWorkspaceVisible(workspace.getSession(sessionId)) ||
+              current?.kind !== 'review' || current.id !== tab.id || reviewSourceKey(current.source) !== reviewSourceKey(source)) return
+          await runWrite('revert', discard.paths, discard.confirmation)
         }}
-        title={revertPlan.deletePaths.length > 0
+        title={deletePaths.length > 0
           ? t('workspace.review.revertDeleteTitle')
           : t('workspace.review.revertTitle')}
-        body={revertPlan.deletePaths.length > 0
+        body={deletePaths.length > 0
           ? [
-              t('workspace.review.revertDeleteBody', { count: revertPlan.deletePaths.length }),
-              t('workspace.review.revertDeleteList', { paths: revertPlan.deletePaths.join(', ') }),
-              revertPlan.revertPaths.length > 0
-                ? t('workspace.review.revertTrackedBody', { count: revertPlan.revertPaths.length })
+              t('workspace.review.revertDeleteBody', { count: deletePaths.length }),
+              t('workspace.review.revertDeleteList', { paths: deletePaths.join(', ') }),
+              revertPaths.length > 0
+                ? t('workspace.review.revertTrackedBody', { count: revertPaths.length })
                 : '',
             ].filter(Boolean).join('\n')
           : [
-              t('workspace.review.revertBody', { count: revertPlan.revertPaths.length }),
+              t('workspace.review.revertBody', { count: revertPaths.length }),
               t('workspace.review.revertUntrackedWarning'),
             ].join('\n')}
         confirmLabel={t('workspace.review.revert')}
@@ -843,6 +868,8 @@ function ReviewFileSection({
   source,
   viewed,
   diff,
+  snapshot,
+  drafts,
   diffTruncated,
   diffPartial,
   diffUnavailable,
@@ -868,6 +895,8 @@ function ReviewFileSection({
   source: WorkspaceReviewSource
   viewed: boolean
   diff?: string
+  snapshot?: string
+  drafts: Map<string, WorkspaceDiffDraft>
   /** The file was past the diff cap; `diff` is a header with no hunk. */
   diffTruncated?: boolean
   diffPartial?: boolean
@@ -877,7 +906,7 @@ function ReviewFileSection({
   onReachedView: () => void
   onStage: () => void
   onUnstage: () => void
-  onRevert: () => void
+  onRevert?: () => void
   onToggleViewed: () => void
   onHunk: (patch: string) => Promise<void>
   diffMode: WorkspaceDiffMode
@@ -888,7 +917,7 @@ function ReviewFileSection({
   onAddComment: (selection: WorkspaceDiffCommentSelection, note: string) => void
 }) {
   const t = useTranslation()
-  const unstage = source.kind === 'staged' || (source.kind === 'uncommitted' && file.staged && !file.unstaged)
+  const unstage = isIndexOnlyReviewFile(source, file)
   const hunks = useMemo(() => diff && !file.oldPath && !file.binary && !file.conflicted && !diffPartial && !diffTruncated && (source.kind === 'staged' || source.kind === 'unstaged') ? splitReviewHunks(diff) : [], [diff, diffPartial, diffTruncated, file.oldPath, file.binary, file.conflicted, source.kind])
   const [hunkPending, setHunkPending] = useState(false)
   const display = file.oldPath ? `${file.oldPath} → ${file.path}` : file.path
@@ -1021,12 +1050,13 @@ function ReviewFileSection({
           />
           {writable ? (
             <>
-              {source.kind !== 'staged' ? <IconButton
+              {!unstage ? <IconButton
                 icon={<Undo2 size={14} strokeWidth={1.75} />}
                 label={t('workspace.review.revert')}
                 size="xs"
                 tone="muted"
                 hoverTone="danger"
+                disabled={!onRevert}
                 onClick={onRevert}
               /> : null}
               <IconButton
@@ -1081,6 +1111,8 @@ function ReviewFileSection({
           } : undefined}
           onAddComment={onAddComment}
           value={diff}
+          snapshot={snapshot}
+          drafts={drafts}
           path={file.path}
           hideSingleFileHeader
           // Sideways only: the gutter buttons' enlarged hit areas poke a few px

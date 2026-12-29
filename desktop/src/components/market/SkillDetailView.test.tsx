@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 
 vi.mock('../markdown/MarkdownRenderer', () => ({
@@ -14,7 +15,7 @@ vi.mock('../chat/CodeViewer', () => ({
   ),
 }))
 
-import { SkillDetailView } from './SkillDetailView'
+import { SkillDetailView, type SkillDetailViewProps } from './SkillDetailView'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { PreviewFileContent } from './FilePreview'
 
@@ -30,8 +31,8 @@ function loadFileFromMemory(path: string): Promise<PreviewFileContent> {
   return Promise.resolve({ path, content: 'print("hi")', language: 'python', size: 200, truncated: true })
 }
 
-function renderView(overrides: Partial<Parameters<typeof SkillDetailView>[0]> = {}) {
-  return render(
+function view(overrides: Partial<SkillDetailViewProps> = {}) {
+  return (
     <SkillDetailView
       name="Demo Skill"
       version="1.0.0"
@@ -46,8 +47,12 @@ function renderView(overrides: Partial<Parameters<typeof SkillDetailView>[0]> = 
       onBack={vi.fn()}
       backLabel="Back"
       {...overrides}
-    />,
+    />
   )
+}
+
+function renderView(overrides?: Partial<SkillDetailViewProps>) {
+  return render(view(overrides))
 }
 
 beforeEach(() => {
@@ -217,6 +222,124 @@ describe('SkillDetailView', () => {
   })
 })
 
+describe('SkillDetailView tabs', () => {
+  const security = { key: 'security', label: 'Security', content: <p>Scan results</p> }
+  const changes = { key: 'changes', label: 'Changes', content: <input aria-label="Notes" /> }
+
+  it('links each tab to its own panel in two identical views and loads only the opened file preview', async () => {
+    const loadFile = vi.fn(loadFileFromMemory)
+    const props = { extraTabs: [security], loadFile }
+    const { rerender } = renderView(props)
+    renderView(props)
+    const [first, second] = screen.getAllByTestId('skill-detail-view')
+    for (const root of [first!, second!]) {
+      const tabs = within(root).getAllByRole('tab')
+      const panels = within(root).getAllByRole('tabpanel', { hidden: true })
+      for (const tab of tabs) {
+        const panel = document.getElementById(tab.getAttribute('aria-controls')!)
+        expect(panels).toContain(panel)
+        expect(document.getElementById(panel!.getAttribute('aria-labelledby')!)).toBe(tab)
+      }
+      expect(tabs.filter(tab => tab.tabIndex === 0)).toEqual([tabs[0]])
+    }
+    expect(loadFile).not.toHaveBeenCalled()
+    await userEvent.click(within(first!).getByTestId('skill-detail-tab-files'))
+    rerender(view({ ...props, extraTabs: [] }))
+    expect(within(first!).getByRole('tabpanel')).toHaveAccessibleName(/Files/)
+    expect(within(second!).getByRole('tabpanel')).toHaveAccessibleName('Overview')
+    expect(loadFile).toHaveBeenCalledTimes(1)
+  })
+
+  it('moves selection and focus to the next tab on removal, then back at the end', async () => {
+    const onTabChange = vi.fn()
+    const { rerender } = renderView({ extraTabs: [security, changes], onTabChange })
+    await userEvent.click(screen.getByRole('tab', { name: 'Security' }))
+    rerender(view({ extraTabs: [changes], onTabChange }))
+    expect(screen.getByRole('tab', { selected: true })).toHaveFocus()
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Changes')
+    await userEvent.click(screen.getByRole('textbox'))
+    rerender(view({ onTabChange }))
+    expect(screen.getByRole('tab', { selected: true })).toHaveFocus()
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName(/Files/)
+    expect(await screen.findByTestId('markdown-renderer')).toHaveAttribute('data-content', '# Overview doc')
+    rerender(view({ extraTabs: [security, changes], onTabChange }))
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName(/Files/)
+    expect(onTabChange.mock.calls).toEqual([['security'], ['changes'], ['files']])
+  })
+
+  it('repairs a disabled controlled selection once and follows later external changes', async () => {
+    const onTabChange = vi.fn()
+    const props = { activeTab: 'changes', extraTabs: [security, changes], onTabChange }
+    const { rerender } = renderView(props)
+    await userEvent.click(screen.getByRole('tab', { name: 'Changes' }))
+    const disabled = { ...changes, disabled: true }
+    rerender(view({ ...props, extraTabs: [security, disabled] }))
+    expect(screen.getByRole('tab', { name: 'Changes' })).toBeDisabled()
+    expect(screen.getByRole('tab', { name: 'Security', selected: true })).toHaveFocus()
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('Scan results')
+    rerender(view({ ...props, extraTabs: [security, disabled], onTabChange: key => onTabChange(key) }))
+    rerender(view({ ...props, activeTab: 'overview' }))
+    expect(screen.getByRole('tab', { name: 'Overview', selected: true })).toHaveFocus()
+    expect(onTabChange.mock.calls).toEqual([['security']])
+  })
+
+  it('keeps focus outside the changed instance when a controlled tab disappears', async () => {
+    const onTabChange = vi.fn()
+    const props = { activeTab: 'changes', extraTabs: [security, changes], onTabChange }
+    const { rerender } = renderView(props)
+    renderView({ name: 'Other' })
+    const other = within(screen.getByRole('tablist', { name: 'Other' })).getByRole('tab', { name: 'Overview' })
+    await userEvent.click(other)
+    rerender(view({ ...props, extraTabs: [security] }))
+    expect(screen.getByRole('tabpanel', { name: 'Security' })).toBeVisible()
+    expect(other).toHaveFocus()
+    expect(onTabChange.mock.calls).toEqual([['security']])
+  })
+
+  it.each(['removed', 'disabled'])('returns focus when a pending tab is %s before the parent accepts it', async state => {
+    const onTabChange = vi.fn()
+    const props = { activeTab: 'security', extraTabs: [security, changes], onTabChange }
+    const { rerender } = renderView(props)
+    await userEvent.click(screen.getByRole('tab', { name: 'Changes' }))
+    expect(screen.getByRole('tab', { name: 'Changes' })).toHaveFocus()
+    const extraTabs = state === 'removed' ? [security] : [security, { ...changes, disabled: true }]
+    rerender(view({ ...props, extraTabs }))
+    expect(screen.getByRole('tab', { name: 'Security', selected: true })).toHaveFocus()
+    expect(onTabChange.mock.calls).toEqual([['changes']])
+  })
+
+  it('roves over enabled tabs only and leaves modified shortcuts to the host', async () => {
+    const user = userEvent.setup()
+    const onTabChange = vi.fn()
+    const disabled = { ...security, disabled: true }
+    renderView({ extraTabs: [disabled, changes], onTabChange })
+    const first = screen.getByRole('tab', { name: 'Overview' })
+    const last = screen.getByRole('tab', { name: 'Changes' })
+    await user.tab()
+    expect(first).toHaveFocus()
+    for (const modifier of ['ctrlKey', 'metaKey', 'altKey']) {
+      for (const key of ['Home', 'End', 'ArrowRight']) {
+        expect(fireEvent.keyDown(first, { key, [modifier]: true })).toBe(true)
+      }
+    }
+    expect(first).toHaveFocus()
+    expect(onTabChange).not.toHaveBeenCalled()
+    await user.keyboard('{End}')
+    expect(last).toHaveFocus()
+    await user.keyboard('{ArrowLeft}')
+    expect(screen.getByRole('tab', { name: /Files/, selected: true })).toHaveFocus()
+    await user.keyboard('{ArrowRight}')
+    expect(last).toHaveFocus()
+    await user.keyboard('{Home}')
+    expect(first).toHaveFocus()
+    expect(onTabChange.mock.calls).toEqual([['changes'], ['files'], ['changes'], ['overview']])
+    await user.tab()
+    expect(screen.getByRole('tabpanel')).toHaveFocus()
+    await user.tab({ shift: true })
+    expect(first).toHaveFocus()
+  })
+})
+
 describe('SkillDetailView market extensions', () => {
   it('keeps the installed-skill layout when none of the optional props are passed', async () => {
     // The installed page passes none of them: source label above the title,
@@ -277,7 +400,7 @@ describe('SkillDetailView market extensions', () => {
     expect(screen.queryByTestId('skill-detail-overview')).not.toBeInTheDocument()
   })
 
-  it('follows a controlled tab and reports clicks without switching by itself', () => {
+  it('follows a controlled tab and reports clicks without switching by itself', async () => {
     const onTabChange = vi.fn()
     const { rerender } = renderView({
       activeTab: 'overview',
@@ -285,7 +408,8 @@ describe('SkillDetailView market extensions', () => {
       extraTabs: [{ key: 'changelog', label: 'Changelog', content: <p>v2 notes</p> }],
     })
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Changelog' }))
+    await userEvent.click(screen.getByRole('tab', { name: 'Changelog' }))
+    expect(onTabChange).toHaveBeenCalledTimes(1)
     expect(onTabChange).toHaveBeenCalledWith('changelog')
     expect(screen.getByTestId('skill-detail-overview')).toBeInTheDocument()
 

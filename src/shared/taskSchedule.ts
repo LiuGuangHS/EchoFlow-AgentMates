@@ -11,6 +11,31 @@ export type TaskNotificationConfig = {
   channels: ('desktop' | 'telegram' | 'feishu')[]
 }
 
+type ScheduleSnapshot = {
+  enabled?: boolean
+  scheduleState?: 'active' | 'paused' | 'completed'
+  schedule?: TaskSchedule
+  revision?: number
+  lastFiredAt?: string
+  nextRunAt?: number
+}
+
+export function taskIsActive(task: ScheduleSnapshot): boolean {
+  return task.enabled !== false && task.scheduleState !== 'paused' && task.scheduleState !== 'completed'
+}
+
+/** A claimed one-shot can still be active. Only legacy snapshots lack a server projection. */
+export function upcomingTaskRun(task: ScheduleSnapshot, now: number): number | null {
+  if (!taskIsActive(task)) return null
+  let at = task.nextRunAt
+  if (at === undefined) {
+    if (task.schedule?.kind !== 'once' || task.scheduleState !== undefined ||
+        task.revision !== undefined || task.lastFiredAt !== undefined) return null
+    at = Date.parse(task.schedule.runAt)
+  }
+  return Number.isFinite(at) && at > now ? at : null
+}
+
 /** A phone task inherits an existing chat or pins the selected saved model at creation. */
 export function phoneTaskBinding(
   execution: TaskExecution,

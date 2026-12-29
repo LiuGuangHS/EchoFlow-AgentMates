@@ -4,20 +4,37 @@ import {
   isPhoneWorkspaceFile,
   isPhoneWorkspaceRoute,
   phonePages,
+  type PhoneImageSource,
   type PhonePage,
   type PhoneVoiceUpload,
   type WorkspaceEvent,
   type WorkspaceRequest,
 } from '../../../src/shared/phoneWorkspace'
 import { base64ToBytes } from './base64'
+import { browserKey, browserTabs, type BrowserTab } from './browserUse'
+import { parseServerEvent } from './chat'
 import { ApiError, type ApiClient } from './client'
 import { buildSocketOptions } from './connection'
-import { validateEncodedMessageSize } from './chatComposer'
+import { validateEncodedMessageSize, type ComposerAttachment } from './chatComposer'
 import { fetchWorkflowHistory } from './chatWorkflows'
 import { phoneId } from './localRuntime'
 import type { Drafts } from '../state/storage'
 import type { SocketFactory, SocketLike } from './sessionTransport'
 import { transcribeVoice, type VoiceLanguage } from './voiceApi'
+
+export type WorkspaceBrowser = {
+  sessionId: string
+  syncEpoch: number
+  ready: boolean
+  tabs?: BrowserTab[]
+  initialKey?: string
+}
+
+type WorkspaceSocket = {
+  socket: SocketLike
+  closing: boolean
+  browser?: { sessionId: string; tabs?: BrowserTab[] }
+}
 
 type WorkspaceHost = {
   client: ApiClient
@@ -30,6 +47,8 @@ type WorkspaceHost = {
   openExternal(url: string): void
   openFiles(sessionId: string): void
   openFile(sessionId: string, path: string): void
+  pickImages?(source: PhoneImageSource, signal: AbortSignal): Promise<Pick<ComposerAttachment, 'name' | 'data'>[]>
+  showBrowser?(view: WorkspaceBrowser | undefined): void
   startup(ready: boolean): void
   setBackEnabled(enabled: boolean): void
 }
@@ -38,6 +57,7 @@ type WorkspaceApiRequest = Extract<WorkspaceRequest, { type: 'request' }>
 
 const sessionIdPattern = /^[\w-]{1,64}$/
 const permissionCardPath = '/api/computer-use/open-permission-card'
+const browserSettingsPath = '/api/browser-use'
 const transcribePath = '/api/voice/transcribe'
 const voiceLanguages: VoiceLanguage[] = ['auto', 'zh', 'en', 'ja', 'ko', 'yue']
 
@@ -57,14 +77,38 @@ function uploadVoice(client: ApiClient, body: unknown, signal: AbortSignal) {
   return transcribeVoice(client, wav, { providerId, language, signal })
 }
 
+function isBrowserSwitch(value: unknown): value is { enabled: boolean; revision: number } {
+  if (!value || typeof value !== 'object') return false
+  const { enabled, revision } = value as Record<string, unknown>
+  return typeof enabled === 'boolean' && typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0
+}
+
+function browserSwitchUpdate(body: unknown) {
+  if (!isBrowserSwitch(body)) return false
+  const confirmed = 'confirmed' in body ? body.confirmed : undefined
+  return (body.enabled ? confirmed === true : confirmed === undefined || confirmed === false) &&
+    Object.keys(body).every(key => key === 'enabled' || key === 'revision' || key === 'confirmed')
+}
+
+function projectBrowserSwitch(value: unknown) {
+  if (!isBrowserSwitch(value) || !('driver' in value) || (value.driver !== 'builtin' && value.driver !== 'system')) return
+  const { enabled, driver, revision } = value
+  return { enabled, driver, revision }
+}
+
 // Only the packaged renderer owns this channel. It supplies relative paths,
 // never a host, a credential, redirect behavior, or a socket URL.
-function allowedPath(client: ApiClient, paired: boolean, { method, path, body }: WorkspaceApiRequest) {
+function allowedPath(client: ApiClient, paired: boolean, { method, path, body, image }: WorkspaceApiRequest) {
   if (typeof path !== 'string' || !path.startsWith('/api/') || /[\\#\s\0]/.test(path)) return false
   const url = new URL(path, client.host.url)
   if (url.pathname !== path.split('?')[0] || url.origin !== client.host.url) return false
   if (['token', 'localToken', 'h5Token', 'serverUrl'].some(key => url.searchParams.has(key))) return false
-  if (isPhoneWorkspaceRoute(method, url.pathname)) return true
+  // Only public pairing checks a per-device browser grant and pins the driver on the computer.
+  if (url.pathname === browserSettingsPath) {
+    if (!paired || client.host.auth !== 'remote' || path !== browserSettingsPath || image) return false
+    return method === 'GET' ? body === undefined : method === 'PUT' && browserSwitchUpdate(body)
+  }
+  if (isPhoneWorkspaceRoute(method, url.pathname, client.host.id === phoneId)) return true
   if (!paired) return false
   if (path === '/api/computer-use/authorized-apps' && method === 'PUT') return remoteComputerUseConsentPatch(body)
   if (method === 'POST') {
@@ -93,18 +137,66 @@ function allowedPath(client: ApiClient, paired: boolean, { method, path, body }:
 
 export function createWorkspaceBridge(host: WorkspaceHost) {
   const { client, credential, drafts, socketFactory } = host
-  // Only the renderer knows the desktop editor format. Keep it in the same
-  // per-device memory cache that is cleared when a pairing is removed.
+  const state = drafts.workspace.bind(client.host.id)
+  // Retain the single-draft messages used by the original packaged renderer.
   const draftKey = client.host.id + ':workspace:new'
   const filesKey = draftKey + ':files'
   const paired = client.host.id !== phoneId && !client.host.page && !!credential
+  const showBrowser = paired ? host.showBrowser : undefined
+  const picker = paired || client.host.id === phoneId ? host.pickImages : undefined
   const pending = new Map<number, AbortController>()
-  const sockets = new Map<number, { socket: SocketLike; closing: boolean }>()
+  const sockets = new Map<number, WorkspaceSocket>()
+  let browser: WorkspaceBrowser | undefined
+  let picking = false
+  let ready = false
   let active = true
+  let started = false
   let connected = false
   let lastId = 0
 
+  function dismissBrowser() {
+    if (!browser) return
+    browser = undefined
+    showBrowser?.(undefined)
+  }
+
+  function openBrowser(message: Extract<WorkspaceRequest, { type: 'browser' }>) {
+    if (!showBrowser || !ready || browser) return
+    const { id, target } = message
+    const entry = sockets.get(id)
+    if (!entry?.browser || entry.closing || entry.socket.readyState !== 1) return
+    if (Object.keys(message).some(key => key !== 'type' && key !== 'id' && key !== 'target')) return
+    let initialKey: string | undefined
+    if (target !== undefined) {
+      if (!target || typeof target !== 'object' || Object.keys(target).length !== 2) return
+      const tab = entry.browser.tabs?.find(item => item.runId === target.runId && item.tabId === target.tabId)
+      if (!tab) return
+      initialKey = browserKey(tab)
+    }
+    browser = { ...entry.browser, syncEpoch: id, ready: true, initialKey }
+    showBrowser(browser)
+  }
+
+  function browserDisconnected(id: number) {
+    if (browser?.syncEpoch !== id || !browser.ready) return
+    browser = { ...browser, ready: false, tabs: undefined }
+    showBrowser?.(browser)
+  }
+
+  function receiveBrowserActivity(entry: WorkspaceSocket, id: number, data: string) {
+    // Avoid decoding ordinary chat traffic twice. Only trust a parsed event on the owning socket.
+    if (!entry.browser || !data.includes('"browser_activity"') || !state.current()) return
+    const snapshot = parseServerEvent(data)
+    if (snapshot?.type !== 'browser_activity' || snapshot.sessionId !== entry.browser.sessionId) return
+    entry.browser.tabs = browserTabs(snapshot.activities, snapshot.sessionId)
+    if (browser?.sessionId === snapshot.sessionId) {
+      browser = { ...browser, syncEpoch: id, ready: true, tabs: entry.browser.tabs }
+      showBrowser?.(browser)
+    }
+  }
+
   function closed(id: number) {
+    browserDisconnected(id)
     if (sockets.delete(id) && active) host.post({ type: 'closed', id })
   }
 
@@ -112,6 +204,7 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
     const entry = sockets.get(id)
     if (!entry || entry.closing) return
     entry.closing = true
+    browserDisconnected(id)
     try {
       entry.socket.close()
     } catch {
@@ -129,20 +222,68 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
       const endpoint = new URL(options.url)
       endpoint.searchParams.delete('media')
       const socket = socketFactory({ ...options, url: endpoint.toString() })
-      const entry = { socket, closing: false }
+      const entry: WorkspaceSocket = { socket, closing: false }
+      if (showBrowser) {
+        for (const [previousId, previous] of sockets) {
+          if (previous.browser?.sessionId !== sessionId) continue
+          previous.browser = undefined
+          browserDisconnected(previousId)
+        }
+        entry.browser = { sessionId }
+      }
       sockets.set(id, entry)
       const current = () => !entry.closing && sockets.get(id) === entry
       socket.onopen = () => {
         if (current()) host.post({ type: 'open', id })
       }
       socket.onmessage = event => {
-        if (current() && typeof event.data === 'string')
-          host.post({ type: 'message', id, data: event.data })
+        if (!current() || typeof event.data !== 'string') return
+        receiveBrowserActivity(entry, id, event.data)
+        host.post({ type: 'message', id, data: event.data })
       }
       socket.onclose = () => closed(id)
       socket.onerror = () => close(id)
     } catch {
       host.post({ type: 'closed', id })
+    }
+  }
+
+  async function pickImages({ id, source }: Extract<WorkspaceRequest, { type: 'pickImages' }>) {
+    if (!ready || !picker || (source !== 'camera' && source !== 'photos')) {
+      host.post({ type: 'response', id, status: 400 })
+      return
+    }
+    if (picking) {
+      host.post({ type: 'response', id, status: 200, body: [] })
+      return
+    }
+    picking = true
+    const controller = new AbortController()
+    pending.set(id, controller)
+    const current = () => ready && !controller.signal.aborted && state.current()
+    try {
+      const selected = await picker(source, controller.signal)
+      if (!current()) return
+      // Keep the camera/library URI and any original metadata on the phone.
+      const body = selected.map(({ name, data }) => {
+        if (!name || !data) throw new Error('Invalid photo')
+        return { name, data }
+      })
+      const response = { type: 'response', id, status: 200, body } as const
+      try {
+        validateEncodedMessageSize(JSON.stringify(response), client.host.auth)
+      } catch {
+        host.post({ type: 'response', id, status: 413 })
+        return
+      }
+      host.post(response)
+    } catch (error) {
+      if (!current()) return
+      const denied = error instanceof Error && error.name === 'NotAllowedError'
+      host.post({ type: 'response', id, status: denied ? 403 : 500 })
+    } finally {
+      picking = false
+      pending.delete(id)
     }
   }
 
@@ -170,6 +311,7 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
         // The native permission dialog waits for the user on the computer.
         const timeoutMs = path === permissionCardPath ? 600_000 : undefined
         value = await client.request(path, { method, body, signal, timeoutMs })
+        if (path === browserSettingsPath) value = projectBrowserSwitch(value)
       }
       if (signal.aborted) return
       if (value === undefined) host.post({ type: 'response', id, status: 204 })
@@ -182,6 +324,10 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
       }
       // The native decoder can reject invalid JSON or an invalid image on a 2xx response.
       const status = error.status > 0 && error.status < 400 ? 502 : error.status
+      if (path === browserSettingsPath) {
+        host.post({ type: 'response', id, status })
+        return
+      }
       const message = credential ? error.message.replaceAll(credential, '[REDACTED]') : error.message
       const code = credential && error.code?.includes(credential) ? undefined : error.code
       const body = { message, code, error: code }
@@ -191,8 +337,25 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
     }
   }
 
+  function welcome() {
+    if (!active || !state.current()) return
+    connected = true
+    host.post({
+      type: 'welcome',
+      name: client.host.name,
+      composer: drafts.get(draftKey),
+      attachments: drafts.get(filesKey),
+      projectRoot: client.host.id === phoneId ? host.projectRoot : undefined,
+      ...(client.host.auth === 'remote' && { remote: true }),
+      ...(paired && { voice: true }),
+      ...(showBrowser && { browserViewer: true }),
+      ...(picker && { photoPicker: true }),
+      ...state.snapshot(),
+    })
+  }
+
   function receive(data: string) {
-    if (!active) return
+    if (!active || !state.current()) return
     let message: WorkspaceRequest
     try {
       message = JSON.parse(data)
@@ -201,27 +364,31 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
     }
     if (!message || typeof message !== 'object') return
     if (message.type === 'hello') {
-      if (connected) return
-      connected = true
-      host.post({
-        type: 'welcome',
-        name: client.host.name,
-        composer: drafts.get(draftKey),
-        attachments: drafts.get(filesKey),
-        projectRoot: client.host.id === phoneId ? host.projectRoot : undefined,
-        ...(client.host.auth === 'remote' && { remote: true }),
-        ...(paired && { voice: true }),
+      if (started) return
+      started = true
+      const loaded = state.load()
+      if (!loaded) welcome()
+      else void loaded.then(welcome).catch(() => {
+        if (active && state.current()) host.startup(false)
       })
       return
     }
     if (!connected) return
     if ('id' in message && (!Number.isSafeInteger(message.id) || message.id <= 0)) return
-    if (message.type === 'request' || message.type === 'connect') {
+    if (message.type === 'request' || message.type === 'connect' || message.type === 'pickImages') {
       if (!(message.id > lastId)) return
       lastId = message.id
     }
     switch (message.type) {
+      case 'preference':
+      case 'sessionDraft':
+        state.update(message)
+        break
       case 'draft':
+        if (message.origin !== undefined) {
+          state.update(message)
+          break
+        }
         if (message.composer === null) {
           drafts.delete(draftKey)
           drafts.delete(filesKey)
@@ -232,7 +399,9 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
         break
       case 'ready':
       case 'failed':
-        host.startup(message.type === 'ready')
+        ready = message.type === 'ready'
+        if (!ready) dismissBrowser()
+        host.startup(ready)
         break
       case 'backEnabled':
         host.setBackEnabled(message.enabled === true)
@@ -250,6 +419,12 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
       case 'file':
         if (isPhoneWorkspaceFile(message.sessionId, message.path))
           host.openFile(message.sessionId, message.path)
+        break
+      case 'browser':
+        openBrowser(message)
+        break
+      case 'pickImages':
+        void pickImages(message)
         break
       case 'request':
         void request(message)
@@ -279,8 +454,10 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
 
   return {
     receive,
+    dismissBrowser,
     dispose() {
       active = false
+      dismissBrowser()
       for (const controller of pending.values()) controller.abort()
       for (const id of sockets.keys()) close(id)
       pending.clear()

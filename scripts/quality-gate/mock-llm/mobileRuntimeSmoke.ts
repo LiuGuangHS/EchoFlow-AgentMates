@@ -50,11 +50,30 @@ async function runPhoneSchedule(client: ApiClient, providerId: string, sessionId
   throw new Error('Phone schedule did not complete')
 }
 
+type Cleanup = () => void | Promise<void>
+
+async function withCleanup(run: () => Promise<void>, ...cleanup: Cleanup[]) {
+  const errors: unknown[] = []
+  try {
+    await run()
+  } finally {
+    for (const close of cleanup) {
+      try {
+        await close()
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+  }
+  // A failed run has already thrown. Otherwise report the first shutdown failure.
+  if (errors.length) throw errors[0]
+}
+
 async function continueConversation(client: ApiClient, credential: string, sessionId: string) {
   const prompt = '请把计划改为周六出发 ' + crypto.randomUUID()
   const answer = '已记下新的出发日期。'
   let received = 0
-  const upstream = Bun.serve({
+  const startUpstream = () => Bun.serve({
     hostname: '127.0.0.1', port: 0,
     async fetch(request) {
       if (new URL(request.url).pathname !== '/v1/chat/completions' ||
@@ -97,8 +116,10 @@ async function continueConversation(client: ApiClient, credential: string, sessi
     onError: message => outcome.reject(new Error(String(message))),
   })
   let providerId: string
+  let upstream: ReturnType<typeof startUpstream> | undefined
   const timer = setTimeout(() => outcome.reject(new Error('Resumed chat timed out, sent=' + sent + ', received=' + received)), 30_000)
-  try {
+  await withCleanup(async () => {
+    upstream = startUpstream()
     await savePhoneModel(client, {
       apiFormat: 'openai_chat', baseUrl: 'http://127.0.0.1:' + upstream.port + '/v1',
       apiKey: 'fixture-openai', model: 'custom-chat',
@@ -133,10 +154,37 @@ async function continueConversation(client: ApiClient, credential: string, sessi
     const remaining = await client.get<ProviderList>('/api/providers')
     assert.deepEqual(remaining.providers.map(provider => provider.id), [providerId])
     console.log('PASS phone provider rename, active provider conflict and inactive provider deletion')
-  } finally {
-    clearTimeout(timer)
-    channel.dispose()
-    await upstream.stop(true)
+  }, () => clearTimeout(timer), () => channel.dispose(), () => upstream?.stop(true))
+}
+
+export async function withMobileServer(
+  child: Bun.PipedSubprocess,
+  credential: string,
+  run: () => Promise<void>,
+  ...cleanup: Cleanup[]
+) {
+  const logs = Promise.allSettled([child.stdout, child.stderr].map(async stream => new Response(stream).text()))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  async function closeInput() {
+    if (child.exitCode !== null) return
+    timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
+    try {
+      await child.stdin.end()
+    } catch (error) {
+      child.kill('SIGKILL')
+      throw error
+    }
+  }
+  async function checkExit() {
+    await child.exited.finally(() => clearTimeout(timer))
+    assert.equal(child.exitCode, 0, 'server failed to exit on stdin EOF')
+  }
+  try {
+    await withCleanup(run, ...cleanup, closeInput, checkExit)
+  } catch (error) {
+    const output = (await logs).map(log => log.status === 'fulfilled' ? log.value : String(log.reason)).join('\n')
+    if (output.trim()) console.error(output.replaceAll(credential, '[redacted]').slice(-1500))
+    throw error
   }
 }
 
@@ -159,13 +207,11 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
     },
     stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
   })
-  const logs = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
   let test: ReturnType<typeof startLocalRuntimeTest> | undefined
   let cli: string | undefined
-  const fixture = startMockLlmServer(writeOnce(workDir))
-  let failed = true
-  const deadline = Date.now() + 45_000
-  try {
+  let fixture: ReturnType<typeof startMockLlmServer> | undefined
+  await withMobileServer(child, credential, async () => {
+    const deadline = Date.now() + 45_000
     while (!existsSync(ready)) {
       assert.equal(child.exitCode, null, 'server exited before readiness')
       assert.ok(Date.now() < deadline, 'readiness timeout')
@@ -213,13 +259,12 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
       const fileView = await client.get<{ content: string }>('/api/sessions/' + session.id + '/workspace/file?path=tasks.md')
       assert.ok(fileView.content.includes('确认本机运行'))
       await continueConversation(client, credential, session.id)
-      console.log('PASS cold restart: provider, project, conversation and file recovered')
-      failed = false
       return
     }
     assert.equal(providers.providers.length, 0)
     assert.equal((await client.get<{ hasAuth: boolean }>('/api/providers/auth-status')).hasAuth, false)
     assert.equal(snapshot.sessions.length, 0)
+    fixture = startMockLlmServer(writeOnce(workDir))
     await savePhoneModel(client, {
       apiFormat: 'anthropic', baseUrl: fixture.url, apiKey: 'mock-key-for-local-research', model: 'mock-model',
     })
@@ -290,39 +335,30 @@ async function scenario(binary: string, root: string, action: 'allow' | 'deny' |
     }
     assert.ok(sawApproval)
     assert.equal((await client.listSessions()).sessions.length, 1)
-    failed = false
-  } finally {
-    test?.dispose()
-    await fixture.stop()
-    if (child.exitCode === null) child.stdin.end()
-    const timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
-    await child.exited
-    clearTimeout(timer)
-    if (failed || child.exitCode !== 0)
-      console.error((await logs).join('\n').replaceAll(credential, '[redacted]').slice(-1500))
+  }, () => test?.dispose(), () => fixture?.stop())
+  if (action === 'restart') {
+    console.log('PASS cold restart: provider, project, conversation and file recovered')
+    return
   }
-  assert.equal(child.exitCode, 0, 'server failed to exit on stdin EOF')
   assert.ok(cli && !existsSync('/proc/' + cli), 'CLI survived server shutdown')
   if (action === 'allow') assert.equal(readFileSync(file, 'utf8'), '# 待办清单\n\n- [ ] 确认本机运行\n')
   else assert.equal(existsSync(file), false)
   console.log('PASS mobile runtime Linux x64:', action, 'and clean EOF shutdown')
 }
 
-const sandbox = createQualityGateSandbox({
-  label: 'mobile-runtime', seedProviders: false,
-  sourceConfigDir: realUserConfigDir(), source: { PATH: process.env.PATH, NODE_ENV: 'test' },
-})
-try {
-  const dir = join(sandbox.home, 'core')
-  await buildMobileRuntime('--linux-smoke', dir)
-  const binary = join(dir, 'libagentmates-sidecar.so')
-  for (const action of ['allow', 'deny', 'cancel'] as const)
-    await scenario(binary, join(sandbox.home, action), action)
-  await scenario(binary, join(sandbox.home, 'allow'), 'restart')
-  await assertCompiledCliZipInstall(binary, 'mobile')
-  console.log('PASS mobile runtime Linux x64: offline plugin ZIP install and reload')
-} finally {
-  const changes = sandbox.detectUserStateMutations()
-  sandbox.cleanup()
-  assert.deepEqual(changes, [])
+if (import.meta.main) {
+  const sandbox = createQualityGateSandbox({
+    label: 'mobile-runtime', seedProviders: false,
+    sourceConfigDir: realUserConfigDir(), source: { PATH: process.env.PATH, NODE_ENV: 'test' },
+  })
+  await withCleanup(async () => {
+    const dir = join(sandbox.home, 'core')
+    await buildMobileRuntime('--linux-smoke', dir)
+    const binary = join(dir, 'libagentmates-sidecar.so')
+    for (const action of ['allow', 'deny', 'cancel'] as const)
+      await scenario(binary, join(sandbox.home, action), action)
+    await scenario(binary, join(sandbox.home, 'allow'), 'restart')
+    await assertCompiledCliZipInstall(binary, 'mobile')
+    console.log('PASS mobile runtime Linux x64: offline plugin ZIP install and reload')
+  }, () => assert.deepEqual(sandbox.detectUserStateMutations(), []), () => sandbox.cleanup())
 }

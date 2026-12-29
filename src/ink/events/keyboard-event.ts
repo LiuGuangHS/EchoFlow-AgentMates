@@ -11,6 +11,8 @@ import { TerminalEvent } from './terminal-event.js'
  */
 export class KeyboardEvent extends TerminalEvent {
   readonly key: string
+  /** Bracketed paste still delivers keydown, even for text like "return". */
+  readonly isPasted: boolean
   readonly ctrl: boolean
   readonly shift: boolean
   readonly meta: boolean
@@ -21,6 +23,7 @@ export class KeyboardEvent extends TerminalEvent {
     super('keydown', { bubbles: true, cancelable: true })
 
     this.key = keyFromParsed(parsedKey)
+    this.isPasted = parsedKey.isPasted
     this.ctrl = parsedKey.ctrl
     this.shift = parsedKey.shift
     this.meta = parsedKey.meta || parsedKey.option

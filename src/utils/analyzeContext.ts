@@ -1,4 +1,3 @@
-import { feature } from 'bun:bundle'
 import type { Anthropic } from '@anthropic-ai/sdk'
 import {
   getSystemPrompt,
@@ -8,7 +7,7 @@ import { microcompactMessages } from 'src/services/compact/microCompact.js'
 import { getSdkBetas } from '../bootstrap/state.js'
 import { getCommandName } from '../commands.js'
 import { getSystemContext } from '../context.js'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
+import { getContextCollapse, getReactiveCompact } from '../services/compact/optional.js'
 import {
   getAutoCompactThreshold,
   isAutoCompactEnabled,
@@ -84,12 +83,20 @@ const MANUAL_COMPACT_BUFFER_NAME = 'Compact buffer'
 export const TOOL_TOKEN_COUNT_OVERHEAD = 500
 
 async function countTokensWithFallback(
-  messages: Anthropic.Beta.Messages.BetaMessageParam[],
+  messages: Array<
+    UserMessage['message'] | Pick<AssistantMessage['message'], 'role' | 'content'>
+  >,
   tools: Anthropic.Beta.Messages.BetaToolUnion[],
   estimateOnly = false,
 ): Promise<number | null> {
   if (estimateOnly) {
-    return roughTokenCountEstimationForAPIRequest(messages, tools)
+    // Normalized assistant replies can contain beta-only blocks, e.g. mcp_tool_use.
+    let total = roughTokenCountEstimationForAPIRequest([], tools)
+    for (const { role, content } of messages) {
+      total += roughTokenCountEstimation(role ?? '')
+      total += roughTokenCountEstimationForContent(content)
+    }
+    return total
   }
 
   try {
@@ -939,7 +946,7 @@ async function approximateMessageTokens(
       if (_.type === 'assistant') {
         return {
           // Important: strip out fields like id, etc. -- the counting API errors if they're present
-          role: 'assistant',
+          role: _.type,
           content: _.message.content,
         }
       }
@@ -1200,29 +1207,10 @@ export async function analyzeContextUsage(
     0,
   )
 
-  // Reserved space after messages (not counted in actualUsage shown to user).
-  // Under reactive-only mode (cobalt_raccoon), proactive autocompact never
-  // fires and the reserved buffer is a lie — skip it entirely and let Free
-  // space fill the grid. feature() guard keeps the flag string out of
-  // external builds. Same for context-collapse (marble_origami) — collapse
-  // owns the threshold ladder and autocompact is suppressed in
-  // shouldAutoCompact, so the 33k buffer shown here would be a lie too.
+  // Use the same strategy as shouldAutoCompact when reserving headroom.
   let reservedTokens = 0
-  let skipReservedBuffer = false
-  if (feature('REACTIVE_COMPACT')) {
-    if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_cobalt_raccoon', false)) {
-      skipReservedBuffer = true
-    }
-  }
-  if (feature('CONTEXT_COLLAPSE')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { isContextCollapseEnabled } =
-      require('../services/contextCollapse/index.js') as typeof import('../services/contextCollapse/index.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    if (isContextCollapseEnabled()) {
-      skipReservedBuffer = true
-    }
-  }
+  const skipReservedBuffer =
+    getReactiveCompact()?.isReactiveOnlyMode() || getContextCollapse()?.isContextCollapseEnabled()
   if (skipReservedBuffer) {
     // No buffer category pushed — reactive compaction is transparent and
     // doesn't need a visible reservation in the grid.

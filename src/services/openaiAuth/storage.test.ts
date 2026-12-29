@@ -3,6 +3,10 @@ import * as fs from 'fs'
 import * as fsp from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
+import * as client from './client.js'
+import { buildOpenAICodexFetch } from './fetch.js'
+import { ensureFreshOpenAITokens, OpenAIOAuthService } from './index.js'
+import { OpenAICodexTurnState } from './turnState.js'
 import {
   clearOpenAIOAuthTokenCache,
   deleteOpenAIOAuthTokens,
@@ -11,6 +15,12 @@ import {
   saveOpenAIOAuthTokens,
 } from './storage.js'
 import { plainTextStorage } from '../../utils/secureStorage/plainTextStorage.js'
+import * as secureStorage from '../../utils/secureStorage/index.js'
+import {
+  clearKeychainCache,
+  keychainCacheState,
+  KEYCHAIN_CACHE_TTL_MS,
+} from '../../utils/secureStorage/macOsKeychainHelpers.js'
 import type { OpenAIOAuthTokens } from './types.js'
 
 describe('OpenAI OAuth desktop token file storage', () => {
@@ -21,8 +31,10 @@ describe('OpenAI OAuth desktop token file storage', () => {
   let originalHome: string | undefined
   let originalUserProfile: string | undefined
   let originalCwd: string
+  let originalKeychainState: typeof keychainCacheState
 
   beforeEach(async () => {
+    originalKeychainState = { ...keychainCacheState }
     tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'openai-oauth-storage-'))
     tokenPath = path.join(tmpDir, 'openai-oauth.json')
     originalTokenFile = process.env.OPENAI_CODEX_OAUTH_FILE
@@ -38,6 +50,7 @@ describe('OpenAI OAuth desktop token file storage', () => {
   })
 
   afterEach(async () => {
+    Object.assign(keychainCacheState, originalKeychainState)
     plainTextStorage.delete()
     if (originalTokenFile === undefined) {
       delete process.env.OPENAI_CODEX_OAUTH_FILE
@@ -78,6 +91,358 @@ describe('OpenAI OAuth desktop token file storage', () => {
     delete process.env.OPENAI_CODEX_OAUTH_FILE
     clearOpenAIOAuthTokenCache()
   }
+
+  // Simulate a second process by writing directly to the isolated backing store.
+  // Both read paths in this process share the real Keychain cache and its TTL.
+  function useCachedStorage(afterWrite?: () => void) {
+    unsetTokenFileOverride()
+    clearKeychainCache()
+    function read() {
+      const { cache } = keychainCacheState
+      if (Date.now() - cache.cachedAt < KEYCHAIN_CACHE_TTL_MS) return cache.data
+      const data = plainTextStorage.read()
+      keychainCacheState.cache = { data, cachedAt: Date.now() }
+      return data
+    }
+    return spyOn(secureStorage, 'getSecureStorage').mockReturnValue({
+      ...plainTextStorage,
+      read,
+      readAsync: async () => read(),
+      update(data) {
+        const result = plainTextStorage.update(data)
+        if (result.success) {
+          keychainCacheState.cache = { data, cachedAt: Date.now() }
+          afterWrite?.()
+        }
+        return result
+      },
+    })
+  }
+
+  describe('OpenAI OAuth refresh', () => {
+    const expired = { accessToken: 'old-a', refreshToken: 'refresh-a', expiresAt: 1 }
+    const rotated = { access_token: 'new-a', refresh_token: 'rotated-a' }
+    const nextLogin = { accessToken: 'access-b', refreshToken: 'refresh-b', expiresAt: 4_100_000_000_000 }
+
+    beforeEach(async () => {
+      await fsp.writeFile(tokenPath, JSON.stringify({ ...expired, desktopField: 'preserved' }))
+    })
+
+    test('the service and standalone helper share one rotation and preserve desktop metadata', async () => {
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      const [tokens, access] = await Promise.all([
+        ensureFreshOpenAITokens(),
+        new OpenAIOAuthService().ensureFreshAccessToken(),
+      ])
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(access).toBe('new-a')
+      expect(tokens).toMatchObject({ accessToken: 'new-a', refreshToken: 'rotated-a' })
+      expect(JSON.parse(await fsp.readFile(tokenPath, 'utf8'))).toMatchObject({
+        accessToken: 'new-a', refreshToken: 'rotated-a', desktopField: 'preserved',
+      })
+    })
+
+    test('a new login can refresh while the previous login is still waiting', async () => {
+      const started = Promise.withResolvers<void>()
+      const reply = Promise.withResolvers<typeof rotated>()
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async token => {
+        if (token === 'refresh-b') return { access_token: 'new-b' }
+        started.resolve()
+        return reply.promise
+      })
+      const pending = ensureFreshOpenAITokens()
+      try {
+        await started.promise
+        await fsp.writeFile(tokenPath, JSON.stringify({ ...nextLogin, expiresAt: 1 }))
+        await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toMatchObject({
+          accessToken: 'new-b', refreshToken: 'refresh-b',
+        })
+      } finally {
+        reply.resolve(rotated)
+      }
+      await expect(pending).resolves.toBeNull()
+      await expect(getOpenAIOAuthTokensAsync()).resolves.toMatchObject({
+        accessToken: 'new-b', refreshToken: 'refresh-b',
+      })
+    })
+
+    test('a timeout releases the shared refresh and a later request can retry', async () => {
+      const timeout = new DOMException('timed out', 'TimeoutError')
+      using refresh = spyOn(client, 'refreshOpenAITokens')
+        .mockRejectedValueOnce(timeout).mockResolvedValueOnce(rotated)
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).rejects.toBe(timeout)
+      expect(refresh.mock.calls[0][1]?.timeoutMs).toBeGreaterThan(0)
+      await expect(ensureFreshOpenAITokens()).resolves.toMatchObject({ accessToken: 'new-a' })
+      expect(refresh).toHaveBeenCalledTimes(2)
+    })
+
+    test('a refresh for another known account cannot replace the original login', async () => {
+      const original = { ...expired, accountId: 'account-a' }
+      await fsp.writeFile(tokenPath, JSON.stringify(original))
+      const claims = Buffer.from(JSON.stringify({ chatgpt_account_id: 'account-b' })).toString('base64url')
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue({
+        ...rotated, id_token: 'fixture.' + claims + '.fixture',
+      })
+      expect(await ensureFreshOpenAITokens()).toBeNull()
+      expect(JSON.parse(await fsp.readFile(tokenPath, 'utf8'))).toEqual(original)
+    })
+
+    test('a late refresh cannot recreate a logged-out account', async () => {
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+        expect(new OpenAIOAuthService().logout()).toBe(true)
+        return rotated
+      })
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toBeNull()
+      expect(fs.existsSync(tokenPath)).toBe(false)
+      expect(getOpenAIOAuthTokens()).toBeNull()
+    })
+
+    test('a failed refresh belongs only to the login that started it', async () => {
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+        await fsp.writeFile(tokenPath, JSON.stringify(nextLogin))
+        throw new Error('invalid_grant')
+      })
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toBeNull()
+      expect(getOpenAIOAuthTokens()).toEqual(nextLogin)
+    })
+
+    test('a missing desktop login invalidates the synchronous token cache', async () => {
+      expect(getOpenAIOAuthTokens()).toEqual(expired)
+      await fsp.unlink(tokenPath)
+      await expect(ensureFreshOpenAITokens()).resolves.toBeNull()
+      expect(getOpenAIOAuthTokens()).toBeNull()
+    })
+
+    test.each(['different', 'identical'])('a login replaced just after publishing a rotation cannot inherit the result with %s credentials', async credentials => {
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      const renameSync = fs.renameSync
+      const other = path.join(tmpDir, 'other.json')
+      await fsp.writeFile(other, JSON.stringify(nextLogin))
+      using rename = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        renameSync(from, to)
+        if (to !== tokenPath) return
+        if (credentials === 'identical') fs.copyFileSync(tokenPath, other)
+        renameSync(other, tokenPath)
+      })
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toBeNull()
+      if (credentials === 'identical') {
+        expect(getOpenAIOAuthTokens()).toMatchObject({ accessToken: 'new-a', refreshToken: 'rotated-a' })
+      } else {
+        expect(getOpenAIOAuthTokens()).toEqual(nextLogin)
+      }
+    })
+
+    test.each(['change file', 'replace file'])('does not rotate identical credentials after a %s operation', async operation => {
+      const original = await fsp.readFile(tokenPath, 'utf8')
+      const other = path.join(tmpDir, 'other.json')
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+        await fsp.writeFile(other, original)
+        if (operation === 'change file') process.env.OPENAI_CODEX_OAUTH_FILE = other
+        else await fsp.rename(other, tokenPath)
+        return rotated
+      })
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toBeNull()
+      expect(await fsp.readFile(tokenPath, 'utf8')).toBe(original)
+      if (operation === 'change file') expect(await fsp.readFile(other, 'utf8')).toBe(original)
+    })
+
+    test('a failed file save never publishes the rotation and a later request can retry', async () => {
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      const before = await fsp.readFile(tokenPath, 'utf8')
+      const rename = spyOn(fs, 'renameSync').mockImplementation(() => { throw new Error('rename failed') })
+      try {
+        await expect(ensureFreshOpenAITokens()).resolves.toBeNull()
+        await expect(new OpenAIOAuthService().ensureFreshTokens()).rejects.toThrow('rename failed')
+        expect(await fsp.readFile(tokenPath, 'utf8')).toBe(before)
+        expect(getOpenAIOAuthTokens()).toEqual(expired)
+        expect((await fsp.readdir(tmpDir)).filter(name => name.includes('.tmp.'))).toEqual([])
+      } finally {
+        rename.mockRestore()
+      }
+      await expect(ensureFreshOpenAITokens()).resolves.toMatchObject({ accessToken: 'new-a' })
+    })
+
+    test('a failed secure storage update leaves the shared read snapshot intact', async () => {
+      unsetTokenFileOverride()
+      const snapshot = { openaiCodexOauth: expired, otherProvider: 'untouched' }
+      using storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue(plainTextStorage)
+      using read = spyOn(plainTextStorage, 'read').mockReturnValue(snapshot)
+      using readAsync = spyOn(plainTextStorage, 'readAsync').mockResolvedValue(snapshot)
+      using update = spyOn(plainTextStorage, 'update').mockReturnValue({ success: false })
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      await expect(ensureFreshOpenAITokens()).resolves.toBeNull()
+      expect(update).toHaveBeenCalledTimes(1)
+      expect(getOpenAIOAuthTokens()).toEqual(expired)
+      expect(snapshot).toEqual({ openaiCodexOauth: expired, otherProvider: 'untouched' })
+    })
+
+    test('a secure refresh preserves unrelated credentials and account metadata', async () => {
+      unsetTokenFileOverride()
+      using storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue(plainTextStorage)
+      const original = { openaiCodexOauth: { ...expired, extra: 'retained' }, otherProvider: 'untouched' }
+      expect(plainTextStorage.update(original).success).toBe(true)
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      await expect(ensureFreshOpenAITokens()).resolves.toMatchObject({ accessToken: 'new-a' })
+      expect(plainTextStorage.read()).toMatchObject({
+        openaiCodexOauth: { accessToken: 'new-a', refreshToken: 'rotated-a', extra: 'retained' },
+        otherProvider: 'untouched',
+      })
+    })
+
+    test('a secure login replaced while reading cannot start a refresh with the old token', async () => {
+      unsetTokenFileOverride()
+      using storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue(plainTextStorage)
+      expect(saveOpenAIOAuthTokens(expired).success).toBe(true)
+      const reply = Promise.withResolvers<{ openaiCodexOauth: OpenAIOAuthTokens }>()
+      using read = spyOn(plainTextStorage, 'readAsync').mockReturnValueOnce(reply.promise)
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      const pending = new OpenAIOAuthService().ensureFreshTokens()
+      expect(saveOpenAIOAuthTokens(nextLogin).success).toBe(true)
+      reply.resolve({ openaiCodexOauth: expired })
+      await expect(pending).resolves.toBeNull()
+      expect(refresh).not.toHaveBeenCalled()
+      expect(getOpenAIOAuthTokens()).toEqual(nextLogin)
+    })
+
+    test('a secure login replaced outside the service cannot be overwritten by a late response', async () => {
+      unsetTokenFileOverride()
+      using storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue(plainTextStorage)
+      expect(saveOpenAIOAuthTokens(expired).success).toBe(true)
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+        expect(plainTextStorage.update({ openaiCodexOauth: nextLogin }).success).toBe(true)
+        return rotated
+      })
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toBeNull()
+      await expect(getOpenAIOAuthTokensAsync()).resolves.toEqual(nextLogin)
+    })
+
+    test.each(['switch', 'logout'])('a cached refresh cannot undo an external %s', async change => {
+      using storage = useCachedStorage()
+      expect(plainTextStorage.update({ openaiCodexOauth: expired }).success).toBe(true)
+      const replacement = change === 'switch'
+        ? { openaiCodexOauth: nextLogin, otherProvider: 'updated' }
+        : { otherProvider: 'updated' }
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+        expect(plainTextStorage.update(replacement).success).toBe(true)
+        return rotated
+      })
+      const result = await new OpenAIOAuthService().ensureFreshTokens()
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(plainTextStorage.read()).toEqual(replacement)
+      expect(result).toBeNull()
+      expect(getOpenAIOAuthTokens()).toEqual(change === 'switch' ? nextLogin : null)
+    })
+
+    test('an external switch does not inherit a cached refresh failure', async () => {
+      using storage = useCachedStorage()
+      expect(plainTextStorage.update({ openaiCodexOauth: expired }).success).toBe(true)
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+        plainTextStorage.update({ openaiCodexOauth: nextLogin })
+        throw new Error('invalid_grant')
+      })
+      await expect(new OpenAIOAuthService().ensureFreshTokens()).resolves.toBeNull()
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(getOpenAIOAuthTokens()).toEqual(nextLogin)
+    })
+
+    test('a request that saw no login cannot adopt an external login or block the next request', async () => {
+      using storage = useCachedStorage()
+      expect(getOpenAIOAuthTokens()).toBeNull()
+      expect(plainTextStorage.update({ openaiCodexOauth: nextLogin }).success).toBe(true)
+      await expect(ensureFreshOpenAITokens()).resolves.toBeNull()
+      await expect(ensureFreshOpenAITokens()).resolves.toEqual(nextLogin)
+    })
+
+    test.each(['expired', 'valid'])('callers cannot reuse a cached %s login read before an external switch', async state => {
+      using storage = useCachedStorage()
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      const original = state === 'expired' ? expired : { ...expired, expiresAt: nextLogin.expiresAt }
+      expect(plainTextStorage.update({ openaiCodexOauth: original }).success).toBe(true)
+      const store = secureStorage.getSecureStorage()
+      const release = Promise.withResolvers<void>()
+      using read = spyOn(store, 'readAsync').mockImplementationOnce(async () => {
+        const snapshot = store.read()
+        await release.promise
+        return snapshot
+      })
+      const first = ensureFreshOpenAITokens()
+      try {
+        expect(read).toHaveBeenCalledTimes(1)
+        expect(plainTextStorage.update({ openaiCodexOauth: nextLogin }).success).toBe(true)
+        const second = ensureFreshOpenAITokens()
+        release.resolve()
+        await expect(Promise.all([first, second])).resolves.toEqual([null, null])
+        expect(refresh).not.toHaveBeenCalled()
+        expect(getOpenAIOAuthTokens()).toEqual(nextLogin)
+      } finally {
+        release.resolve()
+        await first
+      }
+    })
+
+    test('a successful cached write cannot publish a grant already replaced in storage', async () => {
+      using storage = useCachedStorage(() => {
+        expect(plainTextStorage.update({ openaiCodexOauth: nextLogin }).success).toBe(true)
+      })
+      expect(plainTextStorage.update({ openaiCodexOauth: expired }).success).toBe(true)
+      using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue(rotated)
+      const result = await new OpenAIOAuthService().ensureFreshTokens()
+      expect(plainTextStorage.read()?.openaiCodexOauth).toEqual(nextLogin)
+      expect(result).toBeNull()
+      expect(getOpenAIOAuthTokens()).toEqual(nextLogin)
+    })
+
+    test.each([
+      ['switch', 'compression'],
+      ['logout', 'compression'],
+      ['switch', 'routing'],
+    ])('a cached login cannot authorize a message after an external %s during %s', async (change, phase) => {
+      using storage = useCachedStorage()
+      const original = { ...expired, expiresAt: nextLogin.expiresAt }
+      expect(plainTextStorage.update({ openaiCodexOauth: original }).success).toBe(true)
+      expect(getOpenAIOAuthTokens()).toEqual(original)
+      const replacement = change === 'switch' ? { openaiCodexOauth: nextLogin } : {}
+      using turn = new OpenAICodexTurnState(new AbortController().signal)
+      using routing = spyOn(turn, 'get').mockImplementation(() => {
+        if (phase === 'routing') plainTextStorage.update(replacement)
+        return 'turn-state'
+      })
+      using compress = spyOn(Bun, 'zstdCompress').mockImplementation(async body => {
+        if (phase === 'compression') plainTextStorage.update(replacement)
+        return Bun.zstdCompressSync(body)
+      })
+      const recipients: (string | null)[] = []
+      const send = buildOpenAICodexFetch(async (_url, init) => {
+        recipients.push(new Headers(init?.headers).get('authorization'))
+        return Response.json({ id: 'fixture', status: 'completed', output: [] })
+      }, 'test', turn)
+      const compression = process.env.ECHOFLOW_OPENAI_REQUEST_COMPRESSION
+      process.env.ECHOFLOW_OPENAI_REQUEST_COMPRESSION = '1'
+      try {
+        const response = await send('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          body: JSON.stringify({ model: 'gpt-6-astra', messages: [{ role: 'user', content: 'for account A' }] }),
+        })
+        expect(recipients).toEqual([])
+        expect(response.status).toBe(401)
+        expect(response.headers.get('x-should-retry')).toBe('false')
+      } finally {
+        if (compression === undefined) delete process.env.ECHOFLOW_OPENAI_REQUEST_COMPRESSION
+        else process.env.ECHOFLOW_OPENAI_REQUEST_COMPRESSION = compression
+      }
+      expect(routing).toHaveBeenCalledTimes(1)
+      expect(compress).toHaveBeenCalledTimes(1)
+      expect(getOpenAIOAuthTokens()).toEqual(change === 'switch' ? nextLogin : null)
+    })
+
+    test('a 200 error envelope cannot overwrite the previous login', async () => {
+      using request = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ error: 'failed' }))
+      const before = await fsp.readFile(tokenPath, 'utf8')
+      await expect(ensureFreshOpenAITokens()).resolves.toBeNull()
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(await fsp.readFile(tokenPath, 'utf8')).toBe(before)
+    })
+  })
 
   test('reads desktop token file synchronously', async () => {
     await fsp.writeFile(

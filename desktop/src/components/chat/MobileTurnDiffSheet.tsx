@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
-import { sessionsApi } from '../../api/sessions'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { phoneFileTarget } from '@/lib/systemFileOpen'
+import { sessionsApi, type TurnCheckpointDiffResult } from '../../api/sessions'
 import { WorkspaceDiffSurface } from '../workspace/WorkspaceDiffSurface'
+import { PanelMessage } from '../workspace/surfaces/PanelMessage'
 
 type Props = {
   sessionId: string
@@ -18,57 +22,71 @@ type Props = {
   onOpenPathChange: (path: string | null) => void
 }
 
-type DiffState =
-  | { status: 'loading' }
-  | { status: 'ready'; diff: string }
-  | { status: 'empty' }
-  | { status: 'error'; message: string | null }
+/** A choice to see live content belongs only to this opening of this file. */
+export function MobileTurnDiffSheet(props: Props) {
+  const { sessionId, targetUserMessageId, userMessageIndex, openPath } = props
+  if (!openPath) return null
+  const key = JSON.stringify([sessionId, targetUserMessageId, userMessageIndex, openPath])
+  return <OpenFileDiff key={key} {...props} openPath={openPath} />
+}
 
-/**
- * A turn's change to one file, full height on the phone. The desktop opens
- * this in the workspace's review tab beside the chat; a phone has no room
- * beside anything, so the same recorded change opens here instead — unified,
- * lines wrapped, with the turn's other files a tap away.
- */
-export function MobileTurnDiffSheet({
+function OpenFileDiff({
   sessionId,
   targetUserMessageId,
   userMessageIndex,
   paths,
   openPath,
   onOpenPathChange,
-}: Props) {
+}: Props & { openPath: string }) {
   const t = useTranslation()
-  const [state, setState] = useState<DiffState>({ status: 'loading' })
-  const index = openPath ? paths.indexOf(openPath) : -1
+  const [current, setCurrent] = useState(false)
+  const [result, setResult] = useState<TurnCheckpointDiffResult | null>(null)
+  const local = Boolean(getPhoneWorkspace()?.projectRoot)
+  const index = paths.indexOf(openPath)
+  const source = t(current ? 'chat.turnChangesCurrentWorkspaceDiff' : 'workspace.review.sourceTurn')
 
   useEffect(() => {
-    if (!openPath) return
     let cancelled = false
-    setState({ status: 'loading' })
-    void sessionsApi.getTurnCheckpointDiff(sessionId, targetUserMessageId, openPath, userMessageIndex, true)
-      .then((result) => {
+    const request = current
+      ? sessionsApi.getWorkspaceDiff(sessionId, openPath)
+      : sessionsApi.getTurnCheckpointDiff(sessionId, targetUserMessageId, openPath, userMessageIndex, true)
+    void request
+      .then((response) => {
         if (cancelled) return
-        if (result.state === 'ok' && result.diff) setState({ status: 'ready', diff: result.diff })
-        else if (result.state === 'ok' || result.state === 'missing') setState({ status: 'empty' })
-        else setState({ status: 'error', message: result.error ?? null })
+        setResult(current && response.path !== openPath ? { state: 'error', path: openPath } : response)
       })
       .catch((error: unknown) => {
-        if (!cancelled) setState({ status: 'error', message: error instanceof Error ? error.message : null })
+        if (!cancelled) setResult({ state: 'error', path: openPath, error: error instanceof Error ? error.message : undefined })
       })
     return () => {
       cancelled = true
     }
-  }, [openPath, sessionId, targetUserMessageId, userMessageIndex])
+  }, [current, openPath, sessionId, targetUserMessageId, userMessageIndex])
+
+  const missingSnapshot = local && !current && result?.state === 'missing' && !result.error
+  const canCompareCurrent = missingSnapshot && phoneFileTarget(sessionId, openPath, result.workDir)?.relPath === openPath
+
+  function comparisonMessage() {
+    if (result?.state === 'error' || result?.state === 'not_git_repo') {
+      return local ? t('mobile.diff.failed') : result.error ?? t('mobile.diff.failed')
+    }
+    if (!local) return t('mobile.diff.empty')
+    if (missingSnapshot) return t('workspace.review.historyUnavailable')
+    return t(result?.state === 'ok' ? 'workspace.review.empty' : 'workspace.review.refUnavailable')
+  }
 
   return (
     <MobileBottomSheet
-      open={openPath !== null}
+      open
       onClose={() => onOpenPathChange(null)}
-      title={<span className="block truncate font-mono text-[13px]">{openPath}</span>}
-      ariaLabel={openPath ?? t('mobile.diff.title')}
+      title={<>
+        {local && <span className="block text-xs text-[var(--color-text-secondary)]">{source}</span>}
+        <span className="block truncate font-mono text-[13px]">{openPath}</span>
+      </>}
+      ariaLabel={local ? `${source} ${openPath}` : openPath}
       closeLabel={t('common.close')}
       testId="mobile-turn-diff-sheet"
+      panelClassName={local ? '[&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11' : undefined}
       tall
       headerExtra={paths.length > 1 ? (
         <div className="flex items-center justify-between gap-2">
@@ -94,21 +112,32 @@ export function MobileTurnDiffSheet({
         </div>
       ) : undefined}
     >
-      {state.status === 'loading' ? (
+      {!result ? (
         <LoadingState label={t('common.loading')} variant="inline" size="md" className="py-10" />
-      ) : state.status === 'ready' && openPath ? (
+      ) : result.state === 'ok' && result.diff?.trim() ? (
         <WorkspaceDiffSurface
-          value={state.diff}
+          value={result.diff}
           path={openPath}
           mode="unified"
           wrapLines
           hideSingleFileHeader
-          className="bg-[var(--color-surface)]"
+          className={local
+            ? 'bg-[var(--color-surface)] [&_[data-diff-gutter-utility-slot]]:hidden [&_[data-diff-line-number]]:opacity-100! [&_button]:min-h-11'
+            : 'bg-[var(--color-surface)]'}
         />
       ) : (
-        <p role={state.status === 'error' ? 'alert' : undefined} className="px-4 py-8 text-center text-[13px] text-[var(--color-text-tertiary)]">
-          {state.status === 'error' ? (state.message ?? t('mobile.diff.failed')) : t('mobile.diff.empty')}
-        </p>
+        <PanelMessage
+          message={comparisonMessage()}
+          tone={result.state === 'error' || result.state === 'not_git_repo' ? 'error' : 'muted'}
+          action={canCompareCurrent && (
+            <Button variant="secondary" className="min-h-11" onClick={() => {
+              setResult(null)
+              setCurrent(true)
+            }}>
+              {t('chat.turnChangesCurrentWorkspaceDiff')}
+            </Button>
+          )}
+        />
       )}
     </MobileBottomSheet>
   )

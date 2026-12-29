@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Image, Platform, View } from 'react-native'
-import { useFocusEffect, useLocalSearchParams } from 'expo-router'
+import { useFocusEffect } from 'expo-router'
 import { fetch as expoFetch } from 'expo/fetch'
 import { Directory, File as NativeFile, Paths } from 'expo-file-system'
 import * as Sharing from 'expo-sharing'
@@ -14,6 +14,7 @@ import { shareFocusedWorkspaceFile } from '../core/workspaceShare'
 import { downloadWorkspaceFile, type DownloadFetch } from '../core/workspaceDownload'
 import { fetchCredentials } from '../state/api'
 import { saveInBrowser } from '../ui/files/browserDownload'
+import { useFileRouteParams } from '../ui/files/useFileRouteParams'
 import {
   errorMessage,
   formatBytes,
@@ -51,8 +52,8 @@ type WorkspaceFile = {
 
 /** 只读文件预览：文本带行号和轻量高亮，图片按比例显示。 */
 export default function FilePreview() {
-  const { id, host, path } = useLocalSearchParams<{ id: string; host: string; path: string }>()
-  return <FilePage key={`${host}:${id}:${path}`} hostId={host} id={id} path={path ?? ''} />
+  const { id, host, path } = useFileRouteParams()
+  return <FilePage key={`${host}:${id}:${path}`} hostId={host} id={id} path={path} />
 }
 
 const DOWNLOAD_TIMEOUT_MS = 30000

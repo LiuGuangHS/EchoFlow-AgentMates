@@ -36,10 +36,14 @@ import {
   parsePermissionCommand,
   type PermissionDecision,
 } from './permission.js'
-import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from './session-recovery.js'
+import {
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  type SessionBinding, type SessionRestoreResult,
+} from './session-recovery.js'
 import { SessionSelectionController } from './session-selection.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from './permission-sync.js'
-import type { SessionStore } from './session-store.js'
+import { sameSessionBinding, SessionStoreError, type SessionEntry, type SessionStore } from './session-store.js'
 import { isRuntimeGuideRejection, type AttachmentRef, type ServerMessage, type WsBridge } from './ws-bridge.js'
 import { ImageBlockWatcher } from './attachment/image-block-watcher.js'
 import { loadSafeOutboundImage } from './attachment/outbound-image.js'
@@ -48,22 +52,53 @@ import type { PendingUpload } from './attachment/attachment-types.js'
 // A rebuild crosses three bindings: the failed socket, the gap after reset,
 // and the newly connected socket. A /resume can take ownership at any await.
 export class SessionRebuild {
+  private static readonly byChat = new WeakMap<object, SessionRebuild>()
   private owner: AbortSignal | undefined
-  private sessionId: string | null
+  private binding: SessionEntry | null
 
-  constructor(private bridge: WsBridge, private store: SessionStore, private chatId: string) {
+  constructor(
+    private bridge: WsBridge,
+    private store: SessionStore,
+    private chatId: string,
+    private readonly currentChat: () => object | undefined,
+  ) {
     this.owner = bridge.getSessionSignal(chatId)
-    this.sessionId = store.get(chatId)?.sessionId ?? null
+    this.binding = store.get(chatId)
+    const chat = currentChat()
+    if (chat) SessionRebuild.byChat.set(chat, this)
   }
 
-  expectBinding(sessionId: string | null): void {
-    this.sessionId = sessionId
+  /** A project lookup may span this chat's own rebuild. Only that operation's
+   * verified successor can take the place of the original expected binding. */
+  static beforeSelection(store: SessionStore, chatId: string, chat?: object) {
+    const previous = store.get(chatId)
+    const rebuild = chat && SessionRebuild.byChat.get(chat)
+    if (!rebuild || !sameSessionBinding(previous, rebuild.binding)) return () => previous
+    return () => rebuild.isCurrent() ? rebuild.binding : previous
+  }
+
+  get workDir(): string | undefined {
+    return this.binding?.workDir
+  }
+
+  deleteIfCurrent(): boolean {
+    if (!this.binding || !this.isCurrent()) return false
+    this.store.delete(this.chatId, this.binding)
+    return true
+  }
+
+  expectBinding(binding: SessionEntry | null): void {
+    this.binding = binding
     this.owner = this.bridge.getSessionSignal(this.chatId)
   }
 
   isCurrent(): boolean {
-    return !this.owner?.aborted && this.bridge.getSessionSignal(this.chatId) === this.owner &&
-      (this.store.get(this.chatId)?.sessionId ?? null) === this.sessionId
+    const chat = this.currentChat()
+    return !!chat && SessionRebuild.byChat.get(chat) === this &&
+      !this.owner?.aborted && this.bridge.getSessionSignal(this.chatId) === this.owner &&
+      matchesSocketBinding(this.owner, this.binding) &&
+      this.bridge.getSessionId(this.chatId) === (this.binding?.sessionId ?? null) &&
+      sameSessionBinding(this.store.get(this.chatId), this.binding)
   }
 }
 
@@ -161,7 +196,69 @@ const STATUS_ALIASES = new Set(['/status', '状态'])
 const PROJECTS_ALIASES = new Set(['/projects', '项目列表'])
 const NEW_ALIASES = new Set(['/new', '新会话'])
 const STOP_ALIASES = new Set(['/stop', '停止'])
+const STOP_TARGET_CHANGED = '停止目标已变化，请核对当前任务后重试。'
 const CLEAR_ALIASES = new Set(['/clear', '清空'])
+
+type StopResult = { sent: boolean; notice: string; receiptSocket?: AbortSignal }
+
+/** Capture before the inbound queue. Recheck the binding and socket after restoration, at send time. */
+export function prepareStop(bridge: WsBridge, store: SessionStore, chatId: string) {
+  const socket = bridge.getSessionSignal(chatId)
+  const turnId = bridge.getStopTurnId(chatId)
+  let binding: SessionEntry | null | SessionStoreError
+  try {
+    binding = store.get(chatId)
+  } catch (error) {
+    if (!(error instanceof SessionStoreError)) throw error
+    // Report a failed capture in the sender's queue slot, even if storage recovers first.
+    binding = error
+  }
+  const changed = { sent: false, notice: STOP_TARGET_CHANGED }
+  return async (
+    restore: (id: string) => Promise<SessionRestoreResult>,
+    platform: ImPlatform,
+    userId: string | number,
+  ): Promise<StopResult> => {
+    if (!isAllowedUser(platform, userId)) return { sent: false, notice: PAIRING_REQUIRED }
+    if (binding instanceof SessionStoreError) return { sent: false, notice: binding.message }
+    // A stale command must not reset the live socket or open the new binding.
+    try {
+      if (socket?.aborted || socket !== bridge.getSessionSignal(chatId) || !sameSessionBinding(store.get(chatId), binding)) return changed
+    } catch (error) {
+      if (error instanceof SessionStoreError) return { sent: false, notice: error.message }
+      throw error
+    }
+    const result = await restore(chatId)
+    if (result.status !== 'restored') {
+      return { sent: false, notice: sessionRestoreNotice(result) }
+    }
+    const owner = result.owner
+    // A restored socket can be replaced before the queued sender resumes.
+    const notice = sessionCommandNotice(chatId, bridge, store, result)
+    if (notice) return { sent: false, notice }
+    if (!socket && bridge.getStopTurnId(chatId) === undefined) {
+      await bridge.waitForStopHandshake(chatId)
+      const afterHandshake = sessionCommandNotice(chatId, bridge, store, result)
+      if (afterHandshake) return { sent: false, notice: afterHandshake }
+    }
+    // Recovery can outlive the original sender's pairing.
+    if (!isAllowedUser(platform, userId)) return { sent: false, notice: PAIRING_REQUIRED }
+    const current = bridge.getStopTurnId(chatId)
+    // Only an explicitly legacy peer may resume a cold stop on the same stored binding.
+    const restoredLegacy = !socket && typeof current === 'symbol'
+    if (!owner || owner.aborted || owner !== bridge.getSessionSignal(chatId) ||
+        !sameSessionBinding(result.session, binding) ||
+        result.session.sessionId !== bridge.getSessionId(chatId)) return changed
+    if (!restoredLegacy && (socket !== owner || turnId !== current)) return changed
+    if (current == null) {
+      return { sent: false, notice: '当前没有可确认的停止目标，请查看 /status 后重试。' }
+    }
+    if (!bridge.sendStopGeneration(chatId)) {
+      return { sent: false, notice: '停止信号发送失败，请检查连接后重试。' }
+    }
+    return { sent: true, notice: '已发送停止信号。', receiptSocket: typeof current === 'string' ? socket : undefined }
+  }
+}
 
 /**
  * Drives one IM platform's chats against the desktop server.
@@ -183,7 +280,9 @@ export class ImChatRuntime {
   private readonly runtimeStates = new Map<string, ChatRuntimeState>()
   private readonly buffers = new Map<string, MessageBuffer>()
   private readonly committedAnchors = new Map<string, Map<string, string | null>>()
-  private readonly activeTurns = new Map<string, { ids: string[]; anchor?: string | null; awaitingSnapshot?: boolean }>()
+  private readonly activeTurns = new Map<string, { ids: string[]; anchor?: string | null }>()
+  private readonly openingPermissions = new Map<string, ServerMessage[]>()
+  private readonly pendingStops = new WeakMap<AbortSignal, { count: number; anchor?: string | null }>()
   private readonly responses = new Map<string, ResponseStream>()
   private readonly pendingPermissions = new Map<string, Set<string>>()
   private readonly permissionNotices = new Map<string, Map<string, { retryable: boolean }>>()
@@ -252,12 +351,13 @@ export class ImChatRuntime {
     // admission so the next message can observe the newly authorized sender.
     if (!isAllowedUser(this.port.platform, message.userId)) return this.handlePairing({ ...message, text })
 
+    const stop = !hasAttachments && STOP_ALIASES.has(text) ? prepareStop(this.bridge, this.sessionStore, chatId) : undefined
     return enqueueInboundPowerActivity(
       this.httpClient,
       chatId,
-      lease => this.routeInbound({ ...message, text }, hasAttachments, lease),
+      lease => this.routeInbound({ ...message, text }, hasAttachments, lease, stop),
       async err => {
-        this.port.setBusy?.(chatId, false)
+        if (!stop) this.port.setBusy?.(chatId, false)
         const detail = err instanceof Error ? err.message : String(err)
         console.error(`${this.port.logPrefix} Failed to handle message for ${chatId}:`, err)
         await this.notifySafely(chatId, `处理消息失败：${detail}`)
@@ -275,6 +375,7 @@ export class ImChatRuntime {
     message: InboundChatMessage,
     hasAttachments: boolean,
     lease?: InboundPowerLease,
+    stop?: ReturnType<typeof prepareStop>,
   ): Promise<void> {
     const { chatId, userId, text } = message
 
@@ -283,6 +384,18 @@ export class ImChatRuntime {
       return
     }
 
+    if (stop) {
+      const { notice, receiptSocket } = await stop(id => this.ensureExistingSession(id), this.port.platform, userId)
+      if (receiptSocket) {
+        // Replies have no request ID. Overlapping requests cannot be attributed to a thread.
+        const pending = this.pendingStops.get(receiptSocket)
+        this.pendingStops.set(receiptSocket, pending
+          ? { count: pending.count + 1 }
+          : { count: 1, anchor: replyAnchor.getStore() ?? null })
+      }
+      await this.port.sendNotice(chatId, notice)
+      return
+    }
     if (!hasAttachments && (await this.tryHandleCommand(chatId, text, lease))) return
 
     const decision = hasAttachments
@@ -300,8 +413,8 @@ export class ImChatRuntime {
       return
     }
 
-    const ready = await this.ensureSession(chatId)
-    if (!ready) return
+    const target = await this.ensureSession(chatId)
+    if (!target) return
 
     // Only now — sender authorized, session bound, still inside this chat's
     // queue — is it safe to pull the bytes down.
@@ -311,6 +424,7 @@ export class ImChatRuntime {
     const effective = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
     if (!effective && attachments.length === 0) return
 
+    target.assertReady()
     this.port.setBusy?.(chatId, true)
     this.getRuntimeState(chatId).state = 'thinking'
     const sent = this.bridge.sendUserMessage(
@@ -353,20 +467,11 @@ export class ImChatRuntime {
       await this.startNewSession(chatId, arg || undefined)
       return true
     }
-    if (STOP_ALIASES.has(text)) {
-      const result = await this.ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await this.port.sendNotice(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
-        return true
-      }
-      const sent = this.bridge.sendStopGeneration(chatId)
-      await this.port.sendNotice(chatId, sent ? '已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
-      return true
-    }
     if (CLEAR_ALIASES.has(text)) {
       const result = await this.ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await this.port.sendNotice(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
+      const notice = sessionCommandNotice(chatId, this.bridge, this.sessionStore, result)
+      if (notice) {
+        await this.port.sendNotice(chatId, notice)
         return true
       }
       this.clearTransientChatState(chatId)
@@ -395,6 +500,19 @@ export class ImChatRuntime {
   // ---------- server stream ----------
 
   async handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+    // Stop acknowledgements belong to the command, even if another thread is replying now.
+    if (msg.type === 'stop_accepted' || (msg.type === 'error' && msg.code === 'STOP_TARGET_CHANGED')) {
+      const socket = this.bridge.getSessionSignal(chatId)
+      if (!socket) return
+      const pending = this.pendingStops.get(socket)
+      if (!pending) return
+      pending.count -= 1
+      if (!pending.count) this.pendingStops.delete(socket)
+      if (pending.anchor === undefined) return
+      const notice = msg.type === 'stop_accepted' ? '服务端已接受停止请求，正在等待回合结束。' : STOP_TARGET_CHANGED
+      await replyAnchor.run(pending.anchor, () => this.port.sendNotice(chatId, notice))
+      return
+    }
     const active = this.activeTurns.get(chatId)
     if (msg.type === 'input_committed') {
       if (active?.ids.includes(msg.messageUuid)) return
@@ -404,32 +522,46 @@ export class ImChatRuntime {
       return
     }
     if (msg.type === 'connected') {
-      if (active) active.awaitingSnapshot = true
+      this.openingPermissions.set(chatId, [])
       return
     }
-    if (msg.type === 'input_turn_start' || msg.type === 'input_turn_snapshot' || msg.type === 'user_message_replay') {
-      const ids: string[] = msg.type === 'user_message_replay'
-        ? (msg.messageUuid ? [msg.messageUuid] : []) : msg.messageUuids
-      // Merged turns replay each member, but the final input owns the reply.
-      if (active && msg.type === 'user_message_replay' && !active.awaitingSnapshot && active.ids.includes(msg.messageUuid)) return
-      if (active && msg.type === 'input_turn_snapshot' && ids.length > 0 &&
-          ids.length === active.ids.length && ids.every((id, i) => id === active.ids[i])) {
-        active.awaitingSnapshot = false
-        return
+    // syncPermissionRequests sends browser state and runtime approvals before
+    // the receipts and turn snapshot that identify the reply destination.
+    if (msg.type === 'browser_activity' || msg.type === 'runtime_turn' || msg.type === 'session_title_updated') return
+    const opening = this.openingPermissions.get(chatId)
+    if (opening && msg.type === 'permission_request' && msg.requestId.startsWith('runtime:')) {
+      opening.push(msg)
+      return
+    }
+    const owner = opening && this.bridge.getSessionSignal(chatId)
+    const snapshot = msg.type === 'input_turn_snapshot'
+    if (snapshot) await this.bindReplyTurn(chatId, msg)
+    if (opening) {
+      // Older servers may resume output or permissions without a turn snapshot.
+      if (!snapshot && active) await this.finishReplyTurn(chatId)
+      const anchor = this.activeTurns.get(chatId)?.anchor
+      for (const request of opening) {
+        if (this.openingPermissions.get(chatId) !== opening) return
+        if (owner?.aborted) break
+        try {
+          await replyAnchor.run(anchor, () => this.routeServerMessage(chatId, request))
+        } catch (error) {
+          console.error(`${this.port.logPrefix} Failed to deliver opening approval:`, error)
+        }
       }
-      await this.finishReplyTurn(chatId)
-      const anchors = this.committedAnchors.get(chatId)
-      if (ids.length) this.activeTurns.set(chatId, { ids, anchor: anchors?.get(ids[ids.length - 1]!) })
-      for (const id of ids) anchors?.delete(id)
-      if (!anchors?.size) this.committedAnchors.delete(chatId)
-      return
+      if (this.openingPermissions.get(chatId) !== opening) return
+      this.openingPermissions.delete(chatId)
+      if (owner?.aborted) return
     }
-    const rebuild = msg.type === 'error' && typeof msg.message === 'string' && /Invalid.*signature.*thinking/i.test(msg.message)
-      ? new SessionRebuild(this.bridge, this.sessionStore, chatId) : undefined
-    // A legacy reconnect can replay permissions or output without any turn identity.
-    if (active?.awaitingSnapshot || (msg.type === 'permission_requests_snapshot' && msg.turnActive === false)) {
+    if (snapshot) return
+    if (msg.type === 'input_turn_start' || msg.type === 'user_message_replay') return this.bindReplyTurn(chatId, msg)
+    let rebuild: SessionRebuild | undefined
+    if (msg.type === 'error' && typeof msg.message === 'string' && /Invalid.*signature.*thinking/i.test(msg.message)) {
+      this.getRuntimeState(chatId)
+      rebuild = new SessionRebuild(this.bridge, this.sessionStore, chatId, () => this.runtimeStates.get(chatId))
+    }
+    if (msg.type === 'permission_requests_snapshot' && msg.turnActive === false) {
       await this.finishReplyTurn(chatId)
-      if (rebuild && !rebuild.isCurrent()) return
     }
     // Rejecting another input during startup must not tear down the live response.
     if (msg.type === 'error' && msg.replyAnchor !== undefined) {
@@ -442,6 +574,23 @@ export class ImChatRuntime {
       this.imageWatchers.delete(chatId)
     }
     await replyAnchor.run(anchor, () => this.routeServerMessage(chatId, msg, rebuild))
+  }
+
+  private async bindReplyTurn(chatId: string, msg: ServerMessage): Promise<void> {
+    const active = this.activeTurns.get(chatId)
+    const ids: string[] = msg.type === 'user_message_replay'
+      ? (msg.messageUuid ? [msg.messageUuid] : []) : msg.messageUuids
+    // Merged turns replay each member, but the final input owns the reply.
+    if (active && msg.type === 'user_message_replay' && active.ids.includes(msg.messageUuid)) return
+    if (active && msg.type === 'input_turn_snapshot' && ids.length > 0 &&
+        ids.length === active.ids.length && ids.every((id, i) => id === active.ids[i])) return
+    const owner = this.bridge.getSessionSignal(chatId)
+    await this.finishReplyTurn(chatId)
+    if (owner?.aborted || this.bridge.getSessionSignal(chatId) !== owner) return
+    const anchors = this.committedAnchors.get(chatId)
+    if (ids.length) this.activeTurns.set(chatId, { ids, anchor: anchors?.get(ids[ids.length - 1]!) })
+    for (const id of ids) anchors?.delete(id)
+    if (!anchors?.size) this.committedAnchors.delete(chatId)
   }
 
   private async finishReplyTurn(chatId: string): Promise<void> {
@@ -464,6 +613,7 @@ export class ImChatRuntime {
         settled.push(id)
       },
     })) {
+      if (msg.type === 'permission_requests_snapshot' && runtime.state === 'idle') this.port.setBusy?.(chatId, false)
       if (msg.type === 'error') await this.port.sendNotice(chatId, msg.message)
       for (const id of settled) await this.port.sendNotice(chatId, `权限请求 ${id} 已不再等待确认。`)
       return
@@ -584,14 +734,12 @@ export class ImChatRuntime {
     // silently is better than telling the user to run /new themselves.
     if (rebuild) {
       if (!rebuild.isCurrent()) return
-      const stored = this.sessionStore.get(chatId)
-      const workDir = stored?.workDir || this.defaultWorkDir
+      const workDir = rebuild.workDir
       if (workDir) {
         await this.port.sendNotice(chatId, '会话上下文已失效，正在自动重建...')
-        if (!rebuild.isCurrent()) return
+        if (!rebuild.deleteIfCurrent()) return
         this.clearTransientChatState(chatId)
         this.bridge.resetSession(chatId)
-        this.sessionStore.delete(chatId)
         const ok = await this.createSessionForChat(chatId, workDir, rebuild)
         if (!rebuild.isCurrent()) return
         await this.port.sendNotice(
@@ -642,11 +790,11 @@ export class ImChatRuntime {
     })
   }
 
-  private async ensureSession(chatId: string): Promise<boolean> {
+  private async ensureSession(chatId: string): Promise<SessionBinding | false> {
     const result = await this.ensureExistingSession(chatId)
-    if (result.status === 'restored') return true
+    if (result.status === 'restored') return captureSessionBinding(chatId, this.bridge, this.sessionStore, result)
     if (result.status === 'unavailable') {
-      await this.port.sendNotice(chatId, SESSION_RECONNECT_NOTICE)
+      await this.port.sendNotice(chatId, sessionRestoreNotice(result))
       return false
     }
 
@@ -657,8 +805,9 @@ export class ImChatRuntime {
     return false
   }
 
-  private async createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<boolean> {
+  private async createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<SessionBinding | false> {
     try {
+      checkSessionBinding(chatId, this.sessionStore, null)
       // Always tear the old socket down first: connectSession() short-circuits
       // on an OPEN connection, which would leave messages on the stale session.
       this.bridge.resetSession(chatId)
@@ -666,17 +815,18 @@ export class ImChatRuntime {
       rebuild?.expectBinding(null)
       const sessionId = await this.httpClient.createSession(workDir)
       if (rebuild && !rebuild.isCurrent()) return false
-      this.sessionStore.set(chatId, sessionId, workDir)
-      this.bridge.connectSession(chatId, sessionId)
-      this.bridge.onServerMessage(chatId, (msg) => this.handleServerMessage(chatId, msg))
-      rebuild?.expectBinding(sessionId)
+      const target = connectCreatedSession(
+        chatId, this.bridge, this.sessionStore, null, { sessionId, workDir }, msg => this.handleServerMessage(chatId, msg),
+      )
+      rebuild?.expectBinding(target.session)
       const opened = await this.bridge.waitForOpen(chatId)
       if (rebuild && !rebuild.isCurrent()) return false
       if (!opened) {
         await this.port.sendNotice(chatId, '连接服务器超时，请重试。')
         return false
       }
-      return true
+      target.assertReady()
+      return target
     } catch (err) {
       if (rebuild && !rebuild.isCurrent()) return false
       await this.port.sendNotice(
@@ -702,14 +852,17 @@ export class ImChatRuntime {
 
   async startNewSession(chatId: string, query?: string): Promise<void> {
     this.sessionSelection.clear(chatId)
+    const expected = SessionRebuild.beforeSelection(this.sessionStore, chatId, this.runtimeStates.get(chatId))
     const project = query
       ? await this.pendingProjectSelection.select(chatId, query, text => this.port.sendNotice(chatId, text))
       : null
     if (query && !project) return
 
+    this.sessionStore.delete(chatId, expected())
     this.bridge.resetSession(chatId)
-    this.sessionStore.delete(chatId)
     this.clearTransientChatState(chatId)
+    // Invalidate a pending rebuild even when both creations have no socket yet.
+    this.runtimeStates.delete(chatId)
     this.pendingProjectSelection.delete(chatId)
 
     const workDir = project?.realPath ?? this.defaultWorkDir
@@ -724,8 +877,7 @@ export class ImChatRuntime {
 
   async buildStatusText(chatId: string): Promise<string> {
     const result = await this.ensureExistingSession(chatId)
-    if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
-    if (result.status === 'missing') return formatImStatus(null)
+    if (result.status !== 'restored') return sessionRestoreNotice(result)
     const stored = result.session
 
     const runtime = this.getRuntimeState(chatId)
@@ -783,6 +935,7 @@ export class ImChatRuntime {
   clearTransientChatState(chatId: string): void {
     this.committedAnchors.delete(chatId)
     this.activeTurns.delete(chatId)
+    this.openingPermissions.delete(chatId)
     this.buffers.get(chatId)?.reset()
     this.buffers.delete(chatId)
     // Abandoning a turn still has to close its presentation. Dropping the

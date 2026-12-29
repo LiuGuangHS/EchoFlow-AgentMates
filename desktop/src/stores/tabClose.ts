@@ -1,5 +1,4 @@
 import { sameRuntimeModes } from '../../../src/shared/runtimeModes'
-import { teamStopTarget } from '../../../src/shared/stopTarget'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { t } from '../i18n'
@@ -8,7 +7,7 @@ import { sessionsApi } from '../api/sessions'
 import { hasRunningBackgroundTasks, listRunningBackgroundTasks } from '../lib/backgroundTasks'
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '../lib/runtimeSelection'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
-import { isTeamRunning } from '../lib/teamRunning'
+import { captureTeamStop, isSessionTeamRunning, matchesTeamControl } from '../lib/teamRunning'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
 import { useChatStore, usesNativeAgent, type PerSessionState } from './chatStore'
 import { hasForegroundWork, hasSessionDraft, isCliStillWorking } from './hiddenSessionRelease'
@@ -87,7 +86,7 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
         return true
       }
       // The lead can be idle while its teammates are mid-turn (#1524).
-      return isTeamRunning(teamPlans[tab.sessionId]?.plan, teamWorkbenches[tab.sessionId]?.snapshots.at(-1))
+      return isSessionTeamRunning(tab.sessionId, teamPlans[tab.sessionId], teamWorkbenches[tab.sessionId])
     })
     .map((tab) => tab.sessionId)
 }
@@ -98,7 +97,7 @@ export function captureTabStopTargets(sessionIds: string[]) {
   const { bySession } = useTeamPlanStore.getState()
   return new Map(sessionIds.map(id => [id, {
     turnId: sessions[id]?.stopTurnId ?? null,
-    team: teamStopTarget(bySession[id]?.plan),
+    ...captureTeamStop(bySession[id]),
   }] as const))
 }
 
@@ -128,8 +127,8 @@ async function discardClosedPlaceholder(sessionId: string, closed: PerSessionSta
   if (owner.aborted || useChatStore.getState().sessions[sessionId] ||
       tabs.some(tab => tab.sessionId === sessionId) || hasSessionDependents(sessionId, tabs)) return false
 
-  // A last model pick updates the runtime store without recreating the chat entry.
-  if (hasDeferredRuntimeChoice(sessionId, closed)) return false
+  // Phone drafts and model picks can both arrive without recreating the chat entry.
+  if (hasSessionDraft(sessionId, closed) || hasDeferredRuntimeChoice(sessionId, closed)) return false
   const store = useSessionStore.getState()
   const row = store.sessions.find(session => session.id === sessionId)
   if (row?.messageCount !== 0 || row.archived || !isPlaceholderSessionTitle(row.title)) return false
@@ -154,6 +153,7 @@ function closeAfterStop(
   sessionId: string,
   owner: AbortSignal,
   result: Promise<string | undefined>,
+  target: ReturnType<typeof captureTeamStop>,
   close: () => void,
 ) {
   const matches = (tab: Tab) => tab.sessionId === sessionId && isSessionTab(tab)
@@ -172,7 +172,17 @@ function closeAfterStop(
   void result.then(failure => {
     if (!pending) return
     cancel()
-    if (failure === undefined) close()
+    if (failure !== undefined) return
+    // Acceptance clears the stopped turn. Another turn or team can already
+    // own this tab by the time this continuation runs.
+    const session = useChatStore.getState().sessions[sessionId]
+    if (!session || session.stopTurnId || session.pendingStop || hasForegroundWork(session)) return
+    const entry = useTeamPlanStore.getState().bySession[sessionId]
+    if (!matchesTeamControl(sessionId, target, entry)) return
+    const approval = entry?.plan?.approvedSnapshot
+    if (target.team && (target.team.approval?.requestId !== approval?.requestId ||
+        target.team.approval?.revision !== approval?.revision)) return
+    close()
   })
 }
 
@@ -189,6 +199,7 @@ export function closeTabsWithPolicy(
 ): void {
   const owner = connectionSignal()
   const runningSessionSet = new Set(runningSessionIds)
+  const targets = stopRunning ? stopTargets ?? captureTabStopTargets(runningSessionIds) : undefined
 
   // Keep the original running classification: after acceptance the store
   // already reads idle, but this was never an unused placeholder.
@@ -196,7 +207,13 @@ export function closeTabsWithPolicy(
     if (owner.aborted) return
     let emptySession: PerSessionState | undefined
     if (isSessionTab(tab)) {
-      const isRunning = runningSessionSet.has(tab.sessionId)
+      let isRunning = runningSessionSet.has(tab.sessionId)
+      // A sibling that started during confirmation was never offered for Stop.
+      // Keep Running may still hide it, with its connection intact.
+      if (!isRunning && runningSessionIds.length && getRunningSessionIds([tab]).length) {
+        if (stopRunning) return
+        isRunning = true
+      }
       if (!isRunning || stopRunning) {
         const chat = useChatStore.getState()
         const session = chat.sessions[tab.sessionId]
@@ -206,7 +223,7 @@ export function closeTabsWithPolicy(
           if (session?.isSwitchingProject) chat.setSwitchingProject(tab.sessionId, false)
           chat.disconnectSession(tab.sessionId, { keepTranscript: true })
         } else {
-          if (!isRunning && session?.historyStatus === 'ready' &&
+          if (!isRunning && session?.historyStatus === 'ready' && !session.historyWindowed &&
             session.messages.length === 0 && !session.streamingText && !session.isSwitchingProject &&
             !hasForegroundWork(session) && !isCliStillWorking(session) && !usesNativeAgent(session) &&
             (!session.antigravity || session.antigravity.state === 'available')) {
@@ -229,14 +246,21 @@ export function closeTabsWithPolicy(
 
   for (const tab of targetTabs) {
     if (owner.aborted) return
-    if (stopRunning && isSessionTab(tab) && runningSessionSet.has(tab.sessionId)) {
+    if (targets && isSessionTab(tab) && runningSessionSet.has(tab.sessionId)) {
+      const target = targets.get(tab.sessionId)
+      const entry = useTeamPlanStore.getState().bySession[tab.sessionId]
+      if (!target || !matchesTeamControl(tab.sessionId, target, entry) ||
+          (target.team && !getRunningSessionIds([tab]).length)) {
+        useUIStore.getState().addToast({ type: 'error', message: t('chat.stopTargetChanged') })
+        continue
+      }
       const chat = useChatStore.getState()
       const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
-      if (!chat.stopGeneration(tab.sessionId, stopTargets?.get(tab.sessionId))) continue
+      if (!chat.stopGeneration(tab.sessionId, { turnId: target.turnId, team: target.team })) continue
       const pending = useChatStore.getState().sessions[tab.sessionId]?.pendingStop
       if (pending) {
         // The targeted server stop already includes this turn's background tasks.
-        closeAfterStop(tab.sessionId, owner, pending.result, () => finishClose(tab))
+        closeAfterStop(tab.sessionId, owner, pending.result, target, () => finishClose(tab))
         continue
       }
       // Keep this tab open if any remaining task stop failed before disconnect.

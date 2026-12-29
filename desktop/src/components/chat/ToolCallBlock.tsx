@@ -15,17 +15,20 @@ import {
 } from 'lucide-react'
 import { activitySegmentIcon } from './activityGroupModel'
 import { CodeViewer } from './CodeViewer'
-import { DiffViewer } from './DiffViewer'
+import { DiffCounts, DiffViewer, type DiffViewerProps } from './DiffViewer'
 import { TerminalChrome } from './TerminalChrome'
 import {
   countDiffLines,
+  countLines,
   countReadLines,
   formatCountLabel,
   hasToolVerb,
   parseSearchResult,
   parseShellExitCode,
   parseTodos,
+  toolDiffInput,
   toolVerb,
+  type DiffLineCounts,
   type GrepResult,
   type TodoItem,
 } from './toolCallPresentation'
@@ -34,9 +37,11 @@ import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { DetailCopyButton, DetailToggle } from '@/components/chat/ChatDetailActions'
 import { toolResultImagesFor } from '@/lib/toolResultContent'
+import { buildPartialToolInputPreview } from '@/lib/toolInputPreview'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { InlineImageGallery } from './InlineImageGallery'
+import { extractTextContent } from './ToolResultBlock'
 import { ToolResultImages } from './ToolResultImages'
 import { ImageGenerationBlock } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
@@ -146,7 +151,7 @@ export type ShellOutputKind =
  * block must not be labelled "no output".
  */
 export function resolveShellOutputKind(content: unknown, toolName: string): ShellOutputKind {
-  const text = extractTextContent(content) ?? ''
+  const text = extractTextContent(content)
 
   if (isNoOutputMarker(text, toolName)) return { kind: 'empty' }
   if (sanitizeShellOutput(text)) return { kind: 'text', text }
@@ -190,10 +195,12 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
   const stoppedSummary = status === 'stopped' && !result
     ? t('tool.stopped')
     : ''
-  const liveStats = useMemo(
-    () => getToolContentStats(toolName, obj, isPending ? partialInput : undefined),
-    [isPending, obj, partialInput, toolName],
+  const fragment = isPending ? partialInput : undefined
+  const content = useMemo(
+    () => getToolContent(toolName, obj, fragment),
+    [fragment, obj, toolName],
   )
+  const liveStats = useMemo(() => content === null ? null : countContentStats(content), [content])
   const liveStatsSummary = liveStats ? formatContentStats(liveStats, t) : ''
   const pendingTitle = pendingSummary
     ? (liveStatsSummary ? `${pendingSummary} · ${liveStatsSummary}` : pendingSummary)
@@ -220,17 +227,24 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     ? formatDuration(durationMs)
     : ''
 
+  const showTotals = Boolean(result && !result.isError)
+  const diff = useMemo(() => {
+    if (fragment) return null
+    const change = toolDiffInput(toolName, obj)
+    if (!change) return null
+    const counts = showTotals ? countDiffLines(change.oldString, change.newString) : undefined
+    return { ...change, counts }
+  }, [fragment, obj, showTotals, toolName])
   const preview = useMemo(
-    () => renderPreview(toolName, obj, result, t, durationSummary),
-    [durationSummary, obj, result, toolName, t],
+    () => renderPreview(toolName, obj, diff, result, t, durationSummary),
+    [diff, durationSummary, obj, result, toolName, t],
   )
+  const writerContent = expanded && fragment && toolName === 'Write' ? content : null
   const details = useMemo(
-    () => renderDetails(toolName, obj, t, isPending ? partialInput : undefined),
-    [isPending, obj, partialInput, toolName, t],
+    () => expanded ? renderDetails(toolName, obj, writerContent, t, fragment) : null,
+    [expanded, fragment, obj, toolName, writerContent, t],
   )
   const hasResultDetails = Boolean(result && extractTextContent(result.content))
-  const hasEditPreview = toolName === 'Edit' && typeof obj.old_string === 'string' && typeof obj.new_string === 'string'
-  const hasWritePreview = toolName === 'Write' && typeof obj.content === 'string'
   // A shell command is itself expandable content: the terminal block echoes the
   // command plus its output — including the "no output" case, where the result
   // text is empty and hasResultDetails alone would keep the row sealed shut.
@@ -241,7 +255,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     typeof obj.prompt === 'string' ||
     typeof obj.subagent_type === 'string'
   )
-  const expandable = hasEditPreview || hasWritePreview || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || Boolean(isPending && partialInput)
+  const expandable = Boolean(diff) || hasShellCommand || hasTodoList || hasResultDetails || hasAgentInputDetails || Boolean(isPending && partialInput)
   // A shell call the model described names itself by that description: it
   // already leads with the action ("运行 validators 单测"), so a verb in front of
   // it only stutters, and the pipeline it stands for truncates into noise. The
@@ -295,12 +309,13 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     <ToolRowMeta
       toolName={toolName}
       input={obj}
+      counts={diff?.counts}
       result={result ?? null}
       rowStatus={rowStatus}
       outputSummary={outputSummary}
       pendingSummary={pendingSummary}
       stoppedSummary={stoppedSummary}
-      liveStatsSummary={liveStatsSummary}
+      liveStatsSummary={writerContent === null ? liveStatsSummary : ''}
     />
   )
 
@@ -318,33 +333,34 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         aria-expanded={expandable ? expanded : undefined}
         onClick={expandable ? toggleExpanded : undefined}
         title={headTitle}
-        className="flex min-w-0 flex-1 items-center gap-2 self-stretch text-left after:absolute after:inset-0 after:rounded-[var(--radius-sm)] after:content-[''] focus:outline-none focus-visible:after:shadow-[var(--shadow-focus-ring)]"
+        className="flex min-w-0 flex-1 items-center gap-2 self-stretch py-1 text-left after:absolute after:inset-0 after:rounded-[var(--radius-sm)] after:content-[''] focus:outline-hidden focus-visible:after:shadow-[var(--shadow-focus-ring)]"
       >
         {isRow ? null : <CardToolIcon toolName={toolName} status={rowStatus} />}
-        <span
-          className={
-            labelKind === 'toolName'
-              ? `${target.text ? 'max-w-[40%] shrink-0' : 'min-w-0'} truncate font-mono text-[12px] font-medium text-[var(--color-text-primary)]`
-              : labelKind === 'description'
-                ? 'min-w-0 truncate text-[13px] font-medium text-[var(--color-text-primary)]'
-                : 'shrink-0 text-[13px] font-medium text-[var(--color-text-primary)]'
-          }
-        >
-          {verb}
-        </span>
-        {target.text ? (
-          <span
-            className={`min-w-0 truncate ${
-              target.mono
-                ? 'font-mono text-[12px] text-[var(--color-text-secondary)]'
-                : 'text-[13px] text-[var(--color-text-secondary)]'
-            }`}
-          >
-            {target.text}
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 @min-[480px]:flex-nowrap">
+          <span className="flex min-w-[min(8rem,100%)] flex-1 basis-32 items-center gap-2">
+            <span
+              className={
+                labelKind === 'toolName'
+                  ? `${target.text ? 'max-w-[40%] shrink-0' : 'min-w-0'} truncate font-mono text-[12px] font-medium text-[var(--color-text-primary)]`
+                  : labelKind === 'description'
+                    ? 'min-w-0 truncate text-[13px] font-medium text-[var(--color-text-primary)]'
+                    : 'shrink-0 text-[13px] font-medium text-[var(--color-text-primary)]'
+              }
+            >
+              {verb}
+            </span>
+            {target.text ? (
+              <span
+                className={`min-w-0 truncate text-[var(--color-text-secondary)] group-hover/toolhead:text-[var(--color-text-primary)] ${
+                  target.mono ? 'font-mono text-[12px]' : 'text-[13px]'
+                }`}
+              >
+                {target.text}
+              </span>
+            ) : null}
           </span>
-        ) : null}
-        <span className="min-w-3 flex-1" />
-        {meta}
+          {meta}
+        </span>
       </button>
       {toolUseId ? (
         // Its own slot left of the duration: the space is always held (no
@@ -355,7 +371,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
           className="relative -my-1 shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/toolhead:opacity-100"
         />
       ) : null}
-      <span className="w-[38px] shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
+      <span className="w-[38px] shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)] empty:hidden group-hover/toolhead:text-[var(--color-text-primary)] @min-[480px]:empty:block">
         {durationSummary}
       </span>
       {expandable ? (
@@ -363,7 +379,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
           size={14}
           strokeWidth={1.75}
           aria-hidden="true"
-          className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+          className={`pointer-events-none shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
         />
       ) : (
         <span aria-hidden="true" className="w-3.5 shrink-0" />
@@ -393,7 +409,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         <div className="flex min-h-[30px] items-center gap-1">
           <ToolNode toolName={toolName} status={rowStatus} />
           <div
-            className={`group/toolhead relative flex min-w-0 flex-1 items-center gap-2 self-stretch rounded-[var(--radius-sm)] pl-1 pr-1 transition-colors ${
+            className={`@container group/toolhead relative flex min-w-0 flex-1 items-center gap-2 self-stretch rounded-[var(--radius-sm)] pl-1 pr-1 transition-colors ${
               expandable ? 'hover:bg-[var(--color-surface-hover)]' : ''
             }`}
           >
@@ -433,7 +449,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
       }${navigationHighlighted ? ' chat-tool-navigation-target' : ''}`}
     >
       <div
-        className={`group/toolhead relative flex w-full items-center gap-2 px-3 transition-colors ${
+        className={`@container group/toolhead relative flex w-full items-center gap-2 px-3 transition-colors ${
           compact ? 'min-h-9' : 'min-h-10'
         } ${expandable ? 'hover:bg-[var(--color-surface-hover)]' : ''}`}
       >
@@ -502,6 +518,7 @@ function CardToolIcon({ toolName, status }: { toolName: string; status: ToolRowS
 function ToolRowMeta({
   toolName,
   input,
+  counts,
   result,
   rowStatus,
   outputSummary,
@@ -511,6 +528,7 @@ function ToolRowMeta({
 }: {
   toolName: string
   input: Record<string, unknown>
+  counts?: DiffLineCounts | null
   result: { content: unknown; isError: boolean } | null
   rowStatus: ToolRowStatus
   outputSummary: string
@@ -522,13 +540,10 @@ function ToolRowMeta({
 
   if (pendingSummary) {
     return (
-      <span className="inline-flex min-w-0 max-w-[58%] shrink-0 items-center gap-1 text-[12px] text-[var(--color-info)]">
-        <span className="truncate">{pendingSummary}</span>
+      <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2 text-[12px] text-[var(--color-text-secondary)]">
+        <span>{pendingSummary}</span>
         {liveStatsSummary ? (
-          <>
-            <span className="shrink-0">·</span>
-            <span className="shrink-0 font-mono tabular-nums">{liveStatsSummary}</span>
-          </>
+          <span className="font-mono text-[11px] tabular-nums">{liveStatsSummary}</span>
         ) : null}
       </span>
     )
@@ -554,7 +569,7 @@ function ToolRowMeta({
 
   if (!result) {
     return liveStatsSummary ? (
-      <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
+      <span className="min-w-0 font-mono text-[11px] tabular-nums text-[var(--color-text-secondary)]">
         {liveStatsSummary}
       </span>
     ) : null
@@ -569,6 +584,7 @@ function ToolRowMeta({
     ) : null
   }
 
+  if (counts !== undefined) return <DiffCounts counts={counts} additionsOnly={toolName === 'Write'} />
   const resultMeta = getResultMeta(toolName, input, result.content, t)
   if (resultMeta) return resultMeta
   return outputSummary ? (
@@ -585,15 +601,7 @@ function getResultMeta(
   content: unknown,
   t: Translate,
 ): ReactNode | null {
-  if ((toolName === 'Edit' && typeof input.old_string === 'string' && typeof input.new_string === 'string') ||
-    (toolName === 'Write' && typeof input.content === 'string')) {
-    const counts = toolName === 'Edit'
-      ? countDiffLines(input.old_string as string, input.new_string as string)
-      : countDiffLines('', input.content as string)
-    return <DiffCounts additions={counts.additions} deletions={toolName === 'Edit' ? counts.deletions : null} />
-  }
-
-  const text = extractTextContent(content) ?? ''
+  const text = extractTextContent(content)
 
   if (toolName === 'Read' && text) {
     // A one-line file says more as itself than as "1 line", so it keeps the
@@ -621,15 +629,6 @@ function MetaText({ children }: { children: ReactNode }) {
   return (
     <span className="min-w-0 shrink truncate text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
       {children}
-    </span>
-  )
-}
-
-export function DiffCounts({ additions, deletions }: { additions: number; deletions: number | null }) {
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[12px] tabular-nums">
-      <span className="text-[var(--color-diff-added-text)]">+{additions}</span>
-      {deletions === null ? null : <span className="text-[var(--color-diff-removed-text)]">−{deletions}</span>}
     </span>
   )
 }
@@ -758,7 +757,7 @@ function PlanToolCallBlock({
             />
           ) : null}
           {result?.isError && hasRawResult ? (
-            renderResultOutput(result, extractTextContent(result.content) ?? '', t)
+            renderResultOutput(result, extractTextContent(result.content), t)
           ) : null}
         </div>
       ) : null}
@@ -766,14 +765,14 @@ function PlanToolCallBlock({
   )
 }
 
-/** Shared 30px head for the inline output / input / writer blocks. */
+/** Keep the label and counts readable when a long summary needs a second line. */
 function DetailHead({ label, children, tone = 'neutral' }: { label: ReactNode; children?: ReactNode; tone?: 'neutral' | 'error' }) {
   return (
     <div
-      className={`flex h-[30px] items-center justify-between gap-2 border-b pl-3 pr-1.5 text-[12px] ${
+      className={`flex min-h-[30px] flex-wrap items-center justify-between gap-x-2 border-b py-1 pl-3 pr-1.5 text-[12px] ${
         tone === 'error'
           ? 'border-[var(--color-error-soft-hover)] text-[var(--color-on-error-container)]'
-          : 'border-[var(--color-border)] text-[var(--color-text-tertiary)]'
+          : 'border-[var(--color-border)] text-[var(--color-text-secondary)]'
       }`}
     >
       <span className="min-w-0 truncate">{label}</span>
@@ -785,11 +784,11 @@ function DetailHead({ label, children, tone = 'neutral' }: { label: ReactNode; c
 function renderPreview(
   toolName: string,
   obj: Record<string, unknown>,
+  diff: DiffViewerProps | null,
   result?: { content: unknown; isError: boolean } | null,
   t?: Translate,
   durationSummary = '',
 ) {
-  const filePath = typeof obj.file_path === 'string' ? obj.file_path : 'file'
   // Must match the terminal-block condition below exactly. When they diverged, a
   // shell call whose input lacked `command` suppressed the generic result box
   // without rendering a replacement, blanking the panel (e.g. an
@@ -799,19 +798,10 @@ function renderPreview(
   const resultText = getVisibleResultText(toolName, result, echoesInTerminal)
   const resultOutput = result && resultText ? renderResultOutput(result, resultText, t) : null
 
-  if (toolName === 'Edit' && typeof obj.old_string === 'string' && typeof obj.new_string === 'string') {
+  if (diff) {
     return (
       <>
-        <DiffViewer filePath={filePath} oldString={obj.old_string} newString={obj.new_string} />
-        {resultOutput}
-      </>
-    )
-  }
-
-  if (toolName === 'Write' && typeof obj.content === 'string') {
-    return (
-      <>
-        <DiffViewer filePath={filePath} oldString="" newString={obj.content} />
+        <DiffViewer {...diff} />
         {resultOutput}
       </>
     )
@@ -845,7 +835,7 @@ function renderPreview(
   }
 
   if (SEARCH_TOOL_NAMES.has(toolName) && result && !result.isError) {
-    const parsed = parseSearchResult(extractTextContent(result.content) ?? '')
+    const parsed = parseSearchResult(extractTextContent(result.content))
     if (parsed && parsed.rows.length > 0) {
       return (
         <SearchResultView
@@ -919,7 +909,7 @@ function ShellTerminal({
     [resolved, expanded, isError],
   )
   const showToggle = output.collapsible && !isError
-  const exitCode = result ? parseShellExitCode(extractTextContent(result.content) ?? '', isError) : null
+  const exitCode = result ? parseShellExitCode(extractTextContent(result.content), isError) : null
 
   return (
     <TerminalChrome
@@ -1173,16 +1163,6 @@ function nthNewlineIndex(source: string, n: number): number {
   return index
 }
 
-/** Line count without allocating an array of every line. */
-function countLines(source: string): number {
-  if (!source) return 0
-  let count = 1
-  for (let index = source.indexOf('\n'); index !== -1; index = source.indexOf('\n', index + 1)) {
-    count += 1
-  }
-  return count
-}
-
 /**
  * Round to whole seconds ONCE, then derive the parts from that. Rounding each
  * part independently let `Math.floor(min)` disagree with `Math.round(sec % 60)`
@@ -1254,15 +1234,13 @@ function renderResultOutput(
 function renderDetails(
   toolName: string,
   obj: Record<string, unknown>,
+  writerContent: string | null,
   t?: Translate,
   partialInput?: string,
 ) {
   if (partialInput) {
-    if (toolName === 'Write') {
-      const writerContent = extractPartialJsonStringField(partialInput, 'content')
-      if (writerContent !== null) {
-        return <WriterPreview content={writerContent} />
-      }
+    if (writerContent !== null) {
+      return <WriterPreview content={writerContent} />
     }
     return renderPartialInput(partialInput, t)
   }
@@ -1295,98 +1273,16 @@ function renderDetails(
   )
 }
 
-function extractPartialJsonStringField(source: string, field: string): string | null {
-  const key = `"${field}"`
-  const keyIndex = source.indexOf(key)
-  if (keyIndex < 0) return null
-  const colonIndex = source.indexOf(':', keyIndex + key.length)
-  if (colonIndex < 0) return null
-
-  let index = colonIndex + 1
-  while (index < source.length && /\s/.test(source[index] ?? '')) index += 1
-  if (source[index] !== '"') return null
-  index += 1
-
-  let value = ''
-  while (index < source.length) {
-    const char = source[index]
-    if (char === '"') return value
-    if (char !== '\\') {
-      value += char
-      index += 1
-      continue
-    }
-
-    const escaped = source[index + 1]
-    if (escaped === undefined) break
-    switch (escaped) {
-      case 'n':
-        value += '\n'
-        index += 2
-        break
-      case 'r':
-        value += '\r'
-        index += 2
-        break
-      case 't':
-        value += '\t'
-        index += 2
-        break
-      case 'b':
-        value += '\b'
-        index += 2
-        break
-      case 'f':
-        value += '\f'
-        index += 2
-        break
-      case '"':
-      case '\\':
-      case '/':
-        value += escaped
-        index += 2
-        break
-      case 'u': {
-        const hex = source.slice(index + 2, index + 6)
-        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-          value += String.fromCharCode(Number.parseInt(hex, 16))
-          index += 6
-        } else {
-          index = source.length
-        }
-        break
-      }
-      default:
-        value += escaped
-        index += 2
-        break
-    }
-  }
-  return value
-}
-
-function getToolContentStats(
-  toolName: string,
-  obj: Record<string, unknown>,
-  partialInput?: string,
-): ContentStats | null {
-  const content = getToolContentForStats(toolName, obj, partialInput)
-  return content === null ? null : countContentStats(content)
-}
-
-function getToolContentForStats(
+function getToolContent(
   toolName: string,
   obj: Record<string, unknown>,
   partialInput?: string,
 ): string | null {
-  if (toolName === 'Write') {
-    if (typeof obj.content === 'string') return obj.content
-    return partialInput ? extractPartialJsonStringField(partialInput, 'content') : null
-  }
-
-  if (toolName === 'Edit') {
-    if (typeof obj.new_string === 'string') return obj.new_string
-    return partialInput ? extractPartialJsonStringField(partialInput, 'new_string') : null
+  if (toolName === 'Write' || toolName === 'Edit') {
+    const key = toolName === 'Write' ? 'content' : 'new_string'
+    // Older pending rows can have only metadata alongside the raw fragment.
+    const content = key in obj || !partialInput ? obj[key] : buildPartialToolInputPreview(partialInput)[key]
+    return typeof content === 'string' ? content : null
   }
 
   if (toolName === 'MultiEdit' && Array.isArray(obj.edits)) {
@@ -1405,7 +1301,7 @@ function getToolContentForStats(
 
 function countContentStats(content: string): ContentStats {
   return {
-    lines: content.length === 0 ? 0 : content.split('\n').length,
+    lines: countLines(content),
     chars: content.length,
   }
 }
@@ -1482,7 +1378,7 @@ function WriterPreview({ content }: { content: string }) {
     >
       <div className="bg-[var(--color-surface-container)]">
         <DetailHead label={t('tool.writerPreview')}>
-          <span className="shrink-0 pr-1.5 font-mono text-[11px] tabular-nums">{statsSummary}</span>
+          <span className="min-w-0 pr-1.5 font-mono text-[11px] tabular-nums">{statsSummary}</span>
         </DetailHead>
       </div>
       <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.6] text-[var(--color-code-fg)]">
@@ -1701,18 +1597,4 @@ function getToolTarget(toolName: string, obj: Record<string, unknown>): ToolTarg
     default:
       return { text: '', mono: false }
   }
-}
-
-function extractTextContent(content: unknown): string | null {
-  if (typeof content === 'string') return content
-  if (Array.isArray(content)) {
-    return content
-      .map((chunk: any) => (typeof chunk === 'string' ? chunk : chunk?.text || ''))
-      .filter(Boolean)
-      .join('\n')
-  }
-  if (content && typeof content === 'object') {
-    return JSON.stringify(content, null, 2)
-  }
-  return null
 }

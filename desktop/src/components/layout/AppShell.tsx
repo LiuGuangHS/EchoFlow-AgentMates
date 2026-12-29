@@ -211,6 +211,16 @@ export function AppShell() {
     if ((!host.isDesktop && !workspace) || !ready || !nativeNavigationReady) return
     let disposed = false
     let unlisten: (() => void) | undefined
+    const releaseTarget = workspace?.onNativeTarget(target => {
+      if (drawer) closeDrawer()
+      if (target.type === 'new') {
+        useUIStore.getState().startNewSessionDraft(target.workDir)
+        useSessionStore.getState().setActiveSession(null)
+        useTabStore.getState().setActiveTab(null)
+      } else {
+        openDesktopNotificationTarget(target)
+      }
+    })
     host.window.onNativeMenuNavigate((target) => {
       if (disposed) return
       let destination: SettingsTab
@@ -235,9 +245,10 @@ export function AppShell() {
       .catch(() => { if (!disposed) workspace?.startup('failed') })
     return () => {
       disposed = true
+      releaseTarget?.()
       unlisten?.()
     }
-  }, [ready, nativeNavigationReady, t, workspace])
+  }, [ready, nativeNavigationReady, t, workspace, drawer, closeDrawer])
 
   useEffect(() => {
     const host = getDesktopHost()

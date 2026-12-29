@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { PUBLIC_ACCESS_CONSENT_VERSION, type DesktopPublicAccessConfiguration, type DesktopPublicAccessStatus } from '../../src/lib/desktopHost/types'
 import { DEFAULT_PUBLIC_ACCESS_PORT, isPublicAccessConfiguration, normalizePublicAccessOrigin, readCloudflareTunnelToken } from '../../src/lib/desktopHost/publicAccessConfiguration'
@@ -64,6 +65,35 @@ export function migratePublicAccessSettings(raw: unknown): Settings {
   }
 }
 
+// Migration can project fields from newer releases. Only supported versions
+// may be written or supply consent for a connection. A malformed older file
+// can still be replaced by an explicit configure of that same file.
+function parseSavedSettings(contents: string) {
+  let value: unknown
+  try { value = JSON.parse(contents) } catch { value = null }
+  const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  const version = record.version
+  if ('schemaVersion' in record || (version !== undefined &&
+    (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > SETTINGS_VERSION))) {
+    throw new Error('Unsupported public access configuration version')
+  }
+  try {
+    return { settings: migratePublicAccessSettings(value), invalid: false }
+  } catch {
+    // Explicit repair starts without a tunnel or consent. Keep extensions
+    // and respect any opt-out from direct connections.
+    const settings = { ...record, ...migratePublicAccessSettings({}), p2pEnabled: record.p2pEnabled !== false }
+    delete settings.requireCustomUrl
+    return { settings, invalid: true }
+  }
+}
+
+function sameConfiguration(saved: Settings, next: DesktopPublicAccessConfiguration) {
+  return saved.mode === next.mode && saved.customUrl === next.customUrl &&
+    !!saved.requireCustomUrl === !!next.requireCustomUrl &&
+    saved.localPort === next.localPort && saved.tunnelToken === next.tunnelToken
+}
+
 export function classifyPublicAccessError(error: unknown): NonNullable<PublicAccessStatus['error']> {
   if (error && typeof error === 'object' && 'code' in error && (CONTROLLED_ERRORS as readonly string[]).includes(String(error.code))) {
     return error.code as ControlledError
@@ -82,9 +112,11 @@ export async function readPublicAccessControlResponse<T>(response: Response): Pr
 }
 
 export class PublicAccessManager {
-  private settings: Settings
+  private settings = migratePublicAccessSettings({})
+  private previous?: string
+  private invalid = false
   private readonly file: string
-  private status: Omit<PublicAccessStatus, 'mode' | 'customUrl' | 'localPort' | 'tokenSet' | 'tunnelId' | 'migrationRequired'>
+  private status: Pick<PublicAccessStatus, 'state' | 'publicUrl' | 'error' | 'phase' | 'diagnostic'>
   private generation = 0
   private wanted = false
   private disposed = false
@@ -105,21 +137,24 @@ export class PublicAccessManager {
 
   constructor(private options: Options) {
     this.file = path.join(options.directory, 'public-access-private.json')
-    let invalid = false
     try {
-      this.settings = migratePublicAccessSettings(existsSync(this.file) ? JSON.parse(readFileSync(this.file, 'utf8')) : {})
-      if (existsSync(this.file)) this.persist()
+      const contents = this.read()
+      if (contents !== undefined) {
+        const { settings, invalid } = parseSavedSettings(contents)
+        this.previous = invalid ? contents : this.write(settings, contents)
+        this.settings = settings
+        this.invalid = invalid
+      }
     } catch {
-      this.settings = migratePublicAccessSettings({})
-      invalid = true
+      this.invalid = true
     }
-    this.status = { state: invalid || !this.isConfigured() ? 'unconfigured' : 'disabled', publicUrl: null,
-      error: invalid ? 'configuration' : null, phase: null, autoStart: this.settings.autoStart, consentVersion: this.settings.consentVersion }
+    this.status = { state: this.invalid || !this.isConfigured() ? 'unconfigured' : 'disabled', publicUrl: null,
+      error: this.invalid ? 'configuration' : null, phase: null }
   }
 
   getStatus(): PublicAccessStatus {
-    const { mode, customUrl, requireCustomUrl, localPort, migrationRequired, p2pEnabled } = this.settings
-    return { ...this.status, mode, customUrl, localPort, migrationRequired, p2pEnabled, tokenSet: !!this.settings.tunnelToken,
+    const { mode, customUrl, requireCustomUrl, localPort, migrationRequired, p2pEnabled, autoStart, consentVersion } = this.settings
+    return { ...this.status, mode, customUrl, localPort, migrationRequired, p2pEnabled, autoStart, consentVersion, tokenSet: !!this.settings.tunnelToken,
       ...(requireCustomUrl ? { requireCustomUrl } : {}),
       tunnelId: readCloudflareTunnelToken(this.settings.tunnelToken)?.tunnelId ?? null }
   }
@@ -132,78 +167,131 @@ export class PublicAccessManager {
     if (this.status.state !== before) this.options.onState?.(this.getStatus())
   }
 
-  /** Saved settings that failed to load stay untouched on disk until the user configures again. */
-  private savedSettingsInvalid() { return this.status.state === 'unconfigured' && this.status.error === 'configuration' }
+  private read() {
+    const stats = fs.lstatSync(this.file, { throwIfNoEntry: false })
+    if (!stats) return undefined
+    if (!stats.isFile() || stats.nlink !== 1) throw new Error('Invalid public access configuration file')
+    return fs.readFileSync(this.file, 'utf8')
+  }
+
+  private currentSettings(repair = false) {
+    if (this.invalid && (!repair || this.previous === undefined)) throw new Error('Invalid public access configuration')
+    const contents = this.read()
+    if (contents === this.previous) return { contents, settings: this.settings }
+    // Merge independent edits, but never carry credentials or consent across
+    // a deleted file, changed tunnel or a different repair target.
+    if (this.invalid || contents === undefined) throw new Error('Public access configuration changed')
+    const { settings, invalid } = parseSavedSettings(contents)
+    if (invalid || !sameConfiguration(this.settings, settings) ||
+      settings.consentVersion !== this.settings.consentVersion || settings.migrationRequired !== this.settings.migrationRequired) {
+      throw new Error('Public access configuration changed')
+    }
+    return { contents, settings }
+  }
 
   setP2PEnabled(enabled: boolean) {
-    if (this.savedSettingsInvalid()) throw new Error('Invalid public access configuration')
-    if (this.settings.p2pEnabled !== enabled) {
-      this.settings.p2pEnabled = enabled
-      this.persist()
-      this.options.onState?.(this.getStatus())
-    }
+    const { contents, settings } = this.currentSettings()
+    if (settings.p2pEnabled === enabled) this.applySettings(settings, contents)
+    else this.persist({ ...settings, p2pEnabled: enabled }, contents)
     return this.getStatus()
   }
   private current(generation: number) { return generation === this.generation && !this.disposed }
 
   async configure(configuration: DesktopPublicAccessConfiguration) {
     if (!isPublicAccessConfiguration(configuration)) throw new Error('Invalid public access configuration')
-    const customUrl = configuration.customUrl ? normalizePublicAccessOrigin(configuration.customUrl)! : ''
-    const tunnelToken = configuration.tunnelToken || this.settings.tunnelToken
-    if (this.settings.mode === configuration.mode && this.settings.customUrl === customUrl &&
-      !!this.settings.requireCustomUrl === !!configuration.requireCustomUrl &&
-      this.settings.localPort === configuration.localPort && this.settings.tunnelToken === tunnelToken && this.status.error !== 'configuration') return this.getStatus()
+    const current = this.currentSettings(true)
+    const next = {
+      ...configuration, customUrl: configuration.customUrl ? normalizePublicAccessOrigin(configuration.customUrl)! : '',
+      tunnelToken: configuration.tunnelToken || current.settings.tunnelToken,
+    }
+    if (!this.invalid && sameConfiguration(current.settings, next) && this.status.error !== 'configuration') {
+      this.applySettings(current.settings, current.contents)
+      return this.getStatus()
+    }
     const stopped = this.stop()
     const generation = this.generation
     await stopped
     if (!this.current(generation)) throw new Error('Public access configuration interrupted')
     if (this.stopUnconfirmed) throw new Error('Remote gateway stop was not confirmed')
-    Object.assign(this.settings, { ...configuration, customUrl, tunnelToken, consentVersion: 0, migrationRequired: false })
-    if (!configuration.requireCustomUrl) delete this.settings.requireCustomUrl
-    this.persist()
-    this.update({ consentVersion: 0, error: null, state: this.isConfigured() ? 'disabled' : 'unconfigured' })
+    const { contents, settings } = this.currentSettings(true)
+    const updated = { ...settings, ...next, consentVersion: 0, migrationRequired: false }
+    if (!next.requireCustomUrl) delete updated.requireCustomUrl
+    this.persist(updated, contents)
+    this.update({ error: null, state: this.isConfigured() ? 'disabled' : 'unconfigured' })
     return this.getStatus()
   }
 
-  private persist() {
-    mkdirSync(this.options.directory, { recursive: true, mode: 0o700 })
-    const temporary = `${this.file}.tmp`
-    writeFileSync(temporary, JSON.stringify(this.settings), { mode: 0o600 })
-    chmodSync(temporary, 0o600)
-    renameSync(temporary, this.file)
-    chmodSync(this.file, 0o600)
+  private write(next: Settings, expected: string | undefined) {
+    const contents = JSON.stringify(next)
+    fs.mkdirSync(this.options.directory, { recursive: true, mode: 0o700 })
+    const temporary = `${this.file}.${randomUUID()}.tmp`
+    try {
+      fs.writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' })
+      fs.chmodSync(temporary, 0o600)
+      if (this.read() !== expected) throw new Error('Public access configuration changed')
+      fs.renameSync(temporary, this.file)
+    } catch (error) {
+      fs.rmSync(temporary, { force: true })
+      throw error
+    }
+    return contents
+  }
+
+  private persist(next: Settings, expected: string | undefined) {
+    this.applySettings(next, this.write(next, expected))
+  }
+
+  private applySettings(next: Settings, contents: string | undefined) {
+    const notify = this.settings.p2pEnabled !== next.p2pEnabled
+    this.settings = next
+    this.previous = contents
+    this.invalid = false
+    if (notify) this.options.onState?.(this.getStatus())
   }
 
   setAutoStart(enabled: boolean) {
-    if (this.savedSettingsInvalid()) throw new Error('Invalid public access configuration')
-    this.settings.autoStart = enabled
-    this.persist()
-    this.status.autoStart = enabled
+    const { contents, settings } = this.currentSettings()
+    this.persist({ ...settings, autoStart: enabled }, contents)
     return this.getStatus()
   }
 
   async restore() {
-    if (this.settings.autoStart && this.settings.consentVersion === PUBLIC_ACCESS_CONSENT_VERSION && this.isConfigured()) return this.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    if (this.settings.autoStart && this.settings.consentVersion === PUBLIC_ACCESS_CONSENT_VERSION && this.isConfigured()) {
+      return this.startGateway(PUBLIC_ACCESS_CONSENT_VERSION, 'restore')
+    }
     return this.getStatus()
   }
 
   start(consentVersion: number): Promise<PublicAccessStatus> {
+    return this.startGateway(consentVersion, 'manual')
+  }
+
+  private startGateway(consentVersion: number, reason: 'manual' | 'restore' | 'restart'): Promise<PublicAccessStatus> {
     if (this.disposed) return Promise.resolve(this.getStatus())
     if (this.stopping || this.stopUnconfirmed) return Promise.reject(new Error('Remote gateway stop must be confirmed before enabling access'))
-    if (consentVersion !== PUBLIC_ACCESS_CONSENT_VERSION || !this.isConfigured() || this.savedSettingsInvalid()) return Promise.reject(new Error('Configuration and current consent required'))
+    if (consentVersion !== PUBLIC_ACCESS_CONSENT_VERSION || !this.isConfigured() || this.invalid) return Promise.reject(new Error('Configuration and current consent required'))
     if (this.pending) {
       if (this.pendingGeneration === this.generation) return this.pendingResult!
       const generation = this.generation
-      return this.pending.then(() => this.current(generation) ? this.start(consentVersion) : this.getStatus())
+      return this.pending.then(() => this.current(generation) ? this.startGateway(consentVersion, reason) : this.getStatus())
     }
     if (this.status.state === 'online') return Promise.resolve(this.getStatus())
-    this.settings.consentVersion = consentVersion
-    this.settings.migrationRequired = false
-    this.persist()
-    this.status.consentVersion = consentVersion
-    this.wanted = true
     if (this.retry) clearTimeout(this.retry)
     this.retry = null
+    try {
+      const { contents, settings } = this.currentSettings()
+      if (reason === 'restore' && !settings.autoStart) {
+        this.applySettings(settings, contents)
+        return Promise.resolve(this.getStatus())
+      }
+      this.persist({ ...settings, consentVersion, migrationRequired: false }, contents)
+    } catch {
+      this.wanted = false
+      this.update({ state: 'failed', error: 'configuration', phase: null })
+      if (reason === 'manual') return Promise.reject(new Error('Invalid public access configuration'))
+      return Promise.resolve(this.getStatus())
+    }
+    this.wanted = true
     let routeWaitStarted!: () => void
     const routeWait = new Promise<void>(resolve => { routeWaitStarted = resolve })
     const operation = this.connect(++this.generation, routeWaitStarted)
@@ -361,7 +449,10 @@ export class PublicAccessManager {
   private scheduleRetry() {
     if (!this.canRetry()) return
     this.update({ state: 'reconnecting' })
-    this.retry = setTimeout(() => { this.retry = null; void this.start(PUBLIC_ACCESS_CONSENT_VERSION) }, Math.min(30_000, 1000 * 2 ** this.retryCount++))
+    this.retry = setTimeout(() => {
+      this.retry = null
+      void this.startGateway(PUBLIC_ACCESS_CONSENT_VERSION, 'restart')
+    }, Math.min(30_000, 1000 * 2 ** this.retryCount++))
     this.retry.unref?.()
   }
 
@@ -411,8 +502,8 @@ export class PublicAccessManager {
       if (generation === this.generation) {
         this.stopUnconfirmed = !closed
         // A restart resumes right after, so it never reads (or acts) as switched off.
-        this.update({ publicUrl: null, phase: null, error: closed ? null : 'stop',
-          state: !closed ? 'failed' : options.restart ? 'reconnecting' : this.isConfigured() ? 'disabled' : 'unconfigured' })
+        this.update({ publicUrl: null, phase: null, error: !closed ? 'stop' : this.invalid ? 'configuration' : null,
+          state: !closed ? 'failed' : this.invalid ? 'unconfigured' : options.restart ? 'reconnecting' : this.isConfigured() ? 'disabled' : 'unconfigured' })
       }
     } finally { this.stopping-- }
     return this.getStatus()
@@ -434,7 +525,7 @@ export class PublicAccessManager {
     this.wanted = resume
     await stopped
     await this.pending?.catch(() => {})
-    if (resume && this.current(generation) && !this.stopUnconfirmed) await this.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    if (resume && this.current(generation) && !this.stopUnconfirmed) await this.startGateway(PUBLIC_ACCESS_CONSENT_VERSION, 'restart')
   }
 
   async dispose() {

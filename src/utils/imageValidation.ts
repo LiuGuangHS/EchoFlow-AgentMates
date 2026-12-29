@@ -202,8 +202,13 @@ export async function normalizeImagesForAPI<T extends { message: { content: unkn
           resized.set(data, image)
         }
         if ('omitted' in image) {
-          next = { type: 'text', text: image.omitted,
-            ...(block.cache_control ? { cache_control: block.cache_control } : {}) }
+          // Cache breakpoints belong to each block, even when the image data repeats.
+          const cacheControl = 'cache_control' in block ? block.cache_control : undefined
+          next = {
+            type: 'text',
+            text: image.omitted,
+            ...(cacheControl ? { cache_control: cacheControl } : {}),
+          }
         } else if (image.data !== data || asRecord(block.source)?.media_type !== image.media_type) {
           next = { ...block, source: { ...block.source, data: image.data, media_type: image.media_type } }
         }

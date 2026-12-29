@@ -81,11 +81,12 @@ function HostRow({
   const tone =
     check.state === 'online' ? 'ok' : check.state === 'unauthorized' ? 'err' : 'faint'
   const address = connectionAddress(host)
+  const target = `${host.name}，${address}`
   return (
     <View style={{ backgroundColor: colors.err }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`移除 ${host.name}`}
+        accessibilityLabel={`移除 ${target}`}
         onPress={onRemove}
         style={{
           position: 'absolute',
@@ -107,8 +108,8 @@ function HostRow({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${host.name}，${detail}${badge ? `，${badge.text}` : ''}${current ? '，当前电脑' : ''}`}
-          accessibilityActions={[{ name: 'delete', label: '移除连接' }]}
+          accessibilityLabel={`${target}，${detail}${badge ? `，${badge.text}` : ''}${current ? '，当前电脑' : ''}`}
+          accessibilityActions={[{ name: 'delete', label: `移除连接 ${target}` }]}
           onAccessibilityAction={(event) => {
             if (event.nativeEvent.actionName === 'delete') onRemove()
           }}
@@ -145,14 +146,14 @@ function HostRow({
             <Text numberOfLines={1} style={{ ...type.meta, color: colors.ink3 }}>
               {detail}
             </Text>
-            <Mono numberOfLines={1} style={{ ...type.meta, color: colors.ink3 }}>
+            <Mono numberOfLines={1} ellipsizeMode="head" style={{ ...type.meta, color: colors.ink3 }}>
               {address}
             </Mono>
           </View>
           {check.state === 'checking' ? (
             <Spinner color={colors.ink3} track={colors.fill} />
           ) : badge ? (
-            <Text style={{ fontSize: 13, color: toneColor(badge.tone) }}>{badge.text}</Text>
+            <Text style={{ maxWidth: '30%', fontSize: 13, color: toneColor(badge.tone) }}>{badge.text}</Text>
           ) : null}
           {current ? (
             <Icon name="check" size={18} color={colors.ink} strokeWidth={2.2} />
@@ -177,7 +178,7 @@ function Hosts() {
   const [busy, setBusy] = useState(false)
   function removeHost(host: Host) {
     const text = removeConfirmText(host.name)
-    Alert.alert(text.title, text.message, [
+    Alert.alert(text.title, `${connectionAddress(host)}\n\n${text.message}`, [
       { text: '取消', style: 'cancel' },
       {
         text: '移除连接',

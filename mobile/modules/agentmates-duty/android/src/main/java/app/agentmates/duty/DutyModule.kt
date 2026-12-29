@@ -40,7 +40,12 @@ class DutyModule : Module() {
     Function("pendingAddresses") { DutyStore.pendingAddresses(context) }
     Function("confirmAddress") { id: String, proof: String -> DutyStore.confirmAddress(context, id, proof) }
     Function("retireAddress") { id: String, origin: String, proof: String, credential: String ->
-      DutyService.retireAddress(context, id, origin, proof, credential)
+      DutyService.retireAddress(context, id) { host, pending -> host.canRetire(id, origin, proof, credential, pending) }
+    }
+    Function("reconcileAddress") { id: String, currentOrigin: String, proof: String, credential: String ->
+      DutyService.retireAddress(context, id) { host, pending ->
+        host.canRetireAfterRestart(id, currentOrigin, proof, credential, pending)
+      }
     }
 
     Function("setHost") { json: String ->

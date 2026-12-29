@@ -17,8 +17,13 @@ import { ApiError } from '../middleware/errorHandler.js'
 import { buildOpenaiEndpoint } from '../proxy/openaiEndpoint.js'
 import { normalizeAnthropicBaseUrl } from '../../services/api/anthropicBaseUrl.js'
 import { redactDiagnosticText } from './diagnosticRedaction.js'
-import { readRecoverableJsonFile } from './recoverableJsonFile.js'
+import {
+  assertJsonFileUnchanged, readRecoverableJsonFile, replaceSnapshot, withJsonFileLease,
+  type CommitJsonUpdate, type JsonFileSnapshot, type JsonFileUpdate,
+} from './recoverableJsonFile.js'
+import { assertProviderSettingsReady, commitProviderSettings, recoverProviderSettings } from './providerSettingsCommit.js'
 import { ManagedSettingsService } from './managedSettingsService.js'
+import { attributionHeaderEnvForModel } from './attributionHeaderPolicy.js'
 import { anthropicToOpenaiChat } from '../proxy/transform/anthropicToOpenaiChat.js'
 import { anthropicToOpenaiResponses } from '../proxy/transform/anthropicToOpenaiResponses.js'
 import { isCloudProbeTarget, probeCloudProvider } from './providerRequestCompatibility.js'
@@ -49,7 +54,7 @@ import { hahaDeepSeekOAuthService } from './hahaDeepSeekOAuthService.js'
 import {
   CLAUDE_OFFICIAL_DEFAULT_MODELS,
 } from './claudeOfficialRuntime.js'
-import { SettingsService } from './settingsService.js'
+import { modelSelection, SettingsService } from './settingsService.js'
 import { readLocalRedactionState, shouldForceProxyForRedaction } from '../../services/localRedactionGuard.js'
 import {
   fetchMagpieModels,
@@ -66,8 +71,9 @@ import {
 import { ensureMagpieAgentPlugin } from './magpieAgentPlugin.js'
 import { hahaGrokOAuthService } from './hahaGrokOAuthService.js'
 import {
+  assertSupportedSchema,
   CURRENT_PROVIDER_INDEX_SCHEMA_VERSION,
-  ensurePersistentStorageUpgraded,
+  ensureSettingsFileUpgraded,
 } from './persistentStorageMigrations.js'
 import {
   buildProviderAuthEnv,
@@ -80,7 +86,10 @@ import {
   getPresetUpstreamHeaders,
   normalizeImageGeneration,
   normalizeModelMapping,
+  normalizeProviderProxyConfig,
   normalizeProvidersIndex,
+  runtimeModelMapping,
+  runtimeProviderProxy,
   providerNeedsProxy,
   resolveProviderApiFormat,
   resolveProviderApiKey,
@@ -310,9 +319,24 @@ function appendNewProviderToOrder(providerOrder: string[], providerId: string, e
   ]
 }
 
-// Each gateway may answer concurrently. Serialize just the read/merge/write
-// across picker, settings and session users of the same provider index.
-const commitMagpieCatalog = sequential((write: () => Promise<void>) => write())
+// Provider and model routes use separate services but share one active index.
+// Serialize their commits, leaving network probes outside the queue.
+const queueProviderWrite = sequential(<T>(write: () => Promise<T>) => write())
+let clearingProviderAt: string | undefined
+
+type ProviderCommit = {
+  // Omitted leaves managed settings alone. Null removes the current overrides.
+  provider?: SavedProvider | null
+  selectMain?: boolean
+  officialModels?: ModelMapping
+  onCommitted?: () => void
+}
+
+type ProviderIndexWrite = {
+  index: ProvidersIndex
+  commit: (options?: ProviderCommit) => Promise<void>
+  verifyIndex: () => Promise<void>
+}
 
 export class ProviderService {
   private static serverPort = 3456
@@ -339,47 +363,166 @@ export class ProviderService {
   }
 
   private async readIndex(): Promise<ProvidersIndex> {
-    await ensurePersistentStorageUpgraded()
+    const root = this.getConfigDir()
+    const filePath = this.getIndexPath()
+    await ensureSettingsFileUpgraded('providers.json')
+    await recoverProviderSettings(root)
+    return this.readIndexSnapshot(filePath)
+  }
+
+  private readIndexSnapshot(filePath: string, snapshot?: JsonFileSnapshot): Promise<ProvidersIndex> {
     return readRecoverableJsonFile({
-      filePath: this.getIndexPath(),
+      filePath,
       label: 'providers index',
       defaultValue: DEFAULT_INDEX,
-      normalize: normalizeProvidersIndex,
+      snapshot,
+      normalize(value) {
+        assertSupportedSchema(value, CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
+        return normalizeProvidersIndex(value)
+      },
     })
   }
 
-  private async writeIndex(index: ProvidersIndex, signal?: AbortSignal): Promise<void> {
-    if ((index.schemaVersion ?? 1) > CURRENT_PROVIDER_INDEX_SCHEMA_VERSION) {
-      throw ApiError.internal('Unsupported providers index version')
-    }
+  // Recover before taking the index lease. A receipt binds both index hashes,
+  // so imports, reorders and model picks must also wait for its commit point.
+  private withProviderWrite<T>(
+    change: (write: ProviderIndexWrite) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const root = this.getConfigDir()
     const filePath = this.getIndexPath()
-    const dir = path.dirname(filePath)
-    await fs.mkdir(dir, { recursive: true })
-
-    const tmpFile = filePath + '.tmp.' + crypto.randomUUID()
-    try {
-      await fs.writeFile(tmpFile, JSON.stringify(index, null, 2) + '\n', 'utf-8')
+    return queueProviderWrite(async () => {
       signal?.throwIfAborted()
-      await fs.rename(tmpFile, filePath)
-    } catch (err) {
-      await fs.unlink(tmpFile).catch(() => {})
-      throw ApiError.internal(`Failed to write providers index: ${err}`)
-    }
+      await ensureSettingsFileUpgraded('providers.json')
+      await recoverProviderSettings(root)
+      let completed: { result: T } | undefined
+      const run = async () => {
+        signal?.throwIfAborted()
+        if (this.getIndexPath() !== filePath) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
+        await assertProviderSettingsReady(root)
+        const snapshot: JsonFileSnapshot = {}
+        const index = await this.readIndexSnapshot(filePath, snapshot)
+        let published = false
+        const commit = async (options: ProviderCommit = {}) => {
+          assertSupportedSchema(index, CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
+          const contents = Buffer.from(JSON.stringify(index, null, 2) + '\n')
+          await this.commitSelection(root, { filePath, previous: snapshot.raw, contents }, options, signal)
+          published = true
+          options.onCommitted?.()
+        }
+        // An older client may switch providers while the picker waits for settings.
+        const verifyIndex = async () => {
+          if (this.getIndexPath() !== filePath) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
+          await assertProviderSettingsReady(root)
+          await assertJsonFileUnchanged(filePath, snapshot.raw)
+        }
+        const result = await change({ index, commit, verifyIndex })
+        if (published) completed = { result }
+        return result
+      }
+      try {
+        return await withJsonFileLease(filePath + '.active', () => withJsonFileLease(filePath, run))
+      } catch (error) {
+        if (completed) {
+          console.warn('[provider] The provider change completed, but releasing a storage lease failed.')
+          return completed.result
+        }
+        throw error
+      }
+    })
   }
 
-  private async readSettings(): Promise<Record<string, unknown>> {
-    return this.managedSettingsService.readSettings()
+  private async commitSelection(
+    root: string,
+    index: JsonFileUpdate,
+    { provider, officialModels, selectMain }: ProviderCommit,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    let committed = false
+    const commit = async (managed?: JsonFileUpdate) => {
+      const publish = async (user?: JsonFileUpdate) => {
+        if (this.getConfigDir() !== root) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
+        await commitProviderSettings(root, index, managed, user, signal)
+        committed = true
+      }
+      if (officialModels) return this.settingsService.updateOfficialModelMapping(officialModels, selectMain, publish)
+      await publish()
+    }
+
+    // The recovery path takes the same leases in index, managed, user order.
+    signal?.throwIfAborted()
+    await assertJsonFileUnchanged(index.filePath, index.previous)
+    if (provider === null) clearingProviderAt = index.filePath
+    try {
+      if (provider === undefined) await commit()
+      else await this.syncToSettings(provider, commit, selectMain)
+    } catch (error) {
+      if (committed) {
+        console.warn('[provider] The provider change committed, but releasing a settings lease failed.')
+        return
+      }
+      signal?.throwIfAborted()
+      if (error instanceof ApiError) throw error
+      throw ApiError.internal(`Failed to write providers index: ${error}`)
+    } finally {
+      clearingProviderAt = undefined
+    }
   }
 
   async getManagedSettings(): Promise<Record<string, unknown>> {
-    return this.readSettings()
+    return this.managedSettingsService.readSettings()
   }
 
-  async updateManagedSettings(settings: Record<string, unknown>): Promise<void> {
-    await this.managedSettingsService.updateSettings((current) => ({
-      settings: Object.assign({}, current, settings),
-      result: undefined,
-    }))
+  async updateManagedSettings(
+    settings: Record<string, unknown>,
+    envPatch?: Record<string, string>,
+    commitProvider?: CommitJsonUpdate,
+  ): Promise<void> {
+    // Capture this before waiting for the managed lease. A failed switch may
+    // restore the previous provider's keys before an independent edit runs.
+    const switchingToOfficial = clearingProviderAt === this.getIndexPath()
+    await this.managedSettingsService.updateSettings(current => {
+      const next = { ...current, ...settings }
+      if (envPatch) {
+        next.env = { ...current.env as Record<string, string>, ...envPatch }
+      } else if (settings.env && switchingToOfficial) {
+        const env = { ...settings.env as Record<string, string> }
+        const previous = current.env as Record<string, string> | undefined
+        for (const key of getManagedEnvKeys()) {
+          if (previous && Object.hasOwn(previous, key) && !Object.hasOwn(env, key)) env[key] = previous[key]!
+        }
+        next.env = env
+      }
+      return { settings: next, result: undefined }
+    }, undefined, commitProvider)
+  }
+
+  async setCurrentModel(id: string, expectedId?: string | null): Promise<void> {
+    const selection = modelSelection(id)
+    const activeId = expectedId === undefined ? (await this.listProviders()).activeId : expectedId
+    await this.updateCurrentModel(activeId, selection, attributionHeaderEnvForModel(selection.model))
+  }
+
+  async updateCurrentModel(
+    expectedId: string | null,
+    settings: Record<string, unknown>,
+    envPatch: Record<string, string>,
+  ): Promise<void> {
+    let committed = false
+    try {
+      await this.withProviderWrite(async ({ index, verifyIndex }) => {
+        if (index.activeId !== expectedId) throw ApiError.conflict('The active provider changed. Select the model again.')
+        const publish: CommitJsonUpdate = async update => {
+          await replaceSnapshot(update, undefined, verifyIndex)
+          committed = true
+        }
+        if (expectedId) return this.updateManagedSettings(settings, envPatch, publish)
+        await this.settingsService.updateUserSettings(settings, publish)
+      })
+    } catch (error) {
+      if (!committed) throw error
+      console.warn('[provider] The model selection committed, but releasing a storage lease failed.')
+    }
   }
 
   // --- CRUD ---
@@ -442,37 +585,35 @@ export class ProviderService {
   async updateOfficialProviderModels(
     id: string,
     models: ModelMapping,
+    signal?: AbortSignal,
   ): Promise<ModelMapping> {
     if (!isBuiltInProviderId(id)) {
       throw ApiError.notFound(`Official provider not found: ${id}`)
     }
 
-    const index = await this.readIndex()
-    const normalized = normalizeModelMapping(models)
-    index.officialProviderModels = {
-      ...index.officialProviderModels,
-      [id]: normalized,
-    }
-    await this.writeIndex(index)
-
-    if (id === CLAUDE_OFFICIAL_PROVIDER_ID) {
-      if (index.activeId === null) {
-        await this.settingsService.updateOfficialModelMapping(normalized)
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const normalized = normalizeModelMapping(models, index.officialProviderModels[id])
+      const mainChanged = this.resolveOfficialProviderModels(index, id).main !== normalized.main
+      index.officialProviderModels = {
+        ...index.officialProviderModels,
+        [id]: normalized,
       }
+
+      if (id === CLAUDE_OFFICIAL_PROVIDER_ID && index.activeId === null) {
+        await commit({ officialModels: normalized, selectMain: mainChanged })
+      } else if (index.activeId === id) {
+        const provider = id === OPENAI_OFFICIAL_PROVIDER_ID
+          ? { ...OPENAI_OFFICIAL_PROVIDER, models: normalized }
+          : id === DEEPSEEK_ACCOUNT_PROVIDER_ID
+            ? { ...DEEPSEEK_ACCOUNT_PROVIDER, models: normalized }
+            : { ...GROK_OFFICIAL_PROVIDER, models: normalized }
+        await commit({ provider, selectMain: mainChanged })
+      } else {
+        await commit()
+      }
+
       return normalized
-    }
-
-    if (index.activeId === id) {
-      const provider = id === OPENAI_OFFICIAL_PROVIDER_ID
-        ? { ...OPENAI_OFFICIAL_PROVIDER, models: normalized }
-        : id === DEEPSEEK_ACCOUNT_PROVIDER_ID
-          ? { ...DEEPSEEK_ACCOUNT_PROVIDER, models: normalized }
-          : { ...GROK_OFFICIAL_PROVIDER, models: normalized }
-      await this.syncToSettings(provider)
-      await this.updateManagedSettings({ model: normalized.main, modelContext: undefined })
-    }
-
-    return normalized
+    }, signal)
   }
 
   revokeEchoFlowSiHubBindings() {
@@ -488,26 +629,28 @@ export class ProviderService {
     signal: AbortSignal,
     change: EchoFlowProviderChange = 'authorize',
   ): Promise<void> {
-    const index = await this.readIndex()
-    const existing = index.providers.find(provider =>
-      provider.credentialSource?.kind === source.kind && provider.credentialSource.subject === source.subject)
-    if (change === 'authorize' && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
-    const apiFormat = resolveEchoFlowSiHubFormat(source, main)
-    if (!apiFormat) throw ApiError.badRequest('Unknown EchoFlow SiHub model')
-    const provider: SavedProvider = {
-      ...existing,
-      id: existing?.id ?? crypto.randomUUID(),
-      name: ECHOFLOWSIHUB_DISPLAY_NAME,
-      presetId: 'echoflowsihub',
-      baseUrl: ECHOFLOWSIHUB_OAUTH.issuer,
-      apiKey: '',
-      authStrategy: 'auth_token',
-      apiFormat,
-      runtimeKind: 'anthropic_compatible',
-      models: { main, sonnet: main, opus: main, haiku: main },
-      credentialSource: { ...existing?.credentialSource, ...source },
-    }
-    await this.saveEchoFlowProvider(index, existing, provider, signal, change)
+    return this.withProviderWrite(async write => {
+      const { index } = write
+      const existing = index.providers.find(provider =>
+        provider.credentialSource?.kind === source.kind && provider.credentialSource.subject === source.subject)
+      if (change === 'authorize' && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
+      const apiFormat = resolveEchoFlowSiHubFormat(source, main)
+      if (!apiFormat) throw ApiError.badRequest('Unknown EchoFlow SiHub model')
+      const provider: SavedProvider = {
+        ...existing,
+        id: existing?.id ?? crypto.randomUUID(),
+        name: ECHOFLOWSIHUB_DISPLAY_NAME,
+        presetId: 'echoflowsihub',
+        baseUrl: ECHOFLOWSIHUB_OAUTH.issuer,
+        apiKey: '',
+        authStrategy: 'auth_token',
+        apiFormat,
+        runtimeKind: 'anthropic_compatible',
+        models: normalizeModelMapping({ main, sonnet: main, opus: main, haiku: main }, existing?.models),
+        credentialSource: { ...existing?.credentialSource, ...source },
+      }
+      await this.saveEchoFlowProvider(write, existing, provider, signal, change)
+    }, signal)
   }
 
   async configureEchoFlowMainFree(
@@ -517,29 +660,31 @@ export class ProviderService {
     displayName: string | undefined,
     change: 'sync' | 'select' = 'select',
   ): Promise<string> {
-    const index = await this.readIndex()
-    const existing = index.providers.find(provider =>
-      provider.credentialSource?.kind === source.kind &&
-      provider.credentialSource.tokenId === source.tokenId &&
-      provider.credentialSource.accountId === source.accountId)
-    if (existing && (!main || (change === 'sync' && source.freeModels.includes(existing.models.main)))) {
-      main = existing.models.main
-    }
-    const provider: SavedProvider = {
-      ...existing,
-      id: existing?.id ?? crypto.randomUUID(),
-      name: displayName ?? existing?.name ?? 'EchoFlow SiHub 福利模型',
-      presetId: 'echoflowai',
-      baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
-      apiKey: '',
-      authStrategy: 'auth_token',
-      apiFormat: 'openai_chat',
-      runtimeKind: 'anthropic_compatible',
-      models: { main, sonnet: main, opus: main, haiku: main },
-      credentialSource: { ...existing?.credentialSource, ...source },
-    }
-    await this.saveEchoFlowProvider(index, existing, provider, signal, change)
-    return provider.id
+    return this.withProviderWrite(async write => {
+      const { index } = write
+      const existing = index.providers.find(provider =>
+        provider.credentialSource?.kind === source.kind &&
+        provider.credentialSource.tokenId === source.tokenId &&
+        provider.credentialSource.accountId === source.accountId)
+      if (existing && (!main || (change === 'sync' && source.freeModels.includes(existing.models.main)))) {
+        main = existing.models.main
+      }
+      const provider: SavedProvider = {
+        ...existing,
+        id: existing?.id ?? crypto.randomUUID(),
+        name: displayName ?? existing?.name ?? 'EchoFlow SiHub 福利模型',
+        presetId: 'echoflowai',
+        baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
+        apiKey: '',
+        authStrategy: 'auth_token',
+        apiFormat: 'openai_chat',
+        runtimeKind: 'anthropic_compatible',
+        models: normalizeModelMapping({ main, sonnet: main, opus: main, haiku: main }, existing?.models),
+        credentialSource: { ...existing?.credentialSource, ...source },
+      }
+      await this.saveEchoFlowProvider(write, existing, provider, signal, change)
+      return provider.id
+    }, signal)
   }
 
   async updateEchoFlowAccountTokenKey(
@@ -548,55 +693,58 @@ export class ProviderService {
     accountId: string,
     apiKey: string,
   ): Promise<void> {
-    const index = await this.readIndex()
-    if (endpoint === 'main') {
-      for (const provider of index.providers) {
-        const source = provider.credentialSource
-        if (source?.kind === 'echoflow-main-free' && source.tokenId === tokenId && source.accountId === accountId) {
-          revokeProcessProxies(provider.id)
+    return this.withProviderWrite(async ({ index, commit }) => {
+      if (endpoint === 'main') {
+        for (const provider of index.providers) {
+          const source = provider.credentialSource
+          if (source?.kind === 'echoflow-main-free' && source.tokenId === tokenId && source.accountId === accountId) {
+            revokeProcessProxies(provider.id)
+          }
         }
       }
-    }
-    const linked = index.providers.filter(provider => {
-      const source = provider.credentialSource
-      return source?.kind === 'echoflow-token' && source.personal !== true &&
-        source.endpoint === endpoint && source.tokenId === tokenId && source.accountId === accountId
+      const linked = index.providers.filter(provider => {
+        const source = provider.credentialSource
+        return source?.kind === 'echoflow-token' && source.personal !== true &&
+          source.endpoint === endpoint && source.tokenId === tokenId && source.accountId === accountId
+      })
+      if (!linked.length) return
+      for (const provider of linked) provider.apiKey = apiKey
+      await commit()
+      for (const provider of linked) revokeProcessProxies(provider.id)
     })
-    if (!linked.length) return
-    for (const provider of linked) provider.apiKey = apiKey
-    await this.writeIndex(index)
-    for (const provider of linked) revokeProcessProxies(provider.id)
   }
 
   async configureEchoFlowKey(input: CreateProviderInput, signal: AbortSignal) {
     const source = input.credentialSource
     if (!source) throw ApiError.badRequest('Missing credential source')
-    const index = await this.readIndex()
-    const existing = index.providers.find(provider => {
-      const saved = provider.credentialSource
-      return provider.presetId === input.presetId && provider.baseUrl === input.baseUrl &&
-        saved?.kind === 'echoflow-token' && saved.endpoint === source.endpoint &&
-        saved.tokenId === source.tokenId && saved.personal === source.personal &&
-        (saved.accountId === source.accountId || (!saved.accountId && provider.apiKey === input.apiKey))
-    })
-    const provider = existing ? {
-      ...existing,
-      apiKey: input.apiKey,
-      apiFormat: input.apiFormat,
-      models: { ...existing.models, main: input.models.main },
-      credentialSource: { ...existing.credentialSource, ...source },
-    } : buildSavedProvider(input)
-    if (existing) {
-      for (const slot of ['haiku', 'sonnet', 'opus', 'fable'] as const) {
-        if (existing.models[slot] === existing.models.main) provider.models[slot] = input.models.main
+    return this.withProviderWrite(async write => {
+      const { index } = write
+      const existing = index.providers.find(provider => {
+        const saved = provider.credentialSource
+        return provider.presetId === input.presetId && provider.baseUrl === input.baseUrl &&
+          saved?.kind === 'echoflow-token' && saved.endpoint === source.endpoint &&
+          saved.tokenId === source.tokenId && saved.personal === source.personal &&
+          (saved.accountId === source.accountId || (!saved.accountId && provider.apiKey === input.apiKey))
+      })
+      const provider = existing ? {
+        ...existing,
+        apiKey: input.apiKey,
+        apiFormat: input.apiFormat,
+        models: { ...existing.models, main: input.models.main },
+        credentialSource: { ...existing.credentialSource, ...source },
+      } : buildSavedProvider(input)
+      if (existing) {
+        for (const slot of ['haiku', 'sonnet', 'opus', 'fable'] as const) {
+          if (existing.models[slot] === existing.models.main) provider.models[slot] = input.models.main
+        }
       }
-    }
-    await this.saveEchoFlowProvider(index, existing, provider, signal)
-    return provider.id
+      await this.saveEchoFlowProvider(write, existing, provider, signal)
+      return provider.id
+    }, signal)
   }
 
   private async saveEchoFlowProvider(
-    index: ProvidersIndex,
+    { index, commit }: ProviderIndexWrite,
     existing: SavedProvider | undefined,
     provider: SavedProvider,
     signal: AbortSignal,
@@ -611,32 +759,20 @@ export class ProviderService {
       index.providers.push(provider)
     }
     const active = existing && index.activeId === existing.id
-    const previous = active && existing.models.main !== provider.models.main ? await this.readSettings() : undefined
-    if (active) {
-      await this.syncToSettings(provider, previous ? { model: provider.models.main, modelContext: undefined } : undefined)
-    }
-    try {
-      await this.writeIndex(index, signal)
-      // A new authorization supersedes the previous grant even for the same subject.
-      if (change === 'authorize') this.revokeEchoFlowSiHubBindings()
-      else if (existing) revokeProcessProxies(existing.id)
-    } catch (error) {
-      if (active) {
-        await this.syncToSettings(existing, previous ? { model: previous.model, modelContext: previous.modelContext } : undefined)
-      }
-      throw error
-    }
+    await commit({
+      provider: active ? provider : undefined,
+      selectMain: active && existing.models.main !== provider.models.main,
+      onCommitted: () => {
+        // A new authorization supersedes the previous grant even for the same subject.
+        if (change === 'authorize') this.revokeEchoFlowSiHubBindings()
+        else if (existing) revokeProcessProxies(existing.id)
+      },
+    })
   }
 
-  async addProvider(input: ProviderDraft): Promise<SavedProvider> {
-    const index = await this.readIndex()
-
-    const provider = buildSavedProvider(input)
-
-    index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
-    index.providers.push(provider)
-    await this.writeIndex(index)
-    return provider
+  async addProvider(input: ProviderDraft, signal?: AbortSignal): Promise<SavedProvider> {
+    const [provider] = await this.importProviders([input], signal)
+    return provider!
   }
 
   /**
@@ -646,132 +782,135 @@ export class ProviderService {
    * failure cannot leave half the batch behind. The persisted shape is identical
    * to addProvider, so no storage migration is involved.
    */
-  async importProviders(inputs: ProviderDraft[]): Promise<SavedProvider[]> {
+  async importProviders(inputs: ProviderDraft[], signal?: AbortSignal): Promise<SavedProvider[]> {
     if (inputs.length === 0) return []
 
-    const index = await this.readIndex()
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const imported: SavedProvider[] = []
+      for (const input of inputs) {
+        const provider = buildSavedProvider(input)
+        index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
+        index.providers.push(provider)
+        imported.push(provider)
+      }
 
-    const imported: SavedProvider[] = []
-    for (const input of inputs) {
-      const provider = buildSavedProvider(input)
-      index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
-      index.providers.push(provider)
-      imported.push(provider)
-    }
-
-    await this.writeIndex(index)
-    return imported
+      await commit()
+      return imported
+    }, signal)
   }
 
-  async updateProvider(id: string, input: UpdateProviderInput): Promise<SavedProvider> {
-    const index = await this.readIndex()
-    const idx = index.providers.findIndex((p) => p.id === id)
-    const existing = index.providers[idx]
-    if (!existing) throw ApiError.notFound(`Provider not found: ${id}`)
-    if (existing.credentialSource?.kind === 'echoflowsihub-app-oauth') {
-      throw ApiError.badRequest('Manage EchoFlow SiHub through account authorization')
-    }
-    if (existing.credentialSource?.kind === 'echoflow-main-free') {
-      throw ApiError.badRequest('Manage this provider through the main-station free-tier controls')
-    }
-    const imageGeneration = input.imageGeneration
-      ? normalizeImageGeneration({
-        ...existing.imageGeneration,
-        ...input.imageGeneration,
-        baseUrl: input.imageGeneration.baseUrl,
-        apiKey: input.imageGeneration.apiKey,
+  async updateProvider(id: string, input: UpdateProviderInput, signal?: AbortSignal): Promise<SavedProvider> {
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const idx = index.providers.findIndex((p) => p.id === id)
+      const existing = index.providers[idx]
+      if (!existing) throw ApiError.notFound(`Provider not found: ${id}`)
+      if (existing.credentialSource?.kind === 'echoflowsihub-app-oauth') {
+        throw ApiError.badRequest('Manage EchoFlow SiHub through account authorization')
+      }
+      if (existing.credentialSource?.kind === 'echoflow-main-free') {
+        throw ApiError.badRequest('Manage this provider through the main-station free-tier controls')
+      }
+      const imageGeneration = input.imageGeneration
+        ? normalizeImageGeneration({
+          ...existing.imageGeneration,
+          ...input.imageGeneration,
+          baseUrl: input.imageGeneration.baseUrl,
+          apiKey: input.imageGeneration.apiKey,
+        })
+        : input.imageGeneration
+      const updated: SavedProvider = {
+        ...existing,
+        ...(input.name !== undefined && { name: input.name }),
+        ...(input.apiKey !== undefined && { apiKey: input.apiKey }),
+        ...(input.credentialSource !== undefined && input.credentialSource !== null && { credentialSource: input.credentialSource }),
+        ...(input.authStrategy !== undefined && { authStrategy: input.authStrategy }),
+        ...(input.baseUrl !== undefined && { baseUrl: input.baseUrl }),
+        ...(input.apiFormat !== undefined && { apiFormat: input.apiFormat }),
+        ...(input.runtimeKind !== undefined && { runtimeKind: input.runtimeKind }),
+        ...(input.models !== undefined && { models: normalizeModelMapping(input.models, existing.models) }),
+        ...(input.model1mSupport && { model1mSupport: { ...existing.model1mSupport, ...input.model1mSupport } }),
+        ...(typeof input.autoCompactWindow === 'number' && { autoCompactWindow: input.autoCompactWindow }),
+        ...(input.modelContextWindows !== undefined && input.modelContextWindows !== null && { modelContextWindows: input.modelContextWindows }),
+        ...(input.modelMaxOutputTokens !== undefined && input.modelMaxOutputTokens !== null && { modelMaxOutputTokens: input.modelMaxOutputTokens }),
+        ...(input.toolSearchEnabled !== undefined && { toolSearchEnabled: input.toolSearchEnabled }),
+        ...(input.supportsNestedToolResultMedia !== undefined && { supportsNestedToolResultMedia: input.supportsNestedToolResultMedia }),
+        ...(input.requestCompatibility !== undefined && input.requestCompatibility !== null && { requestCompatibility: input.requestCompatibility }),
+        ...(input.disableExperimentalBetas === true && { disableExperimentalBetas: true }),
+        ...(imageGeneration !== undefined && imageGeneration !== null && { imageGeneration }),
+        ...(input.proxy && { proxy: normalizeProviderProxyConfig({ ...existing.proxy, ...input.proxy, url: input.proxy.url }) }),
+        ...(input.notes !== undefined && { notes: input.notes }),
+      }
+      if (input.credentialSource === null) {
+        delete updated.credentialSource
+      }
+      if (input.proxy === null) {
+        delete updated.proxy
+      }
+      if (input.model1mSupport === null) {
+        delete updated.model1mSupport
+      }
+      if (input.autoCompactWindow === null) {
+        delete updated.autoCompactWindow
+      }
+      if (input.modelContextWindows === null) {
+        delete updated.modelContextWindows
+      }
+      if (input.modelMaxOutputTokens === null) {
+        delete updated.modelMaxOutputTokens
+      }
+      if (input.requestCompatibility === null) {
+        delete updated.requestCompatibility
+      }
+      if (input.disableExperimentalBetas === false) {
+        delete updated.disableExperimentalBetas
+      }
+      if (imageGeneration === null) {
+        delete updated.imageGeneration
+      }
+
+      index.providers[idx] = updated
+      await commit({
+        provider: index.activeId === id ? updated : undefined,
+        selectMain: existing.models.main !== updated.models.main,
+        onCommitted: () => {
+          if ((existing.apiKey && !updated.apiKey) ||
+              existing.credentialSource?.kind !== updated.credentialSource?.kind ||
+              (existing.credentialSource?.kind === 'echoflow-token' && updated.credentialSource?.kind === 'echoflow-token' &&
+                (existing.credentialSource.tokenId !== updated.credentialSource.tokenId || existing.credentialSource.endpoint !== updated.credentialSource.endpoint))) {
+            revokeProcessProxies(id)
+          } else {
+            // A native grant cannot refresh credentials or switch endpoints between turns.
+            revokeProcessProxies(id, modelId =>
+              this.nativeModelScope(existing, modelId)?.identity !== this.nativeModelScope(updated, modelId)?.identity)
+          }
+        },
       })
-      : input.imageGeneration
-    const updated: SavedProvider = {
-      ...existing,
-      ...(input.name !== undefined && { name: input.name }),
-      ...(input.apiKey !== undefined && { apiKey: input.apiKey }),
-      ...(input.credentialSource !== undefined && input.credentialSource !== null && { credentialSource: input.credentialSource }),
-      ...(input.authStrategy !== undefined && { authStrategy: input.authStrategy }),
-      ...(input.baseUrl !== undefined && { baseUrl: input.baseUrl }),
-      ...(input.apiFormat !== undefined && { apiFormat: input.apiFormat }),
-      ...(input.runtimeKind !== undefined && { runtimeKind: input.runtimeKind }),
-      ...(input.models !== undefined && { models: normalizeModelMapping(input.models) }),
-      ...(input.model1mSupport !== undefined && input.model1mSupport !== null && { model1mSupport: input.model1mSupport }),
-      ...(typeof input.autoCompactWindow === 'number' && { autoCompactWindow: input.autoCompactWindow }),
-      ...(input.modelContextWindows !== undefined && input.modelContextWindows !== null && { modelContextWindows: input.modelContextWindows }),
-      ...(input.modelMaxOutputTokens !== undefined && input.modelMaxOutputTokens !== null && { modelMaxOutputTokens: input.modelMaxOutputTokens }),
-      ...(input.toolSearchEnabled !== undefined && { toolSearchEnabled: input.toolSearchEnabled }),
-      ...(input.supportsNestedToolResultMedia !== undefined && { supportsNestedToolResultMedia: input.supportsNestedToolResultMedia }),
-      ...(input.requestCompatibility !== undefined && input.requestCompatibility !== null && { requestCompatibility: input.requestCompatibility }),
-      ...(input.disableExperimentalBetas === true && { disableExperimentalBetas: true }),
-      ...(imageGeneration !== undefined && imageGeneration !== null && { imageGeneration }),
-      ...(input.proxy !== undefined && input.proxy !== null && { proxy: input.proxy }),
-      ...(input.notes !== undefined && { notes: input.notes }),
-    }
-    if (input.credentialSource === null) {
-      delete updated.credentialSource
-    }
-    if (input.proxy === null) {
-      delete updated.proxy
-    }
-    if (input.model1mSupport === null) {
-      delete updated.model1mSupport
-    }
-    if (input.autoCompactWindow === null) {
-      delete updated.autoCompactWindow
-    }
-    if (input.modelContextWindows === null) {
-      delete updated.modelContextWindows
-    }
-    if (input.modelMaxOutputTokens === null) {
-      delete updated.modelMaxOutputTokens
-    }
-    if (input.requestCompatibility === null) {
-      delete updated.requestCompatibility
-    }
-    if (input.disableExperimentalBetas === false) {
-      delete updated.disableExperimentalBetas
-    }
-    if (imageGeneration === null) {
-      delete updated.imageGeneration
-    }
 
-    index.providers[idx] = updated
-    await this.writeIndex(index)
-    if ((existing.apiKey && !updated.apiKey) ||
-        existing.credentialSource?.kind !== updated.credentialSource?.kind ||
-        (existing.credentialSource?.kind === 'echoflow-token' && updated.credentialSource?.kind === 'echoflow-token' &&
-          (existing.credentialSource.tokenId !== updated.credentialSource.tokenId || existing.credentialSource.endpoint !== updated.credentialSource.endpoint))) {
-      revokeProcessProxies(id)
-    } else {
-      // A native grant cannot refresh credentials or switch endpoints between turns.
-      revokeProcessProxies(id, modelId =>
-        this.nativeModelScope(existing, modelId)?.identity !== this.nativeModelScope(updated, modelId)?.identity)
-    }
-
-    if (index.activeId === id) {
-      await this.syncToSettings(updated)
-    }
-
-    return updated
+      return updated
+    }, signal)
   }
 
-  async deleteProvider(id: string): Promise<void> {
-    await this.deleteProviders([id])
+  async deleteProvider(id: string, signal?: AbortSignal): Promise<void> {
+    await this.deleteProviders([id], signal)
   }
 
   async deleteProviders(ids: string[], signal?: AbortSignal): Promise<void> {
     if (ids.length === 0) return
-    const index = await this.readIndex()
-    const removing = new Set(ids)
-    const known = new Set(index.providers.map(provider => provider.id))
-    for (const id of removing) {
-      if (!known.has(id)) throw ApiError.notFound(`Provider not found: ${id}`)
-    }
-    if (index.activeId && removing.has(index.activeId)) {
-      throw ApiError.conflict('Cannot delete the active provider. Switch to another provider first.')
-    }
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const removing = new Set(ids)
+      const known = new Set(index.providers.map(provider => provider.id))
+      for (const id of removing) {
+        if (!known.has(id)) throw ApiError.notFound(`Provider not found: ${id}`)
+      }
+      if (index.activeId && removing.has(index.activeId)) {
+        throw ApiError.conflict('Cannot delete the active provider. Switch to another provider first.')
+      }
 
-    index.providers = index.providers.filter(provider => !removing.has(provider.id))
-    index.providerOrder = index.providerOrder.filter(id => !removing.has(id))
-    await this.writeIndex(index, signal)
-    for (const id of removing) revokeProcessProxies(id)
+      index.providers = index.providers.filter(provider => !removing.has(provider.id))
+      index.providerOrder = index.providerOrder.filter(id => !removing.has(id))
+      await commit()
+      for (const id of removing) revokeProcessProxies(id)
+    }, signal)
   }
 
   /**
@@ -782,66 +921,60 @@ export class ProviderService {
    * in that case the saved providers are reordered inside the current display
    * order without moving the built-in official rows.
    */
-  async reorderProviders(orderedIds: string[]): Promise<{ providers: SavedProvider[]; providerOrder: string[] }> {
-    const index = await this.readIndex()
+  async reorderProviders(orderedIds: string[], signal?: AbortSignal): Promise<{ providers: SavedProvider[]; providerOrder: string[] }> {
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const currentSavedIds = savedProviderIds(index.providers)
+      const isFullDisplayPermutation = isPermutation(orderedIds, fullProviderOrderIds(index.providers))
+      const isLegacySavedPermutation = isPermutation(orderedIds, currentSavedIds)
 
-    const currentSavedIds = savedProviderIds(index.providers)
-    const isFullDisplayPermutation = isPermutation(orderedIds, fullProviderOrderIds(index.providers))
-    const isLegacySavedPermutation = isPermutation(orderedIds, currentSavedIds)
+      if (!isFullDisplayPermutation && !isLegacySavedPermutation) {
+        throw ApiError.badRequest('orderedIds must be a permutation of existing provider ids and built-in provider ids')
+      }
 
-    if (!isFullDisplayPermutation && !isLegacySavedPermutation) {
-      throw ApiError.badRequest('orderedIds must be a permutation of existing provider ids and built-in provider ids')
-    }
+      index.providerOrder = isFullDisplayPermutation
+        ? orderedIds
+        : mergeSavedOrderIntoDisplayOrder(index.providerOrder, orderedIds)
+      index.providers = sortSavedProvidersByOrder(index.providers, index.providerOrder)
+      await commit()
 
-    index.providerOrder = isFullDisplayPermutation
-      ? orderedIds
-      : mergeSavedOrderIntoDisplayOrder(index.providerOrder, orderedIds)
-    index.providers = sortSavedProvidersByOrder(index.providers, index.providerOrder)
-    await this.writeIndex(index)
-
-    return {
-      providers: index.providers,
-      providerOrder: index.providerOrder,
-    }
+      return {
+        providers: index.providers,
+        providerOrder: index.providerOrder,
+      }
+    }, signal)
   }
 
   // --- Activation ---
 
-  async activateProvider(id: string): Promise<void> {
-    const index = await this.readIndex()
-    const provider = isOpenAIOfficialProviderId(id)
-      ? {
-          ...OPENAI_OFFICIAL_PROVIDER,
-          models: this.resolveOfficialProviderModels(index, OPENAI_OFFICIAL_PROVIDER_ID),
-        }
-      : isGrokOfficialProviderId(id)
+  async activateProvider(id: string, signal?: AbortSignal): Promise<void> {
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const provider = isOpenAIOfficialProviderId(id)
         ? {
-            ...GROK_OFFICIAL_PROVIDER,
-            models: this.resolveOfficialProviderModels(index, GROK_OFFICIAL_PROVIDER_ID),
+            ...OPENAI_OFFICIAL_PROVIDER,
+            models: this.resolveOfficialProviderModels(index, OPENAI_OFFICIAL_PROVIDER_ID),
           }
-        : isDeepSeekAccountProviderId(id)
+        : isGrokOfficialProviderId(id)
           ? {
-              ...DEEPSEEK_ACCOUNT_PROVIDER,
-              models: this.resolveOfficialProviderModels(index, DEEPSEEK_ACCOUNT_PROVIDER_ID),
+              ...GROK_OFFICIAL_PROVIDER,
+              models: this.resolveOfficialProviderModels(index, GROK_OFFICIAL_PROVIDER_ID),
             }
-          : index.providers.find((p) => p.id === id)
-    if (!provider) throw ApiError.notFound(`Provider not found: ${id}`)
+          : isDeepSeekAccountProviderId(id)
+            ? {
+                ...DEEPSEEK_ACCOUNT_PROVIDER,
+                models: this.resolveOfficialProviderModels(index, DEEPSEEK_ACCOUNT_PROVIDER_ID),
+              }
+            : index.providers.find((p) => p.id === id)
+      if (!provider) throw ApiError.notFound(`Provider not found: ${id}`)
 
-    index.activeId = id
-    await this.writeIndex(index)
-
-    if (
-      provider.runtimeKind === 'openai_oauth' ||
-      provider.runtimeKind === 'grok_oauth' ||
-      provider.runtimeKind === 'deepseek_oauth'
-    ) {
-      await this.syncToSettings(provider)
-      await this.updateManagedSettings({ model: provider.models.main, modelContext: undefined })
-    } else if (provider.presetId === 'official') {
-      await this.clearProviderFromSettings()
-    } else {
-      await this.syncToSettings(provider)
-    }
+      const switching = index.activeId !== id
+      index.activeId = id
+      const officialAccount = provider.runtimeKind === 'openai_oauth' ||
+        provider.runtimeKind === 'grok_oauth' || provider.runtimeKind === 'deepseek_oauth'
+      await commit({
+        provider: !officialAccount && provider.presetId === 'official' ? null : provider,
+        selectMain: switching || officialAccount,
+      })
+    }, signal)
   }
 
   // --- Magpie (local gateway) ---
@@ -877,7 +1010,7 @@ export class ProviderService {
     }
     const models = status.running ? await fetchMagpieModels(status.baseUrl, { force: options?.force, apiKey }) : null
     if (status.running && target) {
-      await commitMagpieCatalog(() => this.syncMagpieProvider(target, status.baseUrl, models))
+      await this.syncMagpieProvider(target, status.baseUrl, models)
     }
     if (status.running) {
       // Best-effort branding for Magpie's Agents list, Usage and Routing cards;
@@ -891,7 +1024,7 @@ export class ProviderService {
   async refreshMagpieProvider(id: string | null | undefined): Promise<void> {
     const index = await this.readIndex()
     const provider = index.providers.find((candidate) => candidate.id === (id ?? index.activeId))
-    if (!isMagpieProvider(provider)) return
+    if (!provider || !isMagpieProvider(provider)) return
     try {
       await this.getMagpieState({ providerId: provider.id })
     } catch {
@@ -900,33 +1033,34 @@ export class ProviderService {
   }
 
   private async syncMagpieProvider(target: SavedProvider, baseUrl: string, models: MagpieModel[] | null): Promise<void> {
-    const index = await this.readIndex()
-    const position = index.providers.findIndex(provider => provider.id === target.id)
-    // An external editor may have changed the endpoint or limits during the probe.
-    if (position < 0 || JSON.stringify(index.providers[position]) !== JSON.stringify(target)) return
-    const next = { ...target }
-    if (normalizeMagpieBaseUrl(target.baseUrl) !== baseUrl) next.baseUrl = baseUrl
-    if (models) {
-      const limits = magpieModelLimits(models)
-      if (Object.keys(limits.modelContextWindows).length) next.modelContextWindows = limits.modelContextWindows
-      else delete next.modelContextWindows
-      if (Object.keys(limits.modelMaxOutputTokens).length) next.modelMaxOutputTokens = limits.modelMaxOutputTokens
-      else delete next.modelMaxOutputTokens
-    }
-    if (JSON.stringify(next) === JSON.stringify(target)) return
-    index.providers[position] = next
-    await this.writeIndex(index)
-    if (next.id === index.activeId) await this.syncToSettings(next)
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const position = index.providers.findIndex(provider => provider.id === target.id)
+      // An external editor may have changed the endpoint or limits during the probe.
+      if (position < 0 || JSON.stringify(index.providers[position]) !== JSON.stringify(target)) return
+      const next = { ...target }
+      if (normalizeMagpieBaseUrl(target.baseUrl) !== baseUrl) next.baseUrl = baseUrl
+      if (models) {
+        const limits = magpieModelLimits(models)
+        if (Object.keys(limits.modelContextWindows).length) next.modelContextWindows = limits.modelContextWindows
+        else delete next.modelContextWindows
+        if (Object.keys(limits.modelMaxOutputTokens).length) next.modelMaxOutputTokens = limits.modelMaxOutputTokens
+        else delete next.modelMaxOutputTokens
+      }
+      if (JSON.stringify(next) === JSON.stringify(target)) return
+      index.providers[position] = next
+      await commit({ provider: next.id === index.activeId ? next : undefined })
+    })
   }
 
-  async activateOfficial(): Promise<void> {
-    const index = await this.readIndex()
-    index.activeId = null
-    await this.writeIndex(index)
-    await this.clearProviderFromSettings()
-    await this.settingsService.updateOfficialModelMapping(
-      this.resolveOfficialProviderModels(index, CLAUDE_OFFICIAL_PROVIDER_ID),
-    )
+  async activateOfficial(signal?: AbortSignal): Promise<void> {
+    return this.withProviderWrite(async ({ index, commit }) => {
+      index.activeId = null
+      await commit({
+        provider: null,
+        officialModels: this.resolveOfficialProviderModels(index, CLAUDE_OFFICIAL_PROVIDER_ID),
+        selectMain: true,
+      })
+    }, signal)
   }
 
   // --- Settings sync ---
@@ -1019,7 +1153,8 @@ export class ProviderService {
         isBuiltInProviderId(provider.presetId) || provider.presetId === 'official' ||
         provider.presetId === 'echoflowsihub' || isMagpieProvider(provider)) return null
     const model = normalizeModelStringForAPI(modelId)
-    if (!model.trim() || !Object.values(provider.models).some(id => normalizeModelStringForAPI(id) === model)) return null
+    const models = runtimeModelMapping(provider.models)
+    if (!model.trim() || !Object.values(models).some(id => normalizeModelStringForAPI(id) === model)) return null
     const config = this.toProxyConfig(provider)
     if (!config || config.authStrategy === 'dual_dummy' || !URL.canParse(config.baseUrl)) return null
     const rule = resolveModelApiRule(config.modelApiFormats, model)
@@ -1038,7 +1173,7 @@ export class ProviderService {
       principal: provider.apiKey.trim() ? 'api_key' : 'local', key: config.apiKey,
       authStrategy: config.authStrategy, upstreamHeaders: config.upstreamHeaders,
       requestCompatibility: format === 'anthropic' ? undefined : config.requestCompatibility,
-      proxy: config.proxy?.mode === 'follow_global' ? undefined : config.proxy,
+      proxy: runtimeProviderProxy(config.proxy),
     })
     return { config, identity }
   }
@@ -1096,7 +1231,7 @@ export class ProviderService {
     }
   }
 
-  private async syncToSettings(provider: SavedProvider, selection?: { model: unknown; modelContext: unknown }): Promise<void> {
+  private async syncToSettings(provider: SavedProvider | null, commit: CommitJsonUpdate, selectMain = false): Promise<void> {
     await this.managedSettingsService.updateSettings((settings) => {
       const existingEnv = (settings.env as Record<string, string>) || {}
       const cleanedEnv = { ...existingEnv }
@@ -1104,48 +1239,27 @@ export class ProviderService {
       for (const key of getManagedEnvKeys()) {
         delete cleanedEnv[key]
       }
-      const providerEnv = this.buildManagedEnv(provider)
+      const providerEnv = provider ? this.buildManagedEnv(provider) : {}
       // Discovered capabilities belong to this server's launch snapshot, not
       // persisted settings that outlive the authenticated catalog cache.
       delete providerEnv[GROK_MODEL_CATALOG_ENV_KEY]
 
+      const selection = selectMain && provider ? modelSelection(provider.models.main) : undefined
+      const model = selection ? selection.model : settings.model
+      const env = {
+        ...cleanedEnv,
+        ...providerEnv,
+        ...(provider && attributionHeaderEnvForModel(typeof model === 'string' ? model : provider.models.main)),
+      }
       return {
         settings: {
           ...settings,
           ...selection,
-          env: {
-            ...cleanedEnv,
-            ...providerEnv,
-          },
+          env: provider || Object.keys(env).length ? env : undefined,
         },
         result: undefined,
       }
-    })
-  }
-
-  private async clearProviderFromSettings(): Promise<void> {
-    await this.managedSettingsService.updateSettings((settings) => {
-      const env = { ...((settings.env as Record<string, string>) || {}) }
-
-      for (const key of getManagedEnvKeys()) {
-        delete env[key]
-      }
-
-      const nextSettings: Record<string, unknown> = {
-        ...settings,
-      }
-
-      if (Object.keys(env).length === 0) {
-        delete nextSettings.env
-      } else {
-        nextSettings.env = env
-      }
-
-      return {
-        settings: nextSettings,
-        result: undefined,
-      }
-    })
+    }, undefined, commit)
   }
 
   // --- Auth status ---

@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
 import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../lib/persistenceMigrations'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
@@ -36,6 +38,86 @@ function historicalSummary(id = 'historical-session') {
 }
 
 describe('tabStore', () => {
+  it('retains old tabs and extensions when an edit follows a failed layout copy', async () => {
+    const key = 'agentmates-open-tabs'
+    const layout = {
+      split: 0.6,
+      openTabs: [{ sessionId: 'old', title: 'Old', type: 'session', extra: 42 }],
+      activeTabId: 'old',
+    }
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTabs, JSON.stringify(layout))
+    const report = runDesktopPersistenceMigrations({
+      getItem: localStorage.getItem.bind(localStorage),
+      removeItem: localStorage.removeItem.bind(localStorage),
+      setItem(name, value) {
+        if (name === key) throw new Error('quota')
+        localStorage.setItem(name, value)
+      },
+    })
+    expect(report.failedKeys).toContain(key)
+    expect(localStorage.getItem(key)).toBeNull()
+    vi.mocked(sessionsApi.getSummary).mockResolvedValue(historicalSummary('old'))
+    const store = useTabStore.getState()
+    await store.restoreTabs()
+    store.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({
+      split: 0.6,
+      openTabs: [{ sessionId: 'old', extra: 42 }, { sessionId: SETTINGS_TAB_ID }],
+      activeTabId: SETTINGS_TAB_ID,
+    })
+    useTabStore.setState({ tabs: [], activeTabId: null })
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    await store.restoreTabs()
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['old', SETTINGS_TAB_ID])
+    store.closeTab('old')
+    store.closeTab(SETTINGS_TAB_ID)
+    const cleared = localStorage.getItem(key)
+    expect(JSON.parse(cleared!)).toMatchObject({ openTabs: [], activeTabId: null })
+    runDesktopPersistenceMigrations()
+    await store.restoreTabs()
+    expect(localStorage.getItem(key)).toBe(cleared)
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(JSON.stringify(layout))
+  })
+
+  it('keeps the empty layout written on closing the last tab across restoration', async () => {
+    const store = useTabStore.getState()
+    store.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    store.closeTab(SETTINGS_TAB_ID)
+    runDesktopPersistenceMigrations()
+    await store.restoreTabs()
+    expect(JSON.parse(localStorage.getItem('agentmates-open-tabs')!)).toEqual({ openTabs: [], activeTabId: null })
+  })
+
+  it.each(['pending', 'unknown', 'future'])('does not shadow a %s legacy layout with a new tab', async state => {
+    const key = 'agentmates-open-tabs'
+    const raw = state === 'future' ? '{"version":2}' : '{"openTabs":[]}'
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTabs, raw)
+    if (state !== 'future') localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key, state)
+    expect(runDesktopPersistenceMigrations().status).not.toBe('completed')
+    await useTabStore.getState().restoreTabs()
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(raw)
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it.each(['restore', 'save'])('reports a malformed legacy layout on %s without shadowing it', async operation => {
+    const raw = '{"openTabs":null}'
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTabs, raw)
+
+    if (operation === 'restore') {
+      await useTabStore.getState().restoreTabs()
+    } else {
+      useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    }
+
+    expect(useUIStore.getState().toasts).toMatchObject([
+      { type: 'error', action: { onClick: expect.any(Function) } },
+    ])
+    expect(localStorage.getItem('agentmates-open-tabs')).toBeNull()
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.openTabs)).toBe(raw)
+  })
+
   it('keeps extension fields through migration, restore, reorder and a second launch', async () => {
     const key = 'agentmates-open-tabs'
     localStorage.setItem('agentmates-open-tabs', JSON.stringify({
@@ -173,6 +255,19 @@ describe('tabStore', () => {
     expect(closed).toHaveLength(10)
     expect(closed[0]).toBe('session-2')
     expect(closed[9]).toBe('session-11')
+  })
+
+  it('allows a reused session id back into closed tabs only on a new connection', () => {
+    const store = useTabStore.getState()
+    const id = 'deleted-on-previous-host'
+    store.openTab(id, 'Old')
+    store.markSessionsDeleted([id])
+    store.closeTab(id)
+    expect(store.takeClosedSessionTab()).toBeNull()
+    endConnection()
+    store.openTab(id, 'New')
+    store.closeTab(id)
+    expect(store.takeClosedSessionTab()).toEqual({ sessionId: id, title: 'New' })
   })
 
   it('refreshes an existing tab title when opening the same session again', () => {
@@ -364,6 +459,18 @@ describe('tabStore', () => {
     expect(useTabStore.getState().tabs.some((tab) => tab.sessionId === memberTabId)).toBe(false)
   })
 
+  it('ignores stale workbench and member return actions after switching tabs', () => {
+    const tabs = useTabStore.getState()
+    tabs.openTab('session-1', 'Lead session')
+    const workbench = tabs.openTeamWorkbenchTab('session-1')
+    const member = tabs.openTeamMemberTab('session-1', 'reviewer@team')
+    tabs.openTab('other', 'Other')
+    tabs.returnFromTeamMember(member)
+    tabs.returnFromTeamWorkbench(workbench)
+    expect(useTabStore.getState().activeTabId).toBe('other')
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['session-1', workbench, member, 'other'])
+  })
+
   it('isolates the same member id across Team incarnations', () => {
     const oldTabId = useTabStore.getState().openTeamMemberTab(
       'shared-lead',
@@ -432,6 +539,58 @@ describe('tabStore', () => {
     expect(useTabStore.getState().activeTabId).toBe(MARKET_TAB_ID)
   })
 
+  it.each(['list', 'summary', 'failure'])('drops a late restore %s after switching connections twice', async stage => {
+    const session = historicalSummary()
+    const layout = JSON.stringify({ openTabs: [{ sessionId: session.id, title: 'Saved' }], activeTabId: session.id })
+    localStorage.setItem('agentmates-open-tabs', layout)
+    const list = vi.mocked(sessionsApi.list)
+    const summary = vi.mocked(sessionsApi.getSummary)
+    if (stage === 'failure') list.mockRejectedValueOnce(new Error('Old connection failed'))
+    else summary.mockResolvedValueOnce(session)
+    const restoring = useTabStore.getState().restoreTabs()
+    if (stage === 'summary') {
+      await Promise.resolve()
+      expect(summary).toHaveBeenCalledOnce()
+    }
+    endConnection()
+    endConnection()
+    await restoring
+
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null, pendingRestore: null })
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useSessionRuntimeStore.getState().selections).toEqual({})
+    expect(useUIStore.getState().toasts).toEqual([])
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(layout)
+    expect(list.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+    if (stage === 'summary') expect(summary.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+    else expect(summary).not.toHaveBeenCalled()
+  })
+
+  it('does not retry or save pending tabs from a previous connection', async () => {
+    const key = 'agentmates-open-tabs'
+    localStorage.setItem(key, JSON.stringify({ openTabs: [{ sessionId: 'old', title: 'Old' }], activeTabId: 'old' }))
+    vi.mocked(sessionsApi.list).mockRejectedValueOnce(new Error('Offline'))
+    await useTabStore.getState().restoreTabs()
+    const retry = useUIStore.getState().toasts[0]!.action!.onClick
+    endConnection()
+    useTabStore.getState().openTab('current', 'Current')
+    retry()
+    expect(sessionsApi.list).toHaveBeenCalledOnce()
+    expect(JSON.parse(localStorage.getItem(key)!).openTabs.map((tab: { sessionId: string }) => tab.sessionId)).toEqual(['current'])
+  })
+
+  it('keeps the layout retryable when a restore summary has a different ID', async () => {
+    const layout = JSON.stringify({ openTabs: [{ sessionId: 'saved', title: 'Saved' }], activeTabId: 'saved' })
+    localStorage.setItem('agentmates-open-tabs', layout)
+    vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce(historicalSummary('wrong'))
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useSessionRuntimeStore.getState().selections).toEqual({})
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(layout)
+    expect(useUIStore.getState().toasts[0]?.action).toBeDefined()
+  })
+
   it('restores historical session tabs by id with metadata ready before activation', async () => {
     const historical = historicalSummary()
     localStorage.setItem('agentmates-open-tabs', JSON.stringify({
@@ -457,8 +616,8 @@ describe('tabStore', () => {
       unsubscribe()
     }
 
-    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
-    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id)
+    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { signal: expect.any(AbortSignal) })
+    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id, { signal: expect.any(AbortSignal) })
     expect(metadataAtActivation).toEqual({
       session: historical,
       runtime: { providerId: 'historical-provider', modelId: 'historical-model', effortLevel: 'high' },
@@ -528,7 +687,7 @@ describe('tabStore', () => {
 
     await useTabStore.getState().restoreTabs()
 
-    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id)
+    expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith(historical.id, { signal: expect.any(AbortSignal) })
     expect(useTabStore.getState().tabs).toEqual([
       { sessionId: historical.id, title: historical.title, type: 'session', status: 'idle' },
     ])
@@ -571,7 +730,7 @@ describe('tabStore', () => {
 
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([available.id])
     expect(useTabStore.getState().activeTabId).toBe(available.id)
-    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
+    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { signal: expect.any(AbortSignal) })
   })
 
   it('preserves saved tabs when a historical lookup has a transient failure', async () => {
@@ -679,14 +838,14 @@ describe('tabStore', () => {
     })
     const retry = store.restoreTabs()
     if (timing === 'during') {
-      await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledWith('A'))
+      await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledWith('A', { signal: expect.any(AbortSignal) }))
     }
     store.openTab('A', 'Reopened')
     store.closeTab('A')
     if (timing === 'during') rejectA(new Error('timeout'))
     await retry
 
-    if (timing === 'before') expect(sessionsApi.getSummary).not.toHaveBeenCalledWith('A')
+    if (timing === 'before') expect(vi.mocked(sessionsApi.getSummary).mock.calls.map(([id]) => id)).not.toContain('A')
     expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['B'])
     expect(useTabStore.getState().activeTabId).toBe('B')
     expect(JSON.parse(localStorage.getItem(key)!).openTabs).toMatchObject([{ sessionId: 'B' }])
@@ -727,6 +886,26 @@ describe('tabStore', () => {
     expect(useSessionRuntimeStore.getState().selections[historical.id]).toBeUndefined()
   })
 
+  it.each(['resolved', 'rejected'])('discards a %s historical lookup from a retired connection', async outcome => {
+    const previous = historicalSummary()
+    const saved = JSON.stringify({ openTabs: [{ sessionId: previous.id, title: 'Old' }], activeTabId: previous.id })
+    localStorage.setItem('agentmates-open-tabs', saved)
+    const lookup = Promise.withResolvers<typeof previous>()
+    vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(lookup.promise)
+    const restoring = useTabStore.getState().restoreTabs()
+    await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledOnce())
+    endConnection()
+    if (outcome === 'resolved') lookup.resolve(previous)
+    else lookup.reject(new ApiError(503, 'offline'))
+    await restoring
+
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null, pendingRestore: null })
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useSessionRuntimeStore.getState().selections[previous.id]).toBeUndefined()
+    expect(useUIStore.getState().toasts).toEqual([])
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(saved)
+  })
+
   it('bounds simultaneous historical summary lookups while restoring several tabs', async () => {
     const ids = ['history-a', 'history-b', 'history-c']
     localStorage.setItem('agentmates-open-tabs', JSON.stringify({
@@ -748,7 +927,7 @@ describe('tabStore', () => {
     expect(sessionsApi.getSummary).toHaveBeenCalledTimes(ids.length)
     expect(maximumActiveRequests).toBe(1)
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(ids)
-    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 })
+    expect(sessionsApi.list).toHaveBeenCalledExactlyOnceWith({ limit: 200 }, { signal: expect.any(AbortSignal) })
   })
 
   it.each(['2026-08-01T00:00:00.000Z', '2026-08-02T00:00:00.000Z'])(
@@ -791,7 +970,7 @@ describe('tabStore', () => {
       resolveSummary(historical)
       await restoring
 
-      expect(sessionsApi.list).toHaveBeenNthCalledWith(1, { limit: 200 })
+      expect(sessionsApi.list).toHaveBeenNthCalledWith(1, { limit: 200 }, { signal: expect.any(AbortSignal) })
       expect(sessionsApi.list).toHaveBeenNthCalledWith(2, { view: 'sidebar', perProjectLimit: 6 })
       expect(useSessionStore.getState().sessions.find((session) => session.id === freshRecent.id))
         .toEqual(freshRecent)

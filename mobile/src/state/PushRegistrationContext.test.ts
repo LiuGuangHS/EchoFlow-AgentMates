@@ -58,6 +58,20 @@ function runCase(body: string) {
     let hostImpl = async () => ({ platforms: { android: true, ios: false }, status: 'configured' })
     let tokenImpl = async () => 'fixture-token'
     const tokenProviders = [], duty = []
+    const { BackgroundDuty } = await import(${JSON.stringify(import.meta.resolve('./backgroundDuty'))})
+    let dutyFailures = 0
+    const backgroundDuty = new BackgroundDuty({
+      setHost(json) {
+        const host = JSON.parse(json)
+        duty.push([host.hostId, host])
+        if (dutyFailures > 0) {
+          dutyFailures--
+          throw Error('duty store unavailable')
+        }
+      },
+      removeHost(id) { duty.push([id, undefined]) },
+      setAppActive() {}, retainHosts() {},
+    })
     let registerImpl = async () => ({ registered: true, status: 'registered', id: 'fixture-registration' })
     let revokeImpl = async () => {}
     const inputs = [], signals = []
@@ -79,7 +93,7 @@ function runCase(body: string) {
         clearRegistrations: async () => { revoked++; return revokeImpl() },
       },
       pushTokens: { token: async provider => { tokenCalls++; tokenProviders.push(provider); return tokenImpl(provider) } },
-      backgroundDuty: { set: (id, host) => duty.push([id, host]), setAppActive: () => {} },
+      backgroundDuty,
     }))
     mock.module(${JSON.stringify(import.meta.resolve('./PreferencesContext'))}, () => ({ usePreferences: () => ({ preferences, ready: true, error: preferencesError }) }))
     mock.module(${JSON.stringify(import.meta.resolve('./notifyPromptGate'))}, () => ({ subscribePermissionDecided: listener => { permissionListener = listener; return () => { permissionListener = undefined } } }))
@@ -411,6 +425,53 @@ test('Android registers with a computer that offers the pull channel and hands i
     tokenListener({ data: 'rotated-native-token' })
     await flush()
     assert.equal(inputs.at(-1).token, 'p'.repeat(43))
+  `)
+})
+
+test('Android duty failure retries only the local binding after an accepted registration', () => {
+  runCase(`
+    hostImpl = async () => ({ platforms: { android: false }, providers: { desktop: true } })
+    dutyFailures = 2
+    await render()
+    assert.equal(status().status, 'error')
+    assert.equal(status().issue, 'storage')
+    assert.equal(status().provider, 'desktop')
+    assert.equal(timers.size, 1)
+    await advance(2000)
+    assert.equal(status().status, 'error')
+    emit('background')
+    await advance(60000)
+    assert.equal(duty.length, 2)
+    emit('active')
+    await flush()
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.deepEqual(duty, [duty[0], duty[0], duty[0]])
+    assert.equal(registerCalls, 1)
+    assert.equal(revoked, 0)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('Android duty failure cannot reinstall a host after permission revocation or unmount', () => {
+  runCase(`
+    hostImpl = async () => ({ platforms: { android: false }, providers: { desktop: true } })
+    dutyFailures = 5
+    await render()
+    assert.equal(status().status, 'error')
+    permission = false
+    await advance(2000)
+    assert.equal(status().status, 'permissionRequired')
+    assert.deepEqual(duty.at(-1), ['fixture-host', undefined])
+    assert.equal(revoked, 1)
+    permission = true
+    retry()
+    await flush()
+    assert.equal(registerCalls, 2)
+    assert.equal(status().status, 'error')
+    unmount()
+    await advance(60000)
+    assert.equal(duty.length, 3)
+    assert.equal(timers.size, 0)
   `)
 })
 

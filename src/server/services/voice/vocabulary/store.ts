@@ -6,15 +6,17 @@
  *   { version: 1, terms, suggestions, dismissed: string[] (lowercased), history }
  * Writes are serialized per file and atomic (tmp + rename). Unknown top-level
  * and per-entry fields survive every write. An unparsable file reads as empty
- * and is moved aside to `voice-vocabulary.json.corrupt-<ms>` on the next write
- * rather than overwritten.
+ * and is backed up byte-for-byte to `voice-vocabulary.json.corrupt-<ms>`
+ * before the next write.
  */
 
 import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { ApiError } from '../../../middleware/errorHandler.js'
+import { assertJsonFileUnchanged, withJsonFileLease } from '../../recoverableJsonFile.js'
 import { getInternalStorageDir } from '../../../../utils/envUtils.js'
+import { decodeJsonText } from '../../../../utils/jsonRead.js'
 import {
   VOICE_VOCABULARY_MAX_TERMS,
   type VoiceVocabulary,
@@ -46,6 +48,8 @@ type StoredSuggestion = VoiceVocabularySuggestion & Extra
 type StoredHistory = VoiceVocabularyHistory & Extra
 
 interface StoredVocabulary {
+  /** Exact pre-edit file for the last check before publication. */
+  original?: Buffer
   /** Top-level fields this version does not know, kept verbatim. */
   extra: Extra
   terms: StoredEntry[]
@@ -128,7 +132,10 @@ function emptyVocabulary(corrupt = false): StoredVocabulary {
 }
 
 function normalizeStored(record: Record<string, unknown>): StoredVocabulary {
-  const { version: _version, terms, suggestions, dismissed, history, ...extra } = record
+  const { version, terms, suggestions, dismissed, history, ...extra } = record
+  if (version !== undefined && version !== 0 && version !== VOICE_VOCABULARY_VERSION) {
+    throw ApiError.conflict('Unsupported voice vocabulary version. Update the application before editing it.')
+  }
 
   const seenTerms = new Set<string>()
   const storedTerms: StoredEntry[] = []
@@ -235,7 +242,7 @@ const fileLocks = new Map<string, Promise<unknown>>()
 
 function withFileLock<T>(filePath: string, task: () => Promise<T>): Promise<T> {
   const previous = fileLocks.get(filePath) ?? Promise.resolve()
-  const run = previous.then(task, task)
+  const run = previous.then(() => withJsonFileLease(filePath, task))
   const settled = run.then(() => {}, () => {})
   fileLocks.set(filePath, settled)
   void settled.then(() => {
@@ -261,38 +268,32 @@ export class FileVoiceVocabularyStore implements VoiceVocabularyStore {
   }
 
   private async load(filePath: string): Promise<StoredVocabulary> {
-    let text: string
+    let original: Buffer
     try {
-      text = await fs.readFile(filePath, 'utf-8')
+      original = await fs.readFile(filePath)
     } catch (error) {
       if (errnoCode(error) === 'ENOENT') return emptyVocabulary()
       throw ApiError.internal(`Failed to read the voice vocabulary: ${error instanceof Error ? error.message : String(error)}`)
     }
     let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      return emptyVocabulary(true)
-    }
-    return isRecord(parsed) ? normalizeStored(parsed) : emptyVocabulary(true)
+    try { parsed = JSON.parse(decodeJsonText(original)) } catch { /* preserve the corrupt original on the next write */ }
+    const state = isRecord(parsed) ? normalizeStored(parsed) : emptyVocabulary(true)
+    state.original = original
+    return state
   }
 
   private async save(filePath: string, state: StoredVocabulary): Promise<void> {
-    await fs.mkdir(path.dirname(filePath), { recursive: true })
-    if (state.corrupt) {
-      try {
-        await fs.rename(filePath, `${filePath}.corrupt-${Date.now()}`)
-      } catch (error) {
-        if (errnoCode(error) !== 'ENOENT') throw error
-      }
-      state.corrupt = false
-    }
     const tmpFile = `${filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
     try {
-      await fs.writeFile(tmpFile, serialize(state), 'utf-8')
+      await fs.writeFile(tmpFile, serialize(state), { encoding: 'utf8', mode: 0o600 })
+      if (state.corrupt) {
+        await fs.writeFile(`${filePath}.corrupt-${Date.now()}`, state.original!, { flag: 'wx', mode: 0o600 })
+      }
+      await assertJsonFileUnchanged(filePath, state.original)
       await fs.rename(tmpFile, filePath)
     } catch (error) {
       await fs.unlink(tmpFile).catch(() => {})
+      if (error instanceof ApiError) throw error
       throw ApiError.internal(`Failed to write the voice vocabulary: ${error instanceof Error ? error.message : String(error)}`)
     }
   }

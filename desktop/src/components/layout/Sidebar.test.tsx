@@ -1,5 +1,6 @@
 import { ContentRouter } from './ContentRouter'
 import { useSessionPins } from './useSessionPins'
+import { getBaseUrl, setBaseUrl } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { reviewApi } from '@/api/review'
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
@@ -17,6 +18,7 @@ vi.mock('../../pages/EmptySession', () => ({
 import { Profiler, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { resolveAppRegion } from '../../test/appRegion'
 import type {
@@ -37,6 +39,7 @@ vi.mock('../../api/desktopUiPreferences', () => ({
 
 const sessionsApiMock = vi.hoisted(() => ({
   pinSession: vi.fn(),
+  setArchived: vi.fn(),
   getSummary: vi.fn(),
   getFullHistory: vi.fn(),
   create: vi.fn(),
@@ -111,6 +114,8 @@ vi.mock('../../i18n', () => ({
       'sidebar.archiveRestoreNamed': 'Restore session: {title}',
       'sidebar.pinProject': 'Pin Project',
       'sidebar.unpinProject': 'Unpin Project',
+      'sidebar.moveProjectUp': 'Move project up',
+      'sidebar.moveProjectDown': 'Move project down',
       'sidebar.openInFileManager.darwin': 'Open in Finder',
       'sidebar.openInFileManager.win32': 'Open in File Explorer',
       'sidebar.openInFileManager.linux': 'Open in File Manager',
@@ -256,6 +261,7 @@ vi.mock('./ProjectEditorModal', () => ({
 }))
 
 import { Sidebar } from './Sidebar'
+import { ToastContainer } from './Toast'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -603,6 +609,57 @@ describe('Sidebar', () => {
     expect(screen.getByTestId('sidebar-project-group-workspace-alpha')).toBeInTheDocument()
   })
 
+  it.each(['D:\\Work\\ProjectX', '\\\\Server\\Share\\ProjectX'])('uses the original archive-only project root for %s', async (projectRoot) => {
+    const archived = { ...makeSession('archived', 'Archived thread', projectRoot, '2026-01-01'), archived: true }
+    useSessionStore.setState({ projectArchivedTotals: { [projectRoot]: 1 } })
+    sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [archived], nextCursor: null })
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole('button', { name: /Project actions for ProjectX/i }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.archivedSessions' }))
+    expect(await screen.findByText('Archived thread')).toBeVisible()
+    expect(sessionsApiMock.listProjectHistory).toHaveBeenCalledWith(
+      expect.objectContaining({ projectRoot, archived: true }), expect.anything(),
+    )
+  })
+
+  it('keeps archive-only projects in the sidebar and out of ordinary project search', () => {
+    useSessionStore.setState({
+      sessions: [makeSession('legacy', 'Older host', '/workspace/live', '2026-01-02')],
+      projectArchivedTotals: { '/workspace/archived': 2 },
+    })
+    render(<Sidebar />)
+    expect(screen.getByText('sidebar.projectAllArchived')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Search chats' }))
+    try {
+      const search = within(screen.getByRole('dialog'))
+      fireEvent.change(search.getByRole('searchbox'), { target: { value: 'workspace' } })
+      expect(search.getByText('live')).toBeVisible()
+      expect(search.queryByText('archived')).not.toBeInTheDocument()
+    } finally {
+      act(() => useUIStore.getState().closeModal())
+    }
+  })
+
+  it('opens a differently spelled Windows archive from its existing ordinary project group', async () => {
+    const ordinaryRoot = 'd:/work/projectx'
+    const ordinary = makeSession('ordinary', 'Existing thread', ordinaryRoot, '2026-01-01')
+    const projectRoot = 'D:\\Work\\ProjectX'
+    const archived = { ...makeSession('older', 'Archived thread', projectRoot, '2025-01-01'), archived: true }
+    useSessionStore.setState({
+      sessions: [ordinary],
+      projectArchivedTotals: { [ordinaryRoot]: 0, [projectRoot]: 1 },
+    })
+    sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [archived], nextCursor: null })
+    render(<Sidebar />)
+    expect(screen.getByTitle(ordinary.title)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /Project actions for ProjectX/i }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.archivedSessions' }))
+    expect(await screen.findByText(archived.title)).toBeVisible()
+    expect(sessionsApiMock.listProjectHistory).toHaveBeenCalledWith(
+      expect.objectContaining({ projectRoot, archived: true }), expect.anything(),
+    )
+  })
+
   it('offers no group selection for an archive-only project in batch mode', () => {
     useSessionStore.setState({
       sessions: [makeSession('live-1', 'Live session', '/workspace/beta', '2026-01-02')],
@@ -727,6 +784,158 @@ describe('Sidebar', () => {
 
     await act(async () => success.action.onClick())
     expect(setSessionsArchived).toHaveBeenLastCalledWith(['batch-1', 'batch-2'], false)
+  })
+
+  describe('archive undo ownership', () => {
+    const row = makeSession('shared', 'Shared session', '/workspace/alpha', '2026-01-01')
+    let originalUrl: string
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      originalUrl = getBaseUrl()
+      setBaseUrl('https://a.invalid')
+      addToast.mockImplementation(useUIStore.getInitialState().addToast)
+      setSessionArchived.mockImplementation(useSessionStore.getInitialState().setSessionArchived)
+      setSessionsArchived.mockImplementation(useSessionStore.getInitialState().setSessionsArchived)
+      sessionsApiMock.getSummary.mockResolvedValue({ ...row, archived: true })
+      sessionsApiMock.setArchived.mockImplementation(async (_id: string, archived: boolean) => ({ success: true, archived }))
+      useSessionStore.setState({ sessions: [row] })
+    })
+
+    afterEach(() => {
+      cleanup()
+      setBaseUrl(originalUrl)
+      useUIStore.setState({ toasts: [] })
+      sessionsApiMock.getSummary.mockReset()
+      sessionsApiMock.setArchived.mockReset()
+      addToast.mockReset()
+      setSessionArchived.mockReset()
+      setSessionsArchived.mockReset()
+    })
+
+    async function archive(mode: 'single' | 'batch') {
+      if (mode === 'single') {
+        fireEvent.contextMenu(screen.getByText(row.title))
+        await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })) })
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+        fireEvent.click(screen.getByRole('button', { name: 'Select all' }))
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'sidebar.batchArchiveSelected' })) })
+      }
+    }
+
+    describe.each(['single', 'batch'] as const)('%s archive', mode => {
+      it.each(['A → B', 'A → B → A'])('retires the visible undo and its captured callback on %s', async route => {
+        render(<><Sidebar /><ToastContainer /></>)
+        await archive(mode)
+        const undo = screen.getByRole('button', { name: 'common.undo' })
+        const action = useUIStore.getState().toasts[0]!.action!
+        const other = vi.fn()
+        act(() => {
+          vi.advanceTimersByTime(5900)
+          useUIStore.getState().addToast({ type: 'success', message: 'Unrelated', action: { label: 'common.undo', onClick: other } })
+          setBaseUrl('https://b.invalid')
+          if (route === 'A → B → A') setBaseUrl('https://a.invalid')
+          useSessionStore.setState({ sessions: [{ ...row, title: 'Replacement', archived: true }] })
+        })
+
+        expect.soft(undo).not.toBeInTheDocument()
+        await act(async () => { fireEvent.click(undo) })
+        expect.soft(sessionsApiMock.setArchived.mock.calls).toEqual([[row.id, true]])
+        await act(async () => action.onClick())
+        expect(sessionsApiMock.getSummary).not.toHaveBeenCalled()
+        expect(sessionsApiMock.setArchived).toHaveBeenCalledOnce()
+        expect(useSessionStore.getState().sessions[0]).toMatchObject({ title: 'Replacement', archived: true })
+        fireEvent.click(screen.getByRole('button', { name: 'common.undo' }))
+        expect(other).toHaveBeenCalledOnce()
+      })
+
+      it('restores once through the real toast within six seconds on the same connection', async () => {
+        render(<><Sidebar /><ToastContainer /></>)
+        await archive(mode)
+        act(() => { vi.advanceTimersByTime(5999) })
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common.undo' })) })
+        expect(sessionsApiMock.setArchived.mock.calls).toEqual([[row.id, true], [row.id, false]])
+        expect(useSessionStore.getState().sessions[0]?.archived).toBe(false)
+        expect(screen.queryByRole('button', { name: 'common.undo' })).not.toBeInTheDocument()
+      })
+
+      it('ignores a late archive failure and preserves the new selection', async () => {
+        const pending = createDeferred<unknown>()
+        sessionsApiMock.setArchived.mockReturnValueOnce(pending.promise)
+        render(<Sidebar />)
+        await archive(mode)
+        expect(sessionsApiMock.setArchived).toHaveBeenCalledOnce()
+        await act(async () => {
+          endConnection()
+          useSessionStore.setState({ isBatchMode: true, selectedSessionIds: new Set([row.id]) })
+          pending.reject(new Error('Late failure'))
+        })
+        expect(addToast).not.toHaveBeenCalled()
+        expect(useSessionStore.getState().selectedSessionIds).toEqual(new Set([row.id]))
+      })
+    })
+
+    it('expires the undo after six seconds without restoring', async () => {
+      render(<><Sidebar /><ToastContainer /></>)
+      await archive('single')
+      expect(screen.getByRole('button', { name: 'common.undo' })).toBeInTheDocument()
+      act(() => { vi.advanceTimersByTime(6000) })
+      expect(screen.queryByRole('button', { name: 'common.undo' })).not.toBeInTheDocument()
+      expect(sessionsApiMock.setArchived.mock.calls).toEqual([[row.id, true]])
+    })
+
+    it('ignores a stale single success after switching hosts', async () => {
+      const pending = createDeferred<void>()
+      setSessionArchived.mockReturnValueOnce(pending.promise)
+      render(<Sidebar />)
+      await archive('single')
+      await act(async () => {
+        endConnection()
+        pending.resolve()
+      })
+      expect(addToast).not.toHaveBeenCalled()
+    })
+
+    it.each(['same', 'changed'])('reports undo failures only on their own connection (%s)', async connection => {
+      render(<><Sidebar /><ToastContainer /></>)
+      await archive('single')
+      const pending = createDeferred<unknown>()
+      sessionsApiMock.setArchived.mockReturnValueOnce(pending.promise)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common.undo' })) })
+      expect(sessionsApiMock.setArchived.mock.calls).toEqual([[row.id, true], [row.id, false]])
+      await act(async () => {
+        if (connection === 'changed') endConnection()
+        pending.reject(new Error('Late undo failure'))
+      })
+      expect(useUIStore.getState().toasts.map(toast => toast.message)).toEqual(
+        connection === 'same' ? ['sidebar.archiveRestoreFailed'] : [],
+      )
+      expect(sessionsApiMock.setArchived).toHaveBeenCalledTimes(2)
+    })
+
+    it('unlocks the replacement batch and keeps it busy when the earlier archive finishes', async () => {
+      const earlier = createDeferred<unknown>()
+      const current = createDeferred<unknown>()
+      setSessionsArchived.mockReturnValueOnce(earlier.promise).mockReturnValueOnce(current.promise)
+      render(<Sidebar />)
+      await archive('batch')
+      const submit = () => screen.getByRole('button', { name: 'sidebar.batchArchiveSelected' })
+      expect(submit()).toBeDisabled()
+      act(() => {
+        endConnection()
+        useSessionStore.setState({ isBatchMode: true, selectedSessionIds: new Set([row.id]) })
+      })
+      expect(submit()).toBeEnabled()
+      fireEvent.click(submit())
+      await act(async () => earlier.resolve({ successes: [row.id], failures: [] }))
+      expect(submit()).toBeDisabled()
+      expect(useSessionStore.getState().selectedSessionIds).toEqual(new Set([row.id]))
+      expect(addToast).not.toHaveBeenCalled()
+      await act(async () => current.resolve({ successes: [row.id], failures: [] }))
+      expect(addToast).toHaveBeenCalledOnce()
+      expect(useSessionStore.getState().isBatchMode).toBe(false)
+    })
   })
 
   it('opens an editable draft without allocating a session from the sidebar', async () => {
@@ -1323,6 +1532,8 @@ describe('Sidebar', () => {
 
   it('offers automatic history expansion when the preview contains exactly six rows', async () => {
     const base = new Date('2026-05-15T10:00:00.000Z').getTime()
+    const seventh = makeSession('alpha-7', 'Alpha 7', '/workspace/alpha', new Date(base - 6000).toISOString())
+    sessionsApiMock.listProjectHistory.mockResolvedValueOnce({ sessions: [seventh], nextCursor: null })
     useSessionStore.setState({
       sessions: Array.from({ length: 6 }, (_, index) => (
         makeSession(`alpha-${index + 1}`, `Alpha ${index + 1}`, '/workspace/alpha', new Date(base - index * 1000).toISOString())
@@ -1333,6 +1544,7 @@ describe('Sidebar', () => {
     render(<Sidebar />)
 
     const expandButton = screen.getByRole('button', { name: 'Expand display' })
+    expect(screen.queryByTitle(seventh.title)).not.toBeInTheDocument()
     const scroller = screen.getByTestId('sidebar-project-session-list-workspace-alpha')
     const outer = screen.getByTestId('sidebar-session-scroll-area')
     outer.getBoundingClientRect = () => ({ top: 0, bottom: 900 } as DOMRect)
@@ -1350,6 +1562,8 @@ describe('Sidebar', () => {
         expect.objectContaining({ signal: expect.any(AbortSignal) }),
       )
     })
+    fireEvent.click(await within(scroller).findByTitle(seventh.title))
+    expect(connectToSession).toHaveBeenCalledWith(seventh.id)
   })
 
   it('scrolls older sessions into their existing project and releases them on collapse', async () => {
@@ -1411,6 +1625,136 @@ describe('Sidebar', () => {
     expect(sessionsApiMock.create).not.toHaveBeenCalled()
     expect(createSession).not.toHaveBeenCalled()
     expect(useSessionStore.getState().sessions).toEqual([existing])
+  })
+
+  it('opens the new project menu from the keyboard and restores its trigger on Escape', async () => {
+    const user = userEvent.setup()
+    render(<Sidebar />)
+    const trigger = screen.getByRole('button', { name: 'New project' })
+    trigger.focus()
+    await user.keyboard('{ArrowDown}')
+    const blank = screen.getByRole('menuitem', { name: 'New blank session' })
+    await waitFor(() => expect(blank).toHaveFocus())
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    await user.keyboard('{ArrowDown}')
+    const folder = screen.getByRole('menuitem', { name: 'Use existing folder' })
+    await waitFor(() => expect(folder).toHaveFocus())
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(blank).toHaveFocus())
+    await user.keyboard('{ArrowUp}')
+    await waitFor(() => expect(folder).toHaveFocus())
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(trigger).toHaveFocus())
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(createSession).not.toHaveBeenCalled()
+    expect(useUIStore.getState().newSessionDraft).toBeNull()
+  })
+
+  it('keeps the create menu keyboard actions separate from batch Escape', async () => {
+    const user = userEvent.setup()
+    render(<Sidebar />)
+    await user.click(screen.getByRole('button', { name: 'Batch manage' }))
+    const trigger = screen.getByRole('button', { name: 'New project' })
+    trigger.focus()
+    await user.keyboard('[Space]')
+    const blank = screen.getByRole('menuitem', { name: 'New blank session' })
+    await waitFor(() => expect(blank).toHaveFocus())
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(trigger).toHaveFocus())
+    expect(useSessionStore.getState().isBatchMode).toBe(true)
+    await user.keyboard('{Escape}')
+    expect(useSessionStore.getState().isBatchMode).toBe(false)
+    await user.keyboard('{Enter}')
+    const first = screen.getByRole('menuitem', { name: 'New blank session' })
+    await waitFor(() => expect(first).toHaveFocus())
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Use existing folder' })).toHaveFocus())
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('dialog', { name: 'create project editor' })).toBeVisible()
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(createSession).not.toHaveBeenCalled()
+    expect(useUIStore.getState().newSessionDraft).toBeNull()
+  })
+
+  it('returns from the real project editor to the create trigger before exiting batch mode', async ({ onTestFinished }) => {
+    const editor = await import('./ProjectEditorModal')
+    const actual = await vi.importActual<typeof editor>('./ProjectEditorModal')
+    const spy = vi.spyOn(editor, 'ProjectEditorModal').mockImplementation(actual.ProjectEditorModal)
+    onTestFinished(() => spy.mockRestore())
+    const user = userEvent.setup()
+    render(<Sidebar />)
+    await user.click(screen.getByRole('button', { name: 'Batch manage' }))
+    const trigger = screen.getByRole('button', { name: 'New project' })
+    trigger.focus()
+    await user.keyboard('{ArrowUp}')
+    const folder = screen.getByRole('menuitem', { name: 'Use existing folder' })
+    await waitFor(() => expect(folder).toHaveFocus())
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(useSessionStore.getState().isBatchMode).toBe(true)
+    await waitFor(() => expect(trigger).toHaveFocus())
+    await user.keyboard('{Escape}')
+    expect(useSessionStore.getState().isBatchMode).toBe(false)
+    expect(createSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps the create menu on its own click region and retires it when its anchor moves', async () => {
+    const root = document.body.appendChild(document.createElement('div'))
+    root.id = 'root'
+    const user = userEvent.setup()
+    render(<Sidebar />, { container: root })
+    const trigger = screen.getByRole('button', { name: 'New project' })
+    const scroll = screen.getByTestId('sidebar-session-scroll-area')
+    const title = screen.getByTestId('sidebar-title-region')
+    expect(trigger).toHaveClass('w-6', 'h-6')
+    expect(resolveAppRegion(title)).toBe('drag')
+    expect(resolveAppRegion(trigger)).toBe('none')
+    await user.click(trigger)
+    const menu = await screen.findByRole('menu', { name: 'New project' })
+    expect(resolveAppRegion(menu)).toBe('no-drag')
+    expect(scroll).not.toContainElement(menu)
+    const blank = within(menu).getByRole('menuitem', { name: 'New blank session' })
+    await waitFor(() => expect(blank).toHaveFocus())
+    fireEvent.scroll(menu)
+    expect(menu).toBeVisible()
+    fireEvent.scroll(scroll)
+    await waitFor(() => expect(trigger).toHaveFocus())
+    expect(screen.queryByRole('menu')).toBeNull()
+    await user.click(trigger)
+    await screen.findByRole('menu', { name: 'New project' })
+    fireEvent.resize(window)
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    expect(useUIStore.getState().newSessionDraft).toBeNull()
+  })
+
+  it('closes the create menu on another command or collapse without reviving an old selection', async () => {
+    const user = userEvent.setup()
+    render(<Sidebar />)
+    const trigger = screen.getByRole('button', { name: 'New project' })
+    const other = screen.getByRole('button', { name: 'Project menu' })
+    await user.click(other)
+    await user.click(trigger)
+    await screen.findByRole('menu', { name: 'New project' })
+    expect(screen.queryByRole('menuitem', { name: 'Sort condition' })).toBeNull()
+    expect(screen.getAllByRole('menu')).toHaveLength(1)
+    await user.click(trigger)
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    await user.click(trigger)
+    await screen.findByRole('menu', { name: 'New project' })
+    await user.click(other)
+    expect(screen.queryByRole('menuitem', { name: 'New blank session' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Sort condition' })).toBeVisible()
+    expect(other).toHaveFocus()
+    await user.click(trigger)
+    await screen.findByRole('menu', { name: 'New project' })
+    act(() => useUIStore.getState().setSidebarOpen(false))
+    expect(screen.queryByRole('menu')).toBeNull()
+    act(() => useUIStore.getState().setSidebarOpen(true))
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(useUIStore.getState().newSessionDraft).toBeNull()
   })
 
   it('shows project header menus and starts a blank project session', async () => {
@@ -1974,6 +2318,70 @@ describe('Sidebar', () => {
       expect(createSession).not.toHaveBeenCalled()
     })
 
+    it.each(['New Session', 'Ctrl+N'])('keeps the draft origin and revision on %s after changing its target', (action) => {
+      const workspace = phone.getPhoneWorkspace()!
+      const alpha = '/workspace/alpha'
+      const beta = '/workspace/beta'
+      workspace.saveNewDraft({ origin: beta, workDir: beta, input: 'Beta', attachments: [], team: false }, beta)
+      workspace.saveNewDraft({ origin: alpha, workDir: beta, input: 'Alpha', attachments: [], team: true }, alpha)
+      useUIStore.getState().startNewSessionDraft(alpha)
+      const draft = useUIStore.getState().newSessionDraft
+      localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify([alpha, beta]))
+      renderHook(useKeyboardShortcuts)
+      render(<Sidebar />)
+
+      if (action === 'Ctrl+N') fireEvent.keyDown(document, { key: 'n', ctrlKey: true })
+      else fireEvent.click(screen.getByRole('button', { name: 'New Session' }))
+
+      expect(useUIStore.getState().newSessionDraft).toBe(draft)
+      expect(workspace.newDraft).toMatchObject({ input: 'Alpha', team: true, origin: alpha, workDir: beta })
+      expect(workspace.getProjectDraft(beta)?.input).toBe('Beta')
+      expect(JSON.parse(localStorage.getItem(PROJECT_HIDDEN_STORAGE_KEY)!)).toEqual([beta])
+      expect(addToast).not.toHaveBeenCalled()
+      expect(createSession).not.toHaveBeenCalled()
+      expect(connectToSession).not.toHaveBeenCalled()
+    })
+
+    it('selects the draft by project origin from an active chat and project buttons without a false resume notice', () => {
+      const workspace = phone.getPhoneWorkspace()!
+      const alpha = 'D:\\Work\\Alpha'
+      const beta = 'D:\\Work\\Beta'
+      const chat = makeSession('alpha-chat', 'First', 'd:/work/alpha', '2026-01-01')
+      useSessionStore.setState({ sessions: [chat, makeSession('beta-chat', 'Second', beta, '2026-01-02')] })
+      workspace.saveNewDraft({ origin: alpha, workDir: beta, input: 'Alpha draft', attachments: [], team: false }, alpha)
+      workspace.saveNewDraft({ origin: beta, workDir: beta, input: 'Beta draft', attachments: [], team: false }, beta)
+      useUIStore.getState().startNewSessionDraft(beta)
+      useTabStore.setState({ activeTabId: chat.id })
+      render(<Sidebar />)
+
+      fireEvent.click(screen.getByRole('button', { name: 'New Session' }))
+      expect(workspace.newDraft?.input).toBe('Alpha draft')
+      fireEvent.click(screen.getByRole('button', { name: 'New session in Beta' }))
+      expect(workspace.newDraft?.input).toBe('Beta draft')
+      fireEvent.click(screen.getByRole('button', { name: 'New session in alpha' }))
+      expect(workspace.newDraft?.input).toBe('Alpha draft')
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ origin: alpha, workDir: beta })
+      expect(addToast).not.toHaveBeenCalled()
+    })
+
+    it('keeps a blank origin separate from the local default project and its saved draft', () => {
+      const workspace = phone.getPhoneWorkspace()!
+      const root = '/workspace/alpha'
+      workspace.projectRoot = root
+      workspace.saveNewDraft({ origin: root, workDir: root, input: 'Root', attachments: [], team: false }, root)
+      localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify([root]))
+      render(<Sidebar />)
+      fireEvent.click(screen.getByRole('button', { name: 'New project' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'New blank session' }))
+      const draft = useUIStore.getState().newSessionDraft
+      expect(draft).toMatchObject({ origin: '', workDir: root, hasContent: false })
+      fireEvent.click(screen.getByRole('button', { name: 'New Session' }))
+      expect(useUIStore.getState().newSessionDraft).toBe(draft)
+      expect(workspace.getProjectDraft(root)?.input).toBe('Root')
+      expect(screen.queryByTitle(session.title)).not.toBeInTheDocument()
+      expect(addToast).not.toHaveBeenCalled()
+    })
+
     it('keeps project preferences local and offers only actions supported by the workspace bridge', () => {
       useTabStore.setState({ activeTabId: session.id })
       render(<Sidebar />)
@@ -1989,6 +2397,160 @@ describe('Sidebar', () => {
       expect(screen.queryByRole('menuitem', { name: 'Use existing folder' })).not.toBeInTheDocument()
       fireEvent.click(screen.getByRole('menuitem', { name: 'New blank session' }))
       expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    })
+
+    function projectAction(project: string, action: string) {
+      fireEvent.click(screen.getByRole('button', { name: 'Project actions for ' + project }))
+      fireEvent.click(screen.getByRole('menuitem', { name: action }))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    }
+
+    it('persists touch project actions through the six device preferences and restores them on reopen', async () => {
+      const preferences: Record<string, string> = {}
+      const workspace = new phone.PhoneWorkspace({ postMessage: raw => {
+        const message = JSON.parse(raw)
+        if (message.type === 'preference') preferences[message.key] = message.value
+      } })
+      vi.mocked(phone.getPhoneWorkspace).mockReturnValue(workspace)
+      const memory = window.localStorage
+      vi.stubGlobal('localStorage', workspace.preferenceStorage(memory))
+      try {
+        const beta = makeSession('beta', 'Second', '/workspace/beta', '2026-01-02')
+        const gamma = makeSession('gamma', 'Third', '/workspace/gamma', '2026-01-03')
+        useSessionStore.setState({ sessions: [{ ...session, modifiedAt: '2026-01-04' }, beta, gamma] })
+        const onNavigate = vi.fn()
+        const view = render(<Sidebar onNavigate={onNavigate} />)
+        expect(projectGroupNames()).toEqual(['alpha', 'gamma', 'beta'])
+        fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Sort condition' }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Created time' }))
+        expect(projectGroupNames()).toEqual(['gamma', 'beta', 'alpha'])
+        projectAction('beta', 'Hide from Sidebar')
+        projectAction('alpha', 'Move project up')
+        expect(projectGroupNames()).toEqual(['alpha', 'gamma'])
+        fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (1)' }))
+        projectAction('beta', 'Pin Project')
+        fireEvent.click(screen.getByRole('button', { name: 'Collapse alpha' }))
+        projectAction('gamma', 'Hide from Sidebar')
+        expect(projectGroupNames()).toEqual(['beta', 'alpha'])
+        expect(onNavigate).not.toHaveBeenCalled()
+        expect(preferences).toMatchObject({
+          [PROJECT_ORDER_STORAGE_KEY]: JSON.stringify(['/workspace/alpha', '/workspace/gamma', '/workspace/beta']),
+          [PROJECT_PINNED_STORAGE_KEY]: JSON.stringify(['/workspace/beta']),
+          [PROJECT_COLLAPSED_STORAGE_KEY]: JSON.stringify(['/workspace/alpha']),
+          [PROJECT_HIDDEN_STORAGE_KEY]: JSON.stringify(['/workspace/gamma']),
+          [PROJECT_ORGANIZATION_STORAGE_KEY]: 'recentProject',
+          [PROJECT_SORT_STORAGE_KEY]: 'createdAt',
+        })
+
+        view.unmount()
+        for (const key of Object.keys(preferences)) memory.removeItem(key)
+        const reopened = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+        vi.mocked(phone.getPhoneWorkspace).mockReturnValue(reopened)
+        const ready = reopened.start()
+        window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'welcome', name: 'PC', preferences }) }))
+        await ready
+        vi.stubGlobal('localStorage', reopened.preferenceStorage(memory))
+        render(<Sidebar />)
+        expect(projectGroupNames()).toEqual(['beta', 'alpha'])
+        expect(screen.getByRole('button', { name: 'Expand alpha' })).toHaveClass('h-11')
+        expect(screen.queryByTitle(session.title)).not.toBeInTheDocument()
+        projectAction('beta', 'Unpin Project')
+        expect(projectGroupNames()).toEqual(['alpha', 'beta'])
+        expect(desktopUiPreferencesApiMock.updateSidebarPreferences).not.toHaveBeenCalled()
+        expect(openTargetStoreMock.ensureTargets).not.toHaveBeenCalled()
+      } finally {
+        window.dispatchEvent(new Event('pagehide'))
+        vi.unstubAllGlobals()
+      }
+    })
+
+    it('identifies a same-named project in the touch menu and preserves unloaded entries when reordering', () => {
+      const other = makeSession('other', 'Second', '/other/alpha', '2026-01-02')
+      useSessionStore.setState({ sessions: [session, other] })
+      localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify(['/unloaded', session.projectRoot, other.projectRoot]))
+      render(<Sidebar />)
+      const group = screen.getByTestId('sidebar-project-group-other-alpha')
+      fireEvent.click(within(group).getByRole('button', { name: 'Project actions for alpha' }))
+      expect(screen.getByRole('dialog')).toHaveAccessibleName(/\/other\/alpha/)
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Move project up' }))
+      expect(screen.getAllByTestId(/^sidebar-project-group-/)[0]).toBe(group)
+      expect(JSON.parse(localStorage.getItem(PROJECT_ORDER_STORAGE_KEY)!)).toEqual([
+        '/unloaded', other.projectRoot, session.projectRoot,
+      ])
+    })
+
+    it('moves only within the visible pin group and omits ineffective moves in name order', () => {
+      localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify(['/workspace/alpha', '/workspace/gamma']))
+      useSessionStore.setState({ sessions: [
+        session,
+        makeSession('beta', 'Second', '/workspace/beta', '2026-01-02'),
+        makeSession('gamma', 'Third', '/workspace/gamma', '2026-01-03'),
+        makeSession('delta', 'Fourth', '/workspace/delta', '2026-01-04'),
+      ] })
+      render(<Sidebar />)
+      fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Organize sidebar' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'By project' }))
+      expect(localStorage.getItem(PROJECT_ORGANIZATION_STORAGE_KEY)).toBe('project')
+      fireEvent.click(screen.getByRole('button', { name: 'Project actions for alpha' }))
+      expect(screen.queryByRole('menuitem', { name: 'Move project up' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Move project down' }))
+      expect(JSON.parse(localStorage.getItem(PROJECT_PINNED_STORAGE_KEY)!)).toEqual(['/workspace/gamma', '/workspace/alpha'])
+      expect(projectGroupNames().slice(0, 3)).toEqual(['gamma', 'alpha', 'beta'])
+      fireEvent.click(screen.getByRole('button', { name: 'Project actions for alpha' }))
+      expect(screen.queryByRole('menuitem', { name: 'Move project down' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Move project up' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Project actions for beta' }))
+      expect(screen.queryByRole('menuitem', { name: /Move project/ })).not.toBeInTheDocument()
+      expect(desktopUiPreferencesApiMock.updateSidebarPreferences).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['D:\\Work\\alpha', 'd:/work/ALPHA/'],
+      ['\\\\Server\\Share\\alpha', '//server/share/ALPHA/'],
+    ])('matches saved device preferences for %s and keeps original project paths for new actions', (root, alias) => {
+      const beta = makeSession('beta', 'Second', '/workspace/beta', '2026-01-02')
+      const alpha = makeSession('alpha', 'First', root, '2026-01-01')
+      const other = makeSession('other', 'Another alpha', '/workspace/Alpha', '2026-01-03')
+      useSessionStore.setState({ sessions: [alpha, beta, other, session] })
+      localStorage.setItem(PROJECT_PINNED_STORAGE_KEY, JSON.stringify([alias]))
+      localStorage.setItem(PROJECT_COLLAPSED_STORAGE_KEY, JSON.stringify([alias]))
+      localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(['/workspace/alpha']))
+      localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify([beta.projectRoot, alias]))
+      render(<Sidebar />)
+
+      expect(screen.getAllByTestId(/^sidebar-project-group-/)).toHaveLength(3)
+      expect(screen.getByTitle(other.title)).toBeInTheDocument()
+      expect(screen.queryByTitle(session.title)).not.toBeInTheDocument()
+      expect(screen.getAllByTestId(/^sidebar-project-group-/)[0]).toContainElement(screen.getByRole('button', { name: 'Expand alpha' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Expand alpha' }))
+      expect(screen.getByTitle(alpha.title)).toBeInTheDocument()
+      expect(JSON.parse(localStorage.getItem(PROJECT_COLLAPSED_STORAGE_KEY)!)).toEqual([])
+      projectAction('alpha', 'Unpin Project')
+      expect(JSON.parse(localStorage.getItem(PROJECT_PINNED_STORAGE_KEY)!)).toEqual([])
+      expect(screen.getAllByTestId(/^sidebar-project-group-/)[1]).toContainElement(screen.getByTitle(alpha.title))
+      projectAction('alpha', 'Pin Project')
+      expect(JSON.parse(localStorage.getItem(PROJECT_PINNED_STORAGE_KEY)!)).toEqual([root])
+    })
+
+    it('hides every spelling of a paired project in task view and restores only the draft origin', () => {
+      const root = 'D:\\Work\\Alpha'
+      const first = makeSession('first', 'First spelling', root, '2026-01-01')
+      const second = makeSession('second', 'Second spelling', 'd:/work/alpha', '2026-01-02')
+      useSessionStore.setState({ sessions: [first, second, session] })
+      useTabStore.setState({ activeTabId: first.id })
+      localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(['D:\\', 'd:/work/alpha']))
+      render(<Sidebar />)
+      fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+      expect(screen.queryByTitle(first.title)).not.toBeInTheDocument()
+      expect(screen.queryByTitle(second.title)).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'New Session' }))
+      expect(screen.getByTitle(first.title)).toBeInTheDocument()
+      expect(screen.getByTitle(second.title)).toBeInTheDocument()
+      expect(JSON.parse(localStorage.getItem(PROJECT_HIDDEN_STORAGE_KEY)!)).toEqual(['D:\\'])
+      expect(useUIStore.getState().newSessionDraft?.origin).toBe(root)
     })
 
     it.each(['project', 'task'])('opens the existing %s row actions separately from a long session title', (view) => {
@@ -2099,7 +2661,9 @@ describe('Sidebar', () => {
       expect(useUIStore.getState().sidebarOpen).toBe(false)
       act(() => useUIStore.getState().setSidebarOpen(true))
       expect(screen.queryByRole('menu')).not.toBeInTheDocument()
-      expect(useUIStore.getState().newSessionDraft).toEqual({ revision, workDir: '/workspace/unsent', hasContent: true })
+      expect(useUIStore.getState().newSessionDraft).toEqual({
+        revision, origin: '/workspace/unsent', workDir: '/workspace/unsent', hasContent: true,
+      })
       await back()
     })
 

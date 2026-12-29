@@ -1153,6 +1153,15 @@ export class SessionCollaborationService {
     await this.pump()
   }
 
+  hasWorkerCapacity(sessionId: string): boolean {
+    const member = this.store.members[sessionId]
+    if (!member || member.sessionId === member.rootSessionId) return true
+    const others = Object.values(this.store.members).filter(other =>
+      other.rootSessionId === member.rootSessionId && other.sessionId !== other.rootSessionId &&
+      other.sessionId !== sessionId && (other.state === 'running' || other.state === 'blocked'))
+    return others.length < 3
+  }
+
   /** Reserve manual worker capacity using the same serialized state as background dispatch. */
   async admitUserTurn(sessionId: string, canAdmit: () => boolean = () => true): Promise<{ release(): Promise<void> }> {
     await this.ready; await this.tail
@@ -1162,8 +1171,7 @@ export class SessionCollaborationService {
       if (!canAdmit()) throw ApiError.conflict('Session turn was cancelled before admission')
       const member = this.ensureMember(sessionId)
       const previous = this.userAdmissions.get(sessionId)?.previous ?? { state: member.state, stopped: member.stopped }
-      const workers = Object.values(this.store.members).filter(other => other.rootSessionId === member.rootSessionId && other.sessionId !== other.rootSessionId && other.sessionId !== sessionId && (other.state === 'running' || other.state === 'blocked')).length
-      if (member.sessionId !== member.rootSessionId && workers >= 3) throw new ApiError(409, 'All three worker slots are occupied. Wait for a worker to finish before sending this turn.', 'SESSION_WORKER_CAPACITY')
+      if (!this.hasWorkerCapacity(sessionId)) throw new ApiError(409, 'All three worker slots are occupied. Wait for a worker to finish before sending this turn.', 'SESSION_WORKER_CAPACITY')
       member.state = 'running'
       member.stopped = false
       this.userAdmissions.set(sessionId, { token, previous })

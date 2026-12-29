@@ -11,6 +11,7 @@ import {
   resolveCronProjectRoot,
 } from '../services/cronScheduler.js'
 import { CronService } from '../services/cronService.js'
+import { hahaOAuthService } from '../services/hahaOAuthService.js'
 import { ProviderService } from '../services/providerService.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
@@ -181,6 +182,75 @@ describe('cron scheduler launcher resolution', () => {
     expect(resolveCronTaskTimeoutMs({ ECHOFLOW_TASK_TIMEOUT_MS: 'not-a-number' })).toBe(10 * 60 * 1000)
     expect(resolveCronTaskTimeoutMs({ ECHOFLOW_TASK_TIMEOUT_MS: '0' })).toBe(10 * 60 * 1000)
   })
+
+  it('pins only injected official OAuth launches and removes the inherited cron provider', async () => {
+    const cronService = new CronService()
+    const scheduler = new CronScheduler(cronService)
+    const task = await cronService.createTask({
+      cron: '* * * * *', name: 'Official', prompt: 'fixture', folderPath: tmpDir, recurring: true,
+    })
+    process.env.ANTHROPIC_BASE_URL = 'https://inherited.invalid'
+    const legacy = await scheduler['buildTaskChildEnv'](tmpDir, task)
+    expect(legacy.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBeUndefined()
+    expect(legacy.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
+    await hahaOAuthService.saveTokens({
+      accessToken: 'cron-token', refreshToken: null, expiresAt: null,
+      scopes: ['user:inference'], subscriptionType: null,
+    })
+    const env = await scheduler['buildTaskChildEnv'](tmpDir, task)
+    expect(env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBe('1')
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('cron-token')
+    expect(env.CLAUDE_CODE_ACCOUNT_UUID).toBeUndefined()
+    expect(env.ANTHROPIC_BASE_URL).toBeUndefined()
+  })
+
+  for (const change of ['rotation', 'new login']) {
+    unixOnly(`official OAuth rechecks the grant after cron admission (${change})`, async () => {
+      const sidecar = path.join(tmpDir, 'agentmates-sidecar')
+      await fs.writeFile(sidecar, [
+        '#!/bin/sh',
+        'IFS= read -r turn',
+        '[ "$CLAUDE_CODE_OAUTH_TOKEN" = "renewed" ] || exit 1',
+        'echo \'{"type":"result","result":"latest grant"}\'',
+        '/bin/cat >/dev/null',
+      ].join('\n'), { mode: 0o755 })
+      process.env.CLAUDE_CLI_PATH = sidecar
+      process.env.CLAUDE_APP_ROOT = tmpDir
+      const cron = new CronService()
+      const task = await cron.createTask({
+        cron: '* * * * *', name: 'Official', prompt: 'fixture', folderPath: tmpDir, recurring: true,
+      })
+      const initial = {
+        accessToken: 'original', refreshToken: 'first-refresh', expiresAt: Date.now() + 3600_000,
+        scopes: ['user:inference'], subscriptionType: null,
+      }
+      const renewed = { ...initial, accessToken: 'renewed', refreshToken: 'next-refresh' }
+      await hahaOAuthService.saveTokens(initial)
+      const originalRefresh = hahaOAuthService['refreshFn']
+      hahaOAuthService.setRefreshFn(async () => ({ ...renewed, rateLimitTier: null }))
+      const admit = cron.admitManualRun.bind(cron)
+      using admission = spyOn(cron, 'admitManualRun').mockImplementationOnce(async (candidate, time) => {
+        const admitted = await admit(candidate, time)
+        if (change === 'rotation') await hahaOAuthService.recoverFromUnauthorized(initial.accessToken)
+        else await hahaOAuthService.saveTokens(renewed)
+        return admitted
+      })
+      try {
+        const run = await new CronScheduler(cron).executeTask(task)
+        expect(admission).toHaveBeenCalledTimes(1)
+        if (change === 'rotation') {
+          expect(run.status).toBe('completed')
+          expect(run.output).toBe('latest grant')
+        } else {
+          expect(run.status).toBe('failed')
+          expect(run.error).toMatch(/login changed/)
+          expect(run.exitCode).toBeUndefined()
+        }
+      } finally {
+        hahaOAuthService.setRefreshFn(originalRefresh)
+      }
+    })
+  }
 
   unixOnly('executeTask arms the subprocess timeout from ECHOFLOW_TASK_TIMEOUT_MS', async () => {
     const binDir = path.join(tmpDir, 'bin')

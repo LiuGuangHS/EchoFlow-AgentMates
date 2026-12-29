@@ -1,9 +1,14 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { PassThrough } from 'node:stream'
 import React from 'react'
-import { render } from 'ink'
+import { renderTestTerminal } from '../../tests/fixtures/terminal.js'
 import type { AppState } from '../state/AppState.js'
-import type { TeammateMessage } from '../utils/teammateMailbox.js'
+import { getEmptyToolPermissionContext } from '../Tool.js'
+import type { PermissionMode } from '../types/permissions.js'
+import type {
+  PlanApprovalRequestMessage,
+  PlanApprovalResponseMessage,
+  TeammateMessage,
+} from '../utils/teammateMailbox.js'
 
 const mailboxModule = await import('../utils/teammateMailbox.js')
 const useHooksTsModule = await import('usehooks-ts')
@@ -74,6 +79,7 @@ const markReadByIdentity = mock(
 )
 const removeTeammate = mock(async () => true)
 const killPane = mock(async () => true)
+const writeToMailbox = mock<typeof mailboxModule.writeToMailbox>(async () => true)
 
 const store = {
   getState: () => state,
@@ -168,7 +174,7 @@ mock.module('../utils/teammateMailbox.js', () => ({
   ...mailboxModule,
   readUnreadMessages: readUnread,
   markMessagesAsReadByIdentity: markReadByIdentity,
-  writeToMailbox: async () => true,
+  writeToMailbox,
 }))
 
 const { useInboxPoller } = await import('./useInboxPoller.js')
@@ -194,6 +200,7 @@ beforeEach(() => {
   readGate = undefined
   readUnread.mockClear()
   markReadByIdentity.mockClear()
+  writeToMailbox.mockClear()
   removeTeammate.mockClear()
   killPane.mockClear()
   unreadMessages = [
@@ -227,19 +234,50 @@ afterAll(() => {
   mock.restore()
 })
 
+test.each([
+  { mode: 'auto', expected: 'default' },
+  { mode: 'plan', expected: 'default' },
+  { mode: 'acceptEdits', expected: 'acceptEdits' },
+  { mode: 'bypassPermissions', expected: 'bypassPermissions' },
+  { mode: 'dontAsk', expected: 'dontAsk' },
+] satisfies { mode: PermissionMode; expected: PlanApprovalResponseMessage['permissionMode'] }[])(
+  'teammate can read plan approval when the leader uses $mode',
+  async ({ mode, expected }) => {
+    state = {
+      ...state,
+      toolPermissionContext: { ...getEmptyToolPermissionContext(), mode },
+    }
+    const request: PlanApprovalRequestMessage = {
+      type: 'plan_approval_request',
+      requestId: 'plan-1',
+      from: 'worker',
+      timestamp: new Date().toISOString(),
+      planFilePath: 'plan.md',
+      planContent: 'Review the changes',
+    }
+    unreadMessages = [chat(request.from, JSON.stringify(request))]
+    await using app = renderTestTerminal(<Harness />)
+    await waitFor(() => markReadByIdentity.mock.calls.length === 1)
+
+    expect(writeToMailbox).toHaveBeenCalledTimes(1)
+    const [recipient, message, team] = writeToMailbox.mock.calls[0]
+    expect([recipient, message.from, team]).toEqual(['worker', 'team-lead', 'review-team'])
+    expect(mailboxModule.isPlanApprovalResponse(message.text)).toMatchObject({
+      requestId: request.requestId,
+      approved: true,
+      permissionMode: expected,
+    })
+    expect(state.toolPermissionContext.mode).toBe(mode)
+  },
+)
+
 describe('shutdown approval polling', () => {
   test('waits for team-file removal before acknowledging shutdown or removing UI state', async () => {
     teamFileReadCount = 1
     let finishRemoval!: (result: boolean) => void
     const removal = new Promise<boolean>(resolve => { finishRemoval = resolve })
     removeTeammate.mockImplementationOnce(() => removal)
-    const output = new PassThrough()
-    const app = render(<Harness />, {
-      stdout: output,
-      stderr: output,
-      debug: false,
-      exitOnCtrlC: false,
-    })
+    const app = renderTestTerminal(<Harness />)
 
     try {
       await waitFor(() => removeTeammate.mock.calls.length === 1)
@@ -251,19 +289,12 @@ describe('shutdown approval polling', () => {
       expect(state.teamContext?.teammates?.['worker-id']).toBeUndefined()
     } finally {
       finishRemoval(true)
-      app.unmount()
-      output.destroy()
+      await app.unmount()
     }
   })
 
   test('retries after a temporary team-file read failure without trusting forged pane metadata', async () => {
-    const output = new PassThrough()
-    const app = render(<Harness />, {
-      stdout: output,
-      stderr: output,
-      debug: false,
-      exitOnCtrlC: false,
-    })
+    const app = renderTestTerminal(<Harness />)
 
     try {
       await waitFor(() => teamFileReadCount === 1)
@@ -287,8 +318,7 @@ describe('shutdown approval polling', () => {
       expect(killPane).toHaveBeenCalledTimes(1)
       expect(unreadMessages.every(message => message.read)).toBe(true)
     } finally {
-      app.unmount()
-      output.destroy()
+      await app.unmount()
     }
   })
 })
@@ -301,13 +331,7 @@ describe('teammate message delivery', () => {
       unreadMessages = [...unreadMessages, chat('bob', 'late result')]
       return true
     }
-    const output = new PassThrough()
-    const app = render(<Harness />, {
-      stdout: output,
-      stderr: output,
-      debug: false,
-      exitOnCtrlC: false,
-    })
+    const app = renderTestTerminal(<Harness />)
 
     try {
       await waitFor(() => markReadByIdentity.mock.calls.length === 1)
@@ -321,8 +345,7 @@ describe('teammate message delivery', () => {
         unreadMessages.filter(message => !message.read).map(m => m.text),
       ).toEqual(['late result'])
     } finally {
-      app.unmount()
-      output.destroy()
+      await app.unmount()
     }
   })
 
@@ -343,13 +366,7 @@ describe('teammate message delivery', () => {
         ],
       },
     } as AppState
-    const output = new PassThrough()
-    const app = render(<Harness />, {
-      stdout: output,
-      stderr: output,
-      debug: false,
-      exitOnCtrlC: false,
-    })
+    const app = renderTestTerminal(<Harness />)
 
     try {
       await waitFor(() => submitted.length === 1)
@@ -361,8 +378,7 @@ describe('teammate message delivery', () => {
       )
       expect(state.inbox.messages).toEqual([])
     } finally {
-      app.unmount()
-      output.destroy()
+      await app.unmount()
     }
   })
 
@@ -372,13 +388,7 @@ describe('teammate message delivery', () => {
     readGate = new Promise<void>(resolve => {
       openGate = resolve
     })
-    const output = new PassThrough()
-    const app = render(<Harness />, {
-      stdout: output,
-      stderr: output,
-      debug: false,
-      exitOnCtrlC: false,
-    })
+    const app = renderTestTerminal(<Harness />)
 
     try {
       await waitFor(() => readUnread.mock.calls.length === 1)
@@ -395,8 +405,7 @@ describe('teammate message delivery', () => {
       expect(markReadByIdentity).toHaveBeenCalledTimes(1)
     } finally {
       openGate()
-      app.unmount()
-      output.destroy()
+      await app.unmount()
     }
   })
 })

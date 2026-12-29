@@ -95,4 +95,86 @@ describe('findTraceCallForRow', () => {
     expect(await findTraceCallForRow(row, async () => ({ captured: false, calls: [] }))).toEqual({ status: 'uncaptured' })
     expect(await findTraceCallForRow(row, async () => ({ captured: true, calls: [call('late', 9000, 9001)] }))).toEqual({ status: 'unmatched' })
   })
+
+  const round = { ...call('round', 7350, 7357), metadata: { requestId: 'req-a' } }
+  const other = { ...call('other', 7350, 7358), metadata: { requestId: 'req-b' } }
+  const legacy = call('legacy', 7350, 7358)
+  const identified = { ...row, requestId: 'req-a' }
+
+  it('requires a unique request match in a limited window, including when the owner is known', async () => {
+    const agent = { agentId: 'worker' }
+    const candidates = Array.from({ length: 50 }, (_, index) => ({
+      ...legacy, id: 'other' + index, metadata: agent,
+    }))
+    const load = async () => ({ captured: true, limited: true, calls: candidates })
+    expect(await findTraceCallForRow(identified, load, agent)).toEqual({ status: 'unmatched' })
+    const found = await findTraceCallForRow(identified, async () => ({
+      captured: true, limited: true, calls: [other, round], locs: { round: '12-90' },
+    }))
+    expect(found).toMatchObject({ status: 'matched', call: { id: 'round' }, at: '12-90' })
+    expect(await findTraceCallForRow(row, async () => ({
+      captured: true, limited: true, calls: [other],
+    }))).toEqual({ status: 'unmatched' })
+  })
+
+  it('does not use order or a one-second lead to settle ambiguous parallel calls', async () => {
+    for (const calls of [[round, other], [other, round], [other, legacy]]) {
+      expect(await findTraceCallForRow(row, async () => ({ captured: true, calls }))).toEqual({ status: 'unmatched' })
+    }
+    const duplicate = { ...other, metadata: round.metadata }
+    expect(await findTraceCallForRow(identified, async () => ({
+      captured: true, calls: [duplicate, round],
+    }))).toEqual({ status: 'unmatched' })
+  })
+
+  it('rejects contradictory identities and side queries even when their time matches', async () => {
+    const response = { status: 200, headers: { 'Request-ID': 'req-b' }, body: round.request.body }
+    for (const candidate of [
+      other,
+      { ...round, response },
+      { ...round, querySource: 'compact' },
+      { ...round, querySource: 'agent:builtin:Explore' },
+    ]) {
+      expect(await findTraceCallForRow(identified, async () => ({ captured: true, calls: [candidate] })))
+        .toEqual({ status: 'unmatched' })
+    }
+  })
+
+  it('does not substitute an anonymous neighbor for a missing or out-of-scope request', async () => {
+    for (const conflict of [other, { ...round, agentId: 'agent-b' }]) {
+      const load = async () => ({ captured: true, calls: [conflict, legacy] })
+      expect(await findTraceCallForRow(identified, load)).toEqual({ status: 'unmatched' })
+    }
+    expect(await findTraceCallForRow(identified, async () => ({ captured: true, calls: [legacy] })))
+      .toMatchObject({ status: 'matched', call: { id: 'legacy' }, exact: false })
+  })
+
+  it('rejects a main-thread source even when its agent field matches the selected worker', async () => {
+    const main = { ...round, querySource: 'sdk', agentId: 'agent-a' }
+    expect(await findTraceCallForRow(identified, async () => ({ captured: true, calls: [main] }), { agentId: 'a' }))
+      .toEqual({ status: 'unmatched' })
+  })
+
+  it('keeps a single legacy or proxy call when the transcript has a locally generated id', async () => {
+    const proxy = { ...legacy, source: 'proxy' as const, metadata: { requestId: 'upstream-id' } }
+    for (const candidate of [legacy, proxy]) {
+      const found = await findTraceCallForRow({ ...row, requestId: 'local:fixture' },
+        async () => ({ captured: true, calls: [candidate] }))
+      expect(found).toMatchObject({ status: 'matched', call: { id: 'legacy' } })
+    }
+  })
+
+  it('does not treat a direct request id as an independent proxy id', async () => {
+    const local = { ...row, requestId: 'local:fixture' }
+    expect(await findTraceCallForRow(local, async () => ({ captured: true, calls: [round] })))
+      .toEqual({ status: 'unmatched' })
+  })
+
+  it('does not infer early completion from a missing end time and duration', async () => {
+    for (const status of [undefined, 'pending', 'ok'] as const) {
+      const incomplete = { ...legacy, status, completedAt: undefined, durationMs: undefined }
+      const load = async () => ({ captured: true, calls: [incomplete] })
+      expect(await findTraceCallForRow(row, load)).toMatchObject({ status: 'matched', call: { id: 'legacy' } })
+    }
+  })
 })

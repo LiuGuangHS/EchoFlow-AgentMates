@@ -252,6 +252,20 @@ describe('findDeadImports', () => {
     expect(findDeadImports(source)).toEqual([])
   })
 
+  it('keeps code after a negated regex following return, including an escaped slash', () => {
+    const source = [
+      "import { sourcePath, divisor } from './x.js'",
+      'export function local() {',
+      '  return /* project alias */ !/^(?:desktop|site)\\//.test(sourcePath())',
+      '}',
+      'export const ratio = stats.return! / divisor()',
+      '',
+    ].join('\n')
+
+    expect(blankingIsSound(source)).toBe(true)
+    expect(findDeadImports(source)).toEqual([])
+  })
+
   it('does not mistake division for a regular expression', () => {
     // `(a) / 2 ... /` would swallow the code between two divisions.
     const source = [

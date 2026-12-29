@@ -1,5 +1,4 @@
-'@vitest-environment node'
-
+// @vitest-environment node
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { runInNewContext } from 'node:vm'
@@ -88,10 +87,16 @@ function prepareInstallFixture() {
   const runtimeExited = new Promise<void>((resolve, reject) => {
     finishRuntime = error => error ? reject(error) : resolve()
   })
-  let handler: (() => Promise<void>) | null = null
+  type Prepare = (event?: unknown, selectionId?: string) => Promise<void>
+  let handler: Prepare | null = null
   runInNewContext(source.slice(start, end), {
     ELECTRON_IPC_CHANNELS: { updatePrepareInstall: 'update-prepare-install' },
-    registerHandler: (_channel: string, fn: () => Promise<void>) => { handler = fn },
+    registerHandler: (_channel: string, fn: Prepare) => { handler = fn },
+    getUpdaterService: () => ({
+      assertSelection(selectionId: string) {
+        if (selectionId !== 'a'.repeat(64)) throw new Error('selection changed')
+      },
+    }),
     publicAccessManager: { stop: async () => { calls.push('publicAccess') } },
     getServerRuntime: () => ({
       stopAllAndWait: () => {
@@ -104,7 +109,7 @@ function prepareInstallFixture() {
     String,
   })
   if (!handler) throw new Error('updatePrepareInstall handler was not registered')
-  return { run: handler as () => Promise<void>, calls, finishRuntime }
+  return { run: handler as Prepare, calls, finishRuntime }
 }
 
 function migrationLifecycleFixture(failRelaunch = false) {
@@ -172,6 +177,89 @@ describe('live desktop cold-move lifecycle', () => {
 })
 
 describe('staged update relaunch', () => {
+  it.each([true, false])('keeps the desktop open until the Windows launch settles (started=%s)', async started => {
+    const desktopDir = path.basename(process.cwd()) === 'desktop' ? process.cwd() : path.join(process.cwd(), 'desktop')
+    const source = readFileSync(path.join(desktopDir, 'electron/main.ts'), 'utf8')
+    const start = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch,')
+    const end = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.notificationPermissionState,', start)
+    let settleLaunch!: () => void
+    const launch = new Promise<void>((resolve, reject) => {
+      settleLaunch = () => started ? resolve() : reject(new Error('launch failed'))
+    })
+    let result: unknown
+    const restore = vi.fn()
+    const context = {
+      app: { getPath: () => 'managed', quit: vi.fn() },
+      nativeAutoUpdater: { emit: vi.fn() }, isQuitting: false,
+      restoreDesktopLaunchEnvironment: () => restore,
+      ELECTRON_IPC_CHANNELS: { updateRelaunch: 'update-relaunch' },
+      registerHandler: (_channel: string, fn: (event: unknown, id: string) => unknown) => { result = fn({}, 'a'.repeat(64)) },
+      getUpdaterService: () => ({ hasStagedUpdate: () => true, quitAndInstallDownloadedUpdate: () => launch }),
+    }
+    runInNewContext(source.slice(start, end), context)
+    expect(restore).toHaveBeenCalledOnce()
+    expect(context.isQuitting).toBe(false)
+    expect(context.app.quit).not.toHaveBeenCalled()
+    settleLaunch()
+    if (started) await result
+    else await expect(result).rejects.toThrow('launch failed')
+    expect(context.isQuitting).toBe(started)
+    expect(context.app.quit).toHaveBeenCalledTimes(started ? 1 : 0)
+    expect(context.nativeAutoUpdater.emit).toHaveBeenCalledTimes(started ? 1 : 0)
+    if (started) expect(context.nativeAutoUpdater.emit).toHaveBeenCalledWith('before-quit-for-update')
+  })
+
+  it.each(['pending', 'stale', 'appimage', 'relaunch failed'] as const)('handles a bound %s handoff without a fallback restart', outcome => {
+    const desktopDir = path.basename(process.cwd()) === 'desktop' ? process.cwd() : path.join(process.cwd(), 'desktop')
+    const source = readFileSync(path.join(desktopDir, 'electron/main.ts'), 'utf8')
+    const start = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch,')
+    const end = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.notificationPermissionState,', start)
+    const callback = source.match(/relaunchAppImage\(execPath\) \{[\s\S]*?\n    \},/)![0]
+    const selectionId = 'a'.repeat(64)
+    const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: 'managed', APPIMAGE_SILENT_INSTALL: 'previous' }
+    const app = {
+      getPath: () => 'managed',
+      relaunch: vi.fn(() => {
+        expect(env).toEqual({ APPIMAGE_SILENT_INSTALL: 'true' })
+        if (outcome === 'relaunch failed') throw new Error(outcome)
+      }),
+      quit: vi.fn(() => { expect(env.CLAUDE_CONFIG_DIR).toBe('managed') }),
+    }
+    const { relaunchAppImage } = runInNewContext('({' + callback + '})', {
+      app, process: { env }, desktopRelaunchArgs: [LOGIN_SWITCH, '--other'], withoutLoginSwitch,
+    })
+    const quitAndInstallDownloadedUpdate = vi.fn((_env, id) => {
+      expect(id).toBe(selectionId)
+      if (outcome === 'stale') throw new Error('selection changed')
+      if (outcome === 'pending') return 'pending'
+      relaunchAppImage('/fixture/new.AppImage')
+      return 'appimage'
+    })
+    const context = {
+      app, isQuitting: false, restartDesktop: vi.fn(),
+      restoreDesktopLaunchEnvironment: () => {
+        delete env.CLAUDE_CONFIG_DIR
+        return () => { env.CLAUDE_CONFIG_DIR = 'managed' }
+      },
+      ELECTRON_IPC_CHANNELS: { updateRelaunch: 'update-relaunch' },
+      registerHandler: (_channel: string, fn: (event: unknown, selectionId: string) => void) => fn({}, selectionId),
+      getUpdaterService: () => ({ hasStagedUpdate: () => outcome !== 'stale', quitAndInstallDownloadedUpdate }),
+    }
+    const run = () => runInNewContext(source.slice(start, end), context)
+    if (outcome === 'stale') expect(run).toThrow('selection changed')
+    else if (outcome === 'relaunch failed') expect(run).toThrow('relaunch failed')
+    else run()
+    expect(quitAndInstallDownloadedUpdate).toHaveBeenCalledOnce()
+    expect(env).toEqual({ CLAUDE_CONFIG_DIR: 'managed', APPIMAGE_SILENT_INSTALL: 'previous' })
+    expect(context.restartDesktop).not.toHaveBeenCalled()
+    expect(context.isQuitting).toBe(outcome === 'appimage')
+    expect(app.quit).toHaveBeenCalledTimes(outcome === 'appimage' ? 1 : 0)
+    if (outcome === 'appimage' || outcome === 'relaunch failed') {
+      expect(app.relaunch).toHaveBeenCalledTimes(1)
+      expect(app.relaunch).toHaveBeenCalledWith({ execPath: '/fixture/new.AppImage', args: ['--other'] })
+    } else expect(app.relaunch).not.toHaveBeenCalled()
+  })
+
   it.each([false, true])('passes genuine launch controls to the installer (external=%s)', external => {
     const desktopDir = path.basename(process.cwd()) === 'desktop' ? process.cwd() : path.join(process.cwd(), 'desktop')
     const source = readFileSync(path.join(desktopDir, 'electron/main.ts'), 'utf8')
@@ -201,6 +289,13 @@ describe('staged update relaunch', () => {
 })
 
 describe('update install preparation', () => {
+  it('rejects a stale selection before stopping any local services', async () => {
+    const fixture = prepareInstallFixture()
+    fixture.finishRuntime()
+    await expect(fixture.run({}, 'b'.repeat(64))).rejects.toThrow('selection changed')
+    expect(fixture.calls).toEqual([])
+  })
+
   it('resolves only after the runtime and its children have exited', async () => {
     const fixture = prepareInstallFixture()
     let resolved = false

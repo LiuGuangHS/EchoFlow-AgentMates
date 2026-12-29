@@ -109,7 +109,7 @@ type WorkspaceStore = {
   activateTab: (sessionId: string, tabId: string) => void
   pinTab: (sessionId: string, tabId: string) => void
   closeTab: (sessionId: string, tabId: string) => void
-  closeTabs: (sessionId: string, tabId: string, scope: WorkspaceCloseScope) => void
+  closeTabs: (sessionId: string, tabId: string, scope: WorkspaceCloseScope, expectedKey?: string) => void
   pruneTurnReviewTabs: (sessionId: string, fromUserMessageIndex: number) => void
   moveTab: (sessionId: string, tabId: string, targetIndex: number) => void
   moveTabToDock: (sessionId: string, tabId: string, dock: WorkspaceDock) => void
@@ -177,6 +177,43 @@ function session(
 
 function tabsInDock(state: WorkspaceSessionState, dock: WorkspaceDock) {
   return state.tabs.filter((tab) => tab.dock === dock)
+}
+
+function closeResourceId(tab: WorkspaceTab) {
+  switch (tab.kind) {
+    case 'browser': return tab.browserTabId
+    case 'terminal': return tab.runtimeId
+    case 'side-chat': return tab.sideChatId
+    case 'file': return tab.path
+    case 'review': return reviewSourceKey(tab.source)
+  }
+}
+
+export function planWorkspaceClose(dockTabs: WorkspaceTab[], tabId: string, scope: WorkspaceCloseScope) {
+  const index = dockTabs.findIndex(tab => tab.id === tabId)
+  const anchor = dockTabs[index]
+  if (!anchor) return null
+
+  // Keep the anchor in the ordered snapshot even when it will stay open.
+  let range: WorkspaceTab[]
+  switch (scope) {
+    case 'others':
+    case 'all':
+      range = dockTabs
+      break
+    case 'left':
+      range = dockTabs.slice(0, index + 1)
+      break
+    case 'right':
+      range = dockTabs.slice(index)
+      break
+    default:
+      range = [anchor]
+  }
+  const targets = scope === 'all' || scope === 'current' ? range : range.filter(tab => tab !== anchor)
+  // Undo reuses tab ids but allocates new terminal and browser resources.
+  const key = JSON.stringify([anchor.dock, tabId, scope, range.map(tab => [tab.id, tab.kind, closeResourceId(tab)])])
+  return { targets, key }
 }
 
 function activeIdKey(dock: WorkspaceDock): 'activeSideTabId' | 'activeBottomTabId' {
@@ -676,33 +713,15 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
       return { bySession: { ...store.bySession, [sessionId]: { ...next, closed } } }
     }),
 
-  closeTabs: (sessionId, tabId, scope) =>
+  closeTabs: (sessionId, tabId, scope, expectedKey) =>
     set((store) => {
       const current = session(store.bySession, sessionId)
       const target = current.tabs.find((tab) => tab.id === tabId)
       if (!target) return store
 
-      const dockTabs = tabsInDock(current, target.dock)
-      const index = dockTabs.findIndex((tab) => tab.id === tabId)
-      let doomed: WorkspaceTab[]
-      switch (scope) {
-        case 'others':
-          doomed = dockTabs.filter((tab) => tab.id !== tabId)
-          break
-        case 'left':
-          doomed = dockTabs.slice(0, index)
-          break
-        case 'right':
-          doomed = dockTabs.slice(index + 1)
-          break
-        case 'all':
-          doomed = dockTabs
-          break
-        default:
-          doomed = [target]
-      }
-
-      const next = removeTabs(current, new Set(doomed.map((tab) => tab.id)))
+      const plan = planWorkspaceClose(tabsInDock(current, target.dock), tabId, scope)
+      if (!plan || (expectedKey !== undefined && plan.key !== expectedKey)) return store
+      const next = removeTabs(current, new Set(plan.targets.map((tab) => tab.id)))
       if (next === current) return store
       // Whether focus lands on content or returns to the toggle depends on
       // whether *this dock* still has anything to show, not on the flat tab

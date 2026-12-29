@@ -3,8 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as phone from '@/lib/phoneWorkspace'
 
 import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 
 import type {
   VoiceCatalog,
@@ -241,6 +243,37 @@ afterEach(async () => {
 })
 
 describe('VoiceInputSettings loading states', () => {
+  it('routes paired users to the computer when the speech model is missing', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.voice = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      await renderPage(makeCatalog(UNPREPARED))
+      expect(screen.getByRole('button', { name: 'Start test' })).toBeDisabled()
+      expect(screen.queryByText(/download.*above|AI correction below/i)).toBeNull()
+      expect(screen.getByText(/paired computer transcribes/)).toBeVisible()
+    } finally {
+      host.mockRestore()
+    }
+  })
+
+  it('tests a ready model on a paired phone without loading desktop vocabulary or managing downloads', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.voice = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      await renderPage(threeModels())
+      expect(modelRow()).toHaveAttribute('data-phase', 'ready')
+      expect(screen.getByRole('button', { name: 'Start test' })).toBeEnabled()
+      expect(screen.queryByRole('button', { name: /download|delete/i })).toBeNull()
+      expect(screen.queryByRole('switch')).toBeNull()
+      expect(api.vocabulary).not.toHaveBeenCalled()
+      expect(api.updatePreferences).not.toHaveBeenCalled()
+    } finally {
+      host.mockRestore()
+    }
+  })
+
   it('shows a retryable error when the catalog cannot be loaded', async () => {
     api.catalog.mockRejectedValueOnce(new Error('offline'))
     render(<VoiceInputSettings />)
@@ -523,6 +556,28 @@ describe('VoiceInputSettings recognition models', () => {
 })
 
 describe('VoiceInputSettings preferences', () => {
+  it.each([
+    ['Language', { language: 'zh' }],
+    ['Download source', { downloadSource: 'official' }],
+  ] as const)('discards the old %s menu on connection replacement', async (name, patch) => {
+    await renderPage(threeModels())
+    const list = openPicker(name)
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    act(() => {
+      endConnection()
+      fireEvent.keyDown(list, { key: 'Enter' })
+    })
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+    expect(list).not.toBeInTheDocument()
+
+    const current = openPicker(name)
+    fireEvent.keyDown(current, { key: 'ArrowDown' })
+    fireEvent.keyDown(current, { key: 'Enter' })
+    await waitFor(() => expect(api.updatePreferences).toHaveBeenCalledTimes(1))
+    expect(api.updatePreferences).toHaveBeenCalledWith(patch)
+    expect(trigger(name)).toHaveFocus()
+  })
+
   it('saves the enable switch and warns, without downloading, when the model is missing', async () => {
     await renderPage(makeCatalog(UNPREPARED))
     expect(screen.queryByText(/Voice input is on, but the speech model is not downloaded yet/)).not.toBeInTheDocument()

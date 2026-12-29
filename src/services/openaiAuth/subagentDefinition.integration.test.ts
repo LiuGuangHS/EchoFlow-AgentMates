@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { OpenAIFetch } from './types.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -202,7 +203,7 @@ describe('Markdown subagent to OpenAI request integration', () => {
       url: string
       body: Record<string, unknown>
     }> = []
-    const fetchOverride: typeof fetch = async (input, init) => {
+    const fetchOverride: OpenAIFetch = async (input, init) => {
       upstreamCalls.push({
         url: String(input),
         body: JSON.parse(init?.body instanceof Uint8Array ? Buffer.from(await Bun.zstdDecompress(init.body)).toString('utf8') : String(init?.body)) as Record<string, unknown>,

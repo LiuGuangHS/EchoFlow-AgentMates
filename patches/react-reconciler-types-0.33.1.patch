@@ -1,0 +1,8 @@
+diff --git a/index.d.ts b/index.d.ts
+--- a/index.d.ts
++++ b/index.d.ts
+@@ -590,3 +590,3 @@
+         // https://github.com/facebook/react/pull/26722
+         NotPendingTransition: TransitionStatus | null;
+-        HostTransitionContext: ReactContext<TransitionStatus>;
++        HostTransitionContext: import("react").Context<TransitionStatus>;

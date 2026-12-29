@@ -349,6 +349,23 @@ describe('Skills API', () => {
     )
   })
 
+  it('reads legacy and owner-bound market markers without publishing or rewriting unknown fields', async () => {
+    const root = path.join(tmpHome, '.claude', 'skills')
+    await writeSkill(root, 'demo', '# Local copy')
+    const file = path.join(root, 'demo', '.market-meta.json')
+    const meta = { id: 'clawhub:demo', source: 'clawhub', slug: 'demo', installedAt: 'x', fileCount: 1 }
+    for (const known of [meta, { ...meta, owner: 'alice' }]) {
+      const original = JSON.stringify({ ...known, privateExtension: { untouched: true } })
+      await fs.writeFile(file, original)
+      const { req, url, segments } = makeRequest('/api/skills/detail?source=user&name=demo')
+      const response = await handleSkillsApi(req, url, segments)
+      const { detail } = await response.json()
+      expect(detail.marketMeta).toEqual(known)
+      expect(detail.localUninstall).toEqual({ dirName: 'demo', instanceId: expect.stringMatching(/^[a-f0-9]{64}$/) })
+      expect(await fs.readFile(file, 'utf8')).toBe(original)
+    }
+  })
+
   it('does not expose a mismatched market marker on a user skill', async () => {
     const userSkillsRoot = path.join(tmpHome, '.claude', 'skills')
     const skillDir = path.join(userSkillsRoot, 'skill-a')
@@ -372,8 +389,9 @@ describe('Skills API', () => {
     const res = await handleSkillsApi(req, url, segments)
 
     expect(res.status).toBe(200)
-    const body = await res.json() as { detail: { marketMeta?: unknown } }
+    const body = await res.json() as { detail: { marketMeta?: unknown; localUninstall?: unknown } }
     expect(body.detail.marketMeta).toBeUndefined()
+    expect(body.detail.localUninstall).toBeUndefined()
   })
 
   it('never exposes a market marker on a project skill', async () => {
@@ -402,8 +420,9 @@ describe('Skills API', () => {
     const res = await handleSkillsApi(req, url, segments)
 
     expect(res.status).toBe(200)
-    const body = await res.json() as { detail: { marketMeta?: unknown } }
+    const body = await res.json() as { detail: { marketMeta?: unknown; localUninstall?: unknown } }
     expect(body.detail.marketMeta).toBeUndefined()
+    expect(body.detail.localUninstall).toBeUndefined()
   })
 
   it('lists plugin skills after reload rereads an external enable toggle', async () => {

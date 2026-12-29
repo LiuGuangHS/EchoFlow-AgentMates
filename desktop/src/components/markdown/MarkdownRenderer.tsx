@@ -1,11 +1,11 @@
-import { nextFence, splitStreamingMarkdown, type StreamingMarkdownSegments } from '@/lib/streamingMarkdownSegments'
+import { splitStreamingMarkdown, type StreamingMarkdownSegments } from '@/lib/streamingMarkdownSegments'
 import { memo, useMemo, useCallback, useLayoutEffect, useRef } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { LoaderCircle } from 'lucide-react'
 import DOMPurify from 'dompurify'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
-import { marked, type Tokens } from 'marked'
+import { Lexer, Marked, Renderer, type Tokens } from 'marked'
 // The `md-code-link` variant below is spelled out literally so Tailwind can see
 // it; MarkdownRenderer.test.tsx asserts it against CODE_LINK_CLASS.
 import {
@@ -22,6 +22,7 @@ import {
   type FileLinkVerifier,
 } from '@/lib/markdownAutolink'
 import { useFileLinkVerification } from '@/hooks/useFileLinkVerification'
+import { parseFileActionHref } from '@/lib/filePathBoundary'
 import { classifyPreviewLink, type PreviewLinkTarget } from '@/lib/previewLinkRouter'
 import { isSafeMarkdownImageSource, normalizeMarkdownImageDestination } from '@/lib/markdownImages'
 import { CodeViewer } from '../chat/CodeViewer'
@@ -38,6 +39,8 @@ type Props = {
   cache?: boolean
   streaming?: boolean
   onLinkClick?: (href: PreviewLinkTarget, event: ReactMouseEvent<HTMLDivElement>) => boolean | void
+  /** The caller handles context menus for explicitly named, non-previewable files. */
+  fileActions?: boolean
   /**
    * Resolve every image source through a policy owned by the calling surface.
    * The workspace preview permits document-relative and remote sources, while
@@ -80,9 +83,8 @@ type MathBlock = {
   displayMode: boolean
 }
 
-type HtmlPart = { type: 'html'; content: string; guessedFilePaths: string[] }
-type CodePart = { type: 'code'; block: CodeBlock }
-type MarkdownPart = HtmlPart | CodePart
+type HtmlPart = { content: string; guessedFilePaths: string[] }
+type MathToken = Tokens.HTML & { tex: string; displayMode: boolean }
 
 const MERMAID_LANGUAGE = 'mermaid'
 const PLAINTEXT_LANGUAGES = new Set(['', 'text', 'plaintext', 'plain'])
@@ -141,51 +143,57 @@ function MermaidStreamingPlaceholder() {
   )
 }
 
-const renderer = new marked.Renderer()
-
-let pendingCodeBlocks: CodeBlock[] = []
-
-renderer.code = function ({ text, lang }: Tokens.Code) {
-  const id = `cb-${pendingCodeBlocks.length}`
-  pendingCodeBlocks.push({
-    id,
-    code: text,
-    language: normalizeCodeLanguage(lang || undefined),
-  })
-  return `<div data-codeblock-id="${id}"></div>`
+// Slot IDs only travel from marked to the inert, sanitized template. Authored
+// HTML must not be able to claim a code block or formula by guessing its index.
+function slotId(): string {
+  return crypto.getRandomValues(new Uint32Array(4)).join('-')
 }
 
-renderer.codespan = renderCodespan
-
-const renderDefaultLink = renderer.link
-renderer.link = function (token: Tokens.Link) {
-  // Explicit Markdown file URLs lose their href during sanitization. Preserve
-  // validated local destinations as data, just like automatic file references.
-  const target = classifyPreviewLink(token.href)
-  if (target.path) {
-    return `<a class="${FILE_LINK_CLASS}" ${AUTHORED_FILE_LINK_ATTRIBUTE} ${fileLinkAttributes({ raw: token.href, path: target.path, line: target.line, column: target.column })}>${this.parser.parseInline(token.tokens)}</a>`
+class MarkdownBlockRenderer extends Renderer {
+  constructor(private readonly fileActions: boolean) {
+    super()
   }
-  return renderDefaultLink.call(this, token)
-}
 
-// `file:///C:/x.png` and `C:\x.png` lose their source in sanitization as written
-// (see normalizeMarkdownImageDestination), and this is the last place the author's
-// destination is still separate from the markup around it — and, in `raw`, still
-// as written, where the parser has taken the backslashes out of a Windows path.
-const renderDefaultImage = renderer.image
-renderer.image = function (token: Tokens.Image) {
-  const href = normalizeMarkdownImageDestination(token.href, token.raw)
-  return renderDefaultImage.call(this, href === token.href ? token : { ...token, href })
-}
+  readonly codeBlocks: CodeBlock[] = []
+  readonly mathBlocks: MathBlock[] = []
 
-marked.setOptions({
-  breaks: true,
-  gfm: true,
-})
-marked.use({ renderer })
-// gfm autolink is already on; this only corrects where a bare URL ends when the
-// surrounding text is Chinese. See lib/urlBoundary.ts.
-marked.use(cjkAwareAutolink)
+  code({ text, lang }: Tokens.Code) {
+    const id = slotId()
+    this.codeBlocks.push({ id, code: text, language: normalizeCodeLanguage(lang) })
+    return `<div data-codeblock-id="${id}"></div>`
+  }
+
+  html(token: Tokens.HTML | Tokens.Tag | MathToken) {
+    if (!('tex' in token)) return super.html(token)
+    const id = slotId()
+    this.mathBlocks.push({ id, tex: token.tex, displayMode: token.displayMode })
+    const tag = token.block ? 'div' : 'span'
+    return `<${tag} data-math-id="${id}"></${tag}>`
+  }
+
+  codespan = renderCodespan
+
+  link(token: Tokens.Link) {
+    // Explicit Markdown file URLs lose their href during sanitization. Preserve
+    // validated local destinations as data, just like automatic file references.
+    const path = this.fileActions && token.raw.startsWith('[') && parseFileActionHref(token.href)
+    if (path) {
+      const attrs = fileLinkAttributes({ raw: token.href, path })
+      return `<a class="${FILE_LINK_CLASS} focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]" ${AUTHORED_FILE_LINK_ATTRIBUTE} data-file-actions aria-haspopup="menu" ${attrs}>${this.parser.parseInline(token.tokens)}</a>`
+    }
+    const target = classifyPreviewLink(token.href)
+    if (target.path) {
+      return `<a class="${FILE_LINK_CLASS}" ${AUTHORED_FILE_LINK_ATTRIBUTE} ${fileLinkAttributes({ raw: token.href, path: target.path, line: target.line, column: target.column })}>${this.parser.parseInline(token.tokens)}</a>`
+    }
+    return super.link(token)
+  }
+
+  image(token: Tokens.Image) {
+    // Only the raw destination still carries the backslashes in a Windows path.
+    const href = normalizeMarkdownImageDestination(token.href, token.raw)
+    return super.image(href === token.href ? token : { ...token, href })
+  }
+}
 
 function findUnescapedDelimiter(text: string, delimiter: string, fromIndex: number): number {
   let index = text.indexOf(delimiter, fromIndex)
@@ -200,122 +208,63 @@ function findUnescapedDelimiter(text: string, delimiter: string, fromIndex: numb
   return -1
 }
 
-function consumeMath(
-  content: string,
-  mathBlocks: MathBlock[],
-  start: number,
-  open: string,
-  close: string,
-  displayMode: boolean,
-): { replacement: string; end: number } | null {
-  const contentStart = start + open.length
-  const end = findUnescapedDelimiter(content, close, contentStart)
-  if (end === -1) return null
-
-  const tex = content.slice(contentStart, end)
-  if (!tex.trim()) return null
-  if (!displayMode && /[\n\r]/.test(tex)) return null
-  if (open === '$' && (/\s/.test(content[contentStart] ?? '') || /\s/.test(content[end - 1] ?? ''))) {
-    return null
-  }
-
-  const id = `math-${mathBlocks.length}`
-  mathBlocks.push({ id, tex, displayMode })
-  const tag = displayMode ? 'div' : 'span'
-  const spacing = displayMode ? '\n\n' : ''
-  return {
-    replacement: `${spacing}<${tag} data-math-id="${id}"></${tag}>${spacing}`,
-    end: end + close.length,
-  }
+// A display can span several Markdown lines (including a standalone "=").
+// Check only that candidate with marked's unextended block lexer so an open
+// delimiter cannot swallow code inside a list, quote or indented continuation.
+function containsCodeBlock(raw: string): boolean {
+  const tokens = new Lexer({ gfm: true }).blockTokens(raw)
+  let found = false
+  markdown.walkTokens(tokens, (token) => {
+    if (token.type === 'code') found = true
+  })
+  return found
 }
 
-function extractMathFromSegment(segment: string, mathBlocks: MathBlock[]): string {
-  let output = ''
-  let index = 0
+function mathToken(src: string, block: boolean): MathToken | undefined {
+  const match = block ? /^ {0,3}(\$\$|\\\[)/.exec(src) : /^(\$\$?|\\[[(])/.exec(src)
+  if (!match) return
 
-  while (index < segment.length) {
-    if (segment[index] === '`') {
-      const match = /^`+/.exec(segment.slice(index))
-      const ticks = match?.[0] ?? '`'
-      const end = segment.indexOf(ticks, index + ticks.length)
-      if (end !== -1) {
-        output += segment.slice(index, end + ticks.length)
-        index = end + ticks.length
-        continue
-      }
-    }
+  const open = match[1]!
+  const close = open === '\\[' ? '\\]' : open === '\\(' ? '\\)' : open
+  const displayMode = open === '$$' || open === '\\['
+  const start = match[0].length
+  const end = findUnescapedDelimiter(src, close, start)
+  if (end === -1) return
 
-    const displayDollar = segment.startsWith('$$', index)
-      ? consumeMath(segment, mathBlocks, index, '$$', '$$', true)
-      : null
-    if (displayDollar) {
-      output += displayDollar.replacement
-      index = displayDollar.end
-      continue
-    }
+  const tex = src.slice(start, end)
+  if (!tex.trim() || tex.includes('`')) return
+  if (!displayMode && tex.includes('\n')) return
+  if (open === '$' && tex !== tex.trim()) return
 
-    const displayBracket = segment.startsWith('\\[', index)
-      ? consumeMath(segment, mathBlocks, index, '\\[', '\\]', true)
-      : null
-    if (displayBracket) {
-      output += displayBracket.replacement
-      index = displayBracket.end
-      continue
-    }
+  const raw = src.slice(0, end + close.length)
+  if (block && !/^[ \t]*(?:\n|$)/.test(src.slice(raw.length))) return
+  if (block && tex.includes('\n') && containsCodeBlock(raw)) return
 
-    const inlineParen = segment.startsWith('\\(', index)
-      ? consumeMath(segment, mathBlocks, index, '\\(', '\\)', false)
-      : null
-    if (inlineParen) {
-      output += inlineParen.replacement
-      index = inlineParen.end
-      continue
-    }
-
-    const inlineDollar = segment[index] === '$' && segment[index + 1] !== '$'
-      ? consumeMath(segment, mathBlocks, index, '$', '$', false)
-      : null
-    if (inlineDollar) {
-      output += inlineDollar.replacement
-      index = inlineDollar.end
-      continue
-    }
-
-    output += segment[index]
-    index += 1
-  }
-
-  return output
+  // The text renderer (e.g. an image description) keeps the literal expression.
+  // Only our HTML renderer turns this token into a sanitized math slot.
+  return { type: 'html', block, raw, text: raw, pre: false, tex, displayMode }
 }
 
-function extractMath(content: string): { markdown: string; mathBlocks: MathBlock[] } {
-  const mathBlocks: MathBlock[] = []
-  const lines = content.match(/[^\n]*\n|[^\n]+/g) ?? ['']
-  let output = ''
-  let pendingMarkdown = ''
-  let inFence: string | null = null
-
-  const flushPendingMarkdown = () => {
-    if (!pendingMarkdown) return
-    output += extractMathFromSegment(pendingMarkdown, mathBlocks)
-    pendingMarkdown = ''
-  }
-
-  for (const line of lines) {
-    const next = nextFence(inFence, line)
-    if (inFence || next) {
-      if (!inFence) flushPendingMarkdown()
-      inFence = next
-      output += line
-    } else {
-      pendingMarkdown += line
-    }
-  }
-
-  flushPendingMarkdown()
-
-  return { markdown: output, mathBlocks }
-}
+const markdown = new Marked({
+  breaks: true,
+  gfm: true,
+  extensions: [
+    {
+      name: 'displayMath',
+      level: 'block',
+      tokenizer(src) { return mathToken(src, true) },
+    },
+    {
+      name: 'inlineMath',
+      level: 'inline',
+      // marked already breaks inline text at backslashes, escapes and code spans.
+      start(src) { return src.indexOf('$') },
+      tokenizer(src) {
+        if (!this.lexer.state.inRawBlock) return mathToken(src, false)
+      },
+    },
+  ],
+}, cjkAwareAutolink)
 
 function renderMath(block: MathBlock): string {
   const cacheKey = `${block.displayMode ? 'block' : 'inline'}\0${block.tex}`
@@ -361,8 +310,7 @@ const REFERENCE_HINT_RE = /\.[A-Za-z0-9]{1,10}(?![A-Za-z0-9])|\/[\w.-]+#\d/
 type ReferenceLinking = { bare: boolean; inlineCode: boolean }
 
 function enhanceMarkdownHtml(
-  html: string,
-  mathBlocks: MathBlock[],
+  { html, codeBlocks, mathBlocks }: MarkdownParseResult,
   references: ReferenceLinking,
   resolveImageSrc?: (src: string) => string | null,
   resolveAudioSrc?: (src: string) => string | null,
@@ -370,19 +318,16 @@ function enhanceMarkdownHtml(
   const cleanHtml = DOMPurify.sanitize(normalizeAudioPaths(html), MARKDOWN_SANITIZE_CONFIG)
 
   const wantsFilePathLinks = references.bare && REFERENCE_HINT_RE.test(cleanHtml)
-  // renderCodespan runs on marked's shared renderer and cannot know whether this
-  // surface can handle a click, so when it cannot, its anchors get stripped here.
+  // renderCodespan runs before we know whether this surface can handle a
+  // click, so when it cannot, its anchors get stripped here.
   const wantsFileLinkStripping = !references.inlineCode && cleanHtml.includes(FILE_LINK_CLASS)
-  const needsDomEnhancement = mathBlocks.length > 0
+  const needsDomEnhancement = codeBlocks.length > 0 || mathBlocks.length > 0
+    || /data-(?:codeblock|math)-id/i.test(cleanHtml)
     || wantsFilePathLinks
     || wantsFileLinkStripping
     || /<(?:a|table|img|source|audio|video|track)\b/i.test(cleanHtml)
-  if (!needsDomEnhancement) {
-    return { type: 'html', content: cleanHtml, guessedFilePaths: [] }
-  }
-
-  if (typeof document === 'undefined') {
-    return { type: 'html', content: cleanHtml, guessedFilePaths: [] }
+  if (!needsDomEnhancement || typeof document === 'undefined') {
+    return { content: cleanHtml, guessedFilePaths: [] }
   }
 
   // A detached div is not inert: assigning innerHTML can start image requests
@@ -392,7 +337,6 @@ function enhanceMarkdownHtml(
   const template = document.createElement('template')
   template.innerHTML = cleanHtml
   const container = template.content
-  const mathById = new Map(mathBlocks.map((block) => [block.id, block]))
 
   prepareMarkdownAudio(container, resolveAudioSrc)
   container.querySelectorAll<HTMLImageElement | HTMLSourceElement>('img, source').forEach((image) => {
@@ -420,14 +364,27 @@ function enhanceMarkdownHtml(
     image.removeAttribute('srcset')
   })
 
+  // Only validated slots receive stable indexes. The HTML stays identical when
+  // just the code changes, so streaming updates can reuse the mounted viewer.
+  const codeById = new Map(codeBlocks.map((block, index) => [block.id, index]))
+  container.querySelectorAll<HTMLElement>('[data-codeblock-id]').forEach((placeholder) => {
+    const id = placeholder.dataset.codeblockId!
+    const index = codeById.get(id)
+    if (index === undefined) placeholder.removeAttribute('data-codeblock-id')
+    else {
+      placeholder.dataset.codeblockId = String(index)
+      codeById.delete(id)
+    }
+  })
+
+  const mathById = new Map(mathBlocks.map((block) => [block.id, block]))
   container.querySelectorAll<HTMLElement>('[data-math-id]').forEach((placeholder) => {
     const block = mathById.get(placeholder.dataset.mathId ?? '')
+    placeholder.removeAttribute('data-math-id')
     if (!block) return
 
-    const rendered = document.createElement(block.displayMode ? 'div' : 'span')
-    rendered.className = block.displayMode ? 'md-math-display' : 'md-math-inline'
-    rendered.innerHTML = renderMath(block)
-    placeholder.replaceWith(rendered)
+    placeholder.className = block.displayMode ? 'md-math-display' : 'md-math-inline'
+    placeholder.innerHTML = renderMath(block)
   })
 
   container.querySelectorAll('table').forEach((table) => {
@@ -448,7 +405,7 @@ function enhanceMarkdownHtml(
   if (wantsFilePathLinks) linkifyFilePaths(container as unknown as HTMLElement)
   else if (wantsFileLinkStripping) unwrapFileLinks(container as unknown as HTMLElement)
 
-  return { type: 'html', content: template.innerHTML, guessedFilePaths: guessedFileLinkPaths(container) }
+  return { content: template.innerHTML, guessedFilePaths: guessedFileLinkPaths(container) }
 }
 
 /** Unwrap the guessed file links `keep` turns down, on markup already sanitized. */
@@ -460,13 +417,10 @@ function filterGuessedFileLinks(part: HtmlPart, keep: (path: string) => boolean)
   return { ...part, content: template.innerHTML }
 }
 
-function parseMarkdown(content: string): { html: string; codeBlocks: CodeBlock[]; mathBlocks: MathBlock[] } {
-  pendingCodeBlocks = []
-  const { markdown, mathBlocks } = extractMath(content)
-  const html = marked.parse(markdown) as string
-  const codeBlocks = [...pendingCodeBlocks]
-  pendingCodeBlocks = []
-  return { html, codeBlocks, mathBlocks }
+function parseMarkdown(content: string, fileActions: boolean) {
+  const renderer = new MarkdownBlockRenderer(fileActions)
+  const html = markdown.parse(content, { renderer, async: false })
+  return { html, codeBlocks: renderer.codeBlocks, mathBlocks: renderer.mathBlocks }
 }
 
 type MarkdownParseResult = ReturnType<typeof parseMarkdown>
@@ -518,9 +472,9 @@ function evictStreamingMarkdownEntries(): void {
   }
 }
 
-function getCachedMarkdownParse(content: string, streaming: boolean): MarkdownParseResult {
+function getCachedMarkdownParse(content: string, streaming: boolean, fileActions = false): MarkdownParseResult {
   const cache = streaming ? streamingMarkdownCache : finalizedMarkdownCache
-  const key = buildMarkdownCacheKey(content)
+  const key = (fileActions ? 'actions:' : '') + buildMarkdownCacheKey(content)
   const cached = cache.get(key)
   if (cached) {
     cache.delete(key)
@@ -528,7 +482,7 @@ function getCachedMarkdownParse(content: string, streaming: boolean): MarkdownPa
     return cached.parsed
   }
 
-  const parsed = parseMarkdown(content)
+  const parsed = parseMarkdown(content, fileActions)
   const entry: CacheEntry = { parsed, chars: content.length }
   cache.set(key, entry)
 
@@ -550,8 +504,8 @@ export function extractResolvedMarkdownImageSources(
   // Most transcript rows have no pictures. Avoid parsing and sanitizing their
   // entire text when opening a conversation gallery over a long history.
   if ((!content.includes('![') && !/<(?:img|image)\b/i.test(content)) || typeof document === 'undefined') return []
-  const { html, mathBlocks } = getCachedMarkdownParse(content, false)
-  const part = enhanceMarkdownHtml(html, mathBlocks, { bare: false, inlineCode: false }, resolveImageSrc)
+  const parsed = getCachedMarkdownParse(content, false)
+  const part = enhanceMarkdownHtml(parsed, { bare: false, inlineCode: false }, resolveImageSrc)
   const template = document.createElement('template')
   template.innerHTML = part.content
   return Array.from(template.content.querySelectorAll('img')).flatMap((image) => {
@@ -685,17 +639,17 @@ export const MarkdownRenderer = memo(function MarkdownRenderer(props: Props) {
   </>
 })
 
-const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'default', className, cache = true, streaming = false, onLinkClick, resolveImageSrc, resolveAudioSrc, onImageClick, fileLinkVerifier }: Props) {
-  const { html, codeBlocks, mathBlocks } = useMemo(
-    () => cache ? getCachedMarkdownParse(content, streaming) : parseMarkdown(content),
-    [cache, content, streaming],
+const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'default', className, cache = true, streaming = false, onLinkClick, fileActions = false, resolveImageSrc, resolveAudioSrc, onImageClick, fileLinkVerifier }: Props) {
+  const parsed = useMemo(
+    () => cache ? getCachedMarkdownParse(content, streaming, fileActions) : parseMarkdown(content, fileActions),
+    [cache, content, streaming, fileActions],
   )
   const proseClasses = useMemo(
     () => getProseClasses(variant, className, Boolean(onImageClick)),
     [variant, className, onImageClick],
   )
 
-  const parts = useMemo(() => {
+  const part = useMemo(() => {
     // A reference may only become a link where a click can actually be handled.
     // Most of this component's callers (release notes, agent prompts, thinking
     // blocks, plan previews, the markdown file preview) pass no handler at all,
@@ -714,48 +668,23 @@ const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'defa
       inlineCode: canOpenReferences,
     }
 
-    if (codeBlocks.length === 0) {
-      return [enhanceMarkdownHtml(html, mathBlocks, references, resolveImageSrc, resolveAudioSrc)]
-    }
-
-    const result: MarkdownPart[] = []
-    let remaining = html
-
-    for (const block of codeBlocks) {
-      const marker = `<div data-codeblock-id="${block.id}"></div>`
-      const idx = remaining.indexOf(marker)
-      if (idx === -1) continue
-
-      const before = remaining.slice(0, idx)
-      if (before) {
-        result.push(enhanceMarkdownHtml(before, mathBlocks, references, resolveImageSrc, resolveAudioSrc))
-      }
-      result.push({ type: 'code', block })
-      remaining = remaining.slice(idx + marker.length)
-    }
-
-    if (remaining) {
-      result.push(enhanceMarkdownHtml(remaining, mathBlocks, references, resolveImageSrc, resolveAudioSrc))
-    }
-
-    return result
-  }, [html, codeBlocks, mathBlocks, streaming, onLinkClick, resolveImageSrc, resolveAudioSrc])
+    // Keep the entire list/quote tree intact through sanitization. The viewers
+    // mount inside that tree, including when several blocks share one item.
+    return enhanceMarkdownHtml(parsed, references, resolveImageSrc, resolveAudioSrc)
+  }, [parsed, streaming, onLinkClick, resolveImageSrc, resolveAudioSrc])
 
   // A guessed link is a promise the file is there. Ask once the markup is final;
   // the guesses look like plain code until then, and stay so if the file is not.
-  const guessedFilePaths = useMemo(
-    () => parts.flatMap((part) => part.type === 'html' ? part.guessedFilePaths : []),
-    [parts],
-  )
-  const missingFilePaths = useFileLinkVerification(fileLinkVerifier, guessedFilePaths)
-  const visibleParts = useMemo(() => {
-    if (!fileLinkVerifier || guessedFilePaths.length === 0) return parts
-    const keep = (path: string) => missingFilePaths !== null && !missingFilePaths.has(path)
-    return parts.map((part) => part.type === 'html' ? filterGuessedFileLinks(part, keep) : part)
-  }, [fileLinkVerifier, guessedFilePaths.length, missingFilePaths, parts])
+  const missingFilePaths = useFileLinkVerification(fileLinkVerifier, part.guessedFilePaths)
+  const visible = useMemo(() => {
+    if (!fileLinkVerifier || part.guessedFilePaths.length === 0) return part
+    return filterGuessedFileLinks(part, (path) => missingFilePaths !== null && !missingFilePaths.has(path))
+  }, [fileLinkVerifier, missingFilePaths, part])
 
   const handleClick = useCallback(async (event: ReactMouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null
+    // The viewer owns its actions, even inside authored HTML with a copy attribute.
+    if (target?.closest('[data-codeblock-id]')) return
     const button = target?.closest<HTMLButtonElement>('[data-copy-code]')
     if (!button) {
       const link = target?.closest<HTMLAnchorElement>('a[href], a[data-file-path]')
@@ -764,7 +693,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'defa
         if (onImageClick) reportImageClick(target, event.currentTarget, onImageClick)
         return
       }
-      if (!onLinkClick) return
+      if (!onLinkClick || link.hasAttribute('data-file-actions')) return
 
       const handled = onLinkClick(fileRefFromElement(link) ?? link.getAttribute('href') ?? '', event)
       if (handled) {
@@ -787,36 +716,18 @@ const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'defa
     }, 1500)
   }, [onImageClick, onLinkClick])
 
-  if (codeBlocks.length === 0) {
+  const codeBlocks = parsed.codeBlocks.map((block, index) => {
+    if (shouldRenderAsMermaid(block)) {
+      return streaming
+        ? <MermaidStreamingPlaceholder key={index} />
+        : <MermaidRenderer key={index} code={block.code} />
+    }
     return (
-      <MarkdownHtml
-        className={proseClasses}
-        html={visibleParts[0]?.type === 'html' ? visibleParts[0].content : ''}
-        onClick={handleClick}
-      />
+      <div key={index} className="my-4">
+        <CodeViewer code={block.code} language={block.language} />
+      </div>
     )
-  }
+  })
 
-  return (
-    <div className={proseClasses} onClick={handleClick}>
-      {visibleParts.map((part, i) =>
-        part.type === 'html' ? (
-          <MarkdownHtml key={i} html={part.content} />
-        ) : shouldRenderAsMermaid(part.block) ? (
-          streaming ? (
-            <MermaidStreamingPlaceholder key={part.block.id} />
-          ) : (
-            <MermaidRenderer key={part.block.id} code={part.block.code} />
-          )
-        ) : (
-          <div key={part.block.id} className="my-4">
-            <CodeViewer
-              code={part.block.code}
-              language={part.block.language}
-            />
-          </div>
-        )
-      )}
-    </div>
-  )
+  return <MarkdownHtml className={proseClasses} html={visible.content} codeBlocks={codeBlocks} onClick={handleClick} />
 })

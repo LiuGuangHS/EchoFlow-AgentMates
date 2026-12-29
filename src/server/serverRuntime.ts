@@ -16,6 +16,7 @@ import { handleApiRequest } from './router.js'
 import { releaseRuntimeAssistant } from './services/runtimePromptAssist.js'
 import { antigravityInstallation, listenAntigravityRuntime } from './services/antigravityLifecycle.js'
 import { createRemoteHostApi } from './api/remoteHost.js'
+import { recoverInterruptedSkillPublishes } from './services/remoteHostSkillSync.js'
 import type { StandaloneIm } from './services/standaloneIm.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
 import { ThemeService } from './services/themeService.js'
@@ -172,14 +173,15 @@ export async function startBackgroundIndexesInPriorityOrder(
 const publicAccessServers = new Set<PublicAccessServer>()
 const h5ShutdownHandlers = new Set<() => void>()
 const standaloneChannels = new Set<StandaloneIm>()
-const runtimeHosts = new Map<RuntimeHost, { browsers: BrowserSessions; tools: AntigravityLocalTools }>()
+type RuntimeResources = { browsers: BrowserSessions; tools: AntigravityLocalTools; skillRecovery?: Promise<void> }
+const runtimeHosts = new Map<RuntimeHost, RuntimeResources>()
 const runtimeControls = new WeakMap<RuntimeHost, () => void>()
 
 async function closeRuntimeHost(host: RuntimeHost) {
   runtimeControls.get(host)?.()
   runtimeControls.delete(host)
   const resources = runtimeHosts.get(host)
-  await Promise.all([host.close(), resources?.browsers.close(), resources?.tools.close()])
+  await Promise.all([host.close(), resources?.browsers.close(), resources?.tools.close(), resources?.skillRecovery])
   runtimeHosts.delete(host)
 }
 
@@ -363,14 +365,25 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   // carried by the desktop's WebRTC endpoint (see p2p/broker.ts).
   let p2pBroker: P2PBroker | undefined
   if (standaloneIm) standaloneChannels.add(standaloneIm)
-  const remoteHostApi = createRemoteHostApi({ standaloneIm })
+  const resources: RuntimeResources = { browsers: browserSessions, tools: localTools }
+  function startSkillRecovery() {
+    if (mobile || browserSessions.signal.aborted) return
+    resources.skillRecovery = recoverInterruptedSkillPublishes(browserSessions.signal).catch(() => {
+      if (!browserSessions.signal.aborted) console.warn('[RemoteHost] Skill recovery could not finish')
+    })
+  }
+  const remoteHostApi = createRemoteHostApi({ standaloneIm, skillRecovery: () => resources.skillRecovery })
+  const handleHostApi: typeof handleApiRequest = async (request, url, context) => {
+    if (url.pathname.startsWith('/api/skills')) await resources.skillRecovery
+    return handleApiRequest(request, url, context)
+  }
   const publicAccess = new PublicAccessServer({
     browserSessions,
     resolveProxy: resolveRemoteAccessProxy,
     verifyGateway: verifyRemoteAccessGateway,
     handleApiRequest: (request, url, context) => migrationMaintenance.isActive
       ? Promise.resolve(migrationUnavailableResponse())
-      : migrationMaintenance.track(handleApiRequest(request, url, {
+      : migrationMaintenance.track(handleHostApi(request, url, {
           ...context, retireSession, remoteHostApi,
           ...(context?.deviceSignal && { promptAssist: { host: runtimeHost, signal: context.deviceSignal } }),
         })),
@@ -475,6 +488,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
                 diagnosticsService.installConsoleCapture()
                 diagnosticsService.installProcessCapture()
               }
+              startSkillRecovery()
               beginBackgroundIndexStartup()
               teamWatcher.start()
               cronScheduler.start()
@@ -842,7 +856,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
                 isCurrent: () => h5Revocations.isCurrent(h5AuthorizationIdentity),
               }
             }
-            const response = await settleResponseOnRequestAbort(req, handleApiRequest(req, url, context))
+            const response = await settleResponseOnRequestAbort(req, handleHostApi(req, url, context))
             return withCors(response, cors)
           } catch (error) {
             void diagnosticsService.recordEvent({
@@ -988,7 +1002,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     serverPort = server.port
     ProviderService.setServerPort(serverPort)
     if (!mobile) apiPerformanceMonitor.start()
-    runtimeHosts.set(runtimeHost, { browsers: browserSessions, tools: localTools })
+    runtimeHosts.set(runtimeHost, resources)
   } catch (error) {
     void localTools.close()
     void browserSessions.close()
@@ -1004,7 +1018,10 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   // Bun.serve is already accepting requests. Both projections remain
   // background work; session-list metadata gets priority on a cold start so
   // full-text backfill cannot make the sidebar slower on low-memory machines.
-  if (!mobile && !migrationMaintenance.isActive) beginBackgroundIndexStartup()
+  if (!mobile && !migrationMaintenance.isActive) {
+    startSkillRecovery()
+    beginBackgroundIndexStartup()
+  }
 
   // Start watching ~/.claude/teams/ for real-time WebSocket push
   if (!migrationMaintenance.isActive) teamWatcher.start()

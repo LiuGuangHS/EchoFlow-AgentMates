@@ -140,9 +140,13 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
         <div hidden={!draftVisible} aria-hidden={!draftVisible} {...(draftVisible ? {} : { inert: '' })}
           data-testid="new-session-draft-panel"
           className={draftVisible ? 'absolute inset-0 z-10 flex min-h-0 flex-col overflow-hidden' : 'hidden'}>
-          {/* Keyed by revision only: moving an empty draft to another project
-              changes `initialWorkDir` and the composer follows it in place. */}
-          <EmptySession key={draft.revision} draftRevision={draft.revision} initialWorkDir={draft.workDir} visible={draftVisible} />
+          <EmptySession
+            key={draft.revision}
+            draftRevision={draft.revision}
+            draftOrigin={draft.origin}
+            initialWorkDir={draft.workDir}
+            visible={draftVisible}
+          />
         </div>
       )}
       {page && (

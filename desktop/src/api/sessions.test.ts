@@ -175,6 +175,28 @@ describe('sessionsApi', () => {
     }
   })
 
+  it.each(['create', 'branch', 'preview', 'rewind'])('drops a late %s result after switching hosts and back', async operation => {
+    let complete!: (response: Response) => void
+    const delayed = new Promise<Response>(resolve => { complete = resolve })
+    const request = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(delayed)
+    const run = () => {
+      if (operation === 'create') return sessionsApi.create('/work')
+      if (operation === 'branch') return sessionsApi.branch('same-session', { targetMessageId: 'question' })
+      return sessionsApi.rewind('same-session', { targetUserMessageId: 'question', dryRun: operation === 'preview' })
+    }
+    setBaseUrl('http://127.0.0.1:49237')
+    const pending = run()
+    const signal = request.mock.calls[0]![1]?.signal
+    setBaseUrl('http://127.0.0.1:49238')
+    setBaseUrl('http://127.0.0.1:49237')
+    complete(Response.json({ sessionId: 'old-host', previewToken: 'stale' }))
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(signal?.aborted).toBe(true)
+    expect(request).toHaveBeenCalledOnce()
+    request.mockResolvedValueOnce(Response.json({ sessionId: 'new-host' }))
+    await expect(run()).resolves.toMatchObject({ sessionId: 'new-host' })
+  })
+
   it('posts branch requests to the session branch endpoint', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch')
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({

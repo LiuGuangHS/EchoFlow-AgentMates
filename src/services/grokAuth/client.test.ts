@@ -1,4 +1,5 @@
 import { describe, expect, mock, test } from 'bun:test'
+import type { GrokFetch } from './types.js'
 import {
   buildGrokAuthorizeUrl,
   exchangeGrokCodeForTokens,
@@ -36,7 +37,7 @@ describe('Grok OAuth client', () => {
 
   test('exchanges and refreshes tokens without a client secret', async () => {
     const requests: Array<{ url: string; body: URLSearchParams }> = []
-    const fetchOverride: typeof fetch = async (input, init) => {
+    const fetchOverride: GrokFetch = async (input, init) => {
       requests.push({
         url: String(input),
         body: new URLSearchParams(String(init?.body)),

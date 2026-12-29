@@ -1,22 +1,53 @@
 import { describe, expect, it } from 'bun:test'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
 import { ALL_MODEL_CONFIGS } from './model/configs.js'
 import { firstPartyNameToCanonical } from './model/model.js'
-import { MODEL_COSTS } from './modelCost.js'
-import { resolveModelCosts } from './usageAccounting.js'
+import { MODEL_COSTS, calculateUSDCost, getModelPricingString } from './modelCost.js'
+import { estimateCostUSD, resolveModelCosts } from './usageAccounting.js'
 
-// Two independent tables price Claude models: `MODEL_COSTS` (canonical-name lookup, used for the
-// CLI's /cost) and the indexer's prefix table in usageAccounting (activity stats). A model added to
-// only one, or a shorter prefix such as `claude-sonnet-5` shadowing `claude-sonnet-5-5`, misprices
-// it without any error, so the two must agree for every model the app registers.
+// All provider forms registered by the app must select the same rate in the
+// live request, after resume, and when rebuilding activity from a transcript.
 const claudeModels = Object.entries(ALL_MODEL_CONFIGS).filter(([, config]) =>
   config.firstParty.startsWith('claude-'),
 )
 
 describe('Claude model pricing tables', () => {
-  it.each(claudeModels)('%s is priced by both tables, identically', (_key, config) => {
+  it.each(claudeModels)('%s is priced identically in every registered form', (_key, config) => {
     const canonical = firstPartyNameToCanonical(config.firstParty)
     expect(MODEL_COSTS[canonical]).toBeDefined()
-    expect(resolveModelCosts(config.firstParty)).toEqual(MODEL_COSTS[canonical]!)
+    for (const model of Object.values(config)) {
+      expect(resolveModelCosts(model)).toEqual(MODEL_COSTS[canonical]!)
+      expect(getModelPricingString(model)).toEqual(getModelPricingString(config.firstParty))
+    }
+  })
+
+  it.each([
+    ['claude-opus-5-5', 48, 24],
+    ['anthropic/claude-opus-5.5', 48, 24],
+    ['claude-opus-5', 60, 30],
+    ['eu.anthropic.claude-opus-4-8-v1:0', 60, 30],
+    ['claude-opus-4-7', 180, 30],
+    ['claude-opus-4-6', 30, 30],
+    ['claude-fable-5-2@20261211', 96, 48],
+    ['claude-sonnet-5-5', 12, 12],
+  ] as const)('%s uses the speed recorded by the request', (model, fast, standard) => {
+    for (const speed of ['fast', 'standard'] as const) {
+      const expected = speed === 'fast' ? fast : standard
+      const usage = normalizeUsage({ input_tokens: 1_000_000, output_tokens: 1_000_000, speed })
+      expect(calculateUSDCost(model, usage)).toBe(expected)
+      expect(estimateCostUSD(model, {
+        inputTokens: usage.input_tokens, outputTokens: usage.output_tokens,
+        cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+      }, speed)).toBe(expected)
+    }
+  })
+
+  it.each([
+    'vendor-claude-opus-5-proxy', 'claude-fable-5-3', 'claude-sonnet-5-9',
+    'claude-opus-4-8-new-model', 'claude-opus-5.8', 'constructor',
+  ])('does not borrow an estimate for %s from a shorter or embedded model name', model => {
+    expect(resolveModelCosts(model, 'fast')).toBeNull()
+    expect(getModelPricingString(model)).toBeUndefined()
   })
 
   // https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-09-29), $ per MTok.

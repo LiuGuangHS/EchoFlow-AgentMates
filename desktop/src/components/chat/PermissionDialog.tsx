@@ -8,7 +8,7 @@ import {
   Search,
   Shield,
 } from 'lucide-react'
-import { getPendingPermission, useChatStore, type PendingPermission } from '../../stores/chatStore'
+import { getPendingPermission, permissionSource, useChatStore, type PendingPermission } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -22,6 +22,7 @@ import { resolveDefaultRuntimeSelection } from '../../lib/runtimeSelection'
 import type { RuntimeSelection } from '../../types/runtime'
 import type { PermissionUpdate } from '../../types/chat'
 import { DiffViewer } from './DiffViewer'
+import { toolDiffInput } from './toolCallPresentation'
 import { PERMISSION_TOOL_ICONS, extractToolDetails, getPermissionTitle } from './permissionPresentation'
 import { PendingDecisionMarker } from './PendingDecisionMarker'
 import {
@@ -40,6 +41,7 @@ type Props = {
   input: unknown
   description?: string
   displayName?: string
+  agentId?: string
   /**
    * While the request waits, draw one marker line instead of the card. The
    * phone answers it from the approval bar in the composer's place.
@@ -61,15 +63,8 @@ const INSET_BLOCK =
 
 function renderPermissionPreview(toolName: string, input: unknown) {
   const obj = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
-  const filePath = typeof obj.file_path === 'string' ? obj.file_path : 'file'
-
-  if (toolName === 'Edit' && typeof obj.old_string === 'string' && typeof obj.new_string === 'string') {
-    return <DiffViewer filePath={filePath} oldString={obj.old_string} newString={obj.new_string} />
-  }
-
-  if (toolName === 'Write' && typeof obj.content === 'string') {
-    return <DiffViewer filePath={filePath} oldString="" newString={obj.content} />
-  }
+  const diff = toolDiffInput(toolName, obj)
+  if (diff) return <DiffViewer {...diff} />
 
   if (toolName === 'Bash' && typeof obj.command === 'string') {
     return (
@@ -84,7 +79,7 @@ function renderPermissionPreview(toolName: string, input: unknown) {
   return null
 }
 
-export function PermissionDialog({ sessionId, requestId, toolName, input, description, displayName, markerWhenPending = false }: Props) {
+export function PermissionDialog({ sessionId, requestId, toolName, input, description, displayName, agentId, markerWhenPending = false }: Props) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const targetSessionId = sessionId ?? activeTabId
@@ -94,10 +89,16 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
   const t = useTranslation()
   const isPending = Boolean(pendingPermission)
   const [showRaw, setShowRaw] = useState(false)
+  const source = pendingPermission ?? { displayName, agentId, requestId }
+  const canDecide = () => !!targetSessionId && !!pendingPermission && !pendingPermission.submitting &&
+    getPendingPermission(useChatStore.getState().sessions[targetSessionId], requestId) === pendingPermission
 
   if (isExitPlanModeTool(toolName)) {
     return (
       <ExitPlanModePermissionDialog
+        key={JSON.stringify([targetSessionId, requestId])}
+        actor={permissionSource(source)}
+        canDecide={canDecide}
         sessionId={targetSessionId}
         requestId={requestId}
         input={input}
@@ -112,7 +113,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
   const details = extractToolDetails(toolName, input, t)
   const rawInput = typeof input === 'string' ? input : JSON.stringify(input, null, 2)
   const preview = renderPermissionPreview(toolName, input)
-  const title = getPermissionTitle(toolName, input, t, displayName)
+  const title = getPermissionTitle(toolName, input, t, source.displayName, source.agentId)
   const allowRawToggle = !preview
   const permissionContext = (details.primary || description || toolName).slice(0, 160)
 
@@ -152,6 +153,9 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
           <div className="break-words text-sm font-semibold leading-[1.4] text-[var(--color-text-primary)]">
             {title}
           </div>
+          {source.displayName && !source.agentId && (
+            <p className="break-all font-mono text-xs text-[var(--color-text-secondary)]">{requestId}</p>
+          )}
           {description && (
             <p className="mt-0.5 truncate text-xs text-[var(--color-text-tertiary)]">{description}</p>
           )}
@@ -222,7 +226,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
           size="base"
           aria-label={`${t('permission.allow')}: ${permissionContext}`}
           disabled={pendingPermission?.submitting}
-          onClick={() => targetSessionId && respondToPermission(targetSessionId, requestId, true)}
+          onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true)}
         >
           {t('permission.allow')}
         </Button>
@@ -232,7 +236,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
             size="base"
             aria-label={`${pendingPermission?.allowAlwaysLabel ?? t('permission.allowForSession')}: ${permissionContext}`}
             disabled={pendingPermission?.submitting}
-            onClick={() => targetSessionId && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
+            onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
           >
             {pendingPermission?.allowAlwaysLabel ?? t('permission.allowForSession')}
           </Button>
@@ -243,7 +247,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
           size="base"
           aria-label={`${t('permission.deny')}: ${permissionContext}`}
           disabled={pendingPermission?.submitting}
-          onClick={() => targetSessionId && respondToPermission(targetSessionId, requestId, false)}
+          onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, false)}
         >
           {t('permission.deny')}
         </Button>
@@ -253,6 +257,8 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
 }
 
 function ExitPlanModePermissionDialog({
+  actor,
+  canDecide,
   sessionId,
   requestId,
   input,
@@ -265,12 +271,15 @@ function ExitPlanModePermissionDialog({
   input: unknown
   description?: string
   pendingPermission?: PendingPermission
+  actor?: string
+  canDecide: () => boolean
   markerWhenPending: boolean
 }) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
   const t = useTranslation()
   const isPending = Boolean(pendingPermission)
   const submitting = pendingPermission?.submitting
+  const title = [t('permission.planReadyTitle'), actor].filter(Boolean).join(' · ')
   const [feedback, setFeedback] = useState('')
   // null = execute on the planning model (unchanged); non-null = the staged
   // execution-model switch sent with the approval as runtimeOverride.
@@ -305,6 +314,7 @@ function ExitPlanModePermissionDialog({
 
   const approve = (options?: { permissionUpdates?: PermissionUpdate[] }) => {
     if (!sessionId) return
+    if (!canDecide()) return
     respondToPermission(sessionId, requestId, true, {
       ...options,
       ...(executionRuntime
@@ -327,14 +337,14 @@ function ExitPlanModePermissionDialog({
   }
 
   if (isPending && markerWhenPending) {
-    return <PendingDecisionMarker title={t('permission.planReadyTitle')} />
+    return <PendingDecisionMarker title={title} />
   }
 
   if (!isPending) {
     return (
       <div className={RESOLVED_ROW}>
         <ListChecks aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
-        <span className="min-w-0 flex-1 truncate">{t('permission.planReadyTitle')}</span>
+        <span className="min-w-0 flex-1 truncate">{title}</span>
         <Badge icon={<Check aria-hidden="true" size={12} strokeWidth={2} />}>
           {t('permission.responded')}
         </Badge>
@@ -344,10 +354,10 @@ function ExitPlanModePermissionDialog({
 
   return (
     <div className={PENDING_CARD}>
-      <div className="flex h-[42px] items-center gap-2 border-b border-[var(--color-border)] px-3.5">
+      <div className="flex min-h-[42px] items-center gap-2 border-b border-[var(--color-border)] px-3.5 py-1">
         <ListChecks aria-hidden="true" size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
-        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--color-text-primary)]">
-          {t('permission.planReadyTitle')}
+        <span className="min-w-0 flex-1 break-words text-[13px] font-semibold text-[var(--color-text-primary)]">
+          {title}
         </span>
         <Badge
           tone="warning"
@@ -437,7 +447,7 @@ function ExitPlanModePermissionDialog({
           variant="ghost"
           size="base"
           disabled={submitting}
-          onClick={() => sessionId && respondToPermission(sessionId, requestId, false, trimmedFeedback ? { denyMessage: trimmedFeedback } : undefined)}
+          onClick={() => sessionId && canDecide() && respondToPermission(sessionId, requestId, false, trimmedFeedback ? { denyMessage: trimmedFeedback } : undefined)}
         >
           {t('permission.planKeepPlanning')}
         </Button>

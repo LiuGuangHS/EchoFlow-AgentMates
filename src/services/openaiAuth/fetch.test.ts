@@ -1,17 +1,23 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import type { OpenAIFetch } from './types.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 import { configureEffortParams, executeNonStreamingRequest } from '../api/claude.js'
 import { asAgentId } from '../../types/ids.js'
-import { OPENAI_CODEX_API_ENDPOINT } from './client.js'
+import * as client from './client.js'
 import { buildOpenAICodexFetch } from './fetch.js'
 import { OpenAICodexTurnState } from './turnState.js'
 import { OPENAI_CODEX_REASONING_EFFORT_ENV_KEY } from './models.js'
-import { clearOpenAIOAuthTokenCache } from './storage.js'
+import { clearOpenAIOAuthTokenCache, getOpenAIOAuthTokensAsync, saveOpenAIOAuthTokens } from './storage.js'
 import { encodeOpenAIReasoningEnvelope } from '../../server/proxy/transform/openaiReasoning.js'
 import { buildComputerUseTools } from '../../vendor/computer-use-mcp/tools.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import * as secureStorage from '../../utils/secureStorage/index.js'
+import { keychainCacheState } from '../../utils/secureStorage/macOsKeychainHelpers.js'
+import { plainTextStorage } from '../../utils/secureStorage/plainTextStorage.js'
+
+const { OPENAI_CODEX_API_ENDPOINT } = client
 
 function readWireBody(init?: RequestInit): Record<string, any> {
   const body = init?.body
@@ -27,8 +33,10 @@ describe('buildOpenAICodexFetch', () => {
   let originalReasoningEffort: string | undefined
   let originalCompression: string | undefined
   let originalFastMode: string | undefined
+  let originalKeychainState: typeof keychainCacheState
 
   beforeEach(async () => {
+    originalKeychainState = { ...keychainCacheState }
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'openai-codex-fetch-'))
     originalTokenFile = process.env.OPENAI_CODEX_OAUTH_FILE
     originalConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -55,6 +63,7 @@ describe('buildOpenAICodexFetch', () => {
   })
 
   afterEach(async () => {
+    Object.assign(keychainCacheState, originalKeychainState)
     if (originalFastMode === undefined) deleteEnvWithLegacy(process.env, 'OPENAI_FAST_MODE')
     else process.env.ECHOFLOW_OPENAI_FAST_MODE = originalFastMode
     if (originalCompression === undefined) deleteEnvWithLegacy(process.env, 'OPENAI_REQUEST_COMPRESSION')
@@ -73,6 +82,169 @@ describe('buildOpenAICodexFetch', () => {
     }
     clearOpenAIOAuthTokenCache()
     await fs.rm(tmpDir, { recursive: true, force: true })
+  })
+
+  test.each(['preparation', 'refresh', 'compression'])('rejects a pending message when the account changes during %s', async phase => {
+    const replacement = { accessToken: 'other-account', refreshToken: 'other-refresh', expiresAt: 4_100_000_000_000 }
+    const switchAccount = () => expect(saveOpenAIOAuthTokens(replacement).success).toBe(true)
+    if (phase === 'refresh') {
+      expect(saveOpenAIOAuthTokens({ accessToken: 'expired', refreshToken: 'refresh-a', expiresAt: 1 }).success).toBe(true)
+    }
+    using refresh = spyOn(client, 'refreshOpenAITokens').mockImplementation(async () => {
+      switchAccount()
+      return { access_token: 'late-a' }
+    })
+    using compress = spyOn(Bun, 'zstdCompress').mockImplementation(async body => {
+      if (phase === 'compression') switchAccount()
+      return Bun.zstdCompressSync(body)
+    })
+    const recipients: (string | null)[] = []
+    const send = buildOpenAICodexFetch(async (_url, init) => {
+      recipients.push(new Headers(init?.headers).get('authorization'))
+      return new Response('unexpected delivery', { status: 403 })
+    }, 'test')
+    const pending = send('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'gpt-6-astra', messages: [{ role: 'user', content: 'for account A' }] }),
+    })
+    if (phase === 'preparation') switchAccount()
+    const response = await pending
+    expect(recipients).toEqual([])
+    expect(response.status).toBe(401)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    await expect(getOpenAIOAuthTokensAsync()).resolves.toEqual(replacement)
+  })
+
+  test.each(['request preparation', 'credential read'])('a message cannot adopt an external secure login during %s', async phase => {
+    delete process.env.OPENAI_CODEX_OAUTH_FILE
+    using storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue(plainTextStorage)
+    const original = { accessToken: 'access-a', refreshToken: 'refresh-a', expiresAt: 4_100_000_000_000, accountId: 'a' }
+    const replacement = { ...original, accountId: 'b' }
+    expect(plainTextStorage.update({ openaiCodexOauth: original }).success).toBe(true)
+    const recipients: (string | null)[] = []
+    const send = buildOpenAICodexFetch(async (_url, init) => {
+      recipients.push(new Headers(init?.headers).get('chatgpt-account-id'))
+      return Response.json({ id: 'fixture', status: 'completed', output: [] })
+    }, 'test')
+    const url = 'https://api.anthropic.com/v1/messages'
+    const bodyFor = (account: string) => JSON.stringify({
+      model: 'gpt-6-astra', messages: [{ role: 'user', content: `for account ${account}` }],
+    })
+    const readAsync = plainTextStorage.readAsync
+    using read = spyOn(plainTextStorage, 'readAsync').mockImplementationOnce(async () => {
+      if (phase === 'credential read') plainTextStorage.update({ openaiCodexOauth: replacement })
+      return readAsync()
+    })
+    const pending = send(url, { method: 'POST', body: bodyFor('a') })
+    if (phase === 'request preparation') {
+      expect(plainTextStorage.update({ openaiCodexOauth: replacement }).success).toBe(true)
+    }
+    const response = await pending
+    expect(recipients).toEqual([])
+    expect(response.status).toBe(401)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    expect((await send(url, { method: 'POST', body: bodyFor('b') })).status).toBe(200)
+    expect(recipients).toEqual(['b'])
+  })
+
+  test('a message still being read can reuse a rotation completed by a parallel request', async () => {
+    expect(saveOpenAIOAuthTokens({ accessToken: 'expired', refreshToken: 'refresh-a', expiresAt: 1 }).success).toBe(true)
+    using refresh = spyOn(client, 'refreshOpenAITokens').mockResolvedValue({ access_token: 'new-a' })
+    const recipients: (string | null)[] = []
+    const send = buildOpenAICodexFetch(async (_url, init) => {
+      recipients.push(new Headers(init?.headers).get('authorization'))
+      return Response.json({ id: 'fixture', status: 'completed', output: [] })
+    }, 'test')
+    const url = 'https://api.anthropic.com/v1/messages'
+    const body = JSON.stringify({ model: 'gpt-6-astra', messages: [{ role: 'user', content: 'for account A' }] })
+    const release = Promise.withResolvers<void>()
+    const delayed = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await release.promise
+        controller.enqueue(new TextEncoder().encode(body))
+        controller.close()
+      },
+    })
+    const pending = send(new Request(url, { method: 'POST', body: delayed }))
+    try {
+      expect((await send(url, { method: 'POST', body })).status).toBe(200)
+    } finally {
+      release.resolve()
+    }
+    expect((await pending).status).toBe(200)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(recipients).toEqual(['Bearer new-a', 'Bearer new-a'])
+  })
+
+  test('cancelling one request stops its wait while its peer finishes the shared refresh', async () => {
+    expect(saveOpenAIOAuthTokens({ accessToken: 'expired', refreshToken: 'refresh-a', expiresAt: 1 }).success).toBe(true)
+    const started = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
+    const refresh = client.refreshOpenAITokens
+    let refreshSignal: AbortSignal | null | undefined
+    using tokenFetch = spyOn(client, 'refreshOpenAITokens').mockImplementation((token, options) =>
+      refresh(token, {
+        ...options,
+        fetchOverride: async (url, init) => {
+          expect(String(url)).toBe('https://auth.openai.com/oauth/token')
+          refreshSignal = init?.signal
+          started.resolve()
+          return reply.promise
+        },
+      }),
+    )
+    const recipients: (string | null)[] = []
+    const send = buildOpenAICodexFetch(async (_url, init) => {
+      recipients.push(new Headers(init?.headers).get('authorization'))
+      return Response.json({ id: 'ok', status: 'completed', output: [] })
+    }, 'test')
+    const request = (signal?: AbortSignal) => send('https://api.anthropic.com/v1/messages', {
+      method: 'POST', signal,
+      body: JSON.stringify({ model: 'gpt-6-astra', messages: [{ role: 'user', content: 'one' }] }),
+    })
+    const controller = new AbortController()
+    const first = request(controller.signal).catch(error => error)
+    let second: Promise<Response> | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await started.promise
+      second = request()
+      controller.abort(new Error('cancel only the first request'))
+      const cancelled = await Promise.race([
+        first,
+        new Promise(resolve => { timer = setTimeout(() => resolve('still waiting'), 500) }),
+      ])
+      expect(cancelled).toBe(controller.signal.reason)
+      expect(refreshSignal?.aborted).toBe(false)
+      expect(recipients).toEqual([])
+      reply.resolve(Response.json({ access_token: 'rotated-a', expires_in: 3600 }))
+      expect((await second).status).toBe(200)
+      expect(recipients).toEqual(['Bearer rotated-a'])
+      expect(tokenFetch).toHaveBeenCalledTimes(1)
+    } finally {
+      clearTimeout(timer)
+      reply.resolve(Response.json({ access_token: 'rotated-a', expires_in: 3600 }))
+      await Promise.allSettled([first, second])
+    }
+  })
+
+  test('an ordinary upstream error carries retry and request metadata through the adapter', async () => {
+    const send = buildOpenAICodexFetch(async () => new Response('busy', {
+      status: 503,
+      headers: {
+        'x-should-retry': 'false', 'x-request-id': 'request-1',
+        'retry-after': '2', 'retry-after-ms': '1500', 'set-cookie': 'never-forward',
+      },
+    }), 'test')
+    const response = await send('https://api.anthropic.com/v1/messages', {
+      method: 'POST', body: JSON.stringify({ model: 'gpt-6-astra', messages: [] }),
+    })
+    expect(response.status).toBe(503)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    expect(response.headers.get('x-request-id')).toBe('request-1')
+    expect(response.headers.get('retry-after')).toBe('2')
+    expect(response.headers.get('retry-after-ms')).toBe('1500')
+    expect(response.headers.has('set-cookie')).toBe(false)
   })
 
   test.each([true, false])('keeps the returned service tier distinct from requested priority (stream=%s)', async stream => {
@@ -159,20 +331,38 @@ describe('buildOpenAICodexFetch', () => {
     expect(sent?.text.format.schema.required).toBeUndefined()
   })
 
+  test('reads UTF-8 JSON from an ArrayBuffer or a bounded byte view', async () => {
+    const body = JSON.stringify({ model: 'gpt-6-astra', messages: [{ role: 'user', content: '你好' }] })
+    const bytes = new TextEncoder().encode(body)
+    const padded = new TextEncoder().encode('!' + body + '!')
+    const upstream: string[] = []
+    const send = buildOpenAICodexFetch(async (_url, init) => {
+      upstream.push(JSON.stringify(readWireBody(init).input))
+      return Response.json({ id: 'fixture', status: 'completed', output: [] })
+    }, 'test')
+    for (const body of [bytes.buffer, padded.subarray(1, -1)]) {
+      const response = await send('https://api.anthropic.com/v1/messages', { method: 'POST', body })
+      expect(response.status).toBe(200)
+    }
+    expect(upstream).toHaveLength(2)
+    expect(upstream[0]).toContain('你好')
+    expect(upstream[1]).toBe(upstream[0])
+  })
+
   test('maps Anthropic messages to ChatGPT Codex responses endpoint with account header', async () => {
     const upstreamCalls: Array<{
       url: string
       headers: Record<string, string>
       body: Record<string, unknown>
-      proxy?: string
+      init?: RequestInit
     }> = []
-    const fetchOverride: typeof fetch = async (input, init) => {
+    const fetchOverride: OpenAIFetch = async (input, init) => {
       const headers = new Headers(init?.headers)
       upstreamCalls.push({
         url: String(input),
         headers: Object.fromEntries(headers.entries()),
         body: readWireBody(init) as Record<string, unknown>,
-        proxy: (init as RequestInit & { proxy?: string } | undefined)?.proxy,
+        init,
       })
       return Response.json({
         id: 'resp_123',
@@ -190,7 +380,7 @@ describe('buildOpenAICodexFetch', () => {
     }
 
     const openAIFetch = buildOpenAICodexFetch(fetchOverride, 'test')
-    const response = await openAIFetch('https://api.anthropic.com/v1/messages', {
+    const request = {
       method: 'POST',
       body: JSON.stringify({
         model: 'gpt-5.5',
@@ -198,7 +388,8 @@ describe('buildOpenAICodexFetch', () => {
         messages: [{ role: 'user', content: 'Say ok' }],
       }),
       proxy: 'http://127.0.0.1:17890',
-    } as RequestInit & { proxy: string })
+    } satisfies BunFetchRequestInit
+    const response = await openAIFetch('https://api.anthropic.com/v1/messages', request)
 
     expect(upstreamCalls).toHaveLength(1)
     expect(upstreamCalls[0].url).toBe(OPENAI_CODEX_API_ENDPOINT)
@@ -209,7 +400,7 @@ describe('buildOpenAICodexFetch', () => {
     expect(upstreamCalls[0].body.model).toBe('gpt-5.5')
     expect(upstreamCalls[0].body.reasoning).toEqual({ effort: 'medium' })
     expect(upstreamCalls[0].body.include).toEqual(['reasoning.encrypted_content'])
-    expect(upstreamCalls[0].proxy).toBe('http://127.0.0.1:17890')
+    expect(upstreamCalls[0].init).toHaveProperty('proxy', 'http://127.0.0.1:17890')
     expect(response.status).toBe(200)
     await expect(response.json()).resolves.toMatchObject({
       type: 'message',
@@ -371,7 +562,7 @@ describe('buildOpenAICodexFetch', () => {
   test('replays the first server routing state across same-turn client recreation without rotating it', async () => {
     using state = new OpenAICodexTurnState(new AbortController().signal)
     const sent: Array<string | null> = []
-    const upstream: typeof fetch = async (_input, init) => {
+    const upstream: OpenAIFetch = async (_input, init) => {
       sent.push(new Headers(init?.headers).get('x-codex-turn-state'))
       return Response.json({ id: 'resp_state', object: 'response', status: 'completed', output: [] }, {
         headers: { 'x-codex-turn-state': `server-state-${sent.length}` },
@@ -394,7 +585,7 @@ describe('buildOpenAICodexFetch', () => {
     using second = new OpenAICodexTurnState(new AbortController().signal)
     const firstSent: Array<string | null> = []
     const secondSent: Array<string | null> = []
-    const upstream = (name: string, sent: Array<string | null>): typeof fetch => async (_input, init) => {
+    const upstream = (name: string, sent: Array<string | null>): OpenAIFetch => async (_input, init) => {
       sent.push(new Headers(init?.headers).get('x-codex-turn-state'))
       return Response.json({ id: 'resp_isolated', object: 'response', status: 'completed', output: [] }, {
         headers: { 'x-codex-turn-state': name },
@@ -495,7 +686,7 @@ describe('buildOpenAICodexFetch', () => {
 
   test('sends stable root and branch identity independent of cache overrides and turn state', async () => {
     const sent: Array<{ session: string | null; thread: string | null; cache: string | undefined }> = []
-    const upstream: typeof fetch = async (_input, init) => {
+    const upstream: OpenAIFetch = async (_input, init) => {
       const headers = new Headers(init?.headers)
       sent.push({ session: headers.get('session-id'), thread: headers.get('thread-id'), cache: readWireBody(init).prompt_cache_key })
       return Response.json({ id: 'resp_identity', object: 'response', status: 'completed', output: [] })
@@ -618,8 +809,12 @@ describe('buildOpenAICodexFetch', () => {
   })
 
   test('never submits after cancellation during compression and only falls back before transport', async () => {
-    let release!: (body: Uint8Array) => void
-    const compressor = spyOn(Bun, 'zstdCompress').mockImplementation(() => new Promise(resolve => { release = resolve }))
+    const started = Promise.withResolvers<void>()
+    const encoded = Promise.withResolvers<Buffer>()
+    const compressor = spyOn(Bun, 'zstdCompress').mockImplementation(() => {
+      started.resolve()
+      return encoded.promise
+    })
     let submitted = 0
     const codexFetch = buildOpenAICodexFetch(async (_input, init) => {
       submitted++
@@ -631,9 +826,9 @@ describe('buildOpenAICodexFetch', () => {
     try {
       const abort = new AbortController()
       const pending = codexFetch('https://api.anthropic.com/v1/messages', { method: 'POST', body, signal: abort.signal })
-      while (!release) await new Promise(resolve => setTimeout(resolve, 1))
+      await started.promise
       abort.abort()
-      release(new Uint8Array([1]))
+      encoded.resolve(Buffer.from([1]))
       await expect(pending).rejects.toThrow()
       expect(submitted).toBe(0)
       compressor.mockRejectedValue(new Error('local codec failure'))
@@ -661,7 +856,7 @@ describe('buildOpenAICodexFetch', () => {
       url: string
       body: Record<string, unknown>
     }> = []
-    const fetchOverride: typeof fetch = async (input, init) => {
+    const fetchOverride: OpenAIFetch = async (input, init) => {
       const body = readWireBody(init) as Record<string, unknown>
       upstreamCalls.push({
         url: String(input),
@@ -700,7 +895,7 @@ describe('buildOpenAICodexFetch', () => {
 
   test('marks streaming responses as OpenAI OAuth and preserves encrypted reasoning', async () => {
     const upstreamBodies: Array<Record<string, unknown>> = []
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       upstreamBodies.push(readWireBody(init) as Record<string, unknown>)
       return new Response([
         'event: response.created',
@@ -738,7 +933,7 @@ describe('buildOpenAICodexFetch', () => {
   test('does not propagate SDK cleanup abort after response.completed', async () => {
     const requestController = new AbortController()
     let upstreamSignal: AbortSignal | null | undefined
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       upstreamSignal = init?.signal
       return new Response([
         'event: response.created',
@@ -773,7 +968,7 @@ describe('buildOpenAICodexFetch', () => {
   test('still propagates cancellation before a Responses terminal event', async () => {
     const requestController = new AbortController()
     let upstreamSignal: AbortSignal | null | undefined
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       upstreamSignal = init?.signal
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
@@ -808,7 +1003,7 @@ describe('buildOpenAICodexFetch', () => {
 
   test('applies defaults and validates request and session efforts for the final request', async () => {
     const upstreamBodies: Array<Record<string, unknown>> = []
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       const body = readWireBody(init) as Record<string, unknown>
       upstreamBodies.push(body)
       return Response.json({
@@ -871,7 +1066,7 @@ describe('buildOpenAICodexFetch', () => {
 
   test('keeps Agent request effort above Desktop session effort without synthesizing high', async () => {
     const upstreamBodies: Array<Record<string, unknown>> = []
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       const body = readWireBody(init) as Record<string, unknown>
       upstreamBodies.push(body)
       return Response.json({
@@ -935,7 +1130,7 @@ describe('buildOpenAICodexFetch', () => {
   test('keeps concurrent subagent request efforts isolated from the session default', async () => {
     process.env[OPENAI_CODEX_REASONING_EFFORT_ENV_KEY] = 'high'
     const upstreamBodies: Array<Record<string, unknown>> = []
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: OpenAIFetch = async (_input, init) => {
       const body = readWireBody(init) as Record<string, unknown>
       // Let the two requests overlap and finish in the opposite order from
       // their launch. Per-request effort must not depend on process.env writes.

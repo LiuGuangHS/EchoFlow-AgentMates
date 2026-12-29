@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronRight, Circle, Clock, FileText, LoaderCircle, MessageSquare, Square, Terminal, Users, X, Zap } from 'lucide-react'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -73,6 +73,17 @@ function getActivityStatusLabel(status: ActivityRow['status'], t: TranslationFn)
       return t('session.activity.status.error')
     default:
       return fallbackStatusLabel(status)
+  }
+}
+
+export function workflowStatusLabel(status: NonNullable<ActivityRow['workflowStatus']> | 'cached', t: TranslationFn) {
+  switch (status) {
+    case 'queued': return t('delegation.queued')
+    case 'interrupted': return t('agentTeams.phase.interrupted')
+    case 'notStarted': return t('agentTeams.inline.notStarted')
+    case 'skipped': return t('workflows.agent.skipped')
+    case 'cached': return t('workflows.agent.cached')
+    default: return getActivityStatusLabel(status, t)
   }
 }
 
@@ -418,6 +429,7 @@ function ActivityRowView({
   selected?: boolean
 }) {
   const t = useTranslation()
+  const errorId = useId()
   // A workflow phase is a heading over its agents, not a row you can open.
   // Rendering it as one made a fan-out read as a flat list where the stage
   // boundaries were invisible.
@@ -433,12 +445,18 @@ function ActivityRowView({
   }
   const isTask = row.section === 'tasks'
   const isStoppingSubagent = row.section === 'subagents' && row.status === 'running' && stoppingBackgroundTask
-  const displayStatus: ActivityRow['status'] = isStoppingSubagent ? 'pending' : row.status
+  // A stopped workflow uses a still, neutral icon and dot. Only its own
+  // failed members should get the generic red treatment.
+  const stoppedWorkflow = (row.section === 'workflow' || row.taskType === 'local_workflow') && row.status === 'stopped'
+  const displayStatus: ActivityRow['status'] = isStoppingSubagent || stoppedWorkflow ? 'pending' : row.status
+  const workflowError = row.section === 'workflow' && row.status === 'failed' && typeof row.summary === 'string'
+    ? row.summary.trim() : undefined
   const delegated = row.delegatedSession
+  const workflowStatus = row.cached ? 'cached' : row.workflowStatus
   const statusLabel = isStoppingSubagent
     ? t('session.activity.status.stopping')
-    : row.cached
-      ? t('workflows.agent.cached')
+    : workflowStatus
+      ? workflowStatusLabel(workflowStatus, t)
       : delegated
         ? delegatedSessionStatusLabel(delegated.status, t)
         : getActivityStatusLabel(row.status, t)
@@ -483,6 +501,11 @@ function ActivityRowView({
             title={detail}
           >
             {detail}
+          </span>
+        ) : null}
+        {workflowError ? (
+          <span id={errorId} className="mt-0.5 block whitespace-normal text-[12px] leading-4 text-[var(--color-error)] [overflow-wrap:anywhere]">
+            {workflowError}
           </span>
         ) : null}
         {pendingSwitch ? (
@@ -557,6 +580,7 @@ function ActivityRowView({
       <button
         type="button"
         aria-label={`${t('session.activity.openRun', { name: row.label })} · ${statusLabel}`}
+        aria-describedby={workflowError ? errorId : undefined}
         onClick={() => onOpenSubagent({
           sessionId,
           ...(row.taskId ? { taskId: row.taskId } : {}),

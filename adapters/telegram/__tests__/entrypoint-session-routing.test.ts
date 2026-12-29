@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from 'bun:test'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ServerWebSocket } from 'bun'
+import { AdapterHttpClient } from '../../common/http-client.js'
 import { SessionStore } from '../../common/session-store.js'
 import { WsBridge } from '../../common/ws-bridge.js'
 import { AttachmentStore } from '../../common/attachment/attachment-store.js'
@@ -31,6 +32,7 @@ describe('Telegram entrypoint session routing', () => {
   const activeLeases = new Set<string>()
   const acceptedLeases: string[] = []
   const protectedDownloads: boolean[] = []
+  let duringDownload: (() => void) | undefined
 
   async function eventually(assertion: () => void): Promise<void> {
     const deadline = Date.now() + 2500
@@ -170,7 +172,7 @@ describe('Telegram entrypoint session routing', () => {
     process.env.CLAUDE_ADAPTER_DEFAULT_WORK_DIR = project
     process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-local-token'
     writeFileSync(join(directory, 'adapters.json'), JSON.stringify({ telegram: { allowedUsers: [7], defaultWorkDir: project, allowedProjectRoots: [directory] } }))
-    store = new SessionStore(join(directory, 'adapter-sessions.json'))
+    store = new SessionStore(join(directory, 'adapter-sessions.json'), { platform: 'telegram', accountId: '12345' })
     entry = await import('../runtime.js')
     entry.bot.botInfo = { id: 12345, is_bot: true, first_name: 'Fixture', username: 'fixture_bot', can_join_groups: false, can_read_all_group_messages: false, supports_inline_queries: false, can_manage_bots: false, can_connect_to_business: false, has_main_web_app: false, has_topics_enabled: false, allows_users_to_create_topics: false }
     entry.bot.api.config.use(async (_previous, method, payload, signal) => {
@@ -179,6 +181,7 @@ describe('Telegram entrypoint session routing', () => {
         menuIds.set(payload.chat_id, nextId)
       }
       if (method === 'getFile') {
+        duringDownload?.()
         // All media is deferred until the authorized inbound lease is held.
         protectedDownloads.push(activeLeases.size > 0)
         throw new Error('Fixture download rejected before network')
@@ -195,6 +198,145 @@ describe('Telegram entrypoint session routing', () => {
       else process.env[key] = value
     }
     if (directory) rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('waits for a valid Telegram bot identity before assigning a chat', async () => {
+    const authenticated = entry.bot.botInfo
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    try {
+      entry.bot.botInfo = { ...authenticated, id: 0 }
+      await text(896, 'wait for account')
+      expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+      expect(texts(896).at(-1)).toContain('机器人账号')
+    } finally {
+      entry.bot.botInfo = authenticated
+    }
+  })
+
+  it('uses the authenticated Telegram bot and pauses before forwarding a legacy chat', async () => {
+    const file = join(directory, 'adapter-sessions.json')
+    const legacy = new SessionStore(file)
+    legacy.set('898', 'old', project)
+    const other = new SessionStore(file, { platform: 'telegram', accountId: '6789' })
+    other.set('898', 'running', project)
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    await text(898, 'hold this message')
+    expect(texts(898).at(-1)).toContain('/sessions')
+    expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+    expect(messages.some(item => item.message.content === 'hold this message')).toBe(false)
+    await text(898, '/new')
+    expect(store.get('898')?.sessionId).toStartWith('created-')
+    expect(other.get('898')?.sessionId).toBe('running')
+    expect(legacy.get('898')?.sessionId).toBe('old')
+  })
+
+  it.each(['open', 'download'])('holds a prompt when the binding changes during %s', async stage => {
+    const chatId = stage === 'open' ? 893 : 894
+    const rebind = () => store.set(String(chatId), 'history', worktree)
+    const wait = WsBridge.prototype.waitForOpen
+    const open = spyOn(WsBridge.prototype, 'waitForOpen').mockImplementationOnce(async function (this: WsBridge, id) {
+      const opened = await wait.call(this, id)
+      if (stage === 'open') rebind()
+      return opened
+    })
+    const forward = spyOn(WsBridge.prototype, 'sendUserMessage')
+    try {
+      if (stage === 'download') {
+        store.set(String(chatId), 'old', project)
+        duringDownload = rebind
+      }
+      await text(chatId, 'hold', { photo: stage === 'download' })
+      expect(store.get(String(chatId))?.sessionId).toBe('history')
+      expect(forward).not.toHaveBeenCalled()
+      expect(texts(chatId).at(-1)).toContain('绑定已变更')
+    } finally {
+      duringDownload = undefined
+      forward.mockRestore()
+      open.mockRestore()
+    }
+  })
+
+  it.each(['hold', '/stop', '/clear'])('keeps the original send target across an open-session handoff: %s', async input => {
+    const chatId = nextId++
+    store.set(String(chatId), 'old', project)
+    await text(chatId, '/status')
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('old'))
+    const reuse = spyOn(WsBridge.prototype, 'markActive').mockImplementationOnce(id => {
+      queueMicrotask(() => store.set(id, 'history', worktree))
+    })
+    const forward = spyOn(WsBridge.prototype, 'sendUserMessage')
+    const stop = spyOn(WsBridge.prototype, 'sendStopGeneration')
+    try {
+      await text(chatId, input)
+      await eventually(() => expect(texts(chatId).at(-1)).toContain('绑定已变更'))
+      expect(store.get(String(chatId))?.sessionId).toBe('history')
+      expect(forward).not.toHaveBeenCalled()
+      expect(stop).not.toHaveBeenCalled()
+    } finally {
+      stop.mockRestore()
+      reuse.mockRestore()
+      forward.mockRestore()
+    }
+  })
+
+  it('protects a selection published between deletion and creation', async () => {
+    const chatId = nextId++
+    store.set(String(chatId), 'old', project)
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    const remove = SessionStore.prototype.delete
+    const deleting = spyOn(SessionStore.prototype, 'delete').mockImplementationOnce(function (this: SessionStore, id, expected) {
+      remove.call(this, id, expected)
+      store.set(id, 'history', worktree)
+    })
+    try {
+      await text(chatId, '/new')
+      expect(store.get(String(chatId))?.sessionId).toBe('history')
+      expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+      expect(texts(chatId).at(-1)).toContain('绑定已变更')
+    } finally {
+      deleting.mockRestore()
+    }
+  })
+
+  it('preserves a concurrent selection during /new project lookup', async () => {
+    const chatId = 895
+    store.set(String(chatId), 'old', project)
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    const match = AdapterHttpClient.prototype.matchProjectWithScope
+    const lookup = spyOn(AdapterHttpClient.prototype, 'matchProjectWithScope')
+      .mockImplementationOnce(async function (this: AdapterHttpClient, query) {
+        store.set(String(chatId), 'history', worktree)
+        return match.call(this, query)
+      })
+    try {
+      await text(chatId, '/new repo')
+      expect(store.get(String(chatId))?.sessionId).toBe('history')
+      expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+      expect(texts(chatId).at(-1)).toContain('绑定已变更')
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
+  it('keeps the original connection and reports an unreadable map on /new', async () => {
+    const chatId = 897
+    store.set(String(chatId), 'old', project)
+    await text(chatId, '/status')
+    const file = join(directory, 'adapter-sessions.json')
+    const original = readFileSync(file)
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    const reset = spyOn(WsBridge.prototype, 'resetSession')
+    try {
+      writeFileSync(file, '{"incomplete":')
+      await text(chatId, '/new')
+      expect(readFileSync(file, 'utf8')).toBe('{"incomplete":')
+      expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+      expect(reset).not.toHaveBeenCalledWith(String(chatId))
+      expect(texts(chatId).at(-1)).toContain('无法读取会话绑定')
+    } finally {
+      reset.mockRestore()
+      writeFileSync(file, original)
+    }
   })
 
   it('retains the original session and project through reconnect timeout and retries that conversation', async () => {
@@ -280,6 +422,161 @@ describe('Telegram entrypoint session routing', () => {
       sendMessage.mockRestore()
       sendStop.mockRestore()
     }
+  })
+
+  it.each(['same ID', 'create', 'create failure', 'open'])('keeps Telegram /resume ahead of a stale rebuild at %s', async stage => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const history = historyIds[0]!
+    const target = stage === 'same ID' ? sessionId : history
+    historyIds[0] = target
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const pause = async () => {
+      entered.resolve()
+      await release.promise
+    }
+    const tracked = spyOn(adapterMigrationLifecycle, 'track')
+    let hold: { mockRestore(): void }
+    if (stage === 'same ID') {
+      const send = entry.bot.api.sendMessage.bind(entry.bot.api)
+      hold = spyOn(entry.bot.api, 'sendMessage').mockImplementationOnce(async (...args) => {
+        const notice = await send(...args)
+        await pause()
+        return notice
+      })
+    } else if (stage === 'open') {
+      hold = spyOn(WsBridge.prototype, 'waitForOpen').mockImplementationOnce(async () => {
+        await pause()
+        return false
+      })
+    } else {
+      hold = spyOn(AdapterHttpClient.prototype, 'createSession').mockImplementationOnce(async () => {
+        await pause()
+        if (stage === 'create failure') throw Error('late create failure')
+        return 'late-session'
+      })
+    }
+    try {
+      broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+      await entered.promise
+      const handling = tracked.mock.calls.map(([operation]) => operation)
+      await text(chatId, '/sessions repo')
+      await text(chatId, '/resume 1')
+      expect(texts(chatId).at(-1)).toContain('已恢复会话')
+      const restored = store.get(String(chatId))
+      expect(restored?.sessionId).toBe(target)
+      const notices = texts(chatId)
+      release.resolve()
+      await Promise.all(handling)
+      expect(store.get(String(chatId))).toEqual(restored)
+      expect(texts(chatId)).toEqual(notices)
+      const next = 'Continue restored chat ' + chatId
+      await text(chatId, next)
+      await eventually(() => expect(messages.filter(item => item.message.content === next)
+        .map(item => item.sessionId)).toEqual([target]))
+      expect(messages.filter(item => item.sessionId === sessionId && item.message.content === 'Start reply')).toHaveLength(1)
+    } finally {
+      release.resolve()
+      await Promise.allSettled(tracked.mock.calls.map(([operation]) => operation))
+      tracked.mockRestore()
+      hold.mockRestore()
+      historyIds[0] = history
+    }
+  })
+
+  it('ignores an old socket error after another writer changes the project for the same ID', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    store.set(String(chatId), sessionId, worktree)
+    const selected = store.get(String(chatId))
+    const before = requests.filter(request => request === 'POST /api/sessions').length
+    const tracked = spyOn(adapterMigrationLifecycle, 'track')
+    try {
+      broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+      await eventually(() => expect(tracked.mock.calls.length).toBeGreaterThan(0))
+      await Promise.all(tracked.mock.calls.map(([operation]) => operation))
+      expect(store.get(String(chatId))).toEqual(selected)
+      expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
+    } finally {
+      tracked.mockRestore()
+    }
+  })
+
+  it('gives Telegram /new priority while the requested project is being looked up', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const automatic = Promise.withResolvers<string>()
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      .mockImplementationOnce(() => automatic.promise)
+      .mockResolvedValueOnce('manual-selection')
+    const match = AdapterHttpClient.prototype.matchProjectWithScope
+    const lookup = spyOn(AdapterHttpClient.prototype, 'matchProjectWithScope')
+      .mockImplementationOnce(async function (this: AdapterHttpClient, query) {
+        automatic.resolve('auto-selection')
+        await eventually(() => expect(texts(chatId).at(-1)).toContain('已重建会话'))
+        return match.call(this, query)
+      })
+    try {
+      broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+      await eventually(() => expect(create).toHaveBeenCalledTimes(1))
+      await text(chatId, '/new repo')
+      expect(store.get(String(chatId))?.sessionId).toBe('manual-selection')
+      expect(texts(chatId).at(-1)).toContain('已新建会话')
+    } finally {
+      automatic.resolve('auto-selection')
+      lookup.mockRestore()
+      create.mockRestore()
+    }
+  })
+
+  it('lets Telegram /new supersede a stale rebuild while both creations are waiting', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const stale = Promise.withResolvers<string>()
+    const manual = Promise.withResolvers<string>()
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      .mockImplementationOnce(() => stale.promise)
+      .mockImplementationOnce(() => manual.promise)
+    const tracked = spyOn(adapterMigrationLifecycle, 'track')
+    let starting: Promise<void> | undefined
+    try {
+      broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+      await eventually(() => expect(create).toHaveBeenCalledTimes(1))
+      const handling = tracked.mock.calls.map(([operation]) => operation)
+      starting = text(chatId, '/new')
+      await eventually(() => expect(create).toHaveBeenCalledTimes(2))
+      stale.resolve('stale')
+      await Promise.all(handling)
+      expect(store.get(String(chatId))).toBeNull()
+      expect(sockets.get('stale')?.size ?? 0).toBe(0)
+      expect(texts(chatId).at(-1)).toContain('正在自动重建')
+      manual.resolve('manual')
+      await starting
+      expect(store.get(String(chatId))?.sessionId).toBe('manual')
+      expect(sockets.get('manual')?.size).toBe(1)
+      expect(texts(chatId).at(-1)).toContain('已新建会话')
+    } finally {
+      stale.resolve('stale')
+      manual.resolve('manual')
+      await Promise.allSettled([starting, ...tracked.mock.calls.map(([operation]) => operation)])
+      tracked.mockRestore()
+      create.mockRestore()
+    }
+  })
+
+  it('rebuilds the failed Telegram session once while it still owns the conversation', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const before = messages.length
+    broadcast(sessionId, { type: 'error', code: 'CLI_ERROR', message: 'Invalid signature in thinking block' })
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('已重建会话'))
+    const current = store.get(String(chatId))!
+    expect(current.sessionId).toStartWith('created-')
+    expect(current.workDir).toBe(project)
+    await text(chatId, 'New input')
+    await eventually(() => expect(messages.slice(before).map(item => [item.sessionId, item.message.content]))
+      .toEqual([[current.sessionId, 'New input']]))
   })
 
   it('runs registered history commands after authorization and deduplication', async () => {

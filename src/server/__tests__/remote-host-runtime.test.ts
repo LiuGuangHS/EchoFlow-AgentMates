@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createOfflineTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { createQualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
 import { openRemoteWorkspace } from '../../../desktop/electron/services/remoteWorkspaceView.js'
 import { REMOTE_HOST_HEADER, REMOTE_PROTOCOL_HEADER } from '../services/remoteHostProtocol.js'
 import type { ServerMessage } from '../ws/events.js'
@@ -10,6 +12,61 @@ import { startAcpWorkspace } from './acpWorkspace.js'
 
 const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): WebSocket }
 const origin = 'https://paired.example.test'
+
+test('host startup restores an interrupted replacement before the first skill read and stops with its listener', async () => {
+  const previous = { ...process.env }
+  const sandbox = createQualityGateSandbox({
+    label: 'skill-startup', seedProviders: false, source: createOfflineTestEnvironment({}),
+    sourceConfigDir: previous.CLAUDE_CONFIG_DIR,
+    envOverrides: { NODE_ENV: 'test', ECHOFLOW_LOCAL_ACCESS_TOKEN: 'fixture-desktop' },
+  })
+  const restore = (env: NodeJS.ProcessEnv) => {
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, env)
+  }
+  try {
+    restore(sandbox.env)
+    const { exportSkillBundle } = await import('../services/remoteHostSkillSync.js')
+    const { startServer, stopServerRuntimeForShutdown } = await import('../serverRuntime.js')
+    const skill = join(sandbox.configDir, 'skills', 'hidden')
+    const document = join(skill, 'SKILL.md')
+    const original = '---\nuser-invocable: false\n---\nprivate fixture'
+    mkdirSync(skill, { recursive: true })
+    writeFileSync(document, original)
+    const [item] = await exportSkillBundle('hidden', true, new AbortController().signal)
+    const storage = join(sandbox.configDir, '.skill-sync')
+    mkdirSync(storage)
+    const workspace = mkdtempSync(join(storage, 'upload-'))
+    mkdirSync(join(workspace, 'new'))
+    writeFileSync(join(workspace, `pending-${process.pid}-backup-${item.data.version}-hidden`), '')
+    const backup = join(storage, 'hidden-' + item.data.version)
+    renameSync(skill, backup)
+    try {
+      const stopped = startServer(0, '127.0.0.1')
+      await stopped.stop(true)
+      expect(existsSync(document)).toBe(false)
+      expect(readFileSync(join(backup, 'SKILL.md'), 'utf8')).toBe(original)
+      const server = startServer(0, '127.0.0.1')
+      try {
+        const response = await fetch(`http://127.0.0.1:${server.port}/api/skills/detail?source=user&name=hidden`, {
+          headers: { Authorization: 'Bearer fixture-desktop' },
+          signal: AbortSignal.timeout(10_000),
+        })
+        expect(response.status, await response.text()).toBe(200)
+        expect(readFileSync(document, 'utf8')).toBe(original)
+        expect(existsSync(workspace)).toBe(false)
+      } finally {
+        await server.stop(true)
+      }
+    } finally {
+      await stopServerRuntimeForShutdown()
+    }
+    expect(sandbox.detectUserStateMutations()).toEqual([])
+  } finally {
+    restore(previous)
+    sandbox.cleanup()
+  }
+}, 30_000)
 
 async function pairDesktop(lab: Awaited<ReturnType<typeof startAcpWorkspace>>, sessionId: string) {
   const summary = await lab.api(sessionId + '/summary', undefined, 'GET')

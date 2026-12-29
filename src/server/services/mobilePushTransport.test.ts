@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { generateKeyPairSync, verify } from 'node:crypto'
+import { once } from 'node:events'
 import { createServer, connect, type IncomingHttpHeaders } from 'node:http2'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -13,17 +14,32 @@ test('APNs HTTP/2 transport signs ES256 and uses the dedicated Live Activity top
   writeFileSync(keyPath, key.privateKey.export({ format: 'pem', type: 'pkcs8' }))
   const calls: { headers: IncomingHttpHeaders; body: string }[] = []
   let status = 200
-  const server = createServer()
-  server.on('stream', (stream, headers) => {
+  const server = createServer((request, response) => {
     let body = ''
-    stream.on('data', chunk => { body += chunk })
-    stream.on('end', () => { calls.push({ headers, body }); stream.respond({ ':status': status }); stream.end(status === 410 ? JSON.stringify({ reason: 'Unregistered' }) : '') })
+    request.on('data', chunk => { body += chunk })
+    request.on('end', () => {
+      calls.push({ headers: request.headers, body })
+      response.writeHead(status)
+      response.end(status === 410 ? JSON.stringify({ reason: 'Unregistered' }) : '')
+    })
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address() as { port: number }
-  const origins: string[] = []
-  const transport = new DirectMobilePushTransport({ ECHOFLOW_APNS_KEY_PATH: keyPath, ECHOFLOW_APNS_KEY_ID: 'FIXTUREKEY', ECHOFLOW_APNS_TEAM_ID: 'FIXTURETEAM', ECHOFLOW_APNS_TOPIC: 'app.fixture.mobile', ECHOFLOW_APNS_SANDBOX: 'true' }, { connect: origin => { origins.push(origin); return connect(`http://127.0.0.1:${address.port}`) } })
   try {
+    const listening = once(server, 'listening')
+    server.listen(0, '127.0.0.1')
+    await listening
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Expected a TCP listener for APNs')
+    const origins: string[] = []
+    const transport = new DirectMobilePushTransport({
+      ECHOFLOW_APNS_KEY_PATH: keyPath, ECHOFLOW_APNS_KEY_ID: 'FIXTUREKEY',
+      ECHOFLOW_APNS_TEAM_ID: 'FIXTURETEAM', ECHOFLOW_APNS_TOPIC: 'app.fixture.mobile',
+      ECHOFLOW_APNS_SANDBOX: 'true',
+    }, {
+      connect: origin => {
+        origins.push(origin)
+        return connect(`http://127.0.0.1:${address.port}`)
+      },
+    })
     expect(await transport.send({ platform: 'ios', kind: 'liveActivity', token: 'a'.repeat(64), payload: { aps: { event: 'update', 'content-state': { name: 'AgentMatesTaskActivity', props: '{}' } } } })).toBe('sent')
     expect(origins).toEqual(['https://api.sandbox.push.apple.com'])
     expect(calls[0]?.headers['apns-topic']).toBe('app.fixture.mobile.push-type.liveactivity')
@@ -34,7 +50,10 @@ test('APNs HTTP/2 transport signs ES256 and uses the dedicated Live Activity top
     status = 410
     expect(await transport.send({ platform: 'ios', kind: 'notification', token: 'a'.repeat(64), payload: { aps: { alert: 'fixture' } } })).toBe('invalidToken')
     expect(calls[1]?.headers['apns-topic']).toBe('app.fixture.mobile')
-  } finally { await new Promise<void>(resolve => server.close(() => resolve())); rmSync(directory, { recursive: true, force: true }) }
+  } finally {
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()))
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 test('FCM exchanges explicit service-account JWT and posts v1 notification/data only to fixed Google endpoints', async () => {

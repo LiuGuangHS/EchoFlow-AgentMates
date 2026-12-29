@@ -2,6 +2,7 @@
 import { mkdir, writeFile, readFile, appendFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import WebSocket from 'ws'
 import { PRODUCT_IDENTITY } from '../../utils/productIdentity.generated.js'
 import { H5AccessService } from '../services/h5AccessService.js'
 import { startServer, stopServerRuntimeForShutdown } from '../index.js'

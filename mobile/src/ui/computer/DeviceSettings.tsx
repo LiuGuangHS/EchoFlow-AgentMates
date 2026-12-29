@@ -21,7 +21,7 @@ import {
   Separator,
   useColors,
 } from '../kit'
-import { goHome, openDeviceSettings } from '../navigation'
+import { goHome, hasWorkspace, openDeviceSettings, openWorkspaceSettings, openWorkspaceTarget } from '../navigation'
 import { errorText } from '../theme'
 import { modeName, effortName } from '../modes'
 import { StatusDot, useNow } from '../home/parts'
@@ -60,8 +60,19 @@ export function DeviceSettings({
   const [autoOpen, setAutoOpen] = useState(false)
 
   const access = permissionAccess(host)
-  const go = (pathname: '/schedules' | '/activity') =>
+  const connected = hasWorkspace(host.id)
+  const go = (pathname: '/schedules' | '/activity') => {
+    if (pathname === '/schedules' && openWorkspaceTarget(host.id, { type: 'scheduled' })) return
     router.push({ pathname, params: { host: host.id } })
+  }
+  function openPermission() {
+    if (openWorkspaceSettings(host.id, 'general')) return
+    if (access.editable && values.mode !== undefined) setPermissionOpen(true)
+  }
+  function openAutoAnswer() {
+    if (openWorkspaceSettings(host.id, 'general')) return
+    if (values.autoQuestion) setAutoOpen(true)
+  }
   // 一项读到就显示值；读失败显示“读取失败”；还没回来显示“读取中…”。
   const shown = (key: ComputerKey, value: string | undefined) =>
     value ?? (values.errors[key] !== undefined ? '读取失败' : '读取中…')
@@ -160,8 +171,8 @@ export function DeviceSettings({
             icon="shield"
             title="权限"
             value={permission}
-            disabled={access.editable && values.mode === undefined}
-            onPress={access.editable ? () => setPermissionOpen(true) : undefined}
+            disabled={!connected && access.editable && values.mode === undefined}
+            onPress={connected || access.editable ? openPermission : undefined}
             label={`权限，${permission}${access.editable ? '' : '，公网连接下只能在电脑上改'}`}
           />
         </Group>
@@ -178,8 +189,8 @@ export function DeviceSettings({
               'autoQuestion',
               values.autoQuestion && autoAnswerValue(values.autoQuestion)
             )}
-            disabled={!values.autoQuestion}
-            onPress={() => setAutoOpen(true)}
+            disabled={!connected && !values.autoQuestion}
+            onPress={openAutoAnswer}
           />
         </Group>
 

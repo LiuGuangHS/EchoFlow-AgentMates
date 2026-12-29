@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { SessionService } from './sessionService.js'
-import { diagnosticsService } from './diagnosticsService.js'
+import { diagnosticsService, type DiagnosticWriteResult } from './diagnosticsService.js'
 import { openLocalIndexDatabase, type LocalIndexDatabase } from './localIndex/database.js'
 import { withHistoryReadBudget } from './boundedSessionHistory.js'
 import { createSessionIndex, type LocalIndexGateway } from './localIndex/sessionIndex.js'
@@ -260,6 +260,18 @@ describe('indexed session list empty-page performance', () => {
     }
   })
 
+  function trackDiagnosticEvents() {
+    return spyOn(diagnosticsService, 'recordEvent').mockImplementation(async (input): Promise<DiagnosticWriteResult> => ({
+      ok: true,
+      event: {
+        ...input,
+        id: 'fixture',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        severity: input.severity ?? 'info',
+      },
+    }))
+  }
+
   it('records aggregate evidence for a slow file fallback without session paths', async () => {
     const { gateway, ids } = await fixture()
     const offStatus = { ...gateway.getPublicStatus(), state: 'off' as const }
@@ -267,7 +279,7 @@ describe('indexed session list empty-page performance', () => {
     gateway.getPublicStatus = () => offStatus
     let clock = 1_000
     const service = new SessionService(gateway, { now: () => (clock += 250) })
-    const record = spyOn(diagnosticsService, 'recordEvent').mockResolvedValue({ ok: true })
+    const record = trackDiagnosticEvents()
     try {
       await service.listSessions({ limit: 20 })
 
@@ -275,13 +287,17 @@ describe('indexed session list empty-page performance', () => {
         .map(([event]) => event)
         .filter((event) => event.type === 'session_list_fallback_slow')
       expect(events).toHaveLength(1)
-      expect(events[0]?.details).toMatchObject({
+      const details = events[0]?.details
+      expect(details).toMatchObject({
         indexMode: 'off',
         indexState: 'off',
         discovered: 6,
         included: 6,
       })
-      expect(events[0]?.details?.totalMs).toBeGreaterThanOrEqual(1_000)
+      if (!details || typeof details !== 'object' || !('totalMs' in details) || typeof details.totalMs !== 'number') {
+        throw new Error('Expected a numeric totalMs in the slow fallback event')
+      }
+      expect(details.totalMs).toBeGreaterThanOrEqual(1_000)
       const serialized = JSON.stringify(events[0])
       expect(serialized).not.toContain(configDir)
       expect(serialized).not.toContain(ids[0])
@@ -325,7 +341,7 @@ describe('indexed session list empty-page performance', () => {
     gateway.getPublicStatus = () => offStatus
     let clock = 1_000
     const service = new SessionService(gateway, { now: () => (clock += 250) })
-    const record = spyOn(diagnosticsService, 'recordEvent').mockResolvedValue({ ok: true })
+    const record = trackDiagnosticEvents()
     try {
       await service.listSessions({ limit: 20 })
       clock += 6_000

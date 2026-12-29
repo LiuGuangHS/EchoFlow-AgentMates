@@ -3,6 +3,7 @@ import type { DiagnosticEvent } from './diagnosticsService.js'
 import {
   buildDiagnosticsIssueReport,
   projectDiagnosticEventForSharing,
+  projectProviderSummaryForSharing,
 } from './diagnosticsShare.js'
 
 describe('projectDiagnosticEventForSharing', () => {
@@ -210,6 +211,18 @@ describe('projectDiagnosticEventForSharing', () => {
     })
     expect(projected.omittedFields).toContain('details.prompt')
     expect(projected.omittedFields).toContain('details.path')
+  })
+})
+
+test('shared provider summaries keep scalar values and discard nested identifiers', () => {
+  const summary = projectProviderSummaryForSharing({
+    activeId: null,
+    providers: [{ id: 0, name: false, presetId: { private: 'hidden' }, apiFormat: ['hidden'] }],
+  })
+  expect(summary).toStrictEqual({
+    activeId: null,
+    count: 1,
+    providers: [{ id: 0, name: false, presetId: null, apiFormat: null, baseUrl: null, models: {} }],
   })
 })
 

@@ -84,10 +84,7 @@ export function MessageSelector({
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoringOption, setRestoringOption] = useState<RestoreOption | null>(null);
   const [selectedRestoreOption, setSelectedRestoreOption] = useState<RestoreOption>('both');
-  // Per-option feedback state; Select's internal inputValues Map persists
-  // per-option text independently, so sharing one variable would desync.
   const [summarizeFromFeedback, setSummarizeFromFeedback] = useState('');
-  const [summarizeUpToFeedback, setSummarizeUpToFeedback] = useState('');
 
   // Generate options with summarize as input type for inline context
   function getRestoreOptions(canRestoreCode: boolean): OptionWithDescription<RestoreOption>[] {
@@ -118,14 +115,6 @@ export function MessageSelector({
       ...summarizeInputProps,
       onChange: setSummarizeFromFeedback
     });
-    if ("external" === 'ant') {
-      baseOptions.push({
-        value: 'summarize_up_to',
-        label: 'Summarize up to here',
-        ...summarizeInputProps,
-        onChange: setSummarizeUpToFeedback
-      });
-    }
     baseOptions.push({
       value: 'nevermind',
       label: 'Never mind'
@@ -193,7 +182,7 @@ export function MessageSelector({
       setError(undefined);
       try {
         const direction = option === 'summarize_up_to' ? 'up_to' : 'from';
-        const feedback = (direction === 'up_to' ? summarizeUpToFeedback : summarizeFromFeedback).trim() || undefined;
+        const feedback = (direction === 'from' && summarizeFromFeedback.trim()) || undefined;
         await onSummarize(messageToRestore, feedback, direction);
         setIsRestoring(false);
         setRestoringOption(null);

@@ -4,7 +4,9 @@ import { Text } from '../Text'
 import { type } from '../palette'
 import { KeyboardViewport } from '../KeyboardViewport'
 import { EmptyState, SearchField, TextButton, useColors } from '../kit'
+import { canOpenSessionInWorkspace, nativeNewTaskDraft, openNativeNewTask, openNativeSession } from '../navigation'
 import type { DashboardRow } from '../../core/dashboard'
+import { phoneId } from '../../core/localRuntime'
 import { useConnection } from '../../state/AppContext'
 import { inProject, matchesQuery, type Project } from './homeModel'
 import { RowGroup } from './parts'
@@ -18,6 +20,7 @@ export function HomeSearch({
   rows,
   projects,
   phoneProject,
+  nativeHost,
   initialProject,
   onCancel,
   onArchived,
@@ -26,6 +29,7 @@ export function HomeSearch({
   rows: DashboardRow[]
   projects: Project[]
   phoneProject?: string
+  nativeHost?: string
   initialProject: string | null
   onCancel(): void
   onArchived(): void
@@ -36,6 +40,10 @@ export function HomeSearch({
   const [query, setQuery] = useState('')
   const [project, setProject] = useState<string | null>(initialProject)
   const [shown, setShown] = useState(page)
+  const selectProject = (key: string | null) => {
+    setProject(key)
+    setShown(page)
+  }
   const needle = query.trim()
   const { snippets, truncated, pending } = useSessionSearch(client, needle)
   const results = useMemo(
@@ -45,7 +53,11 @@ export function HomeSearch({
     ),
     [rows, project, needle, phoneProject, snippets]
   )
-  const scope = projects.find((item) => item.key === project)?.name
+  const selectedProject = projects.find((item) => item.key === project)
+  const scope = selectedProject?.name
+  const dir = selectedProject?.dir
+  const resume = nativeHost ? nativeNewTaskDraft(nativeHost, dir, phoneProject) : undefined
+  const newTaskLabel = resume ? '继续原生草稿' : '原生新任务'
   const visible = results.slice(0, shown)
   const emptyDetail = scope ? `${scope} 里没有匹配的任务，换个关键词或看看全部项目。` : '换个关键词试试。'
   let notice = ''
@@ -85,24 +97,14 @@ export function HomeSearch({
           style={{ flexGrow: 0, flexShrink: 0, marginTop: 12 }}
           contentContainerStyle={{ paddingHorizontal: 16, gap: 8 }}
         >
-          <FilterChip
-            label="全部项目"
-            selected={project === null}
-            onPress={() => {
-              setProject(null)
-              setShown(page)
-            }}
-          />
+          <FilterChip label="全部项目" selected={project === null} onPress={() => selectProject(null)} />
           {!needle ? <FilterChip label="已归档" onPress={onArchived} /> : null}
           {projects.map((item) => (
             <FilterChip
               key={item.key}
               label={item.name}
               selected={project === item.key}
-              onPress={() => {
-                setProject(item.key)
-                setShown(page)
-              }}
+              onPress={() => selectProject(item.key)}
             />
           ))}
         </ScrollView>
@@ -112,6 +114,25 @@ export function HomeSearch({
           style={{ flex: 1 }}
           contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 16, paddingBottom: 32 }}
         >
+          {nativeHost && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 4 }}>
+              <Text style={{ ...type.meta, flex: 1, color: colors.ink2 }}>
+                {nativeHost === phoneId
+                  ? '在原生页面点「＋」拍照、从相册选图或添加文件。'
+                  : '在原生页面点「＋」拍照或从相册选图。会话内还可查看浏览器实况、处理旧版审批。'}
+              </Text>
+              <TextButton
+                title={newTaskLabel}
+                accessibilityLabel={scope && (!resume || resume.dir) ? `${newTaskLabel}，${scope}` : newTaskLabel}
+                disabled={project !== null && !selectedProject}
+                onPress={() => {
+                  // 搜索页可能一直挂在编辑器下面，返回时草稿刚刚暂存。
+                  const draft = nativeNewTaskDraft(nativeHost, dir, phoneProject) ?? resume
+                  openNativeNewTask(nativeHost, draft ? draft.dir : dir)
+                }}
+              />
+            </View>
+          )}
           {results.length ? (
             <>
               <Text
@@ -130,6 +151,9 @@ export function HomeSearch({
                     query={needle}
                     snippet={snippets?.get(row.session.id)}
                     onPress={() => onOpen(row)}
+                    onOpenNative={nativeHost && canOpenSessionInWorkspace(nativeHost, row.session.id)
+                      ? () => openNativeSession(nativeHost, row.session.id)
+                      : undefined}
                   />
                 ))}
                 {results.length > visible.length ? (

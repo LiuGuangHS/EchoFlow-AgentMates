@@ -3,21 +3,20 @@ import React, { type ReactNode } from 'react';
 import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../../../design-system/KeyboardShortcutHint.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
 import { ModelSelector } from '../../ModelSelector.js';
-import type { AgentWizardData } from '../types.js';
-export function ModelStep() {
+import type { AgentStepProps } from '../types.js';
+export function ModelStep(props: AgentStepProps): ReactNode {
   const $ = _c(8);
   const {
     goNext,
     goBack,
     updateWizardData,
     wizardData
-  } = useWizard();
+  } = props;
   let t0;
   if ($[0] !== goNext || $[1] !== updateWizardData) {
-    t0 = model => {
+    t0 = (model?: string) => {
       updateWizardData({
         selectedModel: model
       });

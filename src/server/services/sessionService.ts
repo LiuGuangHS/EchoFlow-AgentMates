@@ -42,13 +42,14 @@ import {
 } from './sessionExecutionBinding.js'
 import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
-import { constants, createReadStream, createWriteStream, lstatSync, unlinkSync, type Stats } from 'node:fs'
+import { constants, createReadStream, createWriteStream, lstatSync, renameSync, unlinkSync, type Stats } from 'node:fs'
 import { createHash, type Hash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { createInterface } from 'node:readline'
+import { pipeline } from 'node:stream/promises'
 import { ApiError } from '../middleware/errorHandler.js'
 import { sanitizePath as sanitizePortablePath } from '../../utils/sessionStoragePortable.js'
 import { migrateFileHistorySnapshot, type FileHistorySnapshot } from '../../utils/fileHistory.js'
@@ -115,12 +116,15 @@ import type {
 } from './localIndex/sessionIndex.js'
 import type { LocalIndexStatus } from './localIndex/types.js'
 import { diagnosticsService } from './diagnosticsService.js'
+import { cacheCreationTokens, contextCacheCreationTokens } from '../../services/api/emptyUsage.js'
 import {
   claimUsageIncrement,
   isBillableUsageRecord,
   isForkInheritedUsageRecord,
   usageRecordKey,
+  usageReports,
   type PricedTokens,
+  type TranscriptUsage,
   type UsageIncrement,
   type UsageLedger,
 } from '../../utils/usageAccounting.js'
@@ -248,6 +252,8 @@ export type DeleteSessionsResult = {
   failures: DeleteSessionFailure[]
 }
 
+type ReserveSessionDeletion = (sessionId: string) => () => void
+
 export type SessionDetail = SessionListItem & {
   messages: MessageEntry[]
 }
@@ -294,6 +300,38 @@ type SessionMetadataProjection = {
 export type TrimSessionResult = {
   removedCount: number
   removedMessageIds: string[]
+}
+
+/** Match readline's LF, CRLF and CR numbering without decoding surviving bytes. */
+async function* retainedTranscriptBytes(filePath: string, removed: Set<number>, signal?: AbortSignal) {
+  let line = 1
+  let afterCR = false
+  let needsTerminator = false
+  for await (const chunk of createReadStream(filePath, { signal })) {
+    const bytes = chunk as Buffer
+    let start = 0
+    // A CR at the end of the previous chunk already counted this line.
+    if (afterCR && bytes[0] === 10) {
+      if (!removed.has(line - 1)) yield bytes.subarray(0, 1)
+      start = 1
+    }
+    const delimiters = /\r\n?|\n/g
+    delimiters.lastIndex = start
+    // Latin-1 keeps byte offsets valid even for incomplete UTF-8 sequences.
+    for (const match of bytes.toString('latin1').matchAll(delimiters)) {
+      const end = match.index + match[0].length
+      if (!removed.has(line)) yield bytes.subarray(start, end)
+      start = end
+      line++
+      needsTerminator = false
+    }
+    afterCR = bytes.at(-1) === 13
+    if (start < bytes.length && !removed.has(line)) {
+      yield bytes.subarray(start)
+      needsTerminator = true
+    }
+  }
+  if (needsTerminator) yield Buffer.from('\n')
 }
 
 export type MessageUsage = {
@@ -538,16 +576,7 @@ type RawEntry = {
     model?: string
     id?: string
     type?: string
-    usage?: {
-      input_tokens?: number
-      output_tokens?: number
-      cache_read_input_tokens?: number
-      cache_creation_input_tokens?: number
-      server_tool_use?: {
-        web_search_requests?: number
-      }
-      speed?: string
-    }
+    usage?: TranscriptUsage
   }
   timestamp?: string
   version?: string
@@ -597,7 +626,7 @@ type TranscriptContextAccumulator = {
 function claimUsageRecord(
   entry: RawEntry,
   ledger: UsageLedger,
-  tokens: PricedTokens,
+  report: ReturnType<typeof usageReports>[number],
 ): UsageIncrement | null {
   const record = entry as unknown as Record<string, unknown>
   const identity = {
@@ -608,11 +637,11 @@ function claimUsageRecord(
     forkedFrom: record.forkedFrom,
   }
   if (!isBillableUsageRecord(identity)) return null
-  const key = usageRecordKey(identity)
+  const key = usageRecordKey(identity, report.suffix)
   if (key !== null && !ledger.has(key) && (ledger.size >= 50_000 || key.length > 4096)) {
     throw new ApiError(413, 'Usage inspection exceeds its record budget', 'HISTORY_INSPECTION_LIMIT')
   }
-  return claimUsageIncrement(ledger, key, tokens)
+  return claimUsageIncrement(ledger, key, report.tokens)
 }
 
 function createTranscriptContextAccumulator(): TranscriptContextAccumulator {
@@ -666,10 +695,7 @@ function accumulateTranscriptContext(
     typeof usage.cache_read_input_tokens === 'number'
       ? usage.cache_read_input_tokens
       : 0
-  const cacheCreationInputTokens =
-    typeof usage.cache_creation_input_tokens === 'number'
-      ? usage.cache_creation_input_tokens
-      : 0
+  const cacheCreationInputTokens = contextCacheCreationTokens(usage)
 
   if (
     inputTokens === 0 &&
@@ -720,11 +746,9 @@ function normalizeMessageUsage(usage: RawMessageUsage): MessageUsage | undefined
   ) {
     normalized.cache_read_input_tokens = usage.cache_read_input_tokens
   }
-  if (
-    typeof usage.cache_creation_input_tokens === 'number' &&
-    Number.isFinite(usage.cache_creation_input_tokens)
-  ) {
-    normalized.cache_creation_input_tokens = usage.cache_creation_input_tokens
+  const cacheCreation = cacheCreationTokens(usage)
+  if (cacheCreation > 0 || usage.cache_creation_input_tokens === 0) {
+    normalized.cache_creation_input_tokens = cacheCreation
   }
 
   return Object.keys(normalized).length > 0 ? normalized : undefined
@@ -864,6 +888,9 @@ const stoppedBeforeDispatch = Symbol('stoppedBeforeDispatch')
 export class SessionService {
   // Startup and init may use different instances; cleanup must wait for metadata transfer.
   private static readonly metadataMutations = new Map<string, Promise<void>>()
+  // Titles and task notifications can already hold an append descriptor
+  // when another service instance starts a rewind on the same file.
+  private static readonly pendingAppends = new Map<string, number>()
 
   private async withMetadataMutation<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
     const key = this.memorySessionKey(sessionId)
@@ -903,6 +930,12 @@ export class SessionService {
     return `${this.getConfigDir()}:${sessionId}`
   }
 
+  /** Creation or a previous launch can outlive retention cleanup, but not explicit deletion. */
+  hasSessionLifetime(sessionId: string): boolean {
+    const key = this.memorySessionKey(sessionId)
+    return this.knownSessions.has(key) || this.memoryLaunchInfo.has(key)
+  }
+
   private rememberPrivateTitle(sessionId: string, title: string): void {
     const key = this.memorySessionKey(sessionId)
     const titles = this.privateTitles.get(key) ?? new Set<string>()
@@ -919,6 +952,7 @@ export class SessionService {
   private readonly historyRecoveryCache = new Map<string, SessionHistoryRecovery>()
   private readonly metadataProjectionCache = new Map<string, SessionMetadataProjection & { signature: string }>()
   private readonly metadataProjectionRequests = new Map<string, Promise<SessionMetadataProjection>>()
+  private readonly indexedWorkDirs = new Map<string, Promise<string | null>>()
 
   private readonly sessionHistoryRequests = new Map<string, Promise<{
     messages: MessageEntry[]
@@ -1330,23 +1364,37 @@ export class SessionService {
       modes.ultracode === launchInfo.ultracode
   }
 
-  private async readIndexedListSummary(filePath: string, projectDir: string, stat: Stats): Promise<SessionListSummary | null> {
+  private async readIndexedListSummary(
+    filePath: string,
+    projectDir: string,
+    stat: Stats,
+    field: 'title' | 'workDir' = 'title',
+  ): Promise<SessionListSummary | null> {
     const gateway = this.localIndexGateway
     if (!gateway.getSessionSummaryCandidate || this.getUsableIndexMode() !== 'on') return null
     const epoch = getSharedSessionMutationState(gateway).epoch
     try {
       const revision = gateway.getSessionReadRevision?.()
-      const candidate = gateway.getSessionSummaryCandidate(filePath, projectDir, path.basename(filePath, '.jsonl'))
+      const candidate = gateway.getSessionSummaryCandidate(filePath, projectDir, path.basename(filePath, '.jsonl'), field)
       if (!candidate) return null
       const { page, summary } = candidate
       if (page.source.parserVersion !== SESSION_SUMMARY_PARSER_VERSION ||
           page.source.size !== stat.size || page.source.mtimeMs !== stat.mtimeMs) return null
-      const result = await readSessionEntriesByLocator({
+      const result = await this.targetedEntryReader({
         transcriptPath: filePath, projectsRoot: this.getProjectsDir(), expectedProjectDir: projectDir, page,
       })
-      const entry = result?.entries[0] as RawEntry | undefined
-      if (!entry || epoch !== getSharedSessionMutationState(gateway).epoch ||
+      if (!result?.entries.length || epoch !== getSharedSessionMutationState(gateway).epoch ||
           revision !== gateway.getSessionReadRevision?.() || this.getUsableIndexMode() !== 'on') return null
+      if (field === 'workDir') {
+        const last = result.entries.at(-1)!
+        const directory = last.type === 'session-meta'
+          ? result.entries.findLast(row => row.type === 'session-meta' && typeof row.workDir === 'string')?.workDir
+          : last.cwd
+        // A lossy decoded folder or a stale summary cannot authorize workspace access.
+        return typeof directory === 'string' && directory.trim() && normalizeDriveRootPathForPlatform(directory) === summary.workDir
+          ? summary : null
+      }
+      const entry = result.entries[0] as RawEntry
       let title: string | null = null
       if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') title = entry.customTitle
       if (entry.type === 'ai-title' && entry.aiTitle) title = cleanSessionTitleSource(String(entry.aiTitle))
@@ -1431,6 +1479,9 @@ export class SessionService {
       omission?: TranscriptReadBudget
       /** Lines failing this can never hold a wanted entry and are not parsed. */
       mayContainEntry?: (line: string) => boolean
+      /** Trim decisions refer to physical lines, including empty and damaged ones. */
+      trimLineNumbers?: number[]
+      signal?: AbortSignal
     } = {},
   ): Promise<{
     entries: RawEntry[]
@@ -1440,6 +1491,7 @@ export class SessionService {
     const entries: RawEntry[] = []
     const agentToolUseIds = new Set<string>()
     const { omission, mayContainEntry } = options
+    const signal = options.signal ?? omission?.signal
     let parseComplete = true
     if (omission) {
       const size = await fs.stat(filePath).then((stat) => stat.size, () => 0)
@@ -1448,9 +1500,11 @@ export class SessionService {
     }
     const stream = createReadStream(filePath, { encoding: 'utf8' })
     const lines = createInterface({ input: stream, crlfDelay: Infinity })
+    let lineNumber = 0
     try {
       for await (const line of lines) {
-        omission?.signal?.throwIfAborted()
+        lineNumber++
+        signal?.throwIfAborted()
         const trimmed = line.trim()
         if (!trimmed) continue
         if (mayContainEntry && !mayContainEntry(trimmed)) continue
@@ -1463,7 +1517,15 @@ export class SessionService {
           parseComplete = false
           continue
         }
-        if (omission) {
+        if (options.trimLineNumbers) {
+          options.trimLineNumbers.push(lineNumber)
+          // Only the owning prompt is needed to remove its snapshot or update.
+          if (entry.type === 'file-history-snapshot') {
+            entry = { type: entry.type, messageId: entry.messageId, snapshot: { messageId: entry.snapshot?.messageId } }
+          } else {
+            omitEntryToolOutputs(entry, agentToolUseIds)
+          }
+        } else if (omission) {
           // Snapshots are read (and charged) on their own and never become messages.
           if (entry.type === 'file-history-snapshot') continue
           chargeRetained(omission, omitEntryToolOutputs(entry, agentToolUseIds)
@@ -2027,15 +2089,17 @@ export class SessionService {
     const line = entries.map(item => JSON.stringify(item)).join('\n') + '\n'
     // A delayed title/notification must not recreate a transcript removed by
     // retention cleanup after lookup. Metadata relocation opts into creation.
-    let handle: fs.FileHandle
+    const pending = SessionService.pendingAppends
+    pending.set(filePath, (pending.get(filePath) ?? 0) + 1)
+    let handle: fs.FileHandle | undefined
     try {
-      handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND |
-        (entry.type === 'session-meta' && !expectedVersion ? constants.O_CREAT : 0))
-    } catch (error) {
-      if (!expectedVersion && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
-      throw error
-    }
-    try {
+      try {
+        handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND |
+          (entry.type === 'session-meta' && !expectedVersion ? constants.O_CREAT : 0))
+      } catch (error) {
+        if (!expectedVersion && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
+        throw error
+      }
       if (expectedVersion) {
         const stat = await handle.stat({ bigint: true })
         if (expectedVersion !== `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}` ||
@@ -2049,7 +2113,10 @@ export class SessionService {
       if (expectedVersion) await handle.sync()
       return line
     } finally {
-      await handle.close()
+      const remaining = pending.get(filePath)! - 1
+      if (remaining) pending.set(filePath, remaining)
+      else pending.delete(filePath)
+      await handle?.close()
     }
   }
 
@@ -2196,6 +2263,8 @@ export class SessionService {
     workDir: string | null
     fallbackProjectDir?: string
   }): Promise<string | null> {
+    // Named phone projects are separate workspaces, even under a shared .git.
+    if (isMobileSidecar()) return workDir || null
     const candidate = worktreeSession?.originalCwd ||
       repository?.repoRoot ||
       workDir ||
@@ -3207,13 +3276,14 @@ export class SessionService {
     }
 
     this.syncSharedMutationEpoch()
-    return this.findSessionFilesFromFiles(sessionId)
+    const matches = await this.findSessionFilesFromFiles(sessionId)
+    return matches.map(({ filePath, projectDir }) => ({ filePath, projectDir }))
   }
 
   private async findSessionFilesFromFiles(
     sessionId: string,
     strict = false,
-  ): Promise<Array<{ filePath: string; projectDir: string }>> {
+  ): Promise<Array<SessionFileMatch & { stat: Stats }>> {
     const onReadError = (error: unknown): 'drop' => {
       if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       return 'drop'
@@ -3228,7 +3298,7 @@ export class SessionService {
       return []
     }
 
-    const matches: Array<{ filePath: string; projectDir: string; mtimeMs: number }> = []
+    const matches: Array<SessionFileMatch & { mtimeMs: number; stat: Stats }> = []
     for (const dir of projectDirs) {
       const filePath = path.join(projectsDir, dir, `${sessionId}.jsonl`)
       try {
@@ -3237,15 +3307,16 @@ export class SessionService {
         if (strict && !(await fs.stat(path.join(projectsDir, dir))).isDirectory()) continue
         const stat = await fs.stat(filePath)
         if (strict && !stat.isFile()) throw Object.assign(new Error('Session transcript is not a regular file'), { code: 'INVALID_SESSION_TRANSCRIPT' })
-        matches.push({ filePath, projectDir: dir, mtimeMs: stat.mtimeMs })
+        matches.push({ filePath, projectDir: dir, mtimeMs: stat.mtimeMs, stat })
       } catch (error) {
         onReadError(error)
         continue
       }
     }
 
-    const ranked = await this.rankSessionFileMatches(matches, onReadError)
-    return ranked!.map(({ filePath, projectDir }) => ({ filePath, projectDir }))
+    // Strict callers need all candidates, never a content-based choice between originals.
+    if (strict) return matches
+    return (await this.rankSessionFileMatches(matches, onReadError))!
   }
 
   async findSessionFile(
@@ -3265,8 +3336,8 @@ export class SessionService {
     return (await this.findSessionFilesFromFiles(sessionId, true)).length > 0
   }
 
-  private isValidSessionId(id: string): boolean {
-    // UUID v4 format
+  /** Only UUIDs name product transcripts. Legacy named WebSocket channels have no file. */
+  isValidSessionId(id: string): boolean {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
   }
 
@@ -3690,6 +3761,82 @@ export class SessionService {
     const contextState = createTranscriptContextAccumulator()
     const usageLedger: UsageLedger = new Map()
 
+    const addUsage = (entry: RawEntry, report: ReturnType<typeof usageReports>[number]) => {
+      const { model } = report
+      const increment = claimUsageRecord(entry, usageLedger, report)
+      if (!increment || increment.isEmpty) return
+
+      const canonical = getCanonicalName(model)
+      if (!Object.prototype.hasOwnProperty.call(MODEL_COSTS, canonical)) {
+        hasUnknownModelCost = true
+      }
+
+      const priceTokens = (tokens: Required<PricedTokens>) =>
+        calculateUSDCost(model, {
+          input_tokens: tokens.inputTokens,
+          output_tokens: tokens.outputTokens,
+          cache_read_input_tokens: tokens.cacheReadInputTokens,
+          cache_creation_input_tokens: tokens.cacheCreationInputTokens,
+          server_tool_use: { web_search_requests: tokens.webSearchRequests },
+          speed: report.speed,
+        } as Parameters<typeof calculateUSDCost>[1])
+      // Billed as cost(running total) - cost(already counted) so a prompt-length tier is decided by
+      // the whole reply rather than by whichever fragment arrived last.
+      const costUSD =
+        priceTokens(increment.total) -
+        (increment.previous ? priceTokens(increment.previous) : 0)
+      const {
+        inputTokens: addedInput,
+        outputTokens: addedOutput,
+        cacheReadInputTokens: addedCacheRead,
+        cacheCreationInputTokens: addedCacheCreation,
+        webSearchRequests: addedWebSearch,
+      } = increment.delta
+
+      let modelUsage = models.get(model)
+      if (!modelUsage) {
+        modelRuntimeHints.set(model, { runtimeProviderId, runtimeModelId })
+        if (models.size >= 64 || model.length > 512) throw new ApiError(413, 'Usage inspection exceeds its model budget', 'HISTORY_INSPECTION_LIMIT')
+        modelUsage = {
+          model,
+          displayName: canonical,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          webSearchRequests: 0,
+          costUSD: 0,
+          costDisplay: '$0.0000',
+          contextWindow: 0,
+          maxOutputTokens: getModelMaxOutputTokens(model).default,
+        }
+        models.set(model, modelUsage)
+      }
+
+      modelUsage.inputTokens += addedInput
+      modelUsage.outputTokens += addedOutput
+      modelUsage.cacheReadInputTokens += addedCacheRead
+      modelUsage.cacheCreationInputTokens += addedCacheCreation
+      modelUsage.webSearchRequests += addedWebSearch
+      modelUsage.costUSD += costUSD
+      modelUsage.costDisplay = this.formatCost(modelUsage.costUSD)
+
+      totalCostUSD += costUSD
+      totalInputTokens += addedInput
+      totalOutputTokens += addedOutput
+      totalCacheReadInputTokens += addedCacheRead
+      totalCacheCreationInputTokens += addedCacheCreation
+      totalWebSearchRequests += addedWebSearch
+
+      if (entry.timestamp) {
+        const time = Date.parse(entry.timestamp)
+        if (!Number.isNaN(time)) {
+          firstUsageAt = firstUsageAt === null ? time : Math.min(firstUsageAt, time)
+          lastUsageAt = lastUsageAt === null ? time : Math.max(lastUsageAt, time)
+        }
+      }
+    }
+
     await this.streamJsonlFile(found.filePath, (entry) => {
       if (entry.runtimeUsage && entry.sessionId === sessionId) {
         const parsed = runtimeUsageRecord.safeParse(entry.runtimeUsage)
@@ -3771,94 +3918,9 @@ export class SessionService {
       const model = entry.message?.model
       if (!usage || typeof model !== 'string') return
 
-      const inputTokens = typeof usage.input_tokens === 'number' ? usage.input_tokens : 0
-      const outputTokens = typeof usage.output_tokens === 'number' ? usage.output_tokens : 0
-      const cacheReadInputTokens = typeof usage.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : 0
-      const cacheCreationInputTokens = typeof usage.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0
-      const webSearchRequests = typeof usage.server_tool_use?.web_search_requests === 'number'
-        ? usage.server_tool_use.web_search_requests
-        : 0
-
-      // Fork-inherited lines are skipped, and the usage objects of a multi-block reply are folded
-      // into one running total so only the part not yet counted is billed.
-      const increment = claimUsageRecord(entry, usageLedger, {
-        inputTokens,
-        outputTokens,
-        cacheReadInputTokens,
-        cacheCreationInputTokens,
-        webSearchRequests,
-      })
-      if (!increment || increment.isEmpty) return
-
-      const canonical = getCanonicalName(model)
-      if (!Object.prototype.hasOwnProperty.call(MODEL_COSTS, canonical)) {
-        hasUnknownModelCost = true
-      }
-
-      const priceTokens = (tokens: Required<PricedTokens>) =>
-        calculateUSDCost(model, {
-          input_tokens: tokens.inputTokens,
-          output_tokens: tokens.outputTokens,
-          cache_read_input_tokens: tokens.cacheReadInputTokens,
-          cache_creation_input_tokens: tokens.cacheCreationInputTokens,
-          server_tool_use: { web_search_requests: tokens.webSearchRequests },
-          speed: usage.speed,
-        } as Parameters<typeof calculateUSDCost>[1])
-      // Billed as cost(running total) - cost(already counted) so a prompt-length tier is decided by
-      // the whole reply rather than by whichever fragment arrived last.
-      const costUSD =
-        priceTokens(increment.total) -
-        (increment.previous ? priceTokens(increment.previous) : 0)
-      const {
-        inputTokens: addedInput,
-        outputTokens: addedOutput,
-        cacheReadInputTokens: addedCacheRead,
-        cacheCreationInputTokens: addedCacheCreation,
-        webSearchRequests: addedWebSearch,
-      } = increment.delta
-
-      let modelUsage = models.get(model)
-      if (!modelUsage) {
-        modelRuntimeHints.set(model, { runtimeProviderId, runtimeModelId })
-        if (models.size >= 64 || model.length > 512) throw new ApiError(413, 'Usage inspection exceeds its model budget', 'HISTORY_INSPECTION_LIMIT')
-        modelUsage = {
-          model,
-          displayName: canonical,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadInputTokens: 0,
-          cacheCreationInputTokens: 0,
-          webSearchRequests: 0,
-          costUSD: 0,
-          costDisplay: '$0.0000',
-          contextWindow: 0,
-          maxOutputTokens: getModelMaxOutputTokens(model).default,
-        }
-        models.set(model, modelUsage)
-      }
-
-      modelUsage.inputTokens += addedInput
-      modelUsage.outputTokens += addedOutput
-      modelUsage.cacheReadInputTokens += addedCacheRead
-      modelUsage.cacheCreationInputTokens += addedCacheCreation
-      modelUsage.webSearchRequests += addedWebSearch
-      modelUsage.costUSD += costUSD
-      modelUsage.costDisplay = this.formatCost(modelUsage.costUSD)
-
-      totalCostUSD += costUSD
-      totalInputTokens += addedInput
-      totalOutputTokens += addedOutput
-      totalCacheReadInputTokens += addedCacheRead
-      totalCacheCreationInputTokens += addedCacheCreation
-      totalWebSearchRequests += addedWebSearch
-
-      if (entry.timestamp) {
-        const time = Date.parse(entry.timestamp)
-        if (!Number.isNaN(time)) {
-          firstUsageAt = firstUsageAt === null ? time : Math.min(firstUsageAt, time)
-          lastUsageAt = lastUsageAt === null ? time : Math.max(lastUsageAt, time)
-        }
-      }
+      // Advisor calls contribute to session costs, never to the primary
+      // model's context window. Deduplicate their content blocks independently.
+      for (const report of usageReports(model, usage)) addUsage(entry, report)
     })
 
     const workDir = latestWorkDir || latestCwd || this.desanitizePath(found.projectDir) || process.cwd()
@@ -4022,7 +4084,9 @@ export class SessionService {
     for (const row of indexedRows) {
       // Thousands of sessions normally share a handful of workspaces. Resolve
       // each candidate once, preserving the same worktree/git boundary as list.
-      const candidate = row.worktreeSession?.originalCwd || row.repository?.repoRoot || row.workDir || this.desanitizePath(row.projectPath)
+      const candidate = isMobileSidecar()
+        ? row.workDir
+        : row.worktreeSession?.originalCwd || row.repository?.repoRoot || row.workDir || this.desanitizePath(row.projectPath)
       const key = JSON.stringify([candidate, Boolean(row.workDir)])
       let root = roots.get(key)
       if (!roots.has(key)) {
@@ -4892,7 +4956,9 @@ export class SessionService {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
     }
     const mediaRefs = options.mediaRefs === true && !options.full
-    const result = await readBoundedHistoryPage(found.filePath, mediaRefs ? { ...options, measure: measureEntryWithMediaRefs } : options)
+    const result = await readBoundedHistoryPage(found.filePath, {
+      ...options, projectFileResults: true, measure: mediaRefs ? measureEntryWithMediaRefs : undefined,
+    })
     // A referenced-session read only needs the records on this page. Building
     // the ownership index scans the transcript from the start, which is what
     // stalls the shared server while a model pages backward.
@@ -5386,22 +5452,41 @@ export class SessionService {
     return { sessionId, workDir: absWorkDir, agentProfile }
   }
 
-  /**
-   * Delete a session's JSONL file.
-   */
-  async deleteSession(sessionId: string): Promise<void> {
-    return this.withMetadataMutation(sessionId, () => this.deleteSessionUnderLock(sessionId))
+  private assertDeletionDirectory(filePath: string): void {
+    if (!lstatSync(this.getProjectsDir()).isDirectory() || !lstatSync(path.dirname(filePath)).isDirectory()) {
+      throw ApiError.conflict('Cannot delete a session through a linked project directory')
+    }
   }
 
-  private async deleteSessionUnderLock(sessionId: string): Promise<void> {
-    const found = await this.findSessionFile(sessionId)
-    if (!found && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId)) &&
-      !this.knownSessions.has(this.memorySessionKey(sessionId))) {
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
-    }
+  async deleteSession(sessionId: string, reserve?: ReserveSessionDeletion): Promise<void> {
+    if (!this.isValidSessionId(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
+    const key = this.memorySessionKey(sessionId)
+    return this.withMetadataMutation(sessionId, async () => {
+      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
+      const matches = await this.findSessionFilesFromFiles(sessionId, true)
+      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
+      if (matches.length > 1) throw ApiError.conflict('Multiple transcripts share this session ID')
+      const file = matches[0]
+      if (!file && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
+      if (file) {
+        this.assertDeletionDirectory(file.filePath)
+        const current = lstatSync(file.filePath)
+        if (!current.isFile() || current.dev !== file.stat.dev || current.ino !== file.stat.ino) {
+          throw ApiError.conflict('Session transcript changed or is linked outside its project')
+        }
+      }
 
-    if (found) await fs.unlink(found.filePath)
-    this.forgetDeletedSession(sessionId, found?.filePath)
+      // Only a proven live target can acquire a rollback. Finish it under the
+      // same lock so a late batch failure cannot undo a later successful delete.
+      const rollback = reserve?.(sessionId)
+      try {
+        if (file) await fs.unlink(file.filePath)
+      } catch (error) {
+        rollback?.()
+        throw error
+      }
+      this.forgetDeletedSession(key, file?.filePath)
+    })
   }
 
   claimPlaceholder(sessionId: string): void {
@@ -5439,31 +5524,32 @@ export class SessionService {
         if (this.knownSessions.get(key) !== initial) throw claimed
         // No async gap between the last activity/version checks and unlink.
         if (file && version) {
+          this.assertDeletionDirectory(file.filePath)
           const stat = lstatSync(file.filePath, { bigint: true })
           if (!stat.isFile() || stat.dev !== version.dev || stat.ino !== version.ino ||
               stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) throw claimed
           unlinkSync(file.filePath)
         }
-        this.forgetDeletedSession(sessionId, file?.filePath)
+        this.forgetDeletedSession(key, file?.filePath)
       })
     })
   }
 
-  private forgetDeletedSession(sessionId: string, filePath?: string): void {
-    this.knownSessions.delete(this.memorySessionKey(sessionId))
-    this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-    this.privateTitles.delete(this.memorySessionKey(sessionId))
+  private forgetDeletedSession(key: string, filePath?: string): void {
+    this.knownSessions.delete(key)
+    this.memoryLaunchInfo.delete(key)
+    this.privateTitles.delete(key)
     if (filePath) this.sessionListSummaryCache.delete(filePath)
     this.invalidateSessionListCache()
   }
 
-  async deleteSessions(sessionIds: string[]): Promise<DeleteSessionsResult> {
+  async deleteSessions(sessionIds: string[], reserve?: ReserveSessionDeletion): Promise<DeleteSessionsResult> {
     const successes: string[] = []
     const failures: DeleteSessionFailure[] = []
 
     const results = await Promise.all(sessionIds.map(async (sessionId) => {
       try {
-        await this.deleteSession(sessionId)
+        await this.deleteSession(sessionId, reserve)
         return { type: 'success' as const, sessionId }
       } catch (error) {
         return {
@@ -5566,6 +5652,21 @@ export class SessionService {
     const found = await this.findSessionFile(sessionId)
     if (!found) return null
 
+    if (this.getUsableIndexMode() === 'on' && this.localIndexGateway.getSessionSummaryCandidate) {
+      const { filePath, projectDir } = found
+      const stat = await fs.stat(filePath)
+      const key = `${filePath}\0${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+      let request = this.indexedWorkDirs.get(key)
+      if (!request) {
+        request = this.readIndexedListSummary(filePath, projectDir, stat, 'workDir')
+          .then(summary => summary?.workDir ?? null)
+        this.indexedWorkDirs.set(key, request)
+        if (this.indexedWorkDirs.size > 32) this.indexedWorkDirs.delete(this.indexedWorkDirs.keys().next().value!)
+      }
+      const workDir = await request
+      if (workDir) return workDir
+      if (this.indexedWorkDirs.get(key) === request) this.indexedWorkDirs.delete(key)
+    }
     const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
     return projection.launchInfo.workDir || null
   }
@@ -5720,6 +5821,7 @@ export class SessionService {
       await Promise.allSettled(pendingWrites.map((pending) => pending.promise))
 
       const storedInfo = await this.getSessionLaunchInfo(sessionId)
+      if (!storedInfo && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
       const executionBinding = clearedExecutionBinding(storedInfo?.executionBinding)
       if (!persist || !this.shouldPersistSession()) {
         const workDir = fallbackWorkDir && normalizeDriveRootPathForPlatform(fallbackWorkDir)
@@ -6211,7 +6313,7 @@ export class SessionService {
       if (!prewarm) this.claimPlaceholder(sessionId)
       const receipt = this.knownSessions.get(key)
       const projectDir = this.sanitizePath(workDir)
-      const previousInfo = storedInfo ?? (!persist ? {
+      const previousInfo = storedInfo ?? (!persist && this.hasSessionLifetime(sessionId) ? {
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
         projectDir, workDir, transcriptMessageCount: 0, customTitle: null,
       } : null)
@@ -6434,17 +6536,33 @@ export class SessionService {
   async trimSessionMessagesFrom(
     sessionId: string,
     startMessageId: string,
+    options: { signal?: AbortSignal; beforeCommit?: () => Promise<void> } = {},
   ): Promise<TrimSessionResult> {
+    return this.withMetadataMutation(sessionId, () =>
+      this.trimSessionUnderLock(sessionId, startMessageId, options),
+    )
+  }
+
+  private async trimSessionUnderLock(
+    sessionId: string,
+    startMessageId: string,
+    { signal, beforeCommit }: { signal?: AbortSignal; beforeCommit?: () => Promise<void> },
+  ): Promise<TrimSessionResult> {
+    signal?.throwIfAborted()
     const found = await this.findSessionFile(sessionId)
     if (!found) {
       throw ApiError.notFound(`Session not found: ${sessionId}`)
     }
 
-    const entries = await this.readJsonlFile(found.filePath)
+    const transcriptStats = await fs.lstat(found.filePath, { bigint: true })
+    if (!transcriptStats.isFile()) throw ApiError.conflict('Session transcript is no longer a file.')
+    const trimLineNumbers: number[] = []
+    const { entries } = await this.readJsonlFileWithDiagnostics(found.filePath, { signal, trimLineNumbers })
     const activeMessages = this.entriesToMessages(entries)
     const startIndex = activeMessages.findIndex((message) => message.id === startMessageId)
+    const targetRow = entries.findLastIndex(entry => entry.uuid === startMessageId)
 
-    if (startIndex < 0) {
+    if (startIndex < 0 || targetRow < 0) {
       throw ApiError.badRequest(`Message not found in active session chain: ${startMessageId}`)
     }
 
@@ -6481,7 +6599,21 @@ export class SessionService {
     }
 
     const removedIds = new Set(removedMessageIds)
-    const kept = (entry: RawEntry): boolean => {
+    const kept = (entry: RawEntry, index: number): boolean => {
+      // Resume replays these records even when their parent was removed.
+      // Session settings, titles and unrecognized extensions are independent.
+      if (index > targetRow && (
+        (entry.type === 'system' && (entry.subtype === 'compact_boundary' || entry.snipMetadata !== undefined)) ||
+        entry.type === 'marble-origami-commit' || entry.type === 'marble-origami-snapshot' ||
+        entry.type === 'last-prompt' || entry.type === 'task-summary'
+      )) return false
+      if (entry.type === 'attribution-snapshot') return !removedIds.has(entry.messageId ?? '')
+      if (entry.type === 'summary' && typeof entry.leafUuid === 'string') return !removedIds.has(entry.leafUuid)
+      if (entry.type === 'file-history-snapshot') {
+        // Updates may be keyed by a tool call while the nested snapshot
+        // identifies the prompt. Neither may survive removal of its owner.
+        return !removedIds.has(entry.snapshot?.messageId ?? '') && !removedIds.has(entry.messageId ?? '')
+      }
       if (typeof entry.uuid !== 'string') return true
       if (removedIds.has(entry.uuid)) return false
       if (
@@ -6492,41 +6624,34 @@ export class SessionService {
       }
       return true
     }
-    // Copy the original lines that survive. Re-serializing every retained entry
-    // would hold the whole transcript as one string on the request thread.
-    const transcriptStats = await fs.stat(found.filePath)
+    const removedLines = new Set<number>()
+    entries.forEach((entry, index) => {
+      if (!kept(entry, index)) removedLines.add(trimLineNumbers[index]!)
+    })
     const tempFilePath = `${found.filePath}.rewind-${crypto.randomUUID()}.tmp`
-    const output = createWriteStream(tempFilePath, { mode: transcriptStats.mode })
-    let failed = false
-    const fail = (error: Error) => { if (!failed) { failed = true; output.destroy(error) } }
+    let staged = false
+    const output = createWriteStream(tempFilePath, { flags: 'wx', mode: Number(transcriptStats.mode) })
+    output.once('open', () => { staged = true })
     try {
-      await new Promise<void>((resolve, reject) => {
-        output.on('error', reject)
-        output.on('finish', resolve)
-        void (async () => {
-          const input = createReadStream(found.filePath, { encoding: 'utf8' })
-          try {
-            for await (const line of createInterface({ input, crlfDelay: Infinity })) {
-              if (line.trim()) {
-                try {
-                  if (!kept(JSON.parse(line) as RawEntry)) continue
-                } catch { /* Keep a line the transcript reader would also keep. */ }
-              }
-              if (!output.write(`${line}\n`)) await new Promise<void>(resume => output.once('drain', resume))
-            }
-            output.end()
-          } catch (error) {
-            fail(error instanceof Error ? error : new Error(String(error)))
-          } finally {
-            input.destroy()
-          }
-        })()
-      })
-      if (!this.shouldPersistSession()) return { removedCount: 0, removedMessageIds: [] }
-      await fs.rename(tempFilePath, found.filePath)
+      await pipeline(retainedTranscriptBytes(found.filePath, removedLines, signal), output, { signal })
+      if (!this.shouldPersistSession()) {
+        if (beforeCommit) throw ApiError.conflict('History retention changed during rewind.')
+        return { removedCount: 0, removedMessageIds: [] }
+      }
+      await beforeCommit?.()
+      signal?.throwIfAborted()
+      // Checking all agent transcripts can take long enough for the parent
+      // to change again. Leave no async gap before publishing the trim.
+      const current = lstatSync(found.filePath, { bigint: true, throwIfNoEntry: false })
+      if (SessionService.pendingAppends.has(found.filePath) || !current?.isFile() ||
+          !isSameFileIdentity(transcriptStats, current) || current.size !== transcriptStats.size ||
+          current.mtimeNs !== transcriptStats.mtimeNs || current.ctimeNs !== transcriptStats.ctimeNs) {
+        throw new ApiError(409, 'The session changed. Review the rewind preview again.', 'REWIND_PREVIEW_CHANGED')
+      }
+      renameSync(tempFilePath, found.filePath)
+      staged = false
     } finally {
-      output.destroy()
-      await fs.rm(tempFilePath, { force: true })
+      if (staged) await fs.rm(tempFilePath, { force: true })
     }
     this.invalidateSessionListCache()
 

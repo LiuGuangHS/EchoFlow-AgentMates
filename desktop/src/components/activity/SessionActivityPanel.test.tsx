@@ -65,6 +65,9 @@ vi.mock('../../i18n', () => ({
       'session.activity.status.idle': 'Idle',
       'session.activity.status.error': 'Error',
       'workflows.agent.cached': 'Cached',
+      'workflows.agent.skipped': 'Skipped',
+      'agentTeams.phase.interrupted': 'Interrupted',
+      'agentTeams.inline.notStarted': 'Not started',
     }
 
     let text = translations[key] ?? key
@@ -1053,6 +1056,35 @@ describe('SessionActivityPanel', () => {
       screen.queryByRole('button', { name: /open run check response #2/i }),
     ).not.toBeInTheDocument()
     expect(screen.getByText('check response #2')).toBeInTheDocument()
+  })
+
+  it('separates workflow interruption, skip, queue and member errors from the run summary', () => {
+    const activity = model()
+    const base = { section: 'workflow' as const, group: 'Review', openable: false }
+    activity.sections.workflow.rows = [
+      { ...base, id: 'q', label: 'Waiting', status: 'pending', workflowStatus: 'queued' },
+      { ...base, id: 'u', label: 'Unscheduled', status: 'stopped', workflowStatus: 'notStarted' },
+      { ...base, id: 's', label: 'Skipped step', status: 'stopped', workflowStatus: 'skipped' },
+      { ...base, id: 'i', label: 'Partial', status: 'stopped', workflowStatus: 'interrupted', openable: true, toolUseId: 'agent:a1' },
+      { ...base, id: 'f', label: 'Compile', status: 'failed', workflowStatus: 'failed', summary: 'Check failed', openable: true, toolUseId: 'agent:a2' },
+      { ...base, id: 'd', label: 'Done', status: 'completed', workflowStatus: 'completed', summary: 'Private preview' },
+      { id: 'run', section: 'workflow', label: 'Validation', status: 'failed', summary: 'Invalid script', openable: false },
+      { id: 'stop', section: 'workflow', label: 'Cancelled run', status: 'stopped', openable: false },
+    ]
+    const open = vi.fn()
+    render(<SessionActivityPanel model={activity} open onClose={vi.fn()} onOpenSubagent={open} />)
+    for (const label of ['Queued', 'Not started', 'Skipped', 'Interrupted', 'Stopped', 'Check failed', 'Invalid script']) {
+      expect(screen.getByText(label)).toBeVisible()
+    }
+    const partial = screen.getByRole('button', { name: 'Open run Partial · Interrupted' })
+    expect(within(partial).getByTestId('agent-mascot')).toHaveAttribute('data-agent-mascot-tone', 'muted')
+    const failed = screen.getByRole('button', { name: 'Open run Compile · Failed' })
+    expect(failed).toHaveAccessibleDescription('Check failed')
+    expect(within(failed).getByTestId('agent-mascot')).toHaveAttribute('data-agent-mascot-tone', 'danger')
+    expect(screen.queryByRole('button', { name: /Waiting|Unscheduled|Validation/ })).toBeNull()
+    expect(screen.queryByText('Private preview')).toBeNull()
+    fireEvent.click(partial)
+    expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ toolUseId: 'agent:a1' }))
   })
 
   it('labels a cached workflow agent explicitly instead of calling it merely completed', () => {

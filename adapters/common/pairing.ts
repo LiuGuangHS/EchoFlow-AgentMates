@@ -7,10 +7,9 @@
  */
 
 import * as fs from 'node:fs'
-import { getEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot.js'
-import * as path from 'node:path'
 import * as crypto from 'node:crypto'
-import type { PairedUser, PairingState } from './config.js'
+import { lockSync } from '../../src/utils/lockfile.js'
+import { getAdapterConfigPath, type PairedUser, type PairingState } from './config.js'
 
 const SAFE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789' // 排除 0/O/1/I/L
 export type ImPlatform =
@@ -49,28 +48,25 @@ function recordFailedAttempt(userId: string | number): void {
   }
 }
 const CODE_LENGTH = 6
-const CODE_TTL_MS = 60 * 60 * 1000 // 60 minutes
-
-function getConfigPath(): string {
-  const configDir = getEchoFlowConfigDir()
-  return path.join(configDir, 'adapters.json')
-}
 
 function readConfigFile(): Record<string, any> {
   try {
-    return JSON.parse(fs.readFileSync(getConfigPath(), 'utf-8'))
+    return JSON.parse(fs.readFileSync(getAdapterConfigPath(), 'utf-8'))
   } catch {
     return {}
   }
 }
 
 function writeConfigFile(data: Record<string, any>): void {
-  const filePath = getConfigPath()
-  const dir = path.dirname(filePath)
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const filePath = getAdapterConfigPath()
   const tmp = `${filePath}.tmp.${crypto.randomBytes(8).toString('hex')}`
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 })
-  fs.renameSync(tmp, filePath)
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
+    fs.renameSync(tmp, filePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') fs.rmSync(tmp, { force: true })
+    throw error
+  }
 }
 
 export function generatePairingCode(): string {
@@ -108,14 +104,13 @@ export function tryPair(
   senderInfo: { userId: string | number; displayName: string },
   platform: ImPlatform,
 ): boolean {
-  const file = readConfigFile()
-  const pairing: PairingState = file.pairing ?? { code: null, expiresAt: null, createdAt: null }
+  const pairing: PairingState | undefined = readConfigFile().pairing
 
   // 速率限制检查
   if (isRateLimited(senderInfo.userId)) return false
 
   // 检查配对码是否有效
-  if (!pairing.code || !pairing.expiresAt) return false
+  if (!pairing?.code || !pairing.expiresAt) return false
   if (Date.now() > pairing.expiresAt) return false
 
   // 比较（忽略大小写和空格）
@@ -125,7 +120,27 @@ export function tryPair(
     return false
   }
 
-  // 配对成功：写入 pairedUsers
+  // Keep the synchronous admission contract. A busy writer leaves the code
+  // untouched. Check the same issuance again after acquiring the server's lock.
+  let release: () => void
+  try {
+    release = lockSync(getAdapterConfigPath(), { realpath: false })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return false
+    throw error
+  }
+  try {
+    const file = readConfigFile()
+    const current: PairingState | undefined = file.pairing
+    if (!current || current.code !== pairing.code || current.createdAt !== pairing.createdAt ||
+        current.expiresAt !== pairing.expiresAt || Date.now() > pairing.expiresAt) return false
+    return savePairing(file, senderInfo, platform)
+  } finally {
+    release()
+  }
+}
+
+function savePairing(file: Record<string, any>, senderInfo: Pick<PairedUser, 'userId' | 'displayName'>, platform: ImPlatform): boolean {
   const platformConfig = file[platform] ?? {}
   const pairedUsers: PairedUser[] = platformConfig.pairedUsers ?? []
 
@@ -141,7 +156,7 @@ export function tryPair(
 
   // 更新 config
   file[platform] = { ...platformConfig, pairedUsers }
-  file.pairing = { code: null, expiresAt: null, createdAt: null } // 一次性使用
+  file.pairing = { ...file.pairing, code: null, expiresAt: null, createdAt: null } // 一次性使用
   writeConfigFile(file)
 
   return true

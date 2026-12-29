@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { ProviderService } from '../services/providerService.js'
+import { handleModelsApi } from '../api/models.js'
 
 const MODEL_MAPPING = {
   main: 'MiniMax-M3',
@@ -45,6 +46,387 @@ describe('provider settings isolation', () => {
       return false
     }
   }
+
+  async function addRelay(main: string) {
+    return service.addProvider({
+      name: 'Fixture', presetId: 'custom', baseUrl: 'https://relay.invalid', apiKey: 'fixture',
+      models: { ...MODEL_MAPPING, main },
+    })
+  }
+
+  async function currentModel(modelId?: string) {
+    const url = new URL('http://fixture.invalid/api/models/current')
+    const req = new Request(url, modelId ? { method: 'PUT', body: JSON.stringify({ modelId }) } : {})
+    const res = await handleModelsApi(req, url, ['api', 'models', 'current'])
+    expect(res.status).toBe(200)
+    return res.json()
+  }
+
+  async function withFailedWrite(file: string, run: () => Promise<void>, beforeFailure?: () => Promise<unknown>) {
+    const destination = path.join(tmpDir, file)
+    const renameFile = fs.rename
+    let concurrent: Promise<unknown> | undefined
+    const fail = spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (target === destination) {
+        // Start the independent writer inside the failure window. It waits for
+        // the pending receipt to be rolled back and the leases to be released.
+        concurrent = beforeFailure?.()
+        throw new Error('fixture write failed')
+      }
+      await renameFile(source, target)
+    })
+    try {
+      await run()
+      expect(fail.mock.calls.filter(([, to]) => to === destination)).toHaveLength(1)
+    } finally {
+      fail.mockRestore()
+      await concurrent
+    }
+  }
+
+  test('switching a saved provider replaces the previous explicit model and keeps the selected tier', async () => {
+    const first = await addRelay('claude-a:1m')
+    const second = await addRelay('vendor:family:0')
+    await service.updateManagedSettings({ model: 'old', extra: { keep: true }, env: { EXTRA: 'keep' } })
+    await service.activateProvider(first.id)
+    expect(await readEchoFlowSettings()).toMatchObject({
+      model: 'claude-a', modelContext: '1m', env: { ANTHROPIC_MODEL: 'claude-a:1m', CLAUDE_CODE_ATTRIBUTION_HEADER: '1' },
+    })
+    await service.activateProvider(second.id)
+    const settings = await readEchoFlowSettings()
+    expect(settings).toMatchObject({
+      model: 'vendor:family:0', extra: { keep: true },
+      env: { EXTRA: 'keep', ANTHROPIC_MODEL: 'vendor:family:0', CLAUDE_CODE_ATTRIBUTION_HEADER: '0' },
+    })
+    expect(settings).not.toHaveProperty('modelContext')
+    expect(await currentModel()).toMatchObject({ model: { id: 'vendor:family:0' } })
+    expect(await originalSettingsExists()).toBe(false)
+  })
+
+  test.each(['openai-official', 'grok-official', 'deepseek-account'])(
+    'commits %s mapping, attribution and tier in one managed settings write', async id => {
+      const models = { ...MODEL_MAPPING, main: 'vendor:family:1m' }
+      await service.updateOfficialProviderModels(id, models)
+      await service.updateManagedSettings({ other: true, env: { EXTRA: 'keep' } })
+      const rename = spyOn(fs, 'rename')
+      try {
+        await service.activateProvider(id)
+        const managed = path.join(tmpDir, 'echoflow-code', 'settings.json')
+        expect(rename.mock.calls.filter(([, to]) => to === managed)).toHaveLength(1)
+        expect(await readEchoFlowSettings()).toMatchObject({
+          model: 'vendor:family', modelContext: '1m', other: true,
+          env: { CLAUDE_CODE_ATTRIBUTION_HEADER: '0', EXTRA: 'keep' },
+        })
+        await service.updateOfficialProviderModels(id, { ...models, main: 'other[1m]' })
+        const edited = await readEchoFlowSettings()
+        expect(edited.model).toBe('other[1m]')
+        expect(edited).not.toHaveProperty('modelContext')
+        expect(rename.mock.calls.filter(([, to]) => to === managed)).toHaveLength(2)
+      } finally {
+        rename.mockRestore()
+      }
+    },
+  )
+
+  test('current model PUT preserves vendor colons and only splits the trailing context suffix', async () => {
+    const provider = await addRelay('start')
+    await service.activateProvider(provider.id)
+    for (const id of ['vendor:tag:1m', 'vendor:tag:0', 'org/model:free', 'a:1m:beta', 'other[1m]']) {
+      expect(await currentModel(id)).toEqual({ ok: true, model: id })
+      const settings = await readEchoFlowSettings()
+      if (id === 'vendor:tag:1m') {
+        expect(settings).toMatchObject({ model: 'vendor:tag', modelContext: '1m' })
+      } else {
+        expect(settings.model).toBe(id)
+        expect(settings).not.toHaveProperty('modelContext')
+      }
+      expect(await currentModel()).toMatchObject({ model: { id } })
+    }
+    await service.updateManagedSettings({ model: 'old', modelContext: 'tag:0' })
+    expect(await currentModel()).toMatchObject({ model: { id: 'old:tag:0' } })
+    await service.updateManagedSettings({ model: 'untouched', modelContext: 200000 })
+    expect(await currentModel()).toMatchObject({ model: { id: 'untouched' } })
+    expect((await readEchoFlowSettings()).modelContext).toBe(200000)
+  })
+
+  test('keeps an explicit managed account choice when only a secondary mapping changes', async () => {
+    const id = 'openai-official'
+    const mapping = await service.getOfficialProviderModels(id)
+    await service.activateProvider(id)
+    await currentModel('picked:1m')
+    await service.updateOfficialProviderModels(id, { ...mapping, sonnet: 'new-secondary' })
+    expect(await readEchoFlowSettings()).toMatchObject({
+      model: 'picked', modelContext: '1m',
+      env: { ANTHROPIC_MODEL: mapping.main, ANTHROPIC_DEFAULT_SONNET_MODEL: 'new-secondary' },
+    })
+  })
+
+  test('preserves a Claude user pick across alias edits, including recovery after a failed write', async () => {
+    const id = 'claude-official'
+    const mapping = await service.getOfficialProviderModels(id)
+    const file = path.join(tmpDir, 'settings.json')
+    await fs.writeFile(file, JSON.stringify({ env: { OTHER: 'keep' }, future: { enabled: true } }))
+    await currentModel('claude-picked:1m')
+    const before = await fs.readFile(file, 'utf8')
+    const edited = { ...mapping, main: ' ' + mapping.main + ' ', sonnet: 'claude-secondary' }
+    await withFailedWrite('settings.json', async () => {
+      await expect(service.updateOfficialProviderModels(id, edited)).rejects.toThrow('fixture write failed')
+    })
+    const reopened = new ProviderService()
+    expect(await reopened.getOfficialProviderModels(id)).toEqual(mapping)
+    expect(await fs.readFile(file, 'utf8')).toBe(before)
+    await reopened.updateOfficialProviderModels(id, edited)
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject({
+      model: 'claude-picked', modelContext: '1m', future: { enabled: true },
+      env: { OTHER: 'keep', ANTHROPIC_MODEL: mapping.main, ANTHROPIC_DEFAULT_SONNET_MODEL: edited.sonnet },
+    })
+  })
+
+  test('selects the new Claude main and tier only on a main change or explicit activation', async () => {
+    const id = 'claude-official'
+    const mapping = { ...MODEL_MAPPING, main: 'claude-main:1m' }
+    const read = async () => JSON.parse(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf8'))
+    await service.updateOfficialProviderModels(id, mapping)
+    expect(await read()).toMatchObject({ model: 'claude-main', modelContext: '1m', env: { ANTHROPIC_MODEL: mapping.main } })
+    await currentModel('claude-picked')
+    await service.updateOfficialProviderModels(id, { ...mapping, opus: 'claude-other' })
+    expect((await read()).model).toBe('claude-picked')
+    await service.activateOfficial()
+    expect(await read()).toMatchObject({ model: 'claude-main', modelContext: '1m' })
+    await service.updateOfficialProviderModels(id, { ...mapping, main: 'vendor:version:0' })
+    const saved = await read()
+    expect(saved.model).toBe('vendor:version:0')
+    expect(saved).not.toHaveProperty('modelContext')
+  })
+
+  test('retains legacy user fields and follows the configured Claude main when the pick is empty', async () => {
+    const id = 'claude-official'
+    const mapping = await service.getOfficialProviderModels(id)
+    const file = path.join(tmpDir, 'settings.json')
+    await fs.writeFile(file, JSON.stringify({ model: '', modelContext: 'stale', theme: 'legacy' }))
+    await service.updateOfficialProviderModels(id, { ...mapping, haiku: 'quick' })
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(saved).toMatchObject({ model: mapping.main, theme: 'legacy' })
+    expect(saved).not.toHaveProperty('modelContext')
+    await service.updateOfficialProviderModels(id, { ...mapping, main: 'claude-next' })
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).model).toBe('claude-next')
+  })
+
+  test('keeps a manual pick across unrelated edits until the saved main changes', async () => {
+    const provider = await addRelay('default')
+    await service.activateProvider(provider.id)
+    await currentModel('claude-picked:1m')
+    await service.updateProvider(provider.id, { models: { ...provider.models, opus: 'other' } })
+    await service.updateProvider(provider.id, { notes: 'new' })
+    expect(await readEchoFlowSettings()).toMatchObject({
+      model: 'claude-picked', modelContext: '1m', env: { CLAUDE_CODE_ATTRIBUTION_HEADER: '1' },
+    })
+    await service.updateProvider(provider.id, { models: { ...provider.models, main: 'new-default' } })
+    const settings = await readEchoFlowSettings()
+    expect(settings).toMatchObject({ model: 'new-default', env: { CLAUDE_CODE_ATTRIBUTION_HEADER: '0' } })
+    expect(settings).not.toHaveProperty('modelContext')
+  })
+
+  test.each(['settings.json', 'providers.json'])('recovers a failed switch on %s and permits an explicit retry', async file => {
+    const a = await addRelay('old')
+    const b = await addRelay('new:1m')
+    await service.activateProvider(a.id)
+    await currentModel('chosen')
+    const previous = await readEchoFlowSettings()
+    await withFailedWrite(path.join('echoflow-code', file), async () => {
+      await expect(service.activateProvider(b.id)).rejects.toThrow('fixture write failed')
+    })
+    const reopened = new ProviderService()
+    expect((await reopened.listProviders()).activeId).toBe(a.id)
+    expect(await readEchoFlowSettings()).toEqual(previous)
+    await reopened.activateProvider(b.id)
+    expect((await reopened.listProviders()).activeId).toBe(b.id)
+    expect(await readEchoFlowSettings()).toMatchObject({ model: 'new', modelContext: '1m' })
+  })
+
+  test('a failed managed write also restores the previous active mapping for a retry', async () => {
+    const provider = await addRelay('initial')
+    await service.activateProvider(provider.id)
+    await currentModel('manual')
+    const models = { ...provider.models, main: 'replacement' }
+    await withFailedWrite('echoflow-code/settings.json', async () => {
+      await expect(service.updateProvider(provider.id, { models })).rejects.toThrow('fixture write failed')
+    })
+    expect((await service.getProvider(provider.id)).models.main).toBe('initial')
+    expect((await readEchoFlowSettings()).model).toBe('manual')
+    await service.updateProvider(provider.id, { models })
+    expect((await readEchoFlowSettings()).model).toBe('replacement')
+  })
+
+  test('recovers a failed switch without undoing an independent provider addition', async () => {
+    const a = await addRelay('old')
+    const b = await addRelay('new')
+    await service.activateProvider(a.id)
+    await withFailedWrite('echoflow-code/settings.json', async () => {
+      await expect(service.activateProvider(b.id)).rejects.toThrow('fixture write failed')
+    }, () => addRelay('independent'))
+    const { providers, activeId } = await service.listProviders()
+    expect(activeId).toBe(a.id)
+    expect(providers.map(item => item.models.main)).toContain('independent')
+  })
+
+  test('restores managed env and selection if activating Claude fails to write user settings', async () => {
+    const provider = await addRelay('main')
+    await service.activateProvider(provider.id)
+    await currentModel('manual')
+    const before = await readEchoFlowSettings()
+    await withFailedWrite('settings.json', async () => {
+      await expect(service.activateOfficial()).rejects.toThrow('fixture write failed')
+    }, () => service.updateManagedSettings({ env: { EXTRA: 'concurrent' } }))
+    expect((await service.listProviders()).activeId).toBe(provider.id)
+    expect(await readEchoFlowSettings()).toEqual({ ...before, env: { ...before.env as object, EXTRA: 'concurrent' } })
+    expect(await originalSettingsExists()).toBe(false)
+    await service.activateOfficial()
+    expect((await service.listProviders()).activeId).toBeNull()
+  })
+
+  test.each([true, false])('rejects an external provider switch while staging a model pick (custom=%s)', async custom => {
+    const provider = await addRelay('initial')
+    if (custom) await service.activateProvider(provider.id)
+    else await service.activateOfficial()
+    const dir = path.join(tmpDir, 'echoflow-code')
+    const index = path.join(dir, 'providers.json')
+    const settings = path.join(custom ? dir : tmpDir, 'settings.json')
+    const previous = await fs.readFile(settings)
+    const saved = JSON.parse(await fs.readFile(index, 'utf8'))
+    const external = JSON.stringify({ ...saved, activeId: custom ? null : provider.id })
+    const writeFile = fs.writeFile
+    const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await writeFile(...args)
+      if (String(args[0]).startsWith(settings + '.tmp.')) await writeFile(index, external)
+    })
+    try {
+      const url = new URL('http://fixture.invalid/api/models/current')
+      const put = new Request(url, { method: 'PUT', body: JSON.stringify({ modelId: 'stale-selection' }) })
+      expect((await handleModelsApi(put, url, ['api', 'models', 'current'])).status).toBe(409)
+    } finally {
+      write.mockRestore()
+    }
+    expect(await fs.readFile(index, 'utf8')).toBe(external)
+    expect(await fs.readFile(settings)).toEqual(previous)
+    expect((await fs.readdir(path.dirname(settings))).filter(name => name.startsWith('settings.json.tmp.'))).toEqual([])
+  })
+
+  test('a rejected picker write preserves the current settings until an explicit retry', async () => {
+    const provider = await addRelay('main')
+    await service.activateProvider(provider.id)
+    const previous = await readEchoFlowSettings()
+    await withFailedWrite('echoflow-code/settings.json', async () => {
+      const url = new URL('http://fixture.invalid/api/models/current')
+      const put = new Request(url, { method: 'PUT', body: JSON.stringify({ modelId: 'retry' }) })
+      expect((await handleModelsApi(put, url, ['api', 'models', 'current'])).status).toBe(500)
+    })
+    expect(await readEchoFlowSettings()).toEqual(previous)
+    await currentModel('retry')
+    expect((await readEchoFlowSettings()).model).toBe('retry')
+  })
+
+  test('publishes the selected provider last and carries forward independent imports and reorders', async () => {
+    const first = await addRelay('first')
+    const second = await addRelay('second')
+    await service.activateProvider(first.id)
+    const dir = path.join(tmpDir, 'echoflow-code')
+    const renameFile = fs.rename
+    const other = new ProviderService()
+    let edits: Promise<void> | undefined
+    const rename = spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (target === path.join(dir, 'settings.json')) {
+        const index = JSON.parse(await fs.readFile(path.join(dir, 'providers.json'), 'utf8'))
+        expect(index.activeId).toBe(first.id)
+        await expect(other.getManagedSettings()).rejects.toMatchObject({ statusCode: 409 })
+        edits = addRelay('third').then(async third => {
+          await other.reorderProviders([third.id, second.id, first.id])
+        })
+      }
+      await renameFile(source, target)
+    })
+    try {
+      await service.activateProvider(second.id)
+    } finally {
+      rename.mockRestore()
+      await edits
+    }
+    const saved = await other.listProviders()
+    expect(saved.providers.map(p => p.models.main)).toEqual(['third', 'second', 'first'])
+    expect(saved.activeId).toBe(second.id)
+    expect(await readEchoFlowSettings()).toMatchObject({ model: 'second', env: { ANTHROPIC_MODEL: 'second' } })
+  })
+
+  test('rejects an external index edit during a switch even if an independent import follows', async () => {
+    const first = await addRelay('first')
+    const second = await addRelay('second')
+    await service.activateProvider(first.id)
+    const dir = path.join(tmpDir, 'echoflow-code')
+    const index = path.join(dir, 'providers.json')
+    const managed = path.join(dir, 'settings.json')
+    const previous = await fs.readFile(managed)
+    const renameFile = fs.rename
+    let addition: Promise<unknown> | undefined
+    let replaced = false
+    const rename = spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (target === managed && !replaced) {
+        replaced = true
+        const data = JSON.parse(await fs.readFile(index, 'utf8'))
+        await fs.writeFile(index, JSON.stringify({ ...data, external: true }))
+        addition = addRelay('independent')
+      }
+      await renameFile(source, target)
+    })
+    try {
+      await expect(service.activateProvider(second.id)).rejects.toMatchObject({ statusCode: 409 })
+    } finally {
+      rename.mockRestore()
+      await addition
+    }
+    expect(JSON.parse(await fs.readFile(index, 'utf8'))).toMatchObject({ activeId: first.id, external: true })
+    expect((await service.listProviders()).providers.map(p => p.models.main)).toContain('independent')
+    expect(await fs.readFile(managed)).toEqual(previous)
+  })
+
+  test('orders the picker and a provider switch across service instances', async () => {
+    const first = await addRelay('first')
+    const second = await addRelay('second')
+    await service.activateProvider(first.id)
+    const ready = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const renameFile = fs.rename
+    const rename = spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+      if (target === path.join(tmpDir, 'echoflow-code', 'providers.json')) {
+        ready.resolve()
+        await release.promise
+      }
+      await renameFile(source, target)
+    })
+    const activation = service.activateProvider(second.id)
+    try {
+      await ready.promise
+      const managed = path.join(tmpDir, 'echoflow-code', 'settings.json')
+      const writes = () => rename.mock.calls.filter(([, to]) => to === managed).length
+      expect(writes()).toBe(1)
+      expect(await readEchoFlowSettings()).toMatchObject({ model: 'second', env: { ANTHROPIC_MODEL: 'second' } })
+      const index = JSON.parse(await fs.readFile(path.join(tmpDir, 'echoflow-code', 'providers.json'), 'utf8'))
+      expect(index.activeId).toBe(first.id)
+      await expect(service.getManagedSettings()).rejects.toMatchObject({ statusCode: 409 })
+      const choice = currentModel('explicit')
+      await Bun.sleep(10)
+      const earlyWrite = writes() !== 1
+      release.resolve()
+      await Promise.all([activation, choice])
+      expect(earlyWrite).toBe(false)
+      expect(writes()).toBe(2)
+      expect((await service.listProviders()).activeId).toBe(second.id)
+      expect(await readEchoFlowSettings()).toMatchObject({ model: 'explicit', env: { ANTHROPIC_MODEL: 'second' } })
+    } finally {
+      release.resolve()
+      rename.mockRestore()
+      await activation
+    }
+  })
 
   test('public cron history and task definitions use the default EchoFlow root without touching legacy sources', async () => {
     const child = Bun.spawn(['bun', '--no-env-file', '-e', `

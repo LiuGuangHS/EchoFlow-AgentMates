@@ -554,6 +554,25 @@ describe('Electron updater service', () => {
     expect(service.hasDownloadedUpdate()).toBe(true)
   })
 
+  it.each(['Started', 'Progress', 'Finished'])('isolates a closing window on %s from the other download subscriber', async phase => {
+    const local = fakeUpdater()
+    local.checkForUpdates.mockResolvedValue({ updateInfo: { version: '1.2.4' } })
+    local.downloadUpdate.mockImplementation(async () => local.emitProgress({ transferred: 42, total: 42 }))
+    const service = new ElectronUpdaterService(local)
+    await service.checkForUpdates()
+    const received: string[] = []
+    const closing = service.downloadUpdate(event => {
+      if (event.event === phase) throw new Error('renderer closed')
+    }, { subscriberKey: 'webContents:1' })
+    const watching = service.downloadUpdate(event => received.push(event.event), { subscriberKey: 'webContents:2' })
+    const [first, second] = await Promise.allSettled([closing, watching])
+    expect(first).toMatchObject({ status: 'rejected', reason: new Error('renderer closed') })
+    expect(second.status).toBe('fulfilled')
+    expect(received).toEqual(['Started', 'Progress', 'Finished'])
+    expect(local.downloadUpdate).toHaveBeenCalledTimes(1)
+    expect(service.hasDownloadedUpdate()).toBe(true)
+  })
+
   it('keeps a completed download cached across a same-version, same-proxy recheck', async () => {
     const local = fakeUpdater()
     local.checkForUpdates.mockResolvedValue({ updateInfo: { version: '1.2.4', body: 'Fixes' } })

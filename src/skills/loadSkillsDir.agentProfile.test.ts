@@ -1,7 +1,9 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { createSkillCommand } from './loadSkillsDir.js'
+import { getDefaultAppState, type AppState } from '../state/AppStateStore.js'
 import { getEmptyToolPermissionContext, type ToolUseContext } from '../Tool.js'
 import { setAgentProfile } from '../utils/agentProfile.js'
+import { createFileStateCacheWithSizeLimit } from '../utils/fileStateCache.js'
 import * as shell from '../utils/promptShellExecution.js'
 
 afterEach(() => setAgentProfile('standard'))
@@ -21,9 +23,27 @@ test('lean skill shell interpolation retains original permissions, standard uses
       hooks: undefined, executionContext: undefined, agent: undefined, paths: undefined, effort: undefined, shell: undefined,
     })
     if (skill.type !== 'prompt') throw new Error('expected prompt')
-    const permissions = getEmptyToolPermissionContext()
-    permissions.alwaysAllowRules.command = ['Read']
-    const context = { getAppState: () => ({ toolPermissionContext: permissions }) } as ToolUseContext
+    const permissions = {
+      ...getEmptyToolPermissionContext(),
+      alwaysAllowRules: { command: ['Read'] },
+    }
+    let state: AppState = { ...getDefaultAppState(), toolPermissionContext: permissions }
+    const context: ToolUseContext = {
+      options: {
+        mainLoopModel: 'test-model', agentDefinitions: state.agentDefinitions,
+        commands: [skill], tools: [], mcpClients: [], mcpResources: {},
+        thinkingConfig: { type: 'disabled' }, isNonInteractiveSession: true, debug: false, verbose: false,
+      },
+      getAppState: () => state,
+      setAppState: update => { state = update(state) },
+      abortController: new AbortController(),
+      readFileState: createFileStateCacheWithSizeLimit(),
+      messages: [],
+      setInProgressToolUseIDs: () => {},
+      setResponseLength: () => {},
+      updateFileHistoryState: () => {},
+      updateAttributionState: () => {},
+    }
     setAgentProfile('lean')
     await skill.getPromptForCommand('', context)
     setAgentProfile('standard')

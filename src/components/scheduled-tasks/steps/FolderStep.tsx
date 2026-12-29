@@ -6,8 +6,7 @@ import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import TextInput from '../../TextInput.js'
 import { Select } from '../../CustomSelect/select.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
-import { useWizard } from '../../wizard/useWizard.js'
-import type { ScheduledTaskWizardData } from '../types.js'
+import type { ScheduledTaskStepProps } from '../types.js'
 
 /** Reject paths that escape the filesystem root or contain dangerous patterns. */
 function isSafePath(path: string): boolean {
@@ -21,9 +20,12 @@ function isSafePath(path: string): boolean {
   return true
 }
 
-export function FolderStep(): ReactNode {
-  const { goNext, goBack, updateWizardData, wizardData } =
-    useWizard<ScheduledTaskWizardData>()
+export function FolderStep({
+  goNext,
+  goBack,
+  updateWizardData,
+  wizardData,
+}: ScheduledTaskStepProps): ReactNode {
   const [customPath, setCustomPath] = useState(false)
   const [pathValue, setPathValue] = useState(wizardData.folder ?? '')
   const [cursorOffset, setCursorOffset] = useState<number>(pathValue.length)

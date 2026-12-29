@@ -59,7 +59,7 @@ beforeEach(async () => {
     }
     if (slackSocket && url.origin === 'https://slack.com') {
       slackRequests.push(url.pathname)
-      if (url.pathname === '/api/auth.test') return Response.json({ ok: true, user_id: 'fixture-bot' })
+      if (url.pathname === '/api/auth.test') return Response.json({ ok: true, user_id: 'fixture-bot', team_id: 'fixture-team' })
       if (url.pathname === '/api/users.info') return Response.json({ ok: true, user: { real_name: 'Fixture User' } })
       if (url.pathname === '/api/chat.postMessage') {
         slackReplies.push(JSON.parse(String(init?.body)))
@@ -191,6 +191,18 @@ test('QQ answers commands and rejected prompts using their message targets and s
     [{ ...target, msgId: 'A' }, 'tail A'],
     [{ ...target, msgId: 'B' }, 'tail B'],
   ])
+
+  await serverMessage({ type: 'input_committed', messageUuid: 'turn', replyAnchor: 'original' })
+  await serverMessage({ type: 'input_turn_start', messageUuids: ['turn'] })
+  await serverMessage({ type: 'content_delta', text: 'before' })
+  await serverMessage({ type: 'connected', sessionId: 'fixture-session', stopTurnId: 'turn' })
+  await serverMessage({ type: 'browser_activity', sessionId: 'fixture-session', activities: [] })
+  await serverMessage({ type: 'input_committed', messageUuid: 'turn', replyAnchor: 'original' })
+  await serverMessage({ type: 'input_turn_snapshot', messageUuids: ['turn'] })
+  await serverMessage({ type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: [] })
+  await serverMessage({ type: 'content_delta', text: 'after' })
+  await serverMessage({ type: 'message_complete' })
+  expect(send).toHaveBeenLastCalledWith({ ...target, msgId: 'original' }, 'beforeafter')
 
   const media = spyOn(QQBot.prototype, 'sendMedia').mockResolvedValue({
     upload: { file_uuid: 'photo', file_info: 'fixture', ttl: 60 }, message: undefined,

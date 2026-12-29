@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PDF_EXTRACT_SIZE_THRESHOLD } from '../../constants/apiLimits.js'
+import * as analytics from '../../services/analytics/index.js'
 import { getEmptyToolPermissionContext, type ToolUseContext } from '../../Tool.js'
 import { getChangedFiles } from '../../utils/attachments.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
@@ -106,6 +108,37 @@ test('failed PDF Read never authorizes an existing target', async () => {
   expect(await FileWriteTool.validateInput({ file_path: filePath, content: replacement }, ctx))
     .toMatchObject({ result: false, errorCode: 2 })
   expect(await readFile(filePath, 'utf8')).toBe('invalid PDF')
+})
+
+test('an explicit page extraction failure reports the PDF error without authorizing Write', async () => {
+  const { filePath, replacement } = await fixture()
+  await writeFile(filePath, '')
+  const ctx = context()
+  await expect(FileReadTool.call({ file_path: filePath, pages: '1' }, ctx))
+    .rejects.toThrow(`PDF file is empty: ${filePath}`)
+  expect(ctx.readFileState.has(filePath)).toBe(false)
+  expect(await FileWriteTool.validateInput({ file_path: filePath, content: replacement }, ctx))
+    .toMatchObject({ result: false, errorCode: 2 })
+})
+
+test('unavailable automatic extraction still allows the supported full PDF read', async () => {
+  const { filePath, replacement } = await fixture()
+  const original = asciiPDF('A'.repeat(PDF_EXTRACT_SIZE_THRESHOLD))
+  await writeFile(filePath, original)
+  using extraction = spyOn(pdf, 'extractPDFPages').mockResolvedValue({
+    success: false, error: { reason: 'unavailable', message: 'pdftoppm is not installed' },
+  })
+  using events = spyOn(analytics, 'logEvent').mockImplementation(() => {})
+  const ctx = context()
+  const result = await FileReadTool.call({ file_path: filePath }, ctx)
+  expect(extraction).toHaveBeenCalledWith(filePath)
+  expect(events).toHaveBeenCalledWith('tengu_pdf_page_extraction', {
+    success: false, available: false, fileSize: Buffer.byteLength(original),
+  })
+  if (result.data.type !== 'pdf') throw new Error('Expected a full PDF')
+  expect(Buffer.from(result.data.file.base64, 'base64')).toEqual(Buffer.from(original))
+  expect(await FileWriteTool.validateInput({ file_path: filePath, content: replacement }, ctx))
+    .toEqual({ result: true })
 })
 
 test('PDF page extraction neither grants full-file Write access nor dedups against a full Read', async () => {

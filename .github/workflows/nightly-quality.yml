@@ -226,17 +226,35 @@ jobs:
           PR_BASE_REF=$(git rev-parse HEAD^1)
           export PR_BASE_REF
           scratch=$(mktemp -d "$RUNNER_TEMP/type-diagnostics.XXXXXXXX")
-          trap 'git worktree remove --force "$scratch/base"' EXIT
+          cleanup() {
+            git worktree remove --force "$scratch/base"
+            rm -f "$scratch/baseline.json"
+            rmdir "$scratch"
+          }
+          trap cleanup EXIT
           git worktree add --quiet --detach "$scratch/base" "$PR_BASE_REF"
           for deps in node_modules {desktop,adapters,mobile,harness,site}/node_modules; do
             if [[ -d "$deps" && -d "$scratch/base/$(dirname "$deps")" ]]; then
               # TS resolves symlinks before fingerprinting the checkout-relative path.
-              cp -a "$GITHUB_WORKSPACE/$deps" "$scratch/base/$deps"
+              if [[ "$(stat -c %d "$deps")" == "$(stat -c %d "$scratch/base")" ]]; then
+                cp -al "$GITHUB_WORKSPACE/$deps" "$scratch/base/$deps"
+              else
+                cp -a "$GITHUB_WORKSPACE/$deps" "$scratch/base/$deps"
+              fi
             fi
           done
           echo "Comparing $PR_BASE_REF to $(git rev-parse HEAD) with Node $(node --version) and Bun $(bun --version)"
+          if ! git diff --quiet "$PR_BASE_REF" HEAD -- bun.lock '*/bun.lock' '*/package-lock.json' 'patches/*.patch' '*/patches/*.patch'; then
+            echo "::notice::Lockfiles or patches changed. Both source revisions use candidate dependencies. Review dependency-only diagnostics separately."
+          fi
           checker=(node --max-old-space-size=6144 "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts")
-          (cd "$scratch/base" && time "${checker[@]}" --write-baseline "$scratch/baseline.json")
+          migration=()
+          compiler_pin() { node -p 'require(process.argv[1]).devDependencies?.typescript' "$1/package.json"; }
+          if [[ "$(compiler_pin "$GITHUB_WORKSPACE")" != "$(compiler_pin "$scratch/base")" ]] &&
+            grep -q -- '--compiler-options-from' "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts"; then
+            migration=(--compiler-options-from "$GITHUB_WORKSPACE/tsconfig.json")
+          fi
+          (cd "$scratch/base" && time "${checker[@]}" --write-baseline "$scratch/baseline.json" "${migration[@]}")
           time "${checker[@]}" --baseline "$scratch/baseline.json"
 
       - name: Summarize every nightly lane

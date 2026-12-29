@@ -6,6 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -589,6 +590,15 @@ describe('cc-switch store discovery', () => {
       expect(result.available).toBe(true)
       expect(candidateById(result.candidates, 'claude:good').importable).toBe(true)
       expect(candidateById(result.candidates, 'claude:bad').importable).toBe(false)
+    })
+  })
+
+  test('reports unreadable when only a malformed legacy JSON store exists', async () => {
+    await fs.mkdir(ccSwitchDir, { recursive: true })
+    await fs.writeFile(path.join(ccSwitchDir, 'config.json'), '{not json', 'utf-8')
+
+    expect(await scanCcSwitchProviders()).toEqual({
+      available: false, reason: 'unreadable', configDir: ccSwitchDir, candidates: [],
     })
   })
 
@@ -1760,10 +1770,10 @@ describe('cc-switch REST routes', () => {
 
   test('POST /api/providers/models proxies the model catalog result', async () => {
     const originalFetch = globalThis.fetch
-    globalThis.fetch = (async () => new Response(
+    globalThis.fetch = offlineFetch(async () => new Response(
       JSON.stringify({ data: [{ id: 'model-a', owned_by: 'vendor' }, { id: 'model-b' }] }),
       { status: 200, headers: { 'Content-Type': 'application/json' } },
-    )) as typeof fetch
+    ))
 
     try {
       const { status, body } = await callProvidersApi('POST', '/api/providers/models', {

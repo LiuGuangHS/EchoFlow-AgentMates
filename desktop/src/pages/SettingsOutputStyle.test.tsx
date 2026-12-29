@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 const { settingsApiMock } = vi.hoisted(() => ({
@@ -48,15 +48,43 @@ vi.mock('../lib/desktopRuntime', () => ({
 }))
 
 import { GeneralSettings } from './settings/GeneralSettings'
+import { RuntimeBehaviorSettings } from './settings/RuntimeBehaviorSettings'
+import { endConnection } from '../api/connectionLifetime'
+import { useOpenTargetStore } from '../stores/openTargetStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
+import type { OutputStylesResponse } from '../types/settings'
 
-describe('GeneralSettings output style', () => {
+function styles(workDir: string | null, label: string): OutputStylesResponse {
+  return {
+    workDir,
+    scope: workDir ? 'localSettings' : 'userSettings',
+    outputStyle: 'default',
+    styles: [
+      { value: 'default', label: 'Default', description: 'Default style', source: 'built-in' },
+      { value: 'shared', label, description: 'Custom', source: 'projectSettings' },
+    ],
+  }
+}
+
+function openPicker(name = 'Select output style') {
+  fireEvent.keyDown(screen.getByRole('button', { name }), { key: 'Enter' })
+  const list = screen.getByRole('listbox')
+  fireEvent.keyDown(list, { key: 'ArrowDown' })
+  return list
+}
+
+function changeDirectory(workDir: string) {
+  useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, workDir })) }))
+}
+
+describe('Settings output style', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     useSessionStore.setState(useSessionStore.getInitialState(), true)
     useSettingsStore.setState({ locale: 'en' })
+    useOpenTargetStore.setState({ ensureTargets: async () => {} })
     useSessionStore.setState({
       activeSessionId: 'session-1',
       sessions: [
@@ -103,6 +131,110 @@ describe('GeneralSettings output style', () => {
       outputStyle: 'Learning',
       scope: 'localSettings',
       workDir: '/repo',
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+    useOpenTargetStore.setState(useOpenTargetStore.getInitialState(), true)
+    useSessionStore.setState(useSessionStore.getInitialState(), true)
+    useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+  })
+
+  it('discards the old response language menu on connection replacement', async () => {
+    render(<GeneralSettings />)
+    await screen.findByText('Project Style')
+    const list = openPicker('Response Language')
+    await act(async () => {
+      endConnection()
+      fireEvent.keyDown(list, { key: 'Enter' })
+    })
+    expect(settingsApiMock.updateUser).not.toHaveBeenCalled()
+    expect(list).not.toBeInTheDocument()
+
+    const current = openPicker('Response Language')
+    fireEvent.keyDown(current, { key: 'Enter' })
+    expect(settingsApiMock.updateUser).toHaveBeenCalledTimes(1)
+    expect(settingsApiMock.updateUser).toHaveBeenCalledWith({ language: 'english' })
+    expect(screen.getByRole('button', { name: 'Response Language' })).toHaveFocus()
+  })
+
+  describe.each([
+    ['GeneralSettings', GeneralSettings],
+    ['RuntimeBehaviorSettings', RuntimeBehaviorSettings],
+  ] as const)('%s', (_name, Panel) => {
+    it('rejects an old style choice in the same turn as a directory change', async () => {
+      settingsApiMock.getOutputStyles.mockImplementation(async dir => styles(dir, dir))
+      render(<Panel />)
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Select output style' })).toBeEnabled())
+      const list = openPicker()
+      await act(async () => {
+        changeDirectory('/next')
+        fireEvent.keyDown(list, { key: 'Enter' })
+      })
+      expect(settingsApiMock.setOutputStyle).not.toHaveBeenCalled()
+      expect(list).not.toBeInTheDocument()
+    })
+
+    it('waits for the new directory even if the previous directory responds first', async () => {
+      const previous = Promise.withResolvers<OutputStylesResponse>()
+      const current = Promise.withResolvers<OutputStylesResponse>()
+      settingsApiMock.getOutputStyles.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise)
+      settingsApiMock.setOutputStyle.mockResolvedValueOnce({ ok: true, outputStyle: 'shared', scope: 'localSettings', workDir: '/next' })
+      render(<Panel />)
+      act(() => changeDirectory('/next'))
+      await act(async () => previous.resolve(styles('/repo', 'Old style')))
+      expect(screen.getByRole('button', { name: 'Select output style' })).toBeDisabled()
+      await act(async () => current.resolve(styles('/next', 'New style')))
+      expect(openPicker()).toHaveTextContent('New style')
+      await act(async () => { fireEvent.click(screen.getByText('New style')) })
+      expect(settingsApiMock.setOutputStyle).toHaveBeenCalledTimes(1)
+      expect(settingsApiMock.setOutputStyle).toHaveBeenCalledWith('shared', '/next')
+    })
+
+    it('rejects a late style list from the previous connection at the same path', async () => {
+      const previous = Promise.withResolvers<OutputStylesResponse>()
+      settingsApiMock.getOutputStyles.mockReturnValueOnce(previous.promise).mockResolvedValue(styles('/repo', 'New style'))
+      render(<Panel />)
+      await act(async () => endConnection())
+      await act(async () => previous.resolve(styles('/repo', 'Old style')))
+      const list = openPicker()
+      expect(list).toHaveTextContent('New style')
+      expect(list).not.toHaveTextContent('Old style')
+      await act(async () => {
+        endConnection()
+        fireEvent.keyDown(list, { key: 'Enter' })
+      })
+      expect(settingsApiMock.setOutputStyle).not.toHaveBeenCalled()
+      expect(list).not.toBeInTheDocument()
+    })
+
+    it('handles both host responses settling together in reverse order', async () => {
+      const previous = Promise.withResolvers<OutputStylesResponse>()
+      const current = Promise.withResolvers<OutputStylesResponse>()
+      const next = styles('/repo', 'New style')
+      settingsApiMock.getOutputStyles.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise).mockResolvedValue(next)
+      render(<Panel />)
+      act(() => endConnection())
+      await act(async () => {
+        current.resolve(next)
+        previous.resolve(styles('/repo', 'Old style'))
+      })
+      expect(openPicker()).toHaveTextContent('New style')
+      expect(settingsApiMock.setOutputStyle).not.toHaveBeenCalled()
+    })
+
+    it('keeps previous styles unavailable on a failed load and recovers on directory change', async () => {
+      render(<Panel />)
+      await screen.findByText('Project Style')
+      settingsApiMock.getOutputStyles.mockRejectedValueOnce(new Error('Fixture read failed'))
+      await act(async () => changeDirectory('/next'))
+      expect(screen.getByText('Fixture read failed')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Select output style' })).toBeDisabled()
+      expect(screen.queryByText('Loading output styles...')).not.toBeInTheDocument()
+      expect(screen.queryByText('Project custom voice')).not.toBeInTheDocument()
+      await act(async () => changeDirectory('/repo'))
+      expect(openPicker()).toHaveTextContent('Project Style')
     })
   })
 

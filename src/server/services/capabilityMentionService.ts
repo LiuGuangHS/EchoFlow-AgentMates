@@ -1,5 +1,5 @@
 import { isLeanCompatibleSkill } from '../../utils/agentProfile.js'
-import type { Command } from '../../types/command.js'
+import type { Command, CommandBase, PromptCommand } from '../../types/command.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import type { CapabilityMentionCandidate, CapabilityMentionResponse } from '../../types/composerMention.js'
 
@@ -11,7 +11,7 @@ export type CapabilityMentionSnapshot = {
   failedPluginIds?: string[]
   brands?: Brand[]
   /** Defaults to the command's own `isEnabled`, which reads this process's state. */
-  isEnabled?: (command: Command) => boolean
+  isEnabled?: (command: CommandBase & PromptCommand) => boolean
 }
 
 /** Serialize only exact invocation identities, never third-party description text. */
@@ -115,7 +115,7 @@ export async function listCapabilityMentions(cwd: string, options: { providerId?
   }))
   // imagegen's provider is injected into each session's CLI, never into this
   // server, so its own isEnabled() would hide it for every provider.
-  const isEnabled = (command: Command) => command.source === 'bundled' && command.name === IMAGEGEN_SKILL_NAME
+  const isEnabled = (command: CommandBase & PromptCommand) => command.source === 'bundled' && command.name === IMAGEGEN_SKILL_NAME
     ? isImagegenAvailable(runtimeEnv)
     : command.isEnabled?.() !== false
   return buildCapabilityMentions({ agentProfile: options.agentProfile, commands, enabledPlugins, failedPluginIds: state.errors.map(error => error.source), brands: ALL_CONNECTORS, isEnabled })

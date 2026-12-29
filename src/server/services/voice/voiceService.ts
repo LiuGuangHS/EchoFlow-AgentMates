@@ -339,7 +339,7 @@ export class VoiceService {
       signal,
       timeoutMs: CORRECTION_TIMEOUT_MS,
     })
-    if (!result.ok) throw correctionFailure(result, 'AI correction')
+    if (result.ok === false) throw correctionFailure(result, 'AI correction')
 
     const output = cleanCorrectionOutput(result.text, text)
     if (!isPlausibleCorrection(text, output)) {
@@ -461,7 +461,7 @@ export class VoiceService {
         timeoutMs: remainingMs,
         attemptTimeoutMs: remainingMs,
       })
-      if (!result.ok) throw correctionFailure(result, 'Picking vocabulary')
+      if (result.ok === false) throw correctionFailure(result, 'Picking vocabulary')
       const picked = parsePickResponse(result.text, candidates, known)
       if (picked) return picked
       unusable = unusablePick(result)

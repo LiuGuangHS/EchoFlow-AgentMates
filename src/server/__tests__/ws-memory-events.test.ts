@@ -1169,6 +1169,31 @@ describe('WebSocket stream event translation', () => {
     ])
   })
 
+  it('routes interleaved tool input fragments to the same calls as their starts and completions', () => {
+    const sessionId = crypto.randomUUID()
+    const send = (parent: string | undefined, event: object) =>
+      translateCliMessage({ type: 'stream_event', parent_tool_use_id: parent, event: { index: 0, ...event } }, sessionId)
+    const delta = (parent: string | undefined, partial_json: string) =>
+      send(parent, { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json } })
+    for (const parent of ['left', 'right']) {
+      expect(send(parent, {
+        type: 'content_block_start',
+        content_block: { type: 'tool_use', id: 'same', name: 'Write' },
+      })).toMatchObject([{ type: 'content_start', toolUseId: parent + '/same' }])
+    }
+    expect(delta(undefined, 'ambiguous')).toEqual([])
+    expect(delta('right', '{"n":')).toEqual([{ type: 'content_delta', toolUseId: 'right/same', toolInput: '{"n":' }])
+    expect(delta('left', '{"n":1}')).toEqual([{ type: 'content_delta', toolUseId: 'left/same', toolInput: '{"n":1}' }])
+    expect(send('left', { type: 'content_block_stop' })).toMatchObject([
+      { type: 'tool_use_complete', toolUseId: 'left/same', input: { n: 1 } },
+    ])
+    expect(delta('left', 'late')).toEqual([])
+    expect(delta(undefined, '2}')).toEqual([{ type: 'content_delta', toolUseId: 'right/same', toolInput: '2}' }])
+    expect(send(undefined, { type: 'content_block_stop' })).toMatchObject([
+      { type: 'tool_use_complete', toolUseId: 'right/same', input: { n: 2 } },
+    ])
+  })
+
   it('keeps subagent parent linkage when later stream events omit the parent id', () => {
     const sessionId = `subagent-parent-${crypto.randomUUID()}`
 
@@ -1199,7 +1224,7 @@ describe('WebSocket stream event translation', () => {
         delta: { type: 'input_json_delta', partial_json: '{"file_path":"src/App.tsx"}' },
       },
     }, sessionId)).toEqual([
-      { type: 'content_delta', toolInput: '{"file_path":"src/App.tsx"}' },
+      { type: 'content_delta', toolUseId: 'agent-1/read-1', toolInput: '{"file_path":"src/App.tsx"}' },
     ])
 
     expect(translateCliMessage({

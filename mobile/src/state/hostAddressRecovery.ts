@@ -18,6 +18,7 @@ export type AddressRecoveryOptions = {
   now?: () => number
   signal?: AbortSignal
   onStatus?: (status: AddressRecovery | undefined, issuedAt: number) => void
+  onCommitted?: (currentOrigin: string, credential: string) => void
   onMoved?: (previousOrigin: string, credential: string, stillCurrent: boolean) => void
 }
 
@@ -44,9 +45,11 @@ export async function recoverHostAddress(
   if (pairing.aborted || options.signal?.aborted || !raw || typeof raw !== 'object' || Array.isArray(raw)) return
   if (!('hostId' in raw && 'url' in raw && 'issuedAt' in raw)) return
   const { hostId, url, issuedAt } = raw
-  if (hostId !== host.id || typeof issuedAt !== 'number' || !Number.isSafeInteger(issuedAt) || issuedAt > now() + 30_000 ||
-      issuedAt <= (host.addressUpdatedAt ?? 0) || typeof url !== 'string' || url.length > 1024 ||
+  if (hostId !== host.id || typeof issuedAt !== 'number' || !Number.isSafeInteger(issuedAt) || issuedAt <= 0 ||
+      issuedAt > now() + 30_000 || issuedAt < (host.addressUpdatedAt ?? 0) || typeof url !== 'string' || url.length > 1024 ||
       normalizeHostUrl(url, 'remote') !== url || isLocalHostname(new URL(url).hostname)) return
+  const committed = issuedAt === host.addressUpdatedAt
+  if (committed && (!options.onCommitted || url !== host.url)) return
   // Serialize authenticated candidates per pairing, without holding the storage lock across I/O.
   const previous = probes.get(pairing)
   if (previous && !previous.signal?.aborted && previous.issuedAt >= issuedAt) return
@@ -55,8 +58,14 @@ export async function recoverHostAddress(
   const done = Promise.resolve(previous?.done).catch(() => undefined).then(async () => {
     if (!current()) return
     const saved = (await repository.load()).hosts.find(item => item.id === host.id)
-    if (saved?.auth !== 'remote' || issuedAt <= (saved.addressUpdatedAt ?? 0) ||
+    if (saved?.auth !== 'remote' || issuedAt < (saved.addressUpdatedAt ?? 0) ||
         await repository.credential(host.id) !== credential || !current()) return
+    // 进程可能在写入新地址与退役旧连接之间退出。只对账已提交的地址，不重新探测或写入。
+    if (issuedAt === saved.addressUpdatedAt) {
+      if (url === saved.url) options.onCommitted?.(url, credential)
+      return
+    }
+    if (committed) return
     if (!fresh(issuedAt, now())) {
       status = 'expired'
       return
@@ -72,7 +81,7 @@ export async function recoverHostAddress(
         return
       }
       const moved = await repository.move(host.id, credential, { url, issuedAt })
-      // 写入已提交，回到前台时同一证明会被时间戳过滤。仍需交接原配对的旧连接。
+      // 即使写入期间切到后台，也要交接原配对的旧连接。
       if (moved && saved.url !== url && !pairing.aborted) options.onMoved?.(saved.url, credential, current())
       return moved
     } catch (error) {

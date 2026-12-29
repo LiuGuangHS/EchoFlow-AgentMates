@@ -14,66 +14,81 @@
  * action, direction, pages, from/to, key, text), and `list_apps` must render the
  * daemon's structured `AppRef[]` into the text block the tool face surfaces.
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, type Mock, spyOn, test } from 'bun:test'
+import type {
+  AppStateResult,
+  AppTarget,
+  InstalledApp,
+  NativeAppInfo,
+  ResolvedAppTarget,
+  RunningApp,
+  SetValueResult,
+} from '../../vendor/computer-use-mcp/executor.js'
+import { handleToolCall } from '../../vendor/computer-use-mcp/index.js'
+import type { ComputerUseOverrides } from '../../vendor/computer-use-mcp/types.js'
+import { CLI_HOST_BUNDLE_ID, getCliComputerUseCapabilities } from './common.js'
+import { createCliExecutor, createCodexEngine } from './executor.js'
+import * as helperBridge from './helperBridge.js'
+import { createComputerUseHostAdapter } from './hostAdapter.js'
 
-// Capture every callHelper invocation. The factory's `calls` array is closed
-// over by the mock and reset per test via the exported handle.
-const calls: Array<{ command: string; payload: Record<string, unknown> }> = []
-let nextResult: unknown = true
-let nextResolvedTarget: unknown = {
+const finderIdentity = {
   pid: 1106,
   bundleId: 'com.apple.finder',
-  displayName: 'Finder',
-  path: '/System/Library/CoreServices/Finder.app',
   executablePath: '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder',
   launchTime: 2106,
 }
 
-mock.module('./helperBridge.js', () => ({
-  callHelper: async (command: string, payload: Record<string, unknown> = {}) => {
-    calls.push({ command, payload })
-    return command === 'resolve_app_target' ? nextResolvedTarget : nextResult
-  },
-  __resetHelperBridgeState: () => {},
-}))
-
-// The host adapter pulls in heavy provider chains via analytics; the engine
-// itself only needs the executor + handleToolCall, so import those directly.
-async function loadExecutor() {
-  const { createCliExecutor } = await import('./executor.js')
-  return createCliExecutor({
-    getMouseAnimationEnabled: () => false,
-    getHideBeforeActionEnabled: () => false,
-  })
+const finder: ResolvedAppTarget = {
+  ...finderIdentity,
+  displayName: 'Finder',
+  path: '/System/Library/CoreServices/Finder.app',
+  processIdentity: finderIdentity,
 }
+
+// CommandRouter can identify an installed app without a running process.
+type TargetReply = ResolvedAppTarget | InstalledApp
+type CommandResult =
+  | boolean
+  | AppStateResult
+  | SetValueResult
+  | NativeAppInfo[]
+  | RunningApp[]
+  | { location: number; length: number }
+type HelperCall = typeof helperBridge.callHelper<CommandResult | TargetReply>
+const bridge: { callHelper: HelperCall } = helperBridge
+const calls: Array<{ command: string; payload: Record<string, unknown> }> = []
+let helper: Mock<HelperCall>
+let nextResult: CommandResult | Error
+let nextResolvedTarget: TargetReply
+
+beforeEach(() => {
+  calls.length = 0
+  nextResult = true
+  nextResolvedTarget = finder
+  helper = spyOn(bridge, 'callHelper').mockImplementation(async (command, payload = {}) => {
+    calls.push({ command, payload })
+    if (command === 'resolve_app_target') return nextResolvedTarget
+    if (nextResult instanceof Error) throw nextResult
+    return nextResult
+  })
+})
+
+afterEach(() => {
+  helper.mockRestore()
+})
 
 function lastCall() {
   return calls[calls.length - 1]
 }
 
 describe('CLI executor Codex engine — daemon payload alignment', () => {
-  beforeEach(() => {
-    calls.length = 0
-    nextResult = true
-    nextResolvedTarget = {
-      pid: 1106,
-      bundleId: 'com.apple.finder',
-      displayName: 'Finder',
-      path: '/System/Library/CoreServices/Finder.app',
-      executablePath: '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder',
-      launchTime: 2106,
-    }
-  })
+  const engine = createCodexEngine()
 
-  test('engine is present on darwin', async () => {
-    if (process.platform !== 'darwin' && process.platform !== 'win32') {
-      // createCliExecutor intentionally rejects unsupported hosts. The exported
-      // pure engine-factory contract below still runs on every CI platform.
-      return
-    }
-    const exec = await loadExecutor()
-    // This suite only runs meaningfully on macOS (the native AX path). Skip the
-    // assertion off-darwin rather than failing CI on a non-mac runner.
+  test('the CLI exposes the semantic engine only on darwin', () => {
+    const exec = createCliExecutor({
+      getMouseAnimationEnabled: () => false,
+      getHideBeforeActionEnabled: () => false,
+    })
     if (process.platform === 'darwin') {
       expect(exec.engine).toBeDefined()
     } else {
@@ -81,34 +96,32 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     }
   })
 
-  // The remaining cases require the engine; guard once.
-  const itEngine = process.platform === 'darwin' ? test : test.skip
-
-  test('resolveTarget maps aliases, paths, and pids to resolve_app_target without launching', async () => {
-    const { createCodexEngine } = await import('./executor.js')
-    const engine = createCodexEngine()
-    for (const target of [
-      { app: 'Finder' },
-      { app: '/System/Applications/TextEdit.app' },
-      { pid: 812 },
-    ]) {
-      nextResolvedTarget = {
-        pid: target.pid,
-        bundleId: 'com.test.target',
-        displayName: 'Target',
-        path: target.app,
-      }
+  test('resolveTarget maps running aliases, paths, bundle IDs and pids without launching', async () => {
+    const targets: [AppTarget, ResolvedAppTarget][] = [
+      [{ app: 'Finder' }, finder],
+      [{ bundleId: 'com.apple.finder' }, finder],
+      [
+        { app: '/System/Applications/TextEdit.app' },
+        { pid: 812, path: '/System/Applications/TextEdit.app', launchTime: 2107 },
+      ],
+      [{ pid: 812 }, { pid: 812, launchTime: 2107 }],
+      [{ pid: 1106, expectedProcessIdentity: finderIdentity }, finder],
+    ]
+    for (const [target, expected] of targets) {
+      const expectedPayload = { ...target }
+      nextResolvedTarget = expected
       const resolved = await engine.resolveTarget(target)
+      expect(resolved.pid).toBeGreaterThan(0)
       expect(lastCall()).toEqual({
         command: 'resolve_app_target',
-        payload: target,
+        payload: expectedPayload,
       })
-      expect(resolved).toEqual(nextResolvedTarget)
+      expect(resolved).toEqual(expected)
     }
+    expect(calls).toHaveLength(targets.length)
   })
 
-  itEngine('getAppState sends {app} target and returns the daemon result', async () => {
-    const exec = await loadExecutor()
+  test('getAppState sends {app} target and returns the daemon result', async () => {
     const daemonResult = {
       pid: 1106,
       appName: 'Finder',
@@ -121,30 +134,27 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
       screenshot: { base64: 'AAAA', width: 100, height: 80 },
     }
     nextResult = daemonResult
-    const out = await exec.engine!.getAppState({ app: 'Finder' })
+    const out = await engine.getAppState({ app: 'Finder' })
     expect(lastCall()).toEqual({ command: 'get_app_state', payload: { app: 'Finder' } })
     expect(out).toEqual(daemonResult)
   })
 
-  itEngine('getAppState maps disableDiff to the daemon payload', async () => {
-    const exec = await loadExecutor()
+  test('getAppState maps disableDiff to the daemon payload', async () => {
     nextResult = { pid: 1, elementCount: 0, truncated: false, durationMs: 0, axText: '' }
-    await exec.engine!.getAppState({ app: 'Finder' }, { disableDiff: true })
+    await engine.getAppState({ app: 'Finder' }, { disableDiff: true })
     expect(lastCall()).toEqual({
       command: 'get_app_state',
       payload: { app: 'Finder', disableDiff: true },
     })
   })
 
-  itEngine('getAppState target precedence: pid wins over bundleId/app', async () => {
-    const exec = await loadExecutor()
-    nextResult = { pid: 1, elementCount: 0, truncated: false, durationMs: 0, axText: '' }
-    await exec.engine!.getAppState({ pid: 42, bundleId: 'x', app: 'y' })
+  test('getAppState target precedence: pid wins over bundleId/app', async () => {
+    nextResult = { pid: 42, elementCount: 0, truncated: false, durationMs: 0, axText: '' }
+    await engine.getAppState({ pid: 42, bundleId: 'x', app: 'y' })
     expect(lastCall().payload).toEqual({ pid: 42 })
   })
 
-  itEngine('forwards the resolved process lifetime with canonical PID commands', async () => {
-    const exec = await loadExecutor()
+  test('forwards the resolved process lifetime with canonical PID commands', async () => {
     const identity = {
       pid: 4321,
       bundleId: 'com.apple.TextEdit',
@@ -152,7 +162,7 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
       launchTime: 12345.5,
     }
     nextResult = { pid: 4321, elementCount: 0, truncated: false, durationMs: 0, axText: '' }
-    await exec.engine!.getAppState({
+    await engine.getAppState({
       pid: 4321,
       expectedProcessIdentity: identity,
     })
@@ -161,7 +171,8 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
       payload: { pid: 4321, expectedProcessIdentity: identity },
     })
 
-    await exec.engine!.pressKey({
+    nextResult = true
+    await engine.pressKey({
       target: { pid: 4321, expectedProcessIdentity: identity },
       key: 'super+s',
       systemKeyCombos: false,
@@ -172,16 +183,14 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     })
   })
 
-  itEngine('getAppState empty target → no keys (frontmost)', async () => {
-    const exec = await loadExecutor()
+  test('getAppState forwards an empty target without inventing a selector', async () => {
     nextResult = { pid: 1, elementCount: 0, truncated: false, durationMs: 0, axText: '' }
-    await exec.engine!.getAppState({})
+    await engine.getAppState({})
     expect(lastCall().payload).toEqual({})
   })
 
-  itEngine('click preserves the opaque snapshot handle in the daemon payload', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.click({
+  test('click preserves the opaque snapshot handle in the daemon payload', async () => {
+    await engine.click({
       target: { bundleId: 'com.apple.finder' },
       index: 'g17:4',
       clickCount: 2,
@@ -196,17 +205,15 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     })
   })
 
-  itEngine('click by coordinate sends x/y (no index)', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.click({ target: {}, x: 10, y: 20 })
+  test('click by coordinate sends x/y (no index)', async () => {
+    await engine.click({ target: {}, x: 10, y: 20 })
     expect(lastCall().payload).toMatchObject({ x: 10, y: 20 })
     expect(lastCall().payload.index).toBeUndefined()
   })
 
-  itEngine('setValue sends handle + value and returns {before,after}', async () => {
-    const exec = await loadExecutor()
+  test('setValue sends handle + value and returns {before,after}', async () => {
     nextResult = { before: 'old', after: 'new' }
-    const out = await exec.engine!.setValue({ target: { app: 'TextEdit' }, index: 'g18:7', value: 'new' })
+    const out = await engine.setValue({ target: { app: 'TextEdit' }, index: 'g18:7', value: 'new' })
     expect(lastCall()).toEqual({
       command: 'set_value',
       payload: { app: 'TextEdit', index: 'g18:7', value: 'new' },
@@ -214,25 +221,22 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     expect(out).toEqual({ before: 'old', after: 'new' })
   })
 
-  itEngine('performSecondaryAction sends index + action (pretty name)', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.performSecondaryAction({ target: {}, index: 'g19:0', action: 'Raise' })
+  test('performSecondaryAction sends index + action (pretty name)', async () => {
+    await engine.performSecondaryAction({ target: {}, index: 'g19:0', action: 'Raise' })
     expect(lastCall()).toEqual({
       command: 'perform_secondary_action',
       payload: { index: 'g19:0', action: 'Raise' },
     })
   })
 
-  itEngine('scroll sends direction + pages + optional index', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.scroll({ target: {}, index: 'g20:2', direction: 'down', pages: 3 })
+  test('scroll sends direction + pages + optional index', async () => {
+    await engine.scroll({ target: {}, index: 'g20:2', direction: 'down', pages: 3 })
     expect(lastCall().command).toBe('scroll')
     expect(lastCall().payload).toMatchObject({ index: 'g20:2', direction: 'down', pages: 3 })
   })
 
-  itEngine('drag sends nested from/to + button', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.drag({
+  test('drag sends nested from/to + button', async () => {
+    await engine.drag({
       target: {},
       from: { x: 1, y: 2 },
       to: { x: 3, y: 4 },
@@ -245,8 +249,6 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
   })
 
   test('pressKey sends the explicit system-shortcut grant bit without a platform-gated executor', async () => {
-    const { createCodexEngine } = await import('./executor.js')
-    const engine = createCodexEngine()
     await engine.pressKey({
       target: { app: 'Finder' },
       key: 'super+c',
@@ -258,24 +260,22 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     })
   })
 
-  itEngine('typeText sends text', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.typeText({ target: {}, text: 'hello' })
+  test('typeText sends text', async () => {
+    await engine.typeText({ target: {}, text: 'hello' })
     expect(lastCall()).toEqual({ command: 'type_text', payload: { text: 'hello' } })
   })
 
-  itEngine('paste sends explicit content format', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.paste({ target: { app: 'NeteaseMusic' }, text: '喜欢你', format: 'text' })
+  test('paste sends explicit content format', async () => {
+    await engine.paste({ target: { app: 'NeteaseMusic' }, text: '喜欢你', format: 'text' })
     expect(lastCall()).toEqual({
       command: 'paste',
       payload: { app: 'NeteaseMusic', text: '喜欢你', format: 'text' },
     })
   })
 
-  itEngine('selectText sends text range parameters', async () => {
-    const exec = await loadExecutor()
-    await exec.engine!.selectText({
+  test('selectText sends text range parameters', async () => {
+    nextResult = { location: 6, length: 5 }
+    await engine.selectText({
       target: { app: 'TextEdit' },
       index: 'g21:4',
       text: 'brown',
@@ -296,38 +296,35 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
     })
   })
 
-  itEngine('listApps formats the daemon AppRef[] into the text block', async () => {
-    const exec = await loadExecutor()
+  test('listApps formats the daemon AppRef[] into the text block', async () => {
     nextResult = [
       { bundleId: 'com.apple.finder', displayName: 'Finder' },
       { bundleId: 'com.apple.Safari', displayName: 'Safari' },
     ]
-    const text = await exec.engine!.listApps()
+    const text = await engine.listApps()
     expect(lastCall().command).toBe('list_apps')
     expect(text).toBe('Finder — com.apple.finder\nSafari — com.apple.Safari')
   })
 
-  itEngine('listApps on an empty daemon list returns a friendly message', async () => {
-    const exec = await loadExecutor()
+  test('listApps on an empty daemon list returns a friendly message', async () => {
     nextResult = []
-    const text = await exec.engine!.listApps()
+    const text = await engine.listApps()
     expect(text).toBe('No running applications are available to control.')
   })
 
-  itEngine('preserves native inventory metadata without guessing running state', async () => {
-    const exec = await loadExecutor()
-    nextResult = [
+  test('preserves native inventory metadata without guessing running state', async () => {
+    const inventory: NativeAppInfo[] = [
       { id: 'dev.test.Editor', displayName: 'Editor', isRunning: false, lastUsedDate: '2026-09-09T01:00:00Z', useCount: 4 },
       { id: 'dev.test.Unknown' },
     ]
-    expect(await exec.engine!.listAppsInfo!()).toEqual(nextResult)
+    nextResult = inventory
+    expect(await engine.listAppsInfo?.()).toEqual(inventory)
     expect(calls).toEqual([{ command: 'list_apps', payload: {} }])
   })
 
-  itEngine('accepts the previous helper inventory while upgrading the host', async () => {
-    const exec = await loadExecutor()
+  test('accepts the previous helper inventory while upgrading the host', async () => {
     nextResult = [{ bundleId: 'com.apple.finder', displayName: 'Finder' }]
-    expect(await exec.engine!.listAppsInfo!()).toEqual([
+    expect(await engine.listAppsInfo?.()).toEqual([
       { id: 'com.apple.finder', displayName: 'Finder', isRunning: true },
     ])
   })
@@ -335,8 +332,6 @@ describe('CLI executor Codex engine — daemon payload alignment', () => {
 
 describe('Windows virtual cursor motion', () => {
   test('the mouse-animation gate reaches every coordinate action', async () => {
-    if (process.platform !== 'darwin' && process.platform !== 'win32') return
-    const { createCliExecutor } = await import('./executor.js')
     const exec = createCliExecutor({
       getMouseAnimationEnabled: () => true,
       getHideBeforeActionEnabled: () => false,
@@ -347,7 +342,7 @@ describe('Windows virtual cursor motion', () => {
     await exec.scroll(50, 60, 0, -1)
     await exec.drag({ x: 70, y: 80 }, { x: 90, y: 100 })
 
-    expect(calls.slice(-4)).toEqual([
+    expect(calls).toEqual([
       { command: 'click', payload: { x: 10, y: 20, button: 'left', count: 1, modifiers: [], animate: true } },
       { command: 'move_mouse', payload: { x: 30, y: 40, animate: true } },
       { command: 'scroll', payload: { x: 50, y: 60, deltaX: 0, deltaY: -1, animate: true } },
@@ -357,53 +352,23 @@ describe('Windows virtual cursor motion', () => {
 })
 
 describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', () => {
-  beforeEach(() => {
-    calls.length = 0
-    nextResult = true
-    nextResolvedTarget = {
-      pid: 1106,
-      bundleId: 'com.apple.finder',
-      displayName: 'Finder',
-      path: '/System/Library/CoreServices/Finder.app',
-      executablePath: '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder',
-      launchTime: 2106,
+  function makeAdapter() {
+    const adapter = createComputerUseHostAdapter({ platform: 'darwin', enabled: () => true })
+    adapter.logger = { silly() {}, debug() {}, info() {}, warn() {}, error() {} }
+    adapter.ensureOsPermissions = async () => ({ granted: true })
+    adapter.executor.capabilities = {
+      ...getCliComputerUseCapabilities('darwin'),
+      hostBundleId: CLI_HOST_BUNDLE_ID,
     }
-  })
-  afterEach(() => {
-    calls.length = 0
-  })
-
-  const itEngine = process.platform === 'darwin' ? test : test.skip
-
-  async function makeAdapter() {
-    const exec = await loadExecutor()
-    return {
-      serverName: 'computer-use',
-      logger: {
-        silly() {},
-        debug() {},
-        info() {},
-        warn() {},
-        error() {},
-      },
-      executor: exec,
-      ensureOsPermissions: async () => ({ granted: true as const }),
-      isDisabled: () => false,
-      getSubGates: () => ({}) as never,
-      getAutoUnhideEnabled: () => true,
-      cropRawPatch: () => null,
-    } as unknown as import('../../vendor/computer-use-mcp/types.js').ComputerUseHostAdapter
+    adapter.executor.engine = createCodexEngine()
+    return adapter
   }
 
   function authorizedOverrides(
-    extra: Record<string, unknown> = {},
-  ): import('../../vendor/computer-use-mcp/types.js').ComputerUseOverrides {
+    extra: Partial<ComputerUseOverrides> = {},
+  ): ComputerUseOverrides {
     return {
-      allowedApps: [{
-        bundleId: 'com.apple.finder',
-        displayName: 'Finder',
-        grantedAt: 1,
-      }],
+      allowedApps: [],
       grantFlags: {
         clipboardRead: false,
         clipboardWrite: false,
@@ -412,12 +377,58 @@ describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', 
       coordinateMode: 'pixels',
       userDeniedBundleIds: [],
       ...extra,
-    } as import('../../vendor/computer-use-mcp/types.js').ComputerUseOverrides
+    }
   }
 
-  itEngine('get_app_state through dispatch frames the envelope + image block', async () => {
-    const { handleToolCall } = await import('../../vendor/computer-use-mcp/index.js')
-    const adapter = await makeAdapter()
+  test('missing OS permissions stop dispatch before resolving the target', async () => {
+    const adapter = makeAdapter()
+    adapter.ensureOsPermissions = async () => ({ granted: false, accessibility: false })
+    const res = await handleToolCall(
+      adapter,
+      'click',
+      { app: 'Finder', element_index: 'g17:4' },
+      authorizedOverrides(),
+    )
+    expect(res.isError).toBe(true)
+    expect(res.content.find(b => b.type === 'text')?.text).toContain('Accessibility')
+    expect(calls).toEqual([])
+  })
+
+  test('a resolved pid without a proven lifetime cannot receive a click', async () => {
+    nextResolvedTarget = { pid: 1106 }
+    const res = await handleToolCall(
+      makeAdapter(),
+      'click',
+      { app: 'Finder', element_index: 'g17:4' },
+      authorizedOverrides(),
+    )
+    expect(res.isError).toBe(true)
+    expect(res.content.find(b => b.type === 'text')?.text).toContain('process lifetime')
+    expect(calls).toEqual([{ command: 'resolve_app_target', payload: { app: 'Finder' } }])
+  })
+
+  test('an installed app without a pid keeps its selector for state lookup but cannot receive a click', async () => {
+    const adapter = makeAdapter()
+    const app = '/System/Applications/TextEdit.app'
+    nextResolvedTarget = { bundleId: 'com.apple.TextEdit', displayName: 'TextEdit', path: app }
+
+    const click = await handleToolCall(adapter, 'click', { app, x: 1, y: 2 }, authorizedOverrides())
+    expect(click.isError).toBe(true)
+    expect(click.content.find(b => b.type === 'text')?.text).toContain('process lifetime')
+    expect(calls).toEqual([{ command: 'resolve_app_target', payload: { app } }])
+
+    nextResult = new Error('target_not_running')
+    const state = await handleToolCall(adapter, 'get_app_state', { app }, authorizedOverrides())
+    expect(state.isError).toBe(true)
+    expect(state.content.find(b => b.type === 'text')?.text).toContain('target_not_running')
+    expect(calls.slice(1)).toEqual([
+      { command: 'resolve_app_target', payload: { app } },
+      { command: 'get_app_state', payload: { app } },
+    ])
+  })
+
+  test('get_app_state through dispatch frames the envelope + image block', async () => {
+    const adapter = makeAdapter()
     nextResult = {
       pid: 1106,
       appName: 'Finder',
@@ -435,24 +446,20 @@ describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', 
       authorizedOverrides(),
     )
     expect(res.isError).toBeFalsy()
-    // Engine reached the daemon with the resolved {app} payload.
-    expect(calls.some(c => c.command === 'get_app_state')).toBe(true)
+    expect(calls.map(c => c.command)).toEqual(['resolve_app_target', 'get_app_state'])
     // Text block carries the version banner + <app_state> wrapping the axText.
-    const textBlock = res.content.find(b => b.type === 'text') as { text: string } | undefined
+    const textBlock = res.content.find(b => b.type === 'text')
     expect(textBlock?.text).toContain('Computer Use state (CUA App Version:')
     expect(textBlock?.text).toContain('<app_state>')
     expect(textBlock?.text).toContain('App=com.apple.finder (pid 1106)')
     // Screenshot becomes a second image content block.
-    const imageBlock = res.content.find(b => b.type === 'image') as
-      | { data: string; mimeType: string }
-      | undefined
+    const imageBlock = res.content.find(b => b.type === 'image')
     expect(imageBlock?.data).toBe('PNGB64')
     expect(imageBlock?.mimeType).toBe('image/png')
   })
 
-  itEngine('click through dispatch hits the daemon once and returns a refresh receipt', async () => {
-    const { handleToolCall } = await import('../../vendor/computer-use-mcp/index.js')
-    const adapter = await makeAdapter()
+  test('click through dispatch hits the daemon once and returns a refresh receipt', async () => {
+    const adapter = makeAdapter()
     nextResult = true
     const res = await handleToolCall(
       adapter,
@@ -462,17 +469,21 @@ describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', 
     )
     expect(res.isError).toBeFalsy()
     expect(calls.map(c => c.command)).toEqual(['resolve_app_target', 'click'])
-    expect(calls[1].payload).toMatchObject({ pid: 1106, index: 'g17:4', button: 'left' })
-    const textBlock = res.content.find(b => b.type === 'text') as { text: string } | undefined
+    expect(calls[1].payload).toMatchObject({
+      pid: 1106,
+      expectedProcessIdentity: finderIdentity,
+      index: 'g17:4',
+      button: 'left',
+    })
+    const textBlock = res.content.find(b => b.type === 'text')
     expect(textBlock?.text).toBe(
       'Action completed. Call `get_app_state` to fetch the updated UI state.',
     )
     expect(res.content.some(block => block.type === 'image')).toBe(false)
   })
 
-  itEngine('ordinary press_key sends systemKeyCombos=false through dispatch', async () => {
-    const { handleToolCall } = await import('../../vendor/computer-use-mcp/index.js')
-    const adapter = await makeAdapter()
+  test('ordinary press_key sends systemKeyCombos=false through dispatch', async () => {
+    const adapter = makeAdapter()
     const res = await handleToolCall(
       adapter,
       'press_key',
@@ -493,9 +504,8 @@ describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', 
     })
   })
 
-  itEngine('granted dangerous press_key sends systemKeyCombos=true through dispatch', async () => {
-    const { handleToolCall } = await import('../../vendor/computer-use-mcp/index.js')
-    const adapter = await makeAdapter()
+  test('granted dangerous press_key sends systemKeyCombos=true through dispatch', async () => {
+    const adapter = makeAdapter()
     const res = await handleToolCall(
       adapter,
       'press_key',
@@ -516,38 +526,20 @@ describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', 
     })
   })
 
-  itEngine('list_apps through dispatch returns the formatted text', async () => {
-    const { handleToolCall } = await import('../../vendor/computer-use-mcp/index.js')
-    const adapter = await makeAdapter()
+  test('list_apps through dispatch returns the formatted text', async () => {
+    const adapter = makeAdapter()
     nextResult = [{ bundleId: 'com.apple.finder', displayName: 'Finder' }]
-    const res = await handleToolCall(adapter, 'list_apps', {}, {})
+    const res = await handleToolCall(adapter, 'list_apps', {}, authorizedOverrides())
     expect(res.isError).toBeFalsy()
-    const textBlock = res.content.find(b => b.type === 'text') as { text: string } | undefined
+    const textBlock = res.content.find(b => b.type === 'text')
     expect(textBlock?.text).toBe('Finder — com.apple.finder')
   })
 
-  itEngine('a daemon staleness error surfaces verbatim as a tool error', async () => {
-    const { handleToolCall } = await import('../../vendor/computer-use-mcp/index.js')
-    const adapter = await makeAdapter()
-    // Make the engine throw the daemon's §6 staleness message on the click.
-    mock.module('./helperBridge.js', () => ({
-      callHelper: async (command: string) => {
-        if (command === 'resolve_app_target') {
-          return nextResolvedTarget
-        }
-        throw new Error(
-          "The user changed 'Finder'. Re-query the latest state with get_app_state before sending more actions.",
-        )
-      },
-      __resetHelperBridgeState: () => {},
-    }))
-    const exec = await import('./executor.js').then(m =>
-      m.createCliExecutor({
-        getMouseAnimationEnabled: () => false,
-        getHideBeforeActionEnabled: () => false,
-      }),
+  test('a daemon staleness error surfaces verbatim as a tool error', async () => {
+    const adapter = makeAdapter()
+    nextResult = new Error(
+      "The user changed 'Finder'. Re-query the latest state with get_app_state before sending more actions.",
     )
-    ;(adapter as { executor: unknown }).executor = exec
     const res = await handleToolCall(
       adapter,
       'click',
@@ -555,15 +547,8 @@ describe('handleToolCall ↔ engine end-to-end (tool face → daemon payload)', 
       authorizedOverrides(),
     )
     expect(res.isError).toBe(true)
-    const textBlock = res.content.find(b => b.type === 'text') as { text: string } | undefined
+    const textBlock = res.content.find(b => b.type === 'text')
     expect(textBlock?.text).toContain("The user changed 'Finder'")
-    // Restore the capturing mock for any later tests.
-    mock.module('./helperBridge.js', () => ({
-      callHelper: async (command: string, payload: Record<string, unknown> = {}) => {
-        calls.push({ command, payload })
-        return command === 'resolve_app_target' ? nextResolvedTarget : nextResult
-      },
-      __resetHelperBridgeState: () => {},
-    }))
+    expect(calls.map(c => c.command)).toEqual(['resolve_app_target', 'click'])
   })
 })

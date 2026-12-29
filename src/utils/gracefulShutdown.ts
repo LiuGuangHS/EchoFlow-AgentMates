@@ -4,6 +4,7 @@ import memoize from 'lodash-es/memoize.js'
 import { onExit } from 'signal-exit'
 import type { ExitReason } from 'src/entrypoints/agentSdkTypes.js'
 import {
+  getClientType,
   getIsInteractive,
   getIsScrollDraining,
   getLastMainRequestId,
@@ -35,6 +36,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
+import { takeProcessStorageRelease } from '../services/storageStartup.js'
 import type { AppState } from '../state/AppState.js'
 import { getCleanupTimeoutMs, runCleanupFunctions } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
@@ -44,7 +46,12 @@ import {
   flushProcessOutput,
   getProcessOutputDrainTimeoutMs,
 } from './process.js'
-import { getCurrentSessionTitle, sessionIdExists } from './sessionStorage.js'
+import { PRODUCT_CLI_COMMAND } from './productIdentity.generated.js'
+import {
+  flushSessionStorage,
+  getCurrentSessionTitle,
+  sessionIdExists,
+} from './sessionStorage.js'
 import { sleep } from './sleep.js'
 import { profileReport } from './startupProfiler.js'
 
@@ -177,7 +184,7 @@ function printResumeHint(): void {
       writeSync(
         1,
         chalk.dim(
-          `\nResume this session with:\nclaude --resume ${resumeArg}\n`,
+          `\nResume this session with:\n${PRODUCT_CLI_COMMAND} --resume ${resumeArg}\n`,
         ),
       )
       resumeHintPrinted = true
@@ -337,13 +344,17 @@ export const setupGracefulShutdown = memoize(() => {
   })
 })
 
+type ShutdownOptions = {
+  getAppState?: () => AppState
+  setAppState?: (f: (prev: AppState) => AppState) => void
+  /** Only a terminal print result or an early return before starting a query. */
+  printComplete?: boolean
+}
+
 export function gracefulShutdownSync(
   exitCode = 0,
   reason: ExitReason = 'other',
-  options?: {
-    getAppState?: () => AppState
-    setAppState?: (f: (prev: AppState) => AppState) => void
-  },
+  options?: ShutdownOptions,
 ): void {
   // Set the exit code that will be used when process naturally exits. Note that we do it
   // here inside the sync version too so that it is possible to determine if
@@ -395,9 +406,7 @@ export function getPendingShutdownForTesting(): Promise<void> | undefined {
 export async function gracefulShutdown(
   exitCode = 0,
   reason: ExitReason = 'other',
-  options?: {
-    getAppState?: () => AppState
-    setAppState?: (f: (prev: AppState) => AppState) => void
+  options?: ShutdownOptions & {
     /** Printed to stderr after alt-screen exit, before forceExit. */
     finalMessage?: string
   },
@@ -406,6 +415,16 @@ export async function gracefulShutdown(
     return
   }
   shutdownInProgress = true
+  // Take ownership before the first await, including on interruption. An
+  // idle event loop doesn't prove that an in-flight query stopped writing.
+  const localPrint =
+    !getIsInteractive() &&
+    getClientType() === 'sdk-cli' &&
+    !process.argv.includes('--init-only') &&
+    !process.argv.some(arg => arg.startsWith('--sdk-url'))
+  const releaseStorage = localPrint ? takeProcessStorageRelease() : undefined
+  const { printComplete, ...hookOptions } = options ?? {}
+  let drained = true
 
   // Resolve the SessionEnd hook budget before arming the failsafe so the
   // failsafe can scale with it. Without this, a user-configured 10s hook
@@ -449,16 +468,8 @@ export async function gracefulShutdown(
   // failsafe budget. Session persistence must complete before anything else.
   let cleanupTimeoutId: ReturnType<typeof setTimeout> | undefined
   try {
-    const cleanupPromise = (async () => {
-      try {
-        await runCleanupFunctions()
-      } catch {
-        // Silently ignore cleanup errors
-      }
-    })()
-
     await Promise.race([
-      cleanupPromise,
+      runCleanupFunctions(),
       new Promise((_, reject) => {
         cleanupTimeoutId = setTimeout(
           rej => rej(new CleanupTimeoutError()),
@@ -467,9 +478,9 @@ export async function gracefulShutdown(
         )
       }),
     ])
-    clearTimeout(cleanupTimeoutId)
   } catch {
-    // Silently handle timeout and other errors
+    drained = false
+  } finally {
     clearTimeout(cleanupTimeoutId)
   }
 
@@ -477,13 +488,15 @@ export async function gracefulShutdown(
   // overall execution via a single budget (CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS,
   // default 1.5s). hook.timeout in settings is respected up to this cap.
   try {
+    const signal = AbortSignal.timeout(sessionEndTimeoutMs)
     await executeSessionEndHooks(reason, {
-      ...options,
-      signal: AbortSignal.timeout(sessionEndTimeoutMs),
+      ...hookOptions,
+      signal,
       timeoutMs: sessionEndTimeoutMs,
     })
+    if (signal.aborted) drained = false
   } catch {
-    // Ignore SessionEnd hook exceptions (including AbortError on timeout)
+    drained = false
   }
 
   // Log startup perf before analytics shutdown flushes/cancels timers
@@ -509,12 +522,13 @@ export async function gracefulShutdown(
   // awaits all pending axios POSTs (10s each), eating the full failsafe budget.
   // Lost analytics on slow networks are acceptable; a hanging exit is not.
   try {
-    await Promise.race([
+    const flushed = await Promise.race([
       Promise.all([shutdown1PEventLogging(), shutdownDatadog()]),
       sleep(500),
     ])
+    if (!flushed) drained = false
   } catch {
-    // Ignore analytics shutdown errors
+    drained = false
   }
 
   if (options?.finalMessage) {
@@ -526,7 +540,24 @@ export async function gracefulShutdown(
     }
   }
 
-  await flushProcessOutput(outputDrainTimeoutMs)
+  // SessionEnd can enqueue the first output after the failsafe was armed.
+  await flushProcessOutput(localPrint ? undefined : outputDrainTimeoutMs)
+
+  if (printComplete && releaseStorage) {
+    const outputDrained = getProcessOutputDrainTimeoutMs() === 0
+    try {
+      // Finish accepted writes even if a different cleanup failed. Re-running
+      // cleanup would append session metadata a second time.
+      await flushSessionStorage()
+      // A final write can itself produce output. Never renew a timed-out drain.
+      if (outputDrained) await flushProcessOutput()
+      if (drained && outputDrained && getProcessOutputDrainTimeoutMs() === 0) {
+        await releaseStorage()
+      }
+    } catch (error) {
+      console.error('[Storage] Failed to drain and release the CLI writer', error)
+    }
+  }
 
   forceExit(exitCode)
 }

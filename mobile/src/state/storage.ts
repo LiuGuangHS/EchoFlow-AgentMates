@@ -1,6 +1,7 @@
 import type { Host } from '../core/types'
 import { normalizeHostUrl } from '../core/connection'
 import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
+import { WorkspaceStorage, type WorkspaceStorageIssue } from './workspaceStorage'
 
 export type Storage = {
   getItem(key: string): Promise<string | null>
@@ -22,6 +23,10 @@ function safeMetadata(value: Record<string, unknown>) {
 
 export class Drafts {
   private values = new Map<string, string>()
+  readonly workspace: WorkspaceStorage
+  constructor(storage?: Storage, reportError?: (reason: WorkspaceStorageIssue) => void) {
+    this.workspace = new WorkspaceStorage(storage, reportError)
+  }
   get(key: string) {
     return this.values.get(key)
   }
@@ -34,6 +39,7 @@ export class Drafts {
   removeHost(id: string) {
     for (const key of this.values.keys())
       if (key.startsWith(`${id}:`)) this.values.delete(key)
+    return this.workspace.removeHost(id)
   }
 }
 
@@ -204,15 +210,19 @@ export class HostRepository {
             : current.selectedId,
       }
       const credential = await this.credential(id)
-      await this.secrets.removeItem(credentialKey(id))
-      this.legacySecretReads.delete(id)
-      await this.secrets.removeItem(legacyCredentialKey(id))
       try {
+        // credential() reads outside the registry queue. Retire both legacy
+        // fallbacks before a reader can observe the current key as missing.
+        await this.secrets.removeItem(legacyCredentialKey(id))
+        this.legacySecretReads.delete(id)
+        await this.secrets.removeItem(credentialKey(id))
         await this.metadata.setItem(key, JSON.stringify(next))
       } catch (error) {
         if (credential !== null)
           await this.secrets.setItem(credentialKey(id), credential)
         throw error
+      } finally {
+        this.legacySecretReads.delete(id)
       }
       this.pairings.get(id)?.abort()
       this.pairings.delete(id)

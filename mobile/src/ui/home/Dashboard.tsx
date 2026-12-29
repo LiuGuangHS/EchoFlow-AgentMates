@@ -3,7 +3,15 @@ import { BackHandler, Pressable, RefreshControl, ScrollView, View } from 'react-
 import { router, useFocusEffect } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from '../Text'
-import { openDeviceSettings } from '../navigation'
+import {
+  canStartInWorkspace,
+  goHome,
+  hasWorkspaceTargets,
+  openDeviceSettings,
+  openNativeNewTask,
+  openSession,
+  openWorkspaceTarget,
+} from '../navigation'
 import { useApp, useConnection } from '../../state/AppContext'
 import { useDashboard } from '../../state/DashboardContext'
 import { isH5, reconnectH5 } from '../../state/h5'
@@ -126,23 +134,20 @@ export function Dashboard() {
       ...next,
     })
 
-  const open = (row: DashboardRow, params: Record<string, string> = {}) =>
-    host &&
-    router.push({
-      pathname: '/chat/[id]',
-      params: { id: row.session.id, host: host.id, ...params },
-    })
+  const open = ({ session }: DashboardRow) => {
+    if (host) openSession(host.id, session.id, session.title)
+  }
   // dir 是新任务页已有的参数：带上就把工作目录预选为这个项目。
   const newTask = (dir?: string) => {
     if (!host) return
-    router.push({
-      pathname: '/new',
-      params: { host: host.id, ...(dir ? { dir } : {}) },
-    })
+    if (openWorkspaceTarget(host.id, { type: 'new', ...(dir && { workDir: dir }) }, phoneRoot)) return
+    openNativeNewTask(host.id, dir)
   }
   const disconnected = link === 'offline' || link === 'unauthorized'
   const canStart = canStartTask(link)
-  const firstTask = local && (posting || (snapshot && !all.length && canStart && !phoneError))
+  // 面板按设备挂载，刷新和输入期间继续使用同一个首发编辑器。
+  const [inlineFirstTask] = useState(() => !canStartInWorkspace(phoneId))
+  const firstTask = local && (posting || (inlineFirstTask && snapshot && !all.length && canStart && !phoneError))
 
   if (mode === 'archived' && host)
     return (
@@ -158,10 +163,11 @@ export function Dashboard() {
           rows={searchRows}
           projects={projects}
           phoneProject={phoneRoot}
+          nativeHost={canStart && hasWorkspaceTargets(host.id) ? host.id : undefined}
           initialProject={null}
           onArchived={() => setMode('archived')}
           onCancel={() => setMode('home')}
-          onOpen={(row) => open(row)}
+          onOpen={open}
         />
       </ScreenView>
     )
@@ -250,7 +256,13 @@ export function Dashboard() {
             )}
           </View>
           {host && startPhone && !local ? (
-            <Button title="返回本机" variant="plain" size="sm" style={{ paddingHorizontal: 4, height: 44 }} busy={phoneBusy} onPress={startPhone} />
+            <Button
+              title="返回本机" variant="plain" size="sm" style={{ paddingHorizontal: 4, height: 44 }}
+              busy={phoneBusy}
+              onPress={async () => {
+                if (await startPhone()) goHome()
+              }}
+            />
           ) : null}
           <FloatingButton
             hitSlop={0}

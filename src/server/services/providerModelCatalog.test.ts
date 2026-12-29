@@ -248,7 +248,7 @@ describe('endpoint scheme safety', () => {
     })
 
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.errorCode).toBe('missing-config')
+    if (result.ok === false) expect(result.errorCode).toBe('missing-config')
   })
 })
 
@@ -601,7 +601,7 @@ describe('fetchProviderModels', () => {
     const result = await fetchProviderModels({ baseUrl: 'https://api.example.com', apiKey })
 
     expect(result.ok).toBe(false)
-    if (!result.ok) {
+    if (result.ok === false) {
       expect(result.message).not.toContain(apiKey)
       expect(result.message).not.toContain('sk-secret-0123')
     }

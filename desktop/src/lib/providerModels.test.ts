@@ -4,9 +4,25 @@ import { en } from '../i18n/locales/en'
 import {
   PROVIDER_MODELS_ERROR_KEYS,
   groupProviderModels,
+  canUsePhoneDraftProvider,
+  hasPhoneProviderKey,
   providerModelsErrorKey,
 } from './providerModels'
 import type { ProviderModelsErrorCode } from '../types/provider'
+
+describe('phone draft provider availability', () => {
+  it('requires a local key and never treats an account catalog as a local credential', () => {
+    const provider = {
+      id: 'account', name: 'Account', presetId: 'custom', apiKey: '', hasApiKey: true, hasModelCatalog: true,
+      baseUrl: 'https://fixture.invalid', apiFormat: 'anthropic' as const,
+      models: { main: 'main', haiku: '', sonnet: '', opus: '' },
+    }
+    expect(hasPhoneProviderKey(provider)).toBe(false)
+    expect(canUsePhoneDraftProvider(provider.id, [provider], true)).toBe(false)
+    expect(canUsePhoneDraftProvider(provider.id, [provider], false)).toBe(true)
+    expect(hasPhoneProviderKey({ ...provider, hasModelCatalog: false })).toBe(true)
+  })
+})
 
 describe('groupProviderModels', () => {
   it('sorts groups alphabetically and keeps the provider order inside a group', () => {

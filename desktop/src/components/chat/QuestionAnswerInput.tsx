@@ -12,7 +12,7 @@ import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { useUIStore } from '@/stores/uiStore'
 import { useComposerFileDrop } from './useComposerFileDrop'
-import { AttachmentGallery } from './AttachmentGallery'
+import { AttachmentGallery, useAttachmentEditorFocus } from './AttachmentGallery'
 import type { MentionComposerHandle } from './MentionComposer'
 
 type Props = {
@@ -83,6 +83,7 @@ export function QuestionAnswerInput({
   const input = useRef<HTMLInputElement>(null)
   const field = useRef<HTMLTextAreaElement>(null)
   const [visible, setVisible] = useState(!document.hidden)
+  const focusAfterRemoval = useAttachmentEditorFocus(field, field, visible && !disabled, contextKey)
   const mobile = isTouchH5Document()
   const canAttach = allowImages && !disabled
   useEffect(() => {
@@ -128,7 +129,12 @@ export function QuestionAnswerInput({
     <label htmlFor={id} className="mb-1 block px-1 text-xs text-[var(--color-text-tertiary)]">
       {t(selected ? 'settings.providers.notesPlaceholder' : 'question.customResponse')}
     </label>
-    {images.length > 0 && <AttachmentGallery attachments={images} variant="composer" onRemove={disabled ? undefined : onRemove} />}
+    {images.length > 0 && <AttachmentGallery
+      attachments={images}
+      variant="composer"
+      onRemove={disabled ? undefined : onRemove}
+      onFocusEditor={focusAfterRemoval}
+    />}
     <TextArea id={id} ref={field} value={text} disabled={disabled} rows={3} wrap="soft"
       onChange={event => onChange(event.target.value)}
       onCompositionStart={() => { composing.current = true }}

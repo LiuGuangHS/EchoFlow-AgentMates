@@ -20,6 +20,7 @@ const viewportMocks = vi.hoisted(() => ({
 const apiMocks = vi.hoisted(() => ({
   getRepositoryContext: vi.fn(),
   createRepositoryBranch: vi.fn(),
+  chooseFolder: vi.fn(),
 }))
 
 const uiMocks = vi.hoisted(() => ({
@@ -54,6 +55,7 @@ vi.mock('@/components/composite/DirectoryPicker', () => ({
       <span>Current {value || 'none'}</span>
       <button type="button" onClick={() => onSelect('/repo')}>Pick /repo</button>
       <button type="button" onClick={() => onSelect('/tmp/plain')}>Pick /tmp/plain</button>
+      <button type="button" onClick={() => apiMocks.chooseFolder().then(onSelect)}>Browse</button>
     </div>
   ),
 }))
@@ -269,6 +271,7 @@ describe('RepositoryLaunchControls', () => {
     apiMocks.getRepositoryContext.mockReset()
     apiMocks.getRepositoryContext.mockResolvedValue(okRepositoryContext)
     apiMocks.createRepositoryBranch.mockReset()
+    apiMocks.chooseFolder.mockReset()
     uiMocks.addToast.mockReset()
     apiMocks.createRepositoryBranch.mockResolvedValue({
       branch: 'feature/new',
@@ -574,6 +577,35 @@ describe('RepositoryLaunchControls', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('fits the desktop dropdown between both gutters when resized in a subview', async () => {
+    viewportMocks.isMobile = true
+    viewportMocks.isTauri = true
+    const originalWidth = window.innerWidth
+    const resize = (width: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
+      fireEvent.resize(window)
+    }
+    try {
+      resize(320)
+      renderControls()
+      const pill = await screen.findByRole('button', { name: 'Location: agentmates / main' })
+      vi.spyOn(pill, 'getBoundingClientRect').mockReturnValue(new DOMRect(572, 500, 160, 28))
+      fireEvent.click(pill)
+      const row = await screen.findByRole('menuitem', { name: /Branch/ })
+      const menu = document.getElementById(pill.getAttribute('aria-controls') ?? '')
+      expect(menu).toHaveStyle({ left: '12px', width: '296px' })
+      fireEvent.click(row)
+      const search = await screen.findByPlaceholderText('Search branches')
+      resize(768)
+      expect(menu).toHaveStyle({ left: '356px', width: '400px' })
+      resize(320)
+      expect(menu).toHaveStyle({ left: '12px', width: '296px' })
+      expect(search).toBeInTheDocument()
+    } finally {
+      resize(originalWidth)
+    }
+  })
+
   it('caps the menu at the room left below the pill in a short window', async () => {
     const originalInnerHeight = window.innerHeight
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 620 })
@@ -734,6 +766,92 @@ describe('RepositoryLaunchControls', () => {
     await waitFor(() => {
       expect(screen.queryByRole('menu', { name: 'Location' })).not.toBeInTheDocument()
     })
+  })
+
+  it('backs out one level on Escape and restores the originating row at each step', async () => {
+    renderControls()
+    await openBranchView()
+    const search = screen.getByPlaceholderText('Search branches')
+    fireEvent.change(search, { target: { value: 'feature' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create branch…' }))
+    const input = await screen.findByLabelText('Branch name')
+    fireEvent.change(input, { target: { value: 'unsaved' } })
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    const create = screen.getByRole('button', { name: 'Create branch…' })
+    expect(screen.getByPlaceholderText('Search branches')).toHaveValue('feature')
+    expect(create).toHaveFocus()
+    fireEvent.keyDown(create, { key: 'Escape' })
+    const branch = screen.getByRole('menuitem', { name: /Branch/ })
+    expect(branch).toHaveFocus()
+    fireEvent.keyDown(branch, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Location:/ })).toHaveFocus()
+    expect(apiMocks.createRepositoryBranch).not.toHaveBeenCalled()
+  })
+
+  it.each(['search', 'option', 'back'] as const)('returns from the branch %s on Escape without closing the menu', async (target) => {
+    const onBranchChange = vi.fn()
+    renderControls({ onBranchChange })
+    await openBranchView()
+    const controls = {
+      search: screen.getByPlaceholderText('Search branches'),
+      option: screen.getByRole('option', { name: /feature\/h5/ }),
+      back: screen.getByRole('button', { name: 'Select branch' }),
+    }
+    controls[target].focus()
+    fireEvent.keyDown(controls[target], { key: 'Escape' })
+    expect(screen.getByRole('menuitem', { name: /Branch/ })).toHaveFocus()
+    expect(onBranchChange).not.toHaveBeenCalled()
+  })
+
+  it('returns to the directory row on Escape only when there is a parent view', async () => {
+    const { unmount } = renderControls()
+    await openPill()
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Pick /repo' }), { key: 'Escape' })
+    expect(screen.getByRole('menuitem', { name: /Directory/ })).toHaveFocus()
+    unmount()
+
+    render(<ControlledHarness />)
+    const pill = await openEmptyPill()
+    fireEvent.keyDown(await screen.findByRole('button', { name: 'Pick /repo' }), { key: 'Escape' })
+    expect(pill).toHaveFocus()
+    expect(pill).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it.each([false, true])('leaves consumed and composing Escape alone in a branch form (mobile: %s)', async (mobile) => {
+    viewportMocks.isMobile = mobile
+    renderControls()
+    await openBranchView()
+    fireEvent.click(screen.getByRole('button', { name: 'Create branch…' }))
+    const input = await screen.findByLabelText('Branch name')
+    fireEvent.compositionStart(input)
+    expect(fireEvent.keyDown(input, { key: 'Escape' })).toBe(true)
+    expect(input).toHaveFocus()
+    fireEvent.compositionEnd(input)
+    expect(fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 })).toBe(true)
+    expect(fireEvent.keyDown(input, { key: 'Escape', isComposing: true })).toBe(true)
+    input.addEventListener('keydown', event => event.preventDefault(), { once: true })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(input).toHaveFocus()
+    expect(apiMocks.createRepositoryBranch).not.toHaveBeenCalled()
+  })
+
+  it('respects a consumed Escape in branch search and leaves outside focus alone', async () => {
+    renderControls()
+    render(<button>Outside</button>)
+    await openBranchView()
+    const search = screen.getByPlaceholderText('Search branches')
+    await waitFor(() => expect(search).toHaveFocus())
+    search.addEventListener('keydown', event => event.preventDefault(), { once: true })
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(search).toHaveFocus()
+    const outside = screen.getByRole('button', { name: 'Outside' })
+    outside.focus()
+    fireEvent.pointerDown(outside)
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+    expect(outside).toHaveFocus()
   })
 
   it('falls back to the folder name when the directory is not a git repo', async () => {
@@ -1044,6 +1162,89 @@ describe('RepositoryLaunchControls', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Create branch…' }))
       return screen.findByLabelText('Branch name')
     }
+
+    const launchProps = {
+      workDir: '/repo',
+      onWorkDirChange: noop,
+      branch: 'main',
+      onBranchChange: noop,
+      useWorktree: false,
+      onUseWorktreeChange: noop,
+    }
+
+    it.each([
+      { reason: 'hidden toolbar', placement: 'toolbar', mobile: false, next: { visible: false } },
+      { reason: 'hidden standalone row', placement: 'outside', mobile: false, next: { visible: false } },
+      { reason: 'hidden mobile sheet', placement: 'outside', mobile: true, next: { visible: false } },
+      { reason: 'changed directory', placement: 'toolbar', mobile: false, next: { workDir: '/other' } },
+      { reason: 'disabled composer', placement: 'toolbar', mobile: false, next: { disabled: true } },
+    ] as const)('retires the open branch form on a $reason', async ({ placement, mobile, next }) => {
+      viewportMocks.isMobile = mobile
+      const { rerender } = render(<RepositoryLaunchControls {...launchProps} placement={placement} />)
+      const input = await openNewBranchForm()
+      fireEvent.change(input, { target: { value: 'qa/retained' } })
+      const submit = screen.getByRole('button', { name: 'Create' })
+
+      await act(async () => {
+        rerender(<RepositoryLaunchControls {...launchProps} placement={placement} {...next} />)
+      })
+      await act(async () => { fireEvent.click(submit) })
+      expect(apiMocks.createRepositoryBranch).not.toHaveBeenCalled()
+      expect(input).not.toBeInTheDocument()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+      rerender(<RepositoryLaunchControls {...launchProps} placement={placement} />)
+      expect(screen.getByRole('button', { name: /^Location:/ })).toHaveAttribute('aria-expanded', 'false')
+      expect(await openNewBranchForm()).toHaveValue('')
+    })
+
+    it.each([
+      { outcome: 'success', replaceChat: false },
+      { outcome: 'failure', replaceChat: false },
+      { outcome: 'success', replaceChat: true },
+    ])('ignores a late $outcome after leaving the draft (replace chat: $replaceChat)', async ({ outcome, replaceChat }) => {
+      let finish: () => void = noop
+      apiMocks.createRepositoryBranch.mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finish = () => {
+          if (outcome === 'failure') reject(new Error('old request failed'))
+          else resolve({ branch: 'feature/new', baseRef: 'main', context: contextWithCreatedBranch })
+        }
+      }))
+      const props = { ...launchProps, onBranchChange: vi.fn() }
+      const { rerender } = render(<RepositoryLaunchControls key="old" {...props} />)
+      fireEvent.change(await openNewBranchForm(), { target: { value: 'feature/new' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+      if (!replaceChat) rerender(<RepositoryLaunchControls key="old" {...props} visible={false} />)
+      await act(async () => {
+        rerender(<RepositoryLaunchControls key={replaceChat ? 'new' : 'old'} {...props} />)
+      })
+      fireEvent.pointerDown(document.body)
+      const next = await openNewBranchForm()
+
+      await act(async () => { finish() })
+      expect(apiMocks.createRepositoryBranch).toHaveBeenCalledTimes(1)
+      expect(props.onBranchChange).not.toHaveBeenCalledWith('feature/new')
+      expect(uiMocks.addToast).not.toHaveBeenCalled()
+      expect(next).toBeEnabled()
+      expect(next).toHaveValue('')
+      expect(screen.queryByText('old request failed')).not.toBeInTheDocument()
+    })
+
+    it('ignores a folder dialog selection from the previous visit', async () => {
+      let pick: (path: string) => void = noop
+      apiMocks.chooseFolder.mockReturnValueOnce(new Promise((resolve) => {
+        pick = resolve
+      }))
+      const props = { ...launchProps, onWorkDirChange: vi.fn() }
+      const { rerender } = render(<RepositoryLaunchControls {...props} />)
+      await openPill()
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Browse' }))
+      rerender(<RepositoryLaunchControls {...props} visible={false} />)
+      await act(async () => { rerender(<RepositoryLaunchControls {...props} />) })
+      await act(async () => { pick('/other') })
+      expect(props.onWorkDirChange).not.toHaveBeenCalled()
+    })
 
     it('offers the entry under the branch list without putting it in the listbox', async () => {
       renderControls()
@@ -1426,6 +1627,7 @@ describe('RepositoryLaunchControls', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
 
       expect(await screen.findByRole('listbox', { name: 'Select branch' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Create branch…' })).toHaveFocus()
       expect(apiMocks.createRepositoryBranch).not.toHaveBeenCalled()
     })
 
@@ -1560,6 +1762,7 @@ describe('RepositoryLaunchControls', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Directory' }))
 
       expect(await screen.findByRole('menu', { name: 'Location' })).toBeInTheDocument()
+      expect(screen.getByRole('menuitem', { name: /Directory/ })).toHaveFocus()
       expect(screen.queryByTestId('recent-projects-panel')).not.toBeInTheDocument()
     })
 

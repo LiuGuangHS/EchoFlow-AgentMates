@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Tool, ToolPermissionContext } from '../../Tool.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
+import { FileWriteTool } from '../../tools/FileWriteTool/FileWriteTool.js'
 import {
   resetStateForTests,
   setCwdState,
@@ -14,6 +15,7 @@ import {
   checkWritePermissionForTool,
   getResolvedWorkingDirPaths,
 } from './filesystem.js'
+import { isPathAllowed } from './pathValidation.js'
 
 const pathTool = {
   name: 'PathTool',
@@ -69,6 +71,26 @@ describe('saved file rule compatibility', () => {
     }
     const file = { file_path: join(workspace, 'docs', 'b.md') }
     expect(checkWritePermissionForTool(pathTool, file, context).behavior).toBe('ask')
+  })
+
+  it('keeps the same safety reason for tool and path checks before accepting workspace edits', () => {
+    const context = permissionContext('acceptEdits')
+    const path = join(workspace, '.vscode', 'settings.json')
+    const input = { file_path: path, content: '{}' }
+    const result = checkWritePermissionForTool(FileWriteTool, input, context)
+    if (result.behavior !== 'ask') {
+      throw new Error(`Expected approval, got ${result.behavior}`)
+    }
+    expect(result.message).toContain('sensitive file')
+    expect(result.decisionReason).toEqual({
+      type: 'safetyCheck',
+      reason: result.message,
+      classifierApprovable: true,
+    })
+    expect(isPathAllowed(path, context, 'write')).toEqual({
+      allowed: false,
+      decisionReason: result.decisionReason,
+    })
   })
 })
 

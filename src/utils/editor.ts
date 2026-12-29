@@ -48,7 +48,7 @@ const VSCODE_FAMILY = new Set(['code', 'cursor', 'windsurf', 'codium'])
 const WINDOWS_EDITOR = 'start /wait notepad'
 
 function editorArguments(editor: string): string[] {
-  if (isAbsolute(editor) && /\s/.test(editor) && isExecutableFile(editor)) {
+  if (isAbsolute(editor) && isExecutableFile(editor)) {
     return [editor]
   }
   const command =

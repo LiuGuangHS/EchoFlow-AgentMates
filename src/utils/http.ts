@@ -5,9 +5,9 @@
 import axios from 'axios'
 import { OAUTH_BETA_HEADER } from '../constants/oauth.js'
 import {
+  captureOAuthRequest,
   getAnthropicApiKey,
   getClaudeAIOAuthTokens,
-  handleOAuth401Error,
   isClaudeAISubscriber,
 } from './auth.js'
 import {
@@ -118,6 +118,9 @@ export async function withOAuth401Retry<T>(
   request: () => Promise<T>,
   opts?: { also403Revoked?: boolean },
 ): Promise<T> {
+  // Bootstrap prefers profile-scoped OAuth even with an API key configured.
+  // Losing that scope on refresh would make its retry switch to the key.
+  const sender = captureOAuthRequest({ allowProfileAuth: true })
   try {
     return await request()
   } catch (err) {
@@ -129,10 +132,12 @@ export async function withOAuth401Retry<T>(
         status === 403 &&
         typeof err.response?.data === 'string' &&
         err.response.data.includes('OAuth token has been revoked'))
-    if (!isAuthError) throw err
-    const failedAccessToken = getClaudeAIOAuthTokens()?.accessToken
-    if (!failedAccessToken) throw err
-    await handleOAuth401Error(failedAccessToken)
+    if (!isAuthError || !sender) throw err
+    // An API-key request can fail while a different OAuth login is stored.
+    const authorization = err.config?.headers?.get?.('Authorization')
+    if (authorization !== `Bearer ${sender.accessToken}`) throw err
+    const replacement = await sender.recover()
+    if (!replacement?.isCurrent()) throw err
     return await request()
   }
 }

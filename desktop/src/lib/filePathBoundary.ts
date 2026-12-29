@@ -210,16 +210,16 @@ export function isLinkableFilePath(path: string): boolean {
   return true
 }
 
-function buildRef(raw: string, match: RegExpExecArray): FilePathRef | null {
-  const [, colonLine, colonColumn, anchorLine] = match
-  const lineText = colonLine ?? anchorLine
-  const suffixStart = lineText === undefined
-    ? raw.length
-    : raw.search(/(?::\d|[#:]L\d)/)
-  const path = suffixStart >= 0 ? raw.slice(0, suffixStart) : raw
+function pathWithoutPosition(raw: string, match: RegExpExecArray): string {
+  return match[1] || match[3] ? raw.slice(0, raw.search(/(?::\d|[#:]L\d)/)) : raw
+}
 
+function buildRef(raw: string, match: RegExpExecArray): FilePathRef | null {
+  const path = pathWithoutPosition(raw, match)
   if (!isLinkableFilePath(path)) return null
 
+  const [, colonLine, colonColumn, anchorLine] = match
+  const lineText = colonLine ?? anchorLine
   const line = lineText ? Number.parseInt(lineText, 10) : undefined
   const column = colonColumn ? Number.parseInt(colonColumn, 10) : undefined
 
@@ -503,6 +503,29 @@ export function parseFileHref(value: string): FilePathRef | null {
   if (!trimmed) return null
   const match = ANCHORED_HREF_PATH_RE.exec(trimmed)
   return match && match[0] === trimmed ? buildRef(trimmed, match) : null
+}
+
+/** A literal path for copy/reveal only. Check again after resolving a reply's declared root. */
+export function isFileActionPath(path: string): boolean {
+  const body = path.replace(/^[A-Za-z]:\//, '')
+  return !!extensionOf(path) && !isLinkableFilePath(path)
+    && !path.startsWith('~') && !body.startsWith('//')
+    && !/[\\:*?"<>|\p{Cc}]/u.test(body)
+    && !body.split('/').includes('..')
+}
+
+/** Only explicit Markdown destinations can name a file outside the openable set. */
+export function parseFileActionHref(href: string): string | null {
+  // Keep the authority and traversal visible until checked. URL would normalize both.
+  const raw = href.replace(/^file:\/\/(?:localhost)?(?=\/)/i, '').replace(/^\/(?=[A-Za-z]:\/)/, '')
+  const match = ANCHORED_HREF_PATH_RE.exec(raw)
+  if (!match || match[0] !== raw || raw.startsWith('\\')) return null
+  try {
+    const path = decodeURIComponent(pathWithoutPosition(raw, match)).replaceAll('\\', '/').replace(/^\.\//, '')
+    return isFileActionPath(path) ? path : null
+  } catch {
+    return null
+  }
 }
 
 /** True when `value` is nothing but a single file reference (used for inline code). */

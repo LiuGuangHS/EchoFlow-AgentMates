@@ -4,7 +4,10 @@ import { describeRun } from './runner'
 
 describe('config runner', () => {
   test('parses structured config', () => {
-    expect(parseConfig('enabled retries=3')).toEqual({ enabled: true, retries: 3 })
+    expect(parseConfig('enabled retries=3')).toEqual<{ enabled: boolean; retries: number }>({
+      enabled: true,
+      retries: 3,
+    })
   })
 
   test('describes enabled retry runs', () => {

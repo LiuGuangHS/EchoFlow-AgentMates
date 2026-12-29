@@ -11,6 +11,7 @@ const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 const STOP_RECEIPT_TIMEOUT_MS = 15_000
 const DISCONNECT_TIMEOUT_MS = 2_000
+const INITIAL_OPEN_TIMEOUT_MS = 12_000
 
 type PendingClose = {
   signal?: Promise<boolean>
@@ -37,6 +38,13 @@ type Connection = {
 function isValidControlMessage(message: ServerMessage): boolean {
   const ids = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(id => typeof id === 'string' && id.length > 0))
   switch (message.type) {
+    case 'input_turn_start':
+    case 'input_turn_snapshot':
+      return Array.isArray(message.messageUuids) && ids(message.messageUuids)
+    case 'status':
+      return message.clientMessageId === undefined || (message.state === 'thinking' &&
+        typeof message.clientMessageId === 'string' && /^[\w-]{1,128}$/.test(message.clientMessageId) &&
+        typeof message.stopTurnId === 'string' && message.stopTurnId.length > 0)
     case 'session_state':
       return (message.turnState === 'running' || message.turnState === 'idle') && ids(message.activeBackgroundTaskIds)
     case 'permission_requests_snapshot':
@@ -53,6 +61,10 @@ function isValidControlMessage(message: ServerMessage): boolean {
         (message.allowed === undefined || typeof message.allowed === 'boolean')
     case 'error':
       return typeof message.message === 'string' && typeof message.code === 'string' &&
+        (message.clientMessageId === undefined || (message.code === 'RUNTIME_BUSY' &&
+          typeof message.clientMessageId === 'string' && /^[\w-]{1,128}$/.test(message.clientMessageId) &&
+          message.guideId === undefined && message.requestId === undefined && message.permissionType === undefined &&
+          message.attachmentAttemptId === undefined)) &&
         (message.requestId === undefined || (typeof message.requestId === 'string' && message.requestId.length > 0 &&
           (message.permissionType === 'tool' || message.permissionType === 'computer_use'))) &&
         (message.approvalOutcome === undefined || (message.requestId !== undefined &&
@@ -86,6 +98,43 @@ class WebSocketManager {
   isConnected(sessionId: string): boolean {
     const conn = this.connections.get(sessionId)
     return conn?.ws.readyState === WebSocket.OPEN
+  }
+
+  isSynchronized(sessionId: string): boolean {
+    const conn = this.connections.get(sessionId)
+    return conn?.state === 'connected' && !conn.awaitingReconnectSync && conn.ws.readyState === WebSocket.OPEN
+  }
+
+  // Only the socket opened for this click may accept the first turn.
+  // Reconnects inherit the subscribers and offline queue, but not this wait.
+  async waitForInitialOpen(sessionId: string, signal?: AbortSignal): Promise<boolean> {
+    const conn = this.connections.get(sessionId)
+    if (!conn || signal?.aborted) return false
+    if (conn.state === 'connecting') {
+      const opened = await new Promise<boolean>(resolve => {
+        const finish = (ready: boolean) => {
+          clearTimeout(timer)
+          conn.stateHandlers.delete(onChange)
+          signal?.removeEventListener('abort', cancel)
+          resolve(ready)
+        }
+        const onChange: ConnectionStateHandler = state => finish(state === 'connected')
+        const cancel = () => finish(false)
+        const timer = setTimeout(cancel, INITIAL_OPEN_TIMEOUT_MS)
+        conn.stateHandlers.add(onChange)
+        signal?.addEventListener('abort', cancel)
+      })
+      if (!opened) return false
+    }
+    return !signal?.aborted && this.connections.get(sessionId) === conn && this.isSynchronized(sessionId)
+  }
+
+  // A first prompt can be buffered before the handshake. Only request
+  // directed replies on connections with a receiver for them.
+  createClientMessageId(sessionId: string): string | undefined {
+    if (this.connections.get(sessionId)?.handlers.size) {
+      return crypto.getRandomValues(new Uint32Array(4)).join('-')
+    }
   }
 
   getConnectedSessionIds(): string[] {

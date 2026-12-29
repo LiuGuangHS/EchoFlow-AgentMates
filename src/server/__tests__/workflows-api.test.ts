@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import * as streams from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -491,6 +492,189 @@ describe('Workflows API', () => {
     expect(detail.agents[0]?.key).not.toContain('scan')
   })
 
+  const firstKey = '|private-first|{}'
+  const secondKey = firstKey + '|private-second|{}'
+  const summaryKey = secondKey + '|private-summary|{}'
+  const start = (key: string, agentId: string) => ({ type: 'started', key, agentId })
+  const finish = (key: string, agentId: string) => ({ type: 'result', key, agentId, result: agentId })
+  const staleRound = [
+    start(firstKey, 'A1'), start(secondKey, 'B1'), finish(secondKey, 'B1'),
+    start(summaryKey, 'S1'), finish(summaryKey, 'S1'),
+  ]
+  const currentRound = [
+    ...staleRound, start(firstKey, 'A2'), start(secondKey, 'B2'),
+    finish(secondKey, 'B2'), finish(firstKey, 'A2'),
+  ]
+  async function writeHistory(run: string, entries: unknown[], session = 'journal-session') {
+    const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    const dir = path.join(project, session)
+    const scripts = path.join(dir, 'workflows')
+    const workers = path.join(dir, 'subagents')
+    const journal = path.join(workers, 'workflows', run, 'journal.jsonl')
+    await fs.mkdir(scripts, { recursive: true })
+    await fs.mkdir(path.dirname(journal), { recursive: true })
+    await fs.writeFile(path.join(scripts, `audit.${run}.js`), VALID_SCRIPT)
+    const bytes = entries.map(row => JSON.stringify(row)).join('\n') + '\n'
+    await fs.writeFile(journal, bytes)
+    return { session, workers, journal, bytes, transcript: path.join(project, session + '.jsonl') }
+  }
+
+  it.each(['before summary', 'during summary', 'stale receipt', 'current receipt'])(
+    'uses only the current attempt in streamed workflow history: %s',
+    async phase => {
+      const run = 'wf_current'
+      const rows = [...currentRound]
+      if (phase !== 'before summary') rows.push(start(summaryKey, 'S2'))
+      if (phase === 'current receipt') rows.push(finish(summaryKey, 'S2'))
+      if (phase.endsWith('receipt')) rows.push(finish(summaryKey, 'S1'))
+      const { session, workers, journal, bytes } = await writeHistory(run, rows)
+      for (const [index, id] of ['A2', 'B2', 'S1'].entries()) {
+        await fs.writeFile(path.join(workers, `agent-${id}.meta.json`), JSON.stringify({
+          workflow: { runId: run, agentIndex: index + 1, phaseIndex: 0 },
+        }))
+      }
+      const readFile = fs.readFile.bind(fs)
+      const reads = spyOn(fs, 'readFile').mockImplementation(async (...args) => {
+        if (args[0] === journal) throw new Error('journal must be streamed')
+        return readFile(...args)
+      })
+      try {
+        const expected = phase === 'current receipt' ? ['A2', 'B2', 'S2'] : ['A2', 'B2']
+        const list = await (await call('/api/workflows/runs')).json()
+        const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+        const history = await (await call(`/api/workflows/session-runs/${session}`)).json()
+        expect(list).toMatchObject({ runs: [{ completedAgents: expected.length }] })
+        expect(detail.completedAgents).toBe(expected.length)
+        expect(detail.agents.map((agent: { agentId: string }) => agent.agentId)).toEqual(expected)
+        expect(detail.agents.map((agent: { result: unknown }) => agent.result)).toEqual(expected)
+        expect(JSON.stringify([list, detail, history])).not.toContain('private-')
+        expect(history.runs[0].agents.map((agent: { agentId: string }) => agent.agentId)).toEqual(['A2', 'B2'])
+        expect(await workflowService.getAgentRunState(session, 'S1')).toBeNull()
+      } finally {
+        reads.mockRestore()
+      }
+      expect(await fs.readFile(journal, 'utf8')).toBe(bytes)
+    },
+  )
+
+  it('orders a later reporting predecessor without losing the earlier completion', async () => {
+    const run = 'wf_out-of-order'
+    const { session } = await writeHistory(run, [
+      start(secondKey, 'B1'), finish(secondKey, 'B1'),
+      start(firstKey, 'A1'), finish(firstKey, 'A1'),
+      start(summaryKey, 'S1'), finish(summaryKey, 'S1'),
+    ])
+    const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+    expect(detail.agents.map((entry: { agentId: string }) => entry.agentId)).toEqual(['A1', 'B1', 'S1'])
+  })
+
+  it('reads one ordered journal when a session is copied between project directories', async () => {
+    const run = 'wf_copied-run'
+    const { session, workers, journal } = await writeHistory(run, currentRound)
+    const project = path.join(tmpHome, 'claude', 'projects', 'other-project')
+    const copy = path.join(project, session)
+    await fs.cp(path.dirname(workers), copy, { recursive: true })
+    const script = path.join(path.dirname(workers), 'workflows', `audit.${run}.js`)
+    await fs.utimes(script, 100, 100)
+    const copied = path.join(copy, 'subagents', 'workflows', run, 'journal.jsonl')
+    for (const phase of ['mirror', 'older copy', 'only copy']) {
+      if (phase === 'older copy') {
+        await fs.writeFile(journal, staleRound.map(row => JSON.stringify(row)).join('\n'))
+      }
+      if (phase === 'only copy') {
+        await fs.copyFile(copied, journal)
+        await fs.unlink(copied)
+      }
+      const list = await (await call('/api/workflows/runs')).json()
+      const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+      expect(list.runs).toMatchObject([{ completedAgents: 2 }])
+      expect(detail.agents.map((agent: { agentId: string }) => agent.agentId)).toEqual(['A2', 'B2'])
+    }
+  })
+
+  it('keeps opaque legacy receipts while matching later starts by key and agent', async () => {
+    const run = 'wf_legacy'
+    const { session } = await writeHistory(run, [
+      finish('old-key', 'before'), finish('separate-key', 'other'),
+      start('old-key', 'current'), finish('old-key', 'before'),
+    ])
+    const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+    expect(detail.agents).toMatchObject([{ agentId: 'other', result: 'other' }])
+    expect(detail.completedAgents).toBe(1)
+  })
+
+  it('preserves independent old receipts alongside a started opaque key', async () => {
+    const run = 'wf_mixed-legacy'
+    const { session } = await writeHistory(run, [
+      finish('|opaque-1', 'first'), start('|opaque-2', 'pending'), finish(firstKey, 'second'),
+    ])
+    const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+    expect(detail.completedAgents).toBe(2)
+    expect(detail.agents.map((agent: { agentId: string }) => agent.agentId).sort()).toEqual(['first', 'second'])
+  })
+
+  it('uses the matching attempt when the superseded sidecar was touched later', async () => {
+    const run = 'wf_sidecar-order'
+    const { workers, session } = await writeHistory(run, currentRound)
+    for (const [id, time] of [['A1', 200], ['A2', 100]] as const) {
+      const file = path.join(workers, `agent-${id}.meta.json`)
+      await fs.writeFile(file, JSON.stringify({ workflow: { runId: run, agentIndex: 1, phaseIndex: 0 } }))
+      await fs.utimes(file, time, time)
+    }
+    const history = await (await call(`/api/workflows/session-runs/${session}`)).json()
+    expect(history.runs[0].agents).toMatchObject([{ agentId: 'A2', state: 'done' }])
+  })
+
+  it('shows confirmed values for two runs through an unfinished transcript tail and refreshes after append', async () => {
+    const runs = ['wf_left-run', 'wf_right-run']
+    const first = await writeHistory(runs[0]!, [start(firstKey, 'A'), finish(firstKey, 'A')])
+    const second = await writeHistory(runs[1]!, [finish('old-key', 'B')])
+    const terminal = JSON.stringify({
+      type: 'agentmates-task-notification',
+      taskNotification: { taskId: 'task-left', workflowRunId: 'wf_left-run', status: 'completed' },
+    })
+    await fs.writeFile(first.transcript, '{}\n' + terminal.slice(0, -2))
+    await fs.appendFile(first.journal, '{"type":')
+    const details = () => Promise.all(runs.map(async run => {
+      const response = await call(`/api/workflows/runs/${first.session}/${run}`)
+      expect(response.status).toBe(200)
+      return response.json()
+    }))
+    for (const phase of ['partial', 'cached', 'repaired']) {
+      if (phase === 'repaired') await fs.appendFile(first.transcript, terminal.slice(-2) + '\n')
+      const [left, right] = await details()
+      expect(left).toMatchObject({
+        status: phase === 'repaired' ? 'completed' : 'unknown',
+        completedAgents: 1, agents: [{ agentId: 'A', result: 'A' }],
+      })
+      expect(right).toMatchObject({
+        status: phase === 'repaired' ? 'running' : 'unknown',
+        completedAgents: 1, agents: [{ agentId: 'B', result: 'B' }],
+      })
+      const list = await (await call('/api/workflows/runs')).json()
+      expect(list.runs).toHaveLength(2)
+      for (const item of list.runs) {
+        expect(item.completedAgents).toBe(1)
+        expect(item.status).toBe(item.runId === left.runId ? left.status : right.status)
+      }
+      const history = await call(`/api/workflows/session-runs/${first.session}`)
+      expect(history.status).toBe(phase === 'repaired' ? 200 : 503)
+      expect(await fs.readFile(first.journal, 'utf8')).toBe(first.bytes + '{"type":')
+      expect(await fs.readFile(second.journal, 'utf8')).toBe(second.bytes)
+    }
+  })
+
+  it('keeps strict detail checks for a damaged middle or an oversized record even with a valid journal', async () => {
+    const run = 'wf_strict'
+    const { session, transcript } = await writeHistory(run, [finish(firstKey, 'A')])
+    const oversized = JSON.stringify({ body: 'x'.repeat(1024 * 1024) })
+    for (const contents of ['{}\nbroken\n{}\n', oversized + '\n', oversized]) {
+      await fs.writeFile(transcript, contents)
+      expect((await call(`/api/workflows/runs/${session}/${run}`)).status).toBe(503)
+      expect((await call(`/api/workflows/session-runs/${session}`)).status).toBe(503)
+    }
+  })
+
   it('keeps other workflow histories usable when one transcript is unfinished or damaged', async () => {
     const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
     for (const session of ['healthy', 'partial']) {
@@ -525,6 +709,32 @@ describe('Workflows API', () => {
     const expired = new Request(req, { signal: AbortSignal.abort(new DOMException('expired', 'TimeoutError')) })
     expect((await handleWorkflowsApi(expired, url, segments)).status).toBe(504)
     expect((await call('/api/workflows/runs')).status).toBe(200)
+  })
+
+  it('closes a cancelled journal stream and allows a new listing', async () => {
+    const { journal } = await writeHistory('wf_cancel-stream', [
+      finish(firstKey, 'A'), { ...finish(secondKey, 'B'), result: 'x'.repeat(128 * 1024) },
+    ])
+    const controller = new AbortController()
+    const open = streams.createReadStream
+    let reader: streams.ReadStream | undefined
+    const reads = spyOn(streams, 'createReadStream').mockImplementation((file, options) => {
+      const stream = open(file, options)
+      if (file === journal) {
+        reader = stream
+        stream.once('data', () => controller.abort())
+      }
+      return stream
+    })
+    try {
+      const { req, url, segments } = request('/api/workflows/runs')
+      const response = await handleWorkflowsApi(new Request(req, { signal: controller.signal }), url, segments)
+      expect(response.status).toBe(499)
+      expect(reader?.destroyed).toBe(true)
+    } finally {
+      reads.mockRestore()
+    }
+    expect(await (await call('/api/workflows/runs')).json()).toMatchObject({ runs: [{ completedAgents: 2 }] })
   })
 
   it('deduplicates renamed scripts before applying the history limit and returns the latest result per journal key', async () => {
@@ -642,6 +852,60 @@ describe('Workflows API', () => {
     expect(data.runs.find(run => run.runId === 'wf_queued2')).toMatchObject({ taskId: 'task-p', status: 'completed' })
     const list = await (await call('/api/workflows/runs?sessionId=' + session)).json() as { runs: typeof data.runs }
     expect(list.runs.find(run => run.runId === 'wf_queued1')?.status).toBe('stopped')
+  })
+
+  it('keeps exact member outcomes and the run stop reason separate on cold recovery', async () => {
+    const project = path.join(tmpHome, 'claude', 'projects', '-tmp-project')
+    const session = 'workflow-outcomes'
+    const runId = 'wf_outcomes'
+    const subagents = path.join(project, session, 'subagents')
+    const scripts = path.join(project, session, 'workflows')
+    await fs.mkdir(scripts, { recursive: true })
+    await fs.writeFile(path.join(scripts, 'review.wf_outcomes.js'), VALID_SCRIPT)
+    const output = path.join(taskOutputRoot!, session, 'tasks', 'task-outcomes.output')
+    await fs.mkdir(subagents, { recursive: true })
+    await fs.mkdir(path.dirname(output), { recursive: true })
+    for (const agentIndex of [1, 2, 3, 4]) {
+      await fs.writeFile(path.join(subagents, `agent-member-${agentIndex}.meta.json`), JSON.stringify({
+        workflow: { runId, agentIndex, name: 'review' },
+      }))
+    }
+    const row = { type: 'workflow_agent', label: 'Review', state: 'error' }
+    await fs.writeFile(output, JSON.stringify({
+      workflowRunId: runId,
+      workflowProgress: [
+        { ...row, index: 1, agentId: 'member-1', state: 'done', cached: true },
+        { ...row, index: 2, agentId: 'member-2', error: 'compile error' },
+        { ...row, index: 2, agentId: 'member-2', state: 'progress' },
+        { ...row, index: 3, agentId: 'member-3', error: 'skipped by user', skipped: true },
+        { ...row, index: 4, agentId: 'different', error: 'other member' },
+        { ...row, index: 5, state: 'progress', startedAt: 20 },
+        { ...row, index: 5, state: 'start', queuedAt: 10 },
+      ],
+    }))
+    await fs.writeFile(path.join(project, session + '.jsonl'), JSON.stringify({
+      type: 'agentmates-task-notification',
+      taskNotification: {
+        taskId: 'task-outcomes', toolUseId: 'tool-outcomes', workflowRunId: runId, outputFile: output,
+        status: 'stopped', summary: 'review stopped', timestamp: '2026-08-10T01:01:00.000Z',
+      },
+    }) + '\n')
+    const data = await (await call('/api/workflows/session-runs/' + session)).json() as {
+      runs: Awaited<ReturnType<typeof workflowService.reconstructSessionRuns>>
+    }
+    const run = data.runs[0]!
+    expect(run).toMatchObject({ status: 'stopped', error: 'review stopped' })
+    expect(run.progress).toMatchObject([
+      { state: 'done', cached: true }, { state: 'error', error: 'compile error' },
+      { skipped: true, error: 'skipped by user' }, { error: 'other member' },
+      { state: 'error', skipped: true, startedAt: 20 },
+    ])
+    expect(run.agents).toMatchObject([
+      { state: 'done' }, { state: 'error', error: 'compile error' },
+      { state: 'error', skipped: true, error: 'skipped by user' },
+      { state: 'error', skipped: true },
+    ])
+    expect(run.agents[3]).not.toHaveProperty('error')
   })
 
   it('restores root and agent-owned run status from persisted lifecycle transitions', async () => {

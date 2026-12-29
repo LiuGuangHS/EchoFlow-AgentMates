@@ -26,7 +26,6 @@ import {
   type ElicitRequestURLParams,
   type ElicitResult,
   ErrorCode,
-  type JSONRPCMessage,
   type ListPromptsResult,
   ListPromptsResultSchema,
   ListResourcesResultSchema,
@@ -39,6 +38,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import mapValues from 'lodash-es/mapValues.js'
 import memoize from 'lodash-es/memoize.js'
+import once from 'lodash-es/once.js'
 import zipObject from 'lodash-es/zipObject.js'
 import pMap from 'p-map'
 import { getOriginalCwd, getSessionId } from '../../bootstrap/state.js'
@@ -59,9 +59,9 @@ import { createAbortController } from '../../utils/abortController.js'
 import { isAgentProfileMcpEnabled, LEAN_MCP_UNAVAILABLE } from '../../utils/agentProfile.js'
 import { count } from '../../utils/array.js'
 import {
+  captureOAuthRequest,
   checkAndRefreshOAuthTokenIfNeeded,
   getClaudeAIOAuthTokens,
-  handleOAuth401Error,
 } from '../../utils/auth.js'
 import { registerCleanup } from '../../utils/cleanupRegistry.js'
 import { detectCodeIndexingFromMcpServerName } from '../../utils/codeIndexing.js'
@@ -113,14 +113,28 @@ import {
 } from './elicitationHandler.js'
 import { buildMcpToolName } from './mcpStringUtils.js'
 import { normalizeNameForMCP } from './normalization.js'
-import { getLoggingSafeMcpBaseUrl } from './utils.js'
+import { getLoggingSafeMcpBaseUrl, isStdioConfig } from './utils.js'
+
+type McpSkillFetcher = {
+  (client: ConnectedMCPServer): Promise<readonly Command[]>
+  cache: { delete(name: string): void }
+}
+
+function resolveMcpSkillFetcher(
+  source: { __stubMissing: true } | { fetchMcpSkillsForClient: McpSkillFetcher },
+): McpSkillFetcher | null {
+  if ('__stubMissing' in source) return null
+  const fetchSkills = source.fetchMcpSkillsForClient
+  return typeof fetchSkills === 'function' && typeof fetchSkills.cache?.delete === 'function'
+    ? fetchSkills
+    : null
+}
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const fetchMcpSkillsForClient = feature('MCP_SKILLS')
-  ? (
-      require('../../skills/mcpSkills.js') as typeof import('../../skills/mcpSkills.js')
-    ).fetchMcpSkillsForClient
+const mcpSkillsModule: typeof import('../../skills/mcpSkills.js') | null = feature('MCP_SKILLS')
+  ? require('../../skills/mcpSkills.js')
   : null
+export const fetchMcpSkillsForClient = mcpSkillsModule && resolveMcpSkillFetcher(mcpSkillsModule)
 
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js'
 import type { AssistantMessage } from 'src/types/message.js'
@@ -144,7 +158,10 @@ import { connectorToolPolicy, managedConnectorId } from '../connectors/toolPolic
 import { jsonConnectorHeader } from '../connectors/customConnector.js'
 import { getCwd, runWithCwdOverride } from '../../utils/cwd.js'
 import { getMcpServerHeaders } from './headersHelper.js'
-import { SdkControlClientTransport } from './SdkControlTransport.js'
+import {
+  SdkControlClientTransport,
+  type SendMcpMessageCallback,
+} from './SdkControlTransport.js'
 import type {
   ConnectedMCPServer,
   MCPServerConnection,
@@ -398,7 +415,7 @@ function handleRemoteAuthFailure(
 
 /**
  * Fetch wrapper for claude.ai proxy connections. Attaches the OAuth bearer
- * token and retries once on 401 via handleOAuth401Error (force-refresh).
+ * token and retries once on 401 with a replacement from the same login.
  *
  * The Anthropic API path has this retry (withRetry.ts, grove.ts) to handle
  * memoize-cache staleness and clock drift. Without the same here, a single
@@ -407,48 +424,27 @@ function handleRemoteAuthFailure(
  */
 export function createClaudeAiProxyFetch(innerFetch: FetchLike): FetchLike {
   return async (url, init) => {
-    const doRequest = async () => {
-      await checkAndRefreshOAuthTokenIfNeeded()
-      const currentTokens = getClaudeAIOAuthTokens()
-      if (!currentTokens) {
-        throw new Error('No claude.ai OAuth token available')
-      }
+    await checkAndRefreshOAuthTokenIfNeeded()
+    const sender = captureOAuthRequest({ forMcpProxy: true })
+    if (!sender) throw new Error('No claude.ai OAuth token available')
+
+    const doRequest = (accessToken: string) => {
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       const headers = new Headers(init?.headers)
-      headers.set('Authorization', `Bearer ${currentTokens.accessToken}`)
-      const response = await innerFetch(url, { ...init, headers })
-      // Return the exact token that was sent. Reading getClaudeAIOAuthTokens()
-      // again after the request is wrong under concurrent 401s: another
-      // connector's handleOAuth401Error clears the memoize cache, so we'd read
-      // the NEW token from keychain, pass it to handleOAuth401Error, which
-      // finds same-as-keychain → returns false → skips retry. Same pattern as
-      // bridgeApi.ts withOAuthRetry (token passed as fn param).
-      return { response, sentToken: currentTokens.accessToken }
+      headers.set('Authorization', `Bearer ${accessToken}`)
+      return innerFetch(url, { ...init, headers })
     }
 
-    const { response, sentToken } = await doRequest()
-    if (response.status !== 401) {
-      return response
-    }
-    // handleOAuth401Error returns true only if the token actually changed
-    // (keychain had a newer one, or force-refresh succeeded). Gate retry on
-    // that — otherwise we double round-trip time for every connector whose
-    // downstream service genuinely needs auth (the common case: 30+ servers
-    // with "MCP server requires authentication but no OAuth token configured").
-    const tokenChanged = await handleOAuth401Error(sentToken).catch(() => false)
-    logEvent('tengu_mcp_claudeai_proxy_401', {
-      tokenChanged:
-        tokenChanged as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-    })
-    if (!tokenChanged) {
-      // ELOCKED contention: another connector may have won the lockfile and refreshed — check if token changed underneath us
-      const now = getClaudeAIOAuthTokens()?.accessToken
-      if (!now || now === sentToken) {
-        return response
-      }
-    }
+    const response = await doRequest(sender.accessToken)
+    if (response.status !== 401 || init?.signal?.aborted) return response
+
+    // Concurrent connectors share renewal. Use its verified bearer directly:
+    // another async lookup could pick up a different login.
+    const replacement = await sender.recover().catch(() => null)
+    logEvent('tengu_mcp_claudeai_proxy_401', { tokenChanged: replacement !== null })
+    if (!replacement?.isCurrent() || init?.signal?.aborted) return response
     try {
-      return (await doRequest()).response
+      return await doRequest(replacement.accessToken)
     } catch {
       // Retry itself failed (network error). Return the original 401 so the
       // outer handler can classify it.
@@ -687,9 +683,7 @@ function clearServerFetchCaches(name: string, connectionKey: string): void {
   fetchToolsForClient.cache.delete(key)
   fetchResourcesForClient.cache.delete(key)
   fetchCommandsForClient.cache.delete(key)
-  if (feature('MCP_SKILLS')) {
-    fetchMcpSkillsForClient!.cache.delete(name)
-  }
+  fetchMcpSkillsForClient?.cache.delete(name)
 }
 
 // Scope describes where the registration was found. A session reload can
@@ -755,31 +749,59 @@ const connectToServerMemoized = memoize(
     // superseded-attempt check refuse to spawn it at all.
     const unregisterStartupCancel = registerCleanup(async () => {
       if (attempt.cleanup) return
-      if (attempt.cancel) return attempt.cancel()
-      if (connectionAttempts.get(attempt.key) === attempt) connectionAttempts.delete(attempt.key)
+      if (connectionAttempts.get(attempt.key) === attempt) {
+        connectionAttempts.delete(attempt.key)
+        connectToServer.cache.delete(attempt.key)
+      }
+      await attempt.cancel?.()
     })
-    let inProcessServer:
-      | { connect(t: Transport): Promise<void>; close(): Promise<void> }
-      | undefined
+
+    let closeInProcess: (() => Promise<void>) | undefined
+    async function connectInProcess(server: {
+      connect(transport: Transport): Promise<void>
+      close?(): Promise<void>
+    }): Promise<Transport> {
+      const { createLinkedTransportPair } = await import('./InProcessTransport.js')
+      const [clientTransport, serverTransport] = createLinkedTransportPair()
+      // The bundled Chrome server exposes only connect(). Own the linked pair
+      // before attaching it, even if startup fails before the SDK client exists.
+      closeInProcess = once(async () => {
+        try {
+          if (typeof server.close === 'function') await server.close()
+        } catch (error) {
+          logMCPDebug(name, `Error closing in-process server: ${error}`)
+        }
+        await clientTransport.close().catch(error => {
+          logMCPDebug(name, `Error closing in-process transport: ${error}`)
+        })
+      })
+      attempt.cancel = closeInProcess
+      // A cache clear during the dynamic imports may already have retired us.
+      if (connectionAttempts.get(attempt.key) === attempt) {
+        await server.connect(serverTransport)
+        logMCPDebug(name, 'In-process MCP server started')
+      }
+      return clientTransport
+    }
+
     try {
-      let transport
+      let transport: Transport
+      const stdioConfig = isStdioConfig(serverRef) ? serverRef : undefined
 
       // If we have the session ingress JWT, we will connect via the session ingress rather than
       // to remote MCP's directly.
-      const customConnector = isCustomConnector(name, serverRef)
-      const sessionIngressToken = customConnector ? null : getSessionIngressAuthToken()
+      const customConnectorSource = isCustomConnector(name, serverRef) ? serverRef.pluginSource : undefined
+      const sessionIngressToken = customConnectorSource ? null : getSessionIngressAuthToken()
       const authProvider = (serverRef.type === 'sse' || serverRef.type === 'http')
-        && (!customConnector || serverRef.oauth)
+        && (!customConnectorSource || serverRef.oauth)
         ? new ClaudeAuthProvider(name, serverRef)
         : undefined
 
-      if (customConnector && serverRef.type === 'http' && serverRef.headers?.[jsonConnectorHeader]) {
+      if (customConnectorSource && serverRef.type === 'http' && serverRef.headers?.[jsonConnectorHeader]) {
         const { createBusinessApiServer } = await import('../connectors/businessApi.js')
-        const { createLinkedTransportPair } = await import('./InProcessTransport.js')
-        inProcessServer = createBusinessApiServer(name, serverRef.pluginSource!, serverRef.url, serverRef.headers[jsonConnectorHeader])
-        const [clientTransport, serverTransport] = createLinkedTransportPair()
-        await inProcessServer.connect(serverTransport)
-        transport = clientTransport
+        transport = await connectInProcess(
+          createBusinessApiServer(name, customConnectorSource, serverRef.url, serverRef.headers[jsonConnectorHeader]),
+        )
       } else if (serverRef.type === 'sse') {
         // Get combined headers (static + dynamic)
         const combinedHeaders = await getMcpServerHeaders(name, serverRef)
@@ -1060,10 +1082,7 @@ const connectToServerMemoized = memoize(
           transportOptions,
         )
         logMCPDebug(name, `claude.ai proxy transport created successfully`)
-      } else if (
-        (serverRef.type === 'stdio' || !serverRef.type) &&
-        isClaudeInChromeMCPServer(name)
-      ) {
+      } else if (stdioConfig && isClaudeInChromeMCPServer(name)) {
         // Run the Chrome MCP server in-process to avoid spawning a ~325 MB subprocess
         const { createChromeContext } = await import(
           '../../utils/claudeInChrome/mcpServer.js'
@@ -1071,40 +1090,23 @@ const connectToServerMemoized = memoize(
         const { createClaudeForChromeMcpServer } = await import(
           '@ant/claude-for-chrome-mcp'
         )
-        const { createLinkedTransportPair } = await import(
-          './InProcessTransport.js'
-        )
-        const context = createChromeContext(serverRef.env)
-        inProcessServer = createClaudeForChromeMcpServer(context)
-        const [clientTransport, serverTransport] = createLinkedTransportPair()
-        await inProcessServer.connect(serverTransport)
-        transport = clientTransport
-        logMCPDebug(name, `In-process Chrome MCP server started`)
-      } else if (
-        (serverRef.type === 'stdio' || !serverRef.type) &&
-        isComputerUseMCPServer(name)
-      ) {
+        const context = createChromeContext(stdioConfig.env)
+        transport = await connectInProcess(createClaudeForChromeMcpServer(context))
+      } else if (stdioConfig && isComputerUseMCPServer(name)) {
         // Run the Computer Use MCP server in-process — same rationale as
         // Chrome above. The package's CallTool handler is a stub; real
         // dispatch goes through wrapper.tsx's .call() override.
         const { createComputerUseMcpServerForCli } = await import(
           '../../utils/computerUse/mcpServer.js'
         )
-        const { createLinkedTransportPair } = await import(
-          './InProcessTransport.js'
-        )
-        inProcessServer = await createComputerUseMcpServerForCli()
-        const [clientTransport, serverTransport] = createLinkedTransportPair()
-        await inProcessServer.connect(serverTransport)
-        transport = clientTransport
-        logMCPDebug(name, `In-process Computer Use MCP server started`)
-      } else if (serverRef.type === 'stdio' || !serverRef.type) {
+        transport = await connectInProcess(await createComputerUseMcpServerForCli())
+      } else if (stdioConfig) {
         const finalCommand =
-          process.env.CLAUDE_CODE_SHELL_PREFIX || serverRef.command
+          process.env.CLAUDE_CODE_SHELL_PREFIX || stdioConfig.command
         const finalArgs = process.env.CLAUDE_CODE_SHELL_PREFIX
-          ? [[serverRef.command, ...serverRef.args].join(' ')]
-          : serverRef.args
-        const stdioEnv = await getMcpStdioEnvironment(serverRef.env)
+          ? [[stdioConfig.command, ...stdioConfig.args].join(' ')]
+          : stdioConfig.args
+        const stdioEnv = await getMcpStdioEnvironment(stdioConfig.env)
         transport = new StdioClientTransport({
           command: finalCommand,
           args: finalArgs,
@@ -1113,28 +1115,6 @@ const connectToServerMemoized = memoize(
         })
       } else {
         throw new Error(`Unsupported server type: ${serverRef.type}`)
-      }
-
-      // Set up stderr logging for stdio transport before connecting in case there are any stderr
-      // outputs emitted during the connection start (this can be useful for debugging failed connections).
-      // Store handler reference for cleanup to prevent memory leaks
-      let stderrHandler: ((data: Buffer) => void) | undefined
-      let stderrOutput = ''
-      if (serverRef.type === 'stdio' || !serverRef.type) {
-        const stdioTransport = transport as StdioClientTransport
-        if (stdioTransport.stderr) {
-          stderrHandler = (data: Buffer) => {
-            // Cap stderr accumulation to prevent unbounded memory growth
-            if (stderrOutput.length < 64 * 1024 * 1024) {
-              try {
-                stderrOutput += data.toString()
-              } catch {
-                // Ignore errors from exceeding max string length
-              }
-            }
-          }
-          stdioTransport.stderr.on('data', stderrHandler)
-        }
       }
 
       const client = new Client(
@@ -1201,18 +1181,33 @@ const connectToServerMemoized = memoize(
       }
 
       if (isMcpServerDisabledForExecution(name) || connectionAttempts.get(attempt.key) !== attempt) {
-        await transport.close().catch(() => {})
-        await inProcessServer?.close().catch(() => {})
+        if (closeInProcess) await closeInProcess()
+        else await transport.close().catch(() => {})
         return isMcpServerDisabledForExecution(name)
           ? { name, type: 'disabled', config: serverRef }
           : { name, type: 'failed', config: serverRef, error: 'MCP connection superseded' }
       }
-      // Both a disable (clearServerCache) and a shutdown can cancel the same
-      // attempt; the process is stopped once.
-      let cancelling: Promise<void> | undefined
-      attempt.cancel = () => cancelling ??= (async () => {
-        if (transport instanceof StdioClientTransport && transport.pid) {
-          const pid = transport.pid
+      // Capture startup output only for an actual child process. Chrome and
+      // Computer Use also have stdio configs but use a linked transport.
+      const stdioTransport = transport instanceof StdioClientTransport ? transport : undefined
+      const stderr = stdioTransport?.stderr
+      let stderrOutput = ''
+      const stderrHandler = (data: Buffer) => {
+        if (stderrOutput.length < 64 * 1024 * 1024) {
+          try {
+            stderrOutput += data.toString()
+          } catch {
+            // Ignore errors from exceeding max string length
+          }
+        }
+      }
+      stderr?.on('data', stderrHandler)
+
+      // Disable, shutdown and handshake failure may cancel the same attempt.
+      attempt.cancel = once(async () => {
+        stderr?.off('data', stderrHandler)
+        const pid = stdioTransport?.pid
+        if (pid) {
           // Same as a connected server: on Windows a signal would end only the
           // cmd.exe wrapper and orphan the server under it.
           const treeStop = stopsStdioServersAsProcessTree()
@@ -1223,8 +1218,8 @@ const connectToServerMemoized = memoize(
           }
         }
         await client.close().catch(() => {})
-        await inProcessServer?.close().catch(() => {})
-      })()
+        await closeInProcess?.()
+      })
       const connectPromise = client.connect(transport)
       const timeoutPromise = new Promise<never>((_, reject) => {
         const timeoutId = setTimeout(() => {
@@ -1324,8 +1319,6 @@ const connectToServerMemoized = memoize(
             connectionDurationMs: elapsed,
           })
         }
-        // Stops the whole stdio server tree on Windows, then closes the client.
-        void attempt.cancel?.()
         if (stderrOutput) {
           logMCPError(name, `Server stderr: ${stderrOutput}`)
         }
@@ -1579,36 +1572,15 @@ const connectToServerMemoized = memoize(
         if (!closingIntentionally) notifyMcpConnectionClosed(name, client)
       }
 
-      const cleanup = async () => {
+      const cleanup = once(async () => {
+        unregisterCleanup()
         closingIntentionally = true
-        // In-process servers (e.g. Chrome MCP) don't have child processes or stderr
-        if (inProcessServer) {
-          try {
-            await inProcessServer.close()
-          } catch (error) {
-            logMCPDebug(name, `Error closing in-process server: ${error}`)
-          }
-          try {
-            await client.close()
-          } catch (error) {
-            logMCPDebug(name, `Error closing client: ${error}`)
-          }
-          return
-        }
+        if (closeInProcess) await closeInProcess()
+        stderr?.off('data', stderrHandler)
 
-        // Remove stderr event listener to prevent memory leaks
-        if (stderrHandler && (serverRef.type === 'stdio' || !serverRef.type)) {
-          const stdioTransport = transport as StdioClientTransport
-          stdioTransport.stderr?.off('data', stderrHandler)
-        }
-
-        // For stdio transports, explicitly terminate the child process with proper signals
-        // NOTE: StdioClientTransport.close() only sends an abort signal, but many MCP servers
-        // (especially Docker containers) need explicit SIGINT/SIGTERM signals to trigger graceful shutdown
-        // A config without `type` is stdio too (the transport above was built from it).
-        if (serverRef.type === 'stdio' || !serverRef.type) {
+        // Stop the child process before the SDK releases its PID.
+        if (stdioTransport) {
           try {
-            const stdioTransport = transport as StdioClientTransport
             const childPid = stdioTransport.pid
 
             // Windows has no signals: every process.kill() below is a
@@ -1625,12 +1597,7 @@ const connectToServerMemoized = memoize(
               logMCPDebug(name, 'Sending SIGINT to MCP server process')
 
               // First try SIGINT (like Ctrl+C)
-              try {
-                process.kill(childPid, 'SIGINT')
-              } catch (error) {
-                logMCPDebug(name, `Error sending SIGINT: ${error}`)
-                return
-              }
+              process.kill(childPid, 'SIGINT')
 
               // Wait for graceful shutdown with rapid escalation (total 500ms to keep CLI responsive)
               await new Promise<void>(async resolve => {
@@ -1757,19 +1724,12 @@ const connectToServerMemoized = memoize(
         } catch (error) {
           logMCPDebug(name, `Error closing client: ${error}`)
         }
-      }
+      })
 
       // Register cleanup for all transport types - even network transports might need cleanup
       // This ensures all MCP servers get properly terminated, not just stdio ones
-      const cleanupUnregister = registerCleanup(cleanup)
-
-      // Create the wrapped cleanup that includes unregistering
-      const wrappedCleanup = async () => {
-        cleanupUnregister?.()
-        await cleanup()
-      }
-
-      attempt.cleanup = wrappedCleanup
+      const unregisterCleanup = registerCleanup(cleanup)
+      attempt.cleanup = cleanup
       if (serverRef.type === 'http' || serverRef.type === 'sse') {
         if (authProvider) clearMcpDiscoveryWithoutTokens(name, serverRef)
         await clearMcpAuthCache(name)
@@ -1795,9 +1755,10 @@ const connectToServerMemoized = memoize(
         serverInfo: serverVersion,
         instructions,
         config: serverRef,
-        cleanup: wrappedCleanup,
+        cleanup,
       }
     } catch (error) {
+      void (attempt.cleanup ?? attempt.cancel)?.()
       const connectionDurationMs = Date.now() - connectStartTime
       logEvent('tengu_mcp_server_connection_failed', {
         connectionDurationMs,
@@ -1821,9 +1782,6 @@ const connectToServerMemoized = memoize(
       )
       logMCPError(name, `Connection failed: ${errorMessage(error)}`)
 
-      if (inProcessServer) {
-        inProcessServer.close().catch(() => {})
-      }
       return {
         name,
         type: 'failed' as const,
@@ -2005,11 +1963,12 @@ const fetchToolInventory = memoizeWithLRU(
       return toolsToProcess
         .map((tool): Tool => {
           const fullyQualifiedName = buildMcpToolName(client.name, tool.name)
+          const invocationName = skipPrefix ? tool.name : fullyQualifiedName
           return {
             ...MCPTool,
             // In skip-prefix mode, use the original name for model invocation so MCP tools
             // can override builtins by name. mcpInfo is used for permission checking.
-            name: skipPrefix ? tool.name : fullyQualifiedName,
+            name: invocationName,
             mcpInfo: { serverName: client.name, toolName: tool.name },
             isMcp: true,
             // Collapse whitespace: _meta is open to external MCP servers, and
@@ -2077,7 +2036,8 @@ const fetchToolInventory = memoizeWithLRU(
               parentMessage,
               onProgress?: ToolCallProgress<MCPProgress>,
             ) {
-              const toolUseId = extractToolUseId(parentMessage)
+              const toolUseId =
+                context.toolUseId ?? extractToolUseId(parentMessage, invocationName)
               const meta = toolUseId
                 ? { 'claudecode/toolUseId': toolUseId }
                 : {}
@@ -2434,8 +2394,8 @@ export async function reconnectMcpServerImpl(
     const [tools, mcpCommands, mcpSkills, resources] = await Promise.all([
       fetchToolsForClient(client),
       fetchCommandsForClient(client),
-      feature('MCP_SKILLS') && supportsResources
-        ? fetchMcpSkillsForClient!(client)
+      supportsResources && fetchMcpSkillsForClient
+        ? fetchMcpSkillsForClient(client)
         : Promise.resolve([]),
       supportsResources ? fetchResourcesForClient(client) : Promise.resolve([]),
     ])
@@ -2616,8 +2576,8 @@ export async function getMcpToolsCommandsAndResources(
         fetchToolsForClient(client),
         fetchCommandsForClient(client),
         // Discover skills from skill:// resources
-        feature('MCP_SKILLS') && supportsResources
-          ? fetchMcpSkillsForClient!(client)
+        supportsResources && fetchMcpSkillsForClient
+          ? fetchMcpSkillsForClient(client)
           : Promise.resolve([]),
         // Fetch resources if supported
         supportsResources
@@ -3690,11 +3650,18 @@ async function callMCPTool({
   }
 }
 
-function extractToolUseId(message: AssistantMessage): string | undefined {
-  if (message.message.content[0]?.type !== 'tool_use') {
-    return undefined
+// Direct callers can omit the executor's ID. Repeated calls to the same tool are ambiguous.
+function extractToolUseId(
+  message: AssistantMessage,
+  toolName: string,
+): string | undefined {
+  let id: string | undefined
+  for (const block of message.message.content) {
+    if (block.type !== 'tool_use' || block.name !== toolName) continue
+    if (id !== undefined) return undefined
+    id = block.id
   }
-  return message.message.content[0].id
+  return id
 }
 
 /**
@@ -3707,10 +3674,7 @@ function extractToolUseId(message: AssistantMessage): string | undefined {
  */
 export async function setupSdkMcpClients(
   sdkMcpConfigs: Record<string, McpSdkServerConfig>,
-  sendMcpMessage: (
-    serverName: string,
-    message: JSONRPCMessage,
-  ) => Promise<JSONRPCMessage>,
+  sendMcpMessage: SendMcpMessageCallback,
 ): Promise<{
   clients: MCPServerConnection[]
   tools: Tool[]

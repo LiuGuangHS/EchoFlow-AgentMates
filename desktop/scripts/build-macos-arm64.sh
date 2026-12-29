@@ -20,7 +20,7 @@ Usage:
   ./desktop/scripts/build-macos-arm64.sh [extra electron-builder args...]
 
 Environment:
-  SKIP_INSTALL=1   Skip `bun install` in the repo root, desktop app, and adapters package.
+  SKIP_INSTALL=1   Reuse root, desktop, adapters and mobile dependencies.
   SIGN_BUILD=0     Force an unsigned (ad-hoc) build. Signing is ON by default
                    when a stable identity exists in the keychain, because
                    Computer Use requires host + sidecar + helper to share one
@@ -89,13 +89,13 @@ fi
 
 if [[ "${SKIP_INSTALL:-0}" != "1" ]]; then
   echo "[build-macos-arm64] Installing root dependencies..."
-  (cd "${REPO_ROOT}" && bun install)
+  (cd "${REPO_ROOT}" && bun install --frozen-lockfile)
 
   echo "[build-macos-arm64] Installing desktop dependencies..."
-  (cd "${DESKTOP_DIR}" && bun install)
+  (cd "${DESKTOP_DIR}" && bun install --frozen-lockfile)
 
   echo "[build-macos-arm64] Installing adapter dependencies..."
-  (cd "${ADAPTERS_DIR}" && bun install)
+  (cd "${ADAPTERS_DIR}" && bun install --frozen-lockfile)
 
   # `bun run build` exports the phone app (mobile/) into dist/m as the phone H5.
   echo "[build-macos-arm64] Installing mobile dependencies..."

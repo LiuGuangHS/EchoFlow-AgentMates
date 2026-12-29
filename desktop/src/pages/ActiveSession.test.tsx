@@ -128,6 +128,10 @@ vi.mock('./TerminalSettings', () => ({
 
 import { ActiveSession } from './ActiveSession'
 import * as phone from '../lib/phoneWorkspace'
+import { openPreviewLink } from '../lib/openPreviewLink'
+import { workspaceOpen } from '../lib/workspace/openTarget'
+import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
+import { useOpenTargetStore } from '../stores/openTargetStore'
 import { wsManager } from '../api/websocket'
 import { getDesktopHost } from '../lib/desktopHost'
 import { installFakeBrowserGuests, isBrowserPageShown } from '../test/fakeBrowserGuests'
@@ -274,6 +278,196 @@ describe('ActiveSession trajectory view', () => {
     expect(screen.getByTestId('message-list')).toHaveAttribute('data-session-id', 'android-history')
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Side chat' })).not.toBeInTheDocument()
+  })
+
+  describe('embedded workspace files', () => {
+    const id = '073b8670-9249-4ea5-8241-93295d30d2e6'
+    const base = '/api/sessions/' + id + '/workspace/'
+    const guide = 'docs/Guide #1%2F.md'
+    const source = 'src/example%20.ts'
+    const messages: unknown[] = []
+
+    function prepareFiles(paired = false) {
+      vi.stubEnv('MODE', 'phone-workspace')
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected browser fetch')))
+      viewportMocks.isMobile = true
+      const host = new phone.PhoneWorkspace({ postMessage: raw => messages.push(JSON.parse(raw)) })
+      host.connected = true
+      if (!paired) host.projectRoot = '/repo'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+      vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(host)
+      vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+      const discover = vi.spyOn(useOpenTargetStore.getState(), 'getTargetsForPath').mockResolvedValue([])
+      const matches = [{ name: 'example%20.ts', path: source, isDirectory: false }]
+      const request = vi.spyOn(host, 'request').mockImplementation(async (_method, path) => {
+        const url = new URL(path, 'https://fixture.invalid')
+        const file = url.searchParams.get('path') ?? ''
+        if (url.pathname === base + 'status') {
+          return Response.json({ state: 'ok', workDir: paired ? 'D:/project' : '/repo', isGitRepo: false, changedFiles: [] })
+        }
+        if (url.pathname === base + 'tree') {
+          const entries = file ? [{ name: 'Guide #1%2F.md', path: guide, isDirectory: false }]
+            : [{ name: 'docs', path: 'docs', isDirectory: true }, { name: 'manual.pdf', path: 'manual.pdf', isDirectory: false }]
+          return Response.json({ state: 'ok', path: file, entries })
+        }
+        if (url.pathname === base + 'search') {
+          return Response.json({ state: 'ok', query: url.searchParams.get('query'), truncated: false, entries: matches })
+        }
+        if (url.pathname === base + 'file') {
+          if (file === 'unknown.dat') return Response.json({ state: 'binary', path: file })
+          const content = file === guide
+            ? '# Guide\n\n[jump](../src/example%2520.ts#L2) ![photo](https://fixture.invalid/photo.jpg) ![local](./photo.jpg)'
+            : 'const a = 1\nconst b = 2'
+          return Response.json({ state: 'ok', path: file, content, language: 'typescript', truncated: file === source })
+        }
+        return Response.json({ plan: null })
+      })
+      seedSession(id)
+      return { request, discover, matches, host }
+    }
+
+    afterEach(() => {
+      cleanup()
+      vi.unstubAllEnvs()
+      useWorkspaceContentStore.getState().clearSession(id)
+      messages.length = 0
+    })
+
+    it('uses the shared tree, Markdown links and numbered source while keeping native import and sharing', async () => {
+      const { request, discover } = prepareFiles()
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      const composer = screen.getByTestId('chat-input')
+      await act(async () => { workspaceOpen.file(id, '', { preview: true }) })
+      const sheet = screen.getByRole('dialog', { name: 'Files' })
+      const folder = within(sheet).getByRole('treeitem', { name: 'docs' })
+      expect(folder).toHaveClass('h-11')
+      expect(within(sheet).getByRole('searchbox')).not.toHaveFocus()
+      fireEvent.contextMenu(folder)
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Import' }))
+      expect(messages).toEqual([{ type: 'files', sessionId: id }])
+      fireEvent.click(folder)
+      fireEvent.click(await screen.findByRole('treeitem', { name: 'Guide #1%2F.md' }))
+      expect(await screen.findByRole('heading', { name: 'Guide' })).toBeVisible()
+      expect(sheet.querySelector('img')).toBeNull()
+      fireEvent.click(screen.getByRole('link', { name: 'jump' }))
+      const code = await screen.findByTestId('workspace-code')
+      expect(code.querySelector('[data-workspace-line-number="2"]')).toHaveTextContent('const b = 2')
+      expect(useWorkspaceStore.getState().getActiveTab(id, 'side')).toMatchObject({ path: source, reveal: { line: 2 } })
+      expect(useWorkspaceStore.getState().bySession[id]?.tabs).toHaveLength(1)
+      expect(screen.getByText(/Preview truncated/)).toBeVisible()
+      expect(within(sheet).queryByRole('button', { name: /comment/i })).not.toBeInTheDocument()
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Open file' }))
+      expect(messages.at(-1)).toEqual({ type: 'file', sessionId: id, path: source })
+      expect(discover).not.toHaveBeenCalled()
+      const reads = request.mock.calls.filter(([, path]) => path.startsWith(base))
+      expect(reads.every(([method]) => method === 'GET')).toBe(true)
+      expect(reads.filter(([, path]) => path.startsWith(base + 'file')).map(([, path]) =>
+        new URL(path, 'https://fixture.invalid').searchParams.get('path'))).toEqual([guide, source])
+      fireEvent.click(within(sheet).getByRole('button', { name: 'File tree' }))
+      expect(await screen.findByRole('treeitem', { name: 'Guide #1%2F.md' })).toBeVisible()
+      fireEvent.click(screen.getByRole('treeitem', { name: 'manual.pdf' }))
+      expect(messages.at(-1)).toEqual({ type: 'file', sessionId: id, path: 'manual.pdf' })
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(screen.getByTestId('chat-input')).toBe(composer)
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('keeps paired file links in the foreground session and offers native fallback for binary content', async () => {
+      const { discover } = prepareFiles(true)
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      await act(async () => { openPreviewLink({ path: 'D:/project/' + source, line: 2, column: 4 }, id) })
+      expect(screen.getByTestId('workspace-code')).toBeVisible()
+      expect(useWorkspaceStore.getState().getActiveTab(id, 'side')).toMatchObject({ path: source, reveal: { line: 2, column: 4 } })
+      expect(messages).toEqual([])
+      await act(async () => { workspaceOpen.file(id, 'unknown.dat', { preview: true }) })
+      expect(screen.getByText('Binary file preview is unavailable.')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'Open file' }))
+      expect(messages).toEqual([{ type: 'file', sessionId: id, path: 'unknown.dat' }])
+      expect(discover).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'File tree' }))
+      fireEvent.click(await screen.findByRole('button', { name: 'All files' }))
+      expect(messages.at(-1)).toEqual({ type: 'files', sessionId: id })
+      expect(screen.queryByRole('button', { name: 'Import' })).toBeNull()
+    })
+
+    it('rejects a stale path and leaves other desktop docks unavailable even after rotation', async () => {
+      const { request } = prepareFiles()
+      viewportMocks.isMobile = false
+      const store = useWorkspaceStore.getState()
+      store.openTarget(id, { kind: 'terminal', dock: 'bottom', cwd: '/repo' })
+      store.openTarget(id, { kind: 'browser', url: 'https://fixture.invalid' })
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      expect(screen.queryByTestId('session-terminal-panel')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('workspace-surface-side')).not.toBeInTheDocument()
+      expect(browserHostMocks.create).not.toHaveBeenCalled()
+      await act(async () => { workspaceOpen.file(id, '../outside.ts') })
+      expect(screen.getByRole('alert')).toHaveTextContent(/outside the workspace/)
+      expect(request.mock.calls.some(([, path]) => path.startsWith(base + 'file'))).toBe(false)
+      expect(messages).toEqual([])
+    })
+
+    it('rechecks the device project root before loading a restored tree', async () => {
+      const { host, request } = prepareFiles()
+      host.projectRoot = '/other-project'
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      await act(async () => { workspaceOpen.file(id, '', { preview: true }) })
+      expect(screen.getByRole('alert')).toHaveTextContent(/outside the workspace/)
+      expect(request.mock.calls.some(([, path]) => path.startsWith(base + 'tree'))).toBe(false)
+      expect(screen.queryByRole('searchbox')).toBeNull()
+    })
+
+    it('refreshes the same search after a native import and ignores paths outside the session', async () => {
+      const { matches } = prepareFiles()
+      matches.push({ path: '../example-secret.ts', name: 'example-secret.ts', isDirectory: false })
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      await act(async () => { workspaceOpen.file(id, '', { preview: true }) })
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'example' } })
+      expect(await screen.findByRole('treeitem', { name: 'example%20.ts' })).toBeVisible()
+      expect(screen.queryByRole('treeitem', { name: 'example-secret.ts' })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+      matches.push({ path: 'example-new.ts', name: 'example-new.ts', isDirectory: false })
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh workspace' }))
+      fireEvent.click(await screen.findByRole('treeitem', { name: 'example-new.ts' }))
+      const preview = screen.getByRole('dialog', { name: 'example-new.ts' })
+      await waitFor(() => expect(within(preview).getByTestId('workspace-code')).toBeVisible())
+      expect(messages).toEqual([{ type: 'files', sessionId: id }])
+    })
+
+    it('keeps other sessions and media native and avoids the desktop browser for HTML and links', async () => {
+      prepareFiles(true)
+      const member = '2e4e33f7-ad4e-4cd4-801e-a724ecb28e37'
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      await act(async () => { openPreviewLink('index.html', id) })
+      expect(screen.getByTestId('workspace-code')).toBeVisible()
+      openPreviewLink({ path: source }, member)
+      openPreviewLink('logo.png', id)
+      openPreviewLink('voice.mp3', id)
+      openPreviewLink('https://fixture.invalid/read', id)
+      expect(messages).toEqual([
+        { type: 'file', sessionId: member, path: source },
+        { type: 'file', sessionId: id, path: 'logo.png' },
+        { type: 'file', sessionId: id, path: 'voice.mp3' },
+        { type: 'external', url: 'https://fixture.invalid/read' },
+      ])
+      expect(useWorkspaceStore.getState().bySession[member]).toBeUndefined()
+      expect(screen.getByRole('dialog', { name: 'index.html' })).toBeVisible()
+      expect(browserHostMocks.create).not.toHaveBeenCalled()
+    })
+
+    it('aborts an unfinished preview when the session is covered', async () => {
+      prepareFiles()
+      const load = vi.spyOn(sessionsApi, 'getWorkspaceFile').mockImplementation((_id, _path, signal) =>
+        new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })))
+      const view = render(<ActiveSession sessionId={id} />)
+      await act(async () => { workspaceOpen.file(id, source, { preview: true }) })
+      expect(screen.getByRole('dialog', { name: source })).toBeVisible()
+      await act(async () => { view.rerender(<ActiveSession sessionId={id} active={false} />) })
+      expect(load.mock.calls[0]?.[2]?.aborted).toBe(true)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(useWorkspaceContentStore.getState().getFile(id, source)).toBeUndefined()
+    })
   })
 
   it('retains the known tab title when summary metadata is unavailable', async () => {
@@ -3167,6 +3361,83 @@ describe('ActiveSession header', () => {
         useProviderStore.setState(savedProviders, true)
       })
     }
+  })
+
+  it.each(['retained', 'switching'])('retires the CLI menu of a %s session without sending its choice', async mode => {
+    const sessionId = 'cli-a'
+    mountSessionWithLongTitle(sessionId)
+    const host = getDesktopHost()
+    const getClaudeCode = vi.fn(async () => ({ defaultRuntimeId: 'bundled', hasInstalledRuntime: true }))
+    vi.stubGlobal('desktopHost', { ...host, isDesktop: true, runtime: { ...host.runtime, getClaudeCode } })
+    vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const change = vi.spyOn(useChatStore.getState(), 'setSessionCliRuntime')
+    const view = render(<ActiveSession sessionId={sessionId} />)
+    const trigger = screen.getByRole('button', { name: 'CLI runtime' })
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    const list = screen.getByRole('listbox', { name: 'CLI runtime' })
+    const option = await screen.findByRole('option', { name: 'External Agent on this computer' })
+    await waitFor(() => expect(list).toHaveFocus())
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    expect(list).toHaveAttribute('aria-activedescendant', option.id)
+
+    if (mode === 'retained') {
+      act(() => useTabStore.getState().setActiveTab(null))
+      view.rerender(<ActiveSession sessionId={sessionId} active={false} />)
+      fireEvent.click(option)
+    } else {
+      await act(async () => {
+        useTabStore.getState().openTab('cli-b', 'B', 'session')
+        fireEvent.keyDown(list, { key: 'Enter' })
+        view.rerender(<ActiveSession sessionId="cli-b" />)
+      })
+    }
+    expect(change).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'set_cli_runtime' }))
+    expect(useSessionCliRuntimeStore.getState().requestedBySessionId).toEqual({})
+    expect(list).not.toBeInTheDocument()
+    expect(trigger).not.toHaveFocus()
+  })
+
+  it.each(['hidden', 'return', 'revision', 'run', 'before commit'])('retires the open Antigravity choice on %s', async mode => {
+    const id = 'acp-session'
+    mountSessionWithLongTitle(id)
+    vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const change = vi.spyOn(useChatStore.getState(), 'setAntigravityConfig')
+    const publish = (runId: string, revision: string, seq: number) => useChatStore.getState().handleServerMessage(id, {
+      type: 'antigravity_session', state: 'active', canConfigure: true,
+      snapshot: { runId, seq, configuration: { revision, permissionModes: [], model: {
+        current: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }],
+      } } },
+    })
+    publish('first', 'v1', 1)
+    const view = render(<ActiveSession sessionId={id} />)
+    const field = await screen.findByRole('combobox', { name: 'Model' })
+    act(() => field.focus())
+    const choose = () => fireEvent.change(field, { target: { value: 'large' } })
+    if (mode === 'hidden' || mode === 'return') {
+      view.rerender(<ActiveSession sessionId={id} active={false} />)
+      if (mode === 'return') view.rerender(<ActiveSession sessionId={id} />)
+      choose()
+    } else {
+      act(() => {
+        publish(mode === 'run' ? 'next' : 'first', mode === 'run' ? 'v1' : 'v2', 2)
+        if (mode === 'before commit') choose()
+      })
+      if (mode !== 'before commit') choose()
+    }
+    expect(change).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalledWith(id, expect.objectContaining({ type: 'set_antigravity_config' }))
+    if (mode === 'hidden' || mode === 'return') return
+    const current = screen.getByRole('combobox', { name: 'Model' })
+    expect(current).not.toHaveFocus()
+    act(() => current.focus())
+    fireEvent.change(current, { target: { value: 'large' } })
+    expect(change).toHaveBeenCalledExactlyOnceWith(id, 'model', 'large')
+    expect(send).toHaveBeenCalledWith(id, {
+      type: 'set_antigravity_config', key: 'model', value: 'large', revision: mode === 'run' ? 'v1' : 'v2',
+    })
   })
 
   it('switches the active session CLI only after a server receipt', async () => {

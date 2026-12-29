@@ -8,8 +8,12 @@ import type {
   ScreenshotResult,
 } from './executor.js'
 import { bindSessionContext, createComputerUseMcpServer } from './mcpServer.js'
-import { NATIVE_CALL_NOT_DISPATCHED } from './toolCalls.js'
-import { resetMouseButtonHeld } from './windowsLegacyToolCalls.js'
+import { handleToolCall, NATIVE_CALL_NOT_DISPATCHED } from './toolCalls.js'
+import {
+  handleToolCall as legacyHandleToolCall,
+  resetMouseButtonHeld,
+} from './windowsLegacyToolCalls.js'
+import { DEFAULT_GRANT_FLAGS } from './types.js'
 import type {
   ComputerUseHostAdapter,
   ComputerUseSessionContext,
@@ -150,7 +154,7 @@ function makeWindowsAdapter(calls: string[]): ComputerUseHostAdapter {
     originY: 0,
   }
 
-  const executor = {
+  const executor: ComputerExecutor = {
     capabilities: {
       screenshotFiltering: 'none',
       platform: 'win32',
@@ -199,8 +203,9 @@ function makeWindowsAdapter(calls: string[]): ComputerUseHostAdapter {
       return ''
     },
     async writeClipboard() {},
-    async click(x: number, y: number, button: string, count: number) {
+    async click(x, y, button, count, modifiers) {
       calls.push(`click:${x},${y},${button},${count}`)
+      if (modifiers) calls.push(`modifiers:${modifiers.join('+')}`)
     },
     async mouseDown() {
       calls.push('mouseDown')
@@ -251,7 +256,7 @@ function makeWindowsAdapter(calls: string[]): ComputerUseHostAdapter {
     async openApp(bundleId: string) {
       calls.push(`openApp:${bundleId}`)
     },
-  } as unknown as ComputerExecutor
+  }
 
   return {
     serverName: 'computer-use',
@@ -273,6 +278,99 @@ function makeWindowsAdapter(calls: string[]): ComputerUseHostAdapter {
 }
 
 describe('Computer Use platform routing', () => {
+  test('linux advertises and dispatches only desktop even without the capability flag', async () => {
+    const calls: string[] = []
+    const adapter = makeWindowsAdapter(calls)
+    adapter.executor.capabilities.platform = 'linux'
+    adapter.agentDesktop = {
+      async execute({ command }) {
+        calls.push(command)
+        return { content: [{ type: 'text', text: command }] }
+      },
+      async cleanup() {},
+    }
+    const connection = await connect(adapter, makeSessionContext())
+    try {
+      const { tools } = await connection.client.listTools()
+      expect(tools.map(tool => tool.name)).toEqual(['desktop'])
+      const result = await connection.client.callTool({
+        name: 'desktop',
+        arguments: { command: 'snapshot' },
+      })
+      expect(result.isError).toBeFalsy()
+      const legacy = await connection.client.callTool({
+        name: 'key',
+        arguments: { text: 'a' },
+      })
+      expect(legacy.isError).toBe(true)
+      expect(calls).toEqual(['snapshot'])
+    } finally {
+      await connection.close()
+    }
+  })
+
+  for (const { invoke, name, args } of [
+    { invoke: handleToolCall, name: 'press_key', args: { app: 'Fixture', key: 'alt+f4' } },
+    { invoke: legacyHandleToolCall, name: 'key', args: { text: 'a' } },
+  ]) {
+    test(`linux rejects direct ${name} before checking OS permissions, locking or sending input`, async () => {
+      const calls: string[] = []
+      const adapter = makeWindowsAdapter(calls)
+      adapter.executor.capabilities.platform = 'linux'
+      adapter.ensureOsPermissions = async () => {
+        calls.push('permissions')
+        return { granted: true }
+      }
+      const result = await invoke(adapter, name, args, {
+        allowedApps: [],
+        userDeniedBundleIds: [],
+        grantFlags: DEFAULT_GRANT_FLAGS,
+        coordinateMode: 'pixels',
+        checkCuLock() {
+          calls.push('lock')
+          return { holder: undefined, isSelf: false }
+        },
+      })
+      expect(calls).toEqual([])
+      expect(result).toMatchObject({
+        isError: true,
+        telemetry: { error_kind: 'feature_unavailable' },
+      })
+    })
+  }
+
+  test('win32 gates key, hold and click shortcuts on the current session grant', async () => {
+    const calls: string[] = []
+    let systemKeyCombos = false
+    const context = makeSessionContext({
+      getGrantFlags: () => ({ ...DEFAULT_GRANT_FLAGS, systemKeyCombos }),
+    })
+    const dispatch = bindSessionContext(makeWindowsAdapter(calls), 'pixels', context)
+    const shortcuts = [
+      { name: 'key', args: { text: 'alt+f4' }, input: 'key:alt+f4' },
+      { name: 'hold_key', args: { text: 'alt+f4', duration: 0 }, input: 'holdKey:alt+f4' },
+      {
+        name: 'left_click',
+        args: { text: 'alt+f4', coordinate: [10, 20] },
+        input: 'click:10,20,left,1',
+      },
+    ]
+    for (const { name, args } of shortcuts) {
+      expect(await dispatch(name, args)).toMatchObject({
+        isError: true,
+        telemetry: { error_kind: 'grant_flag_required' },
+      })
+    }
+    expect(calls).toEqual([])
+
+    systemKeyCombos = true
+    for (const { name, args, input } of shortcuts) {
+      expect((await dispatch(name, args)).isError).toBeFalsy()
+      expect(calls).toContain(input)
+    }
+    expect(calls).toContain('modifiers:alt+f4')
+  })
+
   test('win32 pre-cancelled single click and key calls never dispatch input', async () => {
     const calls: string[] = []
     let tccChecks = 0

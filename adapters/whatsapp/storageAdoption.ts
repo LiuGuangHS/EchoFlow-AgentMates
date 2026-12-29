@@ -1,3 +1,4 @@
+import { lstatSync, readFileSync } from 'node:fs'
 import { lstat, readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { AuthenticationCreds, SignalDataTypeMap } from '@whiskeysockets/baileys'
@@ -16,6 +17,7 @@ function parseKeyFile(name: string) {
   const category = keyCategories.find(category => primary.startsWith(`${category}-`))
   if (!category) return
   const id = primary.slice(category.length + 1, -'.json'.length)
+  if (category === 'identity-key' && !/^[A-Za-z0-9]+(?:_\d+)?\.\d+$/.test(id)) return
   const pattern = category === 'message-secret'
     ? /^(?:[A-Za-z0-9_.@+=-]|%[0-9a-fA-F]{2})+$/
     : /^[A-Za-z0-9_.@+=-]+$/
@@ -24,6 +26,34 @@ function parseKeyFile(name: string) {
 
 export function isWhatsAppAuthFile(name: string): boolean {
   return name === credsFile || name === backupFile || parseKeyFile(name) !== undefined
+}
+
+export function normalizeAccountJid(jid: unknown, jidNormalizedUser?: (jid: string) => string) {
+  if (typeof jid !== 'string') return
+  const match = /^([A-Za-z0-9]+)(?:_\d+)?(?::\d+)?@(s\.whatsapp\.net|c\.us|lid|hosted(?:\.lid)?)$/.exec(jid)
+  if (!match) return
+  if (jidNormalizedUser) return jidNormalizedUser(jid)
+  // Launchers compare the user and domain without starting the SDK.
+  return `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}`
+}
+
+/** Read-only discovery. Only the WhatsApp runtime validates keys and restores bytes. */
+export function hasWhatsAppAuthCandidate(directory: string, expectedAccount: () => string | undefined): boolean {
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return false
+  const primary = lstatSync(join(directory, credsFile), { throwIfNoEntry: false })
+  if (primary) return primary.isFile() && primary.nlink === 1
+  const file = join(directory, backupFile)
+  const backup = lstatSync(file, { throwIfNoEntry: false })
+  if (!backup?.isFile() || backup.nlink !== 1) return false
+  const expected = normalizeAccountJid(expectedAccount())
+  if (!expected) return false
+  const bytes = readFileSync(file)
+  try {
+    const data = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes))
+    return normalizeAccountJid(data?.me?.id) === expected
+  } catch {
+    return false
+  }
 }
 
 // The caller supplies a stopped, bounded snapshot and verifies its ancestors and byte identities.
@@ -38,21 +68,34 @@ function hasKeyPair(pair: AuthenticationCreds['noiseKey'] | undefined): boolean 
     pair.private instanceof Uint8Array && pair.private.length === 32
 }
 
-function hasSyncKeyBytes(value: unknown): boolean {
+export function hasSyncKeyBytes(value: unknown): boolean {
   if (value instanceof Uint8Array) return value.length > 0
   return Array.isArray(value) && value.length > 0 &&
     value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
 }
 
+export function matchesWhatsAppCredentials(
+  creds: AuthenticationCreds,
+  expected: string,
+  jidNormalizedUser: (jid: string) => string,
+  hasSyncKey: (name: string) => boolean,
+): boolean {
+  if (normalizeAccountJid(creds?.me?.id, jidNormalizedUser) !== expected || !hasKeyPair(creds.noiseKey) ||
+    !hasKeyPair(creds.signedIdentityKey) || !hasKeyPair(creds.signedPreKey?.keyPair) ||
+    !(creds.signedPreKey.signature instanceof Uint8Array) || creds.signedPreKey.signature.length !== 64 ||
+    !Number.isSafeInteger(creds.signedPreKey.keyId) || !Number.isSafeInteger(creds.registrationId) ||
+    typeof creds.advSecretKey !== 'string' || Buffer.from(creds.advSecretKey, 'base64').length !== 32) return false
+  const id = creds.myAppStateKeyId
+  if (id === undefined) return true
+  if (typeof id !== 'string' || !id) return false
+  const encodedId = id.replaceAll('/', '__').replaceAll('\\', '__').replaceAll(':', '-')
+  return hasSyncKey(`app-state-sync-key-${encodedId}.json`)
+}
+
 async function validateSnapshot(path: string, expectedAccountJid: string, readOnly: boolean): Promise<boolean> {
   const { BufferJSON, jidNormalizedUser, proto, useMultiFileAuthState } = await import('@whiskeysockets/baileys')
-  function normalizeAccountJid(jid: unknown) {
-    if (typeof jid !== 'string' || !/^[A-Za-z0-9]+(?:_\d+)?(?::\d+)?@(?:s\.whatsapp\.net|c\.us|lid|hosted(?:\.lid)?)$/.test(jid)) return
-    return jidNormalizedUser(jid)
-  }
-
   const directory = resolve(path)
-  const expected = normalizeAccountJid(expectedAccountJid)
+  const expected = normalizeAccountJid(expectedAccountJid, jidNormalizedUser)
   if (!expected || !(await lstat(directory)).isDirectory()) return false
 
   const files = new Set(await readdir(directory))
@@ -64,18 +107,8 @@ async function validateSnapshot(path: string, expectedAccountJid: string, readOn
   }
 
   const readJson = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'), BufferJSON.reviver)
-  const matchesAccount = (creds: AuthenticationCreds) => {
-    if (normalizeAccountJid(creds?.me?.id) !== expected || !hasKeyPair(creds.noiseKey) ||
-      !hasKeyPair(creds.signedIdentityKey) || !hasKeyPair(creds.signedPreKey?.keyPair) ||
-      !(creds.signedPreKey.signature instanceof Uint8Array) || creds.signedPreKey.signature.length !== 64 ||
-      !Number.isSafeInteger(creds.signedPreKey.keyId) || !Number.isSafeInteger(creds.registrationId) ||
-      typeof creds.advSecretKey !== 'string' || Buffer.from(creds.advSecretKey, 'base64').length !== 32) return false
-    const id = creds.myAppStateKeyId
-    if (id === undefined) return true
-    if (typeof id !== 'string' || !id) return false
-    const encodedId = id.replaceAll('/', '__').replaceAll('\\', '__').replaceAll(':', '-')
-    return files.has(`app-state-sync-key-${encodedId}.json`)
-  }
+  const matchesAccount = (creds: AuthenticationCreds) =>
+    matchesWhatsAppCredentials(creds, expected, jidNormalizedUser, name => files.has(name))
 
   if (!matchesAccount(await readJson(credsFile))) return false
   if (files.has(backupFile) && !matchesAccount(await readJson(backupFile))) return false
@@ -88,7 +121,7 @@ async function validateSnapshot(path: string, expectedAccountJid: string, readOn
     if (category === 'app-state-sync-key') {
       return typeof value === 'object' && hasSyncKeyBytes(proto.Message.AppStateSyncKeyData.fromObject(value).keyData)
     }
-    if (category === 'identity-key') return value instanceof Uint8Array && value.length > 0
+    if (category === 'identity-key') return value instanceof Uint8Array && (value.length === 32 || value.length === 33)
     if (category === 'message-secret') {
       return typeof value === 'object' && 'secret' in value && value.secret instanceof Uint8Array && value.secret.length === 32
     }

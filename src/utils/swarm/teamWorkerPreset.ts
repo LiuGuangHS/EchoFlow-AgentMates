@@ -8,8 +8,21 @@ import { registerFrontmatterHooks } from '../hooks/registerFrontmatterHooks.js'
 import { createUserMessage } from '../messages.js'
 import { isRestrictedToPluginOnly, isSourceAdminTrusted } from '../settings/pluginOnlyPolicy.js'
 
-/** Created lazily by the first released worker task, never SDK initialization. */
-export async function prepareTeamWorkerPreset(agent: AgentDefinition, tools: Tools, clients: MCPServerConnection[]) {
+/** Created lazily by the first released worker task, never SDK initialization.
+ * The snapshot restores its approved source separately from the --agents definition. */
+export async function prepareTeamWorkerPreset(
+  agent: Pick<
+    AgentDefinition,
+    | 'agentType'
+    | 'source'
+    | 'mcpServers'
+    | 'tools'
+    | 'disallowedTools'
+    | 'permissionMode'
+  >,
+  tools: Tools,
+  clients: MCPServerConnection[],
+) {
   if (agent.mcpServers?.some(reference => typeof reference !== 'string')) throw new Error('Team worker MCP requires named configured servers')
   const { initializeAgentMcpServers } = await import('../../tools/AgentTool/runAgent.js')
   const mcp = await initializeAgentMcpServers(agent, clients)
@@ -25,7 +38,10 @@ export async function prepareTeamWorkerPreset(agent: AgentDefinition, tools: Too
 }
 
 /** Preload skill content only: a skill's model override cannot replace human routing. */
-export async function activateTeamWorkerPreset(agent: AgentDefinition, context: ToolUseContext) {
+export async function activateTeamWorkerPreset(
+  agent: Pick<AgentDefinition, 'agentType' | 'source' | 'skills' | 'hooks'>,
+  context: ToolUseContext,
+) {
   const { resolveSkillName } = await import('../../tools/AgentTool/runAgent.js')
   const allSkills = agent.skills?.length ? await getSkillToolCommands(getProjectRoot()) : []
   const messages = []

@@ -31,9 +31,15 @@ const reconstructedRuns = new WeakSet<WorkflowRun>()
 /** Exact task-output snapshots must not be downgraded by a transient read miss. */
 const authoritativeProgressRuns = new WeakSet<WorkflowRun>()
 
+type TrackedRun = WorkflowRun & {
+  /** Local receipt time is only for display, never for ordering attempts. */
+  estimatedStart?: boolean
+  activeTaskIds?: readonly string[]
+}
+
 type WorkflowStore = {
   /** Runs keyed by source session, transcript owner, and CLI task id. */
-  runs: Record<string, WorkflowRun>
+  runs: Record<string, TrackedRun>
   definitions: WorkflowDefinition[]
   definitionsLoading: boolean
   definitionsError: string | null
@@ -42,11 +48,13 @@ type WorkflowStore = {
   /** Task id of the run the workflow panel is showing, if any. */
   openRunId: string | null
 
+  /** Return the accepted attempt, false for a rejected frame, or undefined for an ordinary task. */
   handleTaskEvent(
     sessionId: string,
     subtype: 'task_started' | 'task_progress' | 'task_notification',
     data: unknown,
-  ): void
+  ): WorkflowRun | false | undefined
+  syncActiveTasks(sessionId: string, taskIds: string[]): string[]
   clearSession(sessionId: string): void
   hydrateSession(sessionId: string): Promise<void>
   hydrateOwnerSession(
@@ -68,7 +76,7 @@ export function workflowRunIdentity(
   return JSON.stringify([sourceSessionId, ownerAgentId ?? null, taskId])
 }
 
-export const useWorkflowStore = create<WorkflowStore>(set => ({
+export const useWorkflowStore = create<WorkflowStore>((set, get) => ({
   runs: {},
   definitions: [],
   definitionsLoading: false,
@@ -83,68 +91,70 @@ export const useWorkflowStore = create<WorkflowStore>(set => ({
     // workflow_progress (print.ts builds it from the notification XML), so
     // re-deriving "is this a workflow" from the payload would drop it and the
     // run would sit at "running" forever.
-    const payload = typeof data === 'object' && data !== null
-      ? data as { task_id?: unknown; owner_agent_id?: unknown }
-      : undefined
-    const rawTaskId = typeof payload?.task_id === 'string' ? payload.task_id : undefined
-    const rawOwnerAgentId = typeof payload?.owner_agent_id === 'string'
-      ? payload.owner_agent_id
-      : undefined
-    const eventKey = rawTaskId
-      ? workflowRunIdentity(sessionId, rawOwnerAgentId, rawTaskId)
-      : undefined
-    const known = Boolean(eventKey && useWorkflowStore.getState().runs[eventKey])
-    const event = parseWorkflowTaskEvent(sessionId, subtype, data, known)
+    if (!data || typeof data !== 'object') return
+    const payload = data as Record<string, unknown>
+    const taskId = readString(payload.task_id ?? payload.taskId)
+    if (!taskId) return
+    const owner = readString(payload.owner_agent_id ?? payload.ownerAgentId)
+    const state = get()
+    const key = workflowRunIdentity(sessionId, owner, taskId)
+    const existing = state.runs[key]
+    const scope = Object.entries(state.runs).filter(([, run]) => run.sourceSessionId === sessionId)
+    if (!existing && scope.some(([, run]) => run.ownerAgentId === owner && retiredTaskIds.get(run)?.has(taskId))) return false
+    const event = parseWorkflowTaskEvent(sessionId, subtype, data, !!existing)
+    if (!owner && !existing && subtype !== 'task_started' &&
+        scope.some(([, run]) => run.ownerAgentId && run.taskId === taskId)) return false
     if (!event) return
-    set(state => {
-      const key = workflowRunIdentity(
-        event.sourceSessionId,
-        event.ownerAgentId,
-        event.taskId,
-      )
-      const existing = state.runs[key]
-      if (existing?.runId && event.runId && existing.runId !== event.runId) return state
-      if (!existing) {
-        const scope = Object.entries(state.runs).filter(([, run]) =>
-          run.sourceSessionId === event.sourceSessionId && run.ownerAgentId === event.ownerAgentId)
-        if (scope.some(([, run]) => retiredTaskIds.get(run)?.has(event.taskId))) return state
-        const sameRunEntries = scope.filter(([, run]) => event.runId && run.runId === event.runId)
-        if (sameRunEntries.length > 0) {
-          // A resume keeps the logical run id but receives a fresh task id.
-          // task_started is the authoritative attempt boundary even when the
-          // old terminal event is still waiting on server persistence. A
-          // progress snapshot may establish the boundary after reconnect, but
-          // only once the previously known attempt has settled.
-          const startsReplacement =
-            event.subtype === 'task_started' ||
-            (event.subtype === 'task_progress' &&
-              sameRunEntries.every(([, run]) => run.status !== 'running'))
-          if (!startsReplacement) return state
+    const source = readString(payload.session_id ?? payload.sessionId)
+    if (source && source !== sessionId) return false
+    if (subtype === 'task_notification' && event.status === 'running' && payload.status !== 'running') return false
+    if (existing?.runId && event.runId && existing.runId !== event.runId) return false
+    if (existing && existing.status !== 'running') return event.status === existing.status ? existing : false
+    if (existing && event.status === 'running' && !visibleAttempt(existing)) return false
+    const peers = scope.filter(([id, run]) => id !== key && run.ownerAgentId === owner && event.runId && run.runId === event.runId)
+    if (!owner && !existing && !peers.length && subtype !== 'task_started' && event.runId &&
+        scope.some(([, run]) => run.ownerAgentId && run.runId === event.runId)) return false
+    if (peers.length && (existing || !peers.every(([, run]) =>
+      replacesAttempt(state.runs, run, taskId, event.startedAt, subtype === 'task_started')))) return false
 
-          const runs = { ...state.runs }
-          const replacedTaskIds = new Set<string>()
-          for (const [candidateKey, run] of sameRunEntries) {
-            replacedTaskIds.add(run.taskId)
-            delete runs[candidateKey]
-          }
-          const replacement = mergeRun(undefined, event)
-          rememberAttempts(replacement, sameRunEntries)
-          runs[key] = replacement
-          return {
-            runs,
-            openRunId:
-              state.openRunId && replacedTaskIds.has(state.openRunId)
-                ? event.taskId
-                : state.openRunId,
-          }
-        }
-      }
-      const merged = mergeRun(existing, event)
-      if (merged === existing) return state
-      const retired = existing && retiredTaskIds.get(existing)
-      if (retired) retiredTaskIds.set(merged, retired)
-      return { runs: { ...state.runs, [key]: merged } }
-    })
+    event.workflowName ??= peers[0]?.[1].workflowName
+    const merged = mergeRun(existing, event)
+    if (merged === existing) return existing
+    const runs = { ...state.runs, [key]: merged }
+    for (const [id] of peers) delete runs[id]
+    rememberAttempts(merged, existing ? [[key, existing]] : peers)
+    const movePanel = peers.some(([, run]) => run.taskId === state.openRunId) &&
+      !Object.values(runs).some(run => run.taskId === state.openRunId)
+    set({ runs, openRunId: movePanel ? taskId : state.openRunId })
+    return merged
+  },
+
+  syncActiveTasks(sessionId, taskIds) {
+    const runs = { ...get().runs }
+    const scope = Object.values(runs).filter(run => run.sourceSessionId === sessionId)
+    const active = new Set(taskIds)
+    // A delayed snapshot containing a retired id cannot settle its replacement.
+    // The id may still be in use by another owner in this session.
+    for (const run of scope) {
+      const retired = retiredTaskIds.get(run)
+      if (run.status !== 'running' || !retired || !visibleAttempt(run)) continue
+      if (taskIds.some(id => retired.has(id) && !scope.some(other => other.taskId === id))) active.add(run.taskId)
+    }
+    const current = [...active]
+    let changed = false
+    for (const [key, run] of Object.entries(runs)) {
+      if (run.sourceSessionId !== sessionId || !run.runId) continue
+      const previous = run.activeTaskIds
+      if (previous?.length === current.length && previous.every((id, i) => id === current[i])) continue
+      const updated = { ...run, activeTaskIds: current }
+      if (isReconstructedRun(run)) reconstructedRuns.add(updated)
+      if (authoritativeProgressRuns.has(run)) authoritativeProgressRuns.add(updated)
+      rememberAttempts(updated, [[key, run]])
+      runs[key] = updated
+      changed = true
+    }
+    if (changed) set({ runs })
+    return current
   },
 
   /**
@@ -319,6 +329,11 @@ function reconstructedToRun(
 ): WorkflowRun {
   const phases = new Map<number, string | undefined>()
   const progress: WorkflowProgressEvent[] = run.progress?.length ? [...run.progress] : []
+  const memberIds = new Map<number, string | null>()
+  for (const agent of run.agents) {
+    const previous = memberIds.get(agent.agentIndex)
+    memberIds.set(agent.agentIndex, previous === undefined || previous === agent.agentId ? agent.agentId : null)
+  }
 
   if (progress.length === 0) {
     for (const agent of run.agents) {
@@ -345,7 +360,8 @@ function reconstructedToRun(
         phaseIndex: agent.phaseIndex,
         ...(agent.phaseTitle ? { phaseTitle: agent.phaseTitle } : {}),
         agentId: agent.agentId,
-        ...(agent.error ? { error: agent.error } : {}),
+        // Legacy sidecars copied the workflow summary to every unfinished row.
+        ...(agent.error && agent.error !== run.error ? { error: agent.error } : {}),
         ...(agent.skipped ? { skipped: true } : {}),
       })
     }
@@ -371,7 +387,7 @@ function reconstructedToRun(
     agentCount,
     totalTokens: 0,
     toolCalls: 0,
-    progress: mergeProgress([], progress, run.status),
+    progress: mergeProgress([], progress, run.status, memberIds),
     ...(run.result ? { result: run.result } : {}),
     ...(run.error ? { error: run.error } : {}),
   }
@@ -395,8 +411,25 @@ function rememberAttempts(run: WorkflowRun, entries: Array<[string, WorkflowRun]
   if (retired.size > 0) retiredTaskIds.set(run, retired)
 }
 
+function launchTime(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value < 8.64e15 ? value : undefined
+}
+
+// Called only after matching the source session, transcript owner and run.
+// A bare task id in the snapshot can belong to another workflow or worker.
+function replacesAttempt(
+  runs: Record<string, TrackedRun>, previous: TrackedRun, taskId: string, startedAt: number | undefined, started: boolean,
+): boolean {
+  if (retiredTaskIds.get(previous)?.has(taskId)) return false
+  if (!previous.estimatedStart && launchTime(previous.startedAt) && startedAt) return startedAt > previous.startedAt
+  if (started) return true
+  const active = previous.activeTaskIds
+  return !!active?.includes(taskId) && !active.includes(previous.taskId) &&
+    !Object.values(runs).some(run => run.sourceSessionId === previous.sourceSessionId && run.taskId === taskId)
+}
+
 function upsertReconstructedRun(
-  next: Record<string, WorkflowRun>,
+  next: Record<string, TrackedRun>,
   targetSessionId: string,
   sourceSessionId: string,
   run: ReconstructedWorkflowRun,
@@ -414,19 +447,36 @@ function upsertReconstructedRun(
   if (existing && retiredTaskIds.get(existing)?.has(run.taskId)) return unchanged
   if (exact && exact.status !== 'running' && exact.status !== run.status) return unchanged
   if (existing && !exact) {
-    // A different attempt needs evidence of a newer launch.
-    if (!isReconstructedRun(existing) && (existing.status === 'running' || run.startedAt <= existing.updatedAt)) return unchanged
-    if (run.startedAt < existing.startedAt ||
-        (run.startedAt === existing.startedAt && run.updatedAt <= existing.updatedAt)) return unchanged
+    // Older sidecars can reuse a run's original timestamp. Only compare
+    // durable updates in that case, never a WebSocket receipt time.
+    const updatedSnapshot = isReconstructedRun(existing) && existing.status === run.status && existing.startedAt === run.startedAt &&
+      launchTime(run.startedAt) && run.updatedAt > existing.updatedAt && hasAuthoritativeProgress(run)
+    if (run.taskId === run.runId ||
+        (!updatedSnapshot && !replacesAttempt(next, existing, run.taskId, launchTime(run.startedAt), false))) return unchanged
   }
-  const reconstructed = reconstructedToRun(targetSessionId, sourceSessionId, run)
+  const reconstructed: TrackedRun = reconstructedToRun(targetSessionId, sourceSessionId, run)
+  if (run.taskId === run.runId) reconstructed.estimatedStart = true
+  if (exact?.activeTaskIds) reconstructed.activeTaskIds = exact.activeTaskIds
   if (exact && !isReconstructedRun(exact)) {
-    if (exact.status !== 'running' || run.status === 'running') return unchanged
-    const progress = hasAuthoritativeProgress(run) || !exact.progress.length
+    const learnedStart = exact.estimatedStart && run.taskId !== run.runId && launchTime(run.startedAt)
+    const live = learnedStart ? { ...exact, startedAt: run.startedAt, estimatedStart: false } : exact
+    if (exact.status !== 'running' || run.status === 'running') {
+      // A notification can precede the exact output on disk. Only fill gaps
+      // for this same terminal attempt, never revive it or replay a task.
+      const progress = live.status !== 'running' && hasAuthoritativeProgress(run)
+        ? mergeProgress(live.progress, reconstructed.progress, live.status)
+        : live.progress
+      if (live === exact && progress === exact.progress) return unchanged
+      const updated = { ...live, progress }
+      rememberAttempts(updated, [[key, exact]])
+      next[key] = updated
+      return { changed: true, replacedTaskIds: [] }
+    }
+    const progress = !exact.progress.length
       ? reconstructed.progress
-      : mergeProgress(exact.progress, [], run.status)
+      : mergeProgress(exact.progress, hasAuthoritativeProgress(run) ? reconstructed.progress : [], run.status)
     const settled = {
-      ...exact,
+      ...live,
       status: run.status,
       updatedAt: run.updatedAt,
       endedAt: run.endedAt,
@@ -507,12 +557,48 @@ function sameProgress(
 
 // ── Selectors ────────────────────────────────────────────────────────────────
 
+export function visibleAttempt(run: TrackedRun) {
+  return run.status !== 'running' || !run.activeTaskIds?.length || run.activeTaskIds.includes(run.taskId)
+}
+
+export type WorkflowMemberStatus = 'pending' | 'queued' | 'running' | 'completed' | 'failed'
+  | 'skipped' | 'interrupted' | 'notStarted'
+
+/** The run receipt also settles unfinished slots, without a member result. */
+export function workflowMemberStatus(agent: WorkflowAgentEvent, status: WorkflowRunStatus): WorkflowMemberStatus {
+  if (agent.blocked === true) return 'failed'
+  if (agent.state === 'done' && agent.skipped !== true) return 'completed'
+  const started = launchTime(agent.startedAt)
+  const queued = launchTime(agent.queuedAt) && !started
+  if (agent.state === 'error') {
+    const error = readString(agent.error)
+    if (agent.skipped === true && (error === 'skipped by user' || (!error && status !== 'stopped'))) return 'skipped'
+    if (error || (agent.skipped !== true && status !== 'failed')) return 'failed'
+  } else if (status === 'running' && agent.state !== 'done') {
+    if (agent.state === 'progress' || started) return 'running'
+    return queued ? 'queued' : 'pending'
+  }
+  return queued ? 'notStarted' : 'interrupted'
+}
+
+/** Check legacy root receipts against the same attempts used by the panel. */
+export function rootWorkflowTaskFilter(sessionId: string) {
+  const runs = Object.values(useWorkflowStore.getState().runs).filter(run => run.sourceSessionId === sessionId)
+  return (task: { taskId: string; workflowRunId?: string; status: WorkflowRunStatus }) => {
+    if (!task.workflowRunId) return true
+    const current = runs.find(run => !run.ownerAgentId && run.runId === task.workflowRunId)
+    if (current) return current.taskId === task.taskId && visibleAttempt(current) &&
+      (current.status === 'running' || task.status === current.status)
+    return !runs.some(run => run.taskId === task.taskId && (run.ownerAgentId || run.runId))
+  }
+}
+
 export function runsForSession(
   state: Pick<WorkflowStore, 'runs'>,
   sessionId: string,
 ): WorkflowRun[] {
   return Object.values(state.runs)
-    .filter(run => run.sourceSessionId === sessionId && !run.ownerAgentId)
+    .filter(run => run.sourceSessionId === sessionId && !run.ownerAgentId && visibleAttempt(run))
     .sort((a, b) => b.startedAt - a.startedAt)
 }
 
@@ -526,7 +612,7 @@ export function runsForOwner(
     .filter(run => (
       run.sourceSessionId === sourceSessionId &&
       run.ownerAgentId !== undefined &&
-      aliases.has(run.ownerAgentId)
+      aliases.has(run.ownerAgentId) && visibleAttempt(run)
     ))
     .sort((a, b) => b.startedAt - a.startedAt)
 }
@@ -605,6 +691,7 @@ type ParsedEvent = {
   sourceSessionId: string
   ownerAgentId?: string
   runId?: string
+  startedAt?: number
   workflowName?: string
   description?: string
   status?: WorkflowRunStatus
@@ -632,13 +719,14 @@ export function parseWorkflowTaskEvent(
 ): ParsedEvent | null {
   if (typeof data !== 'object' || data === null) return null
   const payload = data as Record<string, unknown>
-  const taskId = readString(payload.task_id)
+  const taskId = readString(payload.task_id ?? payload.taskId)
   if (!taskId) return null
 
-  const taskType = readString(payload.task_type)
-  const workflowName = readString(payload.workflow_name)
-  const runId = readString(payload.workflow_run_id)
-  const progress = readProgress(payload.workflow_progress)
+  const taskType = readString(payload.task_type ?? payload.taskType)
+  const workflowName = readString(payload.workflow_name ?? payload.workflowName)
+  const runId = readString(payload.workflow_run_id ?? payload.workflowRunId)
+  const progress = readProgress(payload.workflow_progress ?? payload.workflowProgress)
+  const ownerAgentId = readString(payload.owner_agent_id ?? payload.ownerAgentId)
   const isWorkflow =
     known ||
     taskType === 'local_workflow' ||
@@ -663,10 +751,9 @@ export function parseWorkflowTaskEvent(
     taskId,
     sessionId,
     sourceSessionId: sessionId,
-    ...(readString(payload.owner_agent_id)
-      ? { ownerAgentId: readString(payload.owner_agent_id) }
-      : {}),
+    ...(ownerAgentId ? { ownerAgentId } : {}),
     runId,
+    startedAt: launchTime(payload.started_at ?? payload.startedAt),
     workflowName,
     // A terminal notification's `summary` describes the outcome, not the run.
     // Letting it through as the description replaced "Survey Express
@@ -696,11 +783,11 @@ export function parseWorkflowTaskEvent(
  * what stops zustand subscribers from re-rendering on every heartbeat.
  */
 function mergeRun(
-  existing: WorkflowRun | undefined,
+  existing: TrackedRun | undefined,
   event: ParsedEvent,
-): WorkflowRun {
+): TrackedRun {
   const now = Date.now()
-  const base: WorkflowRun = existing ?? {
+  const base: TrackedRun = existing ?? {
     taskId: event.taskId,
     sourceSessionId: event.sourceSessionId,
     ...(event.ownerAgentId ? { ownerAgentId: event.ownerAgentId } : {}),
@@ -709,7 +796,8 @@ function mergeRun(
     workflowName: event.workflowName ?? 'workflow',
     description: event.description,
     status: 'running',
-    startedAt: now,
+    startedAt: event.startedAt ?? now,
+    estimatedStart: !event.startedAt,
     updatedAt: now,
     agentCount: 0,
     totalTokens: 0,
@@ -727,8 +815,9 @@ function mergeRun(
   )
   const isTerminal = status !== 'running'
 
-  const merged: WorkflowRun = {
+  const merged: TrackedRun = {
     ...base,
+    ...(base.estimatedStart && event.startedAt ? { startedAt: event.startedAt, estimatedStart: false } : {}),
     runId: event.runId ?? base.runId,
     workflowName: event.workflowName ?? base.workflowName,
     description: event.description ?? base.description,
@@ -743,21 +832,33 @@ function mergeRun(
     error: event.error ?? base.error,
   }
 
-  return hasChanged(base, merged) ? merged : base
+  return hasChanged(base, merged) || base.estimatedStart !== merged.estimatedStart ? merged : base
 }
 
 function mergeProgress(
   before: WorkflowProgressEvent[],
   incoming: WorkflowProgressEvent[],
   status: WorkflowRunStatus,
+  memberIds?: Map<number, string | null>,
 ): WorkflowProgressEvent[] {
   if (!incoming.length && status === 'running') return before
   const rows = new Map<string, WorkflowProgressEvent>()
   for (const row of [...before, ...incoming]) {
     const key = row.type + ':' + row.index
     const previous = rows.get(key)
-    if (previous?.type === 'workflow_agent' && (previous.state === 'done' || previous.state === 'error') &&
-        row.type === 'workflow_agent' && (row.state === 'start' || row.state === 'progress')) continue
+    if (previous?.type === 'workflow_agent' && row.type === 'workflow_agent') {
+      if (previous.agentId && row.agentId && previous.agentId !== row.agentId) {
+        if (memberIds?.get(row.index) !== row.agentId) continue
+      } else if (previous.state === 'progress' && row.state === 'start') {
+        continue
+      } else if (previous.state === 'done' || previous.state === 'error') {
+        if (row.state === 'start' || row.state === 'progress') continue
+        const outcome = workflowMemberStatus(previous, status)
+        if (outcome !== 'interrupted' && outcome !== 'notStarted') continue
+        const incomingStatus = workflowMemberStatus(row, status)
+        if (incomingStatus === 'interrupted' || incomingStatus === 'notStarted') continue
+      }
+    }
     rows.set(key, row)
   }
   const next = [...rows.values()].slice(-MAX_PROGRESS_ROWS)
@@ -831,7 +932,7 @@ function normalizeStatus(value: string | undefined): WorkflowRunStatus {
 }
 
 function readString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() !== '' ? value : undefined
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
 
 function readNumber(value: unknown): number | undefined {

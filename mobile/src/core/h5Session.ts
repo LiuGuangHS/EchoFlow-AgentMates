@@ -1,6 +1,6 @@
-import { isLocalHostname } from './connection'
+import { isLocalHostname, normalizeHostUrl } from './connection'
 import type { Host } from './types'
-import { LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 
 /**
  * H5：桌面服务端把这份网页版托管给手机浏览器。页面所在的电脑就是唯一的电脑，
@@ -30,24 +30,53 @@ export type H5Credential =
 
 /** 只取属于当前地址的令牌：令牌只对验证它的那台服务器有效。 */
 export function storedH5Token(location: H5Location, storage: H5Storage | null): string | null {
+  const pair = readH5Pairing(location, storage)
+  return pair && 'token' in pair ? pair.token : null
+}
+
+function readH5Pairing(location: H5Location, storage: H5Storage | null): { token: string } | { entry: string } | null {
   if (!storage) return null
-  let serverUrl: string | null
-  let token: string | null
   try {
-    serverUrl = storage.getItem(H5_SERVER_URL_STORAGE_KEY) ?? storage.getItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl)
-    token = storage.getItem(H5_TOKEN_STORAGE_KEY) ?? storage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)
+    let server = storage.getItem(H5_SERVER_URL_STORAGE_KEY)
+    let token = storage.getItem(H5_TOKEN_STORAGE_KEY)
+    const oldServer = storage.getItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl)
+    const oldToken = storage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)
+    // 地址和令牌只能成对恢复。桌面入口已清除或迁移状态不明的旧键不能复活。
+    const legacy = server === null && token === null
+    if (legacy) {
+      for (const key of [H5_SERVER_URL_STORAGE_KEY, H5_TOKEN_STORAGE_KEY]) {
+        const copied = storage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key)
+        if (copied !== null && copied !== 'retry') return null
+      }
+      server = oldServer
+      token = oldToken
+    }
+    const value = token?.trim()
+    if (!server || !value || new URL(server).origin !== location.origin) return null
+    // 有桌面版本号却只有旧键时，交还桌面入口按其版本规则迁移。
+    if (legacy && (storage.getItem(CURRENT_DESKTOP_PERSISTENCE.versionKey) !== null ||
+        storage.getItem(LEGACY_STORAGE_KEY_MAP.persistenceVersion) !== null)) {
+      return { entry: h5EntryUrl(location, false) }
+    }
+    // 手机页只访问根 API 和 /ws。子路径属于另一部署，连根网关也不探测。
+    if (rootAddress(server) !== location.origin || /\s|[\u0000-\u001f\u007f]/.test(value)) {
+      return { entry: h5EntryUrl(location, false) }
+    }
+    // 桌面按键迁移后，只有一半与旧配对相同的记录需要桌面再次确认。
+    const mixed = (rootAddress(oldServer) === location.origin) !== (oldToken?.trim() === value)
+    if (mixed && storage.getItem('agentmates-h5-confirmed-url') !== location.origin) {
+      return { entry: h5EntryUrl(location, false) }
+    }
+    return { token: value }
   } catch {
     return null
   }
-  const value = token?.trim()
-  if (!value || /\s|[\u0000-\u001f\u007f]/.test(value)) return null
-  return normalizeOrigin(serverUrl) === location.origin ? value : null
 }
 
-function normalizeOrigin(value: string | null): string | null {
-  if (!value) return null
+function rootAddress(value: string | null): string | null {
+  if (!value || /[?#]/.test(value)) return null
   try {
-    return new URL(value.trim()).origin
+    return normalizeHostUrl(value.trim().replace(/\/+$/, ''), 'lan')
   } catch {
     return null
   }
@@ -108,9 +137,10 @@ export async function resolveH5Session(input: {
   signal?: AbortSignal
 }): Promise<H5Resolution> {
   const { location } = input
-  const token = storedH5Token(location, input.storage)
-  if (token) {
-    const credential = { kind: 'token', token } as const
+  const pair = readH5Pairing(location, input.storage)
+  if (pair) {
+    if ('entry' in pair) return pair
+    const credential = { kind: 'token', token: pair.token } as const
     return { credential, host: h5Host(location, credential) }
   }
   let gateway = false

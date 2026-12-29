@@ -1,16 +1,14 @@
 import { describe, expect, it } from 'bun:test'
-import type { Tool, ToolPermissionContext, ToolUseContext } from '../../Tool.js'
-import { getEmptyToolPermissionContext } from '../../Tool.js'
+import { createToolUseContext, permissionTool as fakeTool } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { getEmptyToolPermissionContext, type Tool, type ToolPermissionContext, type ToolUseContext } from '../../Tool.js'
+import { createAssistantMessage } from '../messages.js'
 import type { PermissionDecision } from './PermissionResult.js'
 import {
   checkRuleBasedPermissions,
   hasPermissionsToUseTool,
   syncPermissionRulesFromDisk,
 } from './permissions.js'
-
-const inputSchema = {
-  parse: (input: Record<string, unknown>) => input,
-}
 
 function permissionContext(
   overrides: Partial<ToolPermissionContext>,
@@ -24,29 +22,7 @@ function permissionContext(
 function toolUseContext(
   toolPermissionContext: ToolPermissionContext,
 ): ToolUseContext {
-  return {
-    abortController: new AbortController(),
-    getAppState: () =>
-      ({
-        toolPermissionContext,
-      }) as ReturnType<ToolUseContext['getAppState']>,
-    setAppState: () => {},
-  } as ToolUseContext
-}
-
-function fakeTool({
-  permissionDecision,
-  requiresUserInteraction = false,
-}: {
-  permissionDecision: PermissionDecision | { behavior: 'passthrough'; message: string }
-  requiresUserInteraction?: boolean
-}): Tool {
-  return {
-    name: 'FakeTool',
-    inputSchema,
-    checkPermissions: async () => permissionDecision,
-    requiresUserInteraction: () => requiresUserInteraction,
-  } as unknown as Tool
+  return createToolUseContext({ ...getDefaultAppState(), toolPermissionContext })
 }
 
 async function canUseFakeTool(
@@ -57,7 +33,9 @@ async function canUseFakeTool(
     tool,
     {},
     toolUseContext(toolPermissionContext),
-    {} as never,
+    createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'toolu_test', name: tool.name, input: {} }],
+    }),
     'toolu_test',
   )
 }
@@ -156,6 +134,7 @@ describe('hasPermissionsToUseTool bypassPermissions mode', () => {
           decisionReason: {
             type: 'safetyCheck',
             reason: 'Protected path',
+            classifierApprovable: false,
           },
         },
       }),

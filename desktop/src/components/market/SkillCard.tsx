@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { Download, Star } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { Badge } from '@/components/ui/Badge'
@@ -46,7 +47,9 @@ export function SkillCard({
   const tags = visibleTags(skill, locale)
   const extraTags = Math.max(0, tags.length - MAX_VISIBLE_TAGS)
   const showInstallButton = Boolean(onInstall) && skill.installState === 'installable'
-  const author = skill.author.displayName || skill.author.handle
+  const authorId = useId()
+  const owner = skill.source === 'clawhub' ? skill.author.handle : undefined
+  const author = skill.author.displayName || (owner ? undefined : skill.author.handle)
   const summary = skillSummary(skill, locale)
 
   return (
@@ -60,6 +63,7 @@ export function SkillCard({
       <button
         type="button"
         aria-label={skill.name}
+        aria-describedby={authorId}
         data-market-skill-open-id={skill.id}
         onClick={() => onOpen(skill.id)}
         className="absolute inset-0 z-0 rounded-[var(--radius-lg)] focus-visible:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
@@ -78,12 +82,15 @@ export function SkillCard({
               </Badge>
             )}
           </div>
-          <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs leading-[18px] text-[var(--color-text-tertiary)]">
+          <p id={authorId} className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs leading-[18px] text-[var(--color-text-tertiary)]">
             <span className="flex-shrink-0">{t(`market.source.${skill.source}`)}</span>
-            {author && (
+            {(author || owner) && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="truncate">{author}</span>
+                <span className="truncate">
+                  {owner && <span>@{owner} </span>}
+                  {author && <span>{author}</span>}
+                </span>
               </>
             )}
           </p>
@@ -137,6 +144,7 @@ export function SkillCard({
             size="sm"
             className="pointer-events-auto relative z-20 flex-shrink-0"
             loading={installing}
+            aria-describedby={authorId}
             data-market-skill-action-id={skill.id}
             icon={<Download size={12} strokeWidth={1.75} aria-hidden="true" />}
             onClick={() => onInstall?.(skill.id)}

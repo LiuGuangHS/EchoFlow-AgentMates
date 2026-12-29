@@ -75,7 +75,7 @@ Recommended:
 
 **Install** opens a confirmation with the install location, what the skill will be able to do, and a reminder that it takes effect in new sessions. For a **Not audited** or **Flagged** skill you must first tick "I have read SKILL.md and the security report" before you can confirm. **Sessions already open won't pick it up** — start a new one. Installing only downloads files; it never runs the skill's scripts.
 
-Uninstall lives in the same place and deletes the local files under that skill's directory.
+**Uninstall** removes the local directory for that installation. For skills with the same name, check the source, author and version. Older ClawHub installations may lack an author record. Open the local entry under **My skills**, review the files and confirm removal there. If the skill was reinstalled, its directory was replaced or its files changed during confirmation, removal stops. Reopen the details and save any local edits you need.
 
 ## Installed skills
 

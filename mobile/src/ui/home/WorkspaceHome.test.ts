@@ -1,5 +1,6 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
+import { expoNavigation } from '../test/routeParams'
 
 const setup = `
   const phone = { id: '@phone', name: '此手机', url: 'http://127.0.0.1:41877', auth: 'lan' }
@@ -25,6 +26,7 @@ const setup = `
     useColors: () => ({}), Button: 'Button', Loading: 'Loading', ScreenView: 'ScreenView', NavBar: 'NavBar',
     ListRow: 'ListRow', Group: 'Group', SectionHeader: 'SectionHeader', Segmented: 'Segmented', Separator: 'Separator',
     Icon: 'Icon', Mono: 'Mono', LargeTitle: 'LargeTitle', InlineError: 'InlineError', Footnote: 'Footnote', Switch: 'Switch',
+    Sheet: 'Sheet', TextButton: 'TextButton', Spinner: 'Spinner', Callout: 'Callout', Card: 'Card', Input: 'TextInput',
   }))
   const back = new Set()
   const BackHandler = {
@@ -37,13 +39,14 @@ const setup = `
   const links = []
   const Linking = { async openURL(url) { links.push(url) } }
   mock.module('react-native', () => ({
-    BackHandler, Linking, Alert: { alert: text => alerts.push(text) },
+    BackHandler, Linking, AppState, Image: 'Image', Pressable: 'Pressable', Alert: { alert: text => alerts.push(text) },
     View: 'View', ScrollView: 'ScrollView', Platform: { OS: 'android' },
   }))
   mock.module('expo-router', () => ({
     Redirect: 'Redirect',
     router: { push: target => navigation.push(target), dismissTo: target => navigation.push(target) },
     useLocalSearchParams: () => route,
+    useRoute: () => route,
     useFocusEffect: fn => effect(() => focused ? fn() : undefined, [fn, focused]),
   }))
   mock.module('expo', () => ({
@@ -87,7 +90,234 @@ const setup = `
     assert.equal(holds, count)
     assert.equal(back.size, count)
   }
+  function interact(page) {
+    for (const target of ['settings', 'hosts', 'dashboard', 'phone'])
+      page.send({ type: 'navigate', page: target })
+    page.send({ type: 'files', sessionId })
+    page.send({ type: 'file', sessionId, path: 'notes.md' })
+    page.send({ type: 'external', url: 'https://example.org/project' })
+    return [navigation.length, starts, links.length]
+  }
 `
+
+test('the native photo picker is shared across devices and ignores a hidden document', () => {
+  phoneScreen(setup + `
+    const picked = []
+    mock.module('./src/ui/chatMaterials', () => ({
+      async pickChatMaterial(source) {
+        picked.push(source)
+        return [{ name: 'photo.jpg', uri: 'file:///cache', data: 'YQ==', type: 'image' }]
+      },
+    }))
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      assert.equal(page.posts[0].photoPicker, true)
+      page.send({ type: 'ready' })
+      page.send({ type: 'pickImages', source: 'camera', id: 1 })
+      await Bun.sleep(5)
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 1, status: 200, body: [{ name: 'photo.jpg', data: 'YQ==' }] })
+      focused = false
+      page.render()
+      page.send({ type: 'pickImages', source: 'photos', id: 2 })
+      await Bun.sleep(5)
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 2, status: 200, body: [] })
+      focused = true
+      page.render()
+      listeners.get('blur')?.()
+      page.send({ type: 'pickImages', source: 'camera', id: 3 })
+      await tick()
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 3, status: 200, body: [] })
+      page.dispose()
+    }
+    assert.deepEqual(picked, ['camera', 'camera'])
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('only the ready document for the requested device receives navigation targets', () => {
+  phoneScreen(setup + `
+    const { openWorkspaceTarget } = require('./src/ui/navigation')
+    const session = { type: 'session', sessionId, title: '继续任务' }
+    for (const host of [phone, desk, { ...desk, id: 'lan', auth: 'lan' }]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      const openTarget = target => openWorkspaceTarget(host.id, target)
+      assert.equal(openTarget(session), false)
+      page.send({ type: 'ready' })
+      focused = false
+      page.render()
+      assert.equal(openWorkspaceTarget(host === phone ? desk.id : phone.id, session), false)
+      app.drafts.set(host.id + ':' + sessionId, '未发送')
+      assert.equal(openTarget(session), false)
+      app.drafts.delete(host.id + ':' + sessionId)
+      app.drafts.set(host.id + ':new', '待编辑')
+      assert.equal(openTarget({ type: 'new' }), false)
+      app.drafts.delete(host.id + ':new')
+      const targets = [session, { type: 'scheduled' }, { type: 'new', workDir: 'D:/工作 区/%2F' }]
+      for (const target of targets) assert.equal(openTarget(target), true)
+      assert.deepEqual(page.posts.slice(1), targets.map(target => ({ type: 'target', target })))
+      page.dispose()
+      assert.equal(openTarget(session), false)
+      assert.deepEqual(navigation.splice(0), ['/', '/', '/'])
+      focused = true
+    }
+    assert.equal(sockets.length, 0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test.each(['lan', 'remote'])('the paired document opens the native viewer on its original connection (%s)', auth => {
+  phoneScreen(setup + `
+    const { BrowserSheet } = require('./src/ui/chat/BrowserSheet')
+    const { ApiClient } = require('./src/core/client')
+    const host = '${auth}' === 'remote' ? desk : { ...desk, url: 'http://192.168.1.2:3456', auth: 'lan' }
+    select(host, 'fixture-desk')
+    const target = { runId: 'run', tabId: 'a+b' }
+    const tab = {
+      ...target, sessionId, hostId: 'local', turnId: 'turn', messageId: 'msg', driver: 'builtin',
+      state: 'active', action: 'open', revision: 1, sequence: 1, timestamp: 1,
+    }
+    const closed = { ...tab, state: 'closed', action: 'close', revision: 3, sequence: 3 }
+    const viewerId = '00000000-0000-4000-8000-000000000001'
+    const calls = []
+    connection.client = new ApiClient(host, connection.credential, {
+      async streamFetch(url, init) {
+        calls.push({ url, ...init })
+        const stream = new ReadableStream({
+          start(controller) {
+            const packet = { type: 'history', viewerId, canControl: true, events: [tab] }
+            controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(packet) + '\\n\\n'))
+          },
+        })
+        return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+      },
+      async fetch(url, init) {
+        calls.push({ url, ...init })
+        return Response.json(init.method === 'POST' ? { ok: true } : [closed])
+      },
+    })
+    const page = open(home.render())
+    const browser = () => find(page.render(), BrowserSheet)
+    const sheet = screen(BrowserSheet)
+    let child
+    try {
+      page.send({ type: 'ready' })
+      page.send({ type: 'connect', id: 1, sessionId })
+      const [socket] = sockets
+      socket.onopen()
+      const publish = item => socket.onmessage({ data: JSON.stringify({
+        type: 'browser_activity', sessionId, activities: [item, { ...tab, tabId: 'other' }],
+      }) })
+      const request = { type: 'browser', id: 1, target }
+      publish(tab)
+      assert.equal(browser(), undefined)
+      page.send(request)
+      const viewer = browser()
+      assert.ok(viewer, 'a paired card should present the existing native viewer')
+      assert.equal(viewer.props.client, connection.client)
+      assert.equal(viewer.props.onStop, undefined)
+      sheet.render(viewer.props)
+      const live = sheet.render(viewer.props).props.children
+      child = screen(live.type)
+      child.render(live.props)
+      await tick()
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].headers.Accept, 'text/event-stream')
+      const takeover = find(child.render(live.props), 'Button', '接管此标签页')
+      takeover.props.onPress()
+      takeover.props.onPress()
+      await tick()
+      assert.deepEqual(JSON.parse(calls[1].body), { action: 'takeover', viewerId, revision: 1 })
+      publish(closed)
+      const recording = sheet.render(browser().props).props.children
+      assert.notEqual(recording.key, live.key)
+      child.dispose()
+      assert.ok(calls[0].signal.aborted)
+      child = screen(recording.type)
+      child.render(recording.props)
+      await tick()
+      const endpoint = host.url + '/api/sessions/' + sessionId + '/workspace/browser?runId=run&tabId=a%2Bb'
+      assert.deepEqual(calls.map(call => [call.method, call.url]), [
+        ['GET', endpoint], ['POST', endpoint], ['GET', endpoint + '&replay=1'],
+      ])
+      assert.equal(find(child.render(recording.props), 'Button', '接管此标签页'), undefined)
+      for (const call of calls) {
+        assert.equal(call.headers.Authorization, 'Bearer fixture-desk')
+        assert.equal(call.headers.Origin, host.auth === 'remote' ? host.url : undefined)
+        assert.equal(call.redirect, 'error')
+      }
+      browser().props.onClose()
+      assert.equal(browser(), undefined)
+      page.send({ type: 'browser', id: 1 })
+      assert.equal(browser().props.initialKey, undefined)
+      assert.equal(browser().props.tabs.length, 2)
+      const { openWorkspaceTarget } = require('./src/ui/navigation')
+      assert.equal(openWorkspaceTarget(host.id, { type: 'session', sessionId: 'another' }), true)
+      assert.equal(browser(), undefined)
+      assert.deepEqual(navigation, ['/'])
+      page.send(request)
+      assert.ok(browser())
+      focused = false
+      page.render()
+      page.send(request)
+      assert.equal(browser(), undefined)
+      focused = true
+      page.render()
+      assert.equal(browser(), undefined)
+      assert.equal(sockets.length, 1)
+      assert.equal(socket.closes, 0)
+      assert.deepEqual(socket.sent, [])
+      assert.equal(find(page.render(), 'WorkspaceView').props.ref, page.view.props.ref)
+      assert.ok(!JSON.stringify(page.posts).includes('fixture-desk'))
+      assert.ok(!JSON.stringify(page.posts).includes(viewerId))
+    } finally {
+      child?.dispose()
+      sheet.dispose()
+      page.dispose()
+      home.dispose()
+      entry.dispose()
+    }
+  `)
+})
+
+test('imports refresh the live phone workspace only after the native picker saves a file', () => {
+  phoneScreen(setup + `
+    const { notifyWorkspaceImported } = require('./src/ui/navigation')
+    const page = open(home.render())
+    const path = 'notes/测试 %2F.md'
+    const notify = () => notifyWorkspaceImported(phone.id, sessionId, path)
+    notify()
+    page.send({ type: 'ready' })
+    notifyWorkspaceImported(desk.id, sessionId, path)
+    notify()
+    page.dispose()
+    notify()
+    assert.deepEqual(page.posts.slice(1), [{ type: 'workspaceImported', sessionId, path }])
+    select(desk, 'fixture')
+    const paired = open(home.render())
+    paired.send({ type: 'ready' })
+    notifyWorkspaceImported(desk.id, sessionId, path)
+    assert.deepEqual(paired.posts.slice(1), [])
+    paired.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('legacy provider links preserve the device when redirecting to models', () => {
+  phoneScreen(setup + `
+    const Providers = require('./src/app/providers').default
+    assert.equal(Providers().props.href, '/models')
+    route.host = desk.id
+    route.extra = 'ignored'
+    assert.deepEqual(Providers().props.href, { pathname: '/models', params: { host: desk.id } })
+    home.dispose()
+    entry.dispose()
+  `)
+})
 
 test('native navigation releases focus and returns to the original connected document', () => {
   phoneScreen(setup + `
@@ -136,6 +366,108 @@ test('native navigation releases focus and returns to the original connected doc
     assert.equal(navigation.length, 4)
     assert.equal(socket.closes, 1)
     checkFocus(0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a covered workspace keeps requests, drafts and sockets live but cannot control the phone', () => {
+  phoneScreen(setup + `
+    select(desk, 'fixture-desk')
+    const requests = []
+    connection.client.request = (path, { signal }) => new Promise(resolve => requests.push({ path, signal, resolve }))
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'connect', id: 1, sessionId })
+    const [socket] = sockets
+    socket.onopen()
+    page.send({ type: 'request', id: 2, method: 'GET', path: '/api/models' })
+    focused = false
+    page.render()
+    checkFocus(0)
+    assert.deepEqual(interact(page), [0, 0, 0])
+    page.send({ type: 'backEnabled', enabled: true })
+    page.send({ type: 'draft', composer: 'unsent', attachments: 'notes' })
+    page.send({ type: 'send', id: 1, data: 'sync' })
+    socket.onmessage({ data: 'update' })
+    assert.equal(requests[0].signal.aborted, false)
+    requests[0].resolve({ models: [] })
+    await tick()
+    assert.deepEqual(socket.sent, ['sync'])
+    assert.deepEqual(page.posts.slice(2), [
+      { type: 'message', id: 1, data: 'update' },
+      { type: 'response', id: 2, status: 200, body: { models: [] } },
+    ])
+    focused = true
+    assert.equal(find(page.render(), 'WorkspaceView').props.ref, page.view.props.ref)
+    checkFocus(1)
+    assert.equal([...back][0](), true)
+    assert.deepEqual(page.posts.at(-1), { type: 'back' })
+    assert.deepEqual(interact(page), [5, 1, 1])
+    assert.deepEqual(navigation, [
+      { pathname: '/settings', params: { source: 'workspace' } }, '/hosts', '/dashboard',
+      { pathname: '/files', params: { host: desk.id, id: sessionId, tab: 'all' } },
+      { pathname: '/file', params: { host: desk.id, id: sessionId, path: 'notes.md' } },
+    ])
+    assert.deepEqual(requests.map(r => r.path), ['/api/models'])
+    assert.equal(sockets.length, 1)
+    assert.equal(socket.closes, 0)
+    page.dispose()
+    assert.equal(socket.closes, 1)
+    const restored = open(home.render())
+    assert.equal(restored.posts[0].composer, 'unsent')
+    assert.equal(restored.posts[0].attachments, 'notes')
+    restored.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('workspace interaction requires an active app and both route and Android window focus', () => {
+  phoneScreen(setup + `
+    select(desk, 'fixture-desk')
+    focused = false
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'backEnabled', enabled: true })
+    assert.deepEqual(interact(page), [0, 0, 0])
+    listeners.get('blur')?.()
+    focused = true
+    page.render()
+    assert.deepEqual(interact(page), [0, 0, 0])
+    assert.equal([...back][0](), false)
+    listeners.get('focus')?.()
+    for (const state of [null, 'inactive', 'background']) {
+      AppState.currentState = state
+      listeners.get('change')?.(state)
+      assert.deepEqual(interact(page), [0, 0, 0])
+      assert.equal([...back][0](), false)
+    }
+    AppState.currentState = 'active'
+    listeners.get('change')?.('active')
+    assert.deepEqual(interact(page), [5, 1, 1])
+    assert.equal([...back][0](), true)
+    page.dispose()
+    checkFocus(0)
+    assert.equal(listeners.size, 0)
+    assert.deepEqual(interact(page), [5, 1, 1])
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a delayed browser failure cannot show an alert over a different screen', () => {
+  phoneScreen(setup + `
+    const page = open(home.render())
+    let fail
+    Linking.openURL = () => new Promise((_, reject) => { fail = reject })
+    page.send({ type: 'external', url: 'https://example.org/project' })
+    focused = false
+    page.render()
+    fail(Error('missing browser'))
+    await tick()
+    assert.deepEqual(alerts, [])
+    page.dispose()
     home.dispose()
     entry.dispose()
   `)
@@ -202,16 +534,8 @@ test('switching devices restores only that device’s unsent desktop composer, n
 })
 
 test('output files use the bound device and return to the same document on both phone and paired hosts', () => {
-  phoneScreen(setup + `
-    // Exercise the actual router's query serialization and the reader's extra decode.
-    const { resolveHref } = require('expo-router/build/link/href')
-    const { getStateFromPath } = require('expo-router/build/fork/getStateFromPath')
-    mock.module('expo-router/build/Route', () => ({ LocalRouteParamsContext: {} }))
-    mock.module('expo-router/build/link/preview/PreviewRouteContext', () => ({ usePreviewInfo: () => ({}) }))
-    const { useLocalSearchParams } = require('expo-router/build/hooks/useLocalSearchParams')
-    const hooks = require('react')
-    const use = () => route.params
-    mock.module('react', () => ({ ...hooks, use, default: { ...React, use } }))
+  phoneScreen(setup + expoNavigation + `
+    const { useFileRouteParams } = require('./src/ui/files/useFileRouteParams')
     for (const host of [phone, desk]) {
       select(host, 'fixture')
       const node = home.render()
@@ -222,9 +546,10 @@ test('output files use the bound device and return to the same document on both 
         page.send({ ...message, path })
         const target = navigation.pop()
         assert.equal(target.pathname, '/file')
-        const state = getStateFromPath(resolveHref(target), { screens: { file: 'file' } })
-        route.params = state.routes[0].params
-        assert.deepEqual(useLocalSearchParams(), { id: sessionId, host: host.id, path })
+        const params = routeParams(target)
+        assert.deepEqual(params, { id: sessionId, host: host.id, path })
+        Object.assign(route, params)
+        assert.deepEqual(useFileRouteParams(), { id: sessionId, host: host.id, path })
       }
       focused = false
       page.render()
@@ -402,6 +727,10 @@ test('renderer failure, retry and startup timeout release resources and leave th
     assert.equal(timers.size, 0)
     page.send({ type: 'connect', id: 1, sessionId })
     page.view.props.onFailure()
+    page.send({ type: 'ready' })
+    const { openSession } = require('./src/ui/navigation')
+    openSession(phone.id, sessionId)
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { host: phone.id, id: sessionId } })
     const fallback = home.render()
     assert.ok(find(fallback, 'InlineError'))
     page.dispose()
@@ -441,11 +770,13 @@ test('a failed handshake or native write retries only the selected computer', ()
     const next = open(home.render())
     assert.equal(next.posts[0].name, desk.name)
     assert.equal(starts, 0)
+    next.send({ type: 'ready' })
     next.view.props.ref.current.postMessage = async () => { throw Error('document closed') }
     next.send({ type: 'backEnabled', enabled: true })
     assert.equal([...back][0](), true)
     await tick()
     assert.ok(find(home.render(), 'InlineError'))
+    assert.equal(require('./src/ui/navigation').openWorkspaceTarget(desk.id, { type: 'scheduled' }), false)
     next.dispose()
     checkFocus(0)
     home.dispose()

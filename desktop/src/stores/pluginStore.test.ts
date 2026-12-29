@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePluginStore } from './pluginStore'
 import { pluginsApi } from '../api/plugins'
+import { endConnection } from '../api/connectionLifetime'
 
 vi.mock('../api/plugins', () => ({
   pluginsApi: {
@@ -415,6 +416,86 @@ describe('pluginStore', () => {
     expect(mockedPluginsApi.reload).toHaveBeenCalledTimes(1)
     expect(mockedPluginsApi.list).toHaveBeenCalledWith('/workspace/project')
     expect(usePluginStore.getState().isApplying).toBe(false)
+  })
+
+  it('copies the requested targets before waiting on the mutation queue', async () => {
+    const targets = [{ id: 'draw@test', scope: 'project' as const }]
+    mockedPluginsApi.enable.mockResolvedValue({ ok: true, message: 'saved' })
+    const pending = usePluginStore.getState().bulkEnablePlugins(targets, '/a', 'chat')
+    targets[0]!.id = 'replacement@test'
+    targets.push({ id: 'unexpected@test', scope: 'project' })
+    expect(await pending).toBe(1)
+    expect(mockedPluginsApi.enable).toHaveBeenCalledExactlyOnceWith({ id: 'draw@test', scope: 'project', cwd: '/a' })
+  })
+
+  it.each(['managed', 'builtin'] as const)('rejects the full batch before dispatch with a %s target', async scope => {
+    await expect(usePluginStore.getState().bulkEnablePlugins([
+      { id: 'editable', scope: 'user' }, { id: 'protected', scope },
+    ])).rejects.toThrow()
+    expect(mockedPluginsApi.enable).not.toHaveBeenCalled()
+    expect(mockedPluginsApi.reload).not.toHaveBeenCalled()
+  })
+
+  it('retires pending writes, remaining targets and the old queue across connections', async () => {
+    const store = usePluginStore.getState()
+    let finish!: () => void
+    mockedPluginsApi.enable.mockResolvedValue({ ok: true, message: 'ok' })
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ ok: true, message: 'accepted on old host' })
+      }))
+    mockedPluginsApi.disable.mockResolvedValue({ ok: true, message: 'ok' })
+    const old = Promise.allSettled([
+      store.bulkEnablePlugins([{ id: 'x', scope: 'project' }, { id: 'y', scope: 'project' }], '/a', 'chat'),
+      store.bulkDisablePlugins([{ id: 'queued', scope: 'project' }], '/a', 'chat'),
+    ])
+    await Promise.resolve()
+    endConnection()
+    const fresh = store.bulkDisablePlugins([{ id: 'fresh', scope: 'project' }], '/a', 'chat')
+    await Promise.resolve()
+    const dispatched = mockedPluginsApi.disable.mock.calls.map(([target]) => target.id)
+    finish()
+    const retired = await old
+    expect(await fresh).toBe(1)
+    expect(dispatched).toEqual(['fresh'])
+    expect(retired.map(outcome => outcome.status)).toEqual(['rejected', 'rejected'])
+    expect(mockedPluginsApi.enable).toHaveBeenCalledTimes(1)
+    expect(mockedPluginsApi.disable).toHaveBeenCalledTimes(1)
+    expect(mockedPluginsApi.reload).toHaveBeenCalledTimes(1)
+    expect(usePluginStore.getState().isApplying).toBe(false)
+  })
+
+  it('ignores a previous host list even with the same project and plugin id', async () => {
+    const current = usePluginStore.getState()
+    let finish!: () => void
+    mockedPluginsApi.list.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({
+        plugins: [pluginSummary('x@test')], marketplaces: [],
+        summary: { total: 1, enabled: 0, errorCount: 0, marketplaceCount: 0 },
+      })
+    }))
+    const stale = current.fetchPlugins('/a')
+    endConnection()
+    finish()
+    await stale
+    expect(usePluginStore.getState()).toMatchObject({ plugins: [], pluginsContext: null, isLoading: false })
+  })
+
+  it('never follows a late reload response with a read on the next host', async () => {
+    const store = usePluginStore.getState()
+    let finish!: () => void
+    mockedPluginsApi.reload.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({
+        ok: true,
+        summary: { enabled: 9, disabled: 0, skills: 0, agents: 0, hooks: 0, mcpServers: 0, lspServers: 0, errors: 0 },
+      })
+    }))
+    const old = store.reloadPlugins('/a', 'chat')
+    await Promise.resolve()
+    endConnection()
+    finish()
+    await old.catch(() => {})
+    expect(mockedPluginsApi.list).not.toHaveBeenCalled()
+    expect(usePluginStore.getState()).toMatchObject({ lastReloadSummary: null, isApplying: false })
   })
 
   it('reports a refresh warning without misreporting a successful mutation as failed', async () => {

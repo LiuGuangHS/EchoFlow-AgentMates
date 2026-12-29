@@ -1,71 +1,64 @@
 import type { UUID } from 'crypto'
 import { useEffect, useRef } from 'react'
+import { getSessionId } from '../bootstrap/state.js'
 import { useAppState } from '../state/AppState.js'
+import type { SessionId } from '../types/ids.js'
 import type { Message } from '../types/message.js'
 import { isAgentSwarmsEnabled } from '../utils/agentSwarmsEnabled.js'
+import { logError } from '../utils/log.js'
 import {
   cleanMessagesForLogging,
   isChainParticipant,
   recordTranscript,
 } from '../utils/sessionStorage.js'
 
-/**
- * Hook that logs messages to the transcript
- * conversation ID that only changes when a new conversation is started.
- *
- * @param messages The current conversation messages
- * @param ignore When true, messages will not be recorded to the transcript
- */
+type TranscriptCursor = {
+  sessionId: SessionId
+  firstUuid: UUID
+  length: number
+  parentUuid: UUID | undefined
+}
+
+/** Submit only the new REPL tail, keeping the full array for tool-result pairing. */
 export function useLogMessages(messages: Message[], ignore: boolean = false) {
   const teamContext = useAppState(s => s.teamContext)
-
-  // messages is append-only between compactions, so track where we left off
-  // and only pass the new tail to recordTranscript. Avoids O(n) filter+scan
-  // on every setMessages (~20x/turn, so n=3000 was ~120k wasted iterations).
-  const lastRecordedLengthRef = useRef(0)
-  const lastParentUuidRef = useRef<UUID | undefined>(undefined)
-  // First-uuid change = compaction or /clear rebuilt the array; length alone
-  // can't detect this since post-compact [CB,summary,...keep,new] may be longer.
-  const firstMessageUuidRef = useRef<UUID | undefined>(undefined)
-  // Guard against stale async .then() overwriting a fresher sync update when
-  // an incremental render fires before the compaction .then() resolves.
-  const callSeqRef = useRef(0)
+  const cursor = useRef<TranscriptCursor | undefined>(undefined)
 
   useEffect(() => {
     if (ignore) return
+    const firstUuid = messages[0]?.uuid
+    if (!firstUuid) {
+      cursor.current = undefined
+      return
+    }
 
-    const currentFirstUuid = messages[0]?.uuid as UUID | undefined
-    const prevLength = lastRecordedLengthRef.current
-
-    // First-render: firstMessageUuidRef is undefined. Compaction: first uuid changes.
-    // Both are !isIncremental, but first-render sync-walk is safe (no messagesToKeep).
-    const wasFirstRender = firstMessageUuidRef.current === undefined
+    // Only scan the new tail between renders. A session switch can preserve
+    // the same prefix, compaction replaces the head, and rewind shrinks it.
+    const sessionId = getSessionId()
+    const previous = cursor.current
     const isIncremental =
-      currentFirstUuid !== undefined &&
-      !wasFirstRender &&
-      currentFirstUuid === firstMessageUuidRef.current &&
-      prevLength <= messages.length
-    // Same-head shrink: tombstone filter, rewind, snip, partial-compact.
-    // Distinguished from compaction (first uuid changes) because the tail
-    // is either an existing on-disk message or a fresh message that this
-    // same effect's recordTranscript(fullArray) will write — see sync-walk
-    // guard below.
-    const isSameHeadShrink =
-      currentFirstUuid !== undefined &&
-      !wasFirstRender &&
-      currentFirstUuid === firstMessageUuidRef.current &&
-      prevLength > messages.length
-
-    const startIndex = isIncremental ? prevLength : 0
+      previous?.sessionId === sessionId &&
+      previous.firstUuid === firstUuid &&
+      previous.length <= messages.length
+    const startIndex = isIncremental ? previous.length : 0
     if (startIndex === messages.length) return
 
-    // Full array on first call + after compaction: recordTranscript's own
-    // O(n) dedup loop handles messagesToKeep interleaving correctly there.
     const slice = startIndex === 0 ? messages : messages.slice(startIndex)
-    const parentHint = isIncremental ? lastParentUuidRef.current : undefined
-
-    // Fire and forget - we don't want to block the UI.
-    const seq = ++callSeqRef.current
+    // Match the storage dependency key, including the full REPL tool context.
+    // Progress-only renders must not lose a pending parent or its correction.
+    const last = cleanMessagesForLogging(slice, messages).findLast(isChainParticipant)
+    if (!last) {
+      if (isIncremental) previous.length = messages.length
+      else cursor.current = undefined
+      return
+    }
+    const current: TranscriptCursor = {
+      sessionId,
+      firstUuid,
+      length: messages.length,
+      parentUuid: last.uuid,
+    }
+    cursor.current = current
     void recordTranscript(
       slice,
       isAgentSwarmsEnabled()
@@ -74,46 +67,19 @@ export function useLogMessages(messages: Message[], ignore: boolean = false) {
             agentName: teamContext?.selfAgentName,
           }
         : {},
-      parentHint,
+      isIncremental ? previous.parentUuid : undefined,
       messages,
-    ).then(lastRecordedUuid => {
-      // For compaction/full array case (!isIncremental): use the async return
-      // value. After compaction, messagesToKeep in the array are skipped
-      // (already in transcript), so the sync loop would find a wrong UUID.
-      // Skip if a newer effect already ran (stale closure would overwrite the
-      // fresher sync update from the subsequent incremental render).
-      if (seq !== callSeqRef.current) return
-      if (lastRecordedUuid && !isIncremental) {
-        lastParentUuidRef.current = lastRecordedUuid
-      }
-    })
-
-    // Sync-walk safe for: incremental (pure new-tail slice), first-render
-    // (no messagesToKeep interleaving), and same-head shrink. Shrink is the
-    // subtle one: the picked uuid is either already on disk (tombstone/rewind
-    // — survivors were written before) or is being written by THIS effect's
-    // recordTranscript(fullArray) call (snip boundary / partial-compact tail
-    // — enqueueWrite ordering guarantees it lands before any later write that
-    // chains to it). Without this, the ref stays stale at a tombstoned uuid:
-    // the async .then() correction is raced out by the next effect's seq bump
-    // on large sessions where recordTranscript(fullArray) is slow. Only the
-    // compaction case (first uuid changed) remains unsafe — tail may be
-    // messagesToKeep whose last-actually-recorded uuid differs.
-    if (isIncremental || wasFirstRender || isSameHeadShrink) {
-      // Match EXACTLY what recordTranscript persists: cleanMessagesForLogging
-      // applies both the isLoggableMessage filter and (for external users) the
-      // REPL-strip + isVirtual-promote transform. Using the raw predicate here
-      // would pick a UUID that the transform drops, leaving the parent hint
-      // pointing at a message that never reached disk. Pass full messages as
-      // replId context — REPL tool_use and its tool_result land in separate
-      // render cycles, so the slice alone can't pair them.
-      const last = cleanMessagesForLogging(slice, messages).findLast(
-        isChainParticipant,
-      )
-      if (last) lastParentUuidRef.current = last.uuid as UUID
-    }
-
-    lastRecordedLengthRef.current = messages.length
-    firstMessageUuidRef.current = currentFirstUuid
+    ).then(
+      recorded => {
+        // Compaction may skip messagesToKeep. Correct only this render's
+        // cursor, never a later render or another session's cursor.
+        current.parentUuid = recorded ?? undefined
+      },
+      error => {
+        // Replay through normal dedup on the next render after a failed append.
+        if (cursor.current === current) cursor.current = undefined
+        logError(error)
+      },
+    )
   }, [messages, ignore, teamContext?.teamName, teamContext?.selfAgentName])
 }

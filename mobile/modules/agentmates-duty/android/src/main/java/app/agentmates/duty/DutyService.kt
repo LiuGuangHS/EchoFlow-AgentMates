@@ -64,8 +64,8 @@ class DutyService : Service() {
     fun removeHost(context: Context, hostId: String) =
       sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId != hostId } })
 
-    fun retireAddress(context: Context, hostId: String, origin: String, proof: String, credential: String) {
-      val remaining = DutyStore.retireAddress(context, hostId, origin, proof, credential) ?: return
+    internal fun retireAddress(context: Context, hostId: String, matches: (DutyHost, String?) -> Boolean) {
+      val remaining = DutyStore.retireAddress(context, hostId, matches) ?: return
       sync(context, remaining)
     }
 
@@ -165,10 +165,10 @@ class DutyService : Service() {
    * if the app re-registered it meanwhile (a new token or credential), keep it.
    */
   private fun forget(host: DutyHost) {
+    val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
     synchronized(workers) {
       if (workers[host.hostId]?.host == host) workers.remove(host.hostId)
     }
-    val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
     if (remaining.isEmpty()) stopSelf() else refreshOngoing()
   }
 
@@ -258,7 +258,9 @@ class DutyService : Service() {
     val sessionId = data.optString("sessionId").ifEmpty { null }
     val requestId = data.optString("requestId").ifEmpty { null }
     val scheme = if (packageName.endsWith(".standalone")) "agentmates-standalone" else "codemobile"
-    val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" + (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") }
+    val instance = if (data.has("requestInstanceId")) "&requestInstanceId=" + enc(data.opt("requestInstanceId") as? String ?: "") else ""
+    val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" +
+      (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance }
     val requested = item.optString("channelId")
     val channel = if (requested.isNotEmpty() && (Build.VERSION.SDK_INT < 26 || getSystemService(NotificationManager::class.java).getNotificationChannel(requested) != null)) requested else FALLBACK_CHANNEL
     val body = item.optString("body")
@@ -277,7 +279,7 @@ class DutyService : Service() {
       .setContentIntent(launchIntent(base))
       .setSilent(appActive && !test)
     // Like the iOS category: the app opens, re-checks the exact pending request, then answers it.
-    if (item.optString("category") == "agentmatesTool" || item.optString("category") == "cchahaTool" && base != null && requestId != null) {
+    if ((item.optString("category") == "agentmatesTool" || item.optString("category") == "cchahaTool") && base != null && requestId != null) {
       builder.addAction(0, "拒绝", launchIntent("$base&notificationAction=deny"))
       builder.addAction(0, "允许", launchIntent("$base&notificationAction=allow"))
     }

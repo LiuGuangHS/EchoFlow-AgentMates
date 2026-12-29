@@ -8,7 +8,7 @@ import {
   type ProjectSessionHistoryResponse,
 } from '../api/sessions'
 import { ApiError } from '../api/client'
-import { connectionSignal } from '../api/connectionLifetime'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
@@ -19,6 +19,8 @@ import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
+import { isDesktopRuntime } from '../lib/desktopRuntime'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../lib/sessionListPagination'
 
 const PROJECT_HISTORY_PAGE_SIZE = 50
@@ -306,11 +308,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   hydrateHistoricalSessions: (snapshots, runtimeSelections) => {
     if (snapshots.length === 0) return []
-    const selected = reconcileSessionSnapshots(snapshots, get().sessions)
+    const { sessions, recentSessionIds, historicalSessionIds } = get()
+    const selected = reconcileSessionSnapshots(snapshots, sessions)
     const selectedIds = new Set(selected.map((session) => session.id))
-    // Hydrate before activating the tab: connecting immediately applies its
-    // runtime selection and the composer reads workspace/permission metadata.
-    useSessionRuntimeStore.getState().syncFromSessions(selected, runtimeSelections)
+    // Recent rows and opened history already went through runtime sync. A
+    // cached click cannot confirm or replace a later choice. Project pages
+    // hydrate on first open, and fresh reads carry their own request snapshot.
+    const runtime = useSessionRuntimeStore.getState()
+    const toSync = runtimeSelections ? selected : selected.filter(session => {
+      if (!runtime.selections[session.id]) return true
+      if (!recentSessionIds.has(session.id) && !historicalSessionIds.has(session.id)) return true
+      const current = sessions.find(item => item.id === session.id)
+      return !current || sessionModifiedTime(current) < sessionModifiedTime(session)
+    })
+    runtime.syncFromSessions(toSync, runtimeSelections)
     set((state) => ({
       sessions: mergeSessionList([
         ...selected,
@@ -329,6 +340,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   createSession: async (workDir?: string, options?: CreateSessionOptions) => {
+    const owner = connectionSignal()
     const requestedPermissionMode = options?.permissionMode ?? getDefaultSessionPermissionMode()
     const { sessionId: id, workDir: resolvedWorkDir } = await sessionsApi.create({
       ...(workDir ? { workDir } : {}),
@@ -336,6 +348,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       ...(options?.repository ? { repository: options.repository } : {}),
       ...(requestedPermissionMode ? { permissionMode: requestedPermissionMode } : {}),
     })
+    owner.throwIfAborted()
     invalidateRecentProjectsCache()
     const now = new Date().toISOString()
     const optimisticSession: SessionListItem = {
@@ -365,10 +378,12 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   branchSession: async (sourceSessionId, targetMessageId, options) => {
+    const owner = connectionSignal()
     const result = await sessionsApi.branch(sourceSessionId, {
       targetMessageId,
       ...(options?.title ? { title: options.title } : {}),
     })
+    owner.throwIfAborted()
     invalidateRecentProjectsCache()
     const sourceSession = get().sessions.find((session) => session.id === sourceSessionId)
     const now = new Date().toISOString()
@@ -409,6 +424,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     else await sessionsApi.delete(id)
     owner.throwIfAborted()
     releaseWorkspaceSession(id)
+    // A draft saved after the conditional discard started belongs to a later edit.
+    if (mode !== 'placeholder') getPhoneWorkspace()?.saveSessionDraft(id)
     useTabStore.getState().markSessionsDeleted([id])
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)
@@ -438,6 +455,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
     for (const id of result.successes) {
       releaseWorkspaceSession(id)
+      getPhoneWorkspace()?.saveSessionDraft(id)
       pendingCreatedSessionIds.delete(id)
       pendingSessionTitles.delete(id)
       pendingSessionWorkDirs.delete(id)
@@ -488,6 +506,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   setSessionsArchived: async (ids, archived) => {
+    const signal = connectionSignal()
+    // A success would offer Undo against the current host. Retire the whole
+    // operation if it loses its owner, even if an earlier write was accepted.
+    const cancelled = () => ({ successes: [], failures: ids.map(id => ({ id, error: signal.reason })) })
     const successes: string[] = []
     const failures: ArchiveSessionsFailure[] = []
     const restoredSessions: SessionListItem[] = []
@@ -499,11 +521,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         // from the cache. Read its metadata before the mutation, so a failed
         // read leaves the archive intact and a fully loaded project can regain
         // the actual row.
-        const restored = archived ? null : { ...await sessionsApi.getSummary(id), archived: false }
+        const restored = archived ? null : { ...await sessionsApi.getSummary(id, { signal }), archived: false }
+        if (signal.aborted) return cancelled()
+        if (restored && restored.id !== id) throw new Error('Mismatched session summary')
         await sessionsApi.setArchived(id, archived)
+        if (signal.aborted) return cancelled()
         if (restored) restoredSessions.push(restored)
         successes.push(id)
       } catch (error) {
+        if (signal.aborted) return cancelled()
         failures.push({ id, error })
       }
     }
@@ -549,8 +575,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessionListRequestId: ++fetchSessionsRequestId,
       isLoading: false,
     }))
-    await get().fetchSessions()
-    return { successes, failures }
+    if (!signal.aborted) await get().fetchSessions()
+    return signal.aborted ? cancelled() : { successes, failures }
   },
 
   renameSession: async (id: string, title: string) => {
@@ -605,6 +631,40 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   setActiveSession: (id) => set({ activeSessionId: id }),
 }))
+
+subscribeConnection(() => {
+  for (const { controller } of projectHistoryRequests.values()) controller.abort()
+  projectHistoryRequests.clear()
+
+  // Electron can rediscover the same local server on another port. Leave its
+  // expanded projects in place and allow interrupted reads to be retried.
+  if (isDesktopRuntime()) {
+    useSessionStore.setState(state => ({
+      isLoading: false,
+      projectHistory: Object.fromEntries(Object.entries(state.projectHistory).map(([root, page]) =>
+        [root, page.isLoading ? { ...page, isLoading: false } : page])),
+    }))
+    return
+  }
+
+  // A newer timestamp or a pending local title on the previous device must
+  // not win reconciliation when the new device restores a tab with the same ID.
+  const state = useSessionStore.getState()
+  const projectIds = getProjectHistorySessionIds(state.projectHistory)
+  const sessions = state.sessions.filter(({ id }) => (
+    !state.recentSessionIds.has(id) && !state.historicalSessionIds.has(id) &&
+    !projectIds.has(id) && !pendingCreatedSessionIds.has(id)
+  ))
+  pendingCreatedSessionIds.clear()
+  pendingSessionTitles.clear()
+  pendingSessionWorkDirs.clear()
+  useSessionStore.setState({
+    sessions, activeSessionId: null, isBatchMode: false, selectedSessionIds: new Set(),
+    isLoading: false, indexStatus: null, projectHistory: {},
+    historicalSessionIds: new Set(), recentSessionIds: new Set(), recentProjectBoundaries: {},
+    projectSessionTotals: {}, projectArchivedTotals: {},
+  })
+})
 
 function removeIdsFromSet(selected: Set<string>, ids: string[]): Set<string> {
   if (ids.length === 0) return selected
@@ -738,6 +798,9 @@ async function discardUnusedSession(id: string, owner: AbortSignal) {
   owner.throwIfAborted()
   if (!closed || wsManager.getDisconnectSignal(id) !== true) {
     throw new DOMException('Session disconnect was not confirmed', 'AbortError')
+  }
+  if (getPhoneWorkspace()?.hasSessionDraft(id)) {
+    throw new DOMException('Session has a draft', 'AbortError')
   }
 
   try {

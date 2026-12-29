@@ -12,31 +12,28 @@ import { getAgentModelDisplay } from '../../../../utils/model/agent.js';
 import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../../../design-system/KeyboardShortcutHint.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
 import { getNewRelativeAgentFilePath } from '../../agentFileUtils.js';
 import { validateAgent } from '../../validateAgent.js';
-import type { AgentWizardData } from '../types.js';
-type Props = {
+import type { AgentStepProps } from '../types.js';
+type Props = AgentStepProps & {
   tools: Tools;
   existingAgents: AgentDefinition[];
   onSave: () => void;
   onSaveAndEdit: () => void;
   error?: string | null;
 };
-export function ConfirmStep(t0) {
+export function ConfirmStep(t0: Props): ReactNode {
   const $ = _c(88);
   const {
     tools,
     existingAgents,
     onSave,
     onSaveAndEdit,
-    error
-  } = t0;
-  const {
+    error,
     goBack,
     wizardData
-  } = useWizard();
+  } = t0;
   let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t1 = {
@@ -49,7 +46,8 @@ export function ConfirmStep(t0) {
   useKeybinding("confirm:no", goBack, t1);
   let t2;
   if ($[1] !== onSave || $[2] !== onSaveAndEdit) {
-    t2 = e => {
+    t2 = (e: KeyboardEvent) => {
+      if (e.isPasted) return;
       if (e.key === "s" || e.key === "return") {
         e.preventDefault();
         onSave();
@@ -68,6 +66,7 @@ export function ConfirmStep(t0) {
   }
   const handleKeyDown = t2;
   const agent = wizardData.finalAgent;
+  if (!agent) return null;
   let T0;
   let T1;
   let t10;
@@ -87,7 +86,7 @@ export function ConfirmStep(t0) {
   let t7;
   let t8;
   let t9;
-  if ($[4] !== agent || $[5] !== existingAgents || $[6] !== handleKeyDown || $[7] !== tools || $[8] !== wizardData.location) {
+  if ($[4] !== agent || $[5] !== existingAgents || $[6] !== handleKeyDown || $[7] !== tools || $[8] !== agent.source) {
     const validation = validateAgent(agent, tools, existingAgents);
     let t20;
     if ($[28] !== agent) {
@@ -152,13 +151,10 @@ export function ConfirmStep(t0) {
       t24 = $[38];
     }
     let t25;
-    if ($[39] !== agent.agentType || $[40] !== wizardData.location) {
-      t25 = getNewRelativeAgentFilePath({
-        source: wizardData.location,
-        agentType: agent.agentType
-      });
+    if ($[39] !== agent.agentType || $[40] !== agent.source) {
+      t25 = getNewRelativeAgentFilePath(agent);
       $[39] = agent.agentType;
-      $[40] = wizardData.location;
+      $[40] = agent.source;
       $[41] = t25;
     } else {
       t25 = $[41];
@@ -247,7 +243,7 @@ export function ConfirmStep(t0) {
     $[5] = existingAgents;
     $[6] = handleKeyDown;
     $[7] = tools;
-    $[8] = wizardData.location;
+    $[8] = agent.source;
     $[9] = T0;
     $[10] = T1;
     $[11] = t10;
@@ -354,13 +350,13 @@ export function ConfirmStep(t0) {
   }
   return t25;
 }
-function _temp3(err, i_0) {
+function _temp3(err: string, i_0: number) {
   return <Text key={i_0} color="error">{" "}• {err}</Text>;
 }
-function _temp2(warning, i) {
+function _temp2(warning: string, i: number) {
   return <Text key={i} dimColor={true}>{" "}• {warning}</Text>;
 }
-function _temp(toolNames) {
+function _temp(toolNames: string[] | undefined) {
   if (toolNames === undefined) {
     return "All tools";
   }

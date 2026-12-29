@@ -9,17 +9,16 @@ import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { Spinner } from '../../../Spinner.js';
 import TextInput from '../../../TextInput.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
 import { generateAgent } from '../../generateAgent.js';
-import type { AgentWizardData } from '../types.js';
-export function GenerateStep(): ReactNode {
+import type { AgentStepProps } from '../types.js';
+export function GenerateStep(props: AgentStepProps): ReactNode {
   const {
     updateWizardData,
     goBack,
     goToStep,
     wizardData
-  } = useWizard<AgentWizardData>();
+  } = props;
   const [prompt, setPrompt] = useState(wizardData.generationPrompt || '');
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);

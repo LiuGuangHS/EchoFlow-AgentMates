@@ -7,6 +7,7 @@ import {
   WORKFLOW_KEYWORD_REMINDER,
 } from './workflows/ultracode.js'
 import { feature } from 'bun:bundle'
+import { getHistorySnip, getSnipProjection } from '../services/compact/optional.js'
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type {
   ContentBlock,
@@ -395,6 +396,8 @@ function baseCreateAssistantMessage({
     },
     inference_geo: null,
     iterations: null,
+    fallback_credit: null,
+    output_tokens_details: null,
     speed: null,
   },
 }: {
@@ -2453,7 +2456,10 @@ export function normalizeMessagesForAPI(
         case 'attachment': {
           let rawAttachmentMessage: UserMessage[]
           try {
-            rawAttachmentMessage = normalizeAttachmentForAPI(message.attachment)
+            rawAttachmentMessage = normalizeAttachmentForAPI(
+              message.attachment,
+              tools,
+            )
           } catch (error) {
             const attachmentType = (message as {
               attachment?: { type?: unknown }
@@ -2565,10 +2571,7 @@ export function normalizeMessagesForAPI(
   // inject [id:] tags when the tool isn't available (confuses the model
   // and wastes tokens on every non-meta user message for every ant).
   if (feature('HISTORY_SNIP') && process.env.NODE_ENV !== 'test') {
-    const { isSnipRuntimeEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../services/compact/snipCompact.js') as typeof import('../services/compact/snipCompact.js')
-    if (isSnipRuntimeEnabled()) {
+    if (getHistorySnip()?.isSnipRuntimeEnabled()) {
       for (let i = 0; i < sanitized.length; i++) {
         if (sanitized[i]!.type === 'user') {
           sanitized[i] = appendMessageTagToUserMessage(
@@ -2709,10 +2712,7 @@ export function mergeUserMessages(a: UserMessage, b: UserMessage): UserMessage {
     // affects downstream callers (e.g., VCR fixture hashing in SDK harness
     // tests), so this must only fire when snip is actually enabled — not
     // for all ants.
-    const { isSnipRuntimeEnabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../services/compact/snipCompact.js') as typeof import('../services/compact/snipCompact.js')
-    if (isSnipRuntimeEnabled()) {
+    if (getHistorySnip()?.isSnipRuntimeEnabled()) {
       return {
         ...a,
         isMeta: a.isMeta && b.isMeta ? (true as const) : undefined,
@@ -2842,15 +2842,13 @@ function smooshIntoToolResult(
     if (blocks.length === 0) return tr
   }
 
-  const allText = blocks.every(b => b.type === 'text')
-
   // Preserve string shape when existing was string/undefined and all incoming
   // blocks are text — this is the common case (hook reminders into Bash/Read
   // results) and matches the legacy smoosh output shape.
-  if (allText && (existing === undefined || typeof existing === 'string')) {
+  if (!Array.isArray(existing) && blocks.every(b => b.type === 'text')) {
     const joined = [
       (existing ?? '').trim(),
-      ...blocks.map(b => (b as TextBlockParam).text.trim()),
+      ...blocks.map(b => b.text.trim()),
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -3749,6 +3747,7 @@ function getAutoModeSparseInstructions(): UserMessage[] {
 
 export function normalizeAttachmentForAPI(
   attachment: Attachment,
+  tools?: Tools,
 ): UserMessage[] {
   if (isAgentSwarmsEnabled()) {
     if (attachment.type === 'teammate_mailbox') {
@@ -4444,12 +4443,11 @@ You have exited auto mode. The user may now want to interact more directly. You 
     }
     case 'context_efficiency': {
       if (feature('HISTORY_SNIP')) {
-        const { SNIP_NUDGE_TEXT } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../services/compact/snipCompact.js') as typeof import('../services/compact/snipCompact.js')
+        const snip = getHistorySnip()
+        if (!snip?.SNIP_NUDGE_TEXT) return []
         return wrapMessagesInSystemReminder([
           createUserMessage({
-            content: SNIP_NUDGE_TEXT,
+            content: snip.SNIP_NUDGE_TEXT,
             isMeta: true,
           }),
         ])
@@ -4572,13 +4570,18 @@ You have exited auto mode. The user may now want to interact more directly. You 
       ])
     }
     case 'verify_plan_reminder': {
-      // Dead code elimination: CLAUDE_CODE_VERIFY_PLAN='false' in external builds, so === 'true' check allows Bun to eliminate the string
-      /* eslint-disable-next-line custom-rules/no-process-env-top-level */
-      const toolName =
-        process.env.CLAUDE_CODE_VERIFY_PLAN === 'true'
-          ? 'VerifyPlanExecution'
-          : ''
-      const content = `You have completed implementing the plan. Please call the "${toolName}" tool directly (NOT the ${AGENT_TOOL_NAME} tool or an agent) to verify that all plan items were completed correctly.`
+      if (process.env.CLAUDE_CODE_VERIFY_PLAN !== 'true') return []
+      const { VerifyPlanExecutionTool }: typeof import('../tools.js') =
+        require('../tools.js')
+      // Restored reminders may predate the current profile or permission rules.
+      if (
+        !VerifyPlanExecutionTool ||
+        (tools && !tools.includes(VerifyPlanExecutionTool)) ||
+        VerifyPlanExecutionTool.isEnabled() !== true
+      ) {
+        return []
+      }
+      const content = `You have completed implementing the plan. Please call the "${VerifyPlanExecutionTool.name}" tool directly (NOT the ${AGENT_TOOL_NAME} tool or an agent) to verify that all plan items were completed correctly.`
       return wrapMessagesInSystemReminder([
         createUserMessage({ content, isMeta: true }),
       ])
@@ -5007,11 +5010,17 @@ export function getMessagesAfterCompactBoundary<
   const boundaryIndex = findLastCompactBoundaryIndex(messages)
   const sliced = boundaryIndex === -1 ? messages : messages.slice(boundaryIndex)
   if (!options?.includeSnipped && feature('HISTORY_SNIP')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { projectSnippedView } =
-      require('../services/compact/snipProjection.js') as typeof import('../services/compact/snipProjection.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    return projectSnippedView(sliced as Message[]) as T[]
+    const projection = getSnipProjection()
+    if (projection) {
+      const view: unknown = projection.projectSnippedView(sliced)
+      if (view === sliced) return sliced
+      // A snip projection filters the original messages, including normalized ones.
+      const source = new Set<unknown>(sliced)
+      if (Array.isArray(view) && view.every((item): item is T => source.has(item))) {
+        return view
+      }
+      throw new TypeError('Invalid history snip projection')
+    }
   }
   return sliced
 }

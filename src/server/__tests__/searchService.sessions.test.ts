@@ -10,6 +10,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { withResolvers } from '../../utils/withResolvers.js'
+import { writeSessionArchive } from '../../utils/sessionArchiveStore.js'
 import { SearchService } from '../services/searchService.js'
 import { SessionService } from '../services/sessionService.js'
 import type { LocalIndexGateway } from '../services/localIndex/sessionIndex.js'
@@ -58,6 +59,47 @@ beforeEach(async () => {
 afterEach(cleanupTmpDir)
 
 describe('SearchService.searchSessions', () => {
+  it('excludes archived owners and their nested hits before limiting file results, including after restore', async () => {
+    const message = { type: 'user', message: { role: 'user', content: 'archiveneedle' } }
+    const visible = await writeSessionFile('proj-a', 'older', [message])
+    await fs.utimes(visible, 100, 100)
+    await writeSessionFile('proj-a', 'newer', [message])
+    await writeSessionFile(path.join('proj-a', 'newer', 'subagents'), 'agent-worker', [message])
+    writeSessionArchive(tmpDir, 'newer', true)
+    const fallback = new SearchService({ searchIndexedContent: () => null, resolveRipgrepCommand: () => ({ rgPath: '', rgArgs: [] }) })
+    const page = await fallback.searchSessions('archiveneedle', { limit: 1 })
+    expect(page.results.map(row => row.sessionId)).toEqual(['older'])
+    expect(page.truncated).toBe(false)
+    writeSessionArchive(tmpDir, 'newer', false)
+    const restored = await fallback.searchSessions('archiveneedle')
+    expect(restored.results.map(row => row.sessionId).sort()).toEqual(['agent-worker', 'newer', 'older'])
+  })
+
+  it('observes a legacy archive before migration and honors its explicit restore', async () => {
+    await writeSessionFile('proj-a', 'legacy', [
+      { type: 'user', message: { role: 'user', content: 'legacyarchiveneedle' } },
+      { type: 'session-meta', archived: true },
+    ])
+    const fallback = new SearchService({ searchIndexedContent: () => null })
+    expect((await fallback.searchSessions('legacyarchiveneedle')).results).toEqual([])
+    writeSessionArchive(tmpDir, 'legacy', false)
+    const restored = await fallback.searchSessions('legacyarchiveneedle')
+    expect(restored.results.map(row => row.sessionId)).toEqual(['legacy'])
+  })
+
+  it('rechecks archive state when a fallback match is archived during extraction', async () => {
+    const entry = { type: 'user', message: { role: 'user', content: 'archiveraceneedle' } }
+    await writeSessionFile('proj-a', 'pending', [entry])
+    const fallback = new SearchService({
+      searchIndexedContent: () => null,
+      readEntriesAtLines: async () => {
+        writeSessionArchive(tmpDir, 'pending', true)
+        return { entries: [{ entry, lineNumber: 1 }], bytesRead: 100, rangesRead: 1 }
+      },
+    })
+    expect(await fallback.searchSessions('archiveraceneedle')).toEqual({ results: [], truncated: false })
+  })
+
   it('uses a JSON-escaped fixed-string path scan before bounded line-number extraction', async () => {
     const query = '他说 "SQLite\\路径"\n搜索'
     const entry = {
@@ -183,6 +225,15 @@ describe('SearchService.searchSessions', () => {
     expect(lineScanPaths).toHaveLength(60)
     expect(lineScanPaths).not.toContain(paths[0])
     expect(output.results).toHaveLength(60)
+
+    // An archived candidate cannot displace the last ordinary transcript from phase B.
+    writeSessionArchive(tmpDir, 'ranked-60', true)
+    lineScanPaths.length = 0
+    const visible = await rankedService.searchSessions('rankcapneedle', { limit: 100 })
+    expect(lineScanPaths).not.toContain(paths[60])
+    expect(lineScanPaths).toContain(paths[0])
+    expect(visible.results).toHaveLength(60)
+    expect(visible.truncated).toBe(false)
   })
 
   it('kills a streamed phase-B command when its AbortSignal is cancelled', async () => {
@@ -215,7 +266,8 @@ describe('SearchService.searchSessions', () => {
       ) => Promise<void>
     }).runCommandRecords(
       process.execPath,
-      ['-e', "process.stdout.write('x'.repeat(70 * 1024) + '\\n')"],
+      // Wait for the whole record to reach the pipe before the child exits.
+      ['-e', "await Bun.write(Bun.stdout, 'x'.repeat(70 * 1024) + '\\n')"],
       undefined,
       () => {},
     )

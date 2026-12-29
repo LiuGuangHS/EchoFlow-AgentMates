@@ -730,13 +730,18 @@ describe('DiagnosticsService', () => {
     }
     const [stdout, stderr, code] = await Promise.all([capture(child.stdout, 'stdout'), capture(child.stderr, 'stderr'), child.exited])
     expect({ code, stderr: code ? stderr : '' }).toEqual({ code: 0, stderr: '' })
-    expect(stdout).toContain('TOKEN_REQUESTS=1')
+    expect(stdout).toMatch(/^TOKEN_REQUESTS=1$/m)
     const persisted = await fs.readFile(service.getElectronHostPath(), 'utf-8')
     const bundle = await service.exportBundle()
     const exported = readTarEntry(await fs.readFile(bundle.path), 'electron-host.log')
     for (const surface of [stdout + stderr, persisted, exported]) {
-      for (const secret of ['issue1720-fixture-app-id', 'issue1720-fixture-app-secret', 'issue1720-fixture-encrypt-key', 'issue1720-fixture-verification-token', 'fixture-authorization', 'fixture-url-query', 'fixture-request-body', 'fixture-response-body']) expect(surface).not.toContain(secret)
-      for (const safe of ['/open-apis/auth/v3/tenant_access_token/internal', 'POST', '400', 'ERR_BAD_REQUEST']) expect(surface).toContain(safe)
+      for (const secret of [
+        'issue1720-fixture-app-id', 'issue1720-fixture-app-secret', 'issue1720-fixture-encrypt-key', 'issue1720-fixture-verification-token',
+        'fixture-authorization', 'fixture-url-query', 'fixture-request-body', 'fixture-response-body', 'fixture-text-response-body',
+      ]) expect(surface).not.toContain(secret)
+      for (const safe of ['/open-apis/auth/v3/tenant_access_token/internal', '/open-apis/im/v1/messages', 'POST', '400', 'ERR_BAD_REQUEST']) {
+        expect(surface).toContain(safe)
+      }
     }
   })
 

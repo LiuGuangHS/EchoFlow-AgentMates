@@ -63,6 +63,7 @@ import {
   isTeamPermissionUpdate,
   isTrustedTeamLeaderMessage,
   markMessagesAsReadByIdentity,
+  type PlanApprovalResponseMessage,
   readUnreadMessages,
   type TeammateMessage,
   writeToMailbox,
@@ -630,15 +631,18 @@ export function useInboxPoller({
       const leaderExternalMode = toExternalPermissionMode(
         currentAppState.toolPermissionContext.mode,
       )
+      // Approval exits plan mode. The mailbox's SDK mode set excludes CLI auto.
       const modeToInherit =
-        leaderExternalMode === 'plan' ? 'default' : leaderExternalMode
+        leaderExternalMode === 'plan' || leaderExternalMode === 'auto'
+          ? 'default'
+          : leaderExternalMode
 
       for (const m of planApprovalRequests) {
         const parsed = isPlanApprovalRequest(m.text)
         if (!parsed) continue
 
         // Write approval response to teammate's inbox
-        const approvalResponse = {
+        const approvalResponse: PlanApprovalResponseMessage = {
           type: 'plan_approval_response',
           requestId: parsed.requestId,
           approved: true,
@@ -659,17 +663,7 @@ export function useInboxPoller({
         // Update in-process teammate task state if applicable
         const taskId = findInProcessTeammateTaskId(m.from, currentAppState)
         if (taskId) {
-          handlePlanApprovalResponse(
-            taskId,
-            {
-              type: 'plan_approval_response',
-              requestId: parsed.requestId,
-              approved: true,
-              timestamp: new Date().toISOString(),
-              permissionMode: modeToInherit,
-            },
-            setAppState,
-          )
+          handlePlanApprovalResponse(taskId, approvalResponse, setAppState)
         }
 
         logForDebugging(

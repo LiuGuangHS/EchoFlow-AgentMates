@@ -4,7 +4,7 @@ import { resolveMobileProject } from './mobileProject.js'
 import { sessionService } from './sessionService.js'
 import { SettingsService } from './settingsService.js'
 import { ProviderService } from './providerService.js'
-import { observeSessionTurns } from './sessionTurnEvents.js'
+import { hasSessionWorkerCapacity, observeSessionTurns } from './sessionTurnEvents.js'
 import { getCollaborationRuntime, getSessionTurnState, stopScheduledTaskTurn, submitScheduledTaskTurn, type ScheduledTaskDispatch } from '../ws/handler.js'
 import { resolveSessionRuntime, validateSessionRuntime } from './sessionModelCatalog.js'
 import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskInput, type ScheduledSessionTaskResult } from './scheduledTaskExecution.js'
@@ -14,7 +14,9 @@ import { registerScheduledTaskNotificationRun } from './scheduledTaskNotificatio
 export function configureScheduledTaskHost(serverHost: string, serverPort: number): () => void {
   return setScheduledSessionTaskExecutor({
     async canStart(task) {
-      return task.execution?.kind !== 'session' || getSessionTurnState(task.execution.targetSessionId) === 'idle'
+      if (task.execution?.kind !== 'session') return true
+      const { targetSessionId } = task.execution
+      return getSessionTurnState(targetSessionId) === 'idle' && await hasSessionWorkerCapacity(targetSessionId)
     },
     execute: input => executeScheduledSessionTask(input, { serverHost, serverPort }),
   })

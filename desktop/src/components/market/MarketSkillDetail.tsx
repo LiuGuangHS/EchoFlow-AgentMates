@@ -18,7 +18,8 @@ import { Card } from '@/components/ui/Card'
 import { Skeleton, SkeletonGroup } from '@/components/ui/Skeleton'
 import { formatBytes } from '../../lib/formatBytes'
 import { readingMinutes } from '../../lib/skillInsights'
-import { useMarketStore } from '../../stores/marketStore'
+import { canUninstallMarketSkill, marketKeyOf, marketOwnerOf, marketSecurityStatus, sameMarketRelease, useMarketStore } from '../../stores/marketStore'
+import { InstalledSkillsButton } from './MarketHome'
 import { CapabilityPanel, useSkillInsights } from './CapabilityPanel'
 import { ChangelogPanel } from './ChangelogPanel'
 import { resolveCategory, skillSummary, useMarketLocale, visibleTags } from './catalogLocale'
@@ -41,13 +42,15 @@ export function MarketSkillDetail({
   onRequestUninstall,
 }: {
   onRequestInstall: (id: string, owner?: string) => void
-  onRequestUninstall: (id: string) => void
+  onRequestUninstall?: (id: string, owner?: string) => void
 }) {
   const t = useTranslation()
   const locale = useMarketLocale()
   const selectedId = useMarketStore((s) => s.selectedId)
   const selectedOwner = useMarketStore((s) => s.selectedOwner)
   const detail = useMarketStore((s) => s.detail)
+  const card = useMarketStore((s) => detail && s.items.find(item => sameMarketRelease(item, detail)))
+  const owner = marketOwnerOf(detail)
   const categories = useMarketStore((s) => s.categories)
   const isDetailLoading = useMarketStore((s) => s.isDetailLoading)
   const detailError = useMarketStore((s) => s.detailError)
@@ -61,24 +64,25 @@ export function MarketSkillDetail({
   // Tab state is owned here, not by the view: the capability panel's "full
   // report" link switches tabs from inside the overview.
   const [tab, setTab] = useState('overview')
-  useEffect(() => setTab('overview'), [selectedId])
+  useEffect(() => setTab('overview'), [selectedId, owner])
 
   const loadFile = useCallback(
     (path: string) => {
       if (!selectedId) return Promise.reject(new Error('No skill selected'))
-      return fetchFileContent(selectedId, path, selectedOwner ?? undefined)
+      return fetchFileContent(selectedId, path, owner)
     },
-    [selectedId, selectedOwner, fetchFileContent],
+    [selectedId, owner, fetchFileContent],
   )
 
   const categoryName = detail ? resolveCategory(detail, categories, locale) : undefined
   const updated = formatIsoDate(detail?.updatedAt)
-  const author = detail ? detail.author.displayName || detail.author.handle : ''
+  const author = detail?.author.displayName || detail?.author.handle
+  const byline = owner && owner.toLowerCase() !== author?.toLowerCase() ? `${author} (@${owner})` : author
 
   const meta = useMemo<SkillDetailMetaItem[]>(() => {
     if (!detail) return []
     const items: SkillDetailMetaItem[] = [
-      { label: t('market.detail.author'), value: author || '—' },
+      { label: t('market.detail.author'), value: owner ? `@${owner}` : author || '—' },
       { label: t('market.filter.source'), value: t(`market.source.${detail.source}`) },
     ]
     if (categoryName) items.push({ label: t('market.detail.category'), value: categoryName })
@@ -92,7 +96,7 @@ export function MarketSkillDetail({
       })
     }
     return items
-  }, [detail, t, author, categoryName, updated])
+  }, [detail, t, author, owner, categoryName, updated])
 
   if (!selectedId) return null
 
@@ -158,8 +162,10 @@ export function MarketSkillDetail({
   }
 
   const installing = installingIds.has(detail.id)
+  const identified = detail.source === 'skillhub' || Boolean(owner && (!selectedOwner || selectedOwner === owner))
   const pageUrl = safeUrl(detail.pageUrl)
-  const flagged = detail.securityStatus === 'flagged'
+  const securityStatus = marketSecurityStatus(card ?? detail, detail)
+  const flagged = securityStatus === 'flagged'
   const skillMd = detail.files.find((file) => file.path === 'SKILL.md')
   const mirrorSource = detail.mirrors?.length
     ? detail.mirrors[0]!.split(':')[0]
@@ -168,7 +174,7 @@ export function MarketSkillDetail({
       : null
 
   const metaFacts: ReactNode[] = [
-    author ? <span key="author">{t('market.detail.by', { author })}</span> : null,
+    byline ? <span key="author" className="break-all">{t('market.detail.by', { author: byline })}</span> : null,
     <span key="source">{t(`market.source.${detail.source}`)}</span>,
     detail.license ? <span key="license">{detail.license}</span> : null,
     updated ? <span key="updated">{t('market.detail.updatedOn', { date: updated })}</span> : null,
@@ -182,7 +188,7 @@ export function MarketSkillDetail({
 
   const chips = (
     <>
-      <SecurityBadge status={detail.securityStatus} />
+      <SecurityBadge status={securityStatus} />
       {detail.featured && (
         <Badge tone="info" size="md" pill={false} data-testid="market-detail-featured">
           {t('market.featured')}
@@ -258,19 +264,20 @@ export function MarketSkillDetail({
           <ExternalLink size={14} strokeWidth={1.75} aria-hidden="true" />
         </a>
       )}
-      {detail.installState === 'installable' && (
+      {(detail.notInstallableReason === 'name-conflict' || !identified) && <InstalledSkillsButton />}
+      {detail.installState === 'installable' && identified && (
         <Button
           size="base"
           data-testid="market-install-button"
           data-market-skill-action-id={detail.id}
           loading={installing}
           icon={<Download size={14} strokeWidth={1.75} aria-hidden="true" />}
-          onClick={() => onRequestInstall(detail.id, selectedOwner ?? undefined)}
+          onClick={() => onRequestInstall(detail.id, owner)}
         >
           {installing ? t('market.install.installing') : t('market.install.action')}
         </Button>
       )}
-      {detail.installState === 'installed' && (
+      {onRequestUninstall && canUninstallMarketSkill(detail) && owner === (selectedOwner ?? undefined) && (
         <Button
           variant="danger-outline"
           size="base"
@@ -278,7 +285,7 @@ export function MarketSkillDetail({
           data-market-skill-action-id={detail.id}
           loading={installing}
           icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
-          onClick={() => onRequestUninstall(detail.id)}
+          onClick={() => onRequestUninstall(detail.id, owner)}
         >
           {installing ? t('market.uninstall.uninstalling') : t('market.uninstall.action')}
         </Button>
@@ -293,7 +300,7 @@ export function MarketSkillDetail({
           {t('market.detail.mirror', { source: t(`market.source.${mirrorSource as 'clawhub' | 'skillhub'}`) })}
         </p>
       )}
-      {installError && installError.id === detail.id && (
+      {installError && installError.id === detail.id && installError.owner === owner && (
         <div
           data-testid="market-install-error"
           className="mt-4 flex items-start gap-2 rounded-[var(--radius-md)] bg-[var(--color-error-container)] px-3 py-2 text-[13px] text-[var(--color-on-error-container)]"
@@ -327,12 +334,13 @@ export function MarketSkillDetail({
 
   return (
     <SkillDetailView
+      key={`${marketKeyOf(detail)}:${detail.reviewId ?? detail.version ?? ''}`}
       name={detail.name}
       version={detail.version}
       iconUrl={detail.iconUrl}
       sourceLabel={t(`market.source.${detail.source}`)}
       summary={skillSummary(detail, locale)}
-      securityStatus={detail.securityStatus}
+      securityStatus={securityStatus}
       installState={detail.installState}
       notInstallableReason={detail.notInstallableReason}
       actions={actions}

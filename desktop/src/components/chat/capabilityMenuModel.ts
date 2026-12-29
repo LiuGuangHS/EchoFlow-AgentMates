@@ -1,9 +1,11 @@
 import {
   Box,
   Bot,
+  Camera,
   Compass,
   Feather,
   Globe,
+  Images,
   MonitorSmartphone,
   List,
   Paperclip,
@@ -14,7 +16,7 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react'
-import { isComposerPluginVisible } from '@/lib/composerCapabilityVisibility'
+import { connectorMenuGroups } from '../../../../src/shared/connectorCatalog'
 import type { TranslationKey } from '@/i18n'
 import type { SettingsTab } from '@/stores/uiStore'
 import type { AgentDefinition } from '@/api/agents'
@@ -40,7 +42,7 @@ import type { AgentProfile } from '@/types/session'
  */
 
 export type CapabilityAction =
-  | { type: 'attachment' }
+  | { type: 'attachment'; source?: 'camera' | 'photos' }
   | { type: 'slashTrigger' }
   /** Insert a mention badge (skill or plugin) into the composer. */
   | { type: 'insertMention', reference: ComposerReferenceCandidate }
@@ -126,6 +128,8 @@ export type CapabilityMenuInput = {
   installingSkillIds: ReadonlySet<string>
   agents: AgentDefinition[]
   connectors: ConnectorDto[]
+  readOnlyCatalog?: boolean
+  photoPicker?: boolean
   workflows: WorkflowDefinition[]
   agentTeam: { enabled: boolean, armed: boolean, disabledReason?: string }
   computerUse: CapabilityMenuComputerUse
@@ -142,27 +146,7 @@ export type CapabilityMenuInput = {
 export const RECENT_SKILL_LIMIT = 4
 /** How many market skills the Skills sub-list suggests. */
 export const POPULAR_SKILL_LIMIT = 2
-/** How many uninstalled connectors the Connectors sub-list suggests. */
-export const SUGGESTED_CONNECTOR_LIMIT = 3
-
-/**
- * Connectors worth suggesting to someone who has not added them, in order. A
- * fixed list on purpose: suggestions do not follow the task, they show what
- * can be connected at all. Installed ones are skipped, so the next in line
- * moves up.
- */
-export const SUGGESTED_CONNECTOR_IDS = [
-  'github',
-  'feishu',
-  'context7',
-  'notion',
-  'figma',
-  'tencent-docs',
-  'linear',
-  'dingtalk',
-  'wecom',
-  'amap',
-]
+export { SUGGESTED_CONNECTOR_IDS, SUGGESTED_CONNECTOR_LIMIT } from '../../../../src/shared/connectorCatalog'
 
 function referenceIcon(reference: ComposerReferenceCandidate): CapabilityIcon {
   return reference.icon ? { kind: 'image', src: reference.icon } : { kind: 'lucide', icon: reference.kind === 'plugin' ? Plug : Box }
@@ -179,15 +163,6 @@ function mentionItem(reference: ComposerReferenceCandidate, group?: string): Cap
   }
 }
 
-/** Skill bundles live in the catalog too; they are not services to connect. */
-function isServiceConnector(connector: ConnectorDto): boolean {
-  return connector.collection !== 'tools' && connector.transport !== 'skills'
-}
-
-function isVisibleConnector(connector: ConnectorDto): boolean {
-  return connector.supported && isServiceConnector(connector) && isComposerPluginVisible(connector.pluginId)
-}
-
 /** Catalog names and descriptions are localized under `connectors.<id>.*`. */
 function connectorText(connector: ConnectorDto, field: 'name' | 'description', t: CapabilityMenuInput['t']): string {
   const key = `connectors.${connector.id}.${field}` as TranslationKey
@@ -199,11 +174,6 @@ function connectorText(connector: ConnectorDto, field: 'name' | 'description', t
 /** Every catalog connector ships its logo as `public/connectors/<id>.svg`, as the market cards use. */
 function connectorIcon(connector: ConnectorDto): CapabilityIcon {
   return { kind: 'image', src: `connectors/${connector.id}.svg`, fallback: Plug }
-}
-
-function connectorNeedsAttention(connector: ConnectorDto): boolean {
-  return connector.installed && !connector.operation && connector.connection !== 'connected'
-    && (connector.connection === 'needs-auth' || connector.status === 'needs-auth' || connector.status === 'error')
 }
 
 function buildSkillChildren(input: CapabilityMenuInput): CapabilityMenuItem[] {
@@ -225,7 +195,7 @@ function buildSkillChildren(input: CapabilityMenuInput): CapabilityMenuItem[] {
       ...input.skills.map(skill => mentionItem(skill)),
       {
         key: 'skills:manage',
-        label: t('chat.capabilities.manageSkills'),
+        label: t(input.readOnlyCatalog ? 'chat.capabilities.viewSkills' : 'chat.capabilities.manageSkills'),
         icon: { kind: 'lucide', icon: Settings2 },
         action: { type: 'settings', tab: 'skills' },
       },
@@ -256,30 +226,28 @@ function buildSkillChildren(input: CapabilityMenuInput): CapabilityMenuItem[] {
 
 function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[] {
   const { t } = input
-  const visible = input.connectors.filter(isVisibleConnector)
+  const groups = connectorMenuGroups(input.connectors)
   const connectedGroup = t('chat.capabilities.connectorsConnected')
   const attentionGroup = t('chat.capabilities.connectorsNeedsAction')
   const suggestedGroup = t('chat.capabilities.connectorsSuggested')
   const pluginFor = (connector: ConnectorDto) => input.plugins.find(candidate => candidate.id === connector.pluginId)
 
-  const connected: CapabilityMenuItem[] = visible
-    .filter(connector => connector.connection === 'connected')
-    .map(connector => {
-      // A connector backed by an installed plugin can be referenced as a mention;
-      // anything else only has a management surface, so the row opens its detail.
-      const plugin = pluginFor(connector)
-      return {
-        key: `connector:${connector.id}`,
-        label: connectorText(connector, 'name', t),
-        description: plugin?.description ?? connectorText(connector, 'description', t),
-        icon: connectorIcon(connector),
-        status: 'ok',
-        group: connectedGroup,
-        action: plugin
-          ? { type: 'insertMention', reference: plugin }
-          : { type: 'market', section: 'plugins', connectorId: connector.id },
-      }
-    })
+  const connected: CapabilityMenuItem[] = groups.connected.map(connector => {
+    // A connector backed by an installed plugin can be referenced as a mention;
+    // anything else only has a management surface, so the row opens its detail.
+    const plugin = pluginFor(connector)
+    return {
+      key: `connector:${connector.id}`,
+      label: connectorText(connector, 'name', t),
+      description: plugin?.description ?? connectorText(connector, 'description', t),
+      icon: connectorIcon(connector),
+      status: 'ok',
+      group: connectedGroup,
+      action: plugin
+        ? { type: 'insertMention', reference: plugin }
+        : { type: 'market', section: 'plugins', connectorId: connector.id },
+    }
+  })
   // Plugins that bring their own MCP servers are connectors to the user, even
   // though no catalog entry describes them.
   const connectorPluginIds = new Set(input.connectors.map(connector => connector.pluginId))
@@ -288,7 +256,7 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
     connected.push({ ...mentionItem(plugin, connectedGroup), key: `connector-plugin:${plugin.id}`, status: 'ok' })
   }
 
-  const attention: CapabilityMenuItem[] = visible.filter(connectorNeedsAttention).map(connector => {
+  const attention: CapabilityMenuItem[] = groups.attention.map(connector => {
     const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
     const needsAuth = connector.status !== 'error'
     return {
@@ -299,27 +267,22 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
       status: 'attention',
       group: attentionGroup,
       action: open,
-      button: { label: t(needsAuth ? 'chat.capabilities.connectorAuthorize' : 'chat.capabilities.connectorView'), action: open },
+      button: { label: t(needsAuth && !input.readOnlyCatalog ? 'chat.capabilities.connectorAuthorize' : 'chat.capabilities.connectorView'), action: open },
     }
   })
 
-  const byId = new Map(visible.map(connector => [connector.id, connector]))
-  const suggested: CapabilityMenuItem[] = SUGGESTED_CONNECTOR_IDS
-    .map(id => byId.get(id))
-    .filter((connector): connector is ConnectorDto => !!connector && !connector.installed && !connector.operation)
-    .slice(0, SUGGESTED_CONNECTOR_LIMIT)
-    .map(connector => {
-      const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
-      return {
-        key: `connector:${connector.id}`,
-        label: connectorText(connector, 'name', t),
-        description: connectorText(connector, 'description', t),
-        icon: connectorIcon(connector),
-        group: suggestedGroup,
-        action: open,
-        button: { label: t('chat.capabilities.connectorConnect'), action: open },
-      }
-    })
+  const suggested: CapabilityMenuItem[] = groups.suggested.map(connector => {
+    const open: CapabilityAction = { type: 'market', section: 'plugins', connectorId: connector.id }
+    return {
+      key: `connector:${connector.id}`,
+      label: connectorText(connector, 'name', t),
+      description: connectorText(connector, 'description', t),
+      icon: connectorIcon(connector),
+      group: suggestedGroup,
+      action: open,
+      button: { label: t(input.readOnlyCatalog ? 'chat.capabilities.connectorView' : 'chat.capabilities.connectorConnect'), action: open },
+    }
+  })
 
   return [
     ...connected,
@@ -327,8 +290,8 @@ function buildConnectorChildren(input: CapabilityMenuInput): CapabilityMenuItem[
     ...suggested,
     {
       key: 'connectors:browse',
-      label: visible.length
-        ? t('chat.capabilities.connectorsBrowseCount', { count: visible.length })
+      label: groups.visible.length
+        ? t('chat.capabilities.connectorsBrowseCount', { count: groups.visible.length })
         : t('chat.capabilities.connectorsBrowse'),
       icon: { kind: 'lucide', icon: Compass },
       action: { type: 'market', section: 'plugins' },
@@ -443,7 +406,7 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
     }))
   agentChildren.push({
     key: 'agents:manage',
-    label: t('chat.capabilities.manageAgents'),
+    label: t(input.readOnlyCatalog ? 'chat.capabilities.viewAgents' : 'chat.capabilities.manageAgents'),
     icon: { kind: 'lucide', icon: Settings2 },
     action: { type: 'settings', tab: 'agents' },
   })
@@ -486,7 +449,13 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
           key: 'add-files',
           label: t('chat.addFiles'),
           icon: { kind: 'lucide', icon: Paperclip },
-          action: { type: 'attachment' },
+          ...(input.photoPicker ? {
+            children: [
+              { key: 'photos', label: t('chat.choosePhotos'), icon: { kind: 'lucide', icon: Images }, action: { type: 'attachment', source: 'photos' } },
+              { key: 'camera', label: t('chat.takePhoto'), icon: { kind: 'lucide', icon: Camera }, action: { type: 'attachment', source: 'camera' } },
+              { key: 'files', label: t('chat.chooseFiles'), icon: { kind: 'lucide', icon: Paperclip }, action: { type: 'attachment' } },
+            ] satisfies CapabilityMenuItem[],
+          } : { action: { type: 'attachment' as const } }),
         },
       ],
     },

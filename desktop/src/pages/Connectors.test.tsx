@@ -1,8 +1,11 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ALL_CONNECTORS } from '../../../src/services/connectors/catalog'
 import { Connectors } from './Connectors'
+import { api } from '@/api/client'
+import * as phone from '@/lib/phoneWorkspace'
+import { buildCapabilitySections } from '@/components/chat/capabilityMenuModel'
 import { useConnectorStore } from '@/stores/connectorStore'
 import { en } from '@/i18n/locales/en'
 import { zh } from '@/i18n/locales/zh'
@@ -20,6 +23,113 @@ const refresh = vi.fn(async () => {})
 const perform = vi.fn(async () => {})
 beforeEach(() => { vi.clearAllMocks(); mocks.translations = null; useConnectorStore.setState({ items: [item], loading: false, error: null, pending: {}, refresh, act: perform }) })
 afterEach(() => { cleanup(); vi.useRealTimers(); mocks.session = undefined })
+describe('read-only connector catalog', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('keeps the composer groups and suggestion order when searching the whole directory', () => {
+    const available = (id: string): ConnectorDto => ({
+      ...item, id, displayName: id, pluginId: id, installed: false, connection: 'disconnected', status: 'not-installed',
+    })
+    const items: ConnectorDto[] = [
+      available('linear'), available('figma'), available('notion'), available('context7'), available('github'),
+      { ...item, id: 'retry', displayName: 'Retry', status: 'error' },
+      { ...item, id: 'active', displayName: 'Active', status: 'ready', connection: 'connected' },
+      { ...available('busy'), operation: { id: 'op', kind: 'prepare', phase: 'checking', startedAt: '' } },
+      { ...available('unsupported'), supported: false },
+      { ...available('remotion'), collection: 'tools' },
+      { ...available('withdrawn'), pluginId: 'office-mcp-builder@haha-connectors' },
+    ]
+    const menu = buildCapabilitySections({
+      skills: [], plugins: [], recentSkillIds: [], popularSkills: [], installingSkillIds: new Set(),
+      agents: [], workflows: [], connectors: items, agentTeam: { enabled: false, armed: false },
+      computerUse: null, t: key => key,
+    }).flatMap(section => section.items).find(entry => entry.key === 'connectors')!.children!
+    useConnectorStore.setState({ items })
+    render(<Connectors readOnly />)
+    const rows = () => screen.getAllByRole('article').map(row => within(row).getByRole('button').getAttribute('aria-label'))
+    expect(rows()).toEqual([...menu.filter(entry => entry.group).map(entry => entry.label), 'linear', 'figma', 'busy'])
+    expect(screen.getAllByRole('heading', { level: 2 }).map(node => node.textContent)).toEqual([
+      'chat.capabilities.connectorsConnected', 'chat.capabilities.connectorsNeedsAction',
+      'chat.capabilities.connectorsSuggested', 'sidebar.other',
+    ])
+    const search = screen.getByRole('searchbox', { name: 'connectors.search' })
+    fireEvent.change(search, { target: { value: ' FIGMA ' } })
+    expect(rows()).toEqual(['figma'])
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('sidebar.other')
+    fireEvent.change(search, { target: { value: item.packageName } })
+    expect(screen.getByText('connectors.empty')).toBeInTheDocument()
+  })
+
+  it.each([false, true])('uses only the list on a paired workspace, even when management is requested (remote %s)', async remote => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.remote = remote
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const summary = {
+      id: 'team', pluginId: 'team@mine', displayName: 'Team', description: 'Shared documents',
+      supported: true, installed: true, connection: 'needs-auth', status: 'authorizing',
+      operation: { kind: 'authenticate', phase: 'awaiting-authorization' },
+    }
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ items: [remote ? summary : {
+      ...item, ...summary, tools: ['private tool'], error: 'private error',
+      operation: { ...summary.operation, authUrl: 'https://private.invalid' },
+      setupFields: [{ key: 'secret', label: 'private key' }], capabilities: ['private capability'],
+    }] })
+    const post = vi.spyOn(api, 'post').mockResolvedValue({})
+    useConnectorStore.setState({ items: [], refresh: useConnectorStore.getInitialState().refresh })
+    const view = render(<Connectors management />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Team' }))
+    const dialog = screen.getByRole('dialog', { name: 'Team' })
+    expect(dialog).toHaveTextContent('Shared documents')
+    expect(dialog).toHaveTextContent('connectors.status.authorizing')
+    expect(dialog).not.toHaveTextContent(/private/)
+    expect(within(dialog).getAllByRole('button')).toHaveLength(1)
+    expect(within(dialog).queryByRole('textbox')).toBeNull()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getAllByRole('button')).toHaveLength(1)
+    expect(get).toHaveBeenCalledExactlyOnceWith('/api/connectors', { signal: expect.any(AbortSignal) })
+    expect(post).not.toHaveBeenCalled()
+    expect(perform).not.toHaveBeenCalled()
+    expect(mocks.external).not.toHaveBeenCalled()
+    expect(mocks.create).not.toHaveBeenCalled()
+    view.unmount()
+    expect(get.mock.calls[0]![1]!.signal?.aborted).toBe(true)
+  })
+
+  it('opens a summary selected from the paired composer through an existing search and never offers setup', () => {
+    const handled = vi.fn()
+    const page = render(<Connectors readOnly />)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'no match' } })
+    page.rerender(<Connectors readOnly focusConnectorId={item.id} onFocusHandled={handled} />)
+    expect(handled).toHaveBeenCalledOnce()
+    const detail = screen.getByRole('dialog', { name: 'connectors.feishu.name' })
+    expect(within(detail).getAllByRole('button')).toHaveLength(1)
+    expect(perform).not.toHaveBeenCalled()
+    expect(mocks.external).not.toHaveBeenCalled()
+  })
+
+  it('skips the desktop catalog on the local phone', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/app/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    render(<Connectors readOnly />)
+    expect(refresh).not.toHaveBeenCalled()
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
+  it('hides stale rows and raw failures until retry succeeds on a legacy connection', async () => {
+    const get = vi.spyOn(api, 'get').mockRejectedValueOnce(new Error('private host failure')).mockResolvedValueOnce({ items: [] })
+    useConnectorStore.setState({ refresh: useConnectorStore.getInitialState().refresh })
+    render(<Connectors readOnly />)
+    expect(await screen.findByRole('alert')).not.toHaveTextContent('private host failure')
+    expect(screen.queryByRole('article')).toBeNull()
+    expect(screen.queryByText('connectors.empty')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'connectors.retry' }))
+    expect(await screen.findByText('connectors.empty')).toBeInTheDocument()
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('Connectors', () => {
   it('allows removing a cancelled custom setup without offering OAuth revocation before installation', () => {
     useConnectorStore.setState({ items: [{

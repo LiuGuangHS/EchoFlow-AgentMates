@@ -82,13 +82,13 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 ## Troubleshooting
 
-**The adapter reports a missing token.** Neither `TELEGRAM_BOT_TOKEN` nor `telegram.botToken` in `~/.claude/adapters.json` took effect. Re-enter the token in Settings and save.
+**The adapter reports a missing token.** Neither `TELEGRAM_BOT_TOKEN` nor `telegram.botToken` in `adapters.json` in the host's active data directory took effect. Re-enter the token in Settings and save.
 
 **Settings opens but the bot does nothing.** When running from source, the web app only writes configuration; it does not launch `bun run telegram`. Packaged Desktop starts the sidecar for you.
 
 **A sender is rejected.** Confirm a code was generated, that it is within its 60-minute window, and that it was sent to the correct bot in a private chat.
 
-**Session not restored after a restart.** Verify that `~/.claude/adapter-sessions.json` is writable and that the session still exists in Desktop.
+**Session not restored after a restart.** Check that the original session still exists and that the host can read and write `adapter-sessions.json` in its active data directory. If prompted to select a session after upgrading, use `/sessions` and then `/resume <number>`.
 
 ## Source
 

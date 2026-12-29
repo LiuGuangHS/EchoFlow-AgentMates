@@ -315,6 +315,7 @@ test('schedule summary uses explicit one-time and server-projected occurrences',
   const task: ScheduledTask = { id: 'once', prompt: 'check', cron: '', createdAt: 0, schedule: { kind: 'once', runAt: next.toISOString(), timeZone: 'Asia/Shanghai' } }
   expect(scheduleSummary([task], now)).toBe('1 个开启 · 下次 18:00')
   expect(scheduleSummary([{ ...task, enabled: false, scheduleState: 'completed' }], now)).toBe('全部完成')
+  expect(scheduleSummary([{ ...task, scheduleState: 'paused' }], now)).toBe('全部暂停')
   expect(scheduleSummary([{ ...task, cron: '0 9 * * *', schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'America/New_York' }, nextRunAt: next.getTime() }], now)).toBe('1 个开启 · 下次 18:00')
 })
 

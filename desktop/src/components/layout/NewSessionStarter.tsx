@@ -1,6 +1,7 @@
 import { useId, useMemo } from 'react'
 import { CircleX, Eye, Folder, Hammer, MessageSquare, SearchCode, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { resolveProjectDisplayName, useProjectDisplayNameRevision } from '../../stores/projectDisplayNameStore'
@@ -79,6 +80,7 @@ export function NewSessionStarter({
 }: NewSessionStarterProps) {
   const t = useTranslation()
   const sessions = useSessionStore((s) => s.sessions)
+  const touch = isTouchH5Document()
   useProjectDisplayNameRevision()
   const recentTitleId = useId()
 
@@ -104,6 +106,7 @@ export function NewSessionStarter({
             key={id}
             variant="ghost"
             size="base"
+            className={touch ? 'min-h-11' : undefined}
             icon={<Icon size={16} strokeWidth={1.75} className="text-[var(--color-text-tertiary)]" aria-hidden="true" />}
             onClick={() => onSuggestion(t(key))}
           >
@@ -174,7 +177,7 @@ export function pickRecentSessions(
     return session.workDir ? samePlace(session.workDir, target) : false
   }
   return sessions
-    .filter((session) => session.id !== excludeSessionId && session.messageCount > 0 && inProject(session))
+    .filter((session) => !session.archived && session.id !== excludeSessionId && session.messageCount > 0 && inProject(session))
     .sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : a.modifiedAt > b.modifiedAt ? -1 : 0))
     .slice(0, limit)
 }

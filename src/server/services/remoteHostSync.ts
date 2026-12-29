@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import { z } from 'zod/v4'
 import { projectRemoteSettings, validateRemoteSettingsPatch } from '../remoteBrowserPolicy.js'
 import { CreateProviderSchema, type SavedProvider } from '../types/provider.js'
-import { getMarketSkillsDir, parseMarketMeta, readMarketMeta } from './market/marketService.js'
+import { getMarketSkillsDir, MARKET_META_FILENAME, parseMarketMeta, readMarketMeta } from './market/marketService.js'
+import { sanitizeDirName } from './market/types.js'
 import { inspectMcpHostCommand } from './mcpHostPreflight.js'
 import { portableMcp as restrictedMcp } from './remoteMcpPreflight.js'
-import { portableSkillName, syncSkillBundle } from './remoteHostSkillSync.js'
+import { assertNoPendingSkillReplacement, portableSkillName, syncSkillBundle } from './remoteHostSkillSync.js'
 import type { RemoteSyncEntry, RemoteSyncStatus } from './remoteHostProtocol.js'
 
 const entry = z.strictObject({
@@ -92,8 +93,9 @@ export async function exportRemoteSync() {
         const file = join(skill, 'SKILL.md')
         const stat = await lstat(file)
         if (stat.isFile() && stat.size <= 512 * 1024) data = await readFile(file, 'utf8')
-      } else if (files.includes('.market-meta.json') && (await lstat(join(skill, '.market-meta.json'))).isFile()) {
-        data = await readMarketMeta(dir.name)
+      } else if (files.includes(MARKET_META_FILENAME)) {
+        const meta = await readMarketMeta(dir.name)
+        if (meta && (meta.source === 'skillhub' || meta.owner)) data = meta
       } else if (files.includes('SKILL.md') && (await lstat(join(skill, 'SKILL.md'))).isFile()) {
         data = { action: 'select' }
       }
@@ -109,18 +111,23 @@ async function syncSkill(name: string, data: unknown, apply: boolean, signal: Ab
   if ((await lstat(root).catch(() => null))?.isSymbolicLink()) return 'unsupported'
   const target = join(root, name)
   const meta = parseMarketMeta(data)
-  if (!(meta && meta.slug === name) && !(typeof data === 'string' && data.trim() && Buffer.byteLength(data) <= 512 * 1024)) return 'unsupported'
+  if (meta) {
+    if (sanitizeDirName(meta.slug) !== name || (meta.source === 'clawhub' && !meta.owner)) return 'unsupported'
+  } else if (typeof data !== 'string' || !data.trim() || Buffer.byteLength(data) > 512 * 1024) {
+    return 'unsupported'
+  }
   try {
     await lstat(target)
     return 'conflict'
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
+  await assertNoPendingSkillReplacement(root, name)
   if (!apply) return 'ready'
   if (meta) {
     const { installMarketSkill } = await import('./market/installService.js')
     signal.throwIfAborted()
-    await installMarketSkill(meta.source, meta.slug, undefined, signal)
+    await installMarketSkill(meta.source, meta.slug, meta.owner, signal)
   } else {
     const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
     await mkdir(root, { recursive: true, mode: 0o700 })

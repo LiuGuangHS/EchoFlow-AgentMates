@@ -1,9 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { translate } from '../i18n'
 import { TraceSession } from './TraceSession'
 import { sessionsApi } from '../api/sessions'
+import { ApiError } from '../api/client'
 import { tracesApi } from '../api/traces'
+import { endConnection } from '../api/connectionLifetime'
 import type { TraceSessionRevision } from '../api/traces'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -153,6 +156,28 @@ const baseMessages: MessageEntry[] = [
   },
 ]
 
+function pagedTrace(offset: number, token = 'snapshot-v1', nextScanCursor?: string): TraceSessionData {
+  return {
+    ...baseTrace,
+    window: {
+      offset, limit: 100, totalCalls: 201, totalEvents: 0, hasMore: offset < 200,
+      revisionToken: token, nextScanCursor, state: nextScanCursor ? 'limited' : 'ready',
+      oversizedRecords: 0, startByte: 0, scannedBytes: 300, fileBytes: 900,
+      recordLimit: 10000, recordBytesLimit: 2 * 1024 * 1024,
+    },
+    calls: [makeCall({ id: `call-${offset}`, model: `${token}-row-${offset}`, status: 'pending', response: undefined })],
+  }
+}
+
+async function clickTraceButton(name: string) {
+  const button = await screen.findByRole('button', { name })
+  await act(async () => { fireEvent.click(button) })
+}
+
+async function traceRow(model: string) {
+  return within(await screen.findByTestId('trace-tree')).getByText(model)
+}
+
 async function renderReady(pollIntervalMs = 60_000) {
   render(<TraceSession sessionId={SESSION_ID} pollIntervalMs={pollIntervalMs} />)
   await screen.findByTestId('trace-split-layout')
@@ -163,6 +188,10 @@ async function renderReady(pollIntervalMs = 60_000) {
 
 describe('TraceSession', () => {
   beforeEach(() => {
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      disconnect() {}
+    })
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       writable: true,
@@ -200,6 +229,7 @@ describe('TraceSession', () => {
 
   afterEach(() => {
     cleanup()
+    vi.unstubAllGlobals()
     vi.clearAllMocks()
     useSessionStore.setState({ sessions: [], activeSessionId: null, isLoading: false, error: null })
     useSettingsStore.setState({ locale: 'en' })
@@ -222,6 +252,240 @@ describe('TraceSession', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Scan next segment' }))
     await waitFor(() => expect(sessionsApi.getTrace).toHaveBeenLastCalledWith(SESSION_ID, expect.objectContaining({ signal: expect.any(AbortSignal) }), { scanCursor: 'next-segment' }))
     expect(screen.queryByText('Some records exceed the viewing limit; the original file is unchanged.')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['offset', 'Next page', 'Next page', { offset: 200, revisionToken: 'snapshot-v1' }],
+    ['scan', 'Scan next segment', 'Scan next segment', { scanCursor: 'scan-3' }],
+    ['inside a scan', 'Scan next segment', 'Next page', { scanCursor: 'scan-2', offset: 100, revisionToken: 'snapshot-v2' }],
+  ] as const)('retries the exact third trace request for %s, then lets refresh return to live', async (_, first, second, page) => {
+    const startsWithScan = first === 'Scan next segment'
+    const token = 'revisionToken' in page ? page.revisionToken : 'snapshot-v3'
+    const offset = 'offset' in page ? page.offset : 0
+    const load = vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(pagedTrace(0, 'snapshot-v1', 'scan-2'))
+      .mockResolvedValueOnce(startsWithScan ? pagedTrace(0, 'snapshot-v2', 'scan-3') : pagedTrace(100))
+      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT', message: 'still busy' }))
+      .mockResolvedValueOnce(pagedTrace(offset, token))
+      .mockResolvedValue(pagedTrace(0, 'live'))
+
+    await renderReady()
+    await clickTraceButton(first)
+    await clickTraceButton(second)
+    await screen.findByText('temporary failure')
+    await clickTraceButton('Retry')
+    await screen.findByText('still busy')
+    await clickTraceButton('Retry')
+    expect(await traceRow(`${token}-row-${offset}`)).toBeVisible()
+    expect(within(screen.getByTestId('trace-header')).queryByText('Live')).toBeNull()
+    expect(load.mock.calls.slice(2).map(([id, , request]) => [id, request])).toEqual([
+      [SESSION_ID, page], [SESSION_ID, page], [SESSION_ID, page],
+    ])
+    expect(load.mock.calls[2]![1]?.signal?.aborted).toBe(true)
+    expect(load.mock.calls[4]![1]?.signal?.aborted).toBe(false)
+    await clickTraceButton('Refresh trace')
+    expect(await traceRow('live-row-0')).toBeVisible()
+    expect(within(screen.getByTestId('trace-header')).getByText('Live')).toBeVisible()
+    expect(load.mock.calls[5]![2]).toEqual({})
+  })
+
+  it('offers an explicit return to live when the snapshot has expired', async () => {
+    const load = vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(pagedTrace(0))
+      .mockRejectedValueOnce(new ApiError(409, { error: 'TRACE_PAGE_STALE', message: 'Trace file changed' }))
+      .mockResolvedValue(pagedTrace(0, 'live'))
+    await renderReady()
+    await clickTraceButton('Next page')
+    await screen.findByText('Trace file changed')
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('alert')).toHaveTextContent('Trace file changed')
+    const restart = screen.getByRole('button', { name: 'First page / Live' })
+    expect(restart).toHaveAccessibleDescription('Trace file changed')
+    fireEvent.click(restart)
+    expect(await traceRow('live-row-0')).toBeVisible()
+    expect(load.mock.calls[2]![2]).toEqual({})
+  })
+
+  it('restores the selected row when retrying a previously read page and releases its revision on live', async () => {
+    const load = vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(pagedTrace(0))
+      .mockResolvedValueOnce(pagedTrace(100))
+      .mockResolvedValueOnce(pagedTrace(200))
+      .mockRejectedValueOnce(new Error('previous page unavailable'))
+      .mockResolvedValueOnce(pagedTrace(100))
+      .mockResolvedValue(pagedTrace(0, 'live'))
+    await renderReady()
+    await clickTraceButton('Next page')
+    fireEvent.click(await traceRow('snapshot-v1-row-100'))
+    screen.getByRole('tree').scrollTop = 180
+    await clickTraceButton('Next page')
+    await traceRow('snapshot-v1-row-200')
+    await clickTraceButton('Previous page')
+    await clickTraceButton('Retry')
+    await screen.findByTestId('trace-tree')
+    const row = screen.getByRole('treeitem', { name: /snapshot-v1-row-100/ })
+    expect(row).toHaveAttribute('aria-selected', 'true')
+    expect(row).toHaveFocus()
+    expect(screen.getByRole('tree').scrollTop).toBe(180)
+    expect(within(screen.getByTestId('trace-detail')).getByRole('heading', { level: 2 })).toHaveTextContent('snapshot-v1-row-100')
+    await clickTraceButton('Previous page')
+    expect(await traceRow('live-row-0')).toBeVisible()
+    expect(load.mock.calls.at(-1)?.[2]).toEqual({})
+  })
+
+  it.each(['session', 'connection'])('drops page ownership and late responses when the %s changes', async change => {
+    let finish!: (trace: TraceSessionData) => void
+    const sessionId = change === 'session' ? 'new-session' : SESSION_ID
+    const load = vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(pagedTrace(0, 'snapshot-v1', 'scan-2'))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue({ ...pagedTrace(0, 'new'), sessionId })
+    const view = render(<TraceSession sessionId={SESSION_ID} pollIntervalMs={60_000} />)
+    await clickTraceButton('Scan next segment')
+    await screen.findByTestId('trace-skeleton')
+    const pending = load.mock.calls[1]!
+    expect(pending[2]).toEqual({ scanCursor: 'scan-2' })
+    if (change === 'session') view.rerender(<TraceSession sessionId={sessionId} pollIntervalMs={60_000} />)
+    else act(() => { endConnection() })
+    await act(async () => { finish(pagedTrace(0, 'old', 'scan-3')) })
+    expect(pending[1]?.signal?.aborted).toBe(true)
+    expect(load).toHaveBeenLastCalledWith(sessionId, expect.objectContaining({ signal: expect.any(AbortSignal) }), {})
+    expect(await traceRow('new-row-0')).toBeVisible()
+    expect(screen.queryByText('old-row-0')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Scan next segment' })).toBeNull()
+  })
+
+  it('adopts the latest page token and scan cursor when a poll changes only the window', async () => {
+    const original = pagedTrace(0, 'original', 'old-segment')
+    const current = { ...original, window: { ...original.window!, revisionToken: 'current', nextScanCursor: 'new-segment' } }
+    const load = vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(original)
+      .mockResolvedValueOnce(current)
+      .mockResolvedValueOnce({ ...current, window: { ...current.window, offset: 100 } })
+      .mockResolvedValue(pagedTrace(0, 'segment'))
+    vi.mocked(tracesApi.getRevision).mockResolvedValue({ sessionId: SESSION_ID, revision: 2, changed: true, reset: false })
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await renderReady(20)
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      await clickTraceButton('Next page')
+      await screen.findByTestId('trace-tree')
+      expect(load.mock.calls[2]![2]).toEqual({ offset: 100, revisionToken: 'current' })
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(load).toHaveBeenCalledTimes(3)
+      await clickTraceButton('Scan next segment')
+      await traceRow('segment-row-0')
+      expect(load.mock.calls[3]![2]).toEqual({ scanCursor: 'new-segment' })
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not start an obsolete fallback read when a live probe rejects after navigation', async () => {
+    let reject!: (error: Error) => void
+    vi.mocked(tracesApi.getRevision)
+      .mockResolvedValueOnce({ sessionId: SESSION_ID, revision: 1, changed: true, reset: false })
+      .mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    const load = vi.mocked(sessionsApi.getTrace).mockResolvedValueOnce(pagedTrace(0)).mockResolvedValue(pagedTrace(100))
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await renderReady(20)
+      await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+      await clickTraceButton('Next page')
+      await traceRow('snapshot-v1-row-100')
+      await act(async () => { reject(new Error('old probe failed')) })
+      expect(load).toHaveBeenCalledTimes(2)
+      expect(tracesApi.getRevision).toHaveBeenCalledTimes(2)
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
+  })
+
+  it('rejects a foreign trace snapshot before reading its messages or cursor', async () => {
+    const foreign = { ...pagedTrace(0, 'foreign', 'foreign-cursor'), sessionId: 'other' }
+    vi.mocked(sessionsApi.getTrace).mockResolvedValueOnce(foreign).mockResolvedValue(pagedTrace(0))
+    render(<TraceSession sessionId={SESSION_ID} pollIntervalMs={60_000} />)
+    await screen.findByRole('alert')
+    expect(sessionsApi.getHistoryPage).not.toHaveBeenCalled()
+    expect(tracesApi.getRevision).not.toHaveBeenCalled()
+    expect(screen.queryByText('foreign-row-0')).toBeNull()
+    await clickTraceButton('Retry')
+    expect(await traceRow('snapshot-v1-row-0')).toBeVisible()
+  })
+
+  it('keeps the live revision cursor when a probe belongs to another session', async () => {
+    const probe = vi.mocked(tracesApi.getRevision)
+      .mockResolvedValueOnce({ sessionId: SESSION_ID, revision: 1, revisionToken: 'ours', changed: true, reset: false })
+      .mockResolvedValueOnce({ sessionId: 'other', revision: 3, revisionToken: 'theirs', changed: false, reset: false })
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      await renderReady(20)
+      await act(async () => { await vi.advanceTimersByTimeAsync(40) })
+      expect(probe.mock.calls[2]?.slice(0, 3)).toEqual([SESSION_ID, 1, 'ours'])
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not reuse the opening record of a different scan window with the same call id', async () => {
+    const first = pagedTrace(0, 'snapshot-v1', 'scan-2')
+    const next = pagedTrace(0, 'snapshot-v2')
+    first.calls = [makeCall()]
+    next.calls = [makeCall()]
+    next.window!.startByte = 300
+    vi.mocked(sessionsApi.getTrace).mockResolvedValueOnce(first).mockResolvedValue(next)
+    vi.mocked(sessionsApi.getTraceCall).mockResolvedValueOnce({ call: fullCall }).mockResolvedValue({ call: makeCall() })
+    await renderReady()
+    await screen.findByText('System prompt')
+    await clickTraceButton('Scan next segment')
+    await screen.findByText('System prompt')
+    const row = await traceRow(fullCall.model!)
+    await act(async () => { fireEvent.click(row) })
+    expect(screen.getByText('Hi (preview)')).toBeVisible()
+    expect(screen.queryByText('Hi from the full record')).toBeNull()
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not restore a same-named row in a replacement snapshot', async () => {
+    vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(pagedTrace(0))
+      .mockResolvedValueOnce(pagedTrace(100))
+      .mockResolvedValue(pagedTrace(0, 'replacement'))
+    await renderReady()
+    fireEvent.click(await traceRow('snapshot-v1-row-0'))
+    await clickTraceButton('Next page')
+    await traceRow('snapshot-v1-row-100')
+    await clickTraceButton('Previous page')
+    await traceRow('replacement-row-0')
+    expect(screen.getByTestId('trace-overview')).toBeVisible()
+  })
+
+  it('keeps the target page on a late cancellation and releases the scan when returning live', async () => {
+    let fail!: (error: Error) => void
+    const load = vi.mocked(sessionsApi.getTrace)
+      .mockResolvedValueOnce(pagedTrace(0, 'snapshot-v1', 'scan-2'))
+      .mockResolvedValueOnce(pagedTrace(0, 'snapshot-v2', 'scan-3'))
+      .mockResolvedValueOnce(pagedTrace(100, 'snapshot-v2', 'scan-3'))
+      .mockResolvedValueOnce(pagedTrace(0, 'snapshot-v2', 'scan-3'))
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+      .mockResolvedValue(pagedTrace(0, 'live'))
+    await renderReady()
+    await clickTraceButton('Scan next segment')
+    await clickTraceButton('Next page')
+    await clickTraceButton('Previous page')
+    expect(load.mock.calls[3]![2]).toEqual({ offset: 0, revisionToken: 'snapshot-v2', scanCursor: 'scan-2' })
+    await clickTraceButton('Scan next segment')
+    await clickTraceButton('Refresh trace')
+    await traceRow('live-row-0')
+    await act(async () => { fail(new Error('expired request')) })
+    expect(load.mock.calls[4]![1]?.signal?.aborted).toBe(true)
+    expect(load.mock.calls[5]![2]).toEqual({})
+    expect(screen.queryByText('expired request')).toBeNull()
+    expect(screen.getByRole('button', { name: 'First page / Live' })).toBeDisabled()
   })
 
   it('renders the two-pane layout with tree and detail', async () => {
@@ -350,6 +614,88 @@ describe('TraceSession', () => {
 
     // Header badge row carries the usage brief.
     expect(detail.getByText('1.2k → 847')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['explicit ok', { status: 'ok', completedAt: undefined }],
+    ['legacy completion', { completedAt: '2026-06-09T10:00:02.000Z' }],
+  ] as const)('finishes reading a call with %s and no response or usage', async (_, fields) => {
+    const call = makeCall({ ...fields, usage: undefined, response: undefined, durationMs: undefined })
+    vi.mocked(sessionsApi.getTrace).mockResolvedValue({ ...baseTrace, calls: [call] })
+    vi.mocked(sessionsApi.getTraceCall).mockResolvedValue({ call })
+    await renderReady()
+    fireEvent.click(within(screen.getByTestId('trace-tree')).getByText(call.model!))
+    const detail = within(screen.getByTestId('trace-detail'))
+    expect(detail.getByText('ok')).toBeVisible()
+    expect(await detail.findByText('No response body captured')).toBeVisible()
+    expect(detail.queryByText(/Waiting for the model response/)).toBeNull()
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['explicit pending with stale terminal fields', { status: 'pending', error: { name: 'Error', message: 'previous failure' } }],
+    ['unknown legacy completion', { completedAt: 'invalid', response: undefined }],
+  ] as const)('avoids both overview and tree detail reads for %s', async (_, fields) => {
+    const call = makeCall({ ...fields, usage: undefined })
+    vi.mocked(sessionsApi.getTrace).mockResolvedValue({ ...baseTrace, calls: [call] })
+    await renderReady()
+    expect(sessionsApi.getTraceCall).not.toHaveBeenCalled()
+    fireEvent.click(within(screen.getByTestId('trace-tree')).getByText(call.model!))
+    const detail = within(screen.getByTestId('trace-detail'))
+    expect(detail.getByText('pending')).toBeVisible()
+    expect(detail.getByText(/Waiting for the model response/)).toBeVisible()
+    expect(detail.queryByText('previous failure')).toBeNull()
+    expect(sessionsApi.getTraceCall).not.toHaveBeenCalled()
+  })
+
+  it('retries a failed detail read and ignores its result after selecting another pending call', async () => {
+    const target = makeCall({ id: 'target', model: 'second', status: 'ok', response: undefined })
+    const pending = makeCall({ id: 'waiting', model: 'third', status: 'pending', response: undefined, completedAt: undefined })
+    vi.mocked(sessionsApi.getTrace).mockResolvedValue({ ...baseTrace, calls: [...baseTrace.calls, target, pending] })
+    let finish!: (value: { call: TraceCallRecord }) => void
+    vi.mocked(sessionsApi.getTraceCall)
+      .mockResolvedValueOnce({ call: fullCall })
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await renderReady()
+    const tree = within(screen.getByTestId('trace-tree'))
+    const detail = within(screen.getByTestId('trace-detail'))
+    fireEvent.click(tree.getByText('second'))
+    const retry = await detail.findByRole('button', { name: 'Retry' })
+    expect(detail.getByRole('alert')).toHaveTextContent('Failed to load the full record')
+    expect(detail.queryByText('No response body captured')).toBeNull()
+    fireEvent.click(retry)
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(3)
+    fireEvent.click(tree.getByText('third'))
+    await act(async () => { finish({ call: { ...fullCall, id: target.id } }) })
+    expect(detail.getByText(/Waiting for the model response/)).toBeVisible()
+    expect(detail.queryByText('Hi from the full record')).toBeNull()
+    expect(detail.queryByRole('alert')).toBeNull()
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(3)
+  })
+
+  it('retries a failed overview once per click and discards the full record on reconnect', async () => {
+    vi.mocked(sessionsApi.getTraceCall)
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce({ call: fullCall })
+      .mockResolvedValueOnce({ call: makeCall({ response: undefined }) })
+    await renderReady()
+    const overview = within(screen.getByTestId('trace-overview'))
+    for (const count of [1, 2]) {
+      const retry = await overview.findByRole('button', { name: 'Retry' })
+      expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(count)
+      fireEvent.click(retry)
+    }
+    expect(await overview.findByText('System prompt')).toBeVisible()
+    fireEvent.click(within(screen.getByTestId('trace-tree')).getByText(fullCall.model!))
+    expect(await screen.findByText('Hi from the full record')).toBeVisible()
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(3)
+
+    await act(async () => { endConnection() })
+    expect(await screen.findByText('No response body captured')).toBeVisible()
+    expect(screen.queryByText('Hi from the full record')).toBeNull()
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(4)
   })
 
   it('shows the aborted badge and abort guidance for an aborted call', async () => {
@@ -794,9 +1140,10 @@ describe('TraceSession', () => {
         summary: { ...baseTrace.summary, totalOutputTokens: 848 },
         calls: [updatedCall],
       })
+    let finish!: (value: { call: TraceCallRecord }) => void
     vi.mocked(sessionsApi.getTraceCall)
       .mockResolvedValueOnce({ call: fullCall })
-      .mockResolvedValue({ call: updatedCall })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
 
     await renderReady(20)
     await waitFor(() => expect(tracesApi.getRevision).toHaveBeenCalled())
@@ -819,7 +1166,12 @@ describe('TraceSession', () => {
       () => expect(vi.mocked(sessionsApi.getTraceCall).mock.calls.length).toBeGreaterThan(callsBeforeUpdate),
       { timeout: 5_000 },
     )
+    expect(screen.getByTestId('trace-detail-loading')).toBeVisible()
+    expect(screen.getByText('Hi from the full record')).toBeVisible()
+    await act(async () => { finish({ call: updatedCall }) })
     expect(await screen.findByText('Updated full record')).toBeInTheDocument()
+    expect(screen.queryByText('Hi from the full record')).toBeNull()
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledTimes(callsBeforeUpdate + 1)
     expect(within(screen.getByTestId('trace-detail')).getByRole('heading', {
       level: 2,
       name: 'claude-sonnet-4-5',
@@ -862,8 +1214,46 @@ describe('TraceSession', () => {
     expect(screen.getByRole('treeitem', { name: /User message/ })).toHaveAttribute('aria-selected', 'true')
 
     // ArrowUp returns to the turn header.
-    fireEvent.keyDown(tree, { key: 'ArrowUp' })
+    await act(async () => { fireEvent.keyDown(tree, { key: 'ArrowUp' }) })
     expect(detail.getByRole('heading', { level: 2, name: 'Hello world' })).toBeInTheDocument()
+  })
+
+  it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('announces one loading state and recovers from failure in %s', async (locale) => {
+    useSettingsStore.setState({ locale })
+    window.localStorage.setItem('trace.treeWidth', '486')
+    let finishRetry!: (trace: TraceSessionData) => void
+    const retryTrace = new Promise<TraceSessionData>(resolve => { finishRetry = resolve })
+    vi.mocked(sessionsApi.getTrace)
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockReturnValueOnce(retryTrace)
+
+    const { container } = render(<TraceSession sessionId={SESSION_ID} pollIntervalMs={60_000} />)
+
+    const loading = screen.getByRole('status')
+    expect(loading).toHaveTextContent(translate(locale, 'common.loading'))
+    expect(loading).toHaveAttribute('aria-busy', 'true')
+    expect(loading).toHaveClass('motion-reduce:animate-none')
+    const placeholder = within(loading).getByTestId('trace-skeleton')
+    expect(placeholder).toHaveAttribute('inert')
+    expect(within(placeholder).getByTestId('trace-split-divider')).toHaveAttribute('aria-valuetext', '486 px')
+    expect(screen.queryByRole('separator')).toBeNull()
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText(translate(locale, 'trace.loadFailed'))).toBeInTheDocument()
+    expect(within(alert).getByText('boom')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull()
+
+    const retry = within(alert).getByRole('button', { name: translate(locale, 'common.retry') })
+    expect(retry).toHaveAccessibleDescription('boom')
+    fireEvent.click(retry)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true')
+    await act(async () => { finishRetry(baseTrace) })
+    expect(await screen.findByTestId('trace-split-layout')).toBeInTheDocument()
+    expect(screen.getByTestId('trace-split-divider')).toHaveAttribute('aria-valuetext', '486 px')
+    expect(sessionsApi.getTrace).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull()
   })
 
   it('shows the error state with retry when the trace load fails', async () => {

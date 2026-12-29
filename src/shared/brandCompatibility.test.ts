@@ -8,6 +8,12 @@ import {
 test.each([
   ['agentmates-open-tabs', 'openTabs'],
   ['agentmates-session-runtime', 'sessionRuntime'],
+  ['agentmates-locale', 'locale'],
+  ['agentmates-active-settings-tab', 'activeSettingsTab'],
+  ['agentmates-sidebar-width', 'sidebarWidth'],
+  ['agentmates-app-zoom', 'appZoom'],
+  ['agentmates-chat-appearance', 'chatAppearance'],
+  ['agentmates-open-target-preferences', 'openTargetPreferences'],
 ] as const)('prefers the v0.7.7 source for %s', (target, name) => {
   expect(getLegacyDesktopStorageKeys(target)).toEqual([
     LEGACY_STORAGE_KEY_MAP[name], INTERMEDIATE_DESKTOP_STORAGE_KEYS[name],

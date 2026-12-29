@@ -60,11 +60,16 @@ import usage from './commands/usage/index.js'
 import theme from './commands/theme/index.js'
 import vim from './commands/vim/index.js'
 import { feature } from 'bun:bundle'
+import { proactiveModule } from './proactive/runtime.js'
 // Dead code elimination: conditional imports
 /* eslint-disable @typescript-eslint/no-require-imports */
-const proactive =
-  feature('PROACTIVE') || feature('KAIROS')
-    ? require('./commands/proactive.js').default
+const proactiveCommand: typeof import('./commands/proactive.js') | null =
+  (feature('PROACTIVE') || feature('KAIROS')) && proactiveModule
+    ? require('./commands/proactive.js')
+    : null
+const proactive: Command | null =
+  proactiveCommand && !Object.hasOwn(proactiveCommand, '__stubMissing')
+    ? proactiveCommand.default
     : null
 const briefCommand =
   feature('KAIROS') || feature('KAIROS_BRIEF')
@@ -83,9 +88,12 @@ const remoteControlServerCommand =
 const voiceCommand = feature('VOICE_MODE')
   ? require('./commands/voice/index.js').default
   : null
-const forceSnip = feature('HISTORY_SNIP')
-  ? require('./commands/force-snip.js').default
-  : null
+const forceSnipModule: typeof import('./commands/force-snip.js') | null =
+  feature('HISTORY_SNIP') ? require('./commands/force-snip.js') : null
+const forceSnip: Command | null =
+  forceSnipModule && !Object.hasOwn(forceSnipModule, '__stubMissing')
+    ? forceSnipModule.default
+    : null
 const workflowsCmd = (
   require('./commands/workflows/index.js') as typeof import('./commands/workflows/index.js')
 ).default

@@ -1,20 +1,32 @@
 import { type ChildProcess, spawn } from 'child_process'
+import { addAbortListener } from 'node:events'
 import {
+  CancellationTokenSource,
   createMessageConnection,
   type MessageConnection,
+  type RequestHandler,
   StreamMessageReader,
   StreamMessageWriter,
   Trace,
-} from 'vscode-jsonrpc/node.js'
+} from 'vscode-jsonrpc/node'
 import type {
   InitializeParams,
   InitializeResult,
   ServerCapabilities,
 } from 'vscode-languageserver-protocol'
+import { getCleanupTimeoutMs } from '../../utils/cleanupRegistry.js'
 import { logForDebugging } from '../../utils/debug.js'
-import { errorMessage } from '../../utils/errors.js'
+import { AbortError, errorMessage } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
+import { withTimeout } from '../../utils/sleep.js'
 import { subprocessEnv } from '../../utils/subprocessEnv.js'
+
+// Leave time for both escalation to SIGKILL and the child's exit event.
+const EXIT_GRACE_MS = 500
+const EXIT_WAIT_MS = EXIT_GRACE_MS * 2
+// Indexing can take longer than startup. Only silence on this request counts.
+const REQUEST_IDLE_TIMEOUT_MS = 5 * 60_000
+
 /**
  * LSP client interface.
  */
@@ -30,12 +42,16 @@ export type LSPClient = {
     },
   ) => Promise<void>
   initialize: (params: InitializeParams) => Promise<InitializeResult>
-  sendRequest: <TResult>(method: string, params: unknown) => Promise<TResult>
+  sendRequest: <TResult>(
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ) => Promise<TResult>
   sendNotification: (method: string, params: unknown) => Promise<void>
   onNotification: (method: string, handler: (params: unknown) => void) => void
   onRequest: <TParams, TResult>(
     method: string,
-    handler: (params: TParams) => TResult | Promise<TResult>,
+    handler: RequestHandler<TParams, TResult, unknown>,
   ) => void
   stop: () => Promise<void>
 }
@@ -44,9 +60,8 @@ export type LSPClient = {
  * Create an LSP client wrapper using vscode-jsonrpc.
  * Manages communication with an LSP server process via stdio.
  *
- * @param onCrash - Called when the server process exits unexpectedly (non-zero
- *   exit code during operation, not during intentional stop). Allows the owner
- *   to propagate crash state so the server can be restarted on next use.
+ * @param onCrash - Called once when an active transport is lost, including
+ *   a process that exits successfully before the client requested shutdown.
  */
 export function createLSPClient(
   serverName: string,
@@ -57,23 +72,82 @@ export function createLSPClient(
   let connection: MessageConnection | undefined
   let capabilities: ServerCapabilities | undefined
   let isInitialized = false
-  let startFailed = false
-  let startError: Error | undefined
-  let isStopping = false // Track intentional shutdown to avoid spurious error logging
-  // Queue handlers registered before connection ready (lazy initialization support)
-  const pendingHandlers: Array<{
-    method: string
-    handler: (params: unknown) => void
-  }> = []
-  const pendingRequestHandlers: Array<{
-    method: string
-    handler: (params: unknown) => unknown | Promise<unknown>
-  }> = []
+  let stopRequested = false
+  let childExit: Promise<void> | undefined
+  let activeOperations = 0
+  let checkCancelledRequests = false
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  // Handlers belong to the client. A restarted server gets a new connection.
+  const notifications = new Map<string, (params: unknown) => void>()
+  const requests = new Map<string, (target: MessageConnection) => void>()
 
-  function checkStartFailed(): void {
-    if (startFailed) {
-      throw startError || new Error(`LSP server ${serverName} failed to start`)
+  function waitForChildExit(exit: Promise<void>): Promise<void> {
+    return withTimeout(exit, EXIT_WAIT_MS, `LSP server ${serverName} failed to exit`)
+  }
+
+  // Only an idle connection can attribute pending responses to abandoned
+  // requests. Give late replies a full idle interval, shared by all cancellations.
+  function trackActivity(rpc: MessageConnection) {
+    clearTimeout(idleTimer)
+    idleTimer = undefined
+    activeOperations++
+    return {
+      [Symbol.dispose]() {
+        if (connection !== rpc) return
+        activeOperations--
+        if (activeOperations || stopRequested || !checkCancelledRequests) return
+        checkCancelledRequests = rpc.hasPendingResponse()
+        if (!checkCancelledRequests) return
+        const timer = setTimeout(() => {
+          if (connection !== rpc || stopRequested || idleTimer !== timer) return
+          idleTimer = undefined
+          checkCancelledRequests = false
+          if (rpc.hasPendingResponse()) {
+            failTransport(new Error(`LSP server ${serverName} left cancelled requests unanswered`))
+          }
+        }, REQUEST_IDLE_TIMEOUT_MS)
+        idleTimer = timer.unref()
+      },
     }
+  }
+
+  function dispose(sentExit = false): void {
+    const child = process
+    const rpc = connection
+    process = undefined
+    connection = undefined
+    clearTimeout(idleTimer)
+    idleTimer = undefined
+    activeOperations = 0
+    checkCancelledRequests = false
+    isInitialized = false
+    capabilities = undefined
+    // jsonrpc emits close without rejecting outstanding requests. dispose()
+    // settles those requests even if the server disappeared during initialize.
+    try {
+      rpc?.dispose()
+    } finally {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        // An acknowledged shutdown does not guarantee process exit. Track
+        // the actual child, so late events cannot terminate a replacement.
+        childExit = new Promise<void>(resolve => {
+          const timer = setTimeout(() => child.kill('SIGKILL'), EXIT_GRACE_MS)
+          child.once('exit', () => {
+            clearTimeout(timer)
+            childExit = undefined
+            resolve()
+          })
+          if (!sentExit) child.kill()
+        })
+      }
+    }
+  }
+
+  function failTransport(error: Error): void {
+    dispose()
+    if (stopRequested) return
+    logError(error)
+    onCrash?.(error)
   }
 
   return {
@@ -93,7 +167,15 @@ export function createLSPClient(
         cwd?: string
       },
     ): Promise<void> {
+      stopRequested = false
       try {
+        // Transport failure starts teardown before the next use can ask for
+        // recovery. A stop during that wait must also cancel the pending spawn.
+        if (childExit) {
+          await waitForChildExit(childExit)
+          if (stopRequested) throw new Error(`LSP server ${serverName} stopped before spawning`)
+        }
+
         // 1. Spawn LSP server process
         process = spawn(command, args, {
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -129,6 +211,9 @@ export function createLSPClient(
           spawnedProcess.once('spawn', onSpawn)
           spawnedProcess.once('error', onError)
         })
+        if (process !== spawnedProcess) {
+          throw new Error(`LSP server ${serverName} stopped while spawning`)
+        }
 
         // Capture stderr for server diagnostics and errors
         if (process.stderr) {
@@ -140,36 +225,19 @@ export function createLSPClient(
           })
         }
 
-        // Handle process errors (after successful spawn, e.g., crash during operation)
-        process.on('error', error => {
-          if (!isStopping) {
-            startFailed = true
-            startError = error
-            logError(
-              new Error(
-                `LSP server ${serverName} failed to start: ${error.message}`,
-              ),
-            )
-          }
-        })
-
-        process.on('exit', (code, _signal) => {
-          if (code !== 0 && code !== null && !isStopping) {
-            isInitialized = false
-            startFailed = false
-            startError = undefined
-            const crashError = new Error(
-              `LSP server ${serverName} crashed with exit code ${code}`,
-            )
-            logError(crashError)
-            onCrash?.(crashError)
-          }
+        // A previous child's late exit must never close its replacement.
+        function connectionLost(error: Error) {
+          if (process === spawnedProcess) failTransport(error)
+        }
+        process.on('error', connectionLost)
+        process.on('exit', (code, signal) => {
+          connectionLost(new Error(`LSP server ${serverName} exited unexpectedly (${signal ?? code})`))
         })
 
         // Handle stdin stream errors to prevent unhandled promise rejections
         // when the LSP server process exits before we finish writing
         process.stdin.on('error', (error: Error) => {
-          if (!isStopping) {
+          if (process === spawnedProcess && !stopRequested) {
             logForDebugging(
               `LSP server ${serverName} stdin error: ${error.message}`,
             )
@@ -184,29 +252,15 @@ export function createLSPClient(
 
         // 2.5. Register error/close handlers BEFORE listen() to catch all errors
         // This prevents unhandled promise rejections when the server crashes or closes unexpectedly
-        connection.onError(([error, _message, _code]) => {
-          // Only log if not intentionally stopping (avoid spurious errors during shutdown)
-          if (!isStopping) {
-            startFailed = true
-            startError = error
-            logError(
-              new Error(
-                `LSP server ${serverName} connection error: ${error.message}`,
-              ),
-            )
-          }
-        })
-
+        connection.onError(([error]) => connectionLost(error))
         connection.onClose(() => {
-          // Only treat as error if not intentionally stopping
-          if (!isStopping) {
-            isInitialized = false
-            // Don't set startFailed here - the connection may close after graceful shutdown
-            logForDebugging(`LSP server ${serverName} connection closed`)
-          }
+          connectionLost(new Error(`LSP server ${serverName} connection closed`))
         })
 
-        // 3. Start listening for messages
+        for (const [method, handler] of notifications) {
+          connection.onNotification(method, handler)
+        }
+        for (const register of requests.values()) register(connection)
         connection.listen()
 
         // 3.5. Enable protocol tracing for debugging
@@ -225,24 +279,6 @@ export function createLSPClient(
             )
           })
 
-        // 4. Apply any queued notification handlers
-        for (const { method, handler } of pendingHandlers) {
-          connection.onNotification(method, handler)
-          logForDebugging(
-            `Applied queued notification handler for ${serverName}.${method}`,
-          )
-        }
-        pendingHandlers.length = 0 // Clear the queue
-
-        // 5. Apply any queued request handlers
-        for (const { method, handler } of pendingRequestHandlers) {
-          connection.onRequest(method, handler)
-          logForDebugging(
-            `Applied queued request handler for ${serverName}.${method}`,
-          )
-        }
-        pendingRequestHandlers.length = 0 // Clear the queue
-
         logForDebugging(`LSP client started for ${serverName}`)
       } catch (error) {
         const err = error as Error
@@ -258,19 +294,16 @@ export function createLSPClient(
         throw new Error('LSP client not started')
       }
 
-      checkStartFailed()
-
+      const rpc = connection
       try {
-        const result: InitializeResult = await connection.sendRequest(
+        const result: InitializeResult = await rpc.sendRequest(
           'initialize',
           params,
         )
 
+        await rpc.sendNotification('initialized', {})
+        if (rpc !== connection) throw new Error('LSP client stopped during initialization')
         capabilities = result.capabilities
-
-        // Send initialized notification
-        await connection.sendNotification('initialized', {})
-
         isInitialized = true
         logForDebugging(`LSP server ${serverName} initialized`)
 
@@ -289,27 +322,63 @@ export function createLSPClient(
     async sendRequest<TResult>(
       method: string,
       params: unknown,
+      signal?: AbortSignal,
     ): Promise<TResult> {
+      if (signal?.aborted) throw new AbortError()
       if (!connection) {
         throw new Error('LSP client not started')
       }
-
-      checkStartFailed()
 
       if (!isInitialized) {
         throw new Error('LSP server not initialized')
       }
 
+      const rpc = connection
+      using activity = trackActivity(rpc)
+      const source = new CancellationTokenSource()
+      const interrupted = Promise.withResolvers<never>()
+      // JSON-RPC sends $/cancelRequest but still waits for a response. Let the
+      // caller leave even if the server ignores cancellation.
+      function cancel(error: Error) {
+        interrupted.reject(error)
+        if (connection === rpc) {
+          checkCancelledRequests = true
+          source.cancel()
+        }
+      }
+      const timer = setTimeout(() => {
+        cancel(new Error(
+          `LSP request '${method}' timed out after ${REQUEST_IDLE_TIMEOUT_MS}ms of inactivity`,
+        ))
+      }, REQUEST_IDLE_TIMEOUT_MS)
+      timer.unref()
+      const progressToken =
+        params && typeof params === 'object' && 'workDoneToken' in params
+          ? params.workDoneToken
+          : undefined
+      const progress = progressToken === undefined
+        ? undefined
+        : rpc.onUnhandledProgress(({ token }) => {
+            if (token === progressToken) timer.refresh()
+          })
       try {
-        return await connection.sendRequest(method, params)
+        using listener = signal && addAbortListener(signal, () => cancel(new AbortError()))
+        return await Promise.race([
+          rpc.sendRequest<TResult>(method, params, source.token),
+          interrupted.promise,
+        ])
       } catch (error) {
-        const err = error as Error
+        if (error instanceof AbortError) throw error
         logError(
           new Error(
-            `LSP server ${serverName} request ${method} failed: ${err.message}`,
+            `LSP server ${serverName} request ${method} failed: ${errorMessage(error)}`,
           ),
         )
         throw error
+      } finally {
+        clearTimeout(timer)
+        progress?.dispose()
+        source.dispose()
       }
     },
 
@@ -318,129 +387,67 @@ export function createLSPClient(
         throw new Error('LSP client not started')
       }
 
-      checkStartFailed()
-
+      const rpc = connection
+      using activity = trackActivity(rpc)
       try {
-        await connection.sendNotification(method, params)
-      } catch (error) {
-        const err = error as Error
-        logError(
-          new Error(
-            `LSP server ${serverName} notification ${method} failed: ${err.message}`,
-          ),
+        await withTimeout(
+          rpc.sendNotification(method, params),
+          REQUEST_IDLE_TIMEOUT_MS,
+          `LSP server ${serverName} timed out writing ${method}`,
         )
-        // Don't re-throw for notifications - they're fire-and-forget
-        logForDebugging(`Notification ${method} failed but continuing`)
+      } catch (error) {
+        // A blocked stdio writer also blocks every subsequent save and request.
+        if (connection === rpc) {
+          failTransport(new Error(
+            `LSP server ${serverName} notification ${method} failed: ${errorMessage(error)}`,
+          ))
+        }
+        throw error
       }
     },
 
     onNotification(method: string, handler: (params: unknown) => void): void {
-      if (!connection) {
-        // Queue handler for application when connection is ready (lazy initialization)
-        pendingHandlers.push({ method, handler })
-        logForDebugging(
-          `Queued notification handler for ${serverName}.${method} (connection not ready)`,
-        )
-        return
+      if (connection) {
+        connection.onNotification(method, handler)
       }
-
-      checkStartFailed()
-
-      connection.onNotification(method, handler)
+      notifications.set(method, handler)
     },
 
     onRequest<TParams, TResult>(
       method: string,
-      handler: (params: TParams) => TResult | Promise<TResult>,
+      handler: RequestHandler<TParams, TResult, unknown>,
     ): void {
-      if (!connection) {
-        // Queue handler for application when connection is ready (lazy initialization)
-        pendingRequestHandlers.push({
-          method,
-          handler: handler as (params: unknown) => unknown | Promise<unknown>,
-        })
-        logForDebugging(
-          `Queued request handler for ${serverName}.${method} (connection not ready)`,
-        )
-        return
+      const register = (target: MessageConnection) => {
+        target.onRequest<TResult, unknown>(method, handler)
       }
-
-      checkStartFailed()
-
-      connection.onRequest(method, handler)
+      if (connection) {
+        register(connection)
+      }
+      requests.set(method, register)
     },
 
     async stop(): Promise<void> {
-      let shutdownError: Error | undefined
-
-      // Mark as stopping to prevent error handlers from logging spurious errors
-      isStopping = true
-
+      stopRequested = true
+      let sentExit = false
       try {
-        if (connection) {
-          // Try to send shutdown request and exit notification
-          await connection.sendRequest('shutdown', {})
-          await connection.sendNotification('exit', {})
+        if (connection && isInitialized) {
+          // Both LSP lifecycle messages have zero parameters. Strict servers
+          // (including TypeScript 7) reject an empty parameter object.
+          const rpc = connection
+          await withTimeout(
+            rpc.sendRequest('shutdown').then(() => rpc.sendNotification('exit')),
+            getCleanupTimeoutMs() - EXIT_WAIT_MS,
+            `LSP server ${serverName} timed out during shutdown`,
+          )
+          sentExit = true
         }
       } catch (error) {
-        const err = error as Error
-        logError(
-          new Error(`LSP server ${serverName} stop failed: ${err.message}`),
-        )
-        shutdownError = err
-        // Continue to cleanup despite shutdown failure
+        logError(new Error(`LSP server ${serverName} stop failed: ${errorMessage(error)}`))
+        throw error
       } finally {
-        // Always cleanup resources, even if shutdown/exit failed
-        if (connection) {
-          try {
-            connection.dispose()
-          } catch (error) {
-            // Log but don't throw - disposal errors are less critical
-            logForDebugging(
-              `Connection disposal failed for ${serverName}: ${errorMessage(error)}`,
-            )
-          }
-          connection = undefined
-        }
-
-        if (process) {
-          // Remove event listeners to prevent memory leaks
-          process.removeAllListeners('error')
-          process.removeAllListeners('exit')
-          if (process.stdin) {
-            process.stdin.removeAllListeners('error')
-          }
-          if (process.stderr) {
-            process.stderr.removeAllListeners('data')
-          }
-
-          try {
-            process.kill()
-          } catch (error) {
-            // Process might already be dead, which is fine
-            logForDebugging(
-              `Process kill failed for ${serverName} (may already be dead): ${errorMessage(error)}`,
-            )
-          }
-          process = undefined
-        }
-
-        isInitialized = false
-        capabilities = undefined
-        isStopping = false // Reset for potential restart
-        // Don't reset startFailed - preserve error state for diagnostics
-        // startFailed and startError remain as-is
-        if (shutdownError) {
-          startFailed = true
-          startError = shutdownError
-        }
-
+        dispose(sentExit)
+        if (childExit) await waitForChildExit(childExit)
         logForDebugging(`LSP client stopped for ${serverName}`)
-      }
-
-      // Re-throw shutdown error after cleanup is complete
-      if (shutdownError) {
-        throw shutdownError
       }
     },
   }

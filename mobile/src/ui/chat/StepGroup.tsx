@@ -15,6 +15,7 @@ import {
   stepImages,
   stepInput,
   stepName,
+  toolErrorState,
   type ChatRow,
   type NamedToolImage,
   type StepState,
@@ -45,7 +46,8 @@ function stepState(item: ChatItem, live: boolean, context: StepContext): StepSta
   if (item.type === 'thinking')
     return live && context.turnActive && context.activeThinkingId === item.id ? 'running' : 'done'
   if (item.toolUseId && context.waiting.has(item.toolUseId)) return 'waiting'
-  if (item.isError) return 'error'
+  const error = toolErrorState(item)
+  if (error) return error
   if (item.toolUseId && context.background.has(item.toolUseId)) return 'background'
   // 中途打开的会话里，历史记录中的进行中工具没有 pending 标记，只是还没有结果。
   const unfinished = item.pending || item.result === undefined
@@ -100,6 +102,8 @@ function Trailing({ item, state, label }: { item: ChatItem; state: StepState; la
     return <Text style={{ fontSize: 12.5, color: colors.attn, flexShrink: 0 }}>等你批准</Text>
   if (state === 'error')
     return <Text style={{ fontSize: 12.5, color: colors.err, flexShrink: 0 }}>失败</Text>
+  if (state === 'stopped')
+    return <Text style={{ fontSize: 12.5, color: colors.ink3, flexShrink: 0 }}>已停止</Text>
   if (state === 'background')
     return <Text style={{ fontSize: 12.5, color: colors.run, flexShrink: 0 }}>后台进行中</Text>
   if (item.type === 'tool' && (label.added || label.removed))
@@ -110,6 +114,10 @@ function Trailing({ item, state, label }: { item: ChatItem; state: StepState; la
       </View>
     )
   return null
+}
+
+function stepAccessibilityLabel(label: ReturnType<typeof describeStep>, state: StepState) {
+  return [label.verb, label.object, groupTail([state])?.text].filter(Boolean).join(' ')
 }
 
 function StepText({ label }: { label: ReturnType<typeof describeStep> }) {
@@ -150,7 +158,7 @@ function StepRow({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[label.verb, label.object].filter(Boolean).join(' ')}
+      accessibilityLabel={stepAccessibilityLabel(label, state)}
       accessibilityHint="展开这一步的详情"
       onPress={() => onToggle(item.id)}
       style={({ pressed }) => ({
@@ -254,7 +262,7 @@ function StepDetail({ item, state }: { item: ChatItem; state: StepState }) {
                 : shown
             }
           />
-          {item.isError && output.text ? (
+          {state === 'error' && output.text ? (
             <Mono selectable style={{ ...type.code, color: colors.err, padding: 12 }}>
               {output.text}
             </Mono>
@@ -302,7 +310,7 @@ function StepCard({
     <Group style={{ borderRadius: radius.compactGroup }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={[label.verb, label.object].filter(Boolean).join(' ')}
+        accessibilityLabel={stepAccessibilityLabel(label, state)}
         accessibilityHint="收起详情"
         accessibilityState={{ expanded: true }}
         onPress={() => onToggle(item.id)}
@@ -323,6 +331,8 @@ function StepCard({
           </View>
         ) : state === 'error' ? (
           <Icon name="circle-alert" size={15} color={colors.err} strokeWidth={2.2} />
+        ) : state === 'stopped' ? (
+          <Icon name="stop" size={15} color={colors.ink3} />
         ) : item.type === 'thinking' ? (
           <Icon name="sparkle" size={15} color={colors.ink3} strokeWidth={2} />
         ) : state === 'missing' ? (
@@ -415,7 +425,7 @@ export const StepGroup = memo(function StepGroup({
     <View aria-hidden style={{ height: 1, backgroundColor: colors.hair, marginTop: 6, marginBottom: 4 }} />
   ) : null
   if (!shown.length) return divider
-  const tailColor = tail?.tone === 'err' ? colors.err : tail?.tone === 'run' ? colors.run : colors.attn
+  const tailColor = tail?.tone === 'muted' ? colors.ink3 : tail?.tone === 'err' ? colors.err : tail?.tone === 'run' ? colors.run : colors.attn
   // 和桌面一致：展开时图挂在对应步骤下，收起后集中放在摘要行下方。
   const folded = open ? [] : shown.flatMap(stepImages)
   return (

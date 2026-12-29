@@ -1,21 +1,10 @@
 import type { z } from 'zod/v4'
 import type { ModelUsageSchema } from '../entrypoints/sdk/coreSchemas.js'
+import { cacheCreationTokens, usageCount as count, validUsageCount } from '../services/api/emptyUsage.js'
 import {
-  COST_FABLE_51,
-  COST_FABLE_52,
-  COST_FABLE_52_FAST,
-  COST_HAIKU_35,
-  COST_HAIKU_45,
-  COST_HAIKU_55,
-  COST_OPUS_55,
-  COST_OPUS_55_FAST,
-  COST_TIER_2_10,
-  COST_TIER_3_15,
-  COST_TIER_5_25,
-  COST_TIER_10_50,
-  COST_TIER_15_75,
-  COST_TIER_30_150,
   getPromptLengthCosts,
+  knownModelCosts,
+  normalizePricingModelId,
   type ModelCosts,
 } from './modelCost.js'
 
@@ -29,17 +18,9 @@ import {
  *
  * ## Cost estimation
  *
- * Deliberately does NOT reuse `calculateUSDCost()` from the CLI: that helper falls back to the
- * default model's rates for anything it doesn't recognize and fires an analytics event per call.
- * AgentMates is a multi-provider client, so a third-party model (glm, k3, deepseek, grok, gpt, ...)
- * priced at Claude rates would report wildly wrong dollars, and indexing runs this tens of
- * thousands of times per rebuild. Here an unknown model returns `null` instead — callers keep its
- * tokens in the activity totals but leave it out of the cost total, matching how ccusage and
- * openusage refuse to mix measured tokens with unpriceable ones.
- *
- * Rates come from `src/utils/modelCost.ts` so the dollar figures live in exactly one place; only
- * the model -> tier mapping is maintained here, because the CLI's canonical-name resolver pulls in
- * runtime state (settings, bootstrap) that has no business running inside the indexer.
+ * Live and indexed usage share the same model rates. The indexer uses the pure
+ * lookup without resolving local aliases, logging each request, or assigning
+ * the default model's budget rate to a request whose price is unknown.
  */
 
 export type ModelUsage = z.infer<ReturnType<typeof ModelUsageSchema>>
@@ -68,13 +49,7 @@ export type TranscriptUsage = {
   iterations?: unknown
 }
 
-export function validUsageCount(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-}
-
-function count(value: unknown): number {
-  return validUsageCount(value) ? value : 0
-}
+export { validUsageCount }
 
 function pricedTokens(usage: TranscriptUsage): PricedTokens {
   return {
@@ -84,14 +59,6 @@ function pricedTokens(usage: TranscriptUsage): PricedTokens {
     cacheCreationInputTokens: cacheCreationTokens(usage),
     webSearchRequests: count(usage.server_tool_use?.web_search_requests),
   }
-}
-
-function cacheCreationTokens(usage: TranscriptUsage): number {
-  const split = usage.cache_creation
-  if (split && (validUsageCount(split.ephemeral_5m_input_tokens) || validUsageCount(split.ephemeral_1h_input_tokens))) {
-    return count(split.ephemeral_5m_input_tokens) + count(split.ephemeral_1h_input_tokens)
-  }
-  return count(usage.cache_creation_input_tokens)
 }
 
 // Advisor messages are separate calls. Other iterations are already included in the parent.
@@ -114,87 +81,9 @@ export function usageReports(model: string, usage: TranscriptUsage) {
   return reports
 }
 
-// @[MODEL LAUNCH]: add the new model's canonical prefix here alongside its entry in MODEL_COSTS.
-// Longest match wins, so a bare family name may sit next to its versioned variants.
-const MODEL_TIERS: ReadonlyArray<readonly [prefix: string, costs: ModelCosts]> = [
-  ['claude-opus-5-5', COST_OPUS_55],
-  ['claude-opus-5', COST_TIER_5_25],
-  ['claude-opus-4-8', COST_TIER_5_25],
-  ['claude-opus-4-7', COST_TIER_5_25],
-  ['claude-opus-4-6', COST_TIER_5_25],
-  ['claude-opus-4-5', COST_TIER_5_25],
-  ['claude-opus-4-1', COST_TIER_15_75],
-  ['claude-opus-4', COST_TIER_15_75],
-  ['claude-fable-5', COST_TIER_10_50],
-  ['claude-fable-5-1', COST_FABLE_51],
-  ['claude-fable-5-2', COST_FABLE_52],
-  ['claude-mythos-5', COST_TIER_10_50],
-  ['claude-sonnet-5-5', COST_TIER_2_10],
-  ['claude-sonnet-5', COST_TIER_2_10],
-  ['claude-sonnet-4-6', COST_TIER_3_15],
-  ['claude-sonnet-4-5', COST_TIER_3_15],
-  ['claude-sonnet-4', COST_TIER_3_15],
-  ['claude-3-7-sonnet', COST_TIER_3_15],
-  ['claude-3-5-sonnet', COST_TIER_3_15],
-  ['claude-haiku-5-5', COST_HAIKU_55],
-  ['claude-haiku-4-5', COST_HAIKU_45],
-  ['claude-3-5-haiku', COST_HAIKU_35],
-  ['claude-3-haiku', COST_HAIKU_35],
-  ['claude-3-opus', COST_TIER_15_75],
-]
-
-// Fast mode bills at its own rate on the models that offer it; everything else ignores `speed`.
-const FAST_MODE_TIERS: ReadonlyArray<readonly [prefix: string, costs: ModelCosts]> = [
-  ['claude-opus-5-5', COST_OPUS_55_FAST],
-  ['claude-opus-5', COST_TIER_10_50],
-  ['claude-opus-4-8', COST_TIER_10_50],
-  ['claude-opus-4-7', COST_TIER_30_150],
-  ['claude-fable-5-2', COST_FABLE_52_FAST],
-]
-
-/**
- * Strip the decorations third-party gateways and dated snapshots add to an otherwise standard
- * model id: `claude-opus-4-8-20260101`, `claude-opus-4-8-r`, `anthropic/claude-sonnet-5`.
- */
-function normalizeModelId(model: string): string {
-  const trimmed = model.trim().toLowerCase().replace(/\[1m\]$/, '')
-  if (!trimmed) return ''
-  return trimmed.slice(trimmed.lastIndexOf('/') + 1)
-    .replace(/^(?:(?:global|us|eu|apac|jp|au)\.)?anthropic\./, '')
-    .replace(/^(claude-[a-z]+-\d+)\.(\d+)\b/, '$1-$2')
-    .replace(/-v\d+(?::\d+)?$/, '')
-    .replace(/[-@]\d{8}$/, '')
-    .replace(/-(r|thinking|latest)$/, '')
-}
-
-function matchTier(
-  normalized: string,
-  tiers: ReadonlyArray<readonly [string, ModelCosts]>,
-): ModelCosts | null {
-  let best: ModelCosts | null = null
-  let bestLength = 0
-  for (const [prefix, costs] of tiers) {
-    if (prefix.length <= bestLength) continue
-    if (normalized === prefix || normalized.startsWith(`${prefix}-`)) {
-      best = costs
-      bestLength = prefix.length
-    }
-  }
-  return best
-}
-
-/**
- * Rates for a model, or `null` when we have no published pricing for it (every third-party
- * provider, and any Claude model released after this table was last updated).
- */
+/** Unknown models contribute usage but no estimate to activity totals. */
 export function resolveModelCosts(model: string, speed?: string): ModelCosts | null {
-  const normalized = normalizeModelId(model)
-  if (!normalized) return null
-  if (speed === 'fast') {
-    const fast = matchTier(normalized, FAST_MODE_TIERS)
-    if (fast) return fast
-  }
-  return matchTier(normalized, MODEL_TIERS)
+  return knownModelCosts(normalizePricingModelId(model), speed) ?? null
 }
 
 /**

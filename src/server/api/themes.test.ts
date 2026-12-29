@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { crc32 } from 'node:zlib'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { handleThemesApi } from './themes.js'
 import type { ThemeSnapshot } from '../services/themeSchema.js'
@@ -169,15 +170,21 @@ describe('theme library API', () => {
       } } }],
     }))
     await state('/save', { targetId: entry.id, theme: { ...withImage, name: 'Renamed' }, expectedRevision: 1 })
-    const disk = JSON.parse(await readFile(path, 'utf8'))
+    const savedBytes = await readFile(path, 'utf8')
+    const disk = JSON.parse(savedBytes)
     expect(disk.themes[0].manifest.visuals).toEqual({
       wallpaper: { ...wallpaper, anchor: 'top' }, extension: { author: 'fixture' },
     })
     const damaged = Buffer.from(source.split(',')[1]!, 'base64')
-    damaged.fill(0, damaged.indexOf('IDAT') + 4, damaged.length - 12)
+    // Keep the chunk checksum valid so only decoding the pixels finds the damage.
+    const idat = damaged.indexOf('IDAT')
+    const checksum = idat + 4 + damaged.readUInt32BE(idat - 4)
+    damaged.fill(0, idat + 4, checksum)
+    damaged.writeUInt32BE(crc32(damaged.subarray(idat, checksum)), checksum)
     const invalid = { ...theme, visuals: { wallpaper: { source: 'data:image/png;base64,' + damaged.toString('base64') } } }
     expect((await request('/save', { theme: invalid, apply: true, expectedRevision: 2 })).status).toBe(400)
     expect((await state()).revision).toBe(2)
+    expect(await readFile(path, 'utf8')).toBe(savedBytes)
   })
 
   it('retains the active theme on invalid colors, images, unsupported versions and low text contrast', async () => {

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { createHighlighterCore } from 'shiki/core'
 import { parseWorkspaceDiff } from './workspaceDiffModel'
 import {
   buildWorkspaceDiffWordRanges,
@@ -14,6 +15,52 @@ function findRowId(diff: string, text: string) {
 }
 
 describe('workspaceDiffHighlighter', () => {
+  it.each(['engine', 'language'])('recovers from a shared %s failure on the next preview', async (failure) => {
+    vi.resetModules()
+    let core: Awaited<ReturnType<typeof createHighlighterCore>> | undefined
+    const create = vi.fn<typeof createHighlighterCore>(async (options) => {
+      core = await createHighlighterCore(options)
+      if (failure === 'language') vi.spyOn(core, 'loadLanguage').mockRejectedValueOnce(new Error('grammar unavailable'))
+      return core
+    })
+    if (failure === 'engine') create.mockRejectedValueOnce(new Error('engine unavailable'))
+    vi.doMock('shiki/core', () => ({ createHighlighterCore: create }))
+    try {
+      const highlighter = await import('./workspaceDiffHighlighter')
+      const value = 'const next = true'
+      const files = parseWorkspaceDiff([
+        'diff --git a/a.ts b/a.ts',
+        '--- a/a.ts',
+        '+++ b/a.ts',
+        '@@ -1 +1 @@',
+        '-const prev = true',
+        `+${value}`,
+      ].join('\n'))
+      const preview = () => Promise.all([
+        highlighter.highlightWorkspaceCode({ value, language: 'ts' }),
+        highlighter.highlightWorkspaceDiff({ files, path: 'a.ts' }),
+      ])
+
+      const [code, diff] = await preview()
+      expect(code.engine).toBe('plain')
+      expect(diff.engine).toBe('plain')
+      expect(Object.keys(diff.wordRangesByRowId)).toHaveLength(2)
+      expect(create).toHaveBeenCalledOnce()
+
+      const [nextCode, nextDiff] = await preview()
+      expect(nextCode.engine).toBe('shiki')
+      expect(nextCode.tokensByLine.flat().map(token => token.content).join('')).toBe(value)
+      expect(nextDiff.engine).toBe('shiki')
+      expect(Object.keys(nextDiff.tokensByRowId)).toHaveLength(2)
+      expect(create).toHaveBeenCalledTimes(failure === 'engine' ? 2 : 1)
+    } finally {
+      vi.restoreAllMocks()
+      core?.dispose()
+      vi.doUnmock('shiki/core')
+      vi.resetModules()
+    }
+  })
+
   it('loads the Java grammar for regular workspace file previews', async () => {
     const result = await highlightWorkspaceCode({
       language: 'java',

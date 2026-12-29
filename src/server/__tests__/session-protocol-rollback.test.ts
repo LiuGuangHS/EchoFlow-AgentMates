@@ -152,6 +152,24 @@ describe('session protocol rollback over WebSocket', () => {
     return after
   }
 
+  it('refuses a stale desktop connection after deletion even without the in-process tombstone', async () => {
+    const sessionId = await createSession()
+    const response = await fetch(`${baseUrl}/api/sessions/${sessionId}`, { method: 'DELETE' })
+    expect(response.ok).toBe(true)
+    // Simulate the cold boundary: the service has no live process, lifetime
+    // or RAM-only deletion marker, and this client still has the original ID.
+    conversationService.unmarkSessionDeleted(sessionId)
+    expect(sessionService.hasSessionLifetime(sessionId)).toBe(false)
+    expect(await sessionService.getSessionWorkDir(sessionId)).toBeNull()
+    const client = await connect(sessionId)
+    client.send({ type: 'prewarm_session' })
+    client.send({ type: 'user_message', content: 'Stale tab' })
+    const terminal = await client.wait(event => event.type === 'message_complete' || event.type === 'error')
+    expect(terminal).toMatchObject({ type: 'error', code: 'SESSION_DELETED' })
+    expect(conversationService.hasSession(sessionId)).toBe(false)
+    expect(await sessionService.getSessionLaunchInfo(sessionId)).toBeNull()
+  })
+
   for (const state of ['unknown', 'mixed', 'anthropic'] as const) {
     it(`opens ${state} history and allows changing protocols after the rollback`, async () => {
       const sessionId = await createSession()

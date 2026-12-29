@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LOCALE_PREFERENCE_FILE,
   localePreferencePath,
@@ -48,5 +48,37 @@ describe('locale preference persistence', () => {
 
   it('stores the preference in the app-owned userData directory', () => {
     expect(localePreferencePath(app)).toBe(path.join(root, LOCALE_PREFERENCE_FILE))
+  })
+
+  it.each([
+    '{"locale":"en","extension":{"keep":true}}',
+    '{"locale":"zh","schemaVersion":999}',
+    '{"locale":"jp","version":999}',
+    '{"locale":"fr"}',
+    '{broken',
+    '[]',
+  ])('protects the native preference during locale sync for %s', original => {
+    const file = localePreferencePath(app)
+    fs.writeFileSync(file, original)
+    expect(readLocalePreference(app)).toBeNull()
+    expect(() => writeLocalePreference(app, 'kr')).toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('protects the native preference when a locale sync cannot read the file and allows a later retry', () => {
+    const file = localePreferencePath(app)
+    writeLocalePreference(app, 'zh-TW')
+    const original = fs.readFileSync(file, 'utf8')
+    const failure = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+    })
+    try {
+      expect(() => writeLocalePreference(app, 'en')).toThrow('fixture read failure')
+    } finally {
+      failure.mockRestore()
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    writeLocalePreference(app, 'en')
+    expect(readLocalePreference(app)).toBe('en')
   })
 })

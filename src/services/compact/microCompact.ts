@@ -1,6 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
-import type { QuerySource } from '../../constants/querySource.js'
+import { isMainConversation, type QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { FILE_EDIT_TOOL_NAME } from '../../tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from '../../tools/FileReadTool/prompt.js'
@@ -10,6 +10,7 @@ import { GREP_TOOL_NAME } from '../../tools/GrepTool/prompt.js'
 import { WEB_FETCH_TOOL_NAME } from '../../tools/WebFetchTool/prompt.js'
 import { WEB_SEARCH_TOOL_NAME } from '../../tools/WebSearchTool/prompt.js'
 import type { Message } from '../../types/message.js'
+import { getAgentContext } from '../../utils/agentContext.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { getMainLoopModel } from '../../utils/model/model.js'
 import { SHELL_TOOL_NAMES } from '../../utils/shell/shellToolUtils.js'
@@ -18,6 +19,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
+import type { CachedMCEditsBlock, CachedMCPinnedEdits } from '../api/claude.js'
 import { notifyCacheDeletion } from '../api/promptCacheBreakDetection.js'
 import { roughTokenCountEstimation } from '../tokenEstimation.js'
 import {
@@ -51,33 +53,70 @@ const COMPACTABLE_TOOLS = new Set<string>([
 
 // --- Cached microcompact state (ant-only, gated by feature('CACHED_MICROCOMPACT')) ---
 
-// Lazy-initialized cached MC module and state to avoid importing in external builds.
-// The imports and state live inside feature() checks for dead code elimination.
-let cachedMCModule: typeof import('./cachedMicrocompact.js') | null = null
-let cachedMCState: import('./cachedMicrocompact.js').CachedMCState | null = null
-let pendingCacheEdits:
-  | import('./cachedMicrocompact.js').CacheEditsBlock
-  | null = null
-
-async function getCachedMCModule(): Promise<
-  typeof import('./cachedMicrocompact.js')
-> {
-  if (!cachedMCModule) {
-    cachedMCModule = await import('./cachedMicrocompact.js')
-  }
-  return cachedMCModule
+type CachedMCState = {
+  pinnedEdits: CachedMCPinnedEdits[]
+  registeredTools: Pick<Set<string>, 'has'>
+  toolOrder: { length: number }
+  deletedRefs: { size: number }
 }
 
-function ensureCachedMCState(): import('./cachedMicrocompact.js').CachedMCState {
-  if (!cachedMCState && cachedMCModule) {
-    cachedMCState = cachedMCModule.createCachedMCState()
+type CachedMCModule = {
+  isCachedMicrocompactEnabled(): boolean
+  isModelSupportedForCacheEditing(model: string): boolean
+  getCachedMCConfig(): {
+    enabled: boolean
+    supportedModels?: readonly string[]
+    systemPromptSuggestSummaries?: boolean
+    triggerThreshold: number
+    keepRecent: number
   }
-  if (!cachedMCState) {
-    throw new Error(
-      'cachedMCState not initialized — getCachedMCModule() must be called first',
+  createCachedMCState(): CachedMCState
+  resetCachedMCState(state: CachedMCState): void
+  markToolsSentToAPI(state: CachedMCState): void
+  registerToolResult(state: CachedMCState, id: string): void
+  registerToolMessage(state: CachedMCState, ids: string[]): void
+  getToolResultsToDelete(state: CachedMCState): string[]
+  createCacheEditsBlock(state: CachedMCState, ids: string[]): CachedMCEditsBlock | null
+}
+
+type CachedMC = { cache: CachedMCModule; betaHeader: string }
+let cachedMC: CachedMC | null | undefined
+let cachedMCState: CachedMCState | null = null
+let pendingCacheEdits: CachedMCEditsBlock | null = null
+
+function resolveCachedMC(
+  cache: CachedMCModule | { __stubMissing: true },
+  betaHeader: unknown,
+): CachedMC | null {
+  if (
+    '__stubMissing' in cache ||
+    typeof betaHeader !== 'string' || !betaHeader ||
+    typeof cache.isCachedMicrocompactEnabled !== 'function' ||
+    typeof cache.isModelSupportedForCacheEditing !== 'function' ||
+    typeof cache.getCachedMCConfig !== 'function' ||
+    typeof cache.createCachedMCState !== 'function' ||
+    typeof cache.resetCachedMCState !== 'function' ||
+    typeof cache.markToolsSentToAPI !== 'function' ||
+    typeof cache.registerToolResult !== 'function' ||
+    typeof cache.registerToolMessage !== 'function' ||
+    typeof cache.getToolResultsToDelete !== 'function' ||
+    typeof cache.createCacheEditsBlock !== 'function'
+  ) return null
+  return { cache, betaHeader }
+}
+
+// The prompt and tool registry must agree with the request layer. A generated
+// proxy can return truthy values even when no cache editing API is available.
+export async function getCachedMC(): Promise<CachedMC | null> {
+  if (!feature('CACHED_MICROCOMPACT')) return null
+  if (cachedMC === undefined) {
+    const headers = await import('../../constants/betas.js')
+    cachedMC = resolveCachedMC(
+      await import('./cachedMicrocompact.js'),
+      'CACHE_EDITING_BETA_HEADER' in headers ? headers.CACHE_EDITING_BETA_HEADER : null,
     )
   }
-  return cachedMCState
+  return cachedMC
 }
 
 /**
@@ -85,9 +124,7 @@ function ensureCachedMCState(): import('./cachedMicrocompact.js').CachedMCState 
  * Returns null if there are no new pending edits.
  * Clears the pending state (caller must pin them after insertion).
  */
-export function consumePendingCacheEdits():
-  | import('./cachedMicrocompact.js').CacheEditsBlock
-  | null {
+export function consumePendingCacheEdits(): CachedMCEditsBlock | null {
   const edits = pendingCacheEdits
   pendingCacheEdits = null
   return edits
@@ -97,7 +134,7 @@ export function consumePendingCacheEdits():
  * Get all previously-pinned cache edits that must be re-sent at their
  * original positions for cache hits.
  */
-export function getPinnedCacheEdits(): import('./cachedMicrocompact.js').PinnedCacheEdits[] {
+export function getPinnedCacheEdits(): CachedMCPinnedEdits[] {
   if (!cachedMCState) {
     return []
   }
@@ -110,7 +147,7 @@ export function getPinnedCacheEdits(): import('./cachedMicrocompact.js').PinnedC
  */
 export function pinCacheEdits(
   userMessageIndex: number,
-  block: import('./cachedMicrocompact.js').CacheEditsBlock,
+  block: CachedMCEditsBlock,
 ): void {
   if (cachedMCState) {
     cachedMCState.pinnedEdits.push({ userMessageIndex, block })
@@ -122,15 +159,11 @@ export function pinCacheEdits(
  * Called after a successful API response.
  */
 export function markToolsSentToAPIState(): void {
-  if (cachedMCState && cachedMCModule) {
-    cachedMCModule.markToolsSentToAPI(cachedMCState)
-  }
+  if (cachedMCState) cachedMC?.cache.markToolsSentToAPI(cachedMCState)
 }
 
 export function resetMicrocompactState(): void {
-  if (cachedMCState && cachedMCModule) {
-    cachedMCModule.resetCachedMCState(cachedMCState)
-  }
+  if (cachedMCState) cachedMC?.cache.resetCachedMCState(cachedMCState)
   pendingCacheEdits = null
 }
 
@@ -255,8 +288,12 @@ export async function microcompactMessages(
   toolUseContext?: ToolUseContext,
   querySource?: QuerySource,
 ): Promise<MicrocompactResult> {
-  // Clear suppression flag at start of new microcompact attempt
-  clearCompactWarningSuppression()
+  // Only a foreground turn can refresh the token count. Context estimates
+  // omit the source, and background sessions inherit the REPL source.
+  if (querySource !== undefined && isMainConversation(querySource)) {
+    if (toolUseContext?.agentId || getAgentContext()) return { messages }
+    clearCompactWarningSuppression()
+  }
 
   // Time-based trigger runs first and short-circuits. If the gap since the
   // last assistant message exceeds the threshold, the server cache has expired
@@ -274,14 +311,16 @@ export async function microcompactMessages(
   // tool_results in the global cachedMCState, which would cause the main
   // thread to try deleting tools that don't exist in its own conversation.
   if (feature('CACHED_MICROCOMPACT')) {
-    const mod = await getCachedMCModule()
+    const runtime = await getCachedMC()
+    if (!runtime) return { messages }
+    const { cache } = runtime
     const model = toolUseContext?.options.mainLoopModel ?? getMainLoopModel()
     if (
-      mod.isCachedMicrocompactEnabled() &&
-      mod.isModelSupportedForCacheEditing(model) &&
+      cache.isCachedMicrocompactEnabled() &&
+      cache.isModelSupportedForCacheEditing(model) &&
       isMainThreadSource(querySource)
     ) {
-      return await cachedMicrocompactPath(messages, querySource)
+      return cachedMicrocompactPath(messages, querySource, cache)
     }
   }
 
@@ -302,12 +341,13 @@ export async function microcompactMessages(
  * - Takes precedence over regular microcompact (no disk persistence)
  * - Tracks tool results and queues cache edits for the API layer
  */
-async function cachedMicrocompactPath(
+function cachedMicrocompactPath(
   messages: Message[],
   querySource: QuerySource | undefined,
-): Promise<MicrocompactResult> {
-  const mod = await getCachedMCModule()
-  const state = ensureCachedMCState()
+  mod: CachedMCModule,
+): MicrocompactResult {
+  cachedMCState ??= mod.createCachedMCState()
+  const state = cachedMCState
   const config = mod.getCachedMCConfig()
 
   const compactableToolIds = new Set(collectCompactableToolIds(messages))

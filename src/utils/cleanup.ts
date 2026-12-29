@@ -18,6 +18,7 @@ import {
   rawSettingsContainsKey,
 } from './settings/settings.js'
 import { TOOL_RESULTS_SUBDIR } from './toolResultStorage.js'
+import { validateUuid } from './uuid.js'
 import { cleanupStaleAgentWorktrees } from './worktree.js'
 import { ensureSessionArchivesMigrated, readSessionArchiveRetentionIds, readSessionArchives, withSessionArchiveLock } from './sessionArchiveStore.js'
 
@@ -242,45 +243,28 @@ export async function cleanupOldSessionFiles(
     }
   }
 
-  /** `tool-results/<toolDir>/*` — a flat file or a directory per tool call. */
-  const cleanupToolResultsDir = async (
-    toolResultsDir: string,
-    sessionId: string,
-  ): Promise<void> => {
-    let toolDirs
+  const cleanupSessionDir = async (sessionDir: string, sessionId: string): Promise<void> => {
+    let children
     try {
-      toolDirs = await fsImpl.readdir(toolResultsDir)
+      children = await fsImpl.readdir(sessionDir)
     } catch {
       return
     }
-    for (const toolEntry of toolDirs) {
-      if (toolEntry.isFile()) {
-        try {
-          if (
-            await unlinkIfOld(
-              join(toolResultsDir, toolEntry.name),
-              cutoffDate,
-              fsImpl,
-              dryRun,
-              sessionId,
-            )
-          ) {
-            result.messages++
-          }
-        } catch {
-          result.errors++
-        }
-      } else if (toolEntry.isDirectory()) {
-        const toolDirPath = join(toolResultsDir, toolEntry.name)
-        await cleanupNestedDir(toolDirPath, sessionId)
-        await removeEmptyDir(toolDirPath)
-      }
+    // Inspect the directory entries before descending. Either artifact root
+    // can be a link to project notes, just like a nested entry.
+    for (const child of children) {
+      if (!child.isDirectory()) continue
+      if (child.name !== SUBAGENTS_SUBDIR && child.name !== TOOL_RESULTS_SUBDIR) continue
+      const directory = join(sessionDir, child.name)
+      await cleanupNestedDir(directory, sessionId)
+      if (child.name === TOOL_RESULTS_SUBDIR) await removeEmptyDir(directory)
     }
-    await removeEmptyDir(toolResultsDir)
+    await removeEmptyDir(sessionDir)
   }
 
   let projectDirents
   try {
+    if (!(await fs.lstat(projectsDir)).isDirectory()) return result
     projectDirents = await fsImpl.readdir(projectsDir)
   } catch {
     return result
@@ -299,39 +283,29 @@ export async function cleanupOldSessionFiles(
       continue
     }
 
+    const transcriptIds = new Set<string>()
     for (const entry of entries) {
-      if (entry.isFile()) {
-        if (!entry.name.endsWith('.jsonl') && !entry.name.endsWith('.cast')) {
-          continue
+      if (!entry.isFile() || (!entry.name.endsWith('.jsonl') && !entry.name.endsWith('.cast'))) continue
+      const sessionId = entry.name.replace(/\.(jsonl|cast)$/, '')
+      transcriptIds.add(sessionId)
+      if (archivedIds.has(sessionId)) continue
+      try {
+        if (await unlinkIfOld(join(projectDir, entry.name), cutoffDate, fsImpl, dryRun, sessionId)) {
+          result.messages++
         }
-        if (archivedIds.has(entry.name.replace(/\.(jsonl|cast)$/, ''))) continue
-        try {
-          if (
-            await unlinkIfOld(
-              join(projectDir, entry.name),
-              cutoffDate,
-              fsImpl,
-              dryRun,
-              entry.name.replace(/\.(jsonl|cast)$/, ''),
-            )
-          ) {
-            result.messages++
-          }
-        } catch {
-          result.errors++
-        }
-      } else if (entry.isDirectory()) {
-        if (archivedIds.has(entry.name)) continue
-        // Session directory — subagent transcripts and tool results live
-        // beneath it; both follow the same mtime rule so the reported count
-        // matches what disappears. Other session subdirectories (workflows,
-        // remote-agents, session-memory) are left alone and can keep the
-        // directory itself alive.
-        const sessionDir = join(projectDir, entry.name)
-        await cleanupNestedDir(join(sessionDir, SUBAGENTS_SUBDIR), entry.name)
-        await cleanupToolResultsDir(join(sessionDir, TOOL_RESULTS_SUBDIR), entry.name)
-        await removeEmptyDir(sessionDir)
+      } catch {
+        result.errors++
       }
+    }
+
+    for (const entry of entries) {
+      const id = entry.name
+      if (!entry.isDirectory() || archivedIds.has(id)) continue
+      if (/^(memory|agent-memory-local)$/i.test(id)) continue
+      // Non-UUID recordings can identify their own artifact directory. UUID
+      // and legacy session-* directories can outlive the parent transcript.
+      if (!transcriptIds.has(id) && !validateUuid(id) && !/^session-[\w-]+$/.test(id)) continue
+      await cleanupSessionDir(join(projectDir, id), id)
     }
 
     await removeEmptyDir(projectDir)

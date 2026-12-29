@@ -15,9 +15,13 @@
 
 ## 开发
 
-在仓库根目录或 `desktop/` 安装锁定依赖后，在 `desktop/` 执行：
+分别安装根工程、`adapters/` 和 `desktop/` 的锁定依赖。renderer 与 Electron 的类型检查都会沿存储迁移代码加载 WhatsApp adapter。桌面类型检查使用根工程的 TypeScript 7.1.2。ESLint 解析器和调用旧版编译器 API 的测试使用桌面本地的 TypeScript 6.0.3。
 
 ```bash
+bun install --frozen-lockfile
+cd adapters
+bun install --frozen-lockfile
+cd ../desktop
 bun install --frozen-lockfile
 bun run dev
 ```
@@ -57,6 +61,15 @@ bun run electron:package
 构建与打包产物位于 `build-artifacts/` 或被 Git 忽略的构建目录。正式签名、安装、升级、公证和发布属于独立发布流程，不由本地 `build` 或目录打包单独证明。
 
 ## 验证
+
+在 `desktop/` 分别检查 renderer 和 Electron。
+
+```bash
+bun run typecheck
+bun run typecheck:electron
+```
+
+`lint` 包含 renderer 类型检查。CI 在首个桌面分片运行 `lint:source`，最后一个分片由 `build` 的 `tsc -b` 检查 renderer。Electron 继承桌面配置并使用自己的入口和 Node 类型，由原生检查调用 `typecheck:electron`。
 
 从仓库根目录按影响面运行：
 

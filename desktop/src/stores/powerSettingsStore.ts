@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { getDesktopHost } from '../lib/desktopHost'
-import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
+import { readDesktopPreference } from '../lib/legacyPreferenceMigration'
 import { PREVENT_SLEEP_STORAGE_KEY, readPreventSleepPreference } from '../lib/preventSleepPreference'
 
 type PowerSettingsState = {
@@ -12,8 +12,8 @@ type PowerSettingsState = {
 }
 
 function assertPowerPreferenceWritable() {
-  if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(localStorage))) {
-    throw new Error('Unsupported desktop persistence schema')
+  if (!readDesktopPreference(localStorage, PREVENT_SLEEP_STORAGE_KEY).writable) {
+    throw new Error('Cannot safely save the power preference')
   }
 }
 

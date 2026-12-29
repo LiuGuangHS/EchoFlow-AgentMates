@@ -1,5 +1,4 @@
-'@vitest-environment node'
-
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import path from 'node:path'
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'

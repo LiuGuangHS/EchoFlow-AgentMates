@@ -436,10 +436,10 @@ export function getMcpServerScopeFromToolName(
 }
 
 // Type guards for MCP server config types
-function isStdioConfig(
+export function isStdioConfig(
   config: McpServerConfig,
 ): config is McpStdioServerConfig {
-  return config.type === 'stdio' || config.type === undefined
+  return (config.type === 'stdio' || config.type === undefined) && 'command' in config
 }
 
 function isSSEConfig(config: McpServerConfig): config is McpSSEServerConfig {

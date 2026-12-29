@@ -12,8 +12,12 @@ describe('registerChangedFileAccessRoot', () => {
   afterEach(() => clearFilesystemAccessRootsForTests())
 
   it('registers an already verified canonical root without repeating native I/O', () => {
-    const realpath = spyOn(fs, 'realpathSync').mockImplementation(() => { throw new Error('Unexpected main-thread realpath') })
+    const unexpectedRealpath = () => { throw new Error('Unexpected main-thread realpath') }
+    const realpath = spyOn(fs, 'realpathSync')
     try {
+      // Bun installs the spy itself, so both entry points must record calls on it.
+      Object.assign(realpath, { native: realpath })
+      realpath.mockImplementation(Object.assign(unexpectedRealpath, { native: unexpectedRealpath }))
       registerCanonicalFilesystemAccessRoot('/verified/project')
       expect(realpath).not.toHaveBeenCalled()
     } finally { realpath.mockRestore() }

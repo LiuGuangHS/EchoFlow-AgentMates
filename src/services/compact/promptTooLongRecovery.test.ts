@@ -1,11 +1,14 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, expectTypeOf, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { startMockLlmServer, type MockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import type { MockReply, MockRequest } from '../../../scripts/quality-gate/mock-llm/scriptedModel.js'
+import type { QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
+import { createAgentId } from '../../utils/uuid.js'
 
 let recovery: typeof import('./promptTooLongRecovery.js')
 let getDefaultAppState: typeof import('../../state/AppStateStore.js')['getDefaultAppState']
@@ -80,24 +83,7 @@ afterAll(async () => {
 })
 
 function context(): ToolUseContext {
-  let state = getDefaultAppState()
-  return {
-    options: {
-      commands: [], debug: false, mainLoopModel: 'mock-model', tools: [],
-      verbose: false, thinkingConfig: { type: 'disabled' },
-      mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    abortController: new AbortController(),
-    readFileState: new Map(),
-    getAppState: () => state,
-    setAppState: update => { state = update(state) },
-    setInProgressToolUseIDs: () => {},
-    setResponseLength: () => {},
-    updateFileHistoryState: () => {},
-    updateAttributionState: () => {},
-    messages: [],
-  } as ToolUseContext
+  return createToolUseContext(getDefaultAppState(), { mainLoopModel: 'mock-model' })
 }
 
 /** A history long enough that dropping its oldest rounds still leaves something to summarize. */
@@ -108,7 +94,7 @@ function history() {
   ]).flat()
 }
 
-function recover(messages: ReturnType<typeof history>, toolUseContext = context()) {
+function recover(messages: ReturnType<typeof history>, toolUseContext = context(), querySource: QuerySource = 'sdk') {
   return recovery.compactAfterPromptTooLong({
     messages,
     toolUseContext,
@@ -119,7 +105,7 @@ function recover(messages: ReturnType<typeof history>, toolUseContext = context(
       toolUseContext,
       forkContextMessages: messages,
     },
-    querySource: 'sdk',
+    querySource,
   })
 }
 
@@ -149,6 +135,96 @@ describe('compacting a history the provider rejected as too long', () => {
     expect(sent[1]!).toBeLessThan(sent[0]!)
   })
 
+  for (const source of ['agent:custom', 'repl_main_thread:outputStyle:Learning'] as const) {
+    test(`recovering a background ${source} history preserves foreground prompt and microcompact state`, async () => {
+      const { runWithAgentContext } = await import('../../utils/agentContext.js')
+      const microCompact = await import('./microCompact.js')
+      using reset = spyOn(microCompact, 'resetMicrocompactState')
+      const agentId = createAgentId()
+      const child = context()
+      if (source === 'agent:custom') child.agentId = agentId
+      const compact = () => recover(history(), child, source)
+      replies = [summary, summary]
+      bootstrap.setThinkingClearLatched(true)
+      bootstrap.setSystemPromptSectionCacheEntry('foreground', 'original prompt')
+      try {
+        // Ctrl+B keeps the REPL source and identifies the task via async context.
+        const result = source === 'agent:custom'
+          ? await compact()
+          : await runWithAgentContext(
+              { agentType: 'subagent', agentId, subagentName: 'main-session' },
+              compact,
+            )
+        expect(result?.boundaryMarker.subtype).toBe('compact_boundary')
+        expect(bootstrap.getThinkingClearLatched()).toBe(true)
+        expect(bootstrap.getSystemPromptSectionCache().get('foreground')).toBe('original prompt')
+        expect(reset).not.toHaveBeenCalled()
+
+        const foreground = source === 'agent:custom' ? 'sdk' : source
+        const next = await recover(history(), context(), foreground)
+        expect(next?.boundaryMarker.subtype).toBe('compact_boundary')
+        expect(bootstrap.getThinkingClearLatched()).toBeNull()
+        expect(bootstrap.getSystemPromptSectionCache().has('foreground')).toBe(false)
+        expect(reset).toHaveBeenCalledTimes(1)
+      } finally {
+        bootstrap.getSystemPromptSectionCache().delete('foreground')
+        bootstrap.clearBetaHeaderLatches()
+      }
+    })
+  }
+
+  test('reading context after /compact keeps the warning suppressed without another model call', async () => {
+    const { call } = await import('../../commands/compact/compact.js')
+    const { collectContextData } = await import('../../commands/context/context-noninteractive.js')
+    const { buildPostCompactMessages } = await import('./compact.js')
+    const { compactWarningStore } = await import('./compactWarningState.js')
+    const previous = compactWarningStore.getState()
+    const toolUseContext = context()
+    toolUseContext.messages = history()
+    const before = upstream.requests.length
+    replies = [summary]
+    bootstrap.setThinkingClearLatched(true)
+    try {
+      const result = await call('Retain the markers', {
+        ...toolUseContext,
+        options: { ...toolUseContext.options, ideInstallationStatus: null, theme: 'dark' },
+        setMessages: update => { toolUseContext.messages = update(toolUseContext.messages) },
+        onChangeAPIKey: () => { throw new Error('Unexpected API key change') },
+      })
+      if (result.type !== 'compact') throw new Error('Expected a completed /compact')
+      expect(bootstrap.getThinkingClearLatched()).toBeNull()
+      expect(compactWarningStore.getState()).toBe(true)
+      const usage = await collectContextData({
+        messages: buildPostCompactMessages(result.compactionResult),
+        getAppState: toolUseContext.getAppState,
+        options: { ...toolUseContext.options, estimateOnly: true },
+      })
+      expect(usage.totalTokens).toBeGreaterThan(0)
+      expect(upstream.requests.length - before).toBe(1)
+      expect(compactWarningStore.getState()).toBe(true)
+    } finally {
+      compactWarningStore.setState(() => previous)
+      bootstrap.clearBetaHeaderLatches()
+    }
+  })
+
+  test('/clear still resets the foreground caches when background tasks survive', async () => {
+    const { clearSessionCaches } = await import('../../commands/clear/caches.js')
+    const microCompact = await import('./microCompact.js')
+    using reset = spyOn(microCompact, 'resetMicrocompactState')
+    bootstrap.setThinkingClearLatched(true)
+    bootstrap.setSystemPromptSectionCacheEntry('foreground', 'original prompt')
+    try {
+      clearSessionCaches(new Set(['background']))
+      expect(bootstrap.getThinkingClearLatched()).toBeNull()
+      expect(bootstrap.getSystemPromptSectionCache().has('foreground')).toBe(false)
+      expect(reset).toHaveBeenCalledTimes(1)
+    } finally {
+      bootstrap.getSystemPromptSectionCache().delete('foreground')
+      bootstrap.clearBetaHeaderLatches()
+    }
+  })
+
   test('gives up without asking the provider when the turn was already stopped', async () => {
     replies = []
     const toolUseContext = context()
@@ -167,27 +243,57 @@ describe('compacting a history the provider rejected as too long', () => {
 
 describe('which rejections the query loop recovers from', () => {
   test('only agent loops, and only while automatic compaction is on', () => {
-    for (const source of ['sdk', 'repl_main_thread', 'repl_main_thread:outputStyle', 'agent:custom']) {
-      expect(recovery.canRecoverFromPromptTooLong(source as never)).toBe(true)
+    expectTypeOf<Parameters<typeof recovery.canRecoverFromPromptTooLong>[0]>().toEqualTypeOf<QuerySource>()
+    expectTypeOf<'repl_main_thread:outputStyle'>().not.toExtend<QuerySource>()
+    for (const source of [
+      'sdk', 'repl_main_thread', 'repl_main_thread:outputStyle:custom', 'repl_main_thread:outputStyle:Learning',
+      'agent:custom', 'agent:default', 'agent:builtin', 'agent:builtin:Explore',
+    ] as const) {
+      expect(recovery.canRecoverFromPromptTooLong(source)).toBe(true)
     }
-    for (const source of ['prompt_suggestion', 'compact', 'session_memory', 'side_question']) {
-      expect(recovery.canRecoverFromPromptTooLong(source as never)).toBe(false)
+    for (const source of [
+      'prompt_suggestion', 'compact', 'session_memory', 'side_question', 'extract_memories',
+      'agent_summary', 'agent_creation', 'hook_agent', 'verification_agent', 'workflow_agent',
+    ] as const) {
+      expect(recovery.canRecoverFromPromptTooLong(source)).toBe(false)
     }
     process.env.DISABLE_AUTO_COMPACT = '1'
     try {
-      expect(recovery.canRecoverFromPromptTooLong('sdk' as never)).toBe(false)
+      expect(recovery.canRecoverFromPromptTooLong('sdk')).toBe(false)
     } finally {
       delete process.env.DISABLE_AUTO_COMPACT
     }
+  })
+
+  test('a document in a tool result counts as media even when its file reference has no inline bytes', async () => {
+    const { APIError } = await import('@anthropic-ai/sdk')
+    const { getAssistantMessageFromError } = await import('../api/errors.js')
+    const media = messagesModule.createUserMessage({
+      content: [{
+        type: 'tool_result',
+        tool_use_id: 'read-document',
+        content: [{ type: 'document', source: { type: 'file', file_id: 'file_fixture' } }],
+      }],
+    })
+    const error = new APIError(413, undefined, 'Request body too large', undefined)
+    const withMedia = getAssistantMessageFromError(error, 'mock-model', { messagesForAPI: [media] })
+    const textOnly = getAssistantMessageFromError(error, 'mock-model', { messagesForAPI: history() })
+    const unmeasured = getAssistantMessageFromError(error, 'mock-model')
+
+    expect(recovery.isRecoverableContextRejection(withMedia, history())).toBe(false)
+    expect(recovery.isRecoverableContextRejection(textOnly, [media])).toBe(true)
+    expect(recovery.isRecoverableContextRejection(unmeasured, [media])).toBe(false)
+    expect(recovery.isRecoverableContextRejection(unmeasured, history())).toBe(true)
   })
 
   test('reads the limit an OpenAI-style or Anthropic-style rejection states', () => {
     const rejection = (details: string) => messagesModule.createAssistantAPIErrorMessage({
       content: 'Prompt is too long', error: 'invalid_request', errorDetails: details,
     })
-    expect(recovery.getProviderContextLimit(rejection("This model's maximum context length is 131072 tokens. However, you requested 140000 tokens."))).toBe(131_072)
-    expect(recovery.getProviderContextLimit(rejection('prompt is too long: 210000 tokens > 200000 maximum'))).toBe(200_000)
-    expect(recovery.getProviderContextLimit(rejection('Request too large'))).toBeUndefined()
+    expect(recovery.getProviderContextLimit(rejection("This model's maximum context length is 131072 tokens. However, you requested 140000 tokens."), 140_000)).toBe(131_072)
+    expect(recovery.getProviderContextLimit(rejection('prompt is too long: 210000 tokens > 200000 maximum'), 210_000)).toBe(200_000)
+    expect(recovery.getProviderContextLimit(rejection('Request too large'), 0)).toBeUndefined()
+    expect(recovery.getProviderContextLimit(rejection('Request too large'), 100_000)).toBe(100_000)
     expect(recovery.isPromptTooLongApiError(rejection('x'))).toBe(true)
     expect(recovery.isPromptTooLongApiError(messagesModule.createAssistantMessage({ content: 'fine' }))).toBe(false)
   })

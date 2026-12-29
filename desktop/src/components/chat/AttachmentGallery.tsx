@@ -1,19 +1,22 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { MouseEvent as ReactMouseEvent, RefObject } from 'react'
 import { ChevronDown, Folder, MessageSquare, MousePointerClick, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { attachmentImageSource } from '../../lib/attachmentImages'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
+import { isTouchH5Document } from '../../lib/touchH5'
 import { buildOpenWithItems, describeFileType, type OpenWithItem } from '../../lib/openWithItems'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useDismissable } from '@/hooks/useDismissable'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { Badge } from '@/components/ui/Badge'
 import { FileTypeIcon } from '@/components/ui/FileTypeIcon'
 import { IconButton } from '@/components/ui/IconButton'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { ImageGalleryModal } from './ImageGalleryModal'
+import { ConversationImageGalleryContext, sameGalleryImage, type GalleryImage } from './conversationImageGallery'
 
 export type AttachmentPreview = {
   id?: string
@@ -59,45 +62,114 @@ type Props = {
   attachments: AttachmentPreview[]
   variant?: 'composer' | 'message'
   onRemove?: (id: string) => void
+  onFocusEditor?: () => void
 }
 
-export function AttachmentGallery({ attachments, variant = 'message', onRemove }: Props) {
+type AttachmentImage = GalleryImage & { key: string }
+
+type OpenWithRequest = {
+  attachment: AttachmentPreview
+  index: number
+  path: string
+  triggerEl: HTMLButtonElement
+}
+
+function canUseTrigger(trigger: HTMLElement) {
+  if (document.hidden || !trigger.isConnected) return false
+  if (trigger.matches(':disabled, [aria-disabled="true"], [contenteditable="false"]')) return false
+  if (trigger.closest('[hidden], [inert], [aria-hidden="true"]')) return false
+  if (trigger.checkVisibility) return trigger.checkVisibility({ visibilityProperty: true })
+  for (let node: HTMLElement | null = trigger; node; node = node.parentElement) {
+    const style = getComputedStyle(node)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+  }
+  return true
+}
+
+// The tray can unmount during removal. Only its original, still available
+// editor may reclaim focus after that commit.
+export function useAttachmentEditorFocus(
+  editor: RefObject<{ focus(): void }>,
+  container: RefObject<HTMLElement>,
+  enabled: boolean,
+  owner?: string | number | null,
+) {
+  const scope = useMemo(() => ({ owner, enabled }), [owner, enabled])
+  const current = useRef(scope)
+  useLayoutEffect(() => { current.current = scope }, [scope])
+
+  return useCallback(() => {
+    if (!scope.enabled || current.current !== scope) return
+    if (container.current && canUseTrigger(container.current)) editor.current?.focus()
+  }, [scope, container, editor])
+}
+
+function removalFocusTarget(tray: HTMLElement, index: number) {
+  // Prefer the next preview, then work backwards. A read-only file can
+  // have no focusable control at all.
+  const cards = Array.from(tray.children)
+  const neighbors = [...cards.slice(index + 1), ...cards.slice(0, index).reverse()]
+  for (const card of neighbors) {
+    const action = card.querySelector('button')
+    if (action && canUseTrigger(action)) return action
+  }
+}
+
+export function AttachmentGallery({ attachments, variant = 'message', onRemove, onFocusEditor }: Props) {
   const t = useTranslation()
-  const [activeImageIndex, setActiveImageIndex] = useState<number | null>(null)
-  const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect; triggerEl: HTMLElement } | null>(null)
+  const conversationImages = useContext(ConversationImageGalleryContext)
+  const [selection, setSelection] = useState<{ image: AttachmentImage; snapshot?: AttachmentImage[] } | null>(null)
+  const [openWith, setOpenWith] = useState<{
+    request: OpenWithRequest
+    menu?: { items: OpenWithItem[]; anchor: DOMRect }
+  } | null>(null)
+  const messageTrayRef = useRef<HTMLDivElement>(null)
   // A path-backed preview can fail (file moved, or outside the paths the local
   // server is allowed to serve); those attachments fall back to the file card.
-  const [unloadableImageSources, setUnloadableImageSources] = useState<ReadonlySet<string>>(() => new Set())
+  const [unloadableImages, setUnloadableImages] = useState<ReadonlyMap<string, string>>(() => new Map())
   const desktopHost = getDesktopHost()
 
-  const images = useMemo(
-    () =>
-      attachments.flatMap((attachment) => {
-        if (attachment.type !== 'image') return []
-        const src = attachmentImageSource(attachment)
-        if (!src || unloadableImageSources.has(src)) return []
-        return [{ src, name: attachment.name, ...(attachment.path ? { path: attachment.path } : {}) }]
-      }),
-    [attachments, unloadableImageSources],
-  )
-  // Keep the layout decision tied to the authored attachment set, not to
-  // transient load failures. Otherwise a two-image thumbnail row jumps to a
-  // large single-image layout when one source errors and falls back to a card.
-  const previewableImageCount = useMemo(
-    () => attachments.filter((attachment) => (
-      attachment.type === 'image' && Boolean(attachmentImageSource(attachment))
-    )).length,
-    [attachments],
-  )
-
-  const markImageUnloadable = (src: string) => {
-    setUnloadableImageSources((previous) => {
-      if (previous.has(src)) return previous
-      const next = new Set(previous)
-      next.add(src)
-      return next
+  const { thumbnails, images, previewableImageCount } = useMemo(() => {
+    const images: AttachmentImage[] = []
+    const occurrences = new Map<string, number>()
+    let previewableImageCount = 0
+    const thumbnails = attachments.map((attachment) => {
+      if (attachment.type !== 'image') return
+      const src = attachmentImageSource(attachment)
+      if (!src) return
+      // Load failures must not change the authored layout or renumber duplicate files.
+      previewableImageCount++
+      const identity = JSON.stringify([attachment.id, attachment.path, attachment.id ? null : attachment.name])
+      const occurrence = occurrences.get(identity) ?? 0
+      occurrences.set(identity, occurrence + 1)
+      const key = `${identity}:${occurrence}`
+      if (unloadableImages.get(key) === src) return
+      const image = { key, src, name: attachment.name, path: attachment.path }
+      images.push(image)
+      return image
     })
+    return { thumbnails, images, previewableImageCount }
+  }, [attachments, unloadableImages])
+
+  const markImageUnloadable = (image: AttachmentImage) => {
+    setUnloadableImages((previous) => new Map(previous).set(image.key, image.src))
   }
+
+  const selectImage = (image: AttachmentImage) => {
+    // History merges equal pixels. Keep the clicked original as their representative
+    // and leave subsequent cross-message navigation to the modal's opening snapshot.
+    const snapshot = conversationImages
+      ? images.filter((candidate) => candidate === image || !sameGalleryImage(candidate, image))
+      : undefined
+    setSelection({ image, snapshot })
+  }
+
+  const gallery = selection?.snapshot ?? images
+  const activeImageIndex = selection
+    ? gallery.findIndex((image) => image.key === selection.image.key && image.src === selection.image.src)
+    : -1
+  const imageOpen = activeImageIndex >= 0
+  if (selection && !imageOpen) setSelection(null)
 
   // Past its height cap the composer tray scrolls, so a card added out of view
   // would look as if the add did nothing. Scroll just far enough to show the
@@ -127,16 +199,120 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
     else if (cardBox.top < trayBox.top) tray.scrollTop -= trayBox.top - cardBox.top
   }, [attachments])
 
-  if (attachments.length === 0) return null
+  useEffect(() => {
+    if (!imageOpen) return
+    return () => {
+      // Modal restores the opener unless its thumbnail disappeared.
+      if (document.activeElement !== document.body) return
+      const tray = composerTrayRef.current ?? messageTrayRef.current
+      const next = tray?.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')
+      if (next && canUseTrigger(next)) next.focus()
+    }
+  }, [imageOpen])
 
-  const isComposer = variant === 'composer'
-  const isSelectionBatch = !isComposer && attachments.length > 1 && attachments.every((attachment) =>
-    attachment.type === 'image' && typeof attachment.selectionNumber === 'number')
-
-  const showOpenFailure = (name: string) => {
+  const showOpenFailure = useCallback((name: string) => {
     useUIStore.getState().addToast({
       type: 'error',
       message: t('attachments.openFailed', { name }),
+    })
+  }, [t])
+
+  const request = openWith?.request
+  const closeOpenWith = useCallback(() => setOpenWith(null), [])
+  // Once mounted, OpenWithMenu owns dismissal and keyboard focus.
+  useDismissable({
+    open: !!request && !openWith?.menu,
+    refs: [],
+    triggerRef: { current: request?.triggerEl ?? null },
+    onDismiss: closeOpenWith,
+    event: 'mousedown',
+    stopEscapePropagation: true,
+    closeOnViewportChange: true,
+  })
+
+  useLayoutEffect(() => {
+    if (!request) return
+    const { attachment, path, triggerEl } = request
+    // The same DOM button can be reused for a different file with the same name.
+    if (variant === 'message' && attachments[request.index] === attachment && attachment.path === path && triggerEl.isConnected) return
+    closeOpenWith()
+    if (document.activeElement === document.body || document.activeElement?.getAttribute('role') === 'menuitem') {
+      const next = messageTrayRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
+      if (next && canUseTrigger(next)) next.focus()
+    }
+  }, [request, attachments, variant, closeOpenWith])
+
+  useLayoutEffect(() => {
+    if (!request) return
+    const { attachment, path, triggerEl } = request
+    let current = true
+    const isCurrent = () => current && attachment.path === path && canUseTrigger(triggerEl)
+    // A retained transcript can disappear while the menu portal stays on body.
+    const dismissIfHidden = () => {
+      if (!isCurrent()) closeOpenWith()
+    }
+    const observer = new MutationObserver(dismissIfHidden)
+    for (let node: HTMLElement | null = triggerEl; node; node = node.parentElement) {
+      observer.observe(node, { attributeFilter: ['hidden', 'inert', 'aria-hidden', 'class', 'style', 'disabled'] })
+    }
+    document.addEventListener('visibilitychange', dismissIfHidden)
+
+    void useOpenTargetStore.getState().getTargetsForPath(path).then((targets) => {
+      if (!isCurrent()) return
+      const items = buildOpenWithItems(
+        { kind: 'file', absolutePath: path },
+        targets,
+        {
+          openInAppBrowser: () => {},
+          openSystem: (file) => {
+            if (!isCurrent()) return
+            void desktopHost.shell.openPath(file).catch(() => showOpenFailure(attachment.name))
+          },
+          openWorkspacePreview: () => {},
+          openTarget: (targetId, file) => {
+            if (!isCurrent()) return
+            void useOpenTargetStore.getState().openTarget(targetId, file)
+              .catch(() => showOpenFailure(attachment.name))
+          },
+          t: (key, vars) => t(key as TranslationKey, vars),
+        },
+      )
+      const menu = { items, anchor: triggerEl.getBoundingClientRect() }
+      setOpenWith((previous) => previous?.request === request ? { request, menu } : previous)
+    }).catch(() => {
+      if (!isCurrent()) return
+      closeOpenWith()
+      showOpenFailure(attachment.name)
+    })
+    return () => {
+      current = false
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', dismissIfHidden)
+    }
+  }, [request, desktopHost, closeOpenWith, showOpenFailure, t])
+
+  if (attachments.length === 0) return null
+
+  const isComposer = variant === 'composer'
+  const touch = isComposer && isTouchH5Document()
+  const isSelectionBatch = !isComposer && attachments.length > 1 && attachments.every((attachment) =>
+    attachment.type === 'image' && typeof attachment.selectionNumber === 'number')
+
+  function removeImage(event: ReactMouseEvent<HTMLButtonElement>, id: string, index: number) {
+    const trigger = event.currentTarget
+    const tray = composerTrayRef.current
+    // Only a keyboard activation should bring up an editor on a phone.
+    const restoreFocus = tray && document.activeElement === trigger && canUseTrigger(trigger)
+    const target = restoreFocus ? removalFocusTarget(tray, index) : null
+    const focusEditor = !touch || event.detail === 0 ? onFocusEditor : undefined
+    onRemove?.(id)
+    if (!restoreFocus || (!target && !focusEditor)) return
+    // Removing the last item unmounts the entire tray. Respect any focus
+    // chosen by the parent while committing the update.
+    queueMicrotask(() => {
+      if (trigger.isConnected || document.activeElement !== document.body || document.hidden) return
+      if (!target) focusEditor?.()
+      else if (canUseTrigger(target)) target.focus()
     })
   }
 
@@ -148,62 +324,44 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
   const openAttachmentWith = (
     event: ReactMouseEvent<HTMLButtonElement>,
     attachment: AttachmentPreview,
+    index: number,
   ) => {
     event.stopPropagation()
-    if (!attachment.path) return
-    if (openWith) {
-      setOpenWith(null)
+    const triggerEl = event.currentTarget
+    if (request?.triggerEl === triggerEl) {
+      closeOpenWith()
       return
     }
-
-    const triggerEl = event.currentTarget
-    const anchor = triggerEl.getBoundingClientRect()
-    void (async () => {
-      const targets = await useOpenTargetStore.getState().getTargetsForPath(attachment.path!)
-      const items = buildOpenWithItems(
-        { kind: 'file', absolutePath: attachment.path! },
-        targets,
-        {
-          openInAppBrowser: () => {},
-          openSystem: (path) => {
-            void desktopHost.shell.openPath(path).catch(() => showOpenFailure(attachment.name))
-          },
-          openWorkspacePreview: () => {},
-          openTarget: (targetId, path) => {
-            void useOpenTargetStore.getState().openTarget(targetId, path)
-              .catch(() => showOpenFailure(attachment.name))
-          },
-          t: (key, vars) => t(key as TranslationKey, vars),
-        },
-      )
-      if (items.length > 0) setOpenWith({ items, anchor, triggerEl })
-    })()
+    if (!attachment.path || !canUseTrigger(triggerEl)) return
+    setOpenWith({ request: { attachment, index, path: attachment.path, triggerEl } })
   }
 
   return (
     <>
       {isSelectionBatch ? (
         <div
+          ref={messageTrayRef}
           data-testid="preview-selection-batch"
           aria-label={t('attachments.selectionBatch', { count: attachments.length })}
           className="grid w-full max-w-[520px] grid-cols-2 gap-px overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-border)]"
         >
           {attachments.map((attachment, index) => {
-            const src = attachmentImageSource(attachment)
-            if (!src || unloadableImageSources.has(src)) return null
+            const image = thumbnails[index]
+            if (!image) return null
             const isLastOddItem = attachments.length % 2 === 1 && index === attachments.length - 1
             const note = attachment.note?.trim()
             return (
               <button
-                key={attachment.id || `${attachment.name}-${index}`}
+                key={image.key}
                 type="button"
                 data-selection-number={attachment.selectionNumber}
+                aria-haspopup="dialog"
                 aria-label={t('attachments.selectionItem', {
                   number: attachment.selectionNumber!,
                   name: attachment.name,
                 })}
                 title={note || attachment.name}
-                onClick={() => setActiveImageIndex(images.findIndex((image) => image.src === src))}
+                onClick={() => selectImage(image)}
                 className={[
                   'group/selection min-w-0 bg-[var(--color-surface-container-low)] text-left',
                   'focus-visible:relative focus-visible:z-[1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
@@ -212,9 +370,9 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
               >
                 <span className="relative block h-28 overflow-hidden bg-[var(--color-surface)]">
                   <img
-                    src={src}
+                    src={image.src}
                     alt=""
-                    onError={() => markImageUnloadable(src)}
+                    onError={() => markImageUnloadable(image)}
                     className="h-full w-full object-cover transition-transform duration-150 group-hover/selection:scale-[1.015] motion-reduce:transition-none"
                   />
                   <Badge
@@ -246,41 +404,53 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
       // The composer's cards wrap, so without a cap every few references add a
       // row and the composer grows until the transcript above it is gone
       // (#1838). Two rows and part of a third stay in view; the rest scroll.
-      // `p-1` gives the image remove badges, which sit 4px outside their
-      // thumbnail, room inside the scroll box; `-m-1` keeps the cards in place.
+      // Leave room for focus rings inside the scroll box.
       <div
-        ref={isComposer ? composerTrayRef : undefined}
+        ref={isComposer ? composerTrayRef : messageTrayRef}
         data-testid={isComposer ? 'composer-attachment-tray' : undefined}
         className={isComposer
           ? '-m-1 flex max-h-[min(188px,24dvh)] flex-wrap items-center gap-2 overflow-y-auto overscroll-contain p-1'
           : 'flex max-w-full flex-wrap justify-end gap-2'}
       >
         {attachments.map((attachment, index) => {
-          const imageSrc = attachment.type === 'image' ? attachmentImageSource(attachment) : undefined
-
-          if (imageSrc && !unloadableImageSources.has(imageSrc)) {
-            const src = imageSrc
+          const image = thumbnails[index]
+          const imageId = isComposer && attachment.type === 'image' && onRemove && attachment.id
+          const remove = imageId ? (
+            <IconButton
+              icon={<X size={touch ? 18 : 14} strokeWidth={1.75} aria-hidden="true" />}
+              label={t('attachments.remove', { name: attachment.name })}
+              size={touch ? '2xl' : 'xs'}
+              tone="secondary"
+              hoverTone="danger"
+              shape="circle"
+              onClick={event => removeImage(event, imageId, index)}
+            />
+          ) : null
+          if (image) {
             const selectionNote = attachment.note?.trim()
             const hasSelectionNote = !isComposer && !!selectionNote
             return (
               <div
-                key={attachment.id || `${attachment.name}-${index}`}
-                className={isComposer ? 'group relative' : 'relative flex max-w-full flex-col items-end gap-1.5'}
+                key={image.key}
+                className={remove
+                  ? 'flex max-w-full flex-wrap items-center gap-1 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1'
+                  : 'relative flex max-w-full flex-col items-end gap-1.5'}
               >
                 <button
                   type="button"
                   aria-label={t('attachments.open', { name: attachment.name })}
-                  onClick={() => setActiveImageIndex(images.findIndex((image) => image.src === src))}
+                  aria-haspopup="dialog"
+                  onClick={() => selectImage(image)}
                   className={
                     isComposer
-                      ? 'overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)]'
+                      ? 'overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]'
                       : 'overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] text-left transition-[border-color] hover:border-[var(--color-outline)] motion-reduce:transition-none'
                   }
                 >
                   <img
-                    src={src}
+                    src={image.src}
                     alt={attachment.name}
-                    onError={() => markImageUnloadable(src)}
+                    onError={() => markImageUnloadable(image)}
                     className={
                       isComposer
                         ? 'h-16 w-16 object-cover'
@@ -325,16 +495,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
                     </span>
                   </Tooltip>
                 )}
-                {onRemove && attachment.id && (
-                  <button
-                    type="button"
-                    onClick={() => onRemove(attachment.id!)}
-                    className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--color-error)] text-[var(--color-on-error)] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
-                    aria-label={t('attachments.remove', { name: attachment.name })}
-                  >
-                    <X size={12} strokeWidth={2} aria-hidden="true" />
-                  </button>
-                )}
+                {remove}
               </div>
             )
           }
@@ -460,7 +621,12 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
               </button>
               <button
                 type="button"
-                onClick={(event) => openAttachmentWith(event, attachment)}
+                onClick={(event) => openAttachmentWith(event, attachment, index)}
+                onBlur={(event) => {
+                  if (request?.triggerEl === event.currentTarget && !openWith?.menu) closeOpenWith()
+                }}
+                aria-haspopup="menu"
+                aria-expanded={request?.index === index && !!openWith?.menu}
                 aria-label={t('openWith.title')}
                 title={t('openWith.title')}
                 className="flex w-9 shrink-0 items-center justify-center border-l border-[var(--color-border)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
@@ -480,7 +646,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
               ].join(' ')}
             >
               {fileVisual}
-              {onRemove && attachment.id && (
+              {attachment.type === 'image' ? remove : onRemove && attachment.id && (
                 <IconButton
                   icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}
                   label={t('attachments.remove', { name: attachment.name })}
@@ -497,21 +663,21 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove }
       </div>
       )}
 
-      {activeImageIndex !== null && activeImageIndex >= 0 && (
+      {imageOpen && (
         <ImageGalleryModal
-          open={activeImageIndex !== null}
-          images={images}
+          open
+          images={gallery}
           activeIndex={activeImageIndex}
-          onClose={() => setActiveImageIndex(null)}
-          onSelect={setActiveImageIndex}
+          onClose={() => setSelection(null)}
+          onSelect={(index) => selectImage(gallery[index]!)}
         />
       )}
-      {openWith && (
+      {openWith?.menu && (
         <OpenWithMenu
-          items={openWith.items}
-          anchor={openWith.anchor}
-          triggerEl={openWith.triggerEl}
-          onClose={() => setOpenWith(null)}
+          items={openWith.menu.items}
+          anchor={openWith.menu.anchor}
+          triggerEl={openWith.request.triggerEl}
+          onClose={closeOpenWith}
         />
       )}
     </>

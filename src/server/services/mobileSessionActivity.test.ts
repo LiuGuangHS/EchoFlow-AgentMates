@@ -45,6 +45,24 @@ describe('team plans waiting for review', () => {
 })
 
 describe('persistent mobile completion projection', () => {
+  test('an older success cannot finish a newer idle turn, including across a scheduled fallback', () => {
+    const previous = Date.parse(completedAt)
+    const rows = projectMobileSessionActivity([
+      { id: 'manual', activityState: 'idle', startedAt: previous + 1, completedAt: now },
+      { id: 'scheduled', activityState: 'idle', startedAt: previous + 1 },
+      { id: 'current', activityState: 'idle', startedAt: previous },
+      { id: 'legacy', activityState: 'idle' },
+    ], ['manual', 'current', 'legacy'].map(id => ({ id, state: 'completed' as const, completedAt })),
+    [run('scheduled')], since)
+    for (const id of ['manual', 'scheduled']) {
+      const row = rows.find(item => item.id === id)
+      expect(row?.activityState).toBe('idle')
+      expect(row?.completedAt).toBeUndefined()
+      expect(row?.terminalOutcome).toBeUndefined()
+    }
+    expect(rows.filter(item => item.terminalOutcome === 'completed').map(item => item.id).sort()).toEqual(['current', 'legacy'])
+  })
+
   test('runtime idle/finished clocks and old completed records never invent successful completion', () => {
     const rows = projectMobileSessionActivity([
       { id: 'stopped', activityState: 'idle', completedAt: now },

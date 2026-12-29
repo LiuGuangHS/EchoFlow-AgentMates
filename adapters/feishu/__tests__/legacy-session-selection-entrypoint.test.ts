@@ -6,12 +6,14 @@ import * as Lark from '@larksuiteoapi/node-sdk'
 import { ProxyAgent } from 'proxy-agent'
 import { DWClient, TOPIC_CARD } from 'dingtalk-stream'
 import { enqueue } from '../../common/chat-queue.js'
+import { AdapterHttpClient } from '../../common/http-client.js'
 import { StreamingCard } from '../streaming-card.js'
 import { FeishuMediaService } from '../media.js'
 import { WechatMediaService } from '../../wechat/media.js'
 import { DingTalkMediaService } from '../../dingtalk/media.js'
 import { WhatsAppMediaService } from '../../whatsapp/media.js'
 import { currentInboundPowerLease } from '../../common/inbound-power-activity.js'
+import { SessionStore } from '../../common/session-store.js'
 import { legacyEnvName } from '../../../src/shared/brandCompatibility'
 
 type Platform = 'feishu' | 'dingtalk' | 'wechat' | 'whatsapp'
@@ -43,6 +45,7 @@ const snapshotIds = new Map<string, string[]>()
 const sentPrompts: Array<{ sessionId: string; content: string; leaseAccepted: boolean }> = []
 const activeLeases = new Set<string>()
 const attachmentLeases: Array<{ platform: Platform; protected: boolean }> = []
+let duringDownload: (() => void) | undefined
 const spies: Array<{ mockRestore(): void }> = []
 const originalFetch = globalThis.fetch
 const environmentKeys = [
@@ -225,6 +228,7 @@ beforeAll(async () => {
   }))
   const attachment = { kind: 'image' as const, name: 'fixture.png', path: path.join(temporaryRoot, 'fixture.png'), buffer: Buffer.from('fixture'), size: 7, mimeType: 'image/png' }
   const protectedAttachment = async (platform: Platform) => {
+    duringDownload?.()
     const lease = currentInboundPowerLease(platform === 'whatsapp' ? 'whatsapp-chat@s.whatsapp.net' : chatFor(platform))
     attachmentLeases.push({ platform, protected: !!lease && activeLeases.has(lease.id) })
     return attachment
@@ -237,6 +241,7 @@ beforeAll(async () => {
   spies.push(spyOn(StreamingCard.prototype, 'abort').mockImplementation(async () => {}))
   spies.push(spyOn(StreamingCard.prototype, 'finalize').mockImplementation(async () => {}))
   whatsapp.useWhatsAppSocket({
+    user: { id: '123:1@s.whatsapp.net' },
     sendMessage: async (_chatId: string, message: { text: string }) => {
       notices.push(message.text)
       if (message.text?.includes('正在自动重建')) await pauseRebuild?.('notice')
@@ -314,8 +319,155 @@ async function send(platform: Platform, text: string, options: { unauthorized?: 
   await enqueue(platform === 'dingtalk' && options.unauthorized ? 'dingtalk:dm:outsider' : chatId, async () => {})
 }
 
+it('keeps a chat ID independent on each connected platform', () => {
+  const accounts = {
+    feishu: 'feishu:fixture-app', dingtalk: 'fixture-client', wechat: 'fixture-account', whatsapp: '123@s.whatsapp.net',
+  }
+  const file = path.join(temporaryRoot, '.claude', 'adapter-sessions.json')
+  for (const platform of platforms) adapterFor(platform).sessionStore.set('same-chat', platform, temporaryRoot)
+  for (const platform of platforms) {
+    const store = new SessionStore(file, { platform, accountId: accounts[platform] })
+    expect(store.get('same-chat')?.sessionId).toBe(platform)
+  }
+})
+
 for (const platform of platforms) {
   describe(`${platform} actual module session selection`, () => {
+    it.each(['open', 'download'])('holds a prompt when the binding changes during %s', async stage => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      adapter.bridge.resetSession(chatId)
+      adapter.sessionStore.delete(chatId)
+      const rebind = () => adapter.sessionStore.set(chatId, 'selected', temporaryRoot)
+      const wait = adapter.bridge.waitForOpen.bind(adapter.bridge)
+      const open = spyOn(adapter.bridge, 'waitForOpen').mockImplementationOnce(async id => {
+        const opened = await wait(id)
+        if (stage === 'open') rebind()
+        return opened
+      })
+      const forward = spyOn(adapter.bridge, 'sendUserMessage')
+      try {
+        if (stage === 'open') await send(platform, 'hold')
+        else {
+          adapter.sessionStore.set(chatId, 'initial', temporaryRoot)
+          duringDownload = rebind
+          if (platform === 'dingtalk') {
+            await dingtalk.handleRobotMessage({
+              conversationType: '1', senderStaffId: 'fixture-user', msgtype: 'picture',
+              content: { pictureUrl: 'https://fixture.invalid/image.png' }, sessionWebhook: httpOrigin + '/dingtalk',
+            })
+          } else if (platform === 'whatsapp') {
+            await whatsapp.routeUserMessage(chatId, 'fixture-user', 'Fixture', 'hold', [], async () => {
+              rebind()
+              return [{ type: 'image', data: 'YQ==', mimeType: 'image/png' }]
+            })
+          } else await send(platform, 'hold', { attachment: true })
+        }
+        expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('selected')
+        expect(forward).not.toHaveBeenCalled()
+        expect(notices.at(-1)).toContain('绑定已变更')
+      } finally {
+        duringDownload = undefined
+        forward.mockRestore()
+        open.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.clearTransientChatState(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
+    it.each(['hold', '/stop', '/clear'])('keeps the original send target across an open-session handoff: %s', async input => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+      const id = adapter.sessionStore.get(chatId)!.sessionId
+      const reuse = spyOn(adapter.bridge, 'markActive').mockImplementationOnce(() => {
+        queueMicrotask(() => adapter.sessionStore.set(chatId, id, path.join(temporaryRoot, 'other')))
+      })
+      const forward = spyOn(adapter.bridge, 'sendUserMessage')
+      const stop = spyOn(adapter.bridge, 'sendStopGeneration')
+      try {
+        await send(platform, input)
+        expect(forward).not.toHaveBeenCalled()
+        expect(stop).not.toHaveBeenCalled()
+        expect(notices.at(-1)).toContain('绑定已变更')
+      } finally {
+        stop.mockRestore()
+        reuse.mockRestore()
+        forward.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.clearTransientChatState(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
+    it('protects a selection published between deletion and creation', async () => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      adapter.sessionStore.set(chatId, 'before', temporaryRoot)
+      const before = newSessionCount
+      const remove = adapter.sessionStore.delete.bind(adapter.sessionStore)
+      const deleting = spyOn(adapter.sessionStore, 'delete').mockImplementationOnce((chat, expected) => {
+        remove(chat, expected)
+        adapter.sessionStore.set(chat, 'selected', temporaryRoot)
+      })
+      try {
+        await send(platform, '/new')
+        expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('selected')
+        expect(newSessionCount).toBe(before)
+        expect(notices.at(-1)).toContain('绑定已变更')
+      } finally {
+        deleting.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
+    it('preserves a concurrent selection during /new project lookup', async () => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      adapter.sessionStore.set(chatId, 'old', temporaryRoot)
+      const before = newSessionCount
+      const match = AdapterHttpClient.prototype.matchProjectWithScope
+      const lookup = spyOn(AdapterHttpClient.prototype, 'matchProjectWithScope')
+        .mockImplementationOnce(async function (this: AdapterHttpClient, query) {
+          adapter.sessionStore.set(chatId, 'selected', temporaryRoot)
+          return match.call(this, query)
+        })
+      try {
+        await send(platform, '/new Fixture')
+        expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('selected')
+        expect(newSessionCount).toBe(before)
+        expect(notices.at(-1)).toContain('绑定已变更')
+      } finally {
+        lookup.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
+    it('keeps the original connection and reports an unreadable map on /new', async () => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      const file = path.join(temporaryRoot, '.claude', 'adapter-sessions.json')
+      adapter.sessionStore.set(chatId, 'retained', temporaryRoot)
+      const original = fs.readFileSync(file)
+      const reset = spyOn(adapter.bridge, 'resetSession')
+      const before = newSessionCount
+      try {
+        fs.writeFileSync(file, '{"incomplete":')
+        await send(platform, '/new')
+        expect(fs.readFileSync(file, 'utf8')).toBe('{"incomplete":')
+        expect(newSessionCount).toBe(before)
+        expect(reset).not.toHaveBeenCalled()
+        expect(notices.at(-1)).toContain('无法读取会话绑定')
+      } finally {
+        fs.writeFileSync(file, original)
+        reset.mockRestore()
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
     it('transfers an acquired inbound lease with the accepted WebSocket message', async () => {
       const adapter = adapterFor(platform)
       const chatId = chatFor(platform)
@@ -775,6 +927,103 @@ it.each(['', 'outsider'])('rejects Feishu permission cards without an authorized
 })
 
 for (const platform of ['feishu', 'whatsapp'] as const) {
+  it(`${platform} ignores an old socket error after another writer changes the project for the same ID`, async () => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const original = adapter.bridge.getSessionId(chatId)!
+    const before = newSessionCount
+    const owner = adapter.bridge.getSessionSignal(chatId)
+    adapter.sessionStore.set(chatId, original, path.join(temporaryRoot, 'other'))
+    const selected = adapter.sessionStore.get(chatId)
+    try {
+      await adapter.handleServerMessage(chatId, { type: 'error', message: 'Invalid signature in thinking block' })
+      expect(adapter.sessionStore.get(chatId)).toEqual(selected)
+      expect(adapter.bridge.getSessionSignal(chatId)).toBe(owner)
+      expect(newSessionCount).toBe(before)
+    } finally {
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
+    }
+  })
+
+  const selections = platform === 'feishu' ? ['/new', 'project card'] : ['/new']
+  it.each(selections)(`${platform} gives %s priority while the requested project is being looked up`, async selection => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const creating = Promise.withResolvers<void>()
+    const automatic = Promise.withResolvers<string>()
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      .mockImplementationOnce(() => { creating.resolve(); return automatic.promise })
+      .mockResolvedValueOnce('manual')
+    const match = AdapterHttpClient.prototype.matchProjectWithScope
+    const error = adapter.handleServerMessage(chatId, { type: 'error', message: 'Invalid signature in thinking block' })
+    const lookup = spyOn(AdapterHttpClient.prototype, 'matchProjectWithScope')
+      .mockImplementationOnce(async function (this: AdapterHttpClient, query) {
+        automatic.resolve('auto')
+        await error
+        return match.call(this, query)
+      })
+    try {
+      await creating.promise
+      if (selection === '/new') await send(platform, '/new Fixture')
+      else await feishu.handleCardAction({
+        operator: { open_id: 'fixture-user' }, context: { open_chat_id: chatId },
+        action: { value: { action: 'pick_project', realPath: temporaryRoot } },
+      })
+      expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('manual')
+      expect(adapter.bridge.getSessionId(chatId)).toBe('manual')
+    } finally {
+      automatic.resolve('auto')
+      await error
+      lookup.mockRestore()
+      create.mockRestore()
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
+    }
+  })
+
+  it.each(selections)(`${platform} gives %s priority when the stale rebuild finishes creating first`, async selection => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const auto = Promise.withResolvers<string>()
+    const manual = Promise.withResolvers<string>()
+    const first = Promise.withResolvers<void>()
+    const both = Promise.withResolvers<void>()
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      .mockImplementationOnce(() => { first.resolve(); return auto.promise })
+      .mockImplementationOnce(() => { both.resolve(); return manual.promise })
+    const error = adapter.handleServerMessage(chatId, { type: 'error', message: 'Invalid signature in thinking block' })
+    let starting: Promise<unknown> | undefined
+    try {
+      await first.promise
+      starting = selection === '/new' ? send(platform, '/new Fixture') : feishu.handleCardAction({
+        operator: { open_id: 'fixture-user' }, context: { open_chat_id: chatId },
+        action: { value: { action: 'pick_project', realPath: temporaryRoot } },
+      })
+      await both.promise
+      auto.resolve('auto')
+      await error
+      expect(adapter.sessionStore.get(chatId)).toBeNull()
+      manual.resolve('manual')
+      await starting
+      expect(adapter.sessionStore.get(chatId)?.sessionId).toBe('manual')
+      expect(adapter.bridge.getSessionId(chatId)).toBe('manual')
+    } finally {
+      auto.resolve('auto')
+      manual.resolve('manual')
+      await Promise.all([error, starting])
+      create.mockRestore()
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
+    }
+  })
+
   describe(`${platform} outbound image boundary`, () => {
     for (const source of ['outside', 'symlink', 'inside', 'base64', 'missing-session', 'remote'] as const) {
       it(`checks ${source} images through the streaming entrypoint`, async () => {
@@ -858,6 +1107,26 @@ it('holds a lease before each legacy media download starts and refuses unpaired 
 })
 
 
+it('rejects WeChat output when the same socket ID is now bound to another project', async () => {
+  const chatId = chatFor('wechat')
+  expect(await wechat.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+  const id = wechat.bridge.getSessionId(chatId)!
+  const other = fs.mkdtempSync(path.join(temporaryRoot, 'other-'))
+  wechat.sessionStore.set(chatId, id, other)
+  const before = notices.length
+  try {
+    await wechat.handleServerMessage(chatId, { type: 'content_delta', text: 'late output' })
+    await wechat.handleServerMessage(chatId, { type: 'message_complete' })
+    await wechat.handleServerMessage(chatId, { type: 'permission_request', requestId: 'late', toolName: 'Read', input: {} })
+    expect(notices).toHaveLength(before)
+    expect(wechat.getRuntimeState(chatId).pendingPermissionCount).toBe(0)
+  } finally {
+    wechat.bridge.resetSession(chatId)
+    wechat.clearTransientChatState(chatId)
+    wechat.sessionStore.delete(chatId)
+  }
+})
+
 it('rejects a Feishu project card outside the current scope without resetting its chat', async () => {
   const chatId = chatFor('feishu')
   const previous = feishu.sessionStore.get(chatId)
@@ -874,9 +1143,35 @@ it('rejects a Feishu project card outside the current scope without resetting it
   } finally { reset.mockRestore() }
 })
 
+it('protects a selection made during a Feishu project card lookup', async () => {
+  const chatId = chatFor('feishu')
+  feishu.sessionStore.set(chatId, 'before', temporaryRoot)
+  const before = newSessionCount
+  const list = AdapterHttpClient.prototype.listRecentProjects
+  const lookup = spyOn(AdapterHttpClient.prototype, 'listRecentProjects').mockImplementationOnce(function (this: AdapterHttpClient) {
+    feishu.sessionStore.set(chatId, 'selected', temporaryRoot)
+    return list.call(this)
+  })
+  try {
+    const result = await feishu.handleCardAction({
+      operator: { open_id: 'fixture-user' }, context: { open_chat_id: chatId },
+      action: { value: { action: 'pick_project', realPath: temporaryRoot } },
+    })
+    expect(feishu.sessionStore.get(chatId)?.sessionId).toBe('selected')
+    expect(newSessionCount).toBe(before)
+    expect(result.toast.content).toContain('绑定已变更')
+  } finally {
+    lookup.mockRestore()
+    feishu.bridge.resetSession(chatId)
+    feishu.sessionStore.delete(chatId)
+  }
+})
+
 it('serializes Feishu project cards after an in-flight history selection', async () => {
   const chatId = chatFor('feishu')
   feishu.clearTransientChatState(chatId)
+  // Start in a project even if the preceding test left the chat unbound.
+  feishu.sessionStore.set(chatId, 'before-card', temporaryRoot)
   await send('feishu', '/sessions')
   let release!: () => void
   const started = new Promise<void>((resolve) => { preflightStarted = resolve })

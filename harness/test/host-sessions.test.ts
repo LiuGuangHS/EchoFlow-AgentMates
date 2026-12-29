@@ -43,7 +43,6 @@ async function connect(options: { mock?: boolean } = {}) {
     XDG_CONFIG_HOME: join(root, 'home', '.config'),
     XDG_DATA_HOME: join(root, 'home', '.local', 'share'),
     XDG_CACHE_HOME: join(root, 'home', '.cache'),
-    PATH: process.env.PATH ?? '',
   }
   for (const dir of Object.values(env)) mkdirSync(dir, { recursive: true })
   if (options.mock) {
@@ -84,7 +83,7 @@ describe('the Host sessions facade', () => {
     const sessionId = await client.sessions.create({ cwd: workspace })
     expect(typeof sessionId).toBe('string')
 
-    const reference = client.sessions.retain(sessionId, { source: 'echoflow-test' })
+    const reference = client.sessions.retain(sessionId)
     const binding = await reference.ready
     expect(reference.sessionId).toBe(sessionId)
     expect(Array.isArray(binding.eventSource.getSnapshot().entries)).toBe(true)
@@ -97,7 +96,7 @@ describe('the Host sessions facade', () => {
   test('streams durable records into the event source after a prompt', async () => {
     const { client, workspace } = await connect({ mock: true })
     const sessionId = await client.sessions.create({ cwd: workspace })
-    const reference = client.sessions.retain(sessionId, { source: 'echoflow-test' })
+    const reference = client.sessions.retain(sessionId)
     const binding = await reference.ready
     let notified = 0
     const unsubscribe = binding.eventSource.subscribe(() => { notified += 1 })

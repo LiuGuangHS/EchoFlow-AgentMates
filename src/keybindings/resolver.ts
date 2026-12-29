@@ -1,23 +1,30 @@
 import type { Key } from '../ink.js'
 import { getKeyName, matchesBinding } from './match.js'
-import { chordToString } from './parser.js'
+import { chordToComparisonKey, chordToString } from './parser.js'
 import type {
+  Chord,
+  KeybindingAction,
   KeybindingContextName,
   ParsedBinding,
   ParsedKeystroke,
 } from './types.js'
 
 export type ResolveResult =
-  | { type: 'match'; action: string }
+  | { type: 'match'; action: KeybindingAction }
   | { type: 'none' }
+  | { type: 'invalid' }
   | { type: 'unbound' }
 
 export type ChordResolveResult =
-  | { type: 'match'; action: string }
-  | { type: 'none' }
-  | { type: 'unbound' }
-  | { type: 'chord_started'; pending: ParsedKeystroke[] }
+  | ResolveResult
+  | { type: 'chord_started'; pending: Chord }
   | { type: 'chord_cancelled' }
+
+function resolveBinding({ action }: ParsedBinding): ResolveResult {
+  if (action === undefined) return { type: 'invalid' }
+  if (action === null) return { type: 'unbound' }
+  return { type: 'match', action }
+}
 
 /**
  * Resolve a key input to an action.
@@ -49,15 +56,7 @@ export function resolveKey(
     }
   }
 
-  if (!match) {
-    return { type: 'none' }
-  }
-
-  if (match.action === null) {
-    return { type: 'unbound' }
-  }
-
-  return { type: 'match', action: match.action }
+  return match ? resolveBinding(match) : { type: 'none' }
 }
 
 /**
@@ -69,11 +68,17 @@ export function getBindingDisplayText(
   context: KeybindingContextName,
   bindings: ParsedBinding[],
 ): string | undefined {
-  // Find the last binding for this action in this context
-  const binding = bindings.findLast(
-    b => b.action === action && b.context === context,
-  )
-  return binding ? chordToString(binding.chord) : undefined
+  // A later unbind or reassignment shadows only that chord in this context.
+  const seen = new Set<string>()
+  for (let i = bindings.length - 1; i >= 0; i--) {
+    const binding = bindings[i]
+    if (!binding || binding.context !== context) continue
+    const key = chordToComparisonKey(binding.chord)
+    if (seen.has(key)) continue
+    if (binding.action === action) return chordToString(binding.chord)
+    seen.add(key)
+  }
+  return undefined
 }
 
 /**
@@ -121,7 +126,7 @@ export function keystrokesEqual(
  * Check if a chord prefix matches the beginning of a binding's chord.
  */
 function chordPrefixMatches(
-  prefix: ParsedKeystroke[],
+  prefix: Chord,
   binding: ParsedBinding,
 ): boolean {
   if (prefix.length >= binding.chord.length) return false
@@ -138,7 +143,7 @@ function chordPrefixMatches(
  * Check if a full chord matches a binding's chord.
  */
 function chordExactlyMatches(
-  chord: ParsedKeystroke[],
+  chord: Chord,
   binding: ParsedBinding,
 ): boolean {
   if (chord.length !== binding.chord.length) return false
@@ -168,7 +173,7 @@ export function resolveKeyWithChordState(
   key: Key,
   activeContexts: KeybindingContextName[],
   bindings: ParsedBinding[],
-  pending: ParsedKeystroke[] | null,
+  pending: Chord | null,
 ): ChordResolveResult {
   // Cancel chord on escape
   if (key.escape && pending !== null) {
@@ -197,17 +202,18 @@ export function resolveKeyWithChordState(
   // string so a later null-override shadows the default it unbinds —
   // otherwise null-unbinding `ctrl+x ctrl+k` still makes `ctrl+x` enter
   // chord-wait and the single-key binding on the prefix never fires.
-  const chordWinners = new Map<string, string | null>()
+  const chordWinners = new Map<string, ParsedBinding['action']>()
   for (const binding of contextBindings) {
     if (
       binding.chord.length > testChord.length &&
       chordPrefixMatches(testChord, binding)
     ) {
-      chordWinners.set(chordToString(binding.chord), binding.action)
+      chordWinners.set(chordToComparisonKey(binding.chord), binding.action)
     }
   }
   let hasLongerChords = false
   for (const action of chordWinners.values()) {
+    // Only an explicit unbind releases the prefix to a shorter binding.
     if (action !== null) {
       hasLongerChords = true
       break
@@ -228,12 +234,7 @@ export function resolveKeyWithChordState(
     }
   }
 
-  if (exactMatch) {
-    if (exactMatch.action === null) {
-      return { type: 'unbound' }
-    }
-    return { type: 'match', action: exactMatch.action }
-  }
+  if (exactMatch) return resolveBinding(exactMatch)
 
   // No match and no potential longer chords
   if (pending !== null) {

@@ -31,12 +31,14 @@ import {
   ensureWorkspaceBrowserGuest,
   isWorkspaceBrowserGuestRegistered,
   placeWorkspaceBrowserGuest,
+  registeredBrowserGuestId,
 } from '../../lib/workspace/browserGuests'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
-import { useWorkspaceStore } from '../../stores/workspaceStore'
-import { usePreviewSelectionStore } from '../../stores/previewSelectionStore'
+import { isWorkspaceVisible, useWorkspaceStore } from '../../stores/workspaceStore'
+import { type PreviewSelectionDraft, usePreviewSelectionStore } from '../../stores/previewSelectionStore'
 import { normalizeBrowserAddress } from '../../lib/workspace/browserAddress'
 import { discardBrowserSelections } from '../../lib/workspace/browserSelections'
 import { buildPreviewPickerMessage } from '../../lib/previewSelectionPicker'
@@ -48,6 +50,14 @@ const MAX_ZOOM = MAX_APP_ZOOM
 const ZOOM_STEP = 0.1
 
 type BrowserPanel = 'downloads' | 'history' | null
+
+type PendingNavigation = {
+  browserTabId: string
+  draft: PreviewSelectionDraft
+  isCurrent: () => boolean
+  run: () => void
+  busy: boolean
+}
 
 export type WorkspaceBrowserTabProps = {
   sessionId: string
@@ -87,7 +97,9 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   const menuRequestRef = useRef<object | null>(null)
   const menuAllowedRef = useRef(false)
   const [panel, setPanel] = useState<BrowserPanel>(null)
-  const [pendingNavigation, setPendingNavigation] = useState<{ run: () => void } | null>(null)
+  const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null)
+  const pendingRef = useRef<PendingNavigation | null>(null)
+  const hasPendingNavigation = pendingNavigation !== null
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const menuTriggerRef = useRef<HTMLButtonElement>(null)
@@ -111,7 +123,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   if (initialAddressFocusRef.current.browserTabId !== browserTabId) {
     initialAddressFocusRef.current = { browserTabId, pending: !tab.url && !ready, activated: false }
   }
-  const selectionCount = usePreviewSelectionStore((state) => state.bySession[browserTabId]?.items.length ?? 0)
+  const navigationId = page?.navigationId ?? 0
   const zoom = page?.zoomFactor ?? 1
   const historyByTabId = useWorkspaceBrowserStore((state) => state.historyByTabId)
   const history = historyByTabId[browserTabId]
@@ -185,11 +197,14 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   // Create once per page identity. `storageId` travels with it so a restored
   // tab reopens the same page rather than a blank one. A page that already
   // exists is only re-registered, never re-navigated.
-  useEffect(() => {
+  // A returning guest is already ready. Establish its lifetime before the
+  // visibility layout effect, since registration won't change ready again.
+  useLayoutEffect(() => {
     if (!available || !stillOwned()) return
     menuRequestRef.current = null
     setMenuOpen(false)
     setMenuError(null)
+    setPanel(null)
     const lifetime = { id: browserTabId, ready: false, cancelled: false }
     lifetimeRef.current = lifetime
     const request = ++navigationRequestRef.current
@@ -253,7 +268,11 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   // capsule), and a native menu of a page that goes away has to close with it.
   useLayoutEffect(() => {
     if (!canCommand()) return
-    void workspaceBrowserHost.setVisible(browserTabId, pageVisible).catch(reportHostError)
+    let current = true
+    void workspaceBrowserHost.setVisible(browserTabId, pageVisible).catch((error: unknown) => {
+      if (current) reportHostError(error)
+    })
+    return () => { current = false }
   }, [browserTabId, canCommand, pageVisible, ready, reportHostError])
 
   // The capsule is drawn inside the page itself, so it scrolls and zooms with
@@ -276,10 +295,75 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
     }).catch(reportHostError)
   }, [active, appZoom, available, browserTabId, canCommand, ready, reportHostError, t, theme, zoom])
 
+  const updatePending = useCallback((next: PendingNavigation | null) => {
+    pendingRef.current = next
+    setPendingNavigation(next)
+  }, [])
+
+  useLayoutEffect(() => {
+    updatePending(null)
+    return () => { pendingRef.current = null }
+  }, [active, browserTabId, sessionId, tab.id, tab.loadError, currentAddress, navigationId, ready, createAttempt, updatePending])
+
+  useLayoutEffect(() => {
+    if (!hasPendingNavigation) return
+    // Switching away and back can be batched into a single React render.
+    const validate = () => {
+      const pending = pendingRef.current
+      if (!pending) return
+      const draft = usePreviewSelectionStore.getState().bySession[pending.browserTabId]
+      // A successful discard removes its own draft just before navigation resumes.
+      const replaced = draft !== pending.draft && (draft !== undefined || !pending.busy)
+      if (replaced || !pending.isCurrent()) updatePending(null)
+    }
+    validate()
+    const stopSession = useTabStore.subscribe(validate)
+    const stopWorkspace = useWorkspaceStore.subscribe(validate)
+    const stopDraft = usePreviewSelectionStore.subscribe(validate)
+    return () => {
+      stopSession()
+      stopWorkspace()
+      stopDraft()
+    }
+  }, [hasPendingNavigation, updatePending])
+
   const requestNavigation = (run: () => void) => {
-    if (!canCommand()) return
-    if (usePreviewSelectionStore.getState().bySession[browserTabId]?.items.length) setPendingNavigation({ run })
-    else run()
+    if (!active || !canCommand() || pendingRef.current) return
+    const draft = usePreviewSelectionStore.getState().bySession[browserTabId]
+    if (!draft?.items.length) {
+      run()
+      return
+    }
+    const guest = registeredBrowserGuestId(browserTabId)
+    const host = getDesktopHost().browser
+    const request = navigationRequestRef.current
+    const foreground = useTabStore.getState().activeTabId
+    if (guest === undefined || (foreground && foreground !== sessionId)) return
+    const isCurrent = () => {
+      if (!canCommand() || request !== navigationRequestRef.current || foreground !== useTabStore.getState().activeTabId) return false
+      if (host !== getDesktopHost().browser || guest !== registeredBrowserGuestId(browserTabId)) return false
+      const workspace = useWorkspaceStore.getState()
+      const current = workspace.getActiveTab(sessionId, 'side')
+      if (current?.kind !== 'browser' || current.id !== tab.id || current.browserTabId !== browserTabId) return false
+      const live = useWorkspaceBrowserStore.getState().getPage(browserTabId)
+      return isWorkspaceVisible(workspace.getSession(sessionId)) && current.loadError === tab.loadError &&
+        live.navigationId === navigationId && (live.url || current.url || '') === currentAddress
+    }
+    if (isCurrent()) updatePending({ browserTabId, draft, isCurrent, run, busy: false })
+  }
+
+  const confirmNavigation = async () => {
+    if (!pendingNavigation || pendingNavigation.busy || pendingRef.current !== pendingNavigation) return
+    const pending = { ...pendingNavigation, busy: true }
+    updatePending(pending)
+    const cleared = await discardBrowserSelections(
+      pending.browserTabId, pending.draft, () => pendingRef.current === pending && pending.isCurrent(),
+    )
+    if (pendingRef.current !== pending) return
+    updatePending(null)
+    if (cleared && pending.isCurrent() && !usePreviewSelectionStore.getState().bySession[pending.browserTabId]) {
+      pending.run()
+    }
   }
 
   const navigate = (input: string, onAccepted?: () => void) => {
@@ -618,17 +702,12 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
 
       <WorkspaceBrowserSelectionBar sessionId={sessionId} browserTabId={browserTabId} />
       <ConfirmDialog
-        open={pendingNavigation !== null}
-        onClose={() => setPendingNavigation(null)}
-        onConfirm={async () => {
-          const pending = pendingNavigation
-          if (!pending) return
-          await discardBrowserSelections(browserTabId)
-          setPendingNavigation(null)
-          pending.run()
-        }}
+        open={hasPendingNavigation}
+        loading={pendingNavigation?.busy}
+        onClose={() => updatePending(null)}
+        onConfirm={confirmNavigation}
         title={t('browser.selection.navigationTitle')}
-        body={t('browser.selection.navigationBody', { count: selectionCount })}
+        body={t('browser.selection.navigationBody', { count: pendingNavigation?.draft.items.length ?? 0 })}
         confirmLabel={t('browser.selection.navigationContinue')}
         cancelLabel={t('browser.selection.cancel')}
       />

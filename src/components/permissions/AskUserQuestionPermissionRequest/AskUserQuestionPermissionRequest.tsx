@@ -107,7 +107,10 @@ function AskUserQuestionPermissionRequestBody(t0) {
   let maxHeight = 0;
   let maxWidth = 0;
   const maxAllowedHeight = Math.max(MIN_CONTENT_HEIGHT, terminalRows - CONTENT_CHROME_OVERHEAD);
-  if ($[5] !== highlight || $[6] !== maxAllowedHeight || $[7] !== maxHeight || $[8] !== maxWidth || $[9] !== questions || $[10] !== theme) {
+  if (
+    $[5] !== highlight || $[6] !== maxAllowedHeight || $[9] !== questions ||
+    $[10] !== theme || typeof $[8] !== 'number' || typeof $[11] !== 'number'
+  ) {
     for (const q of questions) {
       const hasPreview = q.options.some(_temp);
       if (hasPreview) {
@@ -135,12 +138,12 @@ function AskUserQuestionPermissionRequestBody(t0) {
     }
     $[5] = highlight;
     $[6] = maxAllowedHeight;
-    $[7] = maxHeight;
     $[8] = maxWidth;
     $[9] = questions;
     $[10] = theme;
     $[11] = maxHeight;
   } else {
+    maxWidth = $[8];
     maxHeight = $[11];
   }
   const t3 = Math.min(Math.max(maxHeight, MIN_CONTENT_HEIGHT), maxAllowedHeight);
@@ -176,7 +179,7 @@ function AskUserQuestionPermissionRequestBody(t0) {
     t7 = function onImagePaste(questionText, base64Image, mediaType, filename, dimensions, _sourcePath) {
       nextPasteIdRef.current = nextPasteIdRef.current + 1;
       const pasteId = nextPasteIdRef.current;
-      const newContent = {
+      const newContent: PastedContent = {
         id: pasteId,
         type: "image",
         content: base64Image,

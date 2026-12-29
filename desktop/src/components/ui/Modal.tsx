@@ -1,15 +1,27 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
+import { isImeComposing } from '@/lib/ime'
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(',')
+// Dialogs and sheets are portaled to the body. A parent can receive the same
+// document event first, even when the child ignores dismissal while busy.
+function topDialog() {
+  const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]:not([hidden])')
+  return dialogs[dialogs.length - 1]
+}
+
+function tabStops(dialog: HTMLElement) {
+  const controls = dialog.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, [tabindex]')
+  return Array.from(controls).filter(element =>
+    element.tabIndex >= 0 && !element.matches(':disabled, input[type="hidden"]') &&
+    !element.closest('[hidden], [inert]') && element.checkVisibility?.({ visibilityProperty: true }) !== false,
+  )
+}
+
+function focusDialog(dialog: HTMLElement) {
+  const target = tabStops(dialog)[0] ?? dialog
+  target.focus({ preventScroll: true })
+}
 
 type ModalProps = {
   open: boolean
@@ -37,31 +49,48 @@ export function Modal({
   const dialogRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (!open) return
+    const dialog = dialogRef.current
+    if (!open || !dialog) return
     const previousFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
-    const dialog = dialogRef.current
-    const firstFocusable = dialog?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)
-    ;(firstFocusable ?? dialog)?.focus()
+    focusDialog(dialog)
 
     return () => {
-      if (previousFocus?.isConnected) previousFocus.focus()
+      if (document.activeElement !== document.body && !dialog.contains(document.activeElement)) return
+      const parent = topDialog()
+      // During StrictMode's effect replay this panel is still mounted.
+      if (previousFocus?.isConnected && (!parent || parent === dialog || parent.contains(previousFocus))) {
+        previousFocus.focus({ preventScroll: true })
+      }
+      // A successful action can remove or disable the control that opened it.
+      if (parent && document.activeElement === document.body) focusDialog(parent)
     }
   }, [open])
+
+  // A focused action that becomes disabled can leave focus on the body.
+  useEffect(() => {
+    const dialog = dialogRef.current
+    const active = document.activeElement
+    if (!dialog || (active !== document.body && !active?.matches(':disabled'))) return
+    if (dialog === topDialog()) focusDialog(dialog)
+  })
 
   useEffect(() => {
     if (!open) return
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' && event.key !== 'Escape') return
+      if (event.defaultPrevented || isImeComposing(event)) return
+      const dialog = dialogRef.current
+      if (!dialog || dialog !== topDialog()) return
       if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
         onClose()
         return
       }
-      if (event.key !== 'Tab') return
 
-      const dialog = dialogRef.current
-      if (!dialog) return
-      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+      const focusable = tabStops(dialog)
       if (focusable.length === 0) {
         event.preventDefault()
         dialog.focus()
@@ -70,7 +99,7 @@ export function Modal({
 
       const first = focusable[0]!
       const last = focusable[focusable.length - 1]!
-      const focusOutsideDialog = !dialog.contains(document.activeElement)
+      const focusOutsideDialog = document.activeElement === dialog || !dialog.contains(document.activeElement)
       if (event.shiftKey && (document.activeElement === first || focusOutsideDialog)) {
         event.preventDefault()
         last.focus()

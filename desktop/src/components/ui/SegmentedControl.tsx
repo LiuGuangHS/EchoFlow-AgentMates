@@ -81,14 +81,17 @@ export function SegmentedControl<T extends string>({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return
+    if (as === 'tablist' && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) return
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
     const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
     if (current === -1) return
     let next: number
     switch (event.key) {
+      case 'ArrowDown':
       case 'ArrowRight':
         next = (current + 1) % buttons.length
         break
+      case 'ArrowUp':
       case 'ArrowLeft':
         next = (current + buttons.length - 1) % buttons.length
         break
@@ -119,7 +122,7 @@ export function SegmentedControl<T extends string>({
         isChip ? 'flex flex-wrap items-center gap-1.5' : 'inline-flex items-center',
         appearance === 'underline'
           ? 'gap-1 border-b border-[var(--color-border)]'
-          : !isChip && 'gap-0.5 rounded-[var(--radius-md)] bg-[var(--color-surface-container-high)] p-0.5',
+          : !isChip && 'gap-0.5 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] p-0.5',
         layout === 'fill' && 'flex w-full',
         wrap && 'max-w-full flex-wrap',
         !isChip && !wrap && SIZE_CLASSES[size],

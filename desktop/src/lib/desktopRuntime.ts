@@ -1,18 +1,23 @@
-import { copyLegacyStorageValue, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import {
-  api,
+  getAuthToken,
   getBaseUrl,
   getDefaultBaseUrl,
   hasExplicitDefaultBaseUrl,
-  setAuthToken,
-  setBaseUrl,
+  setApiConnection,
+  verifyH5Candidate,
 } from '../api/client'
+import { connectionSignal } from '../api/connectionLifetime'
+import { wsManager } from '../api/websocket'
+import { setSessionRuntimeOwner, type SessionRuntimeOwner } from '../stores/sessionRuntimeStore'
 import { getDesktopHost } from './desktopHost'
+import { canWriteDesktopPreferences, copyLegacyPreference, readDesktopPreference } from './legacyPreferenceMigration'
 import { getPhoneTransport, isPhoneWorkspaceMode } from './phoneWorkspace'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 
 export const H5_SERVER_URL_STORAGE_KEY = 'agentmates-h5-server-url'
 export const H5_TOKEN_STORAGE_KEY = 'agentmates-h5-token'
+const H5_CONFIRMED_URL_STORAGE_KEY = 'agentmates-h5-confirmed-url'
 
 type H5ConnectionFailureReason =
   | 'missing-token'
@@ -53,6 +58,43 @@ function getDetectedDesktopHost() {
  */
 let resolveServerReady: (() => void) | null = null
 let serverReadyPromise: Promise<void> | null = null
+let connectionAttempt: AbortController | undefined
+let verifiedOwner: SessionRuntimeOwner | undefined
+let submitted: { href: string; connection: AbortSignal } | undefined
+
+function beginConnectionAttempt(controller = new AbortController()) {
+  controller.signal.throwIfAborted()
+  connectionAttempt?.abort()
+  connectionAttempt = controller
+  submitted = undefined
+  return controller.signal
+}
+
+async function activateServer(
+  signal: AbortSignal,
+  owner: SessionRuntimeOwner,
+  serverUrl: string,
+  token: string | null,
+  manual = false,
+) {
+  signal.throwIfAborted()
+  const switched = verifiedOwner !== undefined && verifiedOwner !== owner
+  const changed = getBaseUrl() !== serverUrl || getAuthToken() !== token
+  // Restored tabs prefer newer cached metadata. Discard rows from the old
+  // server before they can supply a model for the same id on a new server.
+  const sessions = switched ? (await import('../stores/sessionStore')).useSessionStore : null
+  signal.throwIfAborted()
+  if (manual) updateH5LaunchUrl(serverUrl)
+  if (sessions) sessions.setState(sessions.getInitialState(), true)
+  if (verifiedOwner && (switched || changed)) wsManager.disconnectAll()
+  if (verifiedOwner !== owner || changed) setSessionRuntimeOwner(owner)
+  if (token && owner.startsWith('h5:')) rememberVerifiedH5Connection(serverUrl, token)
+  verifiedOwner = owner
+  setApiConnection(serverUrl, token, switched)
+  signal.throwIfAborted()
+  if (manual) submitted = { href: window.location.href, connection: connectionSignal() }
+  return serverUrl
+}
 
 /** Resolve once the desktop/browser server URL is initialized and healthy. */
 export function whenDesktopServerReady(): Promise<void> {
@@ -83,45 +125,98 @@ export function isBrowserH5Runtime() {
  *
  * The api client caches the resolved base after startup: `initializeDesktopServerUrl`
  * calls `invoke('get_server_url')` (desktop) or resolves a browser/H5 URL, then
- * `setBaseUrl(...)`. Until that runs, `getBaseUrl()` returns the default
+ * `setApiConnection(...)`. Until that runs, `getBaseUrl()` returns the default
  * (`http://127.0.0.1:3456` or `VITE_DESKTOP_SERVER_URL`).
  */
 export function getServerBaseUrl(): string {
   return getBaseUrl()
 }
 
+function pairingSchemaSupported(storage: Storage) {
+  if (!canWriteDesktopPreferences(storage)) return false
+  const confirmed = storage.getItem(H5_CONFIRMED_URL_STORAGE_KEY)
+  return confirmed === null || confirmed === normalizeServerUrl(confirmed)
+}
+
+function canWritePairing(storage: Storage) {
+  return pairingSchemaSupported(storage) &&
+    readDesktopPreference(storage, H5_SERVER_URL_STORAGE_KEY).writable &&
+    readDesktopPreference(storage, H5_TOKEN_STORAGE_KEY).writable
+}
+
+// Startup migrates the URL and token independently. A single matching half
+// can be an orphan paired with another host, or a legitimate token rotation.
+function hasMixedLegacyPair(storage: Storage, serverUrl: string, token: string) {
+  const sameUrl = serverUrl === normalizeServerUrl(storage.getItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl))
+  const sameToken = token === normalizeToken(storage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token))
+  return sameUrl !== sameToken
+}
+
 export function readStoredH5Connection(): StoredH5Connection {
-  if (isPhoneWorkspaceMode() || typeof window === 'undefined') {
+  if (isPhoneWorkspaceMode() || typeof window === 'undefined' || isPublicAccessRuntime()) {
     return { serverUrl: null, token: null }
   }
 
   try {
-    copyLegacyStorageValue(window.localStorage, LEGACY_STORAGE_KEY_MAP.h5ServerUrl, H5_SERVER_URL_STORAGE_KEY)
-    copyLegacyStorageValue(window.localStorage, LEGACY_STORAGE_KEY_MAP.h5Token, H5_TOKEN_STORAGE_KEY)
-    return {
-      serverUrl: normalizeServerUrl(window.localStorage.getItem(H5_SERVER_URL_STORAGE_KEY)),
-      token: normalizeToken(window.localStorage.getItem(H5_TOKEN_STORAGE_KEY)),
+    const storage = window.localStorage
+    const address = readDesktopPreference(storage, H5_SERVER_URL_STORAGE_KEY)
+    const credential = readDesktopPreference(storage, H5_TOKEN_STORAGE_KEY)
+    // Preview an eligible legacy pair without advancing migration or filling a missing half.
+    const legacy = address.current === null && credential.current === null && pairingSchemaSupported(storage)
+    const serverUrl = normalizeServerUrl(legacy ? address.legacy : address.current)
+    const token = serverUrl ? normalizeToken(legacy ? credential.legacy : credential.current) : null
+    if (serverUrl && token && hasMixedLegacyPair(storage, serverUrl, token) &&
+      storage.getItem(H5_CONFIRMED_URL_STORAGE_KEY) !== serverUrl) {
+      return { serverUrl, token: null }
     }
+    return { serverUrl, token }
   } catch {
     return { serverUrl: null, token: null }
   }
 }
 
-export function clearStoredH5Connection() {
-  if (!isPhoneWorkspaceMode() && typeof window !== 'undefined') {
-    try {
-      window.localStorage.removeItem(H5_SERVER_URL_STORAGE_KEY)
-      window.localStorage.removeItem(H5_TOKEN_STORAGE_KEY)
-    } catch {
-      // Ignore storage failures
-    }
-  }
-
-  setAuthToken(null)
+function forgetH5Preference(storage: Storage, key: string) {
+  // A disconnect can precede startup or follow a failed copy. Record the
+  // explicit clear before removing the only current value.
+  copyLegacyPreference(storage, key, () => null)
+  storage.removeItem(key)
 }
 
-export async function saveAndVerifyH5Connection(serverUrl: string, token: string) {
+function clearStoredH5Preferences(keys: string[]) {
+  if (typeof window === 'undefined' || isPublicAccessRuntime()) return
+  for (const key of [...keys, H5_CONFIRMED_URL_STORAGE_KEY]) {
+    try {
+      const storage = window.localStorage
+      if (!pairingSchemaSupported(storage)) return
+      if (key === H5_CONFIRMED_URL_STORAGE_KEY) storage.removeItem(key)
+      else forgetH5Preference(storage, key)
+    } catch {
+      // An unresolved copy must not prevent clearing the other preference.
+    }
+  }
+}
+
+function disconnectBrowser() {
+  if (verifiedOwner) {
+    wsManager.disconnectAll()
+    setSessionRuntimeOwner('disconnected')
+    verifiedOwner = 'disconnected'
+  }
+  setApiConnection(getBaseUrl(), null, true)
+}
+
+export function clearStoredH5Connection() {
+  if (isPhoneWorkspaceMode()) return
+  connectionAttempt?.abort()
+  submitted = undefined
+  clearStoredH5Preferences([H5_TOKEN_STORAGE_KEY, H5_SERVER_URL_STORAGE_KEY])
+  disconnectBrowser()
+}
+
+export async function saveAndVerifyH5Connection(serverUrl: string, token: string, controller?: AbortController) {
   if (isPhoneWorkspaceMode()) throw new Error('Android workspace connections are managed by the phone')
+  if (isPublicAccessRuntime() || isDesktopRuntime()) throw new Error('Enter a valid server URL.')
+  const signal = beginConnectionAttempt(controller)
   const normalizedServerUrl = normalizeServerUrl(serverUrl)
   const normalizedToken = normalizeToken(token)
 
@@ -133,21 +228,17 @@ export async function saveAndVerifyH5Connection(serverUrl: string, token: string
     throw new Error('Enter your H5 access token.')
   }
 
-  setBaseUrl(normalizedServerUrl)
-  setAuthToken(normalizedToken)
-  if (!readStoredH5Connection().token) rememberStoredH5ServerUrl(normalizedServerUrl)
-
   try {
-    await waitForHealth(normalizedServerUrl)
-    await verifyH5Access()
+    await waitForHealth(normalizedServerUrl, signal)
+    await verifyH5Candidate(normalizedServerUrl, normalizedToken, signal)
   } catch (error) {
+    signal.throwIfAborted()
+    if (!readStoredH5Connection().token) rememberStoredH5ServerUrl(normalizedServerUrl)
     forgetRejectedH5Token(error, normalizedServerUrl, normalizedToken)
     throw normalizeBrowserH5Error(error, normalizedServerUrl)
   }
 
-  rememberVerifiedH5Connection(normalizedServerUrl, normalizedToken)
-
-  return normalizedServerUrl
+  return activateServer(signal, `h5:${normalizedServerUrl}`, normalizedServerUrl, normalizedToken, true)
 }
 
 export function isH5ConnectionRequiredError(error: unknown): error is H5ConnectionRequiredError {
@@ -155,10 +246,12 @@ export function isH5ConnectionRequiredError(error: unknown): error is H5Connecti
 }
 
 export async function initializeDesktopServerUrl() {
+  const resume = submitted
+  const signal = beginConnectionAttempt()
   if (getPhoneTransport()) {
     // The native client has verified the host. The renderer only knows its asset origin.
-    setBaseUrl(window.location.origin)
-    setAuthToken(null)
+    await activateServer(signal, 'phone', window.location.origin, null)
+    signal.throwIfAborted()
     markDesktopServerReady()
     return window.location.origin
   }
@@ -166,7 +259,14 @@ export async function initializeDesktopServerUrl() {
   const host = getDetectedDesktopHost()
 
   if (!host.isDesktop) {
-    return initializeBrowserServerUrl(fallbackUrl)
+    // AppShell re-enters bootstrap immediately after the connection form succeeds.
+    // Consume that verification once, only for the same navigation and connection.
+    const serverUrl = resume && !resume.connection.aborted && resume.href === window.location.href && !isPublicAccessRuntime()
+      ? getBaseUrl()
+      : await initializeBrowserServerUrl(fallbackUrl, signal)
+    signal.throwIfAborted()
+    markDesktopServerReady()
+    return serverUrl
   }
 
   try {
@@ -179,12 +279,13 @@ export async function initializeDesktopServerUrl() {
         return null
       }),
     ])
-    setBaseUrl(serverUrl)
-    setAuthToken(localAccessToken)
-    await waitForHealth(serverUrl)
+    await waitForHealth(serverUrl, signal)
+    await activateServer(signal, 'desktop', serverUrl, localAccessToken)
+    signal.throwIfAborted()
     markDesktopServerReady()
     return serverUrl
   } catch (error) {
+    signal.throwIfAborted()
     const message =
       error instanceof Error ? error.message : `desktop server startup failed: ${String(error)}`
     console.error('[desktop] Failed to initialize desktop server URL', error)
@@ -192,30 +293,28 @@ export async function initializeDesktopServerUrl() {
   }
 }
 
-async function initializeBrowserServerUrl(fallbackUrl: string) {
+async function initializeBrowserServerUrl(fallbackUrl: string, signal: AbortSignal) {
   if (isPublicAccessRuntime()) {
     const origin = window.location.origin
-    setBaseUrl(origin)
-    setAuthToken(null)
-    await waitForHealth(origin)
+    await waitForHealth(origin, signal)
     // RemoteAccessGate has already authenticated the host-only device cookie.
     // Do not read legacy localStorage or query-string connection credentials.
-    markDesktopServerReady()
-    return origin
+    return activateServer(signal, `public:${origin}`, origin, null)
   }
   const query = typeof window !== 'undefined'
     ? new URLSearchParams(window.location.search)
     : null
   const queryUrl = query?.get('serverUrl') ?? null
+  const selectedUrl = queryUrl === null ? getConfiguredBrowserServerUrl(fallbackUrl) : normalizeServerUrl(queryUrl)
+  if (!selectedUrl && (queryUrl !== null || hasExplicitDefaultBaseUrl())) {
+    // Keep an invalid explicit target invalid on reload, without echoing userinfo.
+    updateH5LaunchUrl(queryUrl === null ? undefined : '')
+    throw new H5ConnectionRequiredError('Enter a valid server URL.', '', 'verify-failed')
+  }
   const queryToken = normalizeToken(query?.get('h5Token') ?? query?.get('token'))
   const stored = readStoredH5Connection()
-  const configuredUrl = getConfiguredBrowserServerUrl(fallbackUrl)
   const sameOriginUrl = getSameOriginServerUrl()
-  const requestedUrl =
-    normalizeServerUrl(queryUrl) ??
-    configuredUrl ??
-    stored.serverUrl ??
-    fallbackUrl
+  const requestedUrl = selectedUrl ?? stored.serverUrl ?? fallbackUrl
   const requestedImplicitSameOrigin =
     !queryUrl &&
     !hasExplicitDefaultBaseUrl() &&
@@ -226,43 +325,39 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
   let token = (stored.serverUrl === requestedUrl ? stored.token : null) ?? queryToken
   const browserH5Runtime = requiresH5AuthForServerUrl(requestedUrl)
 
-  setBaseUrl(requestedUrl)
-  setAuthToken(browserH5Runtime ? token : null)
   try {
-    await waitForHealth(requestedUrl, { stopOnFetchError: requestedImplicitSameOrigin })
+    await waitForHealth(requestedUrl, signal, { stopOnFetchError: requestedImplicitSameOrigin })
   } catch (error) {
+    signal.throwIfAborted()
     if (shouldFallbackFromLoopbackDevOrigin({
       error,
       requestedUrl,
       fallbackUrl,
       requestedImplicitSameOrigin,
     })) {
-      setBaseUrl(fallbackUrl)
-      setAuthToken(null)
-      await waitForHealth(fallbackUrl)
-      await ensureBrowserApiAccessibleWithoutH5(fallbackUrl)
-      markDesktopServerReady()
-      return fallbackUrl
+      await waitForHealth(fallbackUrl, signal)
+      return activateLoopback(fallbackUrl, signal)
     }
 
+    rememberColdStartAddress(requestedUrl)
     if (browserH5Runtime) {
-      setAuthToken(null)
       throw normalizeBrowserH5Error(error, requestedUrl)
     }
     throw error
+  } finally {
+    // Strict Mode can supersede the first bootstrap. Only the current attempt
+    // consumes the QR, including when verification later fails.
+    if (queryToken && !signal.aborted) updateH5LaunchUrl()
   }
 
-  if (!browserH5Runtime) {
-    await ensureBrowserApiAccessibleWithoutH5(requestedUrl)
-    markDesktopServerReady()
-    return requestedUrl
-  }
+  signal.throwIfAborted()
+  if (!browserH5Runtime) return activateLoopback(requestedUrl, signal)
 
   if (!token) {
     // Keep the existing recovery UX for a first-time connection, but never
     // replace a paired server while withholding its token from a new one.
     if (!stored.token) rememberStoredH5ServerUrl(requestedUrl)
-    setAuthToken(null)
+    rememberColdStartAddress(requestedUrl)
     throw new H5ConnectionRequiredError(
       'Enter your H5 token to continue.',
       requestedUrl,
@@ -272,40 +367,50 @@ async function initializeBrowserServerUrl(fallbackUrl: string) {
 
   try {
     try {
-      await verifyH5Access()
+      await verifyH5Candidate(requestedUrl, token, signal)
     } catch (error) {
+      signal.throwIfAborted()
       // Prefer the browser's working pairing over a stale camera QR. A fresh
       // QR can replace a revoked token, but network failures never erase it.
       if (!queryToken || queryToken === token || normalizeBrowserH5Error(error, requestedUrl).reason !== 'invalid-token') throw error
       forgetRejectedH5Token(error, requestedUrl, token)
       token = queryToken
-      setAuthToken(token)
-      await verifyH5Access()
+      await verifyH5Candidate(requestedUrl, token, signal)
     }
   } catch (error) {
+    signal.throwIfAborted()
     forgetRejectedH5Token(error, requestedUrl, token)
     throw normalizeBrowserH5Error(error, requestedUrl)
   }
 
-  rememberVerifiedH5Connection(requestedUrl, token)
-  if (typeof window !== 'undefined') {
-    const url = new URL(window.location.href)
-    url.searchParams.delete('h5Token')
-    url.searchParams.delete('token')
-    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash)
-  }
-
-  markDesktopServerReady()
-  return requestedUrl
+  return activateServer(signal, `h5:${requestedUrl}`, requestedUrl, token)
 }
 
-async function waitForHealth(serverUrl: string, options: { stopOnFetchError?: boolean } = {}) {
+function rememberColdStartAddress(serverUrl: string) {
+  if (!verifiedOwner || verifiedOwner === 'disconnected') setApiConnection(serverUrl, null)
+}
+
+function updateH5LaunchUrl(serverUrl?: string) {
+  const url = new URL(window.location.href)
+  url.searchParams.delete('h5Token')
+  url.searchParams.delete('token')
+  if (serverUrl !== undefined && (url.searchParams.has('serverUrl') || serverUrl !== getConfiguredBrowserServerUrl(getDefaultBaseUrl()))) {
+    url.searchParams.set('serverUrl', serverUrl)
+  }
+  if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url.href)
+}
+
+async function waitForHealth(serverUrl: string, signal: AbortSignal, options: { stopOnFetchError?: boolean } = {}) {
   let lastError: unknown
 
   for (let attempt = 0; attempt < 30; attempt++) {
+    signal.throwIfAborted()
     try {
       const response = await fetch(`${serverUrl}/health`, {
         cache: 'no-store',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        signal,
       })
       if (response.ok) {
         const contentType = response.headers.get('content-type') ?? ''
@@ -323,6 +428,7 @@ async function waitForHealth(serverUrl: string, options: { stopOnFetchError?: bo
         lastError = new Error(`healthcheck returned ${response.status}`)
       }
     } catch (error) {
+      signal.throwIfAborted()
       lastError = error
       if (options.stopOnFetchError && isFetchTransportError(error)) break
     }
@@ -337,14 +443,15 @@ async function waitForHealth(serverUrl: string, options: { stopOnFetchError?: bo
   )
 }
 
-async function verifyH5Access() {
-  await api.post<{ ok: true }>('/api/h5-access/verify')
-}
-
-async function ensureBrowserApiAccessibleWithoutH5(serverUrl: string) {
+async function activateLoopback(serverUrl: string, signal: AbortSignal) {
+  signal.throwIfAborted()
   const response = await fetch(`${serverUrl}/api/status`, {
     cache: 'no-store',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    signal,
   })
+  signal.throwIfAborted()
   if (response.status === 401) {
     throw new H5ConnectionRequiredError(
       'Enter your H5 token to continue.',
@@ -352,6 +459,8 @@ async function ensureBrowserApiAccessibleWithoutH5(serverUrl: string) {
       'missing-token',
     )
   }
+  if (!response.ok) throw new Error(`Server status check failed: ${response.status}`)
+  return activateServer(signal, `loopback:${serverUrl}`, serverUrl, null)
 }
 
 function normalizeServerUrl(value: string | null | undefined) {
@@ -359,7 +468,10 @@ function normalizeServerUrl(value: string | null | undefined) {
   if (!trimmed) return null
 
   try {
-    return new URL(trimmed).toString().replace(/\/$/, '')
+    const url = new URL(trimmed)
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') ||
+      url.username || url.password || url.search || url.hash) return null
+    return url.origin + url.pathname.replace(/\/+$/, '')
   } catch {
     return null
   }
@@ -477,12 +589,10 @@ function normalizeBrowserH5Error(error: unknown, serverUrl: string) {
     )
   }
 
-  const message =
-    error instanceof Error ? error.message : 'Unable to verify the H5 access token.'
   const status = typeof error === 'object' && error !== null && 'status' in error
     ? (error as { status?: unknown }).status
     : undefined
-  const unauthorized = status === 401 || message.includes('401') || message.toLowerCase().includes('unauthorized')
+  const unauthorized = status === 401
   return new H5ConnectionRequiredError(
     unauthorized ? 'The saved H5 token is no longer valid.' : 'Unable to verify the H5 access token.',
     serverUrl,
@@ -494,43 +604,37 @@ function rememberStoredH5ServerUrl(serverUrl: string) {
   if (typeof window === 'undefined') return
 
   try {
-    window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, serverUrl)
+    const storage = window.localStorage
+    if (!canWritePairing(storage) || storage.getItem(H5_TOKEN_STORAGE_KEY)) return
+    storage.setItem(H5_SERVER_URL_STORAGE_KEY, serverUrl)
   } catch {
     // Ignore storage failures.
   }
 }
 
-function clearStoredH5Token() {
-  if (typeof window !== 'undefined') {
-    try {
-      window.localStorage.removeItem(H5_TOKEN_STORAGE_KEY)
-    } catch {
-      // Ignore storage failures.
-    }
-  }
-
-  setAuthToken(null)
-}
-
 /** Only an explicit rejection of the saved credential may forget a pairing. */
 function forgetRejectedH5Token(error: unknown, serverUrl: string, token: string) {
+  if (normalizeBrowserH5Error(error, serverUrl).reason !== 'invalid-token') return
   const stored = readStoredH5Connection()
-  if (normalizeBrowserH5Error(error, serverUrl).reason === 'invalid-token' &&
-    stored.serverUrl === serverUrl && stored.token === token) {
-    clearStoredH5Token()
-  } else {
-    setAuthToken(null)
+  if (stored.serverUrl === serverUrl && stored.token === token) {
+    clearStoredH5Preferences([H5_TOKEN_STORAGE_KEY])
   }
+  if (getBaseUrl() === serverUrl && getAuthToken() === token) disconnectBrowser()
 }
 
 function rememberVerifiedH5Connection(serverUrl: string, token: string) {
   if (typeof window === 'undefined') return
   try {
+    const storage = window.localStorage
+    if (!canWritePairing(storage)) return
     // Retain the old storage shape. If a write fails mid-switch, never leave
     // another server's token paired with the newly written URL.
-    if (readStoredH5Connection().serverUrl !== serverUrl) window.localStorage.removeItem(H5_TOKEN_STORAGE_KEY)
-    window.localStorage.setItem(H5_SERVER_URL_STORAGE_KEY, serverUrl)
-    window.localStorage.setItem(H5_TOKEN_STORAGE_KEY, token)
+    if (readStoredH5Connection().serverUrl !== serverUrl) forgetH5Preference(storage, H5_TOKEN_STORAGE_KEY)
+    storage.setItem(H5_SERVER_URL_STORAGE_KEY, serverUrl)
+    storage.setItem(H5_TOKEN_STORAGE_KEY, token)
+    // Only ambiguous migrations need a confirmation. Never duplicate the bearer.
+    if (hasMixedLegacyPair(storage, serverUrl, token)) storage.setItem(H5_CONFIRMED_URL_STORAGE_KEY, serverUrl)
+    else storage.removeItem(H5_CONFIRMED_URL_STORAGE_KEY)
   } catch {
     // Storage restrictions do not prevent the current authenticated connection.
   }

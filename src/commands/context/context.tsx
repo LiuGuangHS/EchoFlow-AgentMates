@@ -1,4 +1,4 @@
-import { feature } from 'bun:bundle';
+import { projectCollapsedView } from '../../services/compact/optional.js';
 import * as React from 'react';
 import type { LocalJSXCommandContext } from '../../commands.js';
 import { ContextVisualization } from '../../components/ContextVisualization.js';
@@ -16,16 +16,7 @@ import { renderToAnsiString } from '../../utils/staticRender.js';
  * was collapsed — user sees "180k, 3 spans collapsed" when the API sees 120k.
  */
 function toApiView(messages: Message[]): Message[] {
-  let view = getMessagesAfterCompactBoundary(messages);
-  if (feature('CONTEXT_COLLAPSE')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const {
-      projectView
-    } = require('../../services/contextCollapse/operations.js') as typeof import('../../services/contextCollapse/operations.js');
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    view = projectView(view);
-  }
-  return view;
+  return projectCollapsedView(getMessagesAfterCompactBoundary(messages));
 }
 export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXCommandContext): Promise<React.ReactNode> {
   const {

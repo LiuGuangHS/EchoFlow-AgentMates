@@ -112,6 +112,16 @@ describe('POST /api/voice/correct', () => {
 })
 
 describe('vocabulary routes', () => {
+  test('refuses a future vocabulary on edit and preserves it on automatic correction', async () => {
+    const file = path.join(tmpDir, 'voice-vocabulary.json')
+    const original = JSON.stringify({ version: 2, terms: { future: true } })
+    await fs.writeFile(file, original)
+    const add = await call('POST', '/api/voice/vocabulary/terms', { entries: [{ term: 'Example' }] })
+    expect(add.status).toBe(409)
+    expect((await call('POST', '/api/voice/correct', { text: '用coded写' })).status).toBe(200)
+    expect(await fs.readFile(file, 'utf8')).toBe(original)
+  })
+
   test('add, read, update, remove and dismiss round-trip', async () => {
     const empty = await call('GET', '/api/voice/vocabulary')
     expect(await empty.json()).toEqual({ terms: [], suggestions: [], history: null, maxTerms: 500 })

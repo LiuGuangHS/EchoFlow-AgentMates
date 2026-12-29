@@ -87,6 +87,85 @@ describe('MarkdownRenderer', () => {
     expect(screen.getByTestId('code-viewer').textContent).toBe(literal)
   })
 
+  it.each(['', 'intro '.repeat(350) + '\n\n'])('keeps code and following prose in their list and quote through streaming (%#)', (prefix) => {
+    const open = prefix + ['1. alpha', '', '   > before', '   >', '   > ~~~ts', '   > let n = 1'].join('\n')
+    const complete = open + '\n   > ~~~\n   > after\n\n2. beta'
+    const view = render(<MarkdownRenderer content={open} streaming />)
+    expect(view.container.querySelector('ol > li > blockquote')).toContainElement(screen.getByTestId('code-viewer'))
+    for (const streaming of [true, false]) {
+      view.rerender(<MarkdownRenderer content={complete} streaming={streaming} />)
+      const items = view.container.querySelectorAll('ol > li')
+      expect(items).toHaveLength(2)
+      expect(items[0]?.querySelector('blockquote')).toHaveTextContent(/before\s*let n = 1\s*after/)
+      expect(items[1]).toHaveTextContent('beta')
+      expect(screen.getByTestId('code-viewer')).toHaveAttribute('data-language', 'ts')
+    }
+  })
+
+  it('mounts only parsed blocks alongside resolved media and file links, ignoring authored slots', () => {
+    const content = [
+      '<div data-codeblock-id="cb-0"></div><div data-codeblock-id="0"></div><span data-math-id="math-0"></span>',
+      '',
+      '1. alpha $x$ ![pic](pic.png)',
+      '',
+      '   ```js',
+      '   one()',
+      '   ```',
+      '',
+      '   ![sound](sample.mp3) [notes](src/notes.md)',
+      '',
+      '2. beta',
+      '',
+      '   ```mermaid',
+      '   graph TB',
+      '   A-->B',
+      '   ```',
+    ].join('\n')
+    const onLinkClick = vi.fn()
+    const props = { content, onLinkClick, resolveImageSrc: () => 'blob:pic', resolveAudioSrc: () => 'blob:sound' }
+    const view = render(<MarkdownRenderer {...props} streaming />)
+    expect(view.container.querySelector('li:nth-child(2)')).toContainElement(screen.getByTestId('mermaid-streaming-placeholder'))
+    view.rerender(<MarkdownRenderer {...props} />)
+    const items = view.container.querySelectorAll('ol > li')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toContainElement(screen.getByTestId('code-viewer'))
+    expect(items[0]?.querySelector('img')).toHaveAttribute('src', 'blob:pic')
+    expect(items[0]?.querySelector('audio')).toHaveAttribute('src', 'blob:sound')
+    expect(items[1]).toContainElement(screen.getByTestId('mermaid-renderer'))
+    expect(view.container.querySelectorAll('.katex')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('link', { name: 'notes' }))
+    expect(onLinkClick).toHaveBeenCalledWith({ path: 'src/notes.md' }, expect.anything())
+  })
+
+  it('recognizes prose math without crossing code, escapes or raw code tags', () => {
+    const content = [
+      'Literal \\$x\\$, `$a$`, ``a ` $b$`` and <code>$c$</code>. Actual **$d$**.',
+      '',
+      '$$',
+      '',
+      '    echo "$x$"',
+      '',
+      '$$',
+      '',
+      '> \\[e = f\\]',
+    ].join('\n')
+    const { container } = render(<MarkdownRenderer content={content} />)
+    expect(Array.from(container.querySelectorAll('code'), node => node.textContent)).toEqual(['$a$', 'a ` $b$', '$c$'])
+    expect(container.textContent).toContain('Literal $x$')
+    expect(screen.getByTestId('code-viewer').textContent).toBe('echo "$x$"')
+    expect(container.querySelectorAll('.katex')).toHaveLength(2)
+    expect(container.querySelector('strong .md-math-inline')).toBeInTheDocument()
+    expect(container.querySelector('blockquote .md-math-display')).toBeInTheDocument()
+  })
+
+  it('respects marked code boundaries between display delimiters and still accepts multi-paragraph math', () => {
+    const content = '$$\n>     echo "$x$"\n$$\n\n$$\nx + y\n\n= z\n$$'
+    const { container } = render(<MarkdownRenderer content={content} />)
+    expect(container.querySelector('blockquote')).toContainElement(screen.getByTestId('code-viewer'))
+    expect(screen.getByTestId('code-viewer').textContent).toBe('echo "$x$"')
+    expect(container.querySelectorAll('.md-math-display .katex')).toHaveLength(1)
+  })
+
   it('applies document prose classes and custom width classes', () => {
     const { container } = render(
       <MarkdownRenderer

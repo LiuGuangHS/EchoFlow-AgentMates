@@ -1,4 +1,4 @@
-import { useId, useMemo } from 'react'
+import { useId, useLayoutEffect, useMemo, useState } from 'react'
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight } from 'lucide-react'
 
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
@@ -24,11 +24,12 @@ import {
   type WorkbenchTaskState,
 } from '@/components/agentTeams/agentTeamsModel'
 import { useProgressiveReveal } from '@/components/agentTeams/useProgressiveReveal'
-import { useTranscriptFind } from '@/components/agentTeams/useTranscriptFind'
+import { useTranscriptFind, useTranscriptScroll, type TranscriptPosition } from '@/components/agentTeams/useTranscriptFind'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation, type TranslationKey } from '@/i18n'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { isTouchH5Document } from '@/lib/touchH5'
 import type {
   TeamMember,
@@ -342,7 +343,22 @@ function protocolNarration(
  * remains visible; this panel explains the teammate's serial task history and
  * all communication at the currently selected replay frame.
  */
-export function AgentTeamsMemberInspector({
+export function AgentTeamsMemberInspector(props: AgentTeamsMemberInspectorProps) {
+  const { member, snapshot: { team } } = props
+  const scope = JSON.stringify([
+    team.leadSessionId, team.name, team.incarnationId ?? team.createdAt,
+    props.now !== undefined,
+  ])
+  // Switching members keeps a bookmark. Entering or leaving replay starts
+  // another reading session, even when the selected frame is still the latest.
+  const reader = useMemo(() => ({ scope, positions: new Map<string, TranscriptPosition>() }), [scope])
+  const readerKey = JSON.stringify([reader.scope, member.agentId, member.sessionId])
+  return <MemberReader key={readerKey} {...props} readerKey={readerKey} positions={reader.positions} />
+}
+
+function MemberReader({
+  readerKey,
+  positions,
   snapshots,
   selectedIndex,
   snapshot,
@@ -353,7 +369,10 @@ export function AgentTeamsMemberInspector({
   onBack,
   onClose,
   onOpenExecution,
-}: AgentTeamsMemberInspectorProps) {
+}: AgentTeamsMemberInspectorProps & {
+  readerKey: string
+  positions: Map<string, TranscriptPosition>
+}) {
   const t = useTranslation()
   const headingId = useId()
   const touchH5 = isTouchH5Document()
@@ -376,8 +395,12 @@ export function AgentTeamsMemberInspector({
     () => deriveMemberMessages(snapshot, member, t),
     [member, snapshot, t],
   )
-  const reveal = useProgressiveReveal(messages.length, member.agentId)
-  useTranscriptFind({
+  const [initial] = useState(() => positions.get(readerKey))
+  const reveal = useProgressiveReveal(messages.length, readerKey, true, initial?.limit)
+  const { limit, scrollRootRef } = reveal
+  const { anchor, rememberScroll } = useTranscriptScroll(messages, reveal, initial)
+  const find = useTranscriptFind({
+    initialPosition: initial?.find,
     rows: messages,
     rowKey: (row) => row.message.id,
     rowText: (row) => [
@@ -387,8 +410,15 @@ export function AgentTeamsMemberInspector({
       row.body.kind === 'text' ? row.body.text : protocolNarration(row, snapshot, t),
     ].join('\n'),
     revealThrough: reveal.revealThrough,
-    anchorRef: reveal.scrollRootRef,
+    anchorRef: scrollRootRef,
   })
+  useLayoutEffect(() => {
+    const list = scrollRootRef.current
+    if (!list) return
+    return () => {
+      positions.set(readerKey, { limit, scrollTop: list.scrollTop, anchor: anchor.current, find: find.current })
+    }
+  }, [anchor, find, limit, positions, readerKey, scrollRootRef])
   const completedTasks = taskHistory.filter(entry => entry.state === 'completed').length
   const waitingDependency = memberWaitingDependency(taskHistory)
   const currentStatusLabel = isLead
@@ -410,20 +440,19 @@ export function AgentTeamsMemberInspector({
     workState === 'stopped' || workState === 'retrying' || workState === 'error'
   )
   const failureReason = awaitsRecovery ? member.lastError : undefined
-  // Resending into a context that no longer fits fails the same way, so the
-  // hint names the step that clears it. A scheduled retry keeps its countdown.
-  const contextLimited = workState !== 'retrying' && memberHitContextLimit(member)
-  const recoveryHint = !awaitsRecovery
-    ? undefined
-    : contextLimited
-      ? t('agentTeams.member.contextLimitHint')
-      : workState === 'stopped'
-        ? t('agentTeams.member.stoppedHint')
-        : workState === 'error'
-          ? t('agentTeams.member.errorHint')
-          : member.autoRetry && now !== undefined
-            ? retryCountdown(member.autoRetry, now, t)
-            : undefined
+  // A scheduled retry still runs when this client can only read the member.
+  let recoveryHint: string | undefined
+  if (awaitsRecovery) {
+    if (workState === 'retrying') {
+      if (member.autoRetry && now !== undefined) recoveryHint = retryCountdown(member.autoRetry, now, t)
+    } else if (getPhoneWorkspace()) {
+      recoveryHint = t('settings.agents.readOnly')
+    } else if (memberHitContextLimit(member)) {
+      recoveryHint = t('agentTeams.member.contextLimitHint')
+    } else {
+      recoveryHint = t(workState === 'stopped' ? 'agentTeams.member.stoppedHint' : 'agentTeams.member.errorHint')
+    }
+  }
 
   return (
     <section
@@ -552,7 +581,13 @@ export function AgentTeamsMemberInspector({
         ) : null}
       </header>
 
-      <div ref={reveal.scrollRootRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div
+        ref={scrollRootRef}
+        tabIndex={0}
+        aria-labelledby={headingId}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--color-border-focus)]"
+        onScroll={event => rememberScroll(event.currentTarget)}
+      >
         <section
           aria-labelledby={`${headingId}-tasks`}
           className="border-b border-[var(--color-border)] px-3.5 py-3"

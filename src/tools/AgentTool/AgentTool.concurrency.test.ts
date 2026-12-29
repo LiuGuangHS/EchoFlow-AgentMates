@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
-import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
 import * as tasks from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import { AbortError } from '../../utils/errors.js'
+import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import { createAssistantMessage, createUserMessage } from '../../utils/messages.js'
+import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import { asAgentId } from '../../types/ids.js'
 import * as sessionStorage from '../../utils/sessionStorage.js'
 import { SendMessageTool } from '../SendMessageTool/SendMessageTool.js'
@@ -85,7 +87,7 @@ function spawn(background = false, overrides: Record<string, unknown> = {}, ctx 
     subagent_type: GENERAL_PURPOSE_AGENT.agentType,
     run_in_background: background,
     ...overrides,
-  }, ctx, (async () => ({ behavior: 'allow' })) as never,
+  }, ctx, hasPermissionsToUseTool,
   createAssistantMessage({ content: 'Start a fixture worker.' }))
   pending.push(promise.catch(() => {}))
   return promise
@@ -100,19 +102,27 @@ beforeEach(() => {
   pending = []
   backgroundSignals = new Map()
   const agent = { ...GENERAL_PURPOSE_AGENT, getSystemPrompt: () => 'Fixture system prompt' }
-  let appState = {
+  let appState: AppState = {
     ...getDefaultAppState(),
     agentDefinitions: { activeAgents: [agent], allAgents: [agent] },
   }
   context = {
-    options: { mainLoopModel: 'sonnet', tools: [], mcpClients: [], agentDefinitions: appState.agentDefinitions },
+    options: {
+      mainLoopModel: 'sonnet', agentDefinitions: appState.agentDefinitions,
+      commands: [], tools: [], mcpClients: [], mcpResources: {},
+      thinkingConfig: { type: 'disabled' }, isNonInteractiveSession: true, debug: false, verbose: false,
+    },
     getAppState: () => appState,
     setAppState: updater => { appState = updater(appState) },
     abortController: new AbortController(),
+    readFileState: createFileStateCacheWithSizeLimit(),
+    setInProgressToolUseIDs: () => {},
     setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
     messages: [],
     toolUseId: 'fixture-tool-use',
-  } as ToolUseContext
+  }
   prepSpy = spyOn(prompts, 'enhanceSystemPromptWithEnvDetails').mockResolvedValue(['Fixture system prompt'])
   runnerSpy = spyOn(agentRunner, 'runAgent')
   runnerSpy.mockImplementation(() => { throw new Error('Unexpected worker startup') })
@@ -358,7 +368,9 @@ describe('ordinary AgentTool process concurrency', () => {
     const parent = addStream()
     const running = spawn()
     await parent.started
-    const nestedContext = { ...context, agentId: 'fixture-parent' }
+    const agentId = runnerSpy.mock.calls[0]?.[0].override?.agentId
+    if (!agentId) throw new Error('Parent agent did not receive an ID')
+    const nestedContext = { ...context, agentId }
     const nestedResult = await Promise.race([
       spawn(false, {}, nestedContext).then(() => 'unexpected startup', error => error),
       tick().then(() => 'nested spawn queued behind its parent'),
@@ -427,7 +439,12 @@ describe('ordinary AgentTool process concurrency', () => {
     const teamPath = getTeamFilePath('fixture-team')
     mkdirSync(dirname(teamPath), { recursive: true })
     writeFileSync(teamPath, JSON.stringify({ name: 'fixture-team', createdAt: 1, leadAgentId: 'fixture-lead', members: [] }))
-    context.options.agentDefinitions.activeAgents[0]!.model = 'opus'
+    const [agent] = context.options.agentDefinitions.activeAgents
+    if (!agent) throw new Error('Missing fixture agent')
+    const preset = { ...agent, model: 'opus' }
+    const agentDefinitions = { activeAgents: [preset], allAgents: [preset] }
+    context.setAppState(state => ({ ...state, agentDefinitions }))
+    context = { ...context, options: { ...context.options, agentDefinitions } }
     const spawnSpy = spyOn(teams, 'spawnTeammate').mockResolvedValue({ data: { staged: false, agent_id: 'fixture-teammate' } } as never)
 
     await spawn(false, { team_name: 'fixture-team', name: 'preset-member' })
@@ -477,7 +494,7 @@ describe('SendMessageTool ordinary worker resume concurrency', () => {
     const promise = SendMessageTool.call(
       { to: 'old-worker', message: 'Continue the fixture task.' },
       context,
-      (async () => ({ behavior: 'allow' })) as never,
+      hasPermissionsToUseTool,
       createAssistantMessage({ content: 'Resume the stopped fixture worker.' }),
     )
     pending.push(promise.catch(() => {}))

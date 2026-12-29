@@ -1,5 +1,5 @@
 import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
-import axios, { type AxiosResponse } from 'axios'
+import axios, { type AxiosHeaderValue, type AxiosResponse } from 'axios'
 import { LRUCache } from 'lru-cache'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -445,7 +445,12 @@ export async function getURLMarkdownContent(
   // This lets GC reclaim up to MAX_HTTP_CONTENT_LENGTH (10MB) before Turndown
   // builds its DOM tree (which can be 3-5x the HTML size).
   ;(response as { data: unknown }).data = null
-  const contentType = response.headers['content-type'] ?? ''
+  // Interceptors can return plain headers. Keep the raw value until it is checked.
+  const header = Object.entries<AxiosHeaderValue>(response.headers)
+    .find(([name]) => name.toLowerCase() === 'content-type')?.[1]
+  // Like Axios's HTTP parser, use the first Content-Type when repeated.
+  const first = Array.isArray(header) ? header[0] : header
+  const contentType = typeof first === 'string' ? first : ''
 
   // Binary content: save raw bytes to disk with a proper extension so Claude
   // can inspect the file later. We still fall through to the utf-8 decode +

@@ -1,3 +1,4 @@
+import { createRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -37,7 +38,7 @@ vi.mock('../../api/sessions', async (importOriginal) => {
   }
 })
 
-import { ContextUsageIndicator } from './ContextUsageIndicator'
+import { ContextUsageIndicator, type ContextUsageIndicatorHandle } from './ContextUsageIndicator'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useContextUsageStore } from '@/stores/contextUsageStore'
 
@@ -1167,8 +1168,120 @@ describe('ContextUsageIndicator session usage', () => {
     // 2400 output / 42s API time, including prefill — not the 12s decode span (200 tok/s).
     expect(screen.getByTestId('session-speed')).toHaveTextContent('57')
     expect(screen.getByTestId('session-speed')).toHaveTextContent('tok/s')
+    expect(screen.getByText('Estimated cost')).toBeVisible()
     expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
     expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.anything())
+  })
+
+  it.each([
+    { source: 'current_process', compact: false, models: [{ model: 'unpriced' }] },
+    { source: 'transcript', compact: true, models: [{ model: 'unpriced' }, { model: 'other' }] },
+  ])('withholds fallback charges when $source reports unknown pricing', async ({ source, compact, models }) => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage, source, models, hasUnknownModelCost: true,
+    }))
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} compact={compact} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    const cost = await screen.findByTestId('session-cost')
+    expect(cost).toHaveTextContent('Unknown')
+    expect(cost).not.toHaveAttribute('title', '$1.23')
+    expect(screen.queryByText(/\$1\.23/)).not.toBeInTheDocument()
+    expect(screen.getByTestId('session-cache-hit')).toHaveTextContent('90.0%')
+    if (models.length > 1) expect(screen.getByText(/unknown pricing/)).toBeVisible()
+  })
+
+  it('shows a reported zero in the original currency without an estimate label', async () => {
+    render(<ContextUsageIndicator sessionId="acp" chatState="idle" messageCount={1}
+      runtimeUsage={{ contextUsed: 1, contextSize: 100, cost: { amount: 0, currency: 'CAD' } }} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('0 CAD')
+    expect(screen.getByText('Session cost')).toBeVisible()
+    expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+    expect(sessionsApiMock.getSessionUsage).not.toHaveBeenCalled()
+  })
+
+  it('keeps a reported cost from the usage-only response when context inspection fails', async () => {
+    sessionsApiMock.getInspection.mockRejectedValue(new Error('Context unavailable'))
+    const response = {
+      active: true, status: baseInspection.status,
+      runtimeUsage: { cost: { amount: 0, currency: 'JPY' } },
+    }
+    sessionsApiMock.getSessionUsage.mockResolvedValue(response)
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('0 JPY')
+    expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+  })
+
+  it('keeps the reported cost when a later ACP context snapshot only has window usage', async () => {
+    const context = deferred<typeof baseInspection & { runtimeUsage: { contextUsed: number; contextSize: number } }>()
+    sessionsApiMock.getInspection.mockReturnValue(context.promise)
+    const response = { active: true, status: baseInspection.status, runtimeUsage: { cost: { amount: 0, currency: 'JPY' } } }
+    sessionsApiMock.getSessionUsage.mockResolvedValue(response)
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('0 JPY')
+    await act(async () => context.resolve({
+      ...baseInspection, runtimeUsage: { contextUsed: 42_000, contextSize: 200_000 },
+    }))
+    expect(screen.getByTestId('session-cost')).toHaveTextContent('0 JPY')
+  })
+
+  it('accepts a later ACP bill when the context inspection arrives first', async () => {
+    const context = deferred<typeof baseInspection & { runtimeUsage: { contextUsed: number; contextSize: number } }>()
+    const bill = {
+      active: false, status: baseInspection.status,
+      runtimeUsage: { cost: { amount: 9.8, currency: 'JPY' }, sessionUsage: { inputTokens: 345, outputTokens: 67 } },
+    }
+    const usage = deferred<typeof bill>()
+    sessionsApiMock.getInspection.mockReturnValue(context.promise)
+    sessionsApiMock.getSessionUsage.mockReturnValueOnce(usage.promise)
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    await act(async () => context.resolve({
+      ...baseInspection, active: false, runtimeUsage: { contextUsed: 42_000, contextSize: 200_000 },
+    }))
+    expect(screen.getByTestId('context-remaining')).toHaveTextContent('79%')
+    await act(async () => usage.resolve(bill))
+    expect(screen.getByTestId('session-cost')).toHaveTextContent('9.8 JPY')
+    expect(screen.getByText('345')).toBeVisible()
+    expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+  })
+
+  it('recovers a missing ACP cost after an unavailable service without polling a complete reading', async () => {
+    vi.useFakeTimers()
+    try {
+      sessionsApiMock.getInspection.mockResolvedValue({
+        ...baseInspection, runtimeUsage: { sessionUsage: { inputTokens: 345, outputTokens: 67 } },
+      })
+      const recovered = { active: true, status: baseInspection.status, runtimeUsage: { cost: { amount: 0, currency: 'EUR' } } }
+      sessionsApiMock.getSessionUsage
+        .mockRejectedValueOnce(new Error('Usage unavailable'))
+        .mockResolvedValueOnce(recovered)
+      render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      await act(async () => { fireEvent.click(screen.getByTestId('context-usage-indicator')) })
+      expect(screen.getByTestId('session-cost')).toHaveTextContent('Unknown')
+      await act(async () => { await vi.advanceTimersByTimeAsync(9_000) })
+      expect(screen.getByTestId('session-cost')).toHaveTextContent('0 EUR')
+      expect(screen.getByText('345')).toBeVisible()
+      expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { amount: 1, currency: '' },
+    { amount: -1, currency: 'USD' },
+    { amount: Number.NaN, currency: 'USD' },
+  ])('withholds an invalid runtime amount or currency ($amount $currency)', async cost => {
+    render(<ContextUsageIndicator sessionId="acp" chatState="idle" messageCount={1}
+      runtimeUsage={{ contextUsed: 1, contextSize: 100, cost, sessionUsage: { inputTokens: 1, outputTokens: 2 } }} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('Unknown')
+    expect(sessionsApiMock.getSessionUsage).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -1287,6 +1400,68 @@ describe('ContextUsageIndicator session usage', () => {
     expect(screen.queryByTestId('session-speed')).not.toBeInTheDocument()
     expect(screen.queryByTestId('session-cache-hit')).not.toBeInTheDocument()
     expect(screen.queryByTestId('session-cost')).not.toBeInTheDocument()
+  })
+
+  it.each([false, true])('closes and cancels usage when the retained composer is hidden (embedded=%s)', async embedded => {
+    vi.useFakeTimers()
+    try {
+      const pending = deferred<ReturnType<typeof usageInspection>>()
+      sessionsApiMock.getSessionUsage.mockReturnValueOnce(pending.promise)
+      const ref = createRef<ContextUsageIndicatorHandle>()
+      const indicator = <ContextUsageIndicator ref={ref} sessionId="session-1" chatState="idle"
+        messageCount={1} compact={embedded} hideTrigger={embedded} />
+      const surface = (hidden: boolean) => <section aria-hidden={hidden}>{indicator}</section>
+      const { rerender } = render(surface(false))
+      const trigger = screen.getByTestId('context-usage-indicator')
+      const open = () => embedded ? ref.current?.open() : fireEvent.click(trigger)
+      await act(async () => { open() })
+      expect(screen.getByRole('dialog')).toBeVisible()
+      await act(async () => { rerender(surface(true)) })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(trigger).toHaveAttribute('aria-expanded', 'false')
+      expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.objectContaining({ aborted: true }))
+      await act(async () => {
+        ref.current?.open()
+        pending.resolve(usageInspection({ ...baseUsage, costDisplay: '$99.00' }))
+        await vi.advanceTimersByTimeAsync(6_000)
+      })
+      rerender(surface(false))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledTimes(1)
+      await act(async () => { open() })
+      expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('dismisses an open breakdown when switching sessions and ignores the late response', async () => {
+    const pending = deferred<ReturnType<typeof usageInspection>>()
+    sessionsApiMock.getSessionUsage.mockReturnValueOnce(pending.promise)
+    const panel = (sessionId: string) => <ContextUsageIndicator sessionId={sessionId} chatState="idle" messageCount={1} />
+    const { rerender } = render(panel('session-1'))
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    await act(async () => { rerender(panel('session-2')) })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    await act(async () => pending.resolve(usageInspection({ ...baseUsage, costDisplay: '$99.00' })))
+    expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
+  })
+
+  it('cancels a pending usage request when the document becomes hidden', async () => {
+    const visibility = document.visibilityState
+    sessionsApiMock.getSessionUsage.mockReturnValueOnce(new Promise(() => {}))
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    await act(async () => { fireEvent.click(screen.getByTestId('context-usage-indicator')) })
+    try {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      fireEvent(document, new Event('visibilitychange'))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.objectContaining({ aborted: true }))
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: visibility })
+    }
   })
 
   it('does not stack polls behind a request that has not answered yet', async () => {

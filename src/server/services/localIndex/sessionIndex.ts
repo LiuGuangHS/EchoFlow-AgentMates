@@ -64,7 +64,7 @@ export type SessionEntryLocatorPage = {
 }
 
 export interface SessionIndexReader {
-  getSessionSummaryCandidate?(transcriptPath: string, projectDir: string, sessionId: string): {
+  getSessionSummaryCandidate?(transcriptPath: string, projectDir: string, sessionId: string, field?: 'title' | 'workDir'): {
     summary: SessionListSummary
     page: SessionEntryLocatorPage
   } | null
@@ -345,15 +345,15 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
   const activityIndex = createActivityIndex(database)
   return {
     ...activityIndex,
-    getSessionSummaryCandidate(transcriptPath, projectDir, sessionId) {
+    getSessionSummaryCandidate(transcriptPath, projectDir, sessionId, field = 'title') {
       const source = this.getSource(transcriptPath)
       if (!source || source.state !== 'ready' || source.lastErrorCode ||
           source.indexedBytes !== source.size) return null
       const projection = this.getProjectionSeed(transcriptPath)
       if (!projection || projection.indexedBytes !== source.size || projection.pendingTailBytes) return null
       const { summary } = projection
-      if (!summary.title.trim() || summary.title === 'Untitled Session' ||
-          !Number.isFinite(Date.parse(summary.createdAt)) || summary.legacyArchived == null ||
+      if (field === 'title' && (!summary.title.trim() || summary.title === 'Untitled Session')) return null
+      if (!Number.isFinite(Date.parse(summary.createdAt)) || summary.legacyArchived == null ||
           !summary.workDir || (summary.agentProfile !== 'standard' && summary.agentProfile !== 'lean')) return null
 
       return database.read(operation => {
@@ -363,6 +363,27 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
         `, transcriptPath, projectDir, sessionId)
         if (!row) return null
         if (row.is_team_worker) summary.isTeamWorker = true
+        if (field === 'workDir') {
+          // Model/permission patches can follow the last explicit directory.
+          // Older CLI histories without session-meta may end with a recorded cwd.
+          const entries = operation.all<SessionEntryRow>(`
+            SELECT ordinal, jsonl_line, byte_start, byte_length, entry_type,
+              message_id, role, timestamp, parent_tool_use_id
+            FROM session_entries WHERE transcript_path = ? AND entry_type = 'session-meta'
+            ORDER BY ordinal DESC LIMIT 16
+          `, transcriptPath)
+          if (!entries.length) {
+            const last = operation.get<SessionEntryRow>(`
+              SELECT ordinal, jsonl_line, byte_start, byte_length, entry_type,
+                message_id, role, timestamp, parent_tool_use_id
+              FROM session_entries WHERE transcript_path = ? ORDER BY ordinal DESC LIMIT 1
+            `, transcriptPath)
+            if (!last) return null
+            entries.push(last)
+          }
+          if (entries.reduce((bytes, entry) => bytes + entry.byte_length, 0) > 64 * 1024) return null
+          return { summary, page: { source, entries: entries.reverse().map(locatorFromRow) } }
+        }
         for (const kind of ['custom-title', 'ai-title', 'user']) {
           const locator = operation.get<SessionEntryRow>(`
             SELECT ordinal, jsonl_line, byte_start, byte_length, entry_type,

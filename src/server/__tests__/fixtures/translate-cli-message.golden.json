@@ -167,7 +167,8 @@
       "out": [
         {
           "type": "content_delta",
-          "toolInput": "{\"file_path\":"
+          "toolInput": "{\"file_path\":",
+          "toolUseId": "toolu_golden_1"
         }
       ]
     },
@@ -176,7 +177,8 @@
       "out": [
         {
           "type": "content_delta",
-          "toolInput": "\"/tmp/a.txt\"}"
+          "toolInput": "\"/tmp/a.txt\"}",
+          "toolUseId": "toolu_golden_1"
         }
       ]
     },
@@ -234,7 +236,8 @@
       "out": [
         {
           "type": "content_delta",
-          "toolInput": "{\"command\":\"exit 1\"}"
+          "toolInput": "{\"command\":\"exit 1\"}",
+          "toolUseId": "toolu_golden_err"
         }
       ]
     },
@@ -282,7 +285,8 @@
       "out": [
         {
           "type": "content_delta",
-          "toolInput": "{\"file_path\":\"/tmp/b.txt\"}"
+          "toolInput": "{\"file_path\":\"/tmp/b.txt\"}",
+          "toolUseId": "toolu_parent_agent/toolu_child"
         }
       ]
     },

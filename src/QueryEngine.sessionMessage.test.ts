@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../scripts/pr/test-environment.js'
+import type { SDKAPIRetryMessage, SDKMessage } from './entrypoints/agentSdkTypes.js'
 
 const home = mkdtempSync(join(tmpdir(), 'query-session-message-'))
 const originalEnv = { ...process.env }
@@ -19,6 +20,7 @@ const originals = {
 let inputOptions: any
 let attachment: any
 let releaseFlush: (() => void) | undefined
+let flushError: Error | undefined
 let flushStarted = false
 let writes: any[] = []
 mock.module('./utils/queryContext.js', () => ({ ...originals.context, fetchSystemPromptParts: async () => ({ defaultSystemPrompt: [], userContext: {}, systemContext: {} }) }))
@@ -28,7 +30,11 @@ mock.module('./utils/processUserInput/processUserInput.js', () => ({ ...original
 } }))
 mock.module('./utils/sessionStorage.js', () => ({ ...originals.storage,
   recordTranscript: async (messages: any[]) => { writes = [...messages] },
-  flushSessionStorage: async () => { flushStarted = true; await new Promise<void>(resolve => { releaseFlush = resolve }) },
+  flushSessionStorage: async () => {
+    flushStarted = true
+    await new Promise<void>(resolve => { releaseFlush = resolve })
+    if (flushError) throw flushError
+  },
 }))
 mock.module('./query.js', () => ({ ...originals.query, query: async function* () {
   if (attachment) yield attachment
@@ -50,7 +56,7 @@ async function untilFlush() {
   for (let i = 0; i < 100 && !flushStarted; i++) await Bun.sleep(1)
   expect(flushStarted).toBe(true)
 }
-beforeEach(() => { inputOptions = undefined; attachment = undefined; releaseFlush = undefined; flushStarted = false; writes = [] })
+beforeEach(() => { inputOptions = undefined; attachment = undefined; releaseFlush = undefined; flushError = undefined; flushStarted = false; writes = [] })
 afterAll(() => {
   mock.module('./query.js', () => originals.query)
   mock.module('./utils/processUserInput/processUserInput.js', () => originals.input)
@@ -143,6 +149,53 @@ test('busy peer attachments persist their stable ID before consumption acknowled
   } finally { await iterator.return(); inbox.dispose() }
 })
 
+test.each(['success', 'failure'])('Stop during the busy delivery flush cannot release the same ID for another turn (%s)', async result => {
+  const receipts: unknown[] = []
+  const { enqueue, dequeueAllMatching, getCommandQueue } = await import('./utils/messageQueueManager.js')
+  const inbox = createSessionMessageInbox(enqueue, receipt => receipts.push(receipt))
+  const peer = { subtype: 'enqueue_session_message', message_id: 'busy-stop', sender_session_id: 'peer', text: 'update' }
+  const uuid = sessionMessageUuid(peer.message_id)
+  inbox.accept(peer)
+  attachment = { type: 'attachment', uuid: crypto.randomUUID(), timestamp: new Date().toISOString(),
+    attachment: { type: 'queued_command', source_uuid: uuid, prompt: peer.text, isMeta: true } }
+  const iterator = engine().submitMessage('normal user')
+  try {
+    await iterator.next()
+    const next = iterator.next().catch(error => error)
+    await untilFlush()
+    inbox.cancelQueued(dequeueAllMatching)
+    expect(inbox.accept(peer)).toMatchObject({ status: 'queued', duplicate: true })
+    expect(getCommandQueue().some(item => item.uuid === uuid)).toBe(false)
+    expect(receipts).toHaveLength(0)
+    if (result === 'failure') flushError = new Error('fixture write failed')
+    releaseFlush!()
+    const outcome = await next
+    if (result === 'failure') {
+      expect(outcome).toBe(flushError)
+      expect(receipts).toHaveLength(0)
+      expect(inbox.accept(peer)).toMatchObject({ status: 'queued', duplicate: true })
+    } else {
+      expect(receipts).toMatchObject([{ message_id: peer.message_id, status: 'consumed' }])
+      expect(inbox.accept(peer)).toMatchObject({ status: 'consumed', duplicate: true })
+    }
+    expect(getCommandQueue().some(item => item.uuid === uuid)).toBe(false)
+  } finally {
+    releaseFlush?.()
+    await iterator.return()
+    inbox.dispose()
+    dequeueAllMatching(command => command.uuid === uuid)
+  }
+})
+
+
+async function readRetry(iterator: AsyncGenerator<SDKMessage, void, unknown>): Promise<SDKAPIRetryMessage> {
+  for (let i = 0; i < 5; i++) {
+    const next = await iterator.next()
+    if (next.done === true) break
+    if (next.value.type === 'system' && next.value.subtype === 'api_retry') return next.value
+  }
+  throw new Error('Expected an SDK api_retry message')
+}
 
 test('retry SDK output keeps transport details and provider request id', async () => {
   const { APIError } = await import('@anthropic-ai/sdk')
@@ -152,11 +205,7 @@ test('retry SDK output keeps transport details and provider request id', async (
     '503 response', new Headers({ 'request-id': 'req-fixture' })), 500, 2, 10)
   const iterator = engine().submitMessage('retry fixture')
   try {
-    let retry: any
-    for (let i = 0; i < 5; i++) {
-      const next = await iterator.next()
-      if (next.value?.type === 'system' && next.value.subtype === 'api_retry') { retry = next.value; break }
-    }
+    const retry = await readRetry(iterator)
     expect(retry).toMatchObject({ error: 'server_error', error_message: 'No available channel', request_id: 'req-fixture' })
     expect(SDKAPIRetryMessageSchema().parse(retry)).toMatchObject({ error_message: 'No available channel', request_id: 'req-fixture' })
   } finally { await iterator.return() }
@@ -173,11 +222,7 @@ test.each(['connection', 'timeout'])('retry SDK schema accepts an actual %s fail
   attachment = createSystemAPIErrorMessage(error, 500, 1, 10)
   const iterator = engine().submitMessage('transport retry fixture')
   try {
-    let retry: any
-    for (let i = 0; i < 5; i++) {
-      const next = await iterator.next()
-      if (next.value?.type === 'system' && next.value.subtype === 'api_retry') { retry = next.value; break }
-    }
+    const retry = await readRetry(iterator)
     expect(retry).toMatchObject({ error: 'connection_error', error_status: null })
     expect(SDKAPIRetryMessageSchema().parse(retry)).toMatchObject({ error: 'connection_error' })
   } finally { await iterator.return() }

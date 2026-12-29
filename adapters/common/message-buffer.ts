@@ -21,6 +21,8 @@ export class MessageBuffer {
     private onFlush: FlushCallback,
     private intervalMs = DEFAULT_INTERVAL_MS,
     private charThreshold = DEFAULT_CHAR_THRESHOLD,
+    // Streaming parsers can retain an unfinished line after consuming the last delta.
+    private options?: { flushEmptyOnComplete?: boolean },
   ) {}
 
   /** Append text delta. Triggers flush if threshold reached. */
@@ -58,6 +60,13 @@ export class MessageBuffer {
     }
   }
 
+  /** Detach only deltas that have never entered the flush callback. */
+  takePending(): string {
+    const pending = this.buffer
+    this.reset()
+    return pending
+  }
+
   private scheduleFlush(): void {
     if (this.timer) {
       clearTimeout(this.timer)
@@ -75,7 +84,7 @@ export class MessageBuffer {
       await this.activeFlush
       return
     }
-    if (this.buffer.length === 0) return
+    if (!this.buffer.length && !(isComplete && this.options?.flushEmptyOnComplete)) return
 
     this.flushing = true
     const text = this.buffer

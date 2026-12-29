@@ -85,6 +85,54 @@ of the derived portions. This file records provenance; it is not that review.
 - License: Apache-2.0
 - Scope of use: unmodified npm dependency; no SDK source is vendored or modified.
 
+## React reconciler type declarations
+
+EchoFlow AgentMates patches the `HostTransitionContext` property in
+`@types/react-reconciler` 0.33.1 to accept the public context returned by
+React 19 `createContext`. The patch applies only to `index.d.ts`.
+The published declarations credit Nathan Bierema, Zhang Haocong and Mathieu Dutour.
+[Published source](https://www.npmjs.com/package/@types/react-reconciler/v/0.33.1)
+
+MIT License
+
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE
+
+## MCP Bundles
+
+EchoFlow AgentMates uses the unmodified browser entry point of
+`@anthropic-ai/mcpb` 2.1.2 to validate MCPB and legacy DXT manifests and
+generate server configurations in the CLI and packaged sidecars.
+The npm package identifies commit `2a788100a60db19a6b1c018fb1cf84ae85de9537`.
+[Upstream source](https://github.com/anthropics/mcpb/tree/2a788100a60db19a6b1c018fb1cf84ae85de9537)
+
+MIT License
+
+Copyright 2025 Anthropic, PBC.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## ripgrep
 
 - Project: ripgrep (https://github.com/BurntSushi/ripgrep)

@@ -61,16 +61,14 @@ export function HighlightedInput(t0) {
   if (hasShimmer) {
     let lo = Infinity;
     let hi = -Infinity;
-    if ($[5] !== hi || $[6] !== highlights || $[7] !== lo) {
+    if ($[6] !== highlights || typeof $[8] !== 'number' || typeof $[9] !== 'number') {
       for (const h_0 of highlights) {
         if (h_0.shimmerColor) {
           lo = Math.min(lo, h_0.start);
           hi = Math.max(hi, h_0.end);
         }
       }
-      $[5] = hi;
       $[6] = highlights;
-      $[7] = lo;
       $[8] = lo;
       $[9] = hi;
     } else {

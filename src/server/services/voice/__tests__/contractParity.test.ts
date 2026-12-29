@@ -115,11 +115,11 @@ describe('voice contract parity (server types.ts vs desktop api/voice.ts)', () =
   })
 
   test('the runtime language list used to validate preferences matches the VoiceLanguage type', () => {
-    expect([...VOICE_LANGUAGES].sort()).toEqual(literalUnion(serverSource, 'VoiceLanguage'))
+    expect(literalUnion(serverSource, 'VoiceLanguage')).toEqual([...VOICE_LANGUAGES].sort())
   })
 
   test('the runtime download-source list matches the VoiceDownloadSource type', () => {
-    expect([...VOICE_DOWNLOAD_SOURCES].sort()).toEqual(literalUnion(serverSource, 'VoiceDownloadSource'))
+    expect(literalUnion(serverSource, 'VoiceDownloadSource')).toEqual([...VOICE_DOWNLOAD_SOURCES].sort())
   })
 
   test('the desktop client takes upload limits from the catalog instead of redefining them', () => {

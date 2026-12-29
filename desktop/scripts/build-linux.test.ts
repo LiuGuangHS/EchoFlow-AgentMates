@@ -56,10 +56,9 @@ describe.skipIf(process.platform !== 'linux')('local Linux packaging', () => {
     expect(result.status, result.stderr).toBe(0)
     const [setup, build] = result.stdout.split('bun run build:sidecars')
     expect(build).toContain('bunx electron-builder --linux AppImage deb --x64 --publish never')
-    for (const dir of ['', 'desktop', 'mobile']) {
-      expect(setup).toContain(`${join(root, dir)}: bun install`)
+    for (const dir of ['', 'desktop', 'adapters', 'mobile']) {
+      expect(setup).toContain(`${join(root, dir)}: bun install --frozen-lockfile`)
     }
-    expect(setup).toContain(`${join(root, 'adapters')}: bun install --frozen-lockfile`)
     expect(build).toContain(
       'bun run test:package-smoke --platform linux --arch x64 --package-kind release --artifacts-dir desktop/build-artifacts/linux-x64',
     )

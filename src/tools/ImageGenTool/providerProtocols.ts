@@ -18,6 +18,20 @@ export type ProtocolImage = {
   revisedPrompt?: string
 }
 
+export function appendInputImages(
+  form: FormData,
+  field: 'image' | 'image[]',
+  images: PreparedInputImage[],
+): void {
+  for (const { bytes, mimeType, fileName } of images) {
+    // Keep the exact Buffer view. Only shared storage needs a copy for Blob.
+    const view = bytes.buffer instanceof ArrayBuffer
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes)
+    form.append(field, new Blob([view], { type: mimeType }), fileName)
+  }
+}
+
 export function buildProtocolImageRequests(
   input: ProtocolImageInput,
   config: ImageGenerationRuntimeConfig,
@@ -145,7 +159,7 @@ const OPENAI_BASE64_IMAGE_MODELS = new Set([
 export function applyOpenAIImageRequestContract<T extends Record<string, unknown> | FormData>(
   body: T,
   config: ImageGenerationRuntimeConfig,
-): T {
+): T | (T extends FormData ? never : Omit<T, 'response_format'>) {
   if (config.kind !== 'openai_images'
     || (config.protocol && config.protocol !== 'openai_images')
     || !config.baseUrl

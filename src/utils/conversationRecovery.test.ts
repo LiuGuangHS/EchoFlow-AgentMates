@@ -5,10 +5,34 @@ import { join } from 'node:path'
 import type { Message } from '../types/message.js'
 import {
   deserializeMessages,
+  deserializeMessagesWithInterruptDetection,
   loadConversationForResume,
   ResumeMessageNotFoundError,
 } from './conversationRecovery.js'
-import { normalizeMessagesForAPI } from './messages.js'
+import { createAssistantMessage, createUserMessage, normalizeMessagesForAPI } from './messages.js'
+
+describe('scheduled turn recovery', () => {
+  const prompt = createUserMessage({ content: 'scheduled check' })
+  prompt.scheduledTask = { taskId: 'task', runId: 'run', scheduledFor: '2026-10-26T01:00:00Z', taskName: 'Check' }
+  const answer = createAssistantMessage({ content: 'done' })
+
+  test('does not synthesize a continuation after a scheduled tool result', () => {
+    const tool = createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'toolu_job', name: 'Read', input: { file_path: 'fixture' } }],
+    })
+    const result = createUserMessage({ content: [{ type: 'tool_result', tool_use_id: 'toolu_job', content: 'done' }] })
+    const restored = deserializeMessagesWithInterruptDetection([prompt, tool, result])
+    expect(restored.turnInterruptionState).toEqual({ kind: 'none' })
+    expect(restored.messages.filter(message => message.type === 'user').map(message => message.uuid))
+      .toEqual([prompt.uuid, result.uuid])
+  })
+
+  test('a later human prompt with identical content still resumes', () => {
+    const human = createUserMessage({ content: prompt.message.content })
+    const restored = deserializeMessagesWithInterruptDetection([prompt, answer, human])
+    expect(restored.turnInterruptionState).toMatchObject({ kind: 'interrupted_prompt', message: { uuid: human.uuid } })
+  })
+})
 
 describe('deserializeMessages malformed attachments', () => {
   test.each([

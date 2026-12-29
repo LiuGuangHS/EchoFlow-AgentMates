@@ -24,6 +24,7 @@ import { composerReferencesApi } from '@/api/composerReferences'
 import { ComposerReferenceMenu } from '@/components/chat/ComposerReferenceMenu'
 import { ComposerReferenceDetail } from '@/components/chat/ComposerReferenceDetail'
 import { SearchField } from '@/components/ui/SearchField'
+import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import type { ComposerMention } from '@/lib/composerMentions'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 
@@ -39,7 +40,16 @@ function ManagedExtensions({ view }: { view: ManagementView }) {
   </div>
 }
 
-function InstalledReferences({ cwd }: { cwd: string }) {
+type ReferenceKind = ComposerReferenceCandidate['kind']
+
+export function InstalledReferences({ kind }: { kind?: ReferenceKind }) {
+  const activeDir = useSessionStore(state => state.sessions.find(session => session.id === state.activeSessionId)?.workDir)
+  const draftDir = useUIStore(state => state.newSessionDraft?.workDir)
+  const cwd = activeDir || draftDir || getPhoneWorkspace()?.projectRoot || ''
+  return <ReferenceDirectory key={JSON.stringify([cwd, kind])} cwd={cwd} kind={kind} />
+}
+
+function ReferenceDirectory({ cwd, kind }: { cwd: string; kind?: ReferenceKind }) {
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [references, setReferences] = useState<ComposerReferenceCandidate[] | null>()
@@ -47,15 +57,17 @@ function InstalledReferences({ cwd }: { cwd: string }) {
   useEffect(() => {
     let active = true
     void composerReferencesApi.list(cwd || undefined).then(({ skills, plugins }) => {
-      if (active) setReferences([...skills, ...plugins])
+      if (active) setReferences(kind === 'skill' ? skills : kind === 'plugin' ? plugins : [...skills, ...plugins])
     }).catch(() => {
       if (active) setReferences(null)
     })
     return () => { active = false }
-  }, [cwd])
-  return <div className={cx(EXTENSION_PAGE_COLUMN, 'flex min-h-0 flex-col gap-3 py-4')}>
-    <SearchField value={query} onChange={setQuery} label={t('mobile.workspace.searchExtensions')}
-      placeholder={t('mobile.workspace.searchExtensions')} clearLabel={t('common.clearSearch')} />
+  }, [cwd, kind])
+  const search = t(kind === 'skill' ? 'settings.skills.searchLabel' : kind === 'plugin'
+    ? 'extensions.searchPlugins' : 'mobile.workspace.searchExtensions')
+  return <div className={cx(!kind && EXTENSION_PAGE_COLUMN, !kind && 'py-4', 'flex min-h-0 flex-col gap-3')}>
+    {kind && <SettingsPageHeader title={t(kind === 'skill' ? 'settings.tab.skills' : 'settings.tab.plugins')} />}
+    <SearchField size="xl" value={query} onChange={setQuery} label={search} placeholder={search} clearLabel={t('common.clearSearch')} />
     <ComposerReferenceMenu id="installed-references" embedded touch browseReferences cwd={cwd}
       references={references ?? []} referencesLoading={references === undefined} referencesError={references === null}
       filter={query} onSelect={mention => setSelected({ ...mention, tokenOrdinal: 0 })} />
@@ -66,15 +78,14 @@ function InstalledReferences({ cwd }: { cwd: string }) {
 export function ExtensionMarket() {
   const t = useTranslation()
   const workspace = getPhoneWorkspace()
-  const activeDir = useSessionStore(state => workspace && state.sessions.find(session => session.id === state.activeSessionId)?.workDir)
-  const draftDir = useUIStore(state => workspace && state.newSessionDraft?.workDir)
-  const cwd = activeDir || draftDir || workspace?.projectRoot || ''
   const [section, setSection] = useState<'plugins' | 'skills' | 'experts' | 'connectors' | 'scenes'>('plugins')
   const [managing, setManaging] = useState(false)
   const [managementView, setManagementView] = useState<ManagementView>('connectors')
   const [legacyMarketplace, setLegacyMarketplace] = useState(false)
   const [focusConnectorId, setFocusConnectorId] = useState<string>()
   const pendingTarget = useUIStore(state => state.pendingMarketTarget)
+  const paired = !!workspace && !workspace.projectRoot
+  const showConnectors = paired && section === 'connectors'
   // The composer's + menu opens the market at a section, or straight at one
   // connector's detail. Consumed once, so reopening the tab later starts fresh.
   useEffect(() => {
@@ -103,6 +114,11 @@ export function ExtensionMarket() {
           <h1 className="text-[22px] font-semibold leading-[30px] text-[var(--color-text-primary)]">{managing && managedSection ? myLabel : t('sidebar.extensions')}</h1>
           {!workspace && <p className="mt-1.5 text-[13px] leading-5 text-[var(--color-text-tertiary)]">{description}</p>}
         </div>
+        {paired && <SegmentedControl label={t('extensions.sections')} className="min-h-11 [&_button]:min-h-11"
+          value={showConnectors ? 'connectors' : 'plugins'} onChange={setSection} items={[
+            { value: 'plugins', label: t('market.installedFilter.installed') },
+            { value: 'connectors', label: t('mainStationExt.tabConnectors') },
+          ]} />}
         {!workspace && <div className="flex min-w-0 flex-wrap items-center gap-2">
           {managing && section === 'plugins' && (
             <SelectField<ManagementView> size="md" label={t('extensions.manageType')} labelHidden
@@ -130,7 +146,10 @@ export function ExtensionMarket() {
       {/* Curated skill packages are not offered for now. Their catalog, lock
           file and installer stay in src/services/connectors, so restoring the
           previous featured row is a change to the skills branch below. */}
-      {workspace ? <InstalledReferences key={cwd} cwd={cwd} /> : section === 'experts'
+      {workspace ? <>
+        <div hidden={showConnectors} className="min-h-0 overflow-y-auto"><InstalledReferences /></div>
+        {showConnectors && <Connectors readOnly focusConnectorId={focusConnectorId} onFocusHandled={() => setFocusConnectorId(undefined)} />}
+      </> : section === 'experts'
         ? <ExpertMarket />
         : section === 'connectors'
           ? <ConnectorMarket />

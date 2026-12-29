@@ -367,14 +367,24 @@ function carryForwardArchivedMembers(
     historicalIdentities.add(identity)
     const currentMember = currentByIdentity.get(identity)
     if (currentMember) {
+      // A roster slot can be reused by another CLI. Only two legacy records
+      // with no session id may fall back to the roster identity alone.
+      if (currentMember.sessionId !== historicalMember.sessionId) return currentMember
+      const model = stringValue(currentMember.model)
+      const providerChanged = currentMember.providerId !== undefined &&
+        currentMember.providerId !== historicalMember.providerId
       return {
         ...historicalMember,
         lastError: undefined,
         autoRetry: undefined,
         ...currentMember,
-        ...(currentMember.model === undefined && historicalMember.model !== undefined
-          ? { model: historicalMember.model }
-          : {}),
+        model: model ?? historicalMember.model,
+        providerId: currentMember.providerId === undefined ? historicalMember.providerId : currentMember.providerId,
+        providerName: currentMember.providerName ?? (providerChanged ? undefined : historicalMember.providerName),
+        // A full model/provider selection omits effort when reset to automatic.
+        effortLevel: providerChanged || (model && currentMember.providerId !== undefined)
+          ? currentMember.effortLevel
+          : currentMember.effortLevel ?? historicalMember.effortLevel,
       }
     }
     return {
@@ -2267,13 +2277,19 @@ export class TeamService {
       liveIncarnations.set(native.snapshot.team.incarnationId, native.snapshot)
     }
     for (const summary of liveTeams) {
+      const team = await this.getTeam(summary.name).catch(() => null)
+      if (team?.leadSessionId !== sessionId) continue
       try {
-        const team = await this.getTeam(summary.name)
-        if (team.leadSessionId !== sessionId) continue
         const snapshot = await this.getWorkbench(team.name)
         liveIncarnations.set(snapshot.team.incarnationId, snapshot)
-      } catch {
-        // Another CLI process can remove a team between list and detail reads.
+      } catch (error) {
+        // A team can disappear between reads. A failed refresh of the requested
+        // run must surface, but an unrelated live run cannot block replay.
+        if (error instanceof ApiError && error.statusCode === 404) continue
+        if (lookup.teamName && lookup.teamName !== team.name) continue
+        if (lookup.incarnationId && lookup.incarnationId !== team.incarnationId) continue
+        if (!lookup.incarnationId && lookup.at !== undefined && lookup.at < team.createdAt) continue
+        throw error
       }
     }
 

@@ -1,8 +1,9 @@
 import chalk from 'chalk'
 import { exec } from 'child_process'
-import { execa } from 'execa'
+import { execa, execaSync } from 'execa'
 import { mkdir, stat } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
+import { isDeepStrictEqual } from 'node:util'
 import { join } from 'path'
 import { CLAUDE_AI_PROFILE_SCOPE } from 'src/constants/oauth.js'
 import {
@@ -26,10 +27,17 @@ import { getOpenAIOAuthTokens } from '../services/openaiAuth/storage.js'
 import {
   isOAuthTokenExpired,
   refreshOAuthToken,
+  sameOAuthAccount,
   shouldUseClaudeAIAuth,
 } from '../services/oauth/client.js'
 import { getOauthProfileFromOauthToken } from '../services/oauth/getOauthProfile.js'
-import type { OAuthTokens, SubscriptionType } from '../services/oauth/types.js'
+import {
+  type OAuthProfileResponse,
+  type OAuthTokens,
+  parseStoredOAuthTokens,
+  sameOAuthGrant,
+  type SubscriptionType,
+} from '../services/oauth/types.js'
 import {
   getApiKeyFromFileDescriptor,
   getOAuthTokenFromFileDescriptor,
@@ -37,18 +45,23 @@ import {
 import {
   maybeRemoveApiKeyFromMacOSKeychainThrows,
   normalizeApiKeyForConfig,
+  replaceApiKeyInMacOSKeychain,
 } from './authPortable.js'
 import {
   checkStsCallerIdentity,
   clearAwsIniCache,
   isValidAwsStsOutput,
+  loadStsClient,
 } from './aws.js'
 import { AwsAuthStatusManager } from './awsAuthStatusManager.js'
 import { clearBetasCaches } from './betas.js'
 import {
   type AccountInfo,
   checkHasTrustDialogAccepted,
+  type GlobalConfig,
   getGlobalConfig,
+  matchesStoredOAuthAccount,
+  refreshGlobalConfigFromDisk,
   saveGlobalConfig,
 } from './config.js'
 import { logAntError, logForDebugging } from './debug.js'
@@ -58,7 +71,7 @@ import {
   isEnvTruthy,
   isRunningOnHomespace,
 } from './envUtils.js'
-import { errorMessage } from './errors.js'
+import { errorMessage, getErrnoCode } from './errors.js'
 import { execSyncWithDefaults_DEPRECATED } from './execFileNoThrow.js'
 import * as lockfile from './lockfile.js'
 import { logError } from './log.js'
@@ -66,6 +79,7 @@ import { memoizeWithTTLAsync } from './memoize.js'
 import { getSecureStorage } from './secureStorage/index.js'
 import {
   clearLegacyApiKeyPrefetch,
+  ensureKeychainPrefetchCompleted,
   getLegacyApiKeyPrefetchResult,
 } from './secureStorage/keychainPrefetch.js'
 import {
@@ -77,6 +91,7 @@ import {
   getSettings_DEPRECATED,
   getSettingsForSource,
 } from './settings/settings.js'
+import { createSignal } from './signal.js'
 import { sleep } from './sleep.js'
 import { jsonParse } from './slowOperations.js'
 import { clearToolSchemaCache } from './toolSchemaCache.js'
@@ -1032,9 +1047,10 @@ export function prefetchGcpCredentialsIfSafe(): void {
  * This allows us to start the potentially slow AWS commands early for trusted workspaces
  * while maintaining security for untrusted ones.
  *
- * Returns void to prevent misuse - use refreshAndGetAwsCredentials() to actually retrieve credentials.
+ * Use refreshAndGetAwsCredentials() to actually retrieve credentials.
  */
-export function prefetchAwsCredentialsAndBedRockInfoIfSafe(): void {
+export async function prefetchAwsCredentialsAndBedRockInfoIfSafe(): Promise<void> {
+  if (isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)) return
   // Check if either AWS command is configured
   const awsAuthRefresh = getConfiguredAwsAuthRefresh()
   const awsCredentialExport = getConfiguredAwsCredentialExport()
@@ -1056,9 +1072,17 @@ export function prefetchAwsCredentialsAndBedRockInfoIfSafe(): void {
     }
   }
 
-  // Safe to prefetch - either not from project settings or trust already established
-  void refreshAndGetAwsCredentials()
-  getModelStrings()
+  try {
+    if (!process.env.AWS_BEARER_TOKEN_BEDROCK) {
+      // A missing optional SDK says nothing about the user's credentials.
+      // Do not launch a configured sign-in command just to warm the cache.
+      await loadStsClient()
+      await refreshAndGetAwsCredentials()
+    }
+    getModelStrings()
+  } catch (error) {
+    logForDebugging(`Skipping Bedrock prefetch: ${errorMessage(error)}`)
+  }
 }
 
 /** @private Use {@link getAnthropicApiKey} or {@link getAnthropicApiKeyWithSource} */
@@ -1079,11 +1103,11 @@ export const getApiKeyFromConfigOrMacOSKeychain = memoize(
       } else {
         const storageServiceName = getMacOsKeychainStorageServiceName()
         try {
-          const result = execSyncWithDefaults_DEPRECATED(
-            `security find-generic-password -a $USER -w -s "${storageServiceName}"`,
-          )
-          if (result) {
-            return { key: result, source: '/login managed key' }
+          const result = execaSync('security', [
+            'find-generic-password', '-a', getUsername(), '-w', '-s', storageServiceName,
+          ], { reject: false })
+          if (result.exitCode === 0 && result.stdout) {
+            return { key: result.stdout, source: '/login managed key' }
           }
         } catch (e) {
           logError(e)
@@ -1105,72 +1129,151 @@ function isValidApiKey(apiKey: string): boolean {
   return /^[a-zA-Z0-9-_]+$/.test(apiKey)
 }
 
-export async function saveApiKey(apiKey: string): Promise<void> {
+type LoginChange = {
+  account: AccountInfo | undefined
+  resetFirstTokenDate?: boolean
+  ownsGrant: () => boolean
+  assertCurrent: (current: GlobalConfig, keychainKey?: string | null) => void
+}
+
+export async function saveApiKey(apiKey: string, login?: LoginChange): Promise<void> {
   if (!isValidApiKey(apiKey)) {
     throw new Error(
       'Invalid API key format. API key must contain only alphanumeric characters, dashes, and underscores.',
     )
   }
 
-  // Store as primary API key
-  await maybeRemoveApiKeyFromMacOSKeychain()
-  let savedToKeychain = false
-  if (process.platform === 'darwin') {
-    try {
-      // TODO: migrate to SecureStorage
-      const storageServiceName = getMacOsKeychainStorageServiceName()
-      const username = getUsername()
+  await updateManagedApiKey(apiKey, login)
+}
 
-      // Convert to hexadecimal to avoid any escaping issues
-      const hexValue = Buffer.from(apiKey, 'utf-8').toString('hex')
+export type LoginConfig = Pick<
+  GlobalConfig,
+  'oauthAccount' | 'primaryApiKey' | 'customApiKeyResponses' | 'claudeCodeFirstTokenDate'
+>
 
-      // Use security's interactive mode (-i) with -X (hexadecimal) option
-      // This ensures credentials never appear in process command-line arguments
-      // Process monitors only see "security -i", not the password
-      const command = `add-generic-password -U -a "${username}" -s "${storageServiceName}" -X "${hexValue}"\n`
+export function sameConfiguredLogin(current: LoginConfig, expected: LoginConfig): boolean {
+  return current.primaryApiKey === expected.primaryApiKey &&
+    sameOAuthAccount(current.oauthAccount, expected.oauthAccount)
+}
 
-      await execa('security', ['-i'], {
-        input: command,
-        reject: false,
-      })
+type LoginConfigChange = {
+  before: LoginConfig
+  written: LoginConfig
+  addedApproval?: string
+}
 
-      logEvent('tengu_api_key_saved_to_keychain', {})
-      savedToKeychain = true
-    } catch (e) {
-      logError(e)
-      logEvent('tengu_api_key_keychain_error', {
-        error: errorMessage(
-          e,
-        ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-      })
-      logEvent('tengu_api_key_saved_to_config', {})
-    }
-  } else {
-    logEvent('tengu_api_key_saved_to_config', {})
+function loginConfigFields(current: LoginConfig): LoginConfig {
+  return {
+    oauthAccount: current.oauthAccount,
+    claudeCodeFirstTokenDate: current.claudeCodeFirstTokenDate,
+    primaryApiKey: current.primaryApiKey,
+    customApiKeyResponses: current.customApiKeyResponses,
   }
+}
 
-  const normalizedKey = normalizeApiKeyForConfig(apiKey)
-
-  // Save config with all updates
+function restoreLoginConfig({ before, written, addedApproval }: LoginConfigChange, login?: LoginChange) {
+  // A flush can fail after the new config became visible but before the cache
+  // was updated. A later login owns its account and key, even on this failure.
+  function stillOwnsWrite(current: LoginConfig) {
+    // A refused write can still match the target when both logins lack a profile.
+    return sameConfiguredLogin(current, written) &&
+      !isDeepStrictEqual(loginConfigFields(current), before) &&
+      (!login || login.ownsGrant())
+  }
+  if (!stillOwnsWrite(getGlobalConfig())) return
   saveGlobalConfig(current => {
-    const approved = current.customApiKeyResponses?.approved ?? []
+    if (!stillOwnsWrite(current)) return current
+    let responses = current.customApiKeyResponses
+    if (isDeepStrictEqual(responses, written.customApiKeyResponses)) {
+      responses = before.customApiKeyResponses
+    } else if (addedApproval && responses?.approved?.includes(addedApproval)) {
+      responses = {
+        ...responses,
+        approved: responses.approved.filter(key => key !== addedApproval),
+      }
+    }
     return {
       ...current,
-      // Only save to config if keychain save failed or not on darwin
-      primaryApiKey: savedToKeychain ? current.primaryApiKey : apiKey,
-      customApiKeyResponses: {
-        ...current.customApiKeyResponses,
-        approved: approved.includes(normalizedKey)
-          ? approved
-          : [...approved, normalizedKey],
-        rejected: current.customApiKeyResponses?.rejected ?? [],
-      },
+      oauthAccount: login ? before.oauthAccount : current.oauthAccount,
+      claudeCodeFirstTokenDate: login?.resetFirstTokenDate
+        ? before.claudeCodeFirstTokenDate
+        : current.claudeCodeFirstTokenDate,
+      primaryApiKey: before.primaryApiKey,
+      customApiKeyResponses: responses,
     }
   })
+  const restored = getGlobalConfig()
+  if (!sameConfiguredLogin(restored, before) && stillOwnsWrite(restored)) {
+    throw new Error('Could not restore the previous login configuration.')
+  }
+}
 
-  // Clear memo cache
-  getApiKeyFromConfigOrMacOSKeychain.cache.clear?.()
-  clearLegacyApiKeyPrefetch()
+// Publish the account and its date, fallback key and approval in one write
+// while the previous keychain entry can still be restored.
+async function updateManagedApiKey(apiKey: string | null, login?: LoginChange): Promise<void> {
+  const normalizedKey = apiKey && normalizeApiKeyForConfig(apiKey)
+  const { oauthAccount, primaryApiKey: previousKey } = getGlobalConfig()
+  let restoreKeychain: (() => Promise<void>) | undefined
+  let change: LoginConfigChange | undefined
+  function canRestoreKeychain() {
+    // The absence of a key can also belong to a newer Claude login.
+    refreshGlobalConfigFromDisk()
+    const previous = change?.before ?? { oauthAccount, primaryApiKey: previousKey }
+    return sameConfiguredLogin(getGlobalConfig(), previous) && (!login || login.ownsGrant())
+  }
+  function checkKeychainOwner(previous: string | null) {
+    if (!login) return
+    refreshGlobalConfigFromDisk()
+    login.assertCurrent(getGlobalConfig(), previous)
+  }
+  try {
+    if (process.platform === 'darwin') await ensureKeychainPrefetchCompleted()
+    restoreKeychain = await replaceApiKeyInMacOSKeychain(apiKey, checkKeychainOwner, canRestoreKeychain)
+    const primaryApiKey = restoreKeychain || apiKey === null ? undefined : apiKey
+    saveGlobalConfig(current => {
+      login?.assertCurrent(current)
+      const before = loginConfigFields(current)
+      const written = { ...before, primaryApiKey }
+      if (login) written.oauthAccount = login.account
+      if (login?.resetFirstTokenDate) written.claudeCodeFirstTokenDate = undefined
+      const approved = current.customApiKeyResponses?.approved ?? []
+      const addedApproval = normalizedKey && !approved.includes(normalizedKey) ? normalizedKey : undefined
+      if (addedApproval) {
+        written.customApiKeyResponses = {
+          ...current.customApiKeyResponses,
+          approved: [...approved, addedApproval],
+          rejected: current.customApiKeyResponses?.rejected ?? [],
+        }
+      }
+      // saveGlobalConfig may retry the updater after a locked write throws.
+      change ??= { before, written, addedApproval }
+      return { ...current, ...written }
+    })
+    // The auth-loss guard may refuse a write without throwing.
+    const saved = getGlobalConfig()
+    if (
+      !change || saved.primaryApiKey !== primaryApiKey ||
+      (login?.resetFirstTokenDate && saved.claudeCodeFirstTokenDate !== undefined) ||
+      (normalizedKey && !saved.customApiKeyResponses?.approved?.includes(normalizedKey)) ||
+      (login && !isDeepStrictEqual(saved.oauthAccount, login.account))
+    ) {
+      throw new Error('Could not save the login configuration.')
+    }
+  } catch (error) {
+    refreshGlobalConfigFromDisk()
+    try {
+      if (change) restoreLoginConfig(change, login)
+    } finally {
+      if (restoreKeychain && canRestoreKeychain()) await restoreKeychain()
+    }
+    throw error
+  } finally {
+    getApiKeyFromConfigOrMacOSKeychain.cache.clear?.()
+    clearLegacyApiKeyPrefetch()
+  }
+  if (apiKey) {
+    logEvent(restoreKeychain ? 'tengu_api_key_saved_to_keychain' : 'tengu_api_key_saved_to_config', {})
+  }
 }
 
 export function isCustomApiKeyApproved(apiKey: string): boolean {
@@ -1181,7 +1284,8 @@ export function isCustomApiKeyApproved(apiKey: string): boolean {
   )
 }
 
-export async function removeApiKey(): Promise<void> {
+export async function removeApiKey(login?: LoginChange): Promise<void> {
+  if (login) return updateManagedApiKey(null, login)
   await maybeRemoveApiKeyFromMacOSKeychain()
 
   // Also remove from config instead of returning early, for older clients
@@ -1202,12 +1306,8 @@ export function clearStoredClaudeAIOAuthTokens(): {
 } {
   try {
     const secureStorage = getSecureStorage()
-    const storageData = secureStorage.read() || {}
-
-    if ('claudeAiOauth' in storageData) {
-      delete storageData.claudeAiOauth
-    }
-
+    const storageData = { ...secureStorage.read() }
+    delete storageData.claudeAiOauth
     const result = secureStorage.update(storageData)
     clearOAuthTokenCache()
     return result
@@ -1226,7 +1326,7 @@ async function maybeRemoveApiKeyFromMacOSKeychain(): Promise<void> {
 }
 
 // Function to store OAuth tokens in secure storage
-export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {
+export function saveOAuthTokensIfNeeded(tokens: OAuthTokens, expected?: OAuthTokens): {
   success: boolean
   warning?: string
 } {
@@ -1247,23 +1347,27 @@ export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {
 
   try {
     const storageData = secureStorage.read() || {}
-    const existingOauth = storageData.claudeAiOauth
+    const existing = parseStoredOAuthTokens(storageData.claudeAiOauth)
+    if (expected && !sameOAuthGrant(existing, expected)) {
+      return { success: false, warning: 'Claude OAuth credentials changed during refresh' }
+    }
 
-    storageData.claudeAiOauth = {
+    // Preserve unknown fields and cached plan information only within a grant.
+    // The keychain may return its cached object, so never mutate it before update.
+    const previous = expected !== undefined || existing?.refreshToken === tokens.refreshToken
+      ? existing
+      : null
+    const claudeAiOauth = {
+      ...previous,
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       expiresAt: tokens.expiresAt,
       scopes: tokens.scopes,
-      // Profile fetch in refreshOAuthToken swallows errors and returns null on
-      // transient failures (network, 5xx, rate limit). Don't clobber a valid
-      // stored subscription with null — fall back to the existing value.
-      subscriptionType:
-        tokens.subscriptionType ?? existingOauth?.subscriptionType ?? null,
-      rateLimitTier:
-        tokens.rateLimitTier ?? existingOauth?.rateLimitTier ?? null,
+      subscriptionType: tokens.subscriptionType ?? previous?.subscriptionType ?? null,
+      rateLimitTier: tokens.rateLimitTier ?? previous?.rateLimitTier ?? null,
     }
 
-    const updateStatus = secureStorage.update(storageData)
+    const updateStatus = secureStorage.update({ ...storageData, claudeAiOauth })
 
     if (updateStatus.success) {
       logEvent('tengu_oauth_tokens_saved', { storageBackend })
@@ -1285,6 +1389,11 @@ export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {
     })
     return { success: false, warning: 'Failed to save OAuth tokens' }
   }
+}
+
+function readOAuthGrant(data: unknown): OAuthTokens | null {
+  const tokens = parseStoredOAuthTokens(data)
+  return tokens && { ...tokens, rateLimitTier: tokens.rateLimitTier ?? null }
 }
 
 export const getClaudeAIOAuthTokens = memoize((): OAuthTokens | null => {
@@ -1321,13 +1430,7 @@ export const getClaudeAIOAuthTokens = memoize((): OAuthTokens | null => {
   try {
     const secureStorage = getSecureStorage()
     const storageData = secureStorage.read()
-    const oauthData = storageData?.claudeAiOauth
-
-    if (!oauthData?.accessToken) {
-      return null
-    }
-
-    return oauthData
+    return readOAuthGrant(storageData?.claudeAiOauth)
   } catch (error) {
     logError(error)
     return null
@@ -1370,12 +1473,163 @@ async function invalidateOAuthCacheIfDiskChanged(): Promise<void> {
   }
 }
 
+// Without a profile, a peer rotation needs a retained refresh token. A local
+// exchange also knows which grant produced the new refresh token.
+type OAuthRenewal = { tokens: OAuthTokens; previousRefreshToken: string }
+
 // In-flight dedup: when N claude.ai proxy connectors hit 401 with the same
 // token simultaneously (common at startup — #20930), only one should clear
 // caches and re-read the keychain. Without this, each call's clearOAuthTokenCache()
 // nukes readInFlight in macOsKeychainStorage and triggers a fresh spawn —
 // sync spawns stacked to 800ms+ of blocked render frames.
-const pending401Handlers = new Map<string, Promise<boolean>>()
+const pending401Handlers = new Map<string, Promise<OAuthRenewal | null>>()
+
+const desktopOAuthUpdated = createSignal()
+
+export function onOAuthTokenEnvUpdated(): void {
+  clearOAuthTokenCache()
+  desktopOAuthUpdated.emit()
+}
+
+function desktopGrantId(token: string): string | undefined {
+  if (process.env.CLAUDE_CODE_ENTRYPOINT !== 'claude-desktop' ||
+      !isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) ||
+      process.env.CLAUDE_CODE_OAUTH_TOKEN !== token) return undefined
+  return process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
+}
+
+// Check the live injection as well as the memoized grant. A stored access-only
+// token or a desktop-managed grant does not get CCR's transient auth retries.
+function remoteOAuthSource(token: string) {
+  if (
+    !token.trim() ||
+    !isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) ||
+    process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop' ||
+    isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)
+  ) return
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+    return process.env.CLAUDE_CODE_OAUTH_TOKEN === token ? 'env' : undefined
+  }
+  return getOAuthTokenFromFileDescriptor() === token ? 'fd' : undefined
+}
+
+// SDK default headers override its bearer. Bind only the credential overrides
+// so unrelated tracing header updates do not change the sender.
+function customAuthHeaders() {
+  return process.env.ANTHROPIC_CUSTOM_HEADERS?.split('\n')
+    .filter(line => /^\s*(authorization|x-api-key)\s*:/i.test(line))
+    .join('\n') ?? ''
+}
+
+// Check after reading the bearer: a login can have replaced secure storage
+// while still holding the shared writer lock and showing the old account.
+async function isPublishedOAuthAccount(account: AccountInfo | undefined): Promise<boolean> {
+  try {
+    if (await lockfile.check(getClaudeConfigHomeDir())) return false
+  } catch {
+    return false
+  }
+  return await matchesStoredOAuthAccount(account) &&
+    sameOAuthAccount(getGlobalConfig().oauthAccount, account)
+}
+
+/** Bind retries to the login that supplied the original request. */
+export function captureOAuthRequest(opts?: {
+  allowProfileAuth?: boolean
+  allowDesktopRotation?: boolean
+  forMcpProxy?: boolean
+}) {
+  // The claude.ai proxy uses the stored login even when inference uses an API key.
+  const mcpProxy = opts?.forMcpProxy
+  const subscriber = !mcpProxy && isClaudeAISubscriber()
+  const profileAuth = opts?.allowProfileAuth && hasProfileScope()
+  if (!mcpProxy && !subscriber && !profileAuth) return null
+  const tokens = getClaudeAIOAuthTokens()
+  if (!tokens) return null
+  const mcpScope = mcpProxy && tokens.scopes.includes('user:mcp_servers')
+  const { accessToken, refreshToken } = tokens
+  const desktopGrant = opts?.allowDesktopRotation && desktopGrantId(accessToken)
+  const remoteSource = !refreshToken && remoteOAuthSource(accessToken)
+  const originalHeaders = customAuthHeaders()
+  const injectedUuid = process.env.CLAUDE_CODE_ACCOUNT_UUID ?? ''
+  const account = refreshToken ? getGlobalConfig().oauthAccount : undefined
+  const sender = account && { ...account }
+
+  function sameLogin() {
+    if (!sameOAuthAccount(getGlobalConfig().oauthAccount, sender)) return false
+    if (mcpProxy) {
+      return !mcpScope || getClaudeAIOAuthTokens()?.scopes.includes('user:mcp_servers') === true
+    }
+    return isClaudeAISubscriber() === subscriber && (!profileAuth || hasProfileScope())
+  }
+
+  // Rebuilding a socket doesn't reject the bearer. Accept a peer rotation
+  // only when the original login can still be identified.
+  function isCurrentLogin() {
+    if (!mcpProxy && originalHeaders !== customAuthHeaders()) return false
+    const current = getClaudeAIOAuthTokens()
+    if (!current) return false
+    if (desktopGrant) {
+      return desktopGrantId(current.accessToken) === desktopGrant &&
+        (process.env.CLAUDE_CODE_ACCOUNT_UUID ?? '') === injectedUuid &&
+        isClaudeAISubscriber()
+    }
+    if (remoteSource) {
+      return !current.refreshToken && current.accessToken === accessToken &&
+        remoteOAuthSource(accessToken) === remoteSource &&
+        (process.env.CLAUDE_CODE_ACCOUNT_UUID ?? '') === injectedUuid &&
+        isClaudeAISubscriber()
+    }
+    if (!refreshToken) return !current.refreshToken && current.accessToken === accessToken
+    return sameLogin() && !!current.refreshToken &&
+      (!!sender?.accountUuid || current.refreshToken === refreshToken)
+  }
+
+  return {
+    accessToken,
+    remoteInjected: Boolean(remoteSource),
+    isCurrent: isCurrentLogin,
+    async canRetry() {
+      if (refreshToken && !(await isPublishedOAuthAccount(sender))) return false
+      return isCurrentLogin()
+    },
+    async waitForDesktopRotation(signal?: AbortSignal) {
+      if (!desktopGrant || !process.env.ECHOFLOW_DESKTOP_SERVER_URL ||
+          !process.env.ECHOFLOW_SESSION_ID || desktopGrantId(accessToken) !== desktopGrant ||
+          (process.env.CLAUDE_CODE_ACCOUNT_UUID ?? '') !== injectedUuid) return
+      // The host starts renewal on api_retry. Allow for both its token exchange
+      // (15s) and profile lookup (10s), even when the SDK backoff ends earlier.
+      const updated = new AbortController()
+      const unsubscribe = desktopOAuthUpdated.subscribe(() => updated.abort())
+      try {
+        await sleep(25_000, signal ? AbortSignal.any([signal, updated.signal]) : updated.signal)
+      } finally {
+        unsubscribe()
+      }
+    },
+    async recover() {
+      // A desktop child has no refresh token. Its host can deliver the
+      // replacement over StructuredIO while the SDK is backing off.
+      if (desktopGrant) {
+        const next = process.env.CLAUDE_CODE_OAUTH_TOKEN
+        if (!next || next === accessToken) return null
+        const isCurrent = () => isCurrentLogin() && getClaudeAIOAuthTokens()?.accessToken === next
+        return isCurrent() ? { accessToken: next, isCurrent } : null
+      }
+      if (!refreshToken || !sameLogin()) return null
+      // With no account UUID, only the original grant can prove continuity.
+      const renewed = await recoverRejectedGrant(
+        accessToken,
+        sender?.accountUuid ? undefined : refreshToken,
+      )
+      if (!renewed) return null
+      return {
+        accessToken: renewed.tokens.accessToken,
+        isCurrent: () => sameLogin() && sameOAuthGrant(getClaudeAIOAuthTokens(), renewed.tokens),
+      }
+    },
+  }
+}
 
 /**
  * Handle a 401 "OAuth token has expired" error from the API.
@@ -1390,40 +1644,59 @@ const pending401Handlers = new Map<string, Promise<boolean>>()
  * deduplicated to a single keychain read.
  *
  * @param failedAccessToken - The access token that was rejected with 401
- * @returns true if we now have a valid token, false otherwise
+ * @returns true if a replacement access token is still active after renewal
  */
-export function handleOAuth401Error(
+export async function handleOAuth401Error(
   failedAccessToken: string,
 ): Promise<boolean> {
-  const pending = pending401Handlers.get(failedAccessToken)
-  if (pending) return pending
+  return (await recoverRejectedGrant(failedAccessToken)) !== null
+}
 
-  const promise = handleOAuth401ErrorImpl(failedAccessToken).finally(() => {
-    pending401Handlers.delete(failedAccessToken)
-  })
-  pending401Handlers.set(failedAccessToken, promise)
-  return promise
+async function recoverRejectedGrant(
+  failedAccessToken: string,
+  expectedRefreshToken?: string,
+): Promise<OAuthRenewal | null> {
+  if (!failedAccessToken.trim() || isBareMode() || hasInjectedOAuthToken()) return null
+  const account = getGlobalConfig().oauthAccount
+  let pending = pending401Handlers.get(failedAccessToken)
+  if (!pending) {
+    pending = handleOAuth401ErrorImpl(failedAccessToken, account, expectedRefreshToken).finally(() => {
+      pending401Handlers.delete(failedAccessToken)
+    })
+    pending401Handlers.set(failedAccessToken, pending)
+  }
+
+  // A renewal may rotate only the refresh token. Only a new access token
+  // can recover the rejected request, regardless of who started the renewal.
+  const renewed = await pending
+  if (!renewed || renewed.tokens.accessToken === failedAccessToken) return null
+  // A caller joining an existing refresh may have a different snapshot.
+  if (expectedRefreshToken && renewed.previousRefreshToken !== expectedRefreshToken) return null
+  if (!(await isPublishedOAuthAccount(account))) return null
+  return sameOAuthGrant(getClaudeAIOAuthTokens(), renewed.tokens) ? renewed : null
 }
 
 async function handleOAuth401ErrorImpl(
   failedAccessToken: string,
-): Promise<boolean> {
-  // Clear caches and re-read from keychain (async — sync read blocks ~100ms/call)
-  clearOAuthTokenCache()
-  const currentTokens = await getClaudeAIOAuthTokensAsync()
+  account: AccountInfo | undefined,
+  expectedRefreshToken?: string,
+): Promise<OAuthRenewal | null> {
+  const tokens = await readCurrentOAuthTokens()
+  if (!tokens?.refreshToken || !shouldUseClaudeAIAuth(tokens.scopes)) return null
+  if (expectedRefreshToken && tokens.refreshToken !== expectedRefreshToken) return null
 
-  if (!currentTokens?.refreshToken) {
-    return false
+  if (tokens.accessToken !== failedAccessToken) {
+    const renewed = reusableRotation(tokens, failedAccessToken, account)
+    if (renewed) logEvent('tengu_oauth_401_recovered_from_keychain', {})
+    return renewed
   }
 
-  // If keychain has a different token, another tab already refreshed - use it
-  if (currentTokens.accessToken !== failedAccessToken) {
-    logEvent('tengu_oauth_401_recovered_from_keychain', {})
-    return true
-  }
+  // A server rejection overrides the local expiry for this grant only.
+  return rotateOAuthGrantOnce(tokens, account, 0, true)
+}
 
-  // Same token that failed - force refresh, bypassing local expiration check
-  return checkAndRefreshOAuthTokenIfNeeded(0, true)
+function hasInjectedOAuthToken(): boolean {
+  return Boolean(process.env.CLAUDE_CODE_OAUTH_TOKEN || getOAuthTokenFromFileDescriptor())
 }
 
 /**
@@ -1435,21 +1708,12 @@ export async function getClaudeAIOAuthTokensAsync(): Promise<OAuthTokens | null>
   if (isBareMode()) return null
 
   // Env var and FD tokens are sync and don't hit the keychain
-  if (
-    process.env.CLAUDE_CODE_OAUTH_TOKEN ||
-    getOAuthTokenFromFileDescriptor()
-  ) {
-    return getClaudeAIOAuthTokens()
-  }
+  if (hasInjectedOAuthToken()) return getClaudeAIOAuthTokens()
 
   try {
     const secureStorage = getSecureStorage()
     const storageData = await secureStorage.readAsync()
-    const oauthData = storageData?.claudeAiOauth
-    if (!oauthData?.accessToken) {
-      return null
-    }
-    return oauthData
+    return readOAuthGrant(storageData?.claudeAiOauth)
   } catch (error) {
     logError(error)
     return null
@@ -1483,117 +1747,170 @@ async function checkAndRefreshOAuthTokenIfNeededImpl(
   retryCount: number,
   force: boolean,
 ): Promise<boolean> {
-  const MAX_RETRIES = 5
-
   await invalidateOAuthCacheIfDiskChanged()
-
-  // First check if token is expired with cached value
-  // Skip this check if force=true (server already told us token is bad)
   const tokens = getClaudeAIOAuthTokens()
-  if (!force) {
-    if (!tokens?.refreshToken || !isOAuthTokenExpired(tokens.expiresAt)) {
-      return false
+  if (!tokens?.refreshToken || !shouldUseClaudeAIAuth(tokens.scopes)) return false
+
+  let pending = pending401Handlers.get(tokens.accessToken)
+  if (!pending && !force && !isOAuthTokenExpired(tokens.expiresAt)) return false
+  const account = getGlobalConfig().oauthAccount
+  if (!pending) {
+    const current = await readCurrentOAuthTokens()
+    if (!sameOAuthGrant(current, tokens)) {
+      return reusableRotation(current, tokens.accessToken, account) !== null &&
+        isPublishedOAuthAccount(account)
     }
+    pending = rotateOAuthGrantOnce(tokens, account, retryCount, force)
   }
+  const renewed = await pending
+  return renewed !== null &&
+    (!force || renewed.tokens.accessToken !== tokens.accessToken) &&
+    isPublishedOAuthAccount(account)
+}
 
-  if (!tokens?.refreshToken) {
-    return false
-  }
+function readCurrentOAuthTokens(): Promise<OAuthTokens | null> {
+  clearOAuthTokenCache()
+  return getClaudeAIOAuthTokensAsync()
+}
 
-  if (!shouldUseClaudeAIAuth(tokens.scopes)) {
-    return false
-  }
-
-  // Re-read tokens async to check if they're still expired
-  // Another process might have refreshed them
-  getClaudeAIOAuthTokens.cache?.clear?.()
-  clearKeychainCache()
-  const freshTokens = await getClaudeAIOAuthTokensAsync()
+function reusableRotation(
+  current: OAuthTokens | null,
+  rejected: string,
+  account: AccountInfo | undefined,
+): OAuthRenewal | null {
   if (
-    !freshTokens?.refreshToken ||
-    !isOAuthTokenExpired(freshTokens.expiresAt)
-  ) {
-    return false
-  }
+    current?.refreshToken &&
+    current.accessToken !== rejected &&
+    shouldUseClaudeAIAuth(current.scopes) &&
+    !isOAuthTokenExpired(current.expiresAt) &&
+    sameOAuthAccount(getGlobalConfig().oauthAccount, account)
+  ) return { tokens: current, previousRefreshToken: current.refreshToken }
+  return null
+}
 
-  // Tokens are still expired, try to acquire lock and refresh
+// Expiry checks and 401 handlers can converge on the same single-use refresh
+// token. Keep the original grant across lock retries, even after another login.
+const pendingRotations = new Map<string, Promise<OAuthRenewal | null>>()
+
+function rotateOAuthGrantOnce(
+  tokens: OAuthTokens,
+  account: AccountInfo | undefined,
+  retryCount: number,
+  force: boolean,
+): Promise<OAuthRenewal | null> {
+  const pending = pendingRotations.get(tokens.accessToken)
+  if (pending) return pending
+  const rotation = rotateOAuthGrant(tokens, account, retryCount, force).finally(() => {
+    pendingRotations.delete(tokens.accessToken)
+  })
+  pendingRotations.set(tokens.accessToken, rotation)
+  return rotation
+}
+
+async function rotateOAuthGrant(
+  tokens: OAuthTokens,
+  account: AccountInfo | undefined,
+  retryCount: number,
+  force: boolean,
+): Promise<OAuthRenewal | null> {
+  const maxRetries = 5
   const claudeDir = getClaudeConfigHomeDir()
-  await mkdir(claudeDir, { recursive: true })
-
-  let release
   try {
+    await mkdir(claudeDir, { recursive: true })
     logEvent('tengu_oauth_token_refresh_lock_acquiring', {})
-    release = await lockfile.lock(claudeDir)
-    logEvent('tengu_oauth_token_refresh_lock_acquired', {})
-  } catch (err) {
-    if ((err as { code?: string }).code === 'ELOCKED') {
-      // Another process has the lock, let's retry if we haven't exceeded max retries
-      if (retryCount < MAX_RETRIES) {
-        logEvent('tengu_oauth_token_refresh_lock_retry', {
-          retryCount: retryCount + 1,
+    return await lockfile.withLease(
+      onCompromised => lockfile.lock(claudeDir, { onCompromised }),
+      async lease => {
+        logEvent('tengu_oauth_token_refresh_lock_acquired', {})
+        const current = await readCurrentOAuthTokens()
+        if (
+          !(await matchesStoredOAuthAccount(account)) ||
+          !sameOAuthAccount(getGlobalConfig().oauthAccount, account)
+        ) return null
+        if (!current?.refreshToken || !sameOAuthGrant(current, tokens)) {
+          logEvent('tengu_oauth_token_refresh_race_resolved', {})
+          return reusableRotation(current, tokens.accessToken, account)
+        }
+
+        lease.assertHeld()
+        logEvent('tengu_oauth_token_refresh_starting', {})
+        // Omit scopes so older Claude grants can acquire newly supported scopes.
+        const refreshed = await refreshOAuthToken(current.refreshToken, {
+          existingTokens: current,
         })
-        // Wait a bit before retrying
-        await sleep(1000 + Math.random() * 1000)
-        return checkAndRefreshOAuthTokenIfNeededImpl(retryCount + 1, force)
-      }
-      logEvent('tengu_oauth_token_refresh_lock_retry_limit_reached', {
-        maxRetries: MAX_RETRIES,
-      })
-      return false
-    }
-    logError(err)
-    logEvent('tengu_oauth_token_refresh_lock_error', {
-      error: errorMessage(
-        err,
-      ) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-    })
-    return false
-  }
-  try {
-    // Check one more time after acquiring lock
-    getClaudeAIOAuthTokens.cache?.clear?.()
-    clearKeychainCache()
-    const lockedTokens = await getClaudeAIOAuthTokensAsync()
-    if (
-      !lockedTokens?.refreshToken ||
-      !isOAuthTokenExpired(lockedTokens.expiresAt)
-    ) {
-      logEvent('tengu_oauth_token_refresh_race_resolved', {})
-      return false
-    }
+        if (
+          !(await matchesStoredOAuthAccount(account)) ||
+          isBareMode() ||
+          hasInjectedOAuthToken() ||
+          !sameOAuthAccount(getGlobalConfig().oauthAccount, account) ||
+          (force && refreshed.accessToken === tokens.accessToken &&
+            refreshed.refreshToken === tokens.refreshToken) ||
+          !shouldUseClaudeAIAuth(refreshed.scopes) ||
+          !refreshed.refreshToken ||
+          !refreshed.expiresAt ||
+          refreshed.expiresAt <= Date.now()
+        ) return null
 
-    logEvent('tengu_oauth_token_refresh_starting', {})
-    const refreshedTokens = await refreshOAuthToken(lockedTokens.refreshToken, {
-      // For Claude.ai subscribers, omit scopes so the default
-      // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
-      // (e.g. adding user:file_upload) on refresh without re-login.
-      scopes: shouldUseClaudeAIAuth(lockedTokens.scopes)
-        ? undefined
-        : lockedTokens.scopes,
-    })
-    saveOAuthTokensIfNeeded(refreshedTokens)
-
-    // Clear the cache after refreshing token
-    getClaudeAIOAuthTokens.cache?.clear?.()
-    clearKeychainCache()
-    return true
+        // Re-read even on macOS. saveOAuthTokensIfNeeded compares and writes
+        // the same snapshot synchronously, without yielding to a login/logout.
+        clearOAuthTokenCache()
+        lease.assertHeld()
+        if (!saveOAuthTokensIfNeeded(refreshed, current).success) return null
+        // A fallback write may succeed while an older keychain entry still
+        // wins reads. Only retry a request using a visible replacement.
+        const stored = await readCurrentOAuthTokens()
+        if (
+          !stored || !sameOAuthGrant(stored, refreshed) ||
+          !sameOAuthAccount(getGlobalConfig().oauthAccount, account)
+        ) return null
+        lease.assertHeld()
+        if (refreshed.profile) updateRefreshedProfile(refreshed.profile)
+        return { tokens: stored, previousRefreshToken: current.refreshToken }
+      },
+    )
   } catch (error) {
-    logError(error)
-
-    getClaudeAIOAuthTokens.cache?.clear?.()
-    clearKeychainCache()
-    const currentTokens = await getClaudeAIOAuthTokensAsync()
-    if (currentTokens && !isOAuthTokenExpired(currentTokens.expiresAt)) {
-      logEvent('tengu_oauth_token_refresh_race_recovered', {})
-      return true
+    if (getErrnoCode(error) === 'ELOCKED') {
+      if (retryCount >= maxRetries) {
+        logEvent('tengu_oauth_token_refresh_lock_retry_limit_reached', { maxRetries })
+        return null
+      }
+      logEvent('tengu_oauth_token_refresh_lock_retry', { retryCount: retryCount + 1 })
+      await sleep(1000 + Math.random() * 1000)
+      const current = await readCurrentOAuthTokens()
+      if (!sameOAuthGrant(current, tokens)) {
+        return reusableRotation(current, tokens.accessToken, account)
+      }
+      return rotateOAuthGrant(tokens, account, retryCount + 1, force)
     }
-
-    return false
-  } finally {
-    logEvent('tengu_oauth_token_refresh_lock_releasing', {})
-    await release()
-    logEvent('tengu_oauth_token_refresh_lock_released', {})
+    logError(error)
+    const current = await readCurrentOAuthTokens()
+    const renewed = reusableRotation(current, tokens.accessToken, account)
+    if (renewed) logEvent('tengu_oauth_token_refresh_race_recovered', {})
+    return renewed
   }
+}
+
+function updateRefreshedProfile({ account, organization }: OAuthProfileResponse): void {
+  saveGlobalConfig(current => {
+    const previous = current.oauthAccount
+    if (
+      !previous ||
+      previous.accountUuid !== account.uuid ||
+      (previous.organizationUuid && previous.organizationUuid !== organization.uuid)
+    ) return current
+
+    return {
+      ...current,
+      oauthAccount: {
+        ...previous,
+        displayName: account.display_name || previous.displayName,
+        accountCreatedAt: account.created_at ?? previous.accountCreatedAt,
+        hasExtraUsageEnabled: organization.has_extra_usage_enabled ?? previous.hasExtraUsageEnabled,
+        billingType: organization.billing_type ?? previous.billingType,
+        subscriptionCreatedAt: organization.subscription_created_at ?? previous.subscriptionCreatedAt,
+      },
+    }
+  })
 }
 
 export function isClaudeAISubscriber(): boolean {
@@ -1677,11 +1994,10 @@ export function getOauthAccountInfo(): AccountInfo | undefined {
  */
 export function getOauthAccountUuid(): string {
   if (!isAnthropicAuthEnabled()) return ''
-  return (
-    process.env.CLAUDE_CODE_ACCOUNT_UUID?.trim() ||
-    getGlobalConfig().oauthAccount?.accountUuid ||
-    ''
-  )
+  const injected = process.env.CLAUDE_CODE_ACCOUNT_UUID?.trim()
+  if (injected) return injected
+  if (isManagedOAuthContext() && process.env.CLAUDE_CODE_OAUTH_TOKEN) return ''
+  return getGlobalConfig().oauthAccount?.accountUuid ?? ''
 }
 
 /**
@@ -2048,7 +2364,7 @@ export function getAccountInformation() {
  * Result of org validation — either success or a descriptive error.
  */
 export type OrgValidationResult =
-  | { valid: true }
+  | { valid: true; message?: never }
   | { valid: false; message: string }
 
 /**

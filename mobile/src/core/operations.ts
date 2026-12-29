@@ -5,6 +5,7 @@ import type { TaskExecution, TaskNotificationConfig, TaskNotificationPolicy, Tas
 
 export type RewindMode = 'both' | 'conversation' | 'code'
 export type Checkpoint = {
+  previewToken?: string
   target: {
     targetUserMessageId: string
     userMessageIndex: number
@@ -97,11 +98,12 @@ export function rewind(
   target: Checkpoint['target'],
   mode: RewindMode,
   dryRun: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  previewToken?: string
 ) {
   return client.post<Checkpoint>(
     `${sessionPath(id)}/rewind`,
-    { targetUserMessageId: target.targetUserMessageId, mode, dryRun },
+    { targetUserMessageId: target.targetUserMessageId, mode, dryRun, previewToken },
     { timeoutMs: 60000, signal }
   )
 }

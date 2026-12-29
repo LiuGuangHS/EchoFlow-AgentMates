@@ -10,6 +10,7 @@
  *  - GET /api/v1/skills/{slug}/file?path=          → 302 redirect to Tencent COS (follow)
  */
 
+import { skillhubVerdict } from './catalog/catalogSnapshot.js'
 import {
   getProviderBase,
   providerFetch,
@@ -20,8 +21,10 @@ import {
   detectMarketLanguage,
   MARKET_ERROR_CODES,
   MARKET_LIMITS,
+  MARKET_OWNER_PATTERN,
   MarketUpstreamError,
   meaningfulChangelog,
+  sanitizeDirName,
   skillId,
   type MarketProvider,
   type NormalizedSkill,
@@ -52,6 +55,7 @@ type SkillhubListItem = {
   source?: string
   upstream_url?: string
   verified?: boolean
+  securityReports?: SkillhubSecurityReports
   version?: string
   updated_at?: number
 }
@@ -70,15 +74,13 @@ type SkillhubDetail = {
   securityReports?: SkillhubSecurityReports
 }
 
-const BENIGN_STATUSES = new Set(['benign', 'safe', 'clean'])
-
 function mapSecurity(
   reports: SkillhubSecurityReports | undefined,
   verified: boolean | undefined,
 ): { status: SecurityStatus; reports: SecurityReport[] } {
   const normalized: SecurityReport[] = []
   for (const [vendor, report] of Object.entries(reports ?? {})) {
-    if (!report?.status) continue
+    if (typeof report?.status !== 'string' || !report.status) continue
     normalized.push({
       vendor,
       status: report.status,
@@ -86,26 +88,31 @@ function mapSecurity(
       reportUrl: report.reportUrl,
     })
   }
-  if (normalized.length === 0) return { status: 'unknown', reports: normalized }
-  const anyFlagged = normalized.some((r) => !BENIGN_STATUSES.has(r.status.toLowerCase()))
-  if (anyFlagged) return { status: 'flagged', reports: normalized }
-  return { status: verified ? 'verified' : 'benign', reports: normalized }
+  // Publisher verification alone says nothing about the files in this release.
+  const { verdict } = skillhubVerdict({ securityReports: reports, skill: { verified: verified === true } })
+  if (verdict === 'malicious' || verdict === 'suspicious') return { status: 'flagged', reports: normalized }
+  return { status: verdict === 'clean' ? 'benign' : verdict, reports: normalized }
 }
 
 function parseUpstream(item: SkillhubListItem): NormalizedSkill['upstream'] {
-  if (item.source !== 'clawhub' || !item.upstream_url) return undefined
-  // upstream_url looks like https://clawhub.ai/{owner}/{slug} — the trailing segment is the slug.
+  if (item.source !== 'clawhub' || typeof item.upstream_url !== 'string') return undefined
   try {
-    const segments = new URL(item.upstream_url).pathname.split('/').filter(Boolean)
-    const slug = segments[segments.length - 1]
-    if (slug) return { source: 'clawhub', slug }
+    const url = new URL(item.upstream_url)
+    // Only the canonical public path identifies a mirror. Reject credentials,
+    // query overrides and dot segments that URL would otherwise normalize away.
+    if (url.origin !== 'https://clawhub.ai' || item.upstream_url !== url.origin + url.pathname) return undefined
+    const match = /^\/([^/]+)\/([^/]+)\/?$/.exec(url.pathname)
+    const owner = match?.[1]
+    const slug = match?.[2]
+    if (!owner || !MARKET_OWNER_PATTERN.test(owner) || !slug || !sanitizeDirName(slug)) return undefined
+    return { source: 'clawhub', slug, owner }
   } catch {
-    // Malformed upstream URL — treat as a native entry.
+    return undefined
   }
-  return undefined
 }
 
 function normalizeListItem(item: SkillhubListItem): NormalizedSkill {
+  const security = mapSecurity(item.securityReports, item.verified)
   const tags: string[] = []
   for (const sub of item.subCategories ?? []) {
     if (sub?.name) tags.push(sub.name)
@@ -127,11 +134,10 @@ function normalizeListItem(item: SkillhubListItem): NormalizedSkill {
     version: item.version,
     updatedAt: item.updated_at,
     iconUrl: item.iconUrl || undefined,
-    // List responses carry no security reports — `verified` is the only signal;
-    // the detail endpoint refines this to benign/flagged via securityReports.
-    securityStatus: item.verified ? 'verified' : 'unknown',
+    securityStatus: security.status,
+    securityReports: security.reports.length ? security.reports : undefined,
     requiresApiKey: item.labels?.requires_api_key === 'true',
-    verified: item.verified,
+    verified: typeof item.verified === 'boolean' ? item.verified : undefined,
     upstream: parseUpstream(item),
     installState: 'installable',
   }
@@ -184,11 +190,15 @@ export const skillhubProvider: MarketProvider = {
       'skillhub',
       new URL(`/api/v1/skills/${encodeURIComponent(slug)}`, base).toString(),
     )
-    if (!data.skill?.slug) {
-      throw new MarketUpstreamError('skillhub', MARKET_ERROR_CODES.upstreamBadResponse, 'skillhub detail missing skill')
+    if (data.skill?.slug !== slug) {
+      throw new MarketUpstreamError('skillhub', MARKET_ERROR_CODES.upstreamBadResponse, 'skillhub detail does not match the requested skill')
     }
 
-    const item = normalizeListItem(data.skill)
+    const item = normalizeListItem({ ...data.skill, securityReports: data.securityReports ?? data.skill.securityReports })
+    if ((data.owner?.handle && item.author.handle && data.owner.handle !== item.author.handle) ||
+        (data.latestVersion?.version && item.version && data.latestVersion.version !== item.version)) {
+      throw new MarketUpstreamError('skillhub', MARKET_ERROR_CODES.upstreamBadResponse, 'skillhub returned a conflicting release')
+    }
     if (data.skill.stats) {
       item.stats = {
         downloads: data.skill.stats.downloads ?? item.stats.downloads,
@@ -196,14 +206,13 @@ export const skillhubProvider: MarketProvider = {
         stars: data.skill.stats.stars ?? item.stats.stars,
       }
     }
-    const security = mapSecurity(data.securityReports, data.skill.verified)
     const version = data.latestVersion?.version || item.version
     const changelog = meaningfulChangelog(data.latestVersion?.changelog)
     const publishedAt = data.latestVersion?.createdAt
 
     let files: ProviderFileEntry[] = []
     try {
-      files = await skillhubProvider.listFiles(slug)
+      files = await skillhubProvider.listFiles(slug, version)
     } catch {
       // File list is best-effort at detail time; install re-fetches it.
     }
@@ -233,8 +242,6 @@ export const skillhubProvider: MarketProvider = {
         displayName: data.owner?.displayName,
         avatarUrl: data.owner?.image || undefined,
       },
-      securityStatus: security.status,
-      securityReports: security.reports.length ? security.reports : undefined,
       description,
       files: files.map((f) => ({
         path: f.path,
@@ -248,12 +255,15 @@ export const skillhubProvider: MarketProvider = {
     }
   },
 
-  async listFiles(slug): Promise<ProviderFileEntry[]> {
+  async listFiles(slug, version): Promise<ProviderFileEntry[]> {
     const base = getProviderBase('skillhub')
-    const data = await providerFetchJson<{ count?: number; files?: Array<{ path: string; sha256?: string; size: number }> }>(
+    const data = await providerFetchJson<{ version?: string; files?: ProviderFileEntry[] }>(
       'skillhub',
       new URL(`/api/v1/skills/${encodeURIComponent(slug)}/files`, base).toString(),
     )
+    if (version && data.version && data.version !== version) {
+      throw new MarketUpstreamError('skillhub', MARKET_ERROR_CODES.upstreamBadResponse, 'skillhub files belong to another release')
+    }
     if (!Array.isArray(data.files)) {
       throw new MarketUpstreamError('skillhub', MARKET_ERROR_CODES.upstreamBadResponse, 'skillhub files missing list')
     }

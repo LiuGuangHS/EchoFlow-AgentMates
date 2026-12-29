@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { getConversationFindController } from '../search/conversationFindBridge'
 import { FindInPageModal } from '../search/FindInPageModal'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -538,6 +538,69 @@ describe('AgentTeamsCommunicationFeed', () => {
       expect(mountedIds()).toHaveLength(REVEAL_PAGE_SIZE)
     })
 
+    it('keeps the same line through paging and live inserts until the reader returns to the top', () => {
+      const position = { current: null }
+      const feed = (count: number, active = true) => (
+        <AgentTeamsCommunicationFeed snapshot={snapshot(longHistory(count))} position={position} active={active} />
+      )
+      const view = render(feed(REVEAL_PAGE_SIZE))
+      const last = () => screen.getByTestId('agent-teams-message-m-0')
+      const list = () => last().closest<HTMLElement>('.overflow-y-auto')!
+      const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (!this.hasAttribute('data-find-row')) return new DOMRect(0, 0, 300, 80)
+        const index = Array.from(this.parentElement!.children).indexOf(this)
+        return new DOMRect(0, index * 100 - list().scrollTop, 300, 100)
+      })
+      onTestFinished(() => rect.mockRestore())
+      const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+      Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: last })
+      onTestFinished(() => {
+        if (hit) Object.defineProperty(document, 'elementFromPoint', hit)
+        else Reflect.deleteProperty(document, 'elementFromPoint')
+      })
+
+      list().scrollTop = (REVEAL_PAGE_SIZE - 1) * 100 + 13
+      fireEvent.scroll(list())
+      expect(last().getBoundingClientRect().top).toBe(-13)
+      view.rerender(<></>)
+      view.rerender(feed(REVEAL_PAGE_SIZE + 1, false))
+      view.rerender(feed(REVEAL_PAGE_SIZE + 1))
+      expect(last().getBoundingClientRect().top).toBe(-13)
+      view.rerender(feed(REVEAL_PAGE_SIZE + 2))
+      expect(last().getBoundingClientRect().top).toBe(-13)
+
+      list().scrollTop = 0
+      fireEvent.scroll(list())
+      view.rerender(feed(REVEAL_PAGE_SIZE + 3))
+      expect(list().scrollTop).toBe(0)
+    })
+
+    it('releases the feed bookmark when its row disappears and only exposes the active keyboard scroller', () => {
+      const rows = longHistory(20)
+      const feed = (messages: TeamWorkbenchMessage[], active = true) => (
+        <AgentTeamsCommunicationFeed snapshot={snapshot(messages)} active={active} />
+      )
+      const view = render(feed(rows))
+      const scroller = screen.getByTestId('agent-teams-message-m-5').closest<HTMLElement>('.overflow-y-auto')!
+      const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+      Object.defineProperty(document, 'elementFromPoint', {
+        configurable: true, value: () => screen.getByTestId('agent-teams-message-m-5'),
+      })
+      onTestFinished(() => {
+        if (hit) Object.defineProperty(document, 'elementFromPoint', hit)
+        else Reflect.deleteProperty(document, 'elementFromPoint')
+      })
+      scroller.focus()
+      expect(document.activeElement).toBe(scroller)
+      scroller.scrollTop = 420
+      fireEvent.scroll(scroller)
+      view.rerender(feed(rows, false))
+      expect(scroller.tabIndex).toBe(-1)
+      view.rerender(feed(rows.slice(6)))
+      expect(scroller.scrollTop).toBe(0)
+      expect(scroller.tabIndex).toBe(0)
+    })
+
     it('leaves mounted rows alone when re-rendered with the same snapshot', () => {
       const history = snapshot(longHistory(553))
       const onFocusTask = vi.fn()
@@ -803,6 +866,44 @@ describe('AgentTeamsCommunicationFeed', () => {
       expect(activeRange()?.startOffset).toBe(10)
       fireEvent.keyDown(field, { key: 'Enter' })
       expect(findCount()).toBe('1 / 4')
+      expect(activeRow()).toBe('late')
+    })
+
+    it('restores the exact hit across a closed narrow pane only for the same search', async () => {
+      const position = { current: null }
+      const history = [
+        message({ id: 'older', text: 'zebra and zebra' }),
+        message({ id: 'newer', text: 'zebra' }),
+        message({ id: 'late', text: 'zebra' }),
+      ]
+      const panel = (count: number) => (
+        <>
+          {count > 0 && <AgentTeamsCommunicationFeed snapshot={snapshot(history.slice(0, count))} position={position} />}
+          <FindInPageModal open onClose={() => {}} />
+        </>
+      )
+      const view = render(panel(2))
+      const field = screen.getByPlaceholderText('Find')
+      fireEvent.change(field, { target: { value: 'zebra' } })
+      await waitFor(() => expect(findCount()).toBe('1 / 3'))
+      fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+      expect(activeRange()?.startOffset).toBe(10)
+      view.rerender(panel(0))
+      expect(getConversationFindController()).toBeNull()
+      view.rerender(panel(3))
+      await waitFor(() => expect(findCount()).toBe('4 / 4'))
+      expect(activeRow()).toBe('older')
+      expect(activeRange()?.startOffset).toBe(10)
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(activeRow()).toBe('late')
+
+      fireEvent.keyDown(field, { key: 'Enter' })
+      view.rerender(panel(0))
+      fireEvent.change(field, { target: { value: '' } })
+      await waitFor(() => expect(findCount()).toBe(''))
+      fireEvent.change(field, { target: { value: 'zebra' } })
+      view.rerender(panel(3))
+      await waitFor(() => expect(findCount()).toBe('1 / 4'))
       expect(activeRow()).toBe('late')
     })
 

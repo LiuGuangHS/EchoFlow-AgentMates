@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { sessionCollaborationTools } from './SessionCollaborationTool.js'
 import { callSessionBridge } from './bridge.js'
 import { currentEnvName } from '../../shared/brandCompatibility.js'
@@ -26,36 +26,39 @@ test('batch creation bounds tasks and accepts exact provider/model identities', 
 async function withBridge(run: () => Promise<void>) {
   const names = [currentEnvName('DESKTOP_SERVER_URL'), currentEnvName('SESSION_COLLABORATION_TOKEN'), currentEnvName('SESSION_ID')] as const
   const original = names.map(name => process.env[name])
-  const fetchBefore = globalThis.fetch
   try {
     process.env.ECHOFLOW_DESKTOP_SERVER_URL = 'http://127.0.0.1:12345'
     process.env.ECHOFLOW_SESSION_COLLABORATION_TOKEN = 'fixture-token'
     process.env.ECHOFLOW_SESSION_ID = 'fixture-parent'
     await run()
   } finally {
-    globalThis.fetch = fetchBefore
     names.forEach((name, index) => { if (original[index] === undefined) delete process.env[name]; else process.env[name] = original[index] })
   }
 }
 
 test('a read-only collaboration rejection reaches the tool without leaking an unrelated error body', async () => {
   await withBridge(async () => {
-    globalThis.fetch = (async () => Response.json({ error: 'FORBIDDEN', message: 'Read-only session' }, { status: 403 })) as typeof fetch
+    using request = spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ error: 'FORBIDDEN', message: 'Read-only session' }, { status: 403 }),
+    )
     await expect(callSessionBridge('send', {})).rejects.toThrow('failed (403): Read-only session')
-    globalThis.fetch = (async () => new Response('internal detail', { status: 500 })) as typeof fetch
+    request.mockResolvedValue(new Response('internal detail', { status: 500 }))
     await expect(callSessionBridge('send', {})).rejects.toThrow(/^Session collaboration send failed \(500\)$/)
+    expect(request).toHaveBeenCalledTimes(2)
   })
 })
 
 test('pending proposals yield the turn and explicit quotes get the actual latest human message identity', async () => {
   const { consumeUserDecisionTurnPause } = await import('../../utils/userDecisionTurnBoundary.js')
-  const payloads: any[] = []
+  const payloads: unknown[] = []
   let requiresReview = true
   await withBridge(async () => {
-    globalThis.fetch = (async (_url, options) => {
-      payloads.push(JSON.parse(String(options?.body)))
+    const transport: { fetch(...args: Parameters<typeof fetch>): Promise<Response> } = globalThis
+    using request = spyOn(transport, 'fetch').mockImplementation(async (_url, options) => {
+      if (typeof options?.body !== 'string') throw new Error('Expected a JSON session request')
+      payloads.push(JSON.parse(options.body))
       return Response.json({ state: requiresReview ? 'review' : 'launched', requiresReview })
-    }) as typeof fetch
+    })
     const controller = new AbortController()
     const context = {
       abortController: controller, toolUseId: 'call-1',
@@ -66,12 +69,13 @@ test('pending proposals yield the turn and explicit quotes get the actual latest
     } as never
     const tool = sessionCollaborationTools.find(tool => tool.name === 'CreateSessions')!
     await tool.call({ sessions: [{ prompt: 'review' }] } as never, context)
-    expect(payloads[0].requestId).toBe('call-1')
+    expect(payloads[0]).toHaveProperty('requestId', 'call-1')
     expect(consumeUserDecisionTurnPause(controller)).toBe(true)
     expect(consumeUserDecisionTurnPause(controller)).toBe(false)
     requiresReview = false
     await tool.call({ sessions: [{ prompt: 'review', runtime: { providerId: 'provider-a', modelId: 'A' }, userInstruction: { quote: 'Use A for review' } }] } as never, context)
-    expect(payloads[1].sessions[0].userInstruction).toEqual({ messageId: 'human-id', quote: 'Use A for review' })
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(payloads[1]).toHaveProperty('sessions.0.userInstruction', { messageId: 'human-id', quote: 'Use A for review' })
     expect(consumeUserDecisionTurnPause(controller)).toBe(false)
   })
 })

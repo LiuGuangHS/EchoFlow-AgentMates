@@ -1,5 +1,6 @@
-import { expect, test } from 'bun:test'
+import { expect, onTestFinished, test } from 'bun:test'
 import { writeOnce } from './mobileRuntime'
+import { withMobileServer } from './mobileRuntimeSmoke'
 
 const prompt = '请把待办清单写入 tasks.md'
 const tools = [{ name: 'Write' }]
@@ -29,4 +30,57 @@ test('a phone write result must belong to the issued tool call', () => {
   expect(reply({ messages: [{ role: 'user', content: [other] }] })).toMatchObject(neutral)
   expect(reply({ messages: [{ role: 'assistant', content: [result] }] })).toMatchObject(neutral)
   expect(reply({ messages: [{ role: 'user', content: [other, result] }] })).toMatchObject({ content: [text('已写入 tasks.md。')] })
+})
+
+function serverOnEof(code: number) {
+  const child = Bun.spawn([
+    process.execPath, '--no-env-file', '--no-install', '-e',
+    `await Bun.stdin.text()\nprocess.exit(${code})`,
+  ], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  onTestFinished(async () => {
+    if (child.exitCode === null) child.kill('SIGKILL')
+    await child.exited
+  })
+  return child
+}
+
+test('a successful mobile scenario waits for clean server EOF', async () => {
+  const child = serverOnEof(0)
+  await withMobileServer(child, 'fixture-token', async () => {})
+  expect(child.exitCode).toBe(0)
+})
+
+test('an early return after cold restart still rejects nonzero server exit', async () => {
+  const child = serverOnEof(23)
+  await expect(withMobileServer(child, 'fixture-token', async () => {
+    return
+  })).rejects.toThrow('server failed to exit on stdin EOF')
+  expect(child.exitCode).toBe(23)
+})
+
+test('startup failure survives a rejected shutdown and nonzero server exit', async () => {
+  const child = serverOnEof(23)
+  const startup = new Error('fixture startup failed')
+  let shutdownAttempted = false
+  await expect(withMobileServer(child, 'fixture-token', () => {
+    throw startup
+  }, async () => {
+    shutdownAttempted = true
+    throw new Error('fixture shutdown failed')
+  })).rejects.toBe(startup)
+  expect(shutdownAttempted).toBeTrue()
+  expect(child.exitCode).toBe(23)
+})
+
+test('a failed dispose still stops the fixture and takes precedence over a bad exit', async () => {
+  const child = serverOnEof(23)
+  const dispose = new Error('dispose failed')
+  let stopped = false
+  await expect(withMobileServer(child, 'fixture-token', async () => {}, () => {
+    throw dispose
+  }, async () => {
+    stopped = true
+  })).rejects.toBe(dispose)
+  expect(stopped).toBeTrue()
+  expect(child.exitCode).toBe(23)
 })

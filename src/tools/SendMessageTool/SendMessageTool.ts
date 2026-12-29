@@ -20,6 +20,8 @@ import { truncate } from '../../utils/format.js'
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { parseAddress } from '../../utils/peerAddress.js'
+import { canDiscoverPeers, getBridgePeerSender, getLocalPeerSender } from '../../utils/peerMessaging.js'
+import { toExternalPermissionMode } from '../../utils/permissions/PermissionMode.js'
 import { semanticBoolean } from '../../utils/semanticBoolean.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import type { BackendType } from '../../utils/swarm/backends/types.js'
@@ -45,6 +47,7 @@ import {
   createShutdownRejectedMessage,
   createShutdownRequestMessage,
   isStructuredProtocolMessage,
+  type PlanApprovalResponseMessage,
   writeToMailbox,
 } from '../../utils/teammateMailbox.js'
 import { resumeAgentBackground } from '../AgentTool/resumeAgent.js'
@@ -79,7 +82,7 @@ const standardInputSchema = lazySchema(() =>
     to: z
       .string()
       .describe(
-        feature('UDS_INBOX')
+        canDiscoverPeers()
           ? 'Recipient: teammate name, "*" for broadcast, "uds:<socket-path>" for a local peer, or "bridge:<session-id>" for a Remote Control peer (use ListPeers to discover)'
           : 'Recipient: teammate name, or "*" for broadcast to all teammates',
       ),
@@ -106,6 +109,9 @@ function inputSchema() {
 type InputSchema = ReturnType<typeof inputSchema>
 
 export type Input = z.infer<InputSchema>
+
+const peerUnavailable = 'Cross-session messaging is unavailable in this build.'
+const peerTextOnly = 'structured messages cannot be sent cross-session — only plain text'
 
 function getLeanMessageError(input: Input): string | undefined {
   if (typeof input.message !== 'string' || isStructuredProtocolMessage(input.message)) {
@@ -708,15 +714,15 @@ async function handlePlanApproval(
     )
   }
 
-  const leaderMode = appState.toolPermissionContext.mode
-  const modeToInherit = leaderMode === 'plan' ? 'default' : leaderMode
-
-  const approvalResponse = {
+  const leaderMode = toExternalPermissionMode(appState.toolPermissionContext.mode)
+  const approvalResponse: PlanApprovalResponseMessage = {
     type: 'plan_approval_response',
     requestId,
     approved: true,
     timestamp: new Date().toISOString(),
-    permissionMode: modeToInherit,
+    // Approval exits plan mode. The mailbox's SDK mode set excludes CLI auto.
+    permissionMode:
+      leaderMode === 'plan' || leaderMode === 'auto' ? 'default' : leaderMode,
   }
 
   const written = await writeToMailbox(
@@ -913,18 +919,13 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
           errorCode: 9,
         }
       }
-      if (feature('UDS_INBOX') && parseAddress(input.to).scheme === 'bridge') {
-        // Structured-message rejection first — it's the permanent constraint.
-        // Showing "not connected" first would make the user reconnect only to
-        // hit this error on retry.
+      if (addr.scheme !== 'other') {
         if (typeof input.message !== 'string') {
-          return {
-            result: false,
-            message:
-              'structured messages cannot be sent cross-session — only plain text',
-            errorCode: 9,
-          }
+          return { result: false, message: peerTextOnly, errorCode: 9 }
         }
+        const send = addr.scheme === 'bridge' ? getBridgePeerSender() : getLocalPeerSender()
+        if (!send) return { result: false, message: peerUnavailable, errorCode: 9 }
+        if (addr.scheme === 'uds') return { result: true }
         // postInterClaudeMessage derives from= via getReplBridgeHandle() —
         // check handle directly for the init-timing window. Also check
         // isReplBridgeActive() to reject outbound-only (CCR mirror) mode
@@ -937,16 +938,6 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
             errorCode: 9,
           }
         }
-        return { result: true }
-      }
-      if (
-        feature('UDS_INBOX') &&
-        parseAddress(input.to).scheme === 'uds' &&
-        typeof input.message === 'string'
-      ) {
-        // UDS cross-session send: summary isn't rendered (UI.tsx returns null
-        // for string messages), so don't require it. Structured messages fall
-        // through to the rejection below.
         return { result: true }
       }
       if (typeof input.message === 'string') {
@@ -972,14 +963,6 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
         return {
           result: false,
           message: 'structured messages cannot be broadcast (to: "*")',
-          errorCode: 9,
-        }
-      }
-      if (feature('UDS_INBOX') && parseAddress(input.to).scheme !== 'other') {
-        return {
-          result: false,
-          message:
-            'structured messages cannot be sent cross-session — only plain text',
           errorCode: 9,
         }
       }
@@ -1036,9 +1019,12 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
         const error = getLeanMessageError(input)
         if (error) return { data: { success: false, message: error } }
       }
-      if (feature('UDS_INBOX') && typeof input.message === 'string') {
-        const addr = parseAddress(input.to)
+      const addr = parseAddress(input.to)
+      if (addr.scheme !== 'other') {
+        if (typeof input.message !== 'string') return { data: { success: false, message: peerTextOnly } }
         if (addr.scheme === 'bridge') {
+          const postInterClaudeMessage = getBridgePeerSender()
+          if (!postInterClaudeMessage) return { data: { success: false, message: peerUnavailable } }
           // Re-check handle — checkPermissions blocks on user approval (can be
           // minutes). validateInput's check is stale if the bridge dropped
           // during the prompt wait; without this, from="unknown" ships.
@@ -1051,10 +1037,6 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
               },
             }
           }
-          /* eslint-disable @typescript-eslint/no-require-imports */
-          const { postInterClaudeMessage } =
-            require('../../bridge/peerSessions.js') as typeof import('../../bridge/peerSessions.js')
-          /* eslint-enable @typescript-eslint/no-require-imports */
           const result = await postInterClaudeMessage(
             addr.target,
             input.message,
@@ -1070,10 +1052,8 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
           }
         }
         if (addr.scheme === 'uds') {
-          /* eslint-disable @typescript-eslint/no-require-imports */
-          const { sendToUdsSocket } =
-            require('../../utils/udsClient.js') as typeof import('../../utils/udsClient.js')
-          /* eslint-enable @typescript-eslint/no-require-imports */
+          const sendToUdsSocket = getLocalPeerSender()
+          if (!sendToUdsSocket) return { data: { success: false, message: peerUnavailable } }
           try {
             await sendToUdsSocket(addr.target, input.message)
             const preview = input.summary || truncate(input.message, 50)

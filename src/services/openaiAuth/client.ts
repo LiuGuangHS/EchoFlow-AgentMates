@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto'
 import { generateCodeChallenge } from '../oauth/crypto.js'
 import type {
+  OpenAIFetch,
   OpenAIJwtClaims,
   OpenAIOAuthTokenResponse,
   OpenAIOAuthTokens,
@@ -31,6 +32,7 @@ const OPENAI_TOKEN_REQUEST_HEADERS = {
 } as const
 
 export type OpenAITokenFetchOptions = {
+  fetchOverride?: OpenAIFetch
   proxyUrl?: string | null
   timeoutMs?: number
 }
@@ -78,10 +80,9 @@ export async function exchangeOpenAICodeForTokens(input: {
   code: string
   redirectUri: string
   codeVerifier: string
-  proxyUrl?: string | null
-  timeoutMs?: number
-}): Promise<OpenAIOAuthTokenResponse> {
-  const response = await fetch(
+} & OpenAITokenFetchOptions): Promise<OpenAIOAuthTokenResponse> {
+  const request = input.fetchOverride ?? globalThis.fetch
+  const response = await request(
     `${OPENAI_AUTH_ISSUER}/oauth/token`,
     buildOpenAITokenFetchInit(
       {
@@ -110,7 +111,8 @@ export async function refreshOpenAITokens(
   refreshToken: string,
   options: OpenAITokenFetchOptions = {},
 ): Promise<OpenAIOAuthTokenResponse> {
-  const response = await fetch(
+  const request = options.fetchOverride ?? globalThis.fetch
+  const response = await request(
     `${OPENAI_AUTH_ISSUER}/oauth/token`,
     buildOpenAITokenFetchInit(
       {

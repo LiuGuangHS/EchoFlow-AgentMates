@@ -20,7 +20,8 @@ export type CronTask = TaskOptions & {
   description?: string
   cron: string
   prompt: string
-  enabled: boolean
+  /** An omitted flag is enabled by default, including on legacy records. */
+  enabled?: boolean
   recurring?: boolean
   permanent?: boolean
   createdAt: number
@@ -68,5 +69,6 @@ export type TaskRun = {
   exitCode?: number
   durationMs?: number
   sessionId?: string
+  notificationPolicy?: TaskNotificationPolicy
   notificationDecision?: 'notify' | 'silent'
 }

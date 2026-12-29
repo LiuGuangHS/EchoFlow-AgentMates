@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod/v4'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
 import { getEmptyToolPermissionContext, type ToolUseContext } from '../../Tool.js'
+import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
+import { createAssistantMessage } from '../../utils/messages.js'
+import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import { windowsPathToPosixPath } from '../../utils/windowsPaths.js'
 import { FileReadTool } from '../FileReadTool/FileReadTool.js'
 import { FileWriteTool } from './FileWriteTool.js'
@@ -31,16 +35,40 @@ afterEach(async () => {
 })
 
 function context(deniedPath?: string): ToolUseContext {
-  const permissions = getEmptyToolPermissionContext()
-  if (deniedPath) {
-    const absoluteRulePath = process.platform === 'win32' ? windowsPathToPosixPath(deniedPath) : deniedPath
-    permissions.alwaysDenyRules.session = [`Edit(/${absoluteRulePath})`]
+  const absoluteRulePath = deniedPath && process.platform === 'win32'
+    ? windowsPathToPosixPath(deniedPath)
+    : deniedPath
+  let state: AppState = {
+    ...getDefaultAppState(),
+    toolPermissionContext: {
+      ...getEmptyToolPermissionContext(),
+      alwaysDenyRules: absoluteRulePath ? { session: [`Edit(/${absoluteRulePath})`] } : {},
+    },
   }
   return {
-    readFileState: new Map(), abortController: new AbortController(),
+    options: {
+      mainLoopModel: 'test-model', agentDefinitions: state.agentDefinitions,
+      commands: [], tools: [FileReadTool, FileWriteTool], mcpClients: [], mcpResources: {},
+      thinkingConfig: { type: 'disabled' }, isNonInteractiveSession: true, debug: false, verbose: false,
+    },
+    readFileState: createFileStateCacheWithSizeLimit(),
+    abortController: new AbortController(),
+    messages: [],
+    getAppState: () => state,
+    setAppState: update => { state = update(state) },
+    setInProgressToolUseIDs: () => {},
+    setResponseLength: () => {},
     updateFileHistoryState: () => {},
-    getAppState: () => ({ toolPermissionContext: permissions }),
-  } as unknown as ToolUseContext
+    updateAttributionState: () => {},
+  }
+}
+
+function writeFileWithTool(input: Parameters<typeof FileWriteTool.call>[0], ctx: ToolUseContext) {
+  const toolUseId = crypto.randomUUID()
+  const parent = createAssistantMessage({
+    content: [{ type: 'tool_use', id: toolUseId, name: FileWriteTool.name, input }],
+  })
+  return FileWriteTool.call(input, { ...ctx, toolUseId }, hasPermissionsToUseTool, parent)
 }
 
 const variants = [
@@ -74,13 +102,13 @@ for (const [index, variant] of variants.entries()) {
     expect((await FileWriteTool.validateInput(input, context(path))).result).toBe(false)
     const ctx = context()
     expect(await FileWriteTool.validateInput(input, ctx)).toEqual({ result: true })
-    await FileWriteTool.call(input, ctx, undefined as never, { uuid: 'write-alias-test' } as never)
+    await writeFileWithTool(input, ctx)
     expect(await readFile(path, 'utf8')).toBe('hello\n')
     expect((await FileWriteTool.validateInput(input, context())).result).toBe(false)
     await FileReadTool.call({ file_path: path }, ctx)
     const update = FileWriteTool.inputSchema.parse(variant(path, 'updated\n'))
     expect(await FileWriteTool.validateInput(update, ctx)).toEqual({ result: true })
-    await FileWriteTool.call(update, ctx, undefined as never, { uuid: 'write-alias-update' } as never)
+    await writeFileWithTool(update, ctx)
     expect(await readFile(path, 'utf8')).toBe('updated\n')
   })
 }
@@ -127,7 +155,7 @@ test('alias normalization preserves stale-file validation and execution guards',
   await writeFile(path, 'external change')
   const input = FileWriteTool.inputSchema.parse({ path, file_content: 'replacement' })
   expect(await FileWriteTool.validateInput(input, ctx)).toMatchObject({ result: false, errorCode: 3 })
-  await expect(FileWriteTool.call(input, ctx, undefined as never, { uuid: 'stale-write' } as never)).rejects.toThrow('unexpectedly modified')
+  await expect(writeFileWithTool(input, ctx)).rejects.toThrow('unexpectedly modified')
   expect(await readFile(path, 'utf8')).toBe('external change')
 })
 
@@ -139,7 +167,7 @@ test('Write adds a compatibility BOM only to new Windows PowerShell scripts with
   const windows = process.platform === 'win32'
   const ctx = context()
   const write = (path: string, content: string) =>
-    FileWriteTool.call({ file_path: path, content }, ctx, undefined as never, { uuid: 'write-ps-encoding' } as never)
+    writeFileWithTool({ file_path: path, content }, ctx)
 
   for (const [name, content, bom] of [
     ['search.PS1', command, windows],

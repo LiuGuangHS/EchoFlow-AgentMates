@@ -27,4 +27,15 @@ describe('normalizeUsage', () => {
       calculateUSDCost('anthropic/claude-opus-4.7', normalizeUsage(undefined)),
     ).not.toThrow()
   })
+
+  test('recovers the cache write count and cost of a fallback with duration buckets only', () => {
+    const usage = {
+      ...EMPTY_USAGE, input_tokens: 100, output_tokens: 20,
+      cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 },
+    }
+    expect(normalizeUsage(usage).cache_creation_input_tokens).toBe(300)
+    expect(normalizeUsage({ ...usage, cache_creation_input_tokens: 500 }).cache_creation_input_tokens).toBe(500)
+    expect(calculateUSDCost('claude-sonnet-4-6', usage)).toBeCloseTo(0.001725, 10)
+    expect(usage.cache_creation_input_tokens).toBe(0)
+  })
 })

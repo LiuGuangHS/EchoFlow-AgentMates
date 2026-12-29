@@ -1,19 +1,20 @@
 import { requireNativeView } from 'expo'
 import { router, useFocusEffect } from 'expo-router'
 import { useCallback, useLayoutEffect, useRef, useState, type Ref } from 'react'
-import { Alert, BackHandler, Linking, View, type ViewProps } from 'react-native'
+import { Alert, AppState, BackHandler, Linking, Platform, View, type ViewProps } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import type { WorkspaceEvent } from '../../../../src/shared/phoneWorkspace'
 import type { ApiClient } from '../../core/client'
 import { hostLinks } from '../../core/hostLink'
 import { phoneId } from '../../core/localRuntime'
-import { createWorkspaceBridge } from '../../core/workspaceBridge'
+import { createWorkspaceBridge, type WorkspaceBrowser } from '../../core/workspaceBridge'
 import { useApp, useConnection } from '../../state/AppContext'
 import { useDashboard } from '../../state/DashboardContext'
 import { nativeSocketFactory } from '../../state/api'
 import { Button, InlineError, Loading, ScreenView } from '../kit'
+import { BrowserSheet } from '../chat/BrowserSheet'
 import { markdownTarget } from '../chat/markdown'
-import { bindWorkspaceSettings } from '../navigation'
+import { bindWorkspaceSettings, openWorkspaceFile } from '../navigation'
 import { Dashboard } from './Dashboard'
 
 type WorkspaceView = { postMessage(data: string): Promise<void> }
@@ -72,78 +73,135 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
   const { startPhone, phoneProject, drafts } = useApp()
   const { holdActivityScope } = useDashboard()
   const [NativeView] = useState(loadWorkspaceView)
+  const [browser, setBrowser] = useState<WorkspaceBrowser>()
   const view = useRef<WorkspaceView>(null)
   const bridge = useRef<ReturnType<typeof createWorkspaceBridge> | null>(null)
+  const releaseWorkspace = useRef<(() => void) | undefined>(undefined)
   const backEnabled = useRef(false)
+  const routeFocused = useRef(false)
+  const windowFocused = useRef(true)
+  const hasFocus = useCallback(() => (
+    routeFocused.current && windowFocused.current && AppState.currentState === 'active'
+  ), [])
   const host = client.host.id
   const projectRoot = host === phoneId ? phoneProject : undefined
+  const fail = useCallback(() => {
+    // A notification can arrive before React unmounts the failed document.
+    releaseWorkspace.current?.()
+    bridge.current?.dismissBrowser()
+    bridge.current = null
+    setFailed(true)
+  }, [setFailed])
   const post = useCallback(async (event: WorkspaceEvent) => {
     const target = view.current
     if (!target) return
     try {
       await target.postMessage(JSON.stringify(event))
     } catch {
-      if (view.current === target) setFailed(true)
+      if (view.current === target) fail()
     }
-  }, [setFailed])
+  }, [fail])
+
+  // Android can lose window focus while the app stays active, even under another route.
+  useLayoutEffect(() => {
+    if (!NativeView || Platform.OS !== 'android') return
+    const blur = AppState.addEventListener('blur', () => { windowFocused.current = false })
+    const focus = AppState.addEventListener('focus', () => { windowFocused.current = true })
+    return () => {
+      blur.remove()
+      focus.remove()
+    }
+  }, [NativeView])
 
   useLayoutEffect(() => {
     if (!NativeView) return
-    const timeout = setTimeout(() => setFailed(true), 30000)
-    let releaseSettings: (() => void) | undefined
+    const timeout = setTimeout(fail, 30000)
+    // The covered document still owns its drafts, pending requests and session sockets.
+    const canInteract = () => bridge.current === current && hasFocus()
     const current = createWorkspaceBridge({
       client, credential, projectRoot, drafts, post,
       socketFactory: hostLinks.get(client.host)?.socketFactory ?? nativeSocketFactory,
       startup(ready) {
         clearTimeout(timeout)
-        if (ready) releaseSettings ??= bindWorkspaceSettings(host, tab => void post({ type: 'settings', tab }))
-        else setFailed(true)
+        if (!ready) return fail()
+        releaseWorkspace.current ??= bindWorkspaceSettings(host, tab => {
+          current.dismissBrowser()
+          void post({ type: 'settings', tab })
+        }, {
+          drafts,
+          open(target) {
+            current.dismissBrowser()
+            void post({ type: 'target', target })
+          },
+          imported(sessionId, path) {
+            if (host === phoneId) void post({ type: 'workspaceImported', sessionId, path })
+          },
+        })
       },
       setBackEnabled(enabled) { backEnabled.current = enabled },
       navigate(page) {
+        if (!canInteract()) return
         if (page === 'phone') {
           if (host !== phoneId) void startPhone?.()
         } else if (page === 'settings') router.push({ pathname: '/settings', params: { source: 'workspace' } })
         else router.push(`/${page}`)
       },
       openExternal(url) {
+        if (!canInteract()) return
         const target = markdownTarget(url)
         if (target?.kind !== 'external') return
         void Linking.openURL(target.url).catch(() => {
-          if (bridge.current === current) Alert.alert('暂时无法打开链接，请稍后重试。')
+          if (canInteract()) Alert.alert('暂时无法打开链接，请稍后重试。')
         })
       },
       openFiles(id) {
+        if (!canInteract()) return
         router.push({ pathname: '/files', params: { host, id, tab: 'all' } })
       },
       openFile(id, path) {
-        // useLocalSearchParams decodes the parsed query again. Keep literal %2F and %2E in file names.
-        router.push({ pathname: '/file', params: { host, id, path: path.replaceAll('%', '%25') } })
+        if (!canInteract()) return
+        openWorkspaceFile(host, id, path)
+      },
+      async pickImages(source, signal) {
+        const visible = () => canInteract() && !signal.aborted
+        if (!visible()) return []
+        const { pickChatMaterial } = await import('../chatMaterials')
+        if (!visible()) return []
+        const images = await pickChatMaterial(source, signal)
+        return visible() ? images : []
+      },
+      showBrowser(view) {
+        if (view && !canInteract()) current.dismissBrowser()
+        else setBrowser(view)
       },
     })
     bridge.current = current
     return () => {
       clearTimeout(timeout)
-      releaseSettings?.()
+      releaseWorkspace.current?.()
+      releaseWorkspace.current = undefined
       bridge.current = null
       current.dispose()
     }
-  }, [NativeView, client, credential, host, projectRoot, drafts, post, startPhone, setFailed])
+  }, [NativeView, client, credential, host, projectRoot, drafts, post, startPhone, fail, hasFocus])
 
   // Native routes cover the document. Only the focused screen handles back and holds the activity scope.
   useFocusEffect(useCallback(() => {
     if (!NativeView) return
+    routeFocused.current = true
     const release = holdActivityScope()
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (!backEnabled.current) return false
+      if (!backEnabled.current || !hasFocus()) return false
       void post({ type: 'back' })
       return true
     })
     return () => {
+      routeFocused.current = false
+      bridge.current?.dismissBrowser()
       back.remove()
       release()
     }
-  }, [NativeView, holdActivityScope, post]))
+  }, [NativeView, holdActivityScope, post, hasFocus]))
 
   if (!NativeView) return <Dashboard />
   return (
@@ -152,8 +210,18 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
         ref={view}
         style={{ flex: 1 }}
         onMessage={event => bridge.current?.receive(event.nativeEvent.data)}
-        onFailure={() => setFailed(true)}
+        onFailure={fail}
       />
+      {browser && (
+        <BrowserSheet
+          client={client}
+          tabs={browser.tabs}
+          ready={browser.ready}
+          syncEpoch={browser.syncEpoch}
+          initialKey={browser.initialKey}
+          onClose={() => bridge.current?.dismissBrowser()}
+        />
+      )}
     </SafeAreaView>
   )
 }

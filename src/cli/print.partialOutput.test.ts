@@ -13,14 +13,18 @@ afterEach(async () => {
 })
 
 describe('print mode partial output', () => {
-  test(
-    'keeps assistant text produced before a mid-stream API error',
-    async () => {
+  test.each<[string, string | number | undefined]>([
+    ['present', 'msg_partial_output'],
+    ['omitted', undefined],
+    ['malformed', 42],
+  ])(
+    'keeps valid assistant text before a mid-stream API error (message ID %s)',
+    async (_label, messageId) => {
       const server = Bun.serve({
         hostname: '127.0.0.1',
         port: 0,
         fetch() {
-          return new Response(midStreamErrorResponse(), {
+          return new Response(midStreamErrorResponse(messageId), {
             headers: { 'content-type': 'text/event-stream' },
           })
         },
@@ -67,8 +71,13 @@ describe('print mode partial output', () => {
         expect(exitCode).toBe(1)
         expect(stderr).not.toContain('FIRST_PARTIAL_SENTINEL')
         expect(stderr).not.toContain('SECOND_PARTIAL_SENTINEL')
-        expect(stdout).toContain('FIRST_PARTIAL_SENTINEL')
-        expect(stdout).toContain('SECOND_PARTIAL_SENTINEL')
+        if (typeof messageId === 'number') {
+          expect(stdout).not.toContain('FIRST_PARTIAL_SENTINEL')
+          expect(stdout).not.toContain('SECOND_PARTIAL_SENTINEL')
+        } else {
+          expect(stdout).toContain('FIRST_PARTIAL_SENTINEL')
+          expect(stdout).toContain('SECOND_PARTIAL_SENTINEL')
+        }
         expect(stdout).toContain('MIDSTREAM_SENTINEL_ERROR')
       } finally {
         server.stop(true)
@@ -155,12 +164,12 @@ function sseEvent(name: string, data: unknown): string {
   return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-function midStreamErrorResponse(): string {
+function midStreamErrorResponse(messageId: string | number | undefined): string {
   return [
     sseEvent('message_start', {
       type: 'message_start',
       message: {
-        id: 'msg_partial_output',
+        id: messageId,
         type: 'message',
         role: 'assistant',
         model: 'claude-sonnet-4-5',

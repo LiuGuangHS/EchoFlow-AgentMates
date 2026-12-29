@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type WheelEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent, type WheelEvent } from 'react'
 import { ChevronDown, CircleAlert, Eraser, ExternalLink, FolderOpen, Info, Monitor, Plus, RotateCcw, SquareTerminal, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../i18n'
 import { terminalApi } from '../api/terminal'
@@ -6,6 +6,7 @@ import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
 import { readTerminalPalette, readTerminalFontFamily } from '../lib/terminalTheme'
 import { Dropdown } from '@/components/ui/Dropdown'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { IconButton, type IconButtonSurface } from '@/components/ui/IconButton'
@@ -40,6 +41,13 @@ const STATUS_LABEL_KEYS: Record<TerminalStatus, TranslationKey> = {
   exited: 'settings.terminal.status.exited',
   error: 'settings.terminal.status.error',
   unavailable: 'settings.terminal.status.unavailable',
+}
+
+function disposeTerminalBindings(runtime: TerminalRuntime) {
+  runtime.dataDisposable?.dispose()
+  runtime.dataDisposable = null
+  runtime.unlisteners.forEach((unlisten) => unlisten())
+  runtime.unlisteners = []
 }
 
 function findScrollableAncestor(element: HTMLElement, deltaY: number): HTMLElement | null {
@@ -99,6 +107,8 @@ export function TerminalSettings({
   const desktopTerminal = useSettingsStore((state) => state.desktopTerminal)
   const setDesktopTerminal = useSettingsStore((state) => state.setDesktopTerminal)
   const hostRef = useRef<HTMLDivElement | null>(null)
+  const activeRef = useRef(active)
+  activeRef.current = active
   // Read through a ref so flipping `autoStart` later (the user pressing Start)
   // does not re-run the lifecycle effect and spawn a second shell.
   const autoStartRef = useRef(autoStart)
@@ -124,15 +134,27 @@ export function TerminalSettings({
   const [preferencesSaved, setPreferencesSaved] = useState(false)
   const [preferencesSaving, setPreferencesSaving] = useState(false)
   const isWindows = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent)
+  const [connection, resetShell] = useReducer((version: number) => version + 1, 0)
+  const owner = connectionSignal()
+
+  useLayoutEffect(() => {
+    if (!showPreferences || !isWindows) return
+    return subscribeConnection(() => {
+      resetShell()
+      setPreferencesError(null)
+      setPreferencesSaved(false)
+      setPreferencesSaving(false)
+    })
+  }, [showPreferences, isWindows])
 
   useEffect(() => {
     return subscribeTerminalRuntime(runtime, () => forceRuntimeUpdate((value) => value + 1))
   }, [runtime])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setStartupShell(desktopTerminal?.startupShell ?? 'system')
     setCustomShellPath(desktopTerminal?.customShellPath ?? '')
-  }, [desktopTerminal?.startupShell, desktopTerminal?.customShellPath])
+  }, [connection, desktopTerminal?.startupShell, desktopTerminal?.customShellPath])
 
   useEffect(() => {
     if (!preferencesSaved) return
@@ -168,13 +190,19 @@ export function TerminalSettings({
     },
   ], [t])
 
+  const hasVisibleHost = useCallback(() => {
+    const host = hostRef.current
+    if (!activeRef.current || runtimeRef.current !== runtime || !host?.isConnected) return false
+    if (runtime.terminal?.element && runtime.terminal.element.parentElement !== host) return false
+    return host.clientWidth > 0 && host.clientHeight > 0
+  }, [runtime])
+
   const resizeSession = useCallback(() => {
     // A hidden host measures as 0x0, and fitting against that pushes a 2x1
     // SIGWINCH to the PTY, reflowing whatever TUI is running inside it. The
     // bottom dock stays mounted while hidden precisely so the terminal keeps
     // its geometry, so this guard is what makes that safe.
-    const host = hostRef.current
-    if (host && (host.clientWidth === 0 || host.clientHeight === 0)) return
+    if (!hasVisibleHost()) return
     const terminal = runtime.terminal
     const fit = runtime.fit
     const sessionId = runtime.nativeSessionId
@@ -184,7 +212,7 @@ export function TerminalSettings({
     if (sessionId) {
       void terminalApi.resize(sessionId, terminal.cols, terminal.rows).catch(() => {})
     }
-  }, [runtime])
+  }, [hasVisibleHost, runtime])
 
   const startTerminal = useCallback(() => {
     if (!terminalApi.isAvailable()) {
@@ -192,15 +220,7 @@ export function TerminalSettings({
       return Promise.resolve()
     }
 
-    if (runtime.startPromise) {
-      const host = hostRef.current
-      void runtime.startPromise.then(() => {
-        if (!host || !isTerminalRuntimeCurrent(runtime) || !runtime.terminal) return
-        attachTerminalRuntime(runtime, host)
-        resizeSession()
-      })
-      return runtime.startPromise
-    }
+    if (runtime.startPromise) return runtime.startPromise
 
     const host = hostRef.current
     if (!host) return Promise.resolve()
@@ -217,14 +237,12 @@ export function TerminalSettings({
 
       const existing = runtime.nativeSessionId
       if (existing) {
+        // Restart owns the stop even if the tab closes before kill resolves.
+        runtime.nativeSessionId = null
         await terminalApi.kill(existing).catch(() => {})
         if (!isCurrentStart()) return
-        runtime.nativeSessionId = null
       }
-      runtime.dataDisposable?.dispose()
-      runtime.dataDisposable = null
-      runtime.unlisteners.forEach((unlisten) => unlisten())
-      runtime.unlisteners = []
+      disposeTerminalBindings(runtime)
 
       runtime.terminal?.dispose()
       runtime.terminal = null
@@ -253,8 +271,6 @@ export function TerminalSettings({
 
       let terminal: import('@xterm/xterm').Terminal | null = null
       let fit: import('@xterm/addon-fit').FitAddon | null = null
-      let outputUnlisten: (() => void) | null = null
-      let exitUnlisten: (() => void) | null = null
 
       try {
         // Read after lazy imports: preferences may change while xterm loads.
@@ -292,13 +308,18 @@ export function TerminalSettings({
         updateTerminalRuntime(runtime, { terminal: activeTerminal, fit: activeFit })
         activeFit.fit()
 
-        outputUnlisten = await terminalApi.onOutput((payload) => {
+        const outputUnlisten = await terminalApi.onOutput((payload) => {
           if (!isCurrentStart()) return
           if (payload.requestId === requestId || payload.session_id === runtime.nativeSessionId) {
             activeTerminal.write(payload.data)
           }
         })
-        exitUnlisten = await terminalApi.onExit((payload) => {
+        if (!isCurrentStart()) {
+          outputUnlisten()
+          return
+        }
+        runtime.unlisteners.push(outputUnlisten)
+        const exitUnlisten = await terminalApi.onExit((payload) => {
           if (!isCurrentStart()) return
           if (payload.requestId !== requestId && payload.session_id !== runtime.nativeSessionId) return
           exitedDuringStart = true
@@ -308,17 +329,17 @@ export function TerminalSettings({
           updateTerminalRuntime(runtime, { nativeSessionId: null })
         })
         if (!isCurrentStart()) {
-          outputUnlisten()
           exitUnlisten()
-          activeTerminal.dispose()
           return
         }
-        runtime.unlisteners = [outputUnlisten, exitUnlisten]
+        runtime.unlisteners.push(exitUnlisten)
 
         runtime.dataDisposable = terminal.onData((data) => {
+          if (!isCurrentStart()) return
           const sessionId = runtime.nativeSessionId
           if (sessionId) {
             void terminalApi.write(sessionId, data).catch((err) => {
+              if (!isCurrentStart() || runtime.nativeSessionId !== sessionId) return
               updateTerminalRuntime(runtime, {
                 error: err instanceof Error ? err.message : String(err),
                 status: 'error',
@@ -334,10 +355,8 @@ export function TerminalSettings({
           ...(cwd ? { cwd } : {}),
         })
         if (!isCurrentStart()) {
+          // The runtime already released xterm and its listeners on close.
           await terminalApi.kill(result.session_id).catch(() => {})
-          outputUnlisten()
-          exitUnlisten()
-          activeTerminal.dispose()
           return
         }
         updateTerminalRuntime(runtime, {
@@ -347,10 +366,9 @@ export function TerminalSettings({
         })
         resizeSession()
       } catch (err) {
-        outputUnlisten?.()
-        exitUnlisten?.()
-        terminal?.dispose()
         if (isCurrentStart()) {
+          disposeTerminalBindings(runtime)
+          terminal?.dispose()
           updateTerminalRuntime(runtime, {
             terminal: null,
             fit: null,
@@ -372,32 +390,38 @@ export function TerminalSettings({
   useEffect(() => {
     const restart = () => {
       void startTerminal().then(() => {
-        const host = hostRef.current
-        if (host && host.clientWidth > 0 && host.clientHeight > 0) runtime.terminal?.focus()
+        if (runtime.restart === restart && runtime.status === 'running' && hasVisibleHost()) {
+          runtime.terminal?.focus()
+        }
       })
     }
     updateTerminalRuntime(runtime, { restart })
     return () => {
       if (runtime.restart === restart) updateTerminalRuntime(runtime, { restart: null })
     }
-  }, [runtime, startTerminal])
+  }, [hasVisibleHost, runtime, startTerminal])
 
   useEffect(() => {
     lifecycleVersionRef.current += 1
     const lifecycleVersion = lifecycleVersionRef.current
     if (!terminalApi.isAvailable()) return
-    if (runtime.terminal) {
-      if (hostRef.current) {
-        attachTerminalRuntime(runtime, hostRef.current)
-      }
+    const attach = () => {
+      const host = hostRef.current
+      if (runtimeRef.current !== runtime || !host?.isConnected || !runtime.terminal) return
+      if (runtime.terminal.element?.parentElement !== host) attachTerminalRuntime(runtime, host)
       resizeSession()
-    } else if (runtime.startPromise) {
+    }
+    if (runtime.terminal) attach()
+    // A dock move can land while restart is still stopping the previous shell.
+    // The replacement xterm then needs the new host as well.
+    if (runtime.startPromise) {
+      const token = runtime.startToken
       void runtime.startPromise.then(() => {
-        if (!hostRef.current || !isTerminalRuntimeCurrent(runtime) || !runtime.terminal) return
-        attachTerminalRuntime(runtime, hostRef.current)
-        resizeSession()
+        if (lifecycleVersionRef.current !== lifecycleVersion || runtime.startToken !== token) return
+        if (isTerminalRuntimeCurrent(runtime)) attach()
       })
-    } else if (autoStartRef.current) {
+    } else if (!runtime.terminal && runtime.status === 'idle' && autoStartRef.current) {
+      // A background start may have failed before its tab could report the exit.
       void startTerminal()
     }
 
@@ -419,9 +443,9 @@ export function TerminalSettings({
   }, [preserveOnUnmount, resizeSession, runtime, startTerminal])
 
   useEffect(() => {
-    if (active) {
-      requestAnimationFrame(() => resizeSession())
-    }
+    if (!active) return
+    const frame = requestAnimationFrame(resizeSession)
+    return () => cancelAnimationFrame(frame)
   }, [active, resizeSession])
 
   // Apply settings to running, newly created and reattached terminals. A
@@ -450,12 +474,9 @@ export function TerminalSettings({
     const host = hostRef.current
     if (!host || host.contains(document.activeElement)) return
 
-    const scroller = findScrollableAncestor(event.currentTarget, event.deltaY)
-    if (!scroller) return
-
-    event.preventDefault()
-    event.stopPropagation()
-    scroller.scrollBy({ top: event.deltaY, left: event.deltaX })
+    // React's wheel listener is passive. Keep the event away from xterm
+    // while the browser scrolls the page once, in its native delta units.
+    if (findScrollableAncestor(event.currentTarget, event.deltaY)) event.stopPropagation()
   }, [])
 
   const handleTerminalKeyDownCapture = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
@@ -477,6 +498,7 @@ export function TerminalSettings({
   }, [runtime])
 
   const savePreferences = async () => {
+    if (owner.aborted) return
     setPreferencesError(null)
     setPreferencesSaved(false)
 
@@ -498,11 +520,11 @@ export function TerminalSettings({
         startupShell,
         customShellPath: trimmedPath,
       })
-      setPreferencesSaved(true)
+      if (!owner.aborted) setPreferencesSaved(true)
     } catch (err) {
-      setPreferencesError(err instanceof Error ? err.message : String(err))
+      if (!owner.aborted) setPreferencesError(err instanceof Error ? err.message : String(err))
     } finally {
-      setPreferencesSaving(false)
+      if (!owner.aborted) setPreferencesSaving(false)
     }
   }
 
@@ -554,6 +576,7 @@ export function TerminalSettings({
       {showPreferences && isWindows && (
         <>
           <SettingsSection
+            key={connection}
             title={t('settings.terminal.preferencesTitle')}
             description={t('settings.terminal.preferencesBody')}
           >
@@ -567,6 +590,7 @@ export function TerminalSettings({
                   items={shellItems}
                   value={startupShell}
                   onChange={(value) => {
+                    if (owner.aborted) return
                     setStartupShell(value)
                     setPreferencesError(null)
                     setPreferencesSaved(false)

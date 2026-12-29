@@ -54,7 +54,7 @@ const client = new WSClient({
 
 const bridge = new WsBridge(config.serverUrl, 'wecom')
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+const sessionStore = new SessionStore(undefined, { platform: 'wecom', accountId: config.wecom.botId })
 const { httpClient, defaultWorkDir } = createAdapterClient(config, config.wecom)
 const attachmentStore = new AttachmentStore()
 const media = new WecomMediaService(attachmentStore, (url, aesKey) => client.downloadFile(url, aesKey))

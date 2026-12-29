@@ -14,7 +14,7 @@ import { useSkillStore } from '@/stores/skillStore'
 import { MARKET_TAB_ID, SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import { getDesktopHost } from '@/lib/desktopHost'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { canOpenPhoneSettingsTab, getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import type { ConnectorDto } from '@/types/connector'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import type { NormalizedSkill } from '@/types/market'
@@ -65,7 +65,7 @@ export type CapabilityMenuComposerHandlers = {
   onInsertMention(reference: ComposerReferenceCandidate): void
   /** Insert `/command ` as plain text (agent runs, workflow runs). */
   onInsertSlashText(command: string): void
-  onAttachment(): void
+  onAttachment(source?: 'camera' | 'photos'): void
   /** Insert the bare `/` trigger and open the slash menu. */
   onSlashTrigger(): void
   /** Open the save-workflow panel above the composer. */
@@ -160,9 +160,11 @@ export function useCapabilityMenu(options: {
 } {
   const { open, cwd, references, handlers, lean = false, agentProfile } = options
   const workspace = getPhoneWorkspace()
-  const available = lean ? isLeanAction : workspace ? isPhoneAction : null
   const t = useTranslation()
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
+  const available = lean ? isLeanAction : workspace
+    ? (action: CapabilityAction) => isPhoneAction(action, workspace, data.connectors.length > 0)
+    : null
   const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
   const [armed, setArmed] = useState(options.initialTeamArmed ?? false)
@@ -230,13 +232,15 @@ export function useCapabilityMenu(options: {
     installingSkillIds,
     agents: data.agents,
     connectors: data.connectors,
+    readOnlyCatalog: !!workspace,
+    photoPicker: workspace?.photoPicker,
     workflows: data.workflows,
     agentTeam: { enabled: agentTeamsEnabled, armed: agentTeamArmed, disabledReason },
     computerUse: data.computerUse,
     browserUse: getDesktopHost().isDesktop,
     agentProfile: profileValue ? { value: profileValue, locked: profileLocked ?? true } : undefined,
     t,
-  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t])
+  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t, workspace])
 
   const setComputerUseEnabled = (enabled: boolean) => setData(previous => previous.computerUse
     ? { ...previous, computerUse: { ...previous.computerUse, enabled } }
@@ -269,7 +273,7 @@ export function useCapabilityMenu(options: {
     if (available && !available(action)) return
     switch (action.type) {
       case 'attachment':
-        handlers.onAttachment()
+        handlers.onAttachment(action.source)
         return
       case 'slashTrigger':
         handlers.onSlashTrigger()
@@ -292,7 +296,7 @@ export function useCapabilityMenu(options: {
         handlers.onClose()
         return
       case 'market':
-        useUIStore.getState().setPendingMarketTarget({ section: action.section, connectorId: action.connectorId })
+        useUIStore.getState().setPendingMarketTarget({ section: workspace ? 'connectors' : action.section, connectorId: action.connectorId })
         useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
         handlers.onClose()
         return
@@ -402,18 +406,18 @@ function isLeanAction(action: CapabilityAction): boolean {
     (action.type === 'insertMention' && action.reference.kind === 'skill')
 }
 
-// The phone can invoke installed tools. Management requires the desktop APIs.
-function isPhoneAction(action: CapabilityAction): boolean {
-  return action.type !== 'market' && action.type !== 'installSkill' &&
-    action.type !== 'saveWorkflowPanel' && action.type !== 'settings'
+function isPhoneAction(action: CapabilityAction, workspace: PhoneWorkspace, hasConnectors: boolean): boolean {
+  if (action.type === 'market') return !workspace.projectRoot && hasConnectors && action.section === 'plugins'
+  if (action.type === 'settings') return canOpenPhoneSettingsTab(action.tab, workspace)
+  return action.type !== 'installSkill' && action.type !== 'saveWorkflowPanel'
 }
 
 function filterAvailableItems(items: CapabilityMenuItem[], available: (action: CapabilityAction) => boolean): CapabilityMenuItem[] {
   return items.flatMap(item => {
     if (item.children) {
       const children = filterAvailableItems(item.children, available)
-      const count = item.key === 'skills' ? item.count : children.length
-      return children.length ? [{ ...item, children, count }] : []
+      // Section counts describe installed items, excluding links and menu actions.
+      return children.length ? [{ ...item, children }] : []
     }
     return item.choice || (item.action && available(item.action)) ? [item] : []
   })

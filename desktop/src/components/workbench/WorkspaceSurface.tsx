@@ -7,7 +7,7 @@ import { useWorkspaceHeaderTarget } from '../layout/WorkspaceHeaderContext'
 import { useShallow } from 'zustand/react/shallow'
 import { t, useTranslation } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
-import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { planWorkspaceClose, useWorkspaceStore } from '../../stores/workspaceStore'
 import { discardNavigatedBrowserSelections, handleBrowserSelectionEvent } from '../../lib/workspace/browserSelections'
 import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
 import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
@@ -59,7 +59,13 @@ export function WorkspaceSurface({
   const surfaceRef = useRef<HTMLDivElement>(null)
   const headerTarget = useWorkspaceHeaderTarget(surfaceRef, sessionId, dock === 'side' && visible)
   const [menuOpen, setMenuOpen] = useState(false)
-  const [pendingClose, setPendingClose] = useState<{ sessionId: string; tabId: string; scope: WorkspaceCloseScope } | null>(null)
+  const [pendingClose, setPendingClose] = useState<{
+    sessionId: string
+    tabId: string
+    scope: WorkspaceCloseScope
+    key: string
+  } | null>(null)
+  const activeClose = useRef<typeof pendingClose>(null)
   const watchError = useWorkspaceFileWatch(sessionId, dock === 'side' && visible)
   const contentRef = useRef<HTMLDivElement>(null)
 
@@ -84,12 +90,18 @@ export function WorkspaceSurface({
   const hasTabs = tabs.length > 0
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
 
+  const dismissClose = useCallback(() => {
+    // Invalidate synchronously, before React unmounts the dialog or a release re-enters it.
+    activeClose.current = null
+    setPendingClose(null)
+  }, [])
+
   useEffect(() => {
     // The chooser belongs to this task's visible strip, which disappears
     // when the last tab closes even if the surface itself stays mounted.
     setMenuOpen(false)
-    setPendingClose(null)
-  }, [dock, hasTabs, sessionId, visible])
+    dismissClose()
+  }, [dismissClose, dock, hasTabs, sessionId, visible])
 
   /*
     This surface can only ever honour a request to focus its *content*. The two
@@ -139,29 +151,42 @@ export function WorkspaceSurface({
     }
   }, [cwd, dock, sessionId])
 
+  const requestClose = useCallback((tabId: string, scope: WorkspaceCloseScope = 'current') => {
+    if (activeClose.current) return
+    const plan = planWorkspaceClose(tabs, tabId, scope)
+    if (!plan) return
+    if (plan.targets.some(tab => tab.kind === 'side-chat')) {
+      activeClose.current = { sessionId, tabId, scope, key: plan.key }
+      setPendingClose(activeClose.current)
+      return
+    }
+    useWorkspaceStore.getState().closeTabs(sessionId, tabId, scope, plan.key)
+  }, [sessionId, tabs])
+
   useEffect(() => {
     if (!visible || dock !== 'side') return
     const request = (event: Event) => {
       const detail = (event as CustomEvent<{ sessionId: string; tabId: string }>).detail
       if (detail?.sessionId === sessionId && tabs.some(tab => tab.id === detail.tabId && tab.kind === 'side-chat')) {
-        setPendingClose({ sessionId, tabId: detail.tabId, scope: 'current' })
+        requestClose(detail.tabId)
       }
     }
     window.addEventListener('workspace-close-request', request)
     return () => window.removeEventListener('workspace-close-request', request)
-  }, [dock, sessionId, tabs, visible])
+  }, [dock, requestClose, sessionId, tabs, visible])
 
-  const requestClose = (tabId: string, scope: WorkspaceCloseScope = 'current') => {
-    const index = tabs.findIndex(tab => tab.id === tabId)
-    const affected = tabs.filter((tab, position) => scope === 'all' ||
-      (scope === 'current' && tab.id === tabId) || (scope === 'others' && tab.id !== tabId) ||
-      (scope === 'left' && position < index) || (scope === 'right' && position > index))
-    if (affected.some(tab => tab.kind === 'side-chat')) {
-      setPendingClose({ sessionId, tabId, scope })
-      return
+  useEffect(() => {
+    if (!pendingClose) return
+    // A move and its undo can both finish before React renders again.
+    const validate = () => {
+      if (activeClose.current !== pendingClose) return
+      const { sessionId, tabId, scope, key } = pendingClose
+      const live = useWorkspaceStore.getState().getTabs(sessionId, dock)
+      if (planWorkspaceClose(live, tabId, scope)?.key !== key) dismissClose()
     }
-    useWorkspaceStore.getState().closeTabs(sessionId, tabId, scope)
-  }
+    validate()
+    return useWorkspaceStore.subscribe(validate)
+  }, [dismissClose, dock, pendingClose])
 
   const tabStrip = hasTabs ? (
       <WorkspaceTabStrip
@@ -224,7 +249,7 @@ export function WorkspaceSurface({
         ) : activeTab.kind === 'browser' ? (
           <WorkspaceBrowserTab sessionId={sessionId} tab={activeTab} active={visible} />
         ) : activeTab.kind === 'terminal' ? (
-          <WorkspaceTerminalTab sessionId={sessionId} tab={activeTab} active={visible} />
+          <WorkspaceTerminalTab key={activeTab.runtimeId} sessionId={sessionId} tab={activeTab} active={visible} />
         ) : activeTab.kind === 'file' ? (
           <WorkspaceFileTab sessionId={sessionId} tab={activeTab} />
         ) : (
@@ -239,9 +264,11 @@ export function WorkspaceSurface({
       <ConfirmDialog open={Boolean(pendingClose && pendingClose.sessionId === sessionId && visible)}
         title={t('sideChat.closeTitle')} body={t('sideChat.closeBody')}
         confirmLabel={t('common.close')} cancelLabel={t('common.cancel')}
-        onClose={() => setPendingClose(null)} onConfirm={() => {
-          if (pendingClose) useWorkspaceStore.getState().closeTabs(pendingClose.sessionId, pendingClose.tabId, pendingClose.scope)
-          setPendingClose(null)
+        onClose={dismissClose} onConfirm={() => {
+          if (!pendingClose || activeClose.current !== pendingClose) return
+          dismissClose()
+          const { sessionId, tabId, scope, key } = pendingClose
+          useWorkspaceStore.getState().closeTabs(sessionId, tabId, scope, key)
         }} />
     </div>
   )

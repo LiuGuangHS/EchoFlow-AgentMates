@@ -7,12 +7,14 @@
  * SDK consumers should use coreSchemas.ts instead.
  */
 
+import { ElicitResultSchema, JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod/v4'
 import { MODEL_REASONING_EFFORTS } from '../../shared/modelReasoning.js'
 import { PROMPT_OPTIMIZE_MAX_CHARS } from './coreTypes.js'
 import { scheduledTaskMessageInputSchema } from '../../utils/scheduledTaskMessage.js'
 import { sessionMessageInputSchema } from '../../utils/sessionMessageInbox.js'
 import { lazySchema } from '../../utils/lazySchema.js'
+import { externalPermissionModeSchema } from '../../utils/permissions/PermissionMode.js'
 import {
   AccountInfoSchema,
   AgentDefinitionSchema,
@@ -27,8 +29,10 @@ import {
   PermissionSuggestionsSchema,
   SDKMessageSchema,
   SDKPostTurnSummaryMessageSchema,
+  SDKStatusMessageSchema,
   SDKStreamlinedTextMessageSchema,
   SDKStreamlinedToolUseSummaryMessageSchema,
+  SDKSystemMessageSchema,
   SDKUserMessageSchema,
   SlashCommandSchema,
   UUIDPlaceholder,
@@ -38,8 +42,7 @@ import {
 // External Type Placeholders
 // ============================================================================
 
-// JSONRPCMessage from @modelcontextprotocol/sdk - treat as unknown
-export const JSONRPCMessagePlaceholder = lazySchema(() => z.unknown())
+export const JSONRPCMessagePlaceholder = lazySchema(() => JSONRPCMessageSchema)
 
 // ============================================================================
 // Hook Callback Types
@@ -65,7 +68,7 @@ export const SDKControlInitializeRequestSchema = lazySchema(() =>
       subtype: z.literal('initialize'),
       hooks: z
         .partialRecord(HookEventSchema(), z.array(SDKHookCallbackMatcherSchema()))
-        .optional(),
+        .nullish(),
       sdkMcpServers: z.array(z.string()).optional(),
       jsonSchema: z.record(z.string(), z.unknown()).optional(),
       systemPrompt: z.string().optional(),
@@ -164,7 +167,7 @@ export const SDKControlSetModelRequestSchema = lazySchema(() =>
   z
     .object({
       subtype: z.literal('set_model'),
-      model: z.string().optional(),
+      model: z.string().nullish(),
     })
     .describe('Sets the model to use for subsequent conversation turns.'),
 )
@@ -456,9 +459,15 @@ export const SDKControlMcpMessageRequestSchema = lazySchema(() =>
     .object({
       subtype: z.literal('mcp_message'),
       server_name: z.string(),
-      message: JSONRPCMessagePlaceholder(),
+      message: requiredPayload(JSONRPCMessagePlaceholder()),
     })
     .describe('Sends a JSON-RPC message to a specific MCP server.'),
+)
+
+export const SDKControlMcpMessageResponseSchema = lazySchema(() =>
+  z.object({
+    mcp_response: requiredPayload(JSONRPCMessagePlaceholder()),
+  }),
 )
 
 export const SDKControlMcpSetServersRequestSchema = lazySchema(() =>
@@ -657,12 +666,7 @@ export const SDKControlElicitationRequestSchema = lazySchema(() =>
 )
 
 export const SDKControlElicitationResponseSchema = lazySchema(() =>
-  z
-    .object({
-      action: z.enum(['accept', 'decline', 'cancel']),
-      content: z.record(z.string(), z.unknown()).optional(),
-    })
-    .describe('Response from the SDK consumer for an elicitation request.'),
+  ElicitResultSchema.describe('Response from the SDK consumer for an elicitation request.'),
 )
 
 
@@ -697,6 +701,27 @@ export const SDKControlRequestInnerSchema = lazySchema(() =>
     SDKControlReloadPluginsRequestSchema(),
     SDKControlMcpReconnectRequestSchema(),
     SDKControlMcpToggleRequestSchema(),
+    z.object({ subtype: z.literal('channel_enable'), serverName: z.string() }),
+    z.object({ subtype: z.literal('mcp_authenticate'), serverName: z.string() }),
+    z.object({ subtype: z.literal('mcp_clear_auth'), serverName: z.string() }),
+    z.object({
+      subtype: z.literal('mcp_oauth_callback_url'),
+      serverName: z.string(),
+      callbackUrl: z.string(),
+    }),
+    z.object({ subtype: z.literal('claude_authenticate'), loginWithClaudeAi: z.boolean().optional() }),
+    z.object({
+      subtype: z.literal('claude_oauth_callback'),
+      authorizationCode: z.string(),
+      state: z.string(),
+    }),
+    z.object({ subtype: z.literal('claude_oauth_wait_for_completion') }),
+    z.object({
+      subtype: z.literal('generate_session_title'),
+      description: z.string(),
+      persist: z.boolean().optional(),
+    }),
+    z.object({ subtype: z.literal('remote_control'), enabled: z.boolean() }),
     SDKControlStopTaskRequestSchema(),
     SDKControlSendAgentMessageRequestSchema(),
     SDKControlSideQuestionRequestSchema(),
@@ -874,9 +899,20 @@ const agentEventSchema = lazySchema(() => {
 export const StdoutMessageSchema = lazySchema(() =>
   z.union([
     z.object({ type: z.literal('system'), subtype: z.literal('input_turn_start'), message_uuids: z.array(z.string()), session_id: z.string(), uuid: z.string() }),
+    z.object({
+      type: z.literal('system'),
+      subtype: z.literal('bridge_state'),
+      state: z.enum(['ready', 'connected', 'reconnecting', 'failed']),
+      detail: z.string().optional(),
+      session_id: z.string(),
+      uuid: UUIDPlaceholder(),
+    }),
     SDKSessionMessageReceiptSchema(),
     agentEventSchema(),
     SDKMessageSchema(),
+    // The desktop waits for the CLI's confirmation of a classifier mode change.
+    SDKStatusMessageSchema().extend({ permissionMode: externalPermissionModeSchema() }),
+    SDKSystemMessageSchema().extend({ permissionMode: externalPermissionModeSchema() }),
     SDKStreamlinedTextMessageSchema(),
     SDKStreamlinedToolUseSummaryMessageSchema(),
     SDKPostTurnSummaryMessageSchema(),
@@ -887,14 +923,31 @@ export const StdoutMessageSchema = lazySchema(() =>
   ]),
 )
 
+// These commands are only received by the CLI and cannot be pending approvals.
+export const StdinOnlyControlRequestInnerSchema = lazySchema(() =>
+  z.union([
+    z.object({ subtype: z.literal('end_session'), reason: z.string().optional() }),
+    z.object({ subtype: z.literal('set_proactive'), enabled: z.boolean() }),
+  ]),
+)
+
+export const StdinOnlyControlRequestSchema = lazySchema(() =>
+  SDKControlRequestSchema().extend({
+    request: requiredPayload(StdinOnlyControlRequestInnerSchema()),
+  }),
+)
+
 export const StdinMessageSchema = lazySchema(() =>
   z.union([
     SDKUserMessageSchema(),
     SDKControlRequestSchema(),
-    // The host can end the CLI over stdin. This is never an outbound approval.
+    // Session policy still gates classifier modes in the CLI handler.
     SDKControlRequestSchema().extend({
-      request: z.object({ subtype: z.literal('end_session'), reason: z.string().optional() }),
+      request: SDKControlSetPermissionModeRequestSchema().extend({
+        mode: externalPermissionModeSchema(),
+      }),
     }),
+    StdinOnlyControlRequestSchema(),
     SDKControlResponseSchema(),
     SDKKeepAliveMessageSchema(),
     SDKUpdateEnvironmentVariablesMessageSchema(),

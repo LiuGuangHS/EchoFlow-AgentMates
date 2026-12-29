@@ -69,10 +69,10 @@ fi
 
 if [[ "${SKIP_INSTALL:-0}" != "1" ]]; then
   echo "[build-linux] Installing root dependencies..."
-  (cd "${REPO_ROOT}" && bun install)
+  (cd "${REPO_ROOT}" && bun install --frozen-lockfile)
 
   echo "[build-linux] Installing desktop dependencies..."
-  (cd "${DESKTOP_DIR}" && bun install)
+  (cd "${DESKTOP_DIR}" && bun install --frozen-lockfile)
 
   echo "[build-linux] Installing adapter dependencies..."
   (cd "${REPO_ROOT}/adapters" && bun install --frozen-lockfile)

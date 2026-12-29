@@ -5,6 +5,7 @@ import { createWorkspaceMarkdownImageResolver, workspaceMarkdownPath } from '@/l
 import { classifyPreviewLink, type PreviewLinkTarget } from '@/lib/previewLinkRouter'
 import { openPreviewLink } from '@/lib/openPreviewLink'
 import { getServerBaseUrl } from '@/lib/desktopRuntime'
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { FloatingSelectionMenu } from './FloatingSelectionMenu'
 import {
   getLineRangeForText,
@@ -24,18 +25,16 @@ export function MarkdownSurface({
   path: string
   sessionId: string
   workDir?: string | null
-  onAddSelection: (selection: WorkspaceTextSelection) => void
+  onAddSelection?: (selection: WorkspaceTextSelection) => void
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null)
   const selectionMenuRef = useRef<HTMLButtonElement>(null)
   const [selectionMenu, setSelectionMenu] = useState<FloatingSelectionMenuState | null>(null)
 
-  // The document is user-owned local content, so its images are trusted:
-  // relative paths resolve against the file's directory (served sandboxed via
-  // /preview-fs or /local-file) and remote URLs are left to CSP. Untrusted
-  // assistant Markdown gets no resolver and keeps the blob:/data:-only policy.
+  // Android reads through the session bridge. It has no desktop asset routes,
+  // so keep the renderer's inline-only media policy there.
   const resolveImageSrc = useMemo(
-    () => createWorkspaceMarkdownImageResolver({
+    () => isPhoneWorkspaceMode() ? undefined : createWorkspaceMarkdownImageResolver({
       baseUrl: getServerBaseUrl(),
       sessionId,
       filePath: path,
@@ -84,7 +83,7 @@ export function MarkdownSurface({
   }
 
   const addCurrentSelectionToChat = () => {
-    if (!selectionMenu) return
+    if (!selectionMenu || !onAddSelection) return
     onAddSelection({
       text: selectionMenu.text,
       startLine: selectionMenu.startLine,
@@ -99,7 +98,7 @@ export function MarkdownSurface({
       ref={surfaceRef}
       data-workspace-scroll-surface=""
       className="min-h-0 flex-1 overflow-auto bg-[var(--color-surface)]"
-      onMouseUp={handleSelectionMouseUp}
+      onMouseUp={onAddSelection ? handleSelectionMouseUp : undefined}
       onKeyDown={(event) => {
         if (event.key === 'Escape') setSelectionMenu(null)
       }}

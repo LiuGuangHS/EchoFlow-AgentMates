@@ -81,6 +81,53 @@ test('rebuilds old Fable estimates from unmodified history and reopens with the 
   }
 })
 
+test('rebuilds v10 usage when the provider total was hidden by empty cache buckets', async () => {
+  const date = getYesterdayDateString()
+  const project = join(directory, 'projects', 'fixture')
+  await mkdir(project, { recursive: true })
+  const model = 'claude-sonnet-4-6'
+  const usage = {
+    input_tokens: 100, output_tokens: 20, cache_creation_input_tokens: 300,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+  }
+  const blocks = ['thinking', 'answer'].map(uuid => JSON.stringify({
+    type: 'assistant', uuid, timestamp: date + 'T12:00:00Z', requestId: 'one',
+    message: { id: 'reply', role: 'assistant', model, usage, content: [{ type: 'text', text: uuid }] },
+  })).join('\n') + '\n'
+  const file = join(project, 'cache-write.jsonl')
+  await writeFile(file, blocks)
+  await writeFile(getStatsCachePath(), JSON.stringify({
+    ...await loadStatsCache(), version: 10, lastComputedDate: date, extension: 'keep',
+    dailyModelTokens: [{ date, tokensByModel: { [model]: 120 } }],
+  }))
+  for (const phase of ['upgrade', 'reopen']) {
+    const stats = await aggregateClaudeCodeStatsForRange('all')
+    expect(stats.dailyModelTokens[0]?.tokensByModel[model], phase).toBe(420)
+    expect(stats.modelUsage[model]?.cacheCreationInputTokens).toBe(300)
+    expect(stats.modelUsage[model]?.costUSD).toBeCloseTo(0.001725, 10)
+    expect(JSON.parse(await readFile(getStatsCachePath(), 'utf8'))).toMatchObject({
+      version: STATS_CACHE_VERSION, extension: 'keep',
+    })
+  }
+  expect(await readFile(file, 'utf8')).toBe(blocks)
+})
+
+for (const [total, short, long, expected] of [
+  [300, 0, 0, 300], [300, 100, 0, 300], [300, 100, 200, 300], [300, 200, 200, 300],
+  [undefined, 100, 200, 300], [0, 100, 200, 300], [-1, 100, 200, 300], [0, Number.MAX_SAFE_INTEGER, 1, 0],
+] as const) {
+  test(`reconciles cache total ${total} with duration buckets ${short} and ${long} once`, () => {
+    const usage = {
+      cache_creation_input_tokens: total,
+      cache_creation: { ephemeral_5m_input_tokens: short, ephemeral_1h_input_tokens: long },
+    }
+    const reports = usageReports('parent', {
+      ...usage, iterations: [{ ...usage, type: 'advisor_message', model: 'advisor' }],
+    })
+    expect(reports.map(report => report.tokens.cacheCreationInputTokens)).toEqual([expected, expected])
+  })
+}
+
 test('does not overwrite a future cache even if it arrived after the read', async () => {
   const cache = await loadStatsCache()
   const original = JSON.stringify({ ...cache, version: cache.version + 1, extension: 'future' }, null, 2)

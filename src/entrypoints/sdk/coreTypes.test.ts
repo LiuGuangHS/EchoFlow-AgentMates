@@ -1,7 +1,9 @@
 import type { BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type { MessageParam } from '@anthropic-ai/sdk/resources/messages.mjs'
+import { feature } from 'bun:bundle'
 import { expect, expectTypeOf, test } from 'bun:test'
 import type { UUID } from 'node:crypto'
+import type { z } from 'zod/v4'
 import { makeResultMessage } from '../../bridge/bridgeMessaging.js'
 import { extractInboundMessageFields } from '../../bridge/inboundMessages.js'
 import { convertSDKMessage, getResultText } from '../../remote/sdkMessageAdapter.js'
@@ -18,6 +20,7 @@ import {
   type NonNullableUsage,
   type PermissionResult,
   type PreCompactHookInput,
+  type SDKAssistantMessage,
   type SDKCompactBoundaryMessage,
   type SDKPartialAssistantMessage,
   type SDKResultMessage,
@@ -26,6 +29,8 @@ import {
   type SDKSystemMessage,
   type SDKUserMessageReplay,
 } from '../agentSdkTypes.js'
+import { StdinMessageSchema, StdoutMessageSchema } from './controlSchemas.js'
+import { isSDKMessage, isStdinMessage } from './controlTypes.js'
 import {
   ExitReasonSchema,
   HookEventSchema,
@@ -37,6 +42,7 @@ import {
   SDKResultErrorSchema,
   SDKResultSuccessSchema,
   SDKSessionInfoSchema,
+  type SDKUserMessageSchema,
 } from './coreSchemas.js'
 
 test('public hook events and exit reasons are accepted by the SDK validators', () => {
@@ -129,6 +135,43 @@ test('proxy configuration is valid in MCP status and rejected as process input',
   const status: McpServerStatus = { name: 'docs', status: 'needs-auth', config }
   expect(McpServerStatusSchema().parse(status)).toEqual(status)
   expect(McpServerConfigForProcessTransportSchema().safeParse(config).success).toBe(false)
+})
+
+test('prompt validation checks the role and image data used by the CLI and preserves provider blocks', () => {
+  const prompt = {
+    type: 'user', parent_tool_use_id: null,
+    message: { role: 'user', content: [
+      { type: 'image', source: { type: 'base64', data: 'YWJj', mediaType: 'image/png' } },
+      { type: 'image', source: { type: 'url', url: 'https://fixture.invalid/image' } },
+      { type: 'image', source: { type: 'file', file_id: 'fixture' } },
+      { type: 'future_block', source: 7, provider_field: true },
+    ] },
+  } satisfies z.input<ReturnType<typeof SDKUserMessageSchema>>
+  for (const schema of [StdinMessageSchema(), SDKMessageSchema()]) {
+    expect(schema.parse(prompt)).toStrictEqual(prompt)
+    expect(schema.safeParse({ ...prompt, message: { role: 'assistant', content: 'wrong' } }).success).toBe(false)
+    for (const source of [
+      undefined, null, {}, { type: 'base64' }, { type: 'base64', data: 1 },
+      { type: 'base64', data: 'YWJj', media_type: 1 }, { type: 'url', url: false },
+    ]) {
+      const message = { role: 'user', content: [{ type: 'image', source }] }
+      expect(schema.safeParse({ ...prompt, message }).success).toBe(false)
+    }
+  }
+})
+
+test('wire validation leaves external payloads opaque and history metadata optional', () => {
+  const frame: unknown = {
+    type: 'assistant', parent_tool_use_id: null, session_id: 'history', uuid: 'old',
+    message: { role: 'assistant', content: [{ type: 'provider_extension' }] },
+  }
+  if (!isSDKMessage(frame) || frame.type !== 'assistant') throw Error('Missing replay')
+  expectTypeOf(frame.message).toEqualTypeOf<unknown>()
+  expectTypeOf<Pick<SDKAssistantMessage['message'], 'role' | 'content'>>()
+    .toExtend<SDKAssistantMessage['message']>()
+  const prompt: unknown = { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: 'prompt' } }
+  if (!isStdinMessage(prompt) || prompt.type !== 'user') throw Error('Missing prompt')
+  expectTypeOf(prompt.message).toEqualTypeOf<unknown>()
 })
 
 test('remote streaming preserves text deltas and requires explicit parent identity', () => {
@@ -250,4 +293,6 @@ test('remote initialization preserves both command formats and rejects internal 
   const invalid = { ...init, permissionMode: 'auto' } as const
   expectTypeOf<typeof invalid>().not.toExtend<SDKSystemMessage>()
   expect(SDKMessageSchema().safeParse(invalid).success).toBe(false)
+  expect(StdoutMessageSchema().safeParse(invalid).success).toBe(feature('TRANSCRIPT_CLASSIFIER') ? true : false)
+  expect(StdoutMessageSchema().safeParse({ ...init, permissionMode: 'bubble' }).success).toBe(false)
 })

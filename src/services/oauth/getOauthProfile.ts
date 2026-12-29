@@ -1,6 +1,10 @@
 import axios from 'axios'
 import { getOauthConfig, OAUTH_BETA_HEADER } from 'src/constants/oauth.js'
-import type { OAuthProfileResponse } from 'src/services/oauth/types.js'
+import {
+  type ApiKeyProfileResponse,
+  oauthProfileSchema,
+  type OAuthProfileResponse,
+} from 'src/services/oauth/types.js'
 import { getAnthropicApiKey } from 'src/utils/auth.js'
 import { getGlobalConfig } from 'src/utils/config.js'
 import { logError } from 'src/utils/log.js'
@@ -12,7 +16,7 @@ export type OAuthProfileFetchOptions = {
 }
 
 export async function getOauthProfileFromApiKey(): Promise<
-  OAuthProfileResponse | undefined
+  ApiKeyProfileResponse | undefined
 > {
   // Assumes interactive session
   const config = getGlobalConfig()
@@ -25,7 +29,7 @@ export async function getOauthProfileFromApiKey(): Promise<
   }
   const endpoint = `${getOauthConfig().BASE_API_URL}/api/claude_cli_profile`
   try {
-    const response = await axios.get<OAuthProfileResponse>(endpoint, {
+    const response = await axios.get<ApiKeyProfileResponse>(endpoint, {
       headers: {
         'x-api-key': apiKey,
         'anthropic-beta': OAUTH_BETA_HEADER,
@@ -47,7 +51,7 @@ export async function getOauthProfileFromOauthToken(
 ): Promise<OAuthProfileResponse | undefined> {
   const endpoint = `${getOauthConfig().BASE_API_URL}/api/oauth/profile`
   try {
-    const response = await axios.get<OAuthProfileResponse>(endpoint, {
+    const response = await axios.get<unknown>(endpoint, {
       headers: {
         'User-Agent': getClaudeCodeUserAgent(),
         Authorization: `Bearer ${accessToken}`,
@@ -57,7 +61,8 @@ export async function getOauthProfileFromOauthToken(
       timeout: 10000,
       ...getAxiosProxyOptions(options.proxyUrl),
     })
-    return response.data
+    const profile = oauthProfileSchema().safeParse(response.data)
+    return profile.success ? profile.data : undefined
   } catch (error) {
     logError(error as Error)
   }

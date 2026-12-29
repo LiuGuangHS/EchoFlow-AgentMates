@@ -364,6 +364,62 @@ describe('marketStore ClawHub owner pinning', () => {
   const fromAlice = makeDetail({ id: 'clawhub:pdf', slug: 'pdf', author: { handle: 'alice' }, summary: 'Alice pdf' })
   const fromBob = makeDetail({ id: 'clawhub:pdf', slug: 'pdf', author: { handle: 'bob' }, summary: 'Bob pdf' })
 
+  it('deduplicates each page and its overlap without dropping another author or registry', async () => {
+    const anonymous = makeSkill({ id: fromAlice.id, slug: 'pdf', author: { handle: '' } })
+    const mirror = makeSkill({ id: 'skillhub:pdf', slug: 'pdf', source: 'skillhub', securityStatus: 'verified' })
+    mockedApi.list
+      .mockResolvedValueOnce(listResponse([fromAlice, fromAlice, anonymous], 'next'))
+      .mockResolvedValueOnce(listResponse([fromAlice, fromBob, fromBob, mirror, mirror]))
+    const store = useMarketStore.getState()
+    await store.fetchList()
+    expect(useMarketStore.getState().items).toEqual([fromAlice, anonymous])
+    await store.loadMore()
+    expect(useMarketStore.getState().items).toEqual([fromAlice, anonymous, fromBob, mirror])
+  })
+
+  it('does not cache or display a same-slug response from another owner', async () => {
+    mockedApi.detail.mockResolvedValueOnce({ skill: fromBob, sourceStatus: { status: 'ok' } })
+    await useMarketStore.getState().openDetail(fromAlice.id, 'alice')
+    expect(useMarketStore.getState().detail).toBeNull()
+    expect(useMarketStore.getState().detailCache.size).toBe(0)
+    expect(useMarketStore.getState().isDetailLoading).toBe(false)
+  })
+
+  it('pins a resolved owner for subsequent detail reads even when the card lacked an owner', async () => {
+    mockedApi.detail.mockResolvedValue({ skill: fromBob, sourceStatus: { status: 'ok' } })
+    const store = useMarketStore.getState()
+    await store.openDetail(fromBob.id)
+    expect(useMarketStore.getState().selectedOwner).toBe('bob')
+    await store.refreshDetail(fromBob.id)
+    expect(mockedApi.detail).toHaveBeenLastCalledWith('clawhub', 'pdf', { owner: 'bob' })
+  })
+
+  it('keeps a pinned cache entry separate from an unpinned lookup of the same author', async () => {
+    const pinned = { ...fromBob, version: '2.0', securityStatus: 'flagged' as const }
+    mockedApi.detail
+      .mockResolvedValueOnce({ skill: pinned, sourceStatus: { status: 'ok' } })
+      .mockResolvedValueOnce({ skill: { ...fromBob, version: '1.0' }, sourceStatus: { status: 'ok' } })
+    const store = useMarketStore.getState()
+    await store.openDetail(fromBob.id, 'bob')
+    await store.openDetail(fromBob.id)
+    expect(useMarketStore.getState().detail?.version).toBe('1.0')
+    await store.openDetail(fromBob.id, 'bob')
+    expect(useMarketStore.getState().detail).toEqual(pinned)
+    expect(mockedApi.detail).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps an install response off an unidentified same-slug row and its scan', async () => {
+    const anonymous = makeSkill({ id: fromBob.id, slug: 'pdf', author: { handle: '' } })
+    useMarketStore.setState({ items: [anonymous, fromBob] })
+    mockedApi.install.mockResolvedValue({
+      ok: true, installedPath: '/tmp/skills/pdf',
+      skill: { ...fromBob, installState: 'installed', securityStatus: 'benign' },
+    })
+    await useMarketStore.getState().install(fromBob.id, 'bob')
+    expect(useMarketStore.getState().items[0]).toEqual(anonymous)
+    expect(useMarketStore.getState().items[1]?.installState).toBe('installed')
+  })
+
   it('opens a ClawHub result pinned to the clicked card\'s owner', async () => {
     mockedApi.detail.mockResolvedValue({ skill: fromAlice, sourceStatus: { status: 'ok' } })
 
@@ -439,6 +495,107 @@ describe('marketStore ClawHub owner pinning', () => {
     ])
   })
 
+  it('marks a colliding publisher as unavailable once the install returns a directory', async () => {
+    useMarketStore.setState({ items: [fromAlice, fromBob], detail: fromAlice })
+    mockedApi.install.mockResolvedValue({
+      ok: true, installedPath: '/tmp/skills/pdf',
+      skill: { ...fromBob, installState: 'installed', installedInfo: { dirName: 'pdf', uninstallToken: 'a'.repeat(64) } },
+    })
+    await useMarketStore.getState().install('clawhub:pdf', 'bob')
+    const { items, detail } = useMarketStore.getState()
+    expect(items[0]).toMatchObject({ author: { handle: 'alice' }, notInstallableReason: 'name-conflict' })
+    expect(items[1]).toMatchObject({ author: { handle: 'bob' }, installState: 'installed' })
+    expect(detail?.installState).toBe('not-installable')
+    expect(detail?.installedInfo).toBeUndefined()
+  })
+
+  it('retains the other publisher on a later page and drops stale installation details after list refresh', async () => {
+    const alice = { ...fromAlice, installState: 'installed' as const, installedInfo: { dirName: 'pdf', uninstallToken: 'a'.repeat(64) } }
+    useMarketStore.setState({
+      items: [alice], nextCursor: 'next',
+      detailCache: new Map([[marketSkillKey(alice.id, 'alice'), alice]]),
+    })
+    mockedApi.list.mockResolvedValueOnce(listResponse([fromAlice, fromBob]))
+    await useMarketStore.getState().loadMore()
+    expect(useMarketStore.getState().items.map(item => item.author.handle)).toEqual(['alice', 'bob'])
+    mockedApi.list.mockResolvedValueOnce(listResponse([fromAlice, fromBob]))
+    await useMarketStore.getState().fetchList()
+    expect(useMarketStore.getState().detailCache.has(marketSkillKey(alice.id, 'alice'))).toBe(false)
+  })
+
+  it('rechecks an installable cache entry when the same release is now listed as installed', async () => {
+    const cached = { ...fromBob, version: '1.0' }
+    const installed = {
+      ...cached, installState: 'installed' as const,
+      installedInfo: { dirName: 'pdf', owner: 'bob', uninstallToken: 'b'.repeat(64) },
+    }
+    const refresh = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.detail.mockReturnValueOnce(refresh.promise)
+    mockedApi.list.mockResolvedValueOnce(listResponse([installed]))
+    const store = useMarketStore.getState()
+    const read = store.openDetail(cached.id, 'bob')
+    await store.fetchList()
+    refresh.resolve({ skill: cached, sourceStatus: { status: 'ok' } })
+    await read
+    store.backToList()
+
+    mockedApi.detail.mockResolvedValueOnce({ skill: installed, sourceStatus: { status: 'ok' } })
+    await store.openDetail(cached.id, 'bob')
+    expect(mockedApi.detail).toHaveBeenCalledTimes(2)
+    expect(useMarketStore.getState().detail).toBe(installed)
+  })
+
+  it.each(['success', 'failure'])('does not let a late detail refresh undo an offline uninstall (%s)', async outcome => {
+    const confirmation = { owner: 'bob', uninstallToken: 'b'.repeat(64) }
+    const stale = { ...fromBob, installState: 'installed' as const, installedInfo: { dirName: 'pdf', ...confirmation } }
+    const key = marketSkillKey(stale.id, 'bob')
+    useMarketStore.setState({
+      selectedId: stale.id, selectedOwner: 'bob', detail: stale, items: [stale], detailCache: new Map([[key, stale]]),
+    })
+    const refresh = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.detail.mockReturnValueOnce(refresh.promise)
+    mockedApi.uninstall.mockResolvedValueOnce({ ok: true, removedPath: '/skills/pdf', skill: null })
+    const store = useMarketStore.getState()
+    const read = store.refreshDetail(stale.id)
+    expect(await store.uninstall(stale.id, confirmation)).toBe(true)
+    if (outcome === 'success') refresh.resolve({ skill: stale, sourceStatus: { status: 'ok' } })
+    else refresh.reject(new Error('old connection'))
+    await read
+
+    const state = useMarketStore.getState()
+    expect(state.detail?.installState).toBe('installable')
+    expect(state.detail?.installedInfo).toBeUndefined()
+    expect(state.items[0]?.installState).toBe('installable')
+    expect(state.detailCache.has(key)).toBe(false)
+    expect(state.detailError).toBeNull()
+    expect(state.isDetailLoading).toBe(false)
+
+    mockedApi.detail.mockResolvedValueOnce({ skill: fromBob, sourceStatus: { status: 'ok' } })
+    await store.refreshDetail(stale.id)
+    expect(useMarketStore.getState().detailCache.get(key)).toBe(fromBob)
+  })
+
+  it('keeps the new installation proof when a pre-install detail refresh finishes last', async () => {
+    const detail = { ...fromBob, securityStatus: 'benign' as const }
+    const installedInfo = { owner: 'bob', dirName: 'pdf', uninstallToken: 'b'.repeat(64) }
+    const key = marketSkillKey(detail.id, 'bob')
+    useMarketStore.setState({
+      selectedId: detail.id, selectedOwner: 'bob', detail, items: [detail], detailCache: new Map([[key, detail]]),
+    })
+    const refresh = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.detail.mockReturnValueOnce(refresh.promise)
+    mockedApi.install.mockResolvedValueOnce({
+      ok: true, installedPath: '/skills/pdf', skill: { ...detail, installState: 'installed', installedInfo },
+    })
+    const store = useMarketStore.getState()
+    const read = store.refreshDetail(detail.id)
+    expect(await store.install(detail.id, 'bob')).toBe(true)
+    refresh.resolve({ skill: detail, sourceStatus: { status: 'ok' } })
+    await read
+    expect(useMarketStore.getState().detail).toMatchObject({ installState: 'installed', installedInfo })
+    expect(useMarketStore.getState().detailCache.get(key)?.installedInfo).toEqual(installedInfo)
+  })
+
   it('sends no owner for SkillHub, whose ids are unique', async () => {
     const skillhub = makeDetail({ id: 'skillhub:pdf', slug: 'pdf', source: 'skillhub', author: { handle: 'carol' } })
     mockedApi.detail.mockResolvedValue({ skill: skillhub, sourceStatus: { status: 'ok' } })
@@ -508,6 +665,19 @@ describe('marketStore detail cache', () => {
 })
 
 describe('marketStore file cache', () => {
+  it('does not serve a file from an earlier review of the same release', async () => {
+    const detail = makeDetail({ version: '1.0', reviewId: 'first' })
+    const file = { path: 'SKILL.md', language: 'markdown', truncated: false, size: 3 }
+    mockedApi.fileContent
+      .mockResolvedValueOnce({ file: { ...file, content: 'old' } })
+      .mockResolvedValueOnce({ file: { ...file, content: 'new' } })
+    useMarketStore.setState({ detail })
+    const read = () => useMarketStore.getState().fetchFileContent(detail.id, file.path, 'alice')
+    expect((await read()).content).toBe('old')
+    useMarketStore.setState({ detail: { ...detail, reviewId: 'second' } })
+    expect((await read()).content).toBe('new')
+  })
+
   it('caches file content per skill+path', async () => {
     mockedApi.fileContent.mockResolvedValue({
       file: { path: 'SKILL.md', content: '# x', language: 'markdown', size: 3, truncated: false },
@@ -523,8 +693,27 @@ describe('marketStore file cache', () => {
 })
 
 describe('marketStore install/uninstall', () => {
-  it('marks the item installed in list and detail after install', async () => {
-    const detail = makeDetail()
+  it.each(['flagged', 'unknown'] as const)('requires a check for %s scans from servers without review ids', async securityStatus => {
+    const detail = makeDetail({ securityStatus })
+    useMarketStore.setState({ detail })
+    expect(await useMarketStore.getState().install(detail.id, 'alice')).toBe(false)
+    expect(mockedApi.install).not.toHaveBeenCalled()
+  })
+
+  it('blocks an unchecked shortcut and a stale check for the current review before posting', async () => {
+    const skill = makeDetail({
+      id: 'skillhub:demo', source: 'skillhub', version: '1.0', reviewId: 'current', securityStatus: 'flagged',
+    })
+    useMarketStore.setState({ detailCache: new Map([[skill.id, skill]]) })
+    const { install } = useMarketStore.getState()
+    expect(await install(skill.id)).toBe(false)
+    expect(await install(skill.id, undefined, { reviewId: 'old', acknowledged: true })).toBe(false)
+    expect(await install(skill.id, undefined, { reviewId: 'current', acknowledged: false })).toBe(false)
+    expect(mockedApi.install).not.toHaveBeenCalled()
+  })
+
+  it('marks the item installed in list and detail after a clean shortcut install', async () => {
+    const detail = makeDetail({ securityStatus: 'benign' })
     useMarketStore.setState({
       items: [makeSkill()],
       detail,
@@ -576,10 +765,90 @@ describe('marketStore install/uninstall', () => {
       skill: makeSkill({ installState: 'installable' }),
     })
 
-    const ok = await useMarketStore.getState().uninstall('clawhub:demo')
+    const confirmation = { owner: 'alice', uninstallToken: 'a'.repeat(64) }
+    const ok = await useMarketStore.getState().uninstall('clawhub:demo', confirmation)
 
     expect(ok).toBe(true)
+    expect(mockedApi.uninstall).toHaveBeenCalledWith('clawhub:demo', confirmation)
     expect(useMarketStore.getState().items[0]!.installState).toBe('installable')
+  })
+
+  it('rechecks an installed detail and never downgrades or retries an aborted token removal', async () => {
+    const installed = makeDetail({
+      installState: 'installed', installedInfo: { dirName: 'demo', owner: 'alice', uninstallToken: 'a'.repeat(64) },
+    })
+    const confirmation = { owner: 'alice', uninstallToken: 'b'.repeat(64) }
+    const current = { ...installed, installedInfo: { dirName: 'demo', ...confirmation } }
+    useMarketStore.setState({ detailCache: new Map([[marketSkillKey(installed.id, 'alice'), installed]]) })
+    mockedApi.detail.mockResolvedValueOnce({ skill: current, sourceStatus: { status: 'ok' } })
+    mockedApi.uninstall.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'))
+    const store = useMarketStore.getState()
+    await store.openDetail(installed.id, 'alice')
+    expect(useMarketStore.getState().detail).toBe(current)
+    expect(await Reflect.apply(store.uninstall, store, [installed.id, 'alice'])).toBe(false)
+    expect(await store.uninstall(installed.id, { owner: 'alice', uninstallToken: '' })).toBe(false)
+    expect(await store.uninstall(installed.id, confirmation)).toBe(false)
+    expect(mockedApi.uninstall).toHaveBeenCalledExactlyOnceWith(installed.id, confirmation)
+    expect(useMarketStore.getState().detail).toBe(current)
+    expect(useMarketStore.getState().installingIds.has(installed.id)).toBe(false)
+  })
+
+  it('does not submit an ambiguous ClawHub uninstall', async () => {
+    const store = useMarketStore.getState()
+    // An older caller can still invoke the action with only a slug at runtime.
+    expect(await Reflect.apply(store.uninstall, store, ['clawhub:demo'])).toBe(false)
+    expect(await store.uninstall('clawhub:demo', { uninstallToken: 'a'.repeat(64) })).toBe(false)
+    expect(mockedApi.uninstall).not.toHaveBeenCalled()
+  })
+
+  it.each(['offline', 'other owner'])('limits a late uninstall to the requested owner when the refresh returns %s', async mode => {
+    const confirmation = { owner: 'alice', uninstallToken: 'a'.repeat(64) }
+    const alice = makeDetail({ installState: 'installed', installedInfo: { dirName: 'demo', ...confirmation } })
+    const bob = makeDetail({ author: { handle: 'bob' }, description: '# Bob', securityStatus: 'flagged' })
+    const response = deferred<Awaited<ReturnType<typeof marketApi.uninstall>>>()
+    mockedApi.uninstall.mockReturnValueOnce(response.promise)
+    useMarketStore.setState({
+      detail: alice, selectedId: alice.id, selectedOwner: 'alice', items: [bob, alice],
+      detailCache: new Map([['clawhub:demo@alice', alice], ['clawhub:demo@bob', bob]]),
+    })
+    const pending = useMarketStore.getState().uninstall(alice.id, confirmation)
+    expect(mockedApi.uninstall).toHaveBeenCalledExactlyOnceWith(alice.id, confirmation)
+    await useMarketStore.getState().openDetail(bob.id, 'bob')
+    response.resolve({
+      ok: true, removedPath: '/test/demo',
+      skill: mode === 'offline' ? null : { ...bob, name: 'Wrong response', securityStatus: 'benign' },
+    })
+    expect(await pending).toBe(true)
+    const state = useMarketStore.getState()
+    expect(state.detail).toBe(bob)
+    expect(state.items[0]).toBe(bob)
+    expect(state.detailCache.get('clawhub:demo@bob')).toBe(bob)
+    expect(state.items[1]?.installState).toBe('installable')
+    expect(state.detailCache.get('clawhub:demo@alice')?.installedInfo).toBeUndefined()
+  })
+
+  it('rechecks a same-name conflict on the next visit once the directory is free', async () => {
+    const bob = makeDetail({ author: { handle: 'bob' }, version: '1.0' })
+    const conflict = { ...bob, installState: 'not-installable' as const, notInstallableReason: 'name-conflict' as const }
+    useMarketStore.setState({ detailCache: new Map([['clawhub:demo@bob', conflict]]) })
+    mockedApi.uninstall.mockResolvedValue({ ok: true, removedPath: '/test/demo', skill: null })
+    mockedApi.detail.mockResolvedValue({ skill: bob, sourceStatus: { status: 'ok' } })
+    const confirmation = { owner: 'alice', uninstallToken: 'a'.repeat(64) }
+    expect(await useMarketStore.getState().uninstall(bob.id, confirmation)).toBe(true)
+    await useMarketStore.getState().openDetail(bob.id, 'bob')
+    expect(mockedApi.detail).toHaveBeenCalledWith('clawhub', 'demo', { owner: 'bob' })
+    expect(useMarketStore.getState().detail).toBe(bob)
+  })
+
+  it('refuses to assign a different publisher from the install response', async () => {
+    const alice = makeSkill()
+    const bob = makeSkill({ author: { handle: 'bob' } })
+    useMarketStore.setState({ items: [alice, bob] })
+    mockedApi.install.mockResolvedValue({
+      ok: true, installedPath: '/test/demo', skill: { ...bob, installState: 'installed' },
+    })
+    expect(await useMarketStore.getState().install(alice.id, 'alice')).toBe(false)
+    expect(useMarketStore.getState().items).toEqual([alice, bob])
   })
 
   it('keeps installed-state filters consistent after install and uninstall', async () => {
@@ -606,7 +875,7 @@ describe('marketStore install/uninstall', () => {
       skill: makeSkill({ installState: 'installable' }),
     })
 
-    await useMarketStore.getState().uninstall('clawhub:demo')
+    await useMarketStore.getState().uninstall('clawhub:demo', { owner: 'alice', uninstallToken: 'a'.repeat(64) })
     expect(useMarketStore.getState().items).toEqual([])
   })
 })
@@ -614,6 +883,7 @@ describe('marketStore install/uninstall', () => {
 describe('classifyInstallError', () => {
   it('maps API error codes to error kinds', () => {
     expect(classifyInstallError(new ApiError(409, { error: 'MARKET_ALREADY_INSTALLED', message: 'x' })).kind).toBe('exists')
+    expect(classifyInstallError(new ApiError(409, { error: 'MARKET_REVIEW_REQUIRED' })).kind).toBe('reviewRequired')
     expect(classifyInstallError(new ApiError(409, { error: 'MARKET_INSTALL_IN_PROGRESS', message: 'x' })).kind).toBe('exists')
     expect(classifyInstallError(new ApiError(422, { error: 'MARKET_NOT_INSTALLABLE', message: 'x' })).kind).toBe('notInstallable')
     expect(classifyInstallError(new ApiError(500, { error: 'MARKET_DISK_ERROR', message: 'x' })).kind).toBe('disk')

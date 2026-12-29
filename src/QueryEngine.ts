@@ -21,6 +21,7 @@ import type {
   SDKCompactBoundaryMessage,
   SDKMessage,
   SDKPermissionDenial,
+  SDKResultMessage,
   SDKStatus,
   SDKUserMessageReplay,
 } from 'src/entrypoints/agentSdkTypes.js'
@@ -88,7 +89,7 @@ import { isComputerUseMCPServer, isComputerUseRuntimeTool } from './utils/comput
 
 import { getGlobalConfig } from './utils/config.js'
 
-import { getCommandQueueSnapshot } from './utils/messageQueueManager.js'
+import { dequeue, getCommandQueueSnapshot } from './utils/messageQueueManager.js'
 
 import { createAssistantMessage, createUserMessage, formatCommandInputTags } from './utils/messages.js'
 
@@ -142,6 +143,8 @@ import { fetchSystemPromptParts } from './utils/queryContext.js'
 
 import { setCwd } from './utils/Shell.js'
 
+import { SETTING_SOURCES } from './utils/settings/constants.js'
+
 import {
   flushSessionStorage,
   recordTranscript,
@@ -190,13 +193,7 @@ const getCoordinatorUserContext: (
   ? require('./coordinator/coordinatorMode.js').getCoordinatorUserContext
   : () => ({})
 
-const snipModule = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipCompact.js') as typeof import('./services/compact/snipCompact.js'))
-  : null
-
-const snipProjection = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipProjection.js') as typeof import('./services/compact/snipProjection.js'))
-  : null
+import { getHistorySnip, getSnipProjection } from './services/compact/optional.js'
 
 export type QueryEngineConfig = {
   cwd: string
@@ -248,13 +245,42 @@ type WorkerPresetState = { runtime?: Awaited<ReturnType<typeof import('./utils/s
 
 const workerPresetSessions = new WeakMap<QueryEngineConfig['getAppState'], WorkerPresetState>()
 
+function workerPresetSource(agent: AgentDefinition): AgentDefinition['source'] {
+  const source = readLegacyProductEnv('TEAM_WORKER_PRESET_SOURCE')
+  if (!source) return agent.source
+  if (source === 'built-in' || source === 'plugin') return source
+  // Workers arrive via --agents. Command-only source tags such as "bundled"
+  // must not grant that JSON definition the privileges of a trusted Agent.
+  return SETTING_SOURCES.find(candidate => candidate === source) ?? 'flagSettings'
+}
+
 type PromptOptions = {
   uuid?: string
+  onInputStart?: () => void
   isMeta?: boolean
   isSynthetic?: boolean
   skipSlashCommands?: boolean
   origin?: MessageOrigin
   promptSegments?: readonly PromptSegment[]
+}
+
+export function executionErrorResult(errors: string[]): SDKResultMessage {
+  return {
+    type: 'result',
+    subtype: 'error_during_execution',
+    duration_ms: 0,
+    duration_api_ms: 0,
+    is_error: true,
+    num_turns: 0,
+    stop_reason: null,
+    session_id: getSessionId(),
+    total_cost_usd: 0,
+    usage: EMPTY_USAGE,
+    modelUsage: {},
+    permission_denials: [],
+    uuid: randomUUID(),
+    errors,
+  }
 }
 
 function promptRecords(user: ReturnType<typeof createUserMessage>, options?: PromptOptions) {
@@ -360,11 +386,16 @@ export class QueryEngine {
     } = this.config
 
     setCwd(cwd)
-    const selectedWorkerAgent = readLegacyProductEnv('TEAM_WORKER') === '1'
+    const isTeamWorker = readLegacyProductEnv('TEAM_WORKER') === '1'
+    const selectedWorkerAgent = isTeamWorker
       ? agents.find(agent => agent.agentType === (getMainThreadAgentType() ?? getAppState().agent))
       : undefined
-    const workerAgent = selectedWorkerAgent ? { ...selectedWorkerAgent, agentType: readLegacyProductEnv('TEAM_WORKER_PRESET_TYPE') || selectedWorkerAgent.agentType, source: (readLegacyProductEnv('TEAM_WORKER_PRESET_SOURCE') || selectedWorkerAgent.source) as AgentDefinition['source'] } : undefined
-    if (readLegacyProductEnv('TEAM_WORKER') === '1' && !workerAgent) throw new Error('Approved team worker preset is unavailable')
+    const workerAgent = selectedWorkerAgent && {
+      ...selectedWorkerAgent,
+      agentType: readLegacyProductEnv('TEAM_WORKER_PRESET_TYPE') || selectedWorkerAgent.agentType,
+      source: workerPresetSource(selectedWorkerAgent),
+    }
+    if (isTeamWorker && !workerAgent) throw new Error('Approved team worker preset is unavailable')
     let workerPreset = workerPresetSessions.get(getAppState)
     if (workerAgent && !workerPreset) {
       workerPreset = { activated: false }
@@ -415,7 +446,13 @@ export class QueryEngine {
     const unavailableMessage = ultra?.ok === false
       ? describeUltracodeRefusal(ultra.reason, initialMainLoopModel)
       : missingDesktopTool ? requiredComputerUse.unavailableMessage : undefined
+    const { signal } = this.abortController
+    if (signal.aborted) {
+      yield executionErrorResult(['Turn interrupted before execution.'])
+      return
+    }
     if (unavailableMessage) {
+      options?.onInputStart?.()
       const users = promptRecords(createUserMessage({
         content: prompt,
         uuid: options?.uuid,
@@ -432,21 +469,7 @@ export class QueryEngine {
       if (replayUserMessages) {
         for (const user of users) yield replayPrompt(user)
       }
-      yield {
-        type: 'result',
-        subtype: 'error_during_execution',
-        is_error: true,
-        ...resultTiming(),
-        num_turns: 0,
-        stop_reason: null,
-        session_id: getSessionId(),
-        total_cost_usd: 0,
-        usage: EMPTY_USAGE,
-        modelUsage: {},
-        permission_denials: [],
-        errors: [unavailableMessage],
-        uuid: randomUUID(),
-      }
+      yield { ...executionErrorResult([unavailableMessage]), ...resultTiming() }
       return
     }
 
@@ -605,6 +628,13 @@ export class QueryEngine {
       setSDKStatus,
     }
 
+    if (signal.aborted) {
+      yield executionErrorResult(['Turn interrupted before execution.'])
+      return
+    }
+    // Input hooks and permission continuations can have side effects. From
+    // here on a stop must preserve the delivery reservation through flush.
+    options?.onInputStart?.()
     if (workerAgent && workerPreset && !workerPreset.activated) {
       const { activateTeamWorkerPreset } = await import('./utils/swarm/teamWorkerPreset.js')
       this.mutableMessages.push(...await activateTeamWorkerPreset(workerAgent, processUserInputContext))
@@ -650,7 +680,7 @@ export class QueryEngine {
         content: formatCommandInputTags(parsedCommand.commandName, parsedCommand.args),
         uuid: options?.uuid ?? randomUUID(),
         session_id: getSessionId(),
-      } as SDKMessage
+      }
     }
 
     const {
@@ -732,14 +762,14 @@ export class QueryEngine {
     // kill-mid-request. The await is ~4ms on SSD, ~30ms under disk contention
     // — the single largest controllable critical-path cost after module eval.
     // Transcript is still written (for post-hoc debugging); just not blocking.
-    if (persistSession && messagesFromUserInput.length > 0) {
+    if (persistSession && (messagesFromUserInput.length > 0 || isSessionMessage)) {
       const transcriptPromise = recordTranscript(messages)
       if (isBareMode() && !isSessionMessage) {
         trackWrite(transcriptPromise)
       } else {
         await transcriptPromise
         if (isSessionMessage || eagerFlush()) {
-          await flushSessionStorage()
+          await flushSessionStorage(isSessionMessage ? options?.uuid : undefined)
         }
       }
     }
@@ -874,7 +904,7 @@ export class QueryEngine {
             timestamp: msg.timestamp,
             isReplay: !msg.isCompactSummary,
             isSynthetic: msg.isMeta || msg.isVisibleInTranscriptOnly,
-          } as SDKUserMessageReplay
+          }
         }
 
         // Local command output — yield as a synthetic assistant message so
@@ -972,6 +1002,11 @@ export class QueryEngine {
       ? countToolCalls(this.mutableMessages, SYNTHETIC_OUTPUT_TOOL_NAME)
       : 0
 
+    if (signal.aborted) {
+      await completeCheckpoint()
+      yield { ...executionErrorResult(['Turn interrupted before model request.']), ...resultTiming() }
+      return
+    }
     for await (const message of withFileHistoryCompletion(query({
       messages,
       systemPrompt,
@@ -1102,8 +1137,10 @@ export class QueryEngine {
           const sourceUuid = queued?.source_uuid
           const peerDelivery = sourceUuid && isPendingSessionMessage(sourceUuid)
           if (peerDelivery) {
-            // Keep the stable delivery ID in the transcript index even when
-            // compaction removes this attachment from resumed context.
+            // query() removes its snapshot only after yielding. Claim this
+            // delivery before awaiting storage so Stop cannot release its ID.
+            dequeue(command => command.uuid === sourceUuid && command.origin?.kind === 'channel')
+            // Keep the original identity for transcripts that retain attachments.
             message.uuid = sourceUuid
           }
           // query() removes the queued input after yielding its attachment.
@@ -1133,7 +1170,7 @@ export class QueryEngine {
             if (peerDelivery) {
               await recordTranscript(messages)
               await Promise.all(pendingWrites)
-              await flushSessionStorage()
+              await flushSessionStorage(sourceUuid)
             } else {
               trackWrite(recordTranscript(messages))
             }
@@ -1187,7 +1224,7 @@ export class QueryEngine {
               timestamp: message.timestamp,
               isReplay: true,
               ...(notice ? { isSynthetic: true } : {}),
-            } as SDKUserMessageReplay
+            }
           }
           break
         }
@@ -1493,7 +1530,7 @@ function toSDKLocalCommandOutputMessage(message: Message): SDKMessage {
     content: message.type === 'system' ? stripAnsi(message.content) : '',
     uuid: message.uuid,
     session_id: getSessionId(),
-  } as SDKMessage
+  }
 }
 
 function readXmlTag(text: string, tag: string): string | null {
@@ -1506,6 +1543,7 @@ export async function* ask({
   commands,
   prompt,
   promptUuid,
+  onInputStart,
   isMeta,
   isSynthetic,
   skipSlashCommands,
@@ -1570,6 +1608,8 @@ export async function* ask({
   orphanedPermission?: OrphanedPermission
   requiredComputerUse?: QueryEngineConfig['requiredComputerUse']
 }): AsyncGenerator<SDKMessage, void, unknown> {
+  const snipModule = getHistorySnip()
+  const snipProjection = getSnipProjection()
   const engine = new QueryEngine({
     cwd,
     tools,
@@ -1598,12 +1638,12 @@ export async function* ask({
     abortController,
     orphanedPermission,
     requiredComputerUse,
-    ...(feature('HISTORY_SNIP')
+    ...(snipModule && snipProjection
       ? {
           snipReplay: (yielded: Message, store: Message[]) => {
-            if (!snipProjection!.isSnipBoundaryMessage(yielded))
+            if (!snipProjection.isSnipBoundaryMessage(yielded))
               return undefined
-            return snipModule!.snipCompactIfNeeded(store, { force: true })
+            return snipModule.snipCompactIfNeeded(store, { force: true })
           },
         }
       : {}),
@@ -1612,6 +1652,7 @@ export async function* ask({
   try {
     yield* engine.submitMessage(prompt, {
       uuid: promptUuid,
+      onInputStart,
       isMeta,
       isSynthetic,
       skipSlashCommands,

@@ -1,7 +1,29 @@
 import { describe, expect, test } from 'bun:test'
+import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { SendMessageTool } from './SendMessageTool.js'
+import { getPrompt } from './prompt.js'
 
 describe('SendMessage reserved protocol boundary', () => {
+  test('unavailable peer discovery stays out of the prompt and schema', () => {
+    expect(getPrompt()).not.toContain('ListPeers')
+    expect(JSON.stringify(SendMessageTool.inputSchema.toJSONSchema())).not.toContain('ListPeers')
+  })
+
+  test.each(['uds:fixture.sock', '/tmp/fixture.sock', 'bridge:fixture'])(
+    'an unavailable peer address %s never falls through to team dispatch', async to => {
+      const context = createToolUseContext(getDefaultAppState())
+      const input = { to, summary: 'offline', message: 'fixture' }
+      const call = await loadToolCaller()
+      expect(await SendMessageTool.validateInput(input, context)).toMatchObject({
+        result: false, message: expect.stringContaining('unavailable'),
+      })
+      const { data } = await call(SendMessageTool, input, context)
+      expect(data).toMatchObject({ success: false, message: expect.stringContaining('unavailable') })
+      expect(context.getAppState().tasks).toEqual({})
+    },
+  )
+
   test('rejects reserved protocol JSON sent through the plain-string path', async () => {
     const reservedMessages = [
       {

@@ -17,7 +17,8 @@ import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import { AutoModeOptInDialog } from './AutoModeOptInDialog'
-import { useResolvedPermissionMode } from './permissionModeState'
+import { PERMISSION_MODE_LABEL_KEYS, useResolvedPermissionMode } from './permissionModeState'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import {
   COMPOSER_MENU_ITEM,
   COMPOSER_MENU_ITEM_ACTIVE,
@@ -67,6 +68,7 @@ type Props = {
   sessionId?: string
   workDir?: string
   compact?: boolean
+  disabled?: boolean
   /**
    * `chip` always shows the trigger. `elevatedOnly` hides it while every write
    * still asks first: the phone composer keeps the mode in its + sheet, and
@@ -90,11 +92,16 @@ type Props = {
 }
 
 export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, Props>(function PermissionModeSelector(
-  { lean = false, sessionId, workDir: workDirProp, compact = false, trigger = 'chip', menuPlacement = 'top', menuAlign = 'left', value, onChange }: Props = {},
+  {
+    lean = false, sessionId, workDir: workDirProp, compact = false, disabled = false,
+    trigger = 'chip', menuPlacement = 'top', menuAlign = 'left', value, onChange,
+  }: Props = {},
   handleRef,
 ) {
   const t = useTranslation()
-  const isMobile = useMobileViewport() && !isDesktopRuntime()
+  const workspace = getPhoneWorkspace()
+  const mobileViewport = useMobileViewport()
+  const isMobile = !!workspace || (mobileViewport && !isDesktopRuntime())
   const {
     autoModeOptInAccepted,
     acceptAutoModeOptIn,
@@ -138,7 +145,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
       value: 'auto',
       label: t('permMode.autoMode'),
       description: t('permMode.autoModeDesc'),
-      badge: { tone: 'warning', label: t('permMode.badge.optIn') },
+      badge: workspace ? undefined : { tone: 'warning', label: t('permMode.badge.optIn') },
     },
     {
       value: 'plan',
@@ -154,19 +161,11 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
     },
   ]
 
-  const MODE_LABELS: Record<PermissionMode, string> = {
-    default: t('permMode.label.default'),
-    acceptEdits: t('permMode.label.acceptEdits'),
-    auto: t('permMode.label.auto'),
-    plan: t('permMode.label.plan'),
-    bypassPermissions: t('permMode.label.bypassPermissions'),
-    dontAsk: t('permMode.label.dontAsk'),
-  }
-
   const activeSession = activeTabId
     ? sessions.find((s) => s.id === activeTabId)
     : null
   const currentMode = useResolvedPermissionMode(sessionId, value)
+  const modeLabel = t(PERMISSION_MODE_LABEL_KEYS[currentMode])
   const workDir = workDirProp || activeSession?.workDir || sideChat?.workDir || '~'
   // A quiet 28px chip on the composer row (risk dot + label + chevron); the
   // compact desktop form keeps only the mode glyph, and the phone form grows
@@ -204,9 +203,10 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const closeMenu = useCallback(() => setOpen(false), [])
 
   const openMenu = useCallback(() => {
+    if (disabled) return
     interactionTabIdRef.current = sessionId ?? useTabStore.getState().activeTabId
     setOpen(true)
-  }, [sessionId])
+  }, [disabled, sessionId])
 
   useImperativeHandle(handleRef, () => ({ open: openMenu }), [openMenu])
 
@@ -229,7 +229,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
 
   if (engine?.state === 'active' && (!engine.canConfigure || !runtimeModes?.length)) return null
   const availableModes = PERMISSION_ITEMS.filter(item => {
-    if ((lean || activeSession?.agentProfile === 'lean') && item.value === 'plan') return false
+    if (item.value === 'plan' && (lean || (!isControlled && activeSession?.agentProfile === 'lean'))) return false
     return engine?.state !== 'active' || runtimeModes?.some(mode => mode === item.value)
   })
   const permissionItems = (
@@ -267,7 +267,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             setOpen(false)
             interactionTabIdRef.current = null
           }}
-          className={`${COMPOSER_MENU_ITEM} items-start ${item.value === currentMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
+          className={`${COMPOSER_MENU_ITEM} items-start ${isMobile ? 'min-h-11 [overflow-wrap:anywhere]' : ''} ${item.value === currentMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
         >
           {/* Fixed 20px box so every title starts on the same column whatever
               the glyph's own width. */}
@@ -278,7 +278,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             <ItemIcon mode={item.value} />
           </span>
           <div className="grid min-w-0 flex-1 gap-px">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-medium text-[var(--color-text-primary)]">{item.label}</span>
               {item.badge && (
                 // `pill={false}` gives the handoff's 6px corner; the pill shape
@@ -316,17 +316,18 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
           interactionTabIdRef.current = actionTabId
           setOpen(true)
         }}
-        aria-label={MODE_LABELS[currentMode]}
+        disabled={disabled}
+        aria-label={modeLabel}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        title={glyphOnly ? MODE_LABELS[currentMode] : undefined}
+        title={glyphOnly ? modeLabel : undefined}
         // `shrink-0` / `whitespace-nowrap`: it shares the composer toolbar with
         // the run-location pill, whose branch name can be arbitrarily long.
         // Without these the label wrapped to two lines and grew the whole row.
         className={`flex shrink-0 items-center whitespace-nowrap text-[var(--color-text-secondary)] transition-colors duration-150 ease-out hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
           open ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]' : ''
-        } ${compactButtonClass}`}
+        } ${compactButtonClass} ${workspace ? 'min-h-11 min-w-11 max-w-full' : ''} disabled:cursor-wait disabled:opacity-60`}
       >
         {glyphOnly ? (
           <TriggerIcon data-mode-icon={currentMode} aria-hidden="true" size={isMobile ? 18 : 14} strokeWidth={1.75} />
@@ -335,7 +336,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
         )}
         {!glyphOnly && (
           <>
-            <span>{MODE_LABELS[currentMode]}</span>
+            <span className="truncate">{modeLabel}</span>
             <ChevronDown aria-hidden="true" size={12} strokeWidth={2} className="text-[var(--color-text-tertiary)]" />
           </>
         )}
@@ -452,7 +453,8 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
 
           setAutoConsentPending(true)
           try {
-            if (!autoModeOptInAccepted) {
+            // The phone bridge permits a mode change, never a saved prompt exemption.
+            if (!workspace && !autoModeOptInAccepted) {
               await acceptAutoModeOptIn()
             }
             const confirmedTabId = sessionId ?? useTabStore.getState().activeTabId

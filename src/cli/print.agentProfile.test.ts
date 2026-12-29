@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { getAgentProfile, setAgentProfile } from '../utils/agentProfile.js'
+import { runningAgentTask, streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 
 const home = mkdtempSync(join(tmpdir(), 'lean-control-'))
 const originalEnv = { ...process.env }
@@ -11,6 +12,7 @@ const originalProfile = getAgentProfile()
 for (const key of Object.keys(process.env)) delete process.env[key]
 Object.assign(process.env, createSandboxedTestEnvironment(home, { ANTHROPIC_API_KEY: 'fixture-lean-control-key' }, originalEnv))
 const { __runHeadlessStreamingForTests } = await import('./print.js')
+const { SDKControlReloadPluginsResponseSchema } = await import('../entrypoints/sdk/controlSchemas.js')
 const { StructuredIO } = await import('./structuredIO.js')
 const { Stream } = await import('../utils/stream.js')
 const { getDefaultAppState } = await import('../state/AppStateStore.js')
@@ -36,14 +38,17 @@ test('lean permits ordinary SDK subagent follow-ups while preserving unavailable
   clearCommandQueue()
   const input = new Stream<string>()
   let state = getDefaultAppState()
-  const output = __runHeadlessStreamingForTests(new StructuredIO(input), [], [], [], [], (() => undefined) as any, {}, () => state, update => { state = update(state) }, [], { outputFormat: 'stream-json' })
+  const output = __runHeadlessStreamingForTests(
+    new StructuredIO(input), [], [], [], [], unexpectedToolCall,
+    {}, () => state, update => { state = update(state) }, [], streamJsonOptions,
+  )
   const iterator = output[Symbol.asyncIterator]()
   async function request(id: string, request: unknown) {
     input.enqueue(JSON.stringify({ type: 'control_request', request_id: id, request }) + '\n')
     while (true) {
       const item = await iterator.next()
-      if (item.done) throw new Error('Missing control response')
-      if ((item.value as any).type === 'control_response') return (item.value as any).response
+      if (item.done === true) throw new Error('Missing control response')
+      if (item.value.type === 'control_response') return item.value.response
     }
   }
   try {
@@ -57,7 +62,10 @@ test('lean permits ordinary SDK subagent follow-ups while preserving unavailable
 
     spyOn(sessionStorage, 'getAgentTranscript').mockResolvedValue({ messages: [], contentReplacements: [] })
     const metadata = spyOn(sessionStorage, 'readAgentMetadata').mockResolvedValue({ agentType: 'general-purpose' })
-    spyOn(localAgentTask, 'registerAsyncAgent').mockImplementation(params => ({ agentId: params.agentId, abortController: new AbortController() }) as never)
+    spyOn(localAgentTask, 'registerAsyncAgent').mockImplementation(params => ({
+      ...runningAgentTask(params.agentId),
+      abortController: new AbortController(),
+    }))
     let lifecycle: Parameters<typeof agentToolUtils.runAsyncAgentLifecycle>[0] | undefined
     spyOn(agentToolUtils, 'runAsyncAgentLifecycle').mockImplementation(async params => { lifecycle = params })
     const runner = spyOn(agentRunner, 'runAgent').mockImplementation(async function* () {})
@@ -65,7 +73,8 @@ test('lean permits ordinary SDK subagent follow-ups while preserving unavailable
       subtype: 'send_agent_message', agent_id: 'a0123456789abcdef', content: 'continue',
     })).toMatchObject({ subtype: 'success', request_id: 'resume-builtin', response: { delivery: 'resumed' } })
     lifecycle?.makeStream(undefined)
-    expect(runner.mock.calls[0]?.[0].agentDefinition.getSystemPrompt({ toolUseContext: {} as never })).toContain('You are a subagent completing the assigned task')
+    const run = runner.mock.calls[0][0]
+    expect(run.agentDefinition.getSystemPrompt({ toolUseContext: run.toolUseContext })).toContain('You are a subagent completing the assigned task')
 
     metadata.mockResolvedValueOnce({ agentType: 'custom-sentinel' })
     expect(await request('resume-custom', {
@@ -74,7 +83,7 @@ test('lean permits ordinary SDK subagent follow-ups while preserving unavailable
     expect(runner).toHaveBeenCalledTimes(1)
 
     state = { ...state, tasks: {
-      'a0123456789abcdef': { type: 'local_agent', agentId: 'a0123456789abcdef', status: 'running', pendingMessages: [] } as never,
+      'a0123456789abcdef': runningAgentTask('a0123456789abcdef'),
     } }
     expect(await request('message-running', {
       subtype: 'send_agent_message', agent_id: 'a0123456789abcdef', content: 'check tests too',
@@ -99,7 +108,9 @@ test('lean permits ordinary SDK subagent follow-ups while preserving unavailable
     // obey the same headless/profile boundary as the initial command pool.
     const reload = await request('reload', { subtype: 'reload_plugins' })
     expect(reload.subtype).toBe('success')
-    const names = reload.response.commands.map((command: { name: string }) => command.name)
+    if (reload.subtype !== 'success') throw new Error(reload.error)
+    const { commands } = SDKControlReloadPluginsResponseSchema().parse(reload.response)
+    const names = commands.map(command => command.name)
     expect(names).toContain('cost')
     expect(names).not.toContain('plan')
     expect(names).not.toContain('advisor')

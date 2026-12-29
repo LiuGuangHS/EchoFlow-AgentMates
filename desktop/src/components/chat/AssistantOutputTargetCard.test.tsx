@@ -3,6 +3,11 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sessionsApi } from '../../api/sessions'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
+import * as phoneWorkspace from '@/lib/phoneWorkspace'
+import { useTabStore } from '@/stores/tabStore'
+
+const viewport = vi.hoisted(() => ({ mobile: false }))
+vi.mock('@/hooks/useMobileViewport', () => ({ useMobileViewport: () => viewport.mobile }))
 
 beforeEach(() => {
   resetWorkspaceFileStatsForTests()
@@ -101,6 +106,8 @@ const spacedWindowsTarget: AssistantOutputTarget = {
 }
 
 afterEach(() => {
+  viewport.mobile = false
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
   reportOpenFailure.mockReset()
   openBrowser.mockReset()
@@ -111,6 +118,60 @@ afterEach(() => {
 })
 
 describe('AssistantOutputTargetCard', () => {
+  it('keeps the compact desktop open controls', () => {
+    render(<AssistantOutputTargetCard target={markdownTarget} sessionId="s1" />)
+    expect(screen.getByLabelText('assistantOutputs.open')).toHaveClass('h-7', 'w-7')
+    expect(screen.getByLabelText('openWith.title')).not.toHaveClass('min-h-11')
+  })
+
+  it('allows 44px actions to wrap below the filename on narrow H5', async () => {
+    viewport.mobile = true
+    render(<AssistantOutputTargetCard target={spacedWindowsTarget} sessionId="s1" />)
+    const file = screen.getByRole('button', { name: 'assistantOutputs.openAria' })
+    expect(file).toHaveClass('min-h-11', 'min-w-11')
+    expect(file.parentElement).toHaveClass('flex-wrap')
+    expect(screen.getByText(spacedWindowsTarget.title).parentElement).toHaveClass('flex-wrap')
+    expect(screen.getByRole('button', { name: 'assistantOutputs.open' })).toHaveClass('h-11', 'w-11')
+    const menu = screen.getByRole('button', { name: 'openWith.title' })
+    expect(menu).toHaveClass('min-h-11', 'min-w-11')
+    fireEvent.click(menu)
+    expect(await screen.findByRole('menuitem', { name: 'openWith.workspacePreview' })).toBeVisible()
+    expect(openPreviewFn).not.toHaveBeenCalled()
+  })
+
+  it('opens the same literal path from all 44px phone workspace controls even on a wide viewport', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+    const postMessage = vi.fn()
+    const phone = new phoneWorkspace.PhoneWorkspace({ postMessage })
+    phone.connected = true
+    phone.projectRoot = '/phone'
+    vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(phone)
+    vi.spyOn(useTabStore, 'getState').mockReturnValue({
+      ...useTabStore.getState(),
+      activeTabId: sessionId,
+      tabs: [{ sessionId, title: 'Test', type: 'session', status: 'idle' }],
+    })
+    const title = 'report #1%2F.md'
+    const path = `notes/${title}`
+    const target = { ...markdownTarget, title, subtitle: path, href: path, normalizedPath: path }
+    openPreviewFn.mockReturnValue('preview-tab')
+    render(<AssistantOutputTargetCard target={target} sessionId={sessionId} workDir="/phone/project" />)
+    const open = screen.getByLabelText('assistantOutputs.open')
+    const menu = screen.getByLabelText('openWith.title')
+    expect(screen.getByLabelText('assistantOutputs.openAria')).toHaveClass('min-h-11', 'min-w-11')
+    expect(open).toHaveClass('h-11', 'w-11')
+    expect(menu).toHaveClass('min-h-11', 'min-w-11')
+    fireEvent.click(screen.getByText(title))
+    fireEvent.click(open)
+    fireEvent.click(menu)
+    expect(openPreviewFn).toHaveBeenCalledTimes(2)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.workspacePreview' }))
+    expect(openPreviewFn.mock.calls).toEqual(Array(3).fill([sessionId, path, { preview: true }]))
+    expect(postMessage).not.toHaveBeenCalled()
+    expect(sessionsApi.statWorkspaceFiles).not.toHaveBeenCalled()
+  })
+
   it.each(['%20', '%25', '%23', '%2F'])(
     'opens a written file with a literal %s in its filename', async (percent) => {
       const path = `docs/literal${percent}name.md`

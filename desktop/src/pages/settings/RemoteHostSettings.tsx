@@ -249,7 +249,7 @@ function HostForm({ bridge, connection, send, error }: {
         }).catch(() => {})
       }
     }
-  }, [bridge, capabilities?.extensions, capabilities?.settings, hello?.version, generation])
+  }, [bridge, capabilities?.extensions, capabilities?.mcpAddRollback, capabilities?.settings, hello?.version, generation])
   // Reset the previous IM scope before the new controls can accept a status request.
   useLayoutEffect(() => {
     if (imRequest.current) setBusy(false)

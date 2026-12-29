@@ -18,6 +18,18 @@ test('the renderer can edit an API provider and operate on one session', () => {
   }
 })
 
+test('team recovery requires a POST to one valid team on the phone and paired workspace routes', () => {
+  const path = '/api/teams/review%20team/plan/recover'
+  for (const local of [true, false]) {
+    expect(isPhoneWorkspaceRoute('POST', path, local)).toBe(true)
+    for (const method of ['GET', 'PUT', 'PATCH', 'DELETE'])
+      expect(isPhoneWorkspaceRoute(method, path, local)).toBe(false)
+    for (const invalid of [path + '/extra', path + '/', '/api/teams/..%2Fother/plan/recover',
+      '/api/teams/%2e/plan/recover', '/api/teams/project/plan/recovery', '/api/teams/project/members/worker/messages'])
+      expect(isPhoneWorkspaceRoute('POST', invalid, local), invalid).toBe(false)
+  }
+})
+
 test('the phone routes include current session, team and schedule operations with their exact verbs', () => {
   for (const [method, paths] of Object.entries({
     GET: [session + '/trajectory', session + '/workspace/diff', session + '/background-tasks/task-1/output',
@@ -32,6 +44,39 @@ test('the phone routes include current session, team and schedule operations wit
     for (const path of paths) {
       expect(isPhoneWorkspaceRoute(method, path), path).toBe(true)
       expect(isPhoneWorkspaceRoute('DELETE', path), path).toBe(false)
+    }
+  }
+})
+
+test('scheduled run details handle the original 12-digit IDs and current 24-digit receipts on both devices', () => {
+  for (const local of [true, false]) {
+    for (const id of ['a23def456789', 'ab0123456789ab0123456789']) {
+      const path = '/api/scheduled-tasks/runs/' + id
+      expect(isPhoneWorkspaceRoute('GET', path, local)).toBe(true)
+      expect(isPhoneWorkspaceRoute('DELETE', path, local)).toBe(false)
+      expect(isPhoneWorkspaceRoute('POST', path, local)).toBe(false)
+    }
+    for (const wrong of ['a'.repeat(11), 'a'.repeat(13), 'a'.repeat(23), 'a'.repeat(25), 'z'.repeat(12)]) {
+      expect(isPhoneWorkspaceRoute('GET', '/api/scheduled-tasks/runs/' + wrong, local)).toBe(false)
+    }
+  }
+})
+
+test('the phone service exposes usage reads and project memory only through its existing endpoints', () => {
+  for (const path of ['/api/activity-stats', '/api/activity-stats/7d', '/api/activity-stats/30d',
+    '/api/activity-stats/rolling', '/api/memory/projects', '/api/memory/files', '/api/memory/file']) {
+    expect(isPhoneWorkspaceRoute('GET', path), path).toBe(true)
+    expect(isPhoneWorkspaceRoute('PUT', path), path).toBe(path === '/api/memory/file')
+    expect(isPhoneWorkspaceRoute('DELETE', path), path).toBe(false)
+  }
+  expect(isPhoneWorkspaceRoute('GET', '/api/activity-stats/other')).toBe(false)
+  expect(isPhoneWorkspaceRoute('GET', '/api/memory/file/other')).toBe(false)
+})
+
+test('browser streaming, replays and control stay outside the generic WebView routes', () => {
+  for (const local of [true, false]) {
+    for (const method of ['GET', 'POST']) {
+      expect(isPhoneWorkspaceRoute(method, session + '/workspace/browser', local)).toBe(false)
     }
   }
 })

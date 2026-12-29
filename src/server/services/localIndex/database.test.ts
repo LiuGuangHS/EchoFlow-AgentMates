@@ -12,26 +12,15 @@ import { basename, dirname, join } from 'node:path'
 import type { Database } from 'bun:sqlite'
 import type { LocalIndexWriteOperation } from './database.js'
 import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from './migrations.js'
-import { deleteEnvWithLegacy, legacyEnvName, type LegacyEnvName } from '../../../shared/brandCompatibility.js'
+import { deleteEnvWithLegacy, envNamesWithLegacy } from '../../../shared/brandCompatibility.js'
 
-type EnvironmentName = 'HOME' | 'CLAUDE_CONFIG_DIR' | LegacyEnvName<'LOCAL_INDEX'>
-
-const originalEnvironment: Partial<Record<EnvironmentName, string>> = {}
+const originalEnvironment = new Map<string, string | undefined>()
 const tempDirs: string[] = []
 
 async function createTempDir(label: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), `agentmates-${label}-`))
   tempDirs.push(directory)
   return directory
-}
-
-function restoreEnvironment(name: EnvironmentName): void {
-  const value = originalEnvironment[name]
-  if (value === undefined) {
-    delete process.env[name]
-  } else {
-    process.env[name] = value
-  }
 }
 
 async function loadConfig() {
@@ -287,12 +276,8 @@ async function transcriptHashes(paths: string[]): Promise<Record<string, string>
 }
 
 beforeEach(async () => {
-  for (const name of [
-    'HOME',
-    'CLAUDE_CONFIG_DIR',
-    legacyEnvName('LOCAL_INDEX'),
-  ] as const) {
-    originalEnvironment[name] = process.env[name]
+  for (const name of ['HOME', 'CLAUDE_CONFIG_DIR', ...envNamesWithLegacy('LOCAL_INDEX')]) {
+    originalEnvironment.set(name, process.env[name])
   }
 
   const environmentRoot = await createTempDir('local-index-environment')
@@ -302,9 +287,10 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  restoreEnvironment('HOME')
-  restoreEnvironment('CLAUDE_CONFIG_DIR')
-  restoreEnvironment(legacyEnvName('LOCAL_INDEX'))
+  for (const [name, value] of originalEnvironment) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
   await Promise.all(tempDirs.splice(0).map(
     directory => rm(directory, { recursive: true, force: true }),
   ))

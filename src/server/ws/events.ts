@@ -25,16 +25,19 @@ export type StopTarget = {
   /** null explicitly targets a lead with no foreground turn. */
   turnId: string | null
   team?: TeamStopTarget
+  /** A rewind confirmation cannot authorize stopping new approvals or background work. */
+  forRewind?: boolean
 }
 
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'user_message'; content: string; clientMessageId?: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
   | { type: 'get_native_delivery'; messageUuid: string }
   | {
       type: 'permission_response'
       requestId: string
+      requestInstanceId?: string
       allowed: boolean
       rule?: string
       updatedInput?: Record<string, unknown>
@@ -61,7 +64,7 @@ export type ClientMessage =
   | { type: 'open_antigravity'; modelId?: string; repository?: { branch?: string; worktree: boolean } }
   | { type: 'open_native_agent'; providerId?: string; modelId?: string; repository?: { branch?: string; worktree: boolean } }
   | { type: 'stop_generation'; target?: StopTarget }
-  | { type: 'ask_user_question_activity'; requestId: string }
+  | { type: 'ask_user_question_activity'; requestId: string; requestInstanceId?: string }
   | { type: 'stop_background_task'; taskId: string }
   | { type: 'ping' }
 
@@ -133,13 +136,15 @@ export type ServerMessage =
       event: AgentRunStreamMessage
     }
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; messageUuid?: string; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
-  | { type: 'content_delta'; text?: string; toolInput?: string }
+  | { type: 'content_delta'; text?: string; toolInput?: string; toolUseId?: string }
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string }
   | {
       type: 'permission_request'
       requestId: string
-      /** The owner is applying a decision or cannot yet confirm its delivery. */
+      /** Opaque identity issued by the current SDK request owner. */
+      requestInstanceId?: string
+      /** Submission is blocked while delivery or the owner is uncertain. */
       submitting?: boolean
       toolName: string
       toolUseId?: string
@@ -148,6 +153,8 @@ export type ServerMessage =
       input: unknown
       description?: string
       displayName?: string
+      /** Source identity when provided by the SDK or a managed worker. */
+      agentId?: string
       /** Present on questions supporting attachment receipts. Null means no confirmed rejection. */
       rejectedAttachmentAttemptId?: string | null
       /** Server epoch milliseconds; null cancels a previously announced automatic-answer timer. */
@@ -161,6 +168,7 @@ export type ServerMessage =
   | {
       type: 'permission_resolved'
       requestId: string
+      requestInstanceId?: string
       permissionType: 'tool' | 'computer_use'
       allowed?: boolean
     }
@@ -183,7 +191,7 @@ export type ServerMessage =
    * the renderer to guess from content.
    */
   | { type: 'thinking'; text: string; complete?: boolean }
-  | { type: 'status'; state: ChatState; stopTurnId?: string | null; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
+  | { type: 'status'; state: ChatState; stopTurnId?: string | null; clientMessageId?: string; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
   | (RuntimeConfig & {
       type: typeof RUNTIME_CONFIG_APPLIED_EVENT
       requestedConfig?: RuntimeConfig
@@ -208,7 +216,7 @@ export type ServerMessage =
   // 期间没有任何增量输出，前端据此显示"慢速模式"轻提示而不是裸转圈。
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
   // Only a definite rejection makes a submitted decision safe to retry.
-  | { type: 'error'; message: string; code: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; attachmentAttemptId?: string }
+  | { type: 'error'; message: string; code: string; clientMessageId?: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; requestInstanceId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; attachmentAttemptId?: string }
   | { type: 'background_task_stop_failed'; taskId: string; message: string }
   | { type: 'system_notification'; subtype: string; message?: string; data?: unknown }
   | { type: 'pong' }
@@ -225,7 +233,7 @@ export type ServerMessage =
 
 export type AgentRunStreamMessage =
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
-  | { type: 'content_delta'; text?: string; toolInput?: string }
+  | { type: 'content_delta'; text?: string; toolInput?: string; toolUseId?: string }
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string }
   | { type: 'thinking'; text: string; complete?: boolean }

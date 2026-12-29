@@ -10,8 +10,14 @@ type Dependencies = {
 }
 const taskService = new CronService()
 
+// Version 1 cards require a cron string, even on older schedule-only records.
+function cronForTool({ cron, schedule }: CronTask) {
+  if (cron !== undefined || !schedule) return cron
+  return schedule.kind === 'once' ? '' : schedule.expression
+}
+
 function taskResult(operation: 'created' | 'updated' | 'viewed' | 'deleted', task: CronTask) {
-  return { schemaVersion: 1, kind: 'scheduled_task', operation, taskId: task.id, task }
+  return { schemaVersion: 1, kind: 'scheduled_task', operation, taskId: task.id, task: { ...task, cron: cronForTool(task) } }
 }
 
 /** callerSessionId is supplied exclusively by the host's SDK token authentication. */
@@ -44,7 +50,7 @@ export async function handleScheduledTaskToolsApi(req: Request, callerSessionId:
         const offset = input.offset ?? 0
         const tasks = matches.slice(offset, offset + (input.limit ?? 100)).map(task => ({
           id: task.id, revision: task.revision, name: task.name,
-          enabled: task.enabled, schedule: task.schedule, cron: task.cron,
+          enabled: task.enabled, scheduleState: task.scheduleState, schedule: task.schedule, cron: cronForTool(task),
           execution: task.execution, nextRunAt: task.nextRunAt,
           notificationPolicy: task.notificationPolicy,
           promptPreview: task.prompt.slice(0, 300),

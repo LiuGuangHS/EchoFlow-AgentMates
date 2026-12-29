@@ -1,4 +1,4 @@
-import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from './legacyPreferenceMigration'
+import { readDesktopPreference } from './legacyPreferenceMigration'
 
 export const TAB_BEHAVIOR_STORAGE_KEY = 'agentmates-tab-behavior'
 export const TAB_BEHAVIOR_VERSION = 1
@@ -54,8 +54,9 @@ function getStorage(): TabBehaviorStorage | null {
 function parseStored(storage: TabBehaviorStorage | null): Record<string, unknown> | null {
   if (!storage) return null
   try {
-    if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(storage))) return null
-    const raw = storage.getItem(TAB_BEHAVIOR_STORAGE_KEY)
+    const { current, legacy, writable } = readDesktopPreference(storage, TAB_BEHAVIOR_STORAGE_KEY)
+    if (!writable) return null
+    const raw = current ?? legacy
     if (raw === null) return { ...DEFAULT_TAB_BEHAVIOR }
     const value: unknown = JSON.parse(raw)
     if (!isRecord(value) || 'schemaVersion' in value) return null

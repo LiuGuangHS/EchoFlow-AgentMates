@@ -4,7 +4,7 @@ import type { ComposerMention } from '@/lib/composerMentions'
 import { useTranslation } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { AgentTeamChip } from './AgentTeamChip'
-import { AttachmentGallery } from './AttachmentGallery'
+import { AttachmentGallery, useAttachmentEditorFocus } from './AttachmentGallery'
 import { MentionComposer, type MentionComposerHandle } from './MentionComposer'
 import { shouldSubmitOnEnter } from './sendShortcut'
 import type { UserMessageEditDraft } from './userMessageEdit'
@@ -37,6 +37,7 @@ export function UserMessageEditor({
   const [draft, setDraft] = useState(initialDraft)
   const composerRef = useRef<MentionComposerHandle>(null)
   const cardRef = useRef<HTMLDivElement>(null)
+  const focusAfterRemoval = useAttachmentEditorFocus(composerRef, cardRef, !disabled && !submitting, sessionId)
   const composingRef = useRef(false)
 
   useEffect(() => {
@@ -106,6 +107,7 @@ export function UserMessageEditor({
         <AttachmentGallery
           attachments={draft.attachments}
           variant="composer"
+          onFocusEditor={focusAfterRemoval}
           onRemove={submitting ? undefined : (id) => updateDraft({
             ...draft,
             attachments: draft.attachments.filter((attachment) => attachment.id !== id),

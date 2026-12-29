@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { SessionSelectionController, SESSION_SELECTION_TTL_MS, listProjectSessionHistory } from '../session-selection.js'
+import {
+  SessionSelectionController, SESSION_SELECTION_TTL_MS, listProjectSessionHistory,
+  restoreSelectedSession, type SessionSelectionDeps,
+} from '../session-selection.js'
 import type { RecentProject, SessionListItem } from '../http-client.js'
 import { SessionStore } from '../session-store.js'
 import type { ServerMessage } from '../ws-bridge.js'
@@ -31,9 +34,10 @@ function harness() {
     sessions: [session('old', tmp)], projects: [project('demo', tmp)], filteredCount: 0,
     exists: true, open: true, busy: false, now: 0, clears: 0, projectClears: 0,
     preflightError: false, fetchError: false, busyDuringPreflight: false,
+    duringOpen: undefined as (() => void) | undefined,
     handler: undefined as ((message: ServerMessage) => void) | undefined,
   }
-  const controller = new SessionSelectionController({
+  const deps: SessionSelectionDeps = {
     sessionStore: store,
     httpClient: {
       resolveAllowedProjectPath(value) { return value ?? null },
@@ -59,7 +63,11 @@ function harness() {
       resetSession(chatId) { resets.push(chatId) },
       connectSession(_chatId, id) { connections.push(id); return true },
       onServerMessage(_chatId, handler) { state.handler = handler },
-      async waitForOpen() { state.handler?.({ type: 'status', marker: 'restored' }); return state.open },
+      async waitForOpen() {
+        state.duringOpen?.()
+        state.handler?.({ type: 'status', marker: 'restored' })
+        return state.open
+      },
     },
     async sendNotice(_chatId, text) { notices.push(text) },
     onServerMessage(_chatId, message) { events.push(message) },
@@ -67,11 +75,44 @@ function harness() {
     clearProjectSelection() { state.projectClears++ },
     isBusy() { return state.busy },
     now: () => state.now,
-  })
-  return { controller, store, notices, connections, resets, events, fetches, state }
+  }
+  const controller = new SessionSelectionController(deps)
+  return { controller, deps, store, notices, connections, resets, events, fetches, state }
 }
 
 describe('IM history selection (#1286)', () => {
+  it.each([false, true])('reports a failed rollback read to direct callers after open: %s', async open => {
+    const h = harness()
+    const file = path.join(tmp, 'sessions.json')
+    h.state.open = open
+    h.state.duringOpen = () => {
+      h.state.handler?.({ type: 'permission_requests_snapshot', turnActive: false })
+      fs.writeFileSync(file, '{"incomplete":')
+    }
+    const result = await restoreSelectedSession(h.deps, 'chat', session('old', tmp))
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('无法读取会话绑定')
+    expect(result.message).not.toContain('已保留原会话绑定')
+    expect(h.connections).toEqual(['old'])
+    expect(h.events).toEqual([])
+    expect(h.state.clears).toBe(0)
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"incomplete":')
+  })
+
+  it.each([true, false])('honors a server deletion during history restore when the socket opens: %s', async open => {
+    const h = harness()
+    await h.controller.handleInput('chat', '/sessions')
+    h.state.open = open
+    h.state.duringOpen = () => {
+      new SessionStore(path.join(tmp, 'sessions.json')).deleteBySessionId('current')
+    }
+    await h.controller.handleInput('chat', '/resume 1')
+    expect(h.store.get('chat')).toBeNull()
+    expect(h.connections).toEqual(['old'])
+    expect(h.events).toEqual([])
+    expect(h.notices.at(-1)).toContain('更改')
+  })
+
   it('lists current project history without touching its binding, then persists the selected original ID', async () => {
     const h = harness()
     await h.controller.handleInput('chat', '/sessions')

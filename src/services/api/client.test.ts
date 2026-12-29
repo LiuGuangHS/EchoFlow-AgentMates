@@ -3,8 +3,16 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import { GROK_OAUTH_DUMMY_KEY } from '../grokAuth/fetch.js'
+import { GROK_CLI_API_ENDPOINT, GROK_OAUTH_DUMMY_KEY } from '../grokAuth/fetch.js'
 import { currentEnvName } from '../../shared/brandCompatibility.js'
+
+function messageResponse(model: string) {
+  return Response.json({
+    id: 'msg-route', type: 'message', role: 'assistant', model,
+    content: [{ type: 'text', text: 'ok', citations: null }], stop_reason: 'end_turn', stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  })
+}
 
 mock.module('src/utils/http.js', () => ({
   getAuthHeaders: mock(() => ({})),
@@ -164,9 +172,11 @@ describe('getAnthropicClient', () => {
           if (url.pathname === '/files') {
             expect(headers.get('authorization')).toBe(`Bearer ${key}`)
             expect(headers.has('x-dsh-auth-token')).toBe(false)
-            expect(init?.body instanceof FormData).toBe(true)
-            expect((init?.body as FormData).get('purpose')).toBe('user_data')
-            expect(((init?.body as FormData).get('file') as Blob).size).toBe(image.source.data.length * 3 / 4)
+            if (!(init?.body instanceof FormData)) throw new Error('Expected a multipart upload')
+            expect(init.body.get('purpose')).toBe('user_data')
+            const file = init.body.get('file')
+            if (!(file instanceof Blob)) throw new Error('Expected a file in the upload')
+            expect(file.size).toBe(image.source.data.length * 3 / 4)
             expect(init?.signal).toBeDefined()
             return Response.json({ id: 'file-client-media' })
           }
@@ -177,14 +187,14 @@ describe('getAnthropicClient', () => {
           expect(request.messages[0].content).toEqual([{ type: 'image', source: { type: 'file', file_id: 'file-client-media' } }])
           return Response.json({
             id: 'msg-client-media', type: 'message', role: 'assistant', model: 'deepseek-flash',
-            content: [{ type: 'text', text: 'Image received' }], stop_reason: 'end_turn', stop_sequence: null,
+            content: [{ type: 'text', text: 'Image received', citations: null }], stop_reason: 'end_turn', stop_sequence: null,
             usage: { input_tokens: 3, output_tokens: 1 },
           })
         },
       })
       for (let attempt = 0; attempt < 2; attempt++) {
         const response = await client.messages.create({ model: 'deepseek-flash', max_tokens: 16, messages: [{ role: 'user', content: [image] }] })
-        expect(response.content).toEqual([{ type: 'text', text: 'Image received' }])
+        expect(response.content).toEqual([{ type: 'text', text: 'Image received', citations: null }])
       }
       expect(calls).toEqual(['/files', '/anthropic/v1/messages', '/anthropic/v1/messages'])
       expect(image.source.type).toBe('base64')
@@ -282,10 +292,22 @@ describe('getAnthropicClient', () => {
     process.env.GROK_OAUTH_FILE = tokenFile
     process.env.CLAUDE_CONFIG_DIR = tempDir
     try {
-      const client = await getAnthropicClient({ maxRetries: 0, model: 'grok-4.5' })
+      const requests: Array<{ url: string; headers: Headers }> = []
+      const client = await getAnthropicClient({
+        maxRetries: 0,
+        model: 'grok-4.5',
+        fetchOverride: async (input, init) => {
+          requests.push({ url: input instanceof Request ? input.url : String(input), headers: new Headers(init?.headers) })
+          return new Response('event: response.completed\ndata: {"response":{"id":"r","status":"completed","output":[]}}\n\n')
+        },
+      })
       expect(client.apiKey).toBe(GROK_OAUTH_DUMMY_KEY)
       expect(client.authToken).toBeNull()
-      expect(client._options.fetch).toBeFunction()
+      await client.messages.create({ model: 'grok-4.5', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.url).toBe(GROK_CLI_API_ENDPOINT)
+      expect(requests[0]?.headers.get('authorization')).toBe('Bearer grok-access')
+      expect(requests[0]?.headers.has('x-api-key')).toBe(false)
     } finally {
       if (previous.marker === undefined) delete process.env.ECHOFLOW_GROK_OAUTH_PROVIDER
       else process.env.ECHOFLOW_GROK_OAUTH_PROVIDER = previous.marker
@@ -387,15 +409,23 @@ describe('getAnthropicClient', () => {
     delete process.env.ANTHROPIC_API_KEY
 
     try {
+      const requests: Headers[] = []
       const client = await getAnthropicClient({
         maxRetries: 0,
         model: 'claude-sonnet-4-6',
+        fetchOverride: async (_input, init) => {
+          requests.push(new Headers(init?.headers))
+          return messageResponse('claude-sonnet-4-6')
+        },
       })
 
       expect(client.apiKey).toBeNull()
-      expect(client._options.defaultHeaders).toMatchObject({
-        Authorization: 'Bearer provider-bearer-token',
+      await client.messages.create({
+        model: 'claude-sonnet-4-6', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }],
       })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.get('authorization')).toBe('Bearer provider-bearer-token')
+      expect(requests[0]?.has('x-api-key')).toBe(false)
     } finally {
       if (originalAuthToken === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN
       else process.env.ANTHROPIC_AUTH_TOKEN = originalAuthToken
@@ -499,7 +529,7 @@ describe('getAnthropicClient', () => {
         model: 'deepseek-v4-pro',
       })
 
-      expect(client._options.fetchOptions?.proxy).toBeUndefined()
+      expect(client.fetchOptions).not.toHaveProperty('proxy')
     } finally {
       if (originalAuthToken === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN
       else process.env.ANTHROPIC_AUTH_TOKEN = originalAuthToken
@@ -537,6 +567,7 @@ describe('getAnthropicClient', () => {
     const { withAgentProviderRoute } = await import('../../utils/model/providerEnvScope.js')
     const keys = [
       'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS',
+      'ANTHROPIC_UNIX_SOCKET',
       currentEnvName('LOCAL_ACCESS_TOKEN'), 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST', 'CLAUDE_CODE_SIMPLE',
     ] as const
     const previous = keys.map(key => process.env[key])
@@ -544,19 +575,20 @@ describe('getAnthropicClient', () => {
       ANTHROPIC_API_KEY: 'fake-session-key',
       ANTHROPIC_BASE_URL: 'https://session.example/anthropic',
       ANTHROPIC_CUSTOM_HEADERS: 'X-Session-Only: session',
+      ANTHROPIC_UNIX_SOCKET: '/fixture/session.sock',
       ECHOFLOW_LOCAL_ACCESS_TOKEN: 'desktop-local-secret',
       CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
       CLAUDE_CODE_SIMPLE: '1',
     })
     process.env.ANTHROPIC_AUTH_TOKEN = 'fake-session-token'
-    const requests: Array<{ url: string; headers: Headers }> = []
+    const requests: Array<{ url: string; headers: Headers; unix: unknown }> = []
     const fetchOverride = async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests.push({ url: input instanceof Request ? input.url : String(input), headers: new Headers(init?.headers) })
-      return Response.json({
-        id: 'msg-route', type: 'message', role: 'assistant', model: 'm',
-        content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1 },
+      requests.push({
+        url: input instanceof Request ? input.url : String(input),
+        headers: new Headers(init?.headers),
+        unix: init && 'unix' in init ? init.unix : undefined,
       })
+      return messageResponse('m')
     }
     const send = async (model: string) => {
       const client = await getAnthropicClient({ maxRetries: 0, model, fetchOverride })
@@ -599,12 +631,14 @@ describe('getAnthropicClient', () => {
       expect(keyed!.headers.has('authorization')).toBe(false)
       for (const routed of [deepSeek, proxied, keyed]) {
         expect(routed!.headers.has('x-session-only')).toBe(false)
+        expect(routed?.unix).toBeUndefined()
       }
       for (const side of [deepSeekSide, proxiedSide, keyedSide, session]) {
         expect(side!.url).toBe('https://session.example/anthropic/v1/messages')
         expect(side!.headers.get('x-api-key')).toBe('fake-session-key')
         expect(side!.headers.get('authorization')).toBe('Bearer fake-session-token')
         expect(side!.headers.get('x-session-only')).toBe('session')
+        expect(side?.unix).toBe('/fixture/session.sock')
       }
     } finally {
       keys.forEach((key, index) => {
@@ -617,30 +651,47 @@ describe('getAnthropicClient', () => {
 
   test('sends a routed Agent through its provider\'s own network proxy', async () => {
     const { getAnthropicClient } = await import('./client.js')
-    const { withAgentProviderRoute } = await import('../../utils/model/providerEnvScope.js')
+    const { runWithAgentProviderRoute } = await import('../../utils/model/providerEnvScope.js')
+    const destinations: string[] = []
+    function receiver(name: string) {
+      return Bun.serve({
+        hostname: '127.0.0.1', port: 0,
+        fetch(request) {
+          destinations.push(name + new URL(request.url).pathname)
+          return messageResponse('deepseek-v4-pro')
+        },
+      })
+    }
+    using direct = receiver('direct')
+    using agentProxy = receiver('agent')
+    using sessionProxy = receiver('session')
     const keys = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy', 'CLAUDE_CODE_SIMPLE'] as const
     const previous = keys.map(key => process.env[key])
     for (const key of keys) delete process.env[key]
-    Object.assign(process.env, { HTTPS_PROXY: 'http://session-proxy.example:1', CLAUDE_CODE_SIMPLE: '1' })
+    Object.assign(process.env, {
+      HTTP_PROXY: sessionProxy.url.origin, HTTPS_PROXY: sessionProxy.url.origin, CLAUDE_CODE_SIMPLE: '1',
+    })
     const base = {
       providerId: 'deepseek-direct', providerName: 'DeepSeek', model: 'deepseek-v4-pro',
-      env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.example/anthropic', ANTHROPIC_API_KEY: 'fake-route-key' },
+      env: { ANTHROPIC_BASE_URL: direct.url.origin + '/anthropic', ANTHROPIC_API_KEY: 'fake-route-key' },
     }
     const proxyFor = async (route: typeof base & { proxyUrl?: string | null }) => {
-      let proxy: unknown
-      for await (const _ of withAgentProviderRoute(route, (async function* () {
-        const client = await getAnthropicClient({ maxRetries: 0, model: route.model })
-        proxy = (client as unknown as { _options: { fetchOptions?: { proxy?: string } } })._options.fetchOptions?.proxy
-        yield undefined
-      })())) { /* drain */ }
-      return proxy
+      const client = await runWithAgentProviderRoute(route, () =>
+        getAnthropicClient({ maxRetries: 0, model: route.model }),
+      )
+      await client.messages.create({ model: route.model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] })
+      const options = client.fetchOptions
+      return options && 'proxy' in options ? options.proxy : undefined
     }
 
     try {
-      expect(await proxyFor({ ...base, proxyUrl: 'http://agent-proxy.example:8080' })).toBe('http://agent-proxy.example:8080')
+      expect(await proxyFor({ ...base, proxyUrl: agentProxy.url.origin })).toBe(agentProxy.url.origin)
       expect(await proxyFor({ ...base, proxyUrl: null })).toBeUndefined()
       // Without its own setting the route keeps the session's process proxy.
-      expect(await proxyFor(base)).toBe('http://session-proxy.example:1')
+      expect(await proxyFor(base)).toBe(sessionProxy.url.origin)
+      expect(destinations).toEqual([
+        'agent/anthropic/v1/messages', 'direct/anthropic/v1/messages', 'session/anthropic/v1/messages',
+      ])
     } finally {
       keys.forEach((key, index) => {
         const value = previous[index]

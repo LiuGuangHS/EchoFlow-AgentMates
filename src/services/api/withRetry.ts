@@ -16,11 +16,10 @@ import { logError } from 'src/utils/log.js'
 import { createSystemAPIErrorMessage } from 'src/utils/messages.js'
 import { getAPIProviderForStatsig } from 'src/utils/model/providers.js'
 import {
+  captureOAuthRequest,
   clearApiKeyHelperCache,
   clearAwsCredentialsCache,
   clearGcpCredentialsCache,
-  getClaudeAIOAuthTokens,
-  handleOAuth401Error,
   isClaudeAISubscriber,
   isEnterpriseSubscriber,
 } from '../../utils/auth.js'
@@ -35,7 +34,10 @@ import {
   triggerFastModeCooldown,
 } from '../../utils/fastMode.js'
 import { isNonCustomOpusModel } from '../../utils/model/model.js'
-import { readProviderEnv } from '../../utils/model/providerEnvScope.js'
+import {
+  getProviderRouteForModel,
+  readProviderEnv,
+} from '../../utils/model/providerEnvScope.js'
 import { disableKeepAlive } from '../../utils/proxy.js'
 import { sleep } from '../../utils/sleep.js'
 import type { ThinkingConfig } from '../../utils/thinking.js'
@@ -53,6 +55,7 @@ import {
 } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
 import { isLocalProtocolProxy } from './outputBudget.js'
+import type { RequestAuthorization } from './requestAuthorization.js'
 import { StreamEndedEarlyError } from './streamFallback.js'
 import { StreamWatchdogTimeoutError } from './streamWatchdog.js'
 import { isOpenAIPolicyError } from '../openaiAuth/policyError.js'
@@ -175,6 +178,7 @@ export function hasApiAttemptsLeft(budget: ApiAttemptBudget | undefined): boolea
 
 interface RetryOptions {
   maxRetries?: number
+  authorization?: RequestAuthorization
   model: string
   fallbackModel?: string
   thinkingConfig: ThinkingConfig
@@ -459,6 +463,12 @@ export function getMaxStreamRetries(kind: StreamRetryKind): number {
   return override === undefined ? apiRetries : Math.min(override, apiRetries)
 }
 
+function captureClientOAuthRequest(client: Anthropic, model: string) {
+  if (!client.authToken || client.apiKey || getProviderRouteForModel(model)) return null
+  const sender = captureOAuthRequest({ allowDesktopRotation: true })
+  return sender?.accessToken === client.authToken ? sender : null
+}
+
 export async function* withRetry<T>(
   getClient: () => Promise<Anthropic>,
   operation: (
@@ -475,6 +485,8 @@ export async function* withRetry<T>(
     ...(isFastModeEnabled() && { fastMode: options.fastMode }),
   }
   let client: Anthropic | null = null
+  const previous = options.authorization?.previous?.()
+  let oauthRequest = previous?.oauth ?? null
   let consecutive529Errors = options.initialConsecutive529Errors ?? 0
   let lastError: unknown
   let persistentAttempt = 0
@@ -524,27 +536,46 @@ export async function* withRetry<T>(
         disableKeepAlive()
       }
 
+      const retrying = client !== null || previous !== undefined
+      const authFailure =
+        (lastError instanceof APIError && lastError.status === 401) ||
+        (oauthRequest?.remoteInjected && lastError instanceof APIError && lastError.status === 403) ||
+        isOAuthTokenRevokedError(lastError)
       if (
         client === null ||
-        (lastError instanceof APIError && lastError.status === 401) ||
-        isOAuthTokenRevokedError(lastError) ||
+        authFailure ||
         isBedrockAuthError(lastError) ||
         isVertexAuthError(lastError) ||
         isStaleConnection
       ) {
-        // On 401 "token expired" or 403 "token revoked", force a token refresh
-        if (
-          (lastError instanceof APIError && lastError.status === 401) ||
-          isOAuthTokenRevokedError(lastError)
-        ) {
-          const failedAccessToken = getClaudeAIOAuthTokens()?.accessToken
-          if (failedAccessToken) {
-            await handleOAuth401Error(failedAccessToken)
-          }
+        // Client creation can itself refresh credentials. Check the sender
+        // both before starting it and after it yields to other logins.
+        if (!authFailure && oauthRequest && !(await oauthRequest.canRetry())) break
+
+        // CCR retries the infrastructure bearer under shouldRetry's bounded
+        // policy. It cannot exchange the token or adopt a different login.
+        const identity = authFailure && oauthRequest && !oauthRequest.remoteInjected
+          ? await oauthRequest.recover()
+          : oauthRequest
+        if (options.signal?.aborted || (oauthRequest && !identity?.isCurrent())) break
+        const nextClient = await getClient()
+        const nextRequest = captureClientOAuthRequest(nextClient, options.model)
+        if (retrying && !identity && nextRequest) break
+        const { baseURL } = nextClient
+        if (retrying && baseURL !== (client?.baseURL ?? previous?.baseURL)) break
+        if (identity) {
+          if (!nextRequest || !identity.isCurrent()) break
+          if (authFailure && nextRequest.accessToken !== identity.accessToken) break
         }
-        client = await getClient()
+        client = nextClient
+        oauthRequest = nextRequest
+        if (options.authorization) options.authorization.previous = () => ({ baseURL, oauth: nextRequest })
       }
 
+      // Recheck after client creation, including retries that reuse a client.
+      // A peer's credentials can change before the config watcher runs.
+      if (retrying && oauthRequest && !(await oauthRequest.canRetry())) break
+      if (options.signal?.aborted) break
       return await operation(client, attempt, retryContext)
     } catch (error) {
       // Policy rejection is final even when a gateway labels it 401/429/5xx.
@@ -826,11 +857,15 @@ export async function* withRetry<T>(
           yield createSystemAPIErrorMessage(error, delayMs, attempt, maxRetries)
         }
         await sleep(delayMs, options.signal, { abortError })
+        if (options.querySource === 'sdk' && error instanceof APIError && error.status === 401) {
+          await oauthRequest?.waitForDesktopRotation(options.signal)
+        }
       }
     }
   }
 
-  throw new CannotRetryError(lastError, retryContext)
+  if (options.signal?.aborted) throw new APIUserAbortError()
+  throw new CannotRetryError(lastError ?? new Error('Provider authorization changed before resuming the request'), retryContext)
 }
 
 function getRetryAfter(error: unknown): string | null {
@@ -1095,7 +1130,7 @@ function shouldRetry(error: APIError): boolean {
   }
 
   // Clear API key cache on 401 and allow retry.
-  // OAuth token handling is done in the main retry loop via handleOAuth401Error.
+  // The main retry loop handles OAuth using the original client's identity.
   if (error.status === 401) {
     clearApiKeyHelperCache()
     return true

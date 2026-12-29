@@ -17,14 +17,15 @@ import { currentReplyAnchor, ImChatRuntime, NoticeNotDeliveredError, type ChatPo
 import { loadConfig } from '../config.js'
 import { MessageDedup } from '../message-dedup.js'
 import { SessionStore } from '../session-store.js'
-import type { AdapterHttpClient, SessionListItem } from '../http-client.js'
-import type { AttachmentRef, ServerMessage, WsBridge } from '../ws-bridge.js'
+import { AdapterHttpClient, type SessionListItem } from '../http-client.js'
+import { LEGACY_STOP, type AttachmentRef, type ServerMessage, type WsBridge } from '../ws-bridge.js'
 
 const CHAT_ID = 'chat-1'
 const USER_ID = 'user-1'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
+const dedupStores: MessageDedup[] = []
 
 type SentMessage = { content: string; attachments?: unknown[] }
 
@@ -47,6 +48,8 @@ class FakeBridge {
   }
 
   stopped: string[] = []
+  stopTurnId: string | typeof LEGACY_STOP = 'A'
+  getStopTurnId(chatId: string) { return this.sessions.has(chatId) ? this.stopTurnId : undefined }
   resets: string[] = []
   sendResult = true
 
@@ -206,12 +209,14 @@ function writeAdapterConfig(config: Record<string, unknown>): void {
   fs.writeFileSync(path.join(tmpDir, 'adapters.json'), JSON.stringify(config, null, 2))
 }
 
-function createRuntime(overrides: { workDir?: string; deferredFlush?: boolean } = {}) {
+function createRuntime(overrides: { workDir?: string; deferredFlush?: boolean; accountId?: string; client?: AdapterHttpClient } = {}) {
   const { port, notices, responses, busy, images } = createPort()
   const bridge = new FakeBridge()
   const httpClient = new FakeHttpClient()
-  const sessionStore = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+  const sessionStore = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'),
+    overrides.accountId ? { platform: port.platform, accountId: overrides.accountId } : undefined)
   const dedup = new MessageDedup()
+  dedupStores.push(dedup)
   const config = loadConfig()
   const runtime = new ImChatRuntime({
     port,
@@ -219,7 +224,7 @@ function createRuntime(overrides: { workDir?: string; deferredFlush?: boolean } 
     platformConfig: config.wecom,
     bridge: bridge as unknown as WsBridge,
     sessionStore,
-    httpClient: httpClient as unknown as AdapterHttpClient,
+    httpClient: overrides.client ?? httpClient as unknown as AdapterHttpClient,
     defaultWorkDir: overrides.workDir ?? tmpDir,
     dedup,
     // Flush immediately so a test does not have to wait on a timer.
@@ -258,6 +263,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  for (const dedup of dedupStores.splice(0)) dedup.destroy()
   if (originalConfigDir !== undefined) process.env.CLAUDE_CONFIG_DIR = originalConfigDir
   else delete process.env.CLAUDE_CONFIG_DIR
   fs.rmSync(tmpDir, { recursive: true, force: true })
@@ -275,10 +281,10 @@ describe('reply routing', () => {
     await frame({ type: 'input_committed', messageUuid: 'A', replyAnchor: 'thread-A' })
     await frame({ type: 'input_turn_start', messageUuids: ['A'] })
     await frame({ type: 'content_delta', text: 'before' })
-    return { frame, delivered }
+    return { frame, delivered, port }
   }
 
-  it.each(['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED'])('retains the original thread and buffered text after %s', async code => {
+  it.each(['RUNTIME_BUSY', 'RUNTIME_GUIDE_UNSUPPORTED', 'STOP_TARGET_CHANGED'])('retains the original thread and buffered text after %s', async code => {
     const { delivered, frame } = await bufferedReply()
     await frame({ type: 'error', code, message: 'busy' })
     await frame({ type: 'content_delta', text: 'after' })
@@ -302,6 +308,7 @@ describe('reply routing', () => {
     it(`reconciles buffered output on an active snapshot owned by ${snapshotOwner}`, async () => {
       const { delivered, frame } = await bufferedReply()
       await frame({ type: 'connected', sessionId: 'reconnected' })
+      await frame({ type: 'browser_activity', sessionId: 'reconnected', activities: [] })
       if (snapshotOwner !== 'legacy') {
         await frame({ type: 'input_turn_snapshot', messageUuids: snapshotOwner === 'unknown' ? [] : [snapshotOwner] })
       }
@@ -313,6 +320,52 @@ describe('reply routing', () => {
         : [['thread-A', 'before'], [undefined, 'after']])
     })
   }
+  it.each(['A', 'B', 'unknown', 'legacy'])('routes opening runtime approvals after reconciling %s', async owner => {
+    const { frame, delivered, port } = await bufferedReply()
+    const targets: Array<string | undefined> = []
+    port.sendNotice = async () => { targets.push(currentReplyAnchor()) }
+    await frame({ type: 'connected', sessionId: 'reconnected', stopTurnId: owner })
+    await frame({ type: 'browser_activity', sessionId: 'reconnected', activities: [] })
+    const approval = { type: 'permission_request', requestId: 'runtime:turn:p', toolName: 'Read', input: {} }
+    await frame({ type: 'runtime_turn', runtime: { kind: 'approval.requested', turnId: 'turn', requestId: 'p' } })
+    await frame(approval)
+    if (owner === 'A' || owner === 'B') {
+      await frame({ type: 'input_committed', messageUuid: owner, replyAnchor: 'thread-' + owner })
+    }
+    if (owner !== 'legacy') {
+      await frame({ type: 'input_turn_snapshot', messageUuids: owner === 'unknown' ? [] : [owner] })
+    }
+    await frame({ type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: [approval.requestId] })
+    await frame(approval)
+    await frame({ type: 'content_delta', text: 'after' })
+    await frame({ type: 'message_complete' })
+    const anchor = owner === 'A' || owner === 'B' ? 'thread-' + owner : undefined
+    expect(targets).toEqual([anchor])
+    expect(delivered).toEqual([['thread-A', 'before'], [anchor, 'after']])
+  })
+  it('stops draining opening runtime approvals when the socket changes during a notice', async () => {
+    const { runtime, bridge, port } = createRuntime()
+    const frame = (msg: ServerMessage) => runtime.handleServerMessage(CHAT_ID, msg)
+    const targets: Array<string | undefined> = []
+    port.sendNotice = async () => {
+      targets.push(currentReplyAnchor())
+      if (targets.length === 1) bridge.connectSession(CHAT_ID, 'session')
+    }
+    const sync = async (id: string, requests: string[]) => {
+      await frame({ type: 'connected', sessionId: 'session', stopTurnId: id })
+      for (const requestId of requests) {
+        await frame({ type: 'runtime_turn', runtime: { kind: 'approval.requested', turnId: 'turn', requestId } })
+        await frame({ type: 'permission_request', requestId: 'runtime:turn:' + requestId, toolName: 'Read', input: {} })
+      }
+      await frame({ type: 'input_committed', messageUuid: id, replyAnchor: 'thread-' + id })
+      await frame({ type: 'input_turn_snapshot', messageUuids: [id] })
+    }
+    bridge.connectSession(CHAT_ID, 'session')
+    await sync('A', ['first', 'second'])
+    expect(targets).toEqual(['thread-A'])
+    await sync('A', ['first', 'second'])
+    expect(targets).toEqual(['thread-A', 'thread-A'])
+  })
   for (const replay of ['B', 'desktop', undefined]) {
     it(`hands off buffered tool-time output on replay of ${replay}`, async () => {
       const { delivered, frame } = await bufferedReply()
@@ -521,6 +574,234 @@ describe('ImChatRuntime inbound power activity', () => {
 })
 
 describe('ImChatRuntime session lifecycle', () => {
+  it('pauses on a damaged session map and only forwards new input after recovery', async () => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    httpClient.existingSessions.add('original')
+    bridge.connectSession(CHAT_ID, 'original')
+    const file = path.join(tmpDir, 'adapter-sessions.json')
+    const original = fs.readFileSync(file)
+    fs.writeFileSync(file, '{"truncated":')
+    await inbound(runtime, 'do not replay')
+    expect(httpClient.createdSessions).toEqual([])
+    expect(bridge.sent).toEqual([])
+    expect(bridge.resets).toEqual([])
+    expect(notices.at(-1)).toContain('会话')
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"truncated":')
+    fs.writeFileSync(file, original)
+    await inbound(runtime, 'next input')
+    expect(bridge.getSessionId(CHAT_ID)).toBe('original')
+    expect(bridge.sent.map(message => message.content)).toEqual(['next input'])
+  })
+
+  it('keeps the live socket when /new cannot read the binding', async () => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime({ accountId: 'current' })
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    bridge.connectSession(CHAT_ID, 'original')
+    const file = path.join(tmpDir, 'adapter-sessions.json')
+    fs.writeFileSync(file, '{"broken":')
+    await inbound(runtime, '/new')
+    expect(notices.at(-1)).toContain('无法读取会话绑定')
+    expect(bridge.getSessionId(CHAT_ID)).toBe('original')
+    expect(bridge.resets).toEqual([])
+    expect(httpClient.createdSessions).toEqual([])
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"broken":')
+  })
+
+  it.each([true, false])('does not route or erase a new binding after a stale session check returns %s', async exists => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    httpClient.sessionExists = async () => {
+      sessionStore.set(CHAT_ID, 'selected', tmpDir)
+      return exists
+    }
+    await inbound(runtime, 'do not redirect')
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('selected')
+    expect(notices.at(-1)).toContain('绑定已变更')
+    expect(httpClient.createdSessions).toEqual([])
+    expect(bridge.sent).toEqual([])
+    expect(bridge.getSessionId(CHAT_ID)).toBeNull()
+  })
+
+  it.each(['exists', 'missing', 'open'])('leaves a replacement socket alone when recovery awaits %s', async stage => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    const selectedHandler = () => {}
+    const select = () => {
+      bridge.resetSession(CHAT_ID)
+      bridge.connectSession(CHAT_ID, 'selected')
+      bridge.onServerMessage(CHAT_ID, selectedHandler)
+    }
+    httpClient.sessionExists = async () => {
+      if (stage !== 'open') select()
+      return stage !== 'missing'
+    }
+    bridge.waitForOpen = async () => {
+      if (stage === 'open') select()
+      return true
+    }
+    await inbound(runtime, 'do not redirect')
+    expect(bridge.sent).toEqual([])
+    expect(httpClient.createdSessions).toEqual([])
+    expect(bridge.getSessionId(CHAT_ID)).toBe('selected')
+    expect(bridge.handlers.get(CHAT_ID)).toBe(selectedHandler)
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('before')
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it('keeps the live bridge if the binding becomes unreadable during verification', async () => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    bridge.connectSession(CHAT_ID, 'original')
+    const original = bridge.getSessionSignal(CHAT_ID)
+    sessionStore.set(CHAT_ID, 'candidate', tmpDir)
+    httpClient.sessionExists = async () => {
+      fs.writeFileSync(path.join(tmpDir, 'adapter-sessions.json'), '{"incomplete":')
+      return true
+    }
+    await inbound(runtime, 'hold')
+    expect(bridge.getSessionSignal(CHAT_ID)).toBe(original)
+    expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('无法读取会话绑定')
+  })
+
+  it('reuses the same socket and handler if it opens during verification', async () => {
+    const { runtime, bridge, httpClient, sessionStore } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    bridge.connectSession(CHAT_ID, 'before')
+    const handler = () => {}
+    bridge.onServerMessage(CHAT_ID, handler)
+    const original = bridge.getSessionSignal(CHAT_ID)
+    spyOn(bridge, 'isSessionOpen').mockReturnValueOnce(false)
+    httpClient.existingSessions.add('before')
+    await inbound(runtime, 'same socket')
+    expect(bridge.getSessionSignal(CHAT_ID)).toBe(original)
+    expect(bridge.handlers.get(CHAT_ID)).toBe(handler)
+    expect(bridge.sent.map(message => message.content)).toEqual(['same socket'])
+  })
+
+  it('holds input when an existing socket has the same ID but its project has changed', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const id = bridge.getSessionId(CHAT_ID)!
+    const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    other.set(CHAT_ID, id, path.join(tmpDir, 'other'))
+    await inbound(runtime, 'hold')
+    expect(bridge.sent.map(item => item.content)).toEqual(['original'])
+    expect(sessionStore.get(CHAT_ID)).toEqual(other.get(CHAT_ID))
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it.each(['directory', 'socket', '/clear', '/stop'])('keeps the original send target across an open-session handoff: %s', async change => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    bridge.connectSession(CHAT_ID, 'before')
+    const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    spyOn(bridge, 'isSessionOpen').mockImplementationOnce(() => {
+      queueMicrotask(() => {
+        if (change === 'directory') other.set(CHAT_ID, 'before', path.join(tmpDir, 'other'))
+        else bridge.connectSession(CHAT_ID, 'before')
+      })
+      return true
+    })
+    await inbound(runtime, change.startsWith('/') ? change : 'hold')
+    expect(bridge.sent).toEqual([])
+    expect(bridge.stopped).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it.each(['missing', '/new'])('protects a selection published between deletion and creation: %s', async mode => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'deleted-session', tmpDir)
+    const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    const remove = sessionStore.delete.bind(sessionStore)
+    spyOn(sessionStore, 'delete').mockImplementationOnce((chat, expected) => {
+      remove(chat, expected)
+      other.set(chat, 'selected', tmpDir)
+    })
+    await inbound(runtime, mode === '/new' ? mode : 'hold')
+    expect(other.get(CHAT_ID)?.sessionId).toBe('selected')
+    expect(httpClient.createdSessions).toEqual([])
+    expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it('never overwrites a concurrent selection while creating a first session', async () => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime({ accountId: 'bot' })
+    const other = createRuntime({ accountId: 'bot' })
+    httpClient.createSession = async () => {
+      other.sessionStore.set(CHAT_ID, 'selected', tmpDir)
+      return 'late'
+    }
+    await inbound(runtime, 'do not replay')
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('selected')
+    expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it.each(['binding', 'socket'])('holds the first input if its %s changes while the new session opens', async change => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    bridge.waitForOpen = async () => {
+      if (change === 'binding') sessionStore.set(CHAT_ID, 'selected', tmpDir)
+      else bridge.connectSession(CHAT_ID, bridge.getSessionId(CHAT_ID)!)
+      return true
+    }
+    await inbound(runtime, 'original')
+    expect(bridge.sent).toEqual([])
+    expect(httpClient.createdSessions).toHaveLength(1)
+    expect(httpClient.releasedLeases).toEqual(httpClient.acquiredLeases)
+    expect(notices.at(-1)).toContain('绑定已变更')
+    if (change === 'binding') expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('selected')
+  })
+
+  it.each(['rebuild', 'disk', 'same ID'])('holds an attachment across a change during download: %s', async change => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    httpClient.existingSessions.add('before')
+    await inbound(runtime, 'original', {
+      loadAttachments: async () => {
+        if (change === 'rebuild') {
+          await runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+        } else if (change === 'disk') sessionStore.set(CHAT_ID, 'selected', tmpDir)
+        else bridge.connectSession(CHAT_ID, 'before')
+        return [{ type: 'image', data: 'YQ==', mimeType: 'image/png' }]
+      },
+    })
+    expect(bridge.sent).toEqual([])
+    expect(httpClient.releasedLeases).toEqual(httpClient.acquiredLeases)
+    expect(notices.at(-1)).toContain('绑定已变更')
+    expect(runtime.getRuntimeState(CHAT_ID).state).toBe('idle')
+  })
+
+  it('reports an unreadable binding after the socket opens without sending queued input', async () => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    httpClient.existingSessions.add('before')
+    const file = path.join(tmpDir, 'adapter-sessions.json')
+    bridge.waitForOpen = async () => {
+      fs.writeFileSync(file, '{"incomplete":')
+      return true
+    }
+    await inbound(runtime, 'hold')
+    expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('无法读取会话绑定')
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"incomplete":')
+  })
+
+  it('holds input when a server deletion removes the binding during reconnect', async () => {
+    const { runtime, bridge, httpClient, sessionStore } = createRuntime()
+    sessionStore.set(CHAT_ID, 'before', tmpDir)
+    httpClient.existingSessions.add('before')
+    bridge.waitForOpen = async () => {
+      new SessionStore(path.join(tmpDir, 'adapter-sessions.json')).deleteBySessionId('before')
+      return true
+    }
+    await inbound(runtime, 'do not replay on another session')
+    expect(sessionStore.get(CHAT_ID)).toBeNull()
+    expect(bridge.getSessionId(CHAT_ID)).toBeNull()
+    expect(httpClient.createdSessions).toEqual([])
+    expect(bridge.sent).toEqual([])
+  })
+
   it.each(['/status', '/stop', '/clear'])('reports a retryable disconnect for %s without changing the binding', async (command) => {
     const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
     sessionStore.set(CHAT_ID, 'old-session', path.join(tmpDir, 'original-project'))
@@ -573,6 +854,53 @@ describe('ImChatRuntime session lifecycle', () => {
     expect(bridge.sent.map((item) => item.content)).toEqual(['continue'])
   })
 
+  it.each(['outside', 'removed directory', 'bypass', 'denied', 'malformed', 'offline outside'])(
+    'preserves an inaccessible conversation instead of sending to a default project: %s', async reason => {
+      const allowed = path.join(tmpDir, 'allowed')
+      fs.mkdirSync(allowed)
+      const client = new AdapterHttpClient('ws://fixture.invalid', { allowedProjectRoots: [allowed] })
+      const { runtime, bridge, sessionStore, notices } = createRuntime({ client, workDir: allowed })
+      const dir = reason.endsWith('outside') ? tmpDir : reason === 'removed directory' ? path.join(allowed, 'removed') : allowed
+      sessionStore.set(CHAT_ID, 'original', dir)
+      const original = sessionStore.get(CHAT_ID)
+      let blocked = true
+      let created = 0
+      const transport = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/power-activity-lease')) return Response.json({ ok: true })
+        if (url.endsWith('/sessions')) {
+          created++
+          return Response.json({ sessionId: 'wrong-project' })
+        }
+        if (!url.endsWith('/sessions/original')) throw Error('Unexpected fixture request')
+        if (!blocked) return Response.json({ workDir: dir })
+        if (reason === 'denied') return new Response(null, { status: 403 })
+        if (reason === 'malformed') return new Response('{')
+        if (reason === 'offline outside') throw Error('fixture offline')
+        return Response.json({ workDir: dir, permissionMode: reason === 'bypass' ? 'bypassPermissions' : 'default' })
+      }, { preconnect: () => { throw Error('Unexpected fixture connection') } }))
+      try {
+        await inbound(runtime, 'sensitive input')
+        expect(sessionStore.get(CHAT_ID)).toEqual(original)
+        expect(created).toBe(0)
+        expect(bridge.sent).toEqual([])
+        expect(bridge.getSessionId(CHAT_ID)).toBeNull()
+        expect(notices.at(-1)).toContain('已保留')
+        expect(notices.at(-1)).not.toContain(tmpDir)
+        blocked = false
+        if (reason === 'removed directory') fs.mkdirSync(dir)
+        const restored = createRuntime({
+          client: new AdapterHttpClient('ws://fixture.invalid', { allowedProjectRoots: [tmpDir] }),
+        })
+        await inbound(restored.runtime, 'new input')
+        expect(restored.bridge.getSessionId(CHAT_ID)).toBe('original')
+        expect(restored.bridge.sent.map(message => message.content)).toEqual(['new input'])
+      } finally {
+        transport.mockRestore()
+      }
+    },
+  )
+
   it('creates a replacement only when the stored session is confirmed missing', async () => {
     const { runtime, bridge, httpClient, sessionStore } = createRuntime()
     sessionStore.set(CHAT_ID, 'deleted-session', path.join(tmpDir, 'original-project'))
@@ -609,6 +937,23 @@ describe('ImChatRuntime session lifecycle', () => {
     expect(notices.at(-1)).not.toContain('/private/target')
     expect(sessionStore.get(CHAT_ID)).toEqual(previous)
     expect(bridge.getSessionId(CHAT_ID)).toBe(previous!.sessionId)
+  })
+
+  it.each([true, false])('preserves a concurrent selection during /new project lookup, initially bound: %s', async bound => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    if (bound) {
+      sessionStore.set(CHAT_ID, 'original', tmpDir)
+      bridge.connectSession(CHAT_ID, 'original')
+    }
+    httpClient.matchProject = async () => {
+      new SessionStore(path.join(tmpDir, 'adapter-sessions.json')).set(CHAT_ID, 'selected', tmpDir)
+      return { project: { projectName: 'demo', realPath: tmpDir } }
+    }
+    await inbound(runtime, '/new demo')
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('selected')
+    expect(bridge.resets).toEqual([])
+    expect(httpClient.createdSessions).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
   })
 
   it('starts a fresh session for /new and drops the previous binding', async () => {
@@ -653,6 +998,164 @@ describe('ImChatRuntime session lifecycle', () => {
     await inbound(runtime, '/stop')
 
     expect(bridge.stopped).toEqual([CHAT_ID])
+  })
+
+  it.each(['slack', 'qq', 'wecom'] as const)('%s keeps the replacement turn busy until completion despite late stop replies', async platform => {
+    writeAdapterConfig({ [platform]: { allowedUsers: [USER_ID] } })
+    const { runtime, port, busy, notices, bridge } = createRuntime()
+    port.platform = platform
+    const anchors: Array<string | undefined> = []
+    port.sendNotice = async (_chat, text) => {
+      notices.push(text)
+      anchors.push(currentReplyAnchor())
+    }
+    await inbound(runtime, 'first')
+    await runtime.handleInbound({
+      chatId: CHAT_ID, userId: USER_ID, displayName: 'Tester',
+      text: '/stop', dedupKey: 'stop-A', replyAnchor: 'command-A',
+    })
+    await inbound(runtime, '/stop', { dedupKey: 'stop-A' })
+    const receive = bridge.handlers.get(CHAT_ID)!
+    await receive({ type: 'message_complete' })
+    await receive({ type: 'input_committed', messageUuid: 'B', replyAnchor: 'thread-B' })
+    await receive({ type: 'input_turn_start', messageUuids: ['B'] })
+    bridge.stopTurnId = 'B'
+    await receive({ type: 'status', state: 'thinking', stopTurnId: 'B' })
+    await receive({ type: 'error', code: 'STOP_TARGET_CHANGED', message: 'The stop target changed.' })
+    expect(runtime.getRuntimeState(CHAT_ID).state).toBe('thinking')
+    expect(busy.at(-1)).toBe(true)
+    expect(notices.at(-1)).toContain('停止目标已变化')
+    expect(anchors.at(-1)).toBe('command-A')
+    await inbound(runtime, '停止', { dedupKey: 'stop-B' })
+    expect(bridge.stopped).toEqual([CHAT_ID, CHAT_ID])
+    await receive({ type: 'stop_accepted' })
+    expect(notices.at(-1)).toContain('已接受停止请求')
+    expect(anchors.at(-1)).toBeUndefined()
+    expect(runtime.getRuntimeState(CHAT_ID).state).toBe('thinking')
+    expect(busy.at(-1)).toBe(true)
+    await receive({ type: 'message_complete' })
+    expect(busy.at(-1)).toBe(false)
+    expect(runtime.getRuntimeState(CHAT_ID).state).toBe('idle')
+  })
+
+  it.each(['reconnect', 'replacement', 'rebind'])('does not retarget a queued stop after %s', async change => {
+    const { runtime, bridge, httpClient, notices, sessionStore } = createRuntime()
+    const gate = Promise.withResolvers<void>()
+    try {
+      await inbound(runtime, 'first')
+      httpClient.acquireLeaseHook = () => gate.promise
+      const stopping = inbound(runtime, '/stop')
+      if (change === 'reconnect') bridge.connectSession(CHAT_ID, bridge.getSessionId(CHAT_ID)!)
+      else if (change === 'rebind') sessionStore.set(CHAT_ID, bridge.getSessionId(CHAT_ID)!, path.join(tmpDir, 'other'))
+      else bridge.stopTurnId = 'B'
+      gate.resolve()
+      await stopping
+      expect(bridge.stopped).toEqual([])
+      expect(notices.at(-1)).toContain('停止目标已变化')
+    } finally {
+      gate.resolve()
+    }
+  })
+
+  it.each(['legacy', 'changed', 'replaced while opening', 'modern'])('checks a cold stop against its original binding and handshake (%s)', async mode => {
+    const { runtime, bridge, sessionStore, httpClient } = createRuntime()
+    httpClient.existingSessions = new Set(['original', 'replacement'])
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    bridge.stopTurnId = mode === 'modern' ? 'B' : LEGACY_STOP
+    if (mode === 'replaced while opening') {
+      bridge.waitForOpen = async () => {
+        bridge.connectSession(CHAT_ID, 'replacement')
+        return true
+      }
+    }
+    const stopping = inbound(runtime, '/stop')
+    if (mode === 'changed') sessionStore.set(CHAT_ID, 'replacement', tmpDir)
+    await stopping
+    expect(bridge.stopped).toEqual(mode === 'legacy' ? [CHAT_ID] : [])
+  })
+
+  it('does not send a cold legacy stop to a replacement socket for the same session', async () => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    httpClient.existingSessions.add('original')
+    bridge.stopTurnId = LEGACY_STOP
+    const restore = runtime.ensureExistingSession.bind(runtime)
+    spyOn(runtime, 'ensureExistingSession').mockImplementationOnce(async chatId => {
+      const result = await restore(chatId)
+      bridge.connectSession(chatId, 'original')
+      return result
+    })
+    await inbound(runtime, '/stop')
+    expect(bridge.stopped).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it('keeps the live turn busy when stop admission fails', async () => {
+    const { runtime, httpClient, bridge, busy, notices } = createRuntime()
+    await inbound(runtime, 'first')
+    httpClient.acquireLeaseHook = async () => { throw new Error('fixture lease unavailable') }
+    const log = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await inbound(runtime, '/stop')
+      expect(bridge.stopped).toEqual([])
+      expect(notices.at(-1)).toContain('fixture lease unavailable')
+      expect(busy.at(-1)).toBe(true)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('reports an unreadable binding when capturing a stop without interrupting the live turn', async () => {
+    const { runtime, bridge, busy, notices } = createRuntime({ accountId: 'current' })
+    await inbound(runtime, 'first')
+    const socket = bridge.getSessionSignal(CHAT_ID)!
+    const file = path.join(tmpDir, 'adapter-sessions.json')
+    const original = fs.readFileSync(file)
+    fs.writeFileSync(file, '{"broken":')
+
+    await inbound(runtime, '/stop')
+    expect(notices.at(-1)).toContain('无法读取会话绑定')
+    expect(bridge.stopped).toEqual([])
+    expect(bridge.getSessionSignal(CHAT_ID)).toBe(socket)
+    expect(socket.aborted).toBe(false)
+    expect(busy.at(-1)).toBe(true)
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"broken":')
+
+    fs.writeFileSync(file, original)
+    await inbound(runtime, '/stop')
+    expect(bridge.stopped).toEqual([CHAT_ID])
+  })
+
+  it('does not attribute overlapping stop replies to the wrong thread', async () => {
+    const { runtime, port, bridge } = createRuntime()
+    const replies: Array<string | undefined> = []
+    port.sendNotice = async () => { replies.push(currentReplyAnchor()) }
+    await inbound(runtime, 'first')
+    const receive = bridge.handlers.get(CHAT_ID)!
+    for (const turn of ['A', 'B']) {
+      bridge.stopTurnId = turn
+      await receive({ type: 'status', state: 'thinking', stopTurnId: turn })
+      await runtime.handleInbound({
+        chatId: CHAT_ID, userId: USER_ID, displayName: 'Tester',
+        text: '/stop', dedupKey: turn, replyAnchor: turn,
+      })
+    }
+    expect(bridge.stopped).toHaveLength(2)
+    await receive({ type: 'error', code: 'STOP_TARGET_CHANGED', message: 'late' })
+    await receive({ type: 'stop_accepted' })
+    expect(replies).toEqual(['A', 'B'])
+  })
+
+  it('leaves a stop pending until an inactive snapshot releases the busy indicator', async () => {
+    const { runtime, bridge, busy } = createRuntime()
+    await inbound(runtime, 'first')
+    await inbound(runtime, '/stop')
+    const receive = bridge.handlers.get(CHAT_ID)!
+    await receive({ type: 'stop_accepted' })
+    expect(busy.at(-1)).toBe(true)
+    await receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [] })
+    expect(runtime.getRuntimeState(CHAT_ID).state).toBe('idle')
+    expect(busy.at(-1)).toBe(false)
   })
 
   it('forwards /clear into the live session instead of recreating it', async () => {
@@ -890,6 +1393,97 @@ describe('ImChatRuntime server stream', () => {
 
     expect(bridge.permissionResponses).toHaveLength(0)
     expect(notices.join('\n')).toContain('req-missing')
+  })
+
+  it.each(['rebound', 'deleted', 'same ID', 'same ID before error'])('rejects a rebuild from an obsolete binding: %s', async stage => {
+    const { runtime, port, bridge, sessionStore, httpClient } = createRuntime()
+    await inbound(runtime, 'original')
+    const original = bridge.getSessionId(CHAT_ID)!
+    const owner = bridge.getSessionSignal(CHAT_ID)
+    const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    const project = path.join(tmpDir, 'selected')
+    if (stage === 'rebound') other.set(CHAT_ID, 'selected', project)
+    if (stage === 'deleted') other.deleteBySessionId(original)
+    if (stage === 'same ID before error') other.set(CHAT_ID, original, project)
+    if (stage === 'same ID') port.sendNotice = async () => { other.set(CHAT_ID, original, project) }
+    await runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    expect(httpClient.createdSessions).toHaveLength(1)
+    expect(bridge.getSessionSignal(CHAT_ID)).toBe(owner)
+    if (stage === 'deleted') expect(sessionStore.get(CHAT_ID)).toBeNull()
+    else expect(sessionStore.get(CHAT_ID)).toMatchObject({
+      sessionId: stage === 'rebound' ? 'selected' : original, workDir: project,
+    })
+  })
+
+  it('gives /new priority while the requested project is being looked up', async () => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const automatic = Promise.withResolvers<string>()
+    const creating = Promise.withResolvers<void>()
+    const lookingUp = Promise.withResolvers<void>()
+    const project = Promise.withResolvers<void>()
+    const realPath = path.join(tmpDir, 'manual')
+    httpClient.createSession = workDir => {
+      if (workDir === realPath) return Promise.resolve('manual')
+      creating.resolve()
+      return automatic.promise
+    }
+    httpClient.matchProject = async () => {
+      lookingUp.resolve()
+      await project.promise
+      return { project: { projectName: 'manual', realPath } }
+    }
+    const error = runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    await creating.promise
+    const starting = inbound(runtime, '/new manual')
+    try {
+      await lookingUp.promise
+      automatic.resolve('auto')
+      await error
+    } finally {
+      automatic.resolve('auto')
+      project.resolve()
+      await Promise.all([error, starting])
+    }
+    expect(sessionStore.get(CHAT_ID)).toMatchObject({ sessionId: 'manual', workDir: realPath })
+    expect(bridge.getSessionId(CHAT_ID)).toBe('manual')
+    expect(notices.at(-1)).toContain('已新建会话')
+  })
+
+  it('gives /new priority when the stale rebuild finishes creating first', async () => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const project = path.join(tmpDir, 'manual')
+    httpClient.projects = [{ projectName: 'manual', realPath: project }]
+    const auto = Promise.withResolvers<string>()
+    const manual = Promise.withResolvers<string>()
+    const both = Promise.withResolvers<void>()
+    const rebuilding = Promise.withResolvers<void>()
+    httpClient.createSession = workDir => {
+      if (workDir === project) {
+        both.resolve()
+        return manual.promise
+      }
+      rebuilding.resolve()
+      return auto.promise
+    }
+    const error = runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    await rebuilding.promise
+    const starting = inbound(runtime, '/new manual')
+    try {
+      await both.promise
+      auto.resolve('auto')
+      await error
+      expect(sessionStore.get(CHAT_ID)).toBeNull()
+    } finally {
+      auto.resolve('auto')
+      manual.resolve('manual')
+      await Promise.all([error, starting])
+    }
+    expect(sessionStore.get(CHAT_ID)).toMatchObject({ sessionId: 'manual', workDir: project })
+    expect(bridge.getSessionId(CHAT_ID)).toBe('manual')
+    expect(bridge.sent.map(item => item.content)).toEqual(['original'])
+    expect(notices.at(-1)).toContain('已新建会话')
   })
 
   it('rebuilds the session when the server reports a stale thinking signature', async () => {
@@ -1155,6 +1749,35 @@ describe('ImChatRuntime attachment authorization', () => {
 })
 
 describe('ImChatRuntime historical sessions', () => {
+  it('keeps unowned legacy data until an explicit selection and resumes only the selected account', async () => {
+    const file = path.join(tmpDir, 'adapter-sessions.json')
+    const old = { sessionId: 'desktop-history', workDir: tmpDir, updatedAt: 1, extra: 'keep' }
+    const raw = JSON.stringify({ [CHAT_ID]: old })
+    fs.writeFileSync(file, raw)
+    const { runtime, httpClient, bridge, notices } = createRuntime({ accountId: 'bot' })
+    addHistory(httpClient)
+    await inbound(runtime, 'unconfirmed')
+    expect(bridge.sent).toEqual([])
+    expect(bridge.getSessionId(CHAT_ID)).toBeNull()
+    expect(httpClient.createdSessions).toEqual([])
+    expect(notices.at(-1)).toContain('/sessions')
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw)
+    await inbound(runtime, '/sessions demo')
+    await inbound(runtime, '/resume 1')
+    expect(bridge.getSessionId(CHAT_ID)).toBe(old.sessionId)
+    expect(bridge.sent).toEqual([])
+    const restarted = createRuntime({ accountId: 'bot' })
+    restarted.httpClient.existingSessions.add(old.sessionId)
+    await inbound(restarted.runtime, 'confirmed')
+    expect(restarted.bridge.getSessionId(CHAT_ID)).toBe(old.sessionId)
+    expect(restarted.bridge.sent.map(message => message.content)).toEqual(['confirmed'])
+    const other = createRuntime({ accountId: 'other-bot' })
+    await inbound(other.runtime, '/new')
+    expect(other.sessionStore.get(CHAT_ID)?.sessionId).not.toBe(old.sessionId)
+    expect(restarted.sessionStore.get(CHAT_ID)?.sessionId).toBe(old.sessionId)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))[CHAT_ID]).toEqual(old)
+  })
+
   function addHistory(httpClient: FakeHttpClient) {
     httpClient.existingSessions.add('desktop-history')
     httpClient.sessions = [{

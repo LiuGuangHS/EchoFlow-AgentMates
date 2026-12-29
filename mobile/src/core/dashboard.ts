@@ -3,6 +3,7 @@ export type MobileActivity = {
   id: string
   activityState: 'running' | 'waiting' | 'failed' | 'idle' | 'review'
   requestId?: string
+  requestInstanceId?: string
   toolName?: string
   preview?: string
   autoAnswerDeadline?: number | null

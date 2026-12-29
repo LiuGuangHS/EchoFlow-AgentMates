@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type DragEvent, type RefObject } from 'react'
 import { getDesktopHost } from '../../lib/desktopHost'
+import { useComposerAttachmentPicker } from './useComposerAttachmentPicker'
 import {
   dataTransferHasFiles,
   dataTransferToComposerAttachments,
+  getDataTransferFiles,
   pathsToComposerAttachments,
   type ComposerAttachment,
 } from '../../lib/composerAttachments'
@@ -26,6 +28,7 @@ type DesktopDragDropEvent = {
 type UseComposerFileDropOptions = {
   disabled?: boolean
   panelRef: RefObject<HTMLElement | null>
+  onFiles?: (files: File[]) => void
   onAttachments: (attachments: ComposerAttachment[]) => void
   onError?: (error: unknown) => void
 }
@@ -44,6 +47,7 @@ function isPointInsideElement(element: HTMLElement | null, position: DesktopDrop
 export function useComposerFileDrop({
   disabled = false,
   panelRef,
+  onFiles,
   onAttachments,
   onError,
 }: UseComposerFileDropOptions) {
@@ -53,11 +57,11 @@ export function useComposerFileDrop({
   const onAttachmentsRef = useRef(onAttachments)
   const onErrorRef = useRef(onError)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     disabledRef.current = disabled
   }, [disabled])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onAttachmentsRef.current = onAttachments
   }, [onAttachments])
 
@@ -141,6 +145,10 @@ export function useComposerFileDrop({
     dragDepthRef.current = 0
     setIsDragActive(false)
 
+    if (onFiles) {
+      onFiles(getDataTransferFiles(event.dataTransfer))
+      return
+    }
     void dataTransferToComposerAttachments(event.dataTransfer)
       .then((attachments) => {
         if (attachments.length > 0) onAttachments(attachments)
@@ -148,7 +156,7 @@ export function useComposerFileDrop({
       .catch((error) => {
         onError?.(error)
       })
-  }, [disabled, onAttachments, onError])
+  }, [disabled, onFiles, onAttachments, onError])
 
   return {
     isDragActive,
@@ -159,4 +167,63 @@ export function useComposerFileDrop({
       onDrop,
     },
   }
+}
+
+type ComposerFilesOptions = {
+  owner: string | number | null | undefined
+  project?: string
+  panelRef: RefObject<HTMLElement | null>
+  disabled: boolean
+  setAttachments: (update: (previous: ComposerAttachment[]) => ComposerAttachment[]) => void
+}
+
+/** A picker belongs to the draft that opened it, even before the first file is read. */
+export function useComposerFiles({ owner, project, panelRef, disabled, setAttachments }: ComposerFilesOptions) {
+  const generation = useRef(0)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const picker = useRef<number | null>(null)
+  const [pickerKey, setPickerKey] = useState(0)
+  const append = useCallback((files: ComposerAttachment[]) => {
+    if (files.length) setAttachments(previous => [...previous, ...files])
+  }, [setAttachments])
+  const { openPicker, readFiles, cancelPicker } = useComposerAttachmentPicker({
+    enabled: !disabled,
+    onChooseFiles: () => {
+      picker.current = generation.current
+      fileInputRef.current?.click()
+    },
+    onAttachments: append,
+  })
+  const invalidateFiles = useCallback(() => {
+    cancelPicker()
+    generation.current++
+    if (picker.current !== null) {
+      // A late change from a superseded chooser must not claim a newly opened one.
+      picker.current = null
+      setPickerKey(generation.current)
+    }
+  }, [cancelPicker])
+
+  useLayoutEffect(invalidateFiles, [invalidateFiles, owner, project])
+
+  // A document replacement may project to the same text. Appending to the
+  // current prompt, including typing after an attachment-only start, is safe.
+  function onTextEdit(previous: string, next: string) {
+    if (previous && (previous === next || !next.startsWith(previous))) invalidateFiles()
+  }
+
+  const drop = useComposerFileDrop({
+    panelRef, disabled, onFiles: readFiles, onAttachments: append,
+    onError: error => console.warn('[attachments] Failed to read dropped files', error),
+  })
+
+  function handleFileSelect(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget
+    const started = picker.current
+    picker.current = null
+    if (input.files && !disabled && (started === null || started === generation.current)) readFiles(input.files)
+    input.value = ''
+  }
+
+  return { ...drop, fileInputRef, pickerKey, handleFileSelect, openPicker, readFiles, invalidateFiles, onTextEdit }
 }

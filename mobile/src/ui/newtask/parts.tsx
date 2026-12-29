@@ -2,6 +2,7 @@ import { ActivityIndicator, Image, Pressable, View } from 'react-native'
 import { Text } from '../Text'
 import { Icon, IconButton, useColors, type IconName } from '../kit'
 import type { ComposerAttachment } from '../../core/chatComposer'
+import { attachmentImageUri } from '../chat/attachmentPreview'
 
 /** 运行设置 chip（36 高、圆角 18、发丝描边、尾部下箭头）。长模型名截断而不撑破一行。 */
 export function TaskChip({
@@ -175,6 +176,7 @@ export function AttachmentThumb({
 }) {
   const colors = useColors()
   const name = item.name ?? (item.type === 'image' ? '图片' : '文件')
+  const uri = attachmentImageUri(item)
   return (
     <View style={{ width: 64, height: 64 }}>
       <View
@@ -190,10 +192,10 @@ export function AttachmentThumb({
           paddingHorizontal: 6,
         }}
       >
-        {item.type === 'image' && item.uri ? (
+        {uri ? (
           <Image
             accessibilityLabel={name}
-            source={{ uri: item.uri }}
+            source={{ uri }}
             style={{ position: 'absolute', width: 64, height: 64 }}
           />
         ) : (

@@ -1,7 +1,8 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { AdapterHttpClient, RecentProject, SessionListItem } from './http-client.js'
-import type { SessionStore } from './session-store.js'
+import { bindSessionHandler } from './session-recovery.js'
+import { sameSessionBinding, type SessionEntry, type SessionStore } from './session-store.js'
 import { listProjectScope, matchScopedProject, projectMatchNotice, scopeNotice } from './project-selection-router.js'
 import type { ServerMessage, WsBridge } from './ws-bridge.js'
 
@@ -38,10 +39,13 @@ export async function restoreSelectedSession(
   const before = connection()
   const busy = () => deps.isBusy?.(chatId) ?? false
   if (busy()) return { ok: false, message: '当前会话正在运行或等待审批，请先处理审批或发送 /stop，等停止后再切换。' }
+  let previous: SessionEntry | null
   try {
+    previous = deps.sessionStore.get(chatId)
     if (!session.workDir || !await deps.httpClient.sessionExists(session.id)) {
       return { ok: false, message: '该会话已不存在、目录不可用或不允许通过 IM 访问。请发送 /sessions 刷新列表。' }
     }
+    if (!sameSessionBinding(deps.sessionStore.get(chatId), previous)) return changed
   } catch (err) {
     return { ok: false, message: `无法检查会话，当前绑定未改变：${err instanceof Error ? err.message : String(err)}。请重试。` }
   }
@@ -49,7 +53,6 @@ export async function restoreSelectedSession(
   // A server event may have started a turn while the preflight was in flight.
   if (busy()) return { ok: false, message: '当前会话正在运行，请先发送 /stop，等停止后再切换。' }
 
-  const previous = deps.sessionStore.get(chatId)
   const buffered: ServerMessage[] = []
   let owner: AbortSignal | undefined
   deps.bridge.resetSession(chatId)
@@ -73,14 +76,19 @@ export async function restoreSelectedSession(
         (message.type === 'connected' && 'stopTurnId' in message))) {
       throw new Error('等待会话状态超时')
     }
-    deps.sessionStore.set(chatId, session.id, session.workDir)
+    deps.sessionStore.set(chatId, session.id, session.workDir, previous)
   } catch (err) {
     if (connection() !== owner) return changed
     deps.bridge.resetSession(chatId)
+    try {
+      if (!sameSessionBinding(deps.sessionStore.get(chatId), previous)) return changed
+    } catch (readError) {
+      return { ok: false, message: readError instanceof Error ? readError.message : String(readError) }
+    }
     if (previous) {
       try {
         deps.bridge.connectSession(chatId, previous.sessionId)
-        deps.bridge.onServerMessage(chatId, (message) => deps.onServerMessage(chatId, message))
+        bindSessionHandler(chatId, deps.bridge, previous, message => deps.onServerMessage(chatId, message))
       } catch {
         // The persisted binding is still intact; normal message recovery retries.
       }
@@ -90,7 +98,7 @@ export async function restoreSelectedSession(
   deps.clearTransientState(chatId)
   // Queue live frames behind the initial batch, even while an approval notice is in flight.
   const presented = Promise.withResolvers<void>()
-  deps.bridge.onServerMessage(chatId, async message => {
+  bindSessionHandler(chatId, deps.bridge, { sessionId: session.id, workDir: session.workDir }, async message => {
     const current = connection()
     await presented.promise
     if (current?.aborted) return

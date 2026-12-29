@@ -1,9 +1,11 @@
-import type { UUID } from 'crypto'
-import { constants } from 'node:fs'
-import { access, lstat, mkdir, open, realpath, unlink, type FileHandle } from 'node:fs/promises'
+import { createHash, type UUID } from 'node:crypto'
+import { constants, type BigIntStats } from 'node:fs'
+import { access, copyFile, link, lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { createTwoFilesPatch, diffLines } from 'diff'
+import { LRUCache } from 'lru-cache'
 import { ApiError } from '../middleware/errorHandler.js'
+import { withSessionRewind } from '../ws/handler.js'
 import { recordedCommandIsReadOnly } from '../../tools/BashTool/readOnlyValidation.js'
 import { applyEditToFile } from '../../tools/FileEditTool/utils.js'
 import {
@@ -11,7 +13,7 @@ import {
   readBackupFileSafely,
 } from '../../utils/fileHistory.js'
 import { runtimeHistoryScope } from './runtimeFileHistoryFiles.js'
-import { conversationService } from './conversationService.js'
+import { conversationService, ProcessExitUnconfirmedError } from './conversationService.js'
 import { canonicalizeFilesystemAccessPath } from './filesystemAccessRoots.js'
 import { createTranscriptReadBudget, hasMalformedFileHistoryBefore, sessionService, type MessageEntry, type TranscriptReadBudget } from './sessionService.js'
 import {
@@ -99,9 +101,18 @@ export type RewindTargetSelector = {
   targetUserMessageId?: string
   userMessageIndex?: number
   expectedContent?: string
+  /** Echo the dry run's opaque token. Legacy direct requests omit it. */
+  previewToken?: string
+  expectedUserMessageCount?: number
+  expectedLastUserMessageId?: string
+  expectedRestoreRevision?: string
+  stoppedTurnId?: string
 }
 
 export type SessionRewindPreview = {
+  lastUserMessageId?: string
+  /** Binds a dry run to the exact writes it offered, including an empty plan. */
+  restoreRevision?: string
   target: {
     targetUserMessageId: string
     userMessageIndex: number
@@ -230,16 +241,26 @@ function createCheckpointReadBudget(signal?: AbortSignal): TranscriptReadBudget 
   })
 }
 
+// Legacy cards carry no token. Remember only recent successful target IDs
+// to distinguish a stale card (409) from an unknown selector (400). This
+// cache never authorizes a restore or supplies a replacement target.
+const previewedTargets = new LRUCache<string, true>({ max: 512 })
+
 async function resolveRewindTarget(
   sessionId: string,
   selector: RewindTargetSelector,
   loadedMessages?: MessageEntry[],
-): Promise<RewindTarget> {
+): Promise<RewindTarget & { lastUserMessageId: string }> {
   const activeMessages = loadedMessages ?? await sessionService.getSessionMessages(sessionId)
   const userMessages = activeMessages.filter((message) => message.type === 'user')
 
   if (userMessages.length === 0) {
     throw ApiError.badRequest('This session has no user messages to rewind.')
+  }
+  const lastUserMessageId = userMessages.at(-1)!.id
+  if ((selector.expectedUserMessageCount !== undefined && selector.expectedUserMessageCount !== userMessages.length) ||
+      (selector.expectedLastUserMessageId !== undefined && selector.expectedLastUserMessageId !== lastUserMessageId)) {
+    throw ApiError.conflict('The conversation changed. Review the turn again before rewinding.')
   }
 
   let targetUserMessage = null as (typeof userMessages)[number] | null
@@ -249,6 +270,10 @@ async function resolveRewindTarget(
     const activeMessage = activeMessages.find(
       (message) => message.id === selector.targetUserMessageId,
     )
+    if (!activeMessage && Number.isInteger(selector.userMessageIndex) &&
+        previewedTargets.has(JSON.stringify([sessionId, selector.targetUserMessageId]))) {
+      throw previewChanged()
+    }
     if (activeMessage) {
       if (activeMessage.type !== 'user') {
         throw ApiError.badRequest('The selected rewind target is not a user message.')
@@ -260,7 +285,8 @@ async function resolveRewindTarget(
     }
   }
 
-  if (!targetUserMessage && Number.isInteger(selector.userMessageIndex)) {
+  // A visible index may have shifted, even onto another identical prompt.
+  if (selector.targetUserMessageId === undefined && Number.isInteger(selector.userMessageIndex)) {
     userMessageIndex = selector.userMessageIndex!
     if (userMessageIndex >= 0 && userMessageIndex < userMessages.length) {
       targetUserMessage = userMessages[userMessageIndex]!
@@ -289,6 +315,7 @@ async function resolveRewindTarget(
 
   return {
     targetUserMessageId: targetUserMessage.id,
+    lastUserMessageId,
     userMessageIndex,
     userMessageCount: userMessages.length,
     messagesRemoved: activeMessages.length - activeMessageIndex,
@@ -311,18 +338,6 @@ function expandTrackingPath(workDir: string, trackingPath: string): string {
   return isAbsolute(trackingPath) ? trackingPath : join(workDir, trackingPath)
 }
 
-function collectTrackedPaths(
-  snapshots: FileHistorySnapshot[],
-): Set<string> {
-  const trackedPaths = new Set<string>()
-  for (const snapshot of snapshots) {
-    for (const trackingPath of Object.keys(snapshot.trackedFileBackups)) {
-      trackedPaths.add(trackingPath)
-    }
-  }
-  return trackedPaths
-}
-
 function findTargetSnapshot(
   snapshots: FileHistorySnapshot[],
   targetUserMessageId: string,
@@ -333,32 +348,9 @@ function findTargetSnapshot(
   )
 }
 
-function getEarliestBackupFileName(
-  trackingPath: string,
-  snapshots: FileHistorySnapshot[],
-): string | null | undefined {
-  for (const snapshot of snapshots) {
-    const backup = snapshot.trackedFileBackups[trackingPath]
-    if (backup?.version === 1) {
-      return backup.backupFileName
-    }
-  }
-
-  return undefined
-}
-
-function getBackupFileNameForTarget(
-  trackingPath: string,
-  snapshots: FileHistorySnapshot[],
-  targetSnapshot: FileHistorySnapshot,
-): string | null | undefined {
-  const targetBackup = targetSnapshot.trackedFileBackups[trackingPath]
-  if (targetBackup && typeof targetBackup === 'object' && 'backupFileName' in targetBackup) {
-    return targetBackup.backupFileName
-  }
-
-  return getEarliestBackupFileName(trackingPath, snapshots)
-}
+// null is a recorded absence. undefined means the first tracking evidence
+// is incomplete, so a later v1 cannot establish the state at the target.
+type RestorePoints = Map<string, string | null | undefined>
 
 async function resolveSessionWorkDir(sessionId: string, storedWorkDir?: string): Promise<string> {
   return (
@@ -595,9 +587,20 @@ function toFileIdentityPath(filePath: string, frozen = false): string {
   return process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath
 }
 
+async function isRestorableFile(info: BigIntStats, staged?: string): Promise<boolean> {
+  if (!info.isFile()) return false
+  if (info.nlink === 1n) return true
+  // Only rollback can have a second name: our own failed staging unlink.
+  // Verify that exact inode, without relaxing the check for other hard links.
+  if (!staged || info.nlink !== 2n) return false
+  const other = await lstat(staged, { bigint: true })
+  return info.dev === other.dev && info.ino === other.ino
+}
+
 async function isSafeTrackedPath(
   checkpointBaseDir: string,
   trackingPath: string,
+  staged?: string,
 ): Promise<boolean> {
   const baseDir = resolve(checkpointBaseDir)
   const absolutePath = resolve(expandTrackingPath(baseDir, trackingPath))
@@ -621,8 +624,8 @@ async function isSafeTrackedPath(
   if (!pathsMatch(canonicalPath, expectedPath)) return false
 
   try {
-    const stats = await lstat(absolutePath)
-    return stats.isFile() && !stats.isSymbolicLink() && stats.nlink === 1
+    const stats = await lstat(absolutePath, { bigint: true })
+    return isRestorableFile(stats, staged)
   } catch (error) {
     const maybeErr = error as NodeJS.ErrnoException
     return maybeErr.code === 'ENOENT'
@@ -1535,13 +1538,87 @@ async function buildTurnCodePreview(
 
 type RestorableFileState =
   | { exists: false }
-  | { exists: true; content: Buffer; mode: number }
+  | { exists: true; content: Buffer; mode: number; revision?: string; changedAt?: string }
+
+type RestoreDirectory = { path: string; identity: string | null }
 
 type RestorePlanEntry = {
   trackingPath: string
   absolutePath: string
+  directories: RestoreDirectory[]
+  backupFileName: string | null
   originalState: RestorableFileState
   targetState: RestorableFileState
+}
+
+function previewChanged(): ApiError {
+  return new ApiError(409, 'The session or files changed. Review the rewind preview again.', 'REWIND_PREVIEW_CHANGED')
+}
+
+function digest(bytes: Buffer | string): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function fileRevision(stats: BigIntStats): string {
+  return [stats.dev, stats.ino, stats.size, stats.mtimeNs].join(':')
+}
+
+function fileEvidence(state: RestorableFileState) {
+  if (!state.exists) return null
+  const fingerprint = [state.mode, digest(state.content)]
+  return { fingerprint, identity: [state.revision, state.changedAt, ...fingerprint] }
+}
+
+async function directoryIdentity(path: string): Promise<string | null> {
+  try {
+    const info = await stat(path, { bigint: true })
+    if (!info.isDirectory()) throw previewChanged()
+    // Staging files changes directory mtime/ctime, even on an untouched checkout.
+    return [info.dev, info.ino, info.birthtimeNs].join(':')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+// A missing leaf has no inode. Bind its nearest existing ancestor and the
+// workspace as well. Siblings share any directories created by this plan.
+async function captureRestoreDirectories(
+  baseDir: string,
+  filePath: string,
+  cache: Map<string, RestoreDirectory>,
+): Promise<RestoreDirectory[]> {
+  const directories: RestoreDirectory[] = []
+  let path = dirname(resolve(filePath))
+  while (true) {
+    const directory = cache.get(path) ?? { path, identity: await directoryIdentity(path) }
+    cache.set(path, directory)
+    directories.unshift(directory)
+    if (directory.identity !== null || dirname(path) === path) break
+    path = dirname(path)
+  }
+  const root = resolve(baseDir)
+  if (!directories.some(directory => directory.path === root)) {
+    const workspace = cache.get(root) ?? { path: root, identity: await directoryIdentity(root) }
+    cache.set(root, workspace)
+    if (workspace.identity !== null) directories.unshift(workspace)
+  }
+  return directories
+}
+
+async function checkRestoreDirectories(entry: RestorePlanEntry, create = false) {
+  for (const directory of entry.directories) {
+    if (await directoryIdentity(directory.path) !== directory.identity) throw previewChanged()
+    if (!create || directory.identity !== null) continue
+    try {
+      await mkdir(directory.path)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw previewChanged()
+      throw error
+    }
+    directory.identity = await directoryIdentity(directory.path)
+    if (directory.identity === null) throw previewChanged()
+  }
 }
 
 function restorableFileStatesMatch(
@@ -1554,6 +1631,8 @@ function restorableFileStatesMatch(
 
 async function readRestorableFileState(
   filePath: string,
+  withRevision = false,
+  staged?: string,
 ): Promise<RestorableFileState> {
   let fileHandle: FileHandle
   try {
@@ -1565,63 +1644,167 @@ async function readRestorableFileState(
   }
 
   try {
-    const stats = await fileHandle.stat()
-    if (!stats.isFile() || stats.nlink !== 1) {
+    const stats = await fileHandle.stat({ bigint: true })
+    if (!await isRestorableFile(stats, staged)) {
       throw ApiError.badRequest(`File cannot be restored safely: ${filePath}`)
+    }
+    const content = await fileHandle.readFile()
+    if (withRevision) {
+      const current = await lstat(filePath, { bigint: true })
+      if (fileRevision(stats) !== fileRevision(current) || stats.ctimeNs !== current.ctimeNs) throw previewChanged()
     }
     return {
       exists: true,
-      content: await fileHandle.readFile(),
-      mode: stats.mode,
+      content,
+      mode: Number(stats.mode),
+      revision: withRevision ? fileRevision(stats) : undefined,
+      changedAt: withRevision ? String(stats.ctimeNs) : undefined,
     }
   } finally {
     await fileHandle.close()
   }
 }
 
-async function writeRestorableFileState(
+async function assertFileUnchanged(
   filePath: string,
-  state: RestorableFileState,
-): Promise<void> {
-  if (!state.exists) {
-    try {
-      const currentState = await readRestorableFileState(filePath)
-      if (currentState.exists) await unlink(filePath)
-    } catch (error) {
-      const maybeErr = error as NodeJS.ErrnoException
-      if (maybeErr.code !== 'ENOENT') throw error
-    }
-    return
-  }
+  expected: RestorableFileState,
+  options: { moved?: boolean; staged?: string } = {},
+) {
+  const actual = await readRestorableFileState(filePath, true, options.staged)
+  if (!restorableFileStatesMatch(actual, expected)) throw previewChanged()
+  if (actual.exists && expected.exists && (
+    actual.mode !== expected.mode || actual.revision !== expected.revision ||
+    (!options.moved && expected.changedAt !== undefined && actual.changedAt !== expected.changedAt)
+  )) throw previewChanged()
+}
 
-  let targetFile: FileHandle
+async function recoverFileExclusively(source: string, filePath: string) {
   try {
-    targetFile = await open(filePath, constants.O_WRONLY | constants.O_NOFOLLOW)
+    await link(source, filePath)
   } catch (error) {
-    const maybeErr = error as NodeJS.ErrnoException
-    if (maybeErr.code !== 'ENOENT') throw error
-    await mkdir(dirname(filePath), { recursive: true })
-    targetFile = await open(
-      filePath,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_NOFOLLOW,
-      state.mode,
-    )
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error
+    // Some volumes allow renames but not hard links. Recovery must still
+    // decline to replace a file that another writer has just created.
+    await copyFile(source, filePath, constants.COPYFILE_EXCL)
   }
+}
 
+type AppliedRestore = RestorePlanEntry & {
+  previous?: string
+  staged?: string
+}
+
+async function removeRewindFile(path: string) {
   try {
-    const targetStats = await targetFile.stat()
-    if (!targetStats.isFile() || targetStats.nlink !== 1) {
-      throw ApiError.badRequest(`File cannot be restored safely: ${filePath}`)
-    }
-    await targetFile.truncate(0)
-    await targetFile.writeFile(state.content)
-    await targetFile.chmod(state.mode)
-  } finally {
-    await targetFile.close()
+    await unlink(path)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return
+    if (code !== 'EBUSY') throw error
+    // Retry only the owned temporary name, never the restore or the trim.
+    await unlink(path)
   }
+}
+
+// Forward and rollback both verify what the rename actually displaced. An
+// exclusive publication leaves a concurrent save into the gap in place.
+async function publishRestoreFile(
+  entry: RestorePlanEntry,
+  expected: RestorableFileState,
+  source: string | undefined,
+  displaced: string,
+  options: { signal?: AbortSignal; rollback?: boolean; staged?: string; assertIdle?: () => void },
+) {
+  const filePath = entry.absolutePath
+  await checkRestoreDirectories(entry)
+  await assertFileUnchanged(filePath, expected, { staged: options.staged })
+  await checkRestoreDirectories(entry)
+  options.signal?.throwIfAborted()
+  options.assertIdle?.()
+  let moved = false
+  try {
+    if (expected.exists) {
+      await rename(filePath, displaced)
+      moved = true
+      await assertFileUnchanged(displaced, expected, { moved, staged: options.staged })
+    }
+    await checkRestoreDirectories(entry)
+    options.signal?.throwIfAborted()
+    options.assertIdle?.()
+    if (source) {
+      if (options.rollback) await recoverFileExclusively(source, filePath)
+      else await link(source, filePath)
+    }
+  } catch (error) {
+    if (moved) {
+      try {
+        await checkRestoreDirectories(entry)
+        await recoverFileExclusively(displaced, filePath)
+      } catch (restoreError) {
+        throw new Error(`Could not put the displaced file back. Preserved at ${displaced}`, { cause: restoreError })
+      }
+      await removeRewindFile(displaced)
+    }
+    if (['EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw previewChanged()
+    throw error
+  }
+}
+
+async function applyRestoreFile(
+  entry: RestorePlanEntry,
+  applied: AppliedRestore[],
+  assertIdle: () => void,
+  signal?: AbortSignal,
+) {
+  const temporary = join(dirname(entry.absolutePath), `.rewind-${crypto.randomUUID()}`)
+  const previous = `${temporary}.previous`
+  const written: AppliedRestore = { ...entry, targetState: { ...entry.targetState } }
+  if (entry.originalState.exists) written.previous = previous
+  const state = written.targetState
+  try {
+    if (state.exists) {
+      await checkRestoreDirectories(entry, true)
+      const next = await open(temporary, 'wx', 0o600)
+      written.staged = temporary
+      try {
+        await next.writeFile(state.content)
+        await next.chmod(state.mode)
+        state.revision = fileRevision(await next.stat({ bigint: true }))
+      } catch (error) {
+        signal?.throwIfAborted()
+        const failure = ApiError.badRequest(
+          'The checkpoint file could not be staged. Check file permissions or rewind the conversation only.',
+        )
+        failure.cause = error
+        throw failure
+      } finally {
+        await next.close()
+      }
+    }
+    await publishRestoreFile(entry, entry.originalState, written.staged, previous, { signal, assertIdle })
+    // The name is live now. Even a failed unlink or stat must roll this file
+    // back. Keep the original beside it through the transcript commit.
+    applied.push(written)
+  } finally {
+    if (written.staged) {
+      await checkRestoreDirectories(entry)
+      await removeRewindFile(written.staged)
+      written.staged = undefined
+    }
+  }
+  if (state.exists) {
+    const info = await lstat(entry.absolutePath, { bigint: true })
+    if (fileRevision(info) !== state.revision) throw previewChanged()
+    state.changedAt = String(info.ctimeNs)
+  }
+}
+
+async function discardPreviousFile(entry: AppliedRestore) {
+  if (!entry.previous || !entry.originalState.exists) return
+  await checkRestoreDirectories(entry)
+  const info = await lstat(entry.previous, { bigint: true })
+  if (fileRevision(info) !== entry.originalState.revision) throw previewChanged()
+  await removeRewindFile(entry.previous)
 }
 
 async function assertRestoreTargetWritable(
@@ -1639,9 +1822,9 @@ async function assertRestoreTargetWritable(
     } finally {
       await fileHandle.close()
     }
-    return
   }
 
+  // Staging and moving an existing file also require access to its directory.
   let existingParent = dirname(filePath)
   while (true) {
     try {
@@ -1660,27 +1843,21 @@ async function assertRestoreTargetWritable(
 async function buildRestorePlan(
   sessionId: string,
   checkpointBaseDir: string,
-  snapshots: FileHistorySnapshot[],
-  targetSnapshot: FileHistorySnapshot,
+  restorePoints: RestorePoints,
   filesToRestore: string[],
-  checkWritable = true,
 ): Promise<RestorePlanEntry[]> {
   const plan: RestorePlanEntry[] = []
+  const directoryCache = new Map<string, RestoreDirectory>()
   const backupByIdentity = new Map<string, string | null>()
   const restorePathIdentities = new Set(
     filesToRestore.map((filePath) => toFileIdentityPath(filePath)),
   )
 
-  for (const trackingPath of collectTrackedPaths(snapshots)) {
+  for (const [trackingPath, backupFileName] of restorePoints) {
     const absolutePath = expandTrackingPath(checkpointBaseDir, trackingPath)
     const identityPath = toFileIdentityPath(absolutePath)
     if (!restorePathIdentities.has(identityPath)) continue
 
-    const backupFileName = getBackupFileNameForTarget(
-      trackingPath,
-      snapshots,
-      targetSnapshot,
-    )
     if (backupFileName === undefined) {
       throw ApiError.badRequest(`No restore point is available for tracked path: ${trackingPath}`)
     }
@@ -1697,19 +1874,16 @@ async function buildRestorePlan(
       throw ApiError.badRequest(`Tracked path became unsafe before restore: ${trackingPath}`)
     }
 
-    const originalState = await readRestorableFileState(absolutePath)
+    const originalState = await readRestorableFileState(absolutePath, true)
     const targetState = backupFileName === null
       ? { exists: false } as const
       : {
           exists: true as const,
           ...await readBackupFileSafely(backupFileName, sessionId),
         }
-    if (!targetState.exists && backupFileName !== null) {
-      throw ApiError.badRequest(`Checkpoint backup is missing: ${backupFileName}`)
-    }
     if (restorableFileStatesMatch(originalState, targetState)) continue
-    if (checkWritable) await assertRestoreTargetWritable(absolutePath, originalState, targetState)
-    plan.push({ trackingPath, absolutePath, originalState, targetState })
+    const directories = await captureRestoreDirectories(checkpointBaseDir, absolutePath, directoryCache)
+    plan.push({ trackingPath, absolutePath, directories, backupFileName, originalState, targetState })
   }
 
   for (const identityPath of restorePathIdentities) {
@@ -1720,69 +1894,78 @@ async function buildRestorePlan(
   return plan
 }
 
-async function applyRestorePlan(
-  checkpointBaseDir: string,
-  plan: RestorePlanEntry[],
-): Promise<void> {
-  const attempted: RestorePlanEntry[] = []
-  try {
-    for (const entry of plan) {
-      if (!(await isSafeTrackedPath(checkpointBaseDir, entry.trackingPath))) {
-        throw ApiError.badRequest(
-          `Tracked path became unsafe before restore: ${entry.trackingPath}`,
-        )
-      }
-      attempted.push(entry)
-      await writeRestorableFileState(entry.absolutePath, entry.targetState)
-    }
-  } catch (error) {
-    const rollbackErrors = await rollbackRestorePlan(checkpointBaseDir, attempted)
-    if (rollbackErrors.length > 0) {
-      throw new Error(
-        `Restore failed and rollback was incomplete: ${rollbackErrors.join('; ')}`,
-        { cause: error },
-      )
-    }
-    throw ApiError.badRequest(
-      'The checkpoint could not be restored safely. No messages or files were changed.',
-    )
+async function verifyRestorePath(checkpointBaseDir: string, entry: RestorePlanEntry) {
+  await checkRestoreDirectories(entry)
+  if (!(await isSafeTrackedPath(checkpointBaseDir, entry.trackingPath))) throw previewChanged()
+}
+
+async function verifyRestorePoint(sessionId: string, checkpointBaseDir: string, entry: RestorePlanEntry) {
+  await verifyRestorePath(checkpointBaseDir, entry)
+  if (entry.backupFileName !== null && entry.targetState.exists) {
+    const backup = await readBackupFileSafely(entry.backupFileName, sessionId).catch(() => { throw previewChanged() })
+    if (backup.mode !== entry.targetState.mode || !backup.content.equals(entry.targetState.content)) throw previewChanged()
   }
 }
 
 async function rollbackRestorePlan(
   checkpointBaseDir: string,
-  plan: RestorePlanEntry[],
-): Promise<string[]> {
+  plan: AppliedRestore[],
+) {
   const rollbackErrors: string[] = []
+  let conflict = false
   for (const entry of [...plan].reverse()) {
     try {
-      if (!(await isSafeTrackedPath(checkpointBaseDir, entry.trackingPath))) {
+      await checkRestoreDirectories(entry)
+      if (!(await isSafeTrackedPath(checkpointBaseDir, entry.trackingPath, entry.staged))) {
         rollbackErrors.push(`Tracked path became unsafe: ${entry.trackingPath}`)
         continue
       }
-      await writeRestorableFileState(entry.absolutePath, entry.originalState)
+      if (entry.previous) await assertFileUnchanged(entry.previous, entry.originalState, { moved: true })
+      const discarded = join(dirname(entry.absolutePath), `.rewind-${crypto.randomUUID()}`)
+      try {
+        await publishRestoreFile(entry, entry.targetState, entry.previous, discarded, { rollback: true, staged: entry.staged })
+        if (entry.targetState.exists) {
+          await checkRestoreDirectories(entry)
+          await removeRewindFile(discarded)
+        }
+      } catch (error) {
+        // A newer save owns the path. Leave it and continue with other files.
+        if (!(error instanceof ApiError && error.code === 'REWIND_PREVIEW_CHANGED')) throw error
+        conflict = true
+      }
+      await discardPreviousFile(entry)
+      if (entry.staged) {
+        await checkRestoreDirectories(entry)
+        await removeRewindFile(entry.staged).catch(error => {
+          console.warn('[SessionRewind] Could not remove staging link after rollback', entry.staged, error)
+        })
+      }
     } catch (rollbackError) {
+      // A replaced parent must never receive the displaced original.
+      if (rollbackError instanceof ApiError && rollbackError.code === 'REWIND_PREVIEW_CHANGED') {
+        conflict = true
+        continue
+      }
       rollbackErrors.push(
         rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
       )
     }
   }
-  return rollbackErrors
+  return { rollbackErrors, conflict }
 }
 
 async function buildCodePreview(
   sessionId: string,
   checkpointBaseDir: string,
   targetUserMessageId: string,
+  snapshots: FileHistorySnapshot[] | null,
+  restorePoints: RestorePoints,
 ): Promise<{
-  snapshots: FileHistorySnapshot[] | null
   preview: RewindCodePreview
   restoreAvailable: boolean
 }> {
-  const snapshots = await loadFileHistorySnapshots(sessionId)
   if (!snapshots) {
     return {
-      snapshots: null,
       preview: {
         available: false,
         reason: 'No file checkpoints were recorded for this session.',
@@ -1797,7 +1980,6 @@ async function buildCodePreview(
   const targetSnapshot = findTargetSnapshot(snapshots, targetUserMessageId)
   if (!targetSnapshot) {
     return {
-      snapshots,
       preview: {
         available: false,
         reason: 'No file checkpoint is available for the selected message.',
@@ -1809,7 +1991,6 @@ async function buildCodePreview(
     }
   }
 
-  const trackedPaths = collectTrackedPaths(snapshots)
   const filesChanged: string[] = []
   const backupByIdentity = new Map<string, string | null>()
   const statsByIdentity = new Map<string, FileChangeStats>()
@@ -1817,14 +1998,11 @@ async function buildCodePreview(
   let deletions = 0
   let restoreAvailable = true
 
-  for (const trackingPath of trackedPaths) {
-    const backupFileName = getBackupFileNameForTarget(
-      trackingPath,
-      snapshots,
-      targetSnapshot,
-    )
-
-    if (backupFileName === undefined) continue
+  for (const [trackingPath, backupFileName] of restorePoints) {
+    if (backupFileName === undefined) {
+      restoreAvailable = false
+      continue
+    }
 
     const absolutePath = expandTrackingPath(checkpointBaseDir, trackingPath)
     const identityPath = toFileIdentityPath(absolutePath)
@@ -1861,7 +2039,6 @@ async function buildCodePreview(
   }
 
   return {
-    snapshots,
     preview: normalizeDiffStats({
       filesChanged,
       insertions,
@@ -1997,38 +2174,6 @@ async function scopeCarriedForwardSnapshots(
   return snapshots.map((snapshot) => scopedByMessageId.get(snapshot.messageId) ?? snapshot)
 }
 
-async function buildTurnCheckpointState(
-  sessionId: string,
-  activeMessages: MessageEntry[],
-  transcriptEvidenceComplete: boolean,
-  snapshots: FileHistorySnapshot[] | null,
-  workDir: string,
-  target: RewindTarget,
-): Promise<SessionTurnCheckpointPreview> {
-  const userMessages = activeMessages.filter((message) => message.type === 'user')
-  const checkpointBaseDir = await resolveCheckpointBaseDir(
-    sessionId,
-    target.targetUserMessageId,
-    workDir,
-  )
-  const targetSnapshot = snapshots
-    ? findTargetSnapshot(snapshots, target.targetUserMessageId)
-    : null
-  const nextUserMessageId = getNextUserMessageId(userMessages, target.userMessageIndex)
-  const nextSnapshot = nextUserMessageId && snapshots
-    ? findTargetSnapshot(snapshots, nextUserMessageId)
-    : null
-  return await buildTurnCheckpointStateFromContext(
-    sessionId,
-    transcriptEvidenceComplete,
-    target,
-    checkpointBaseDir,
-    targetSnapshot,
-    nextSnapshot,
-    getTranscriptTurnMessages(activeMessages, target.targetUserMessageId),
-  )
-}
-
 async function buildTurnCheckpointStateFromContext(
   sessionId: string,
   transcriptEvidenceComplete: boolean,
@@ -2114,6 +2259,7 @@ async function findUnavailableRestorePoints(
   sessionId: string,
   snapshot: FileHistorySnapshot,
   checkpointBaseDir: string,
+  backupDigests: Map<string, string>,
 ): Promise<string[]> {
   const unavailable = new Set<string>()
   if (hasMalformedFileHistoryBefore(snapshot)) unavailable.add('invalid before-file map')
@@ -2140,10 +2286,11 @@ async function findUnavailableRestorePoints(
       continue
     }
     backupByIdentity.set(identityPath, backup.backupFileName)
-    if (backup.backupFileName !== null) {
+    if (backup.backupFileName !== null && !backupDigests.has(backup.backupFileName)) {
       try {
         // Restore is byte-preserving, including binary legacy backups.
-        await readBackupFileSafely(backup.backupFileName, sessionId)
+        const { content, mode } = await readBackupFileSafely(backup.backupFileName, sessionId)
+        backupDigests.set(backup.backupFileName, `${mode}:${digest(content)}`)
       } catch {
         unavailable.add(responsePath)
       }
@@ -2185,65 +2332,80 @@ async function buildRewindTurnCheckpointState(
   snapshots: FileHistorySnapshot[] | null,
   workDir: string,
   target: RewindTarget,
-): Promise<SessionTurnCheckpointPreview> {
+  signal?: AbortSignal,
+) {
   const scopedSnapshots = await scopeCarriedForwardSnapshots(
     sessionId, snapshots, activeMessages, transcriptEvidenceComplete, workDir,
   )
+  const scopedById = new Map<string, FileHistorySnapshot>(scopedSnapshots?.map(snapshot => [snapshot.messageId, snapshot]))
   const userMessages = activeMessages.filter((message) => message.type === 'user')
   const checkpoints: SessionTurnCheckpointPreview[] = []
   const unavailableRestorePoints = new Set<string>()
+  const backupDigests = new Map<string, string>()
+  const restorePoints: RestorePoints = new Map()
 
   for (let userMessageIndex = target.userMessageIndex;
     userMessageIndex < userMessages.length;
     userMessageIndex += 1) {
+    signal?.throwIfAborted()
     const userMessage = userMessages[userMessageIndex]
     if (!userMessage) continue
-    const checkpoint = await buildTurnCheckpointState(
+    const scoped = scopedById.get(userMessage.id)
+    const nextId = getNextUserMessageId(userMessages, userMessageIndex)
+    const checkpoint = await buildTurnCheckpointStateFromContext(
       sessionId,
-      activeMessages,
       transcriptEvidenceComplete,
-      scopedSnapshots,
-      workDir,
       {
         targetUserMessageId: userMessage.id,
         userMessageIndex,
         userMessageCount: userMessages.length,
         messagesRemoved: target.messagesRemoved,
       },
+      await resolveCheckpointBaseDir(sessionId, userMessage.id, workDir),
+      scoped ?? null,
+      nextId ? scopedById.get(nextId) ?? null : null,
+      getTranscriptTurnMessages(activeMessages, userMessage.id),
+      signal,
     )
     checkpoints.push(checkpoint)
+    // Old trims can leave orphan snapshots, and resumed turns can carry a
+    // prior creation marker. Use the same scoped evidence as the turn preview.
+    for (const [path, backup] of Object.entries(scoped?.trackedFileBackups ?? {})) {
+      if (restorePoints.has(path)) continue
+      const hasBaseline = userMessageIndex === target.userMessageIndex || backup?.version === 1
+      restorePoints.set(path, hasBaseline ? backup?.backupFileName : undefined)
+    }
+    // Still check every recorded backup in the original before map.
     const snapshot = snapshots ? findTargetSnapshot(snapshots, userMessage.id) : null
     if (snapshot) {
-      for (const unavailable of await findUnavailableRestorePoints(sessionId, snapshot, checkpoint.workDir)) {
+      for (const unavailable of await findUnavailableRestorePoints(sessionId, snapshot, checkpoint.workDir, backupDigests)) {
         unavailableRestorePoints.add(unavailable)
       }
     }
   }
 
   const [firstCheckpoint, ...laterCheckpoints] = checkpoints
-  if (!firstCheckpoint) {
-    return await buildTurnCheckpointState(
-      sessionId,
-      activeMessages,
-      transcriptEvidenceComplete,
-      scopedSnapshots,
-      workDir,
-      target,
-    )
-  }
+  if (!firstCheckpoint) throw previewChanged()
   let code = laterCheckpoints.reduce(
     (preview, checkpoint) => mergeRewindCodePreview(preview, checkpoint.code),
     firstCheckpoint.code,
   )
   const restorePointsComplete = unavailableRestorePoints.size === 0
   let restoreAvailable = restorePointsComplete && checkpoints.every((checkpoint) => checkpoint.restoreAvailable)
+  if (restoreAvailable && !code.available) {
+    const fallback = await buildCodePreview(sessionId, firstCheckpoint.workDir, target.targetUserMessageId, snapshots, restorePoints)
+    code = fallback.preview
+    restoreAvailable = fallback.restoreAvailable
+  }
   const targetSnapshot = snapshots ? findTargetSnapshot(snapshots, target.targetUserMessageId) : null
-  if (restoreAvailable && code.available && snapshots && targetSnapshot) {
+  let plan: RestorePlanEntry[] = []
+  if (restoreAvailable && code.available && snapshots) {
     try {
+      if (!targetSnapshot) throw ApiError.badRequest('No file checkpoint is available for the selected message.')
       // Turn boundaries identify candidates. The actual before/current byte
       // states decide which candidates a rewind would write, including net
-      // no-ops across several turns. Execution repeats writable preflight.
-      const plan = await buildRestorePlan(sessionId, firstCheckpoint.workDir, snapshots, targetSnapshot, code.filesChanged, false)
+      // no-ops across several turns. Only execution needs writable preflight.
+      plan = await buildRestorePlan(sessionId, firstCheckpoint.workDir, restorePoints, code.filesChanged)
       code = buildRewindCodePreviewFromPlan(code, plan)
     } catch {
       restoreAvailable = false
@@ -2252,6 +2414,8 @@ async function buildRewindTurnCheckpointState(
   }
   return {
     ...firstCheckpoint,
+    plan,
+    backupDigests,
     code: restorePointsComplete ? code : {
       ...code,
       available: false,
@@ -2309,53 +2473,91 @@ async function assertRewindSupported(sessionId: string) {
   }
 }
 
+async function assertHistoryUnchanged(sessionId: string, signature: string | null, signal?: AbortSignal) {
+  if (!signature || await sessionService.getSessionMessagesSignature(sessionId) !== signature) throw previewChanged()
+  signal?.throwIfAborted()
+}
+
+async function readRewindHistory(
+  sessionId: string,
+  selector: RewindTargetSelector,
+  previewMode: SessionRewindMode,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted()
+  const signature = await sessionService.getSessionMessagesSignature(sessionId)
+  const budget = createCheckpointReadBudget(signal)
+  const { messages, transcriptEvidenceComplete } =
+    await sessionService.getSessionMessagesWithEvidence(sessionId, { omitToolOutputs: budget })
+  const target = await resolveRewindTarget(sessionId, selector, messages).catch(error => {
+    if (selector.previewToken !== undefined && error instanceof ApiError) throw previewChanged()
+    throw error
+  })
+  const history = digest(JSON.stringify([sessionId, previewMode, signature, target]))
+  const historyToken = `v1.${previewMode}.${history}.`
+  // A stale card may still have the same text and index as a new prompt.
+  if (selector.targetUserMessageId !== undefined && selector.targetUserMessageId !== target.targetUserMessageId) throw previewChanged()
+  if (selector.previewToken !== undefined && !selector.previewToken.startsWith(historyToken)) throw previewChanged()
+  const snapshots = await loadFileHistorySnapshots(sessionId, budget)
+  return { target, historyToken, signature, messages, transcriptEvidenceComplete, snapshots }
+}
+
+// Only the selected rewind computes this range. The checkpoint list describes
+// individual turns and must never authorize restoring subsequent turns.
+async function prepareSessionRewind(
+  sessionId: string,
+  selector: RewindTargetSelector,
+  previewMode: SessionRewindMode,
+  signal?: AbortSignal,
+) {
+  const { target, historyToken, signature, messages, transcriptEvidenceComplete, snapshots } =
+    await readRewindHistory(sessionId, selector, previewMode, signal)
+  const workDir = await resolveSessionWorkDir(sessionId)
+  const { plan, backupDigests, workDir: checkpointBaseDir, ...preview } = await buildRewindTurnCheckpointState(
+    sessionId, messages, transcriptEvidenceComplete, snapshots, workDir, target, signal,
+  )
+  await assertHistoryUnchanged(sessionId, signature, signal)
+  // Both protocols cover the same ordered writes. Hash each buffer once.
+  // The preview token additionally binds filesystem identity and history.
+  const evidence = plan.map(entry => ({
+    entry,
+    original: fileEvidence(entry.originalState),
+    restored: fileEvidence(entry.targetState),
+  }))
+  const files = digest(JSON.stringify([
+    checkpointBaseDir, preview.code, preview.restoreAvailable, preview.unverifiedChangeSources,
+    [...backupDigests],
+    evidence.map(({ entry, original, restored }) => [
+      entry.absolutePath, entry.trackingPath, entry.directories, entry.backupFileName,
+      original?.identity ?? null, restored?.identity ?? null,
+    ]),
+  ]))
+  const restoreRevision = preview.restoreAvailable ? digest(JSON.stringify([
+    sessionId, target.targetUserMessageId, target.userMessageIndex,
+    evidence.map(({ entry, original, restored }) => [
+      entry.absolutePath, original?.fingerprint ?? null, restored?.fingerprint ?? null,
+    ]),
+  ])) : undefined
+  return {
+    preview: { ...preview, lastUserMessageId: target.lastUserMessageId },
+    previewToken: historyToken + files,
+    restoreRevision,
+    signature,
+    checkpointBaseDir,
+    plan,
+  }
+}
+
 export async function previewSessionRewind(
   sessionId: string,
   selector: RewindTargetSelector,
-): Promise<SessionRewindPreview> {
+  mode: SessionRewindMode = 'both',
+  signal?: AbortSignal,
+): Promise<SessionRewindPreview & { previewToken: string }> {
   await assertRewindSupported(sessionId)
-  const target = await resolveRewindTarget(sessionId, selector)
-  const {
-    messages: activeMessages,
-    transcriptEvidenceComplete,
-  } = await sessionService.getSessionMessagesWithEvidence(sessionId)
-  const snapshots = await loadFileHistorySnapshots(sessionId)
-  const workDir = await resolveSessionWorkDir(sessionId)
-  const checkpointBaseDir = await resolveCheckpointBaseDir(
-    sessionId,
-    target.targetUserMessageId,
-    workDir,
-  )
-  const codePreview = await buildCodePreview(
-    sessionId,
-    checkpointBaseDir,
-    target.targetUserMessageId,
-  )
-  const turnCheckpoint = await buildRewindTurnCheckpointState(
-    sessionId,
-    activeMessages,
-    transcriptEvidenceComplete,
-    snapshots,
-    workDir,
-    target,
-  )
-
-  const hasTurnScopedPreview = turnCheckpoint.code.available || !turnCheckpoint.restoreAvailable
-  return {
-    target: {
-      targetUserMessageId: target.targetUserMessageId,
-      userMessageIndex: target.userMessageIndex,
-      userMessageCount: target.userMessageCount,
-    },
-    conversation: {
-      messagesRemoved: target.messagesRemoved,
-    },
-    code: hasTurnScopedPreview ? turnCheckpoint.code : codePreview.preview,
-    restoreAvailable: hasTurnScopedPreview
-      ? turnCheckpoint.restoreAvailable
-      : codePreview.restoreAvailable,
-    unverifiedChangeSources: turnCheckpoint.unverifiedChangeSources,
-  }
+  const { preview, previewToken, restoreRevision } = await prepareSessionRewind(sessionId, selector, mode, signal)
+  previewedTargets.set(JSON.stringify([sessionId, preview.target.targetUserMessageId]), true)
+  return { ...preview, previewToken, restoreRevision }
 }
 
 // ACP records independent before/after pairs. The next prompt, a tool list
@@ -2593,119 +2795,164 @@ export async function executeSessionRewind(
   sessionId: string,
   selector: RewindTargetSelector,
   mode: SessionRewindMode = 'both',
+  signal?: AbortSignal,
 ): Promise<SessionRewindExecuteResult> {
+  signal?.throwIfAborted()
+  return withSessionRewind(sessionId, selector.stoppedTurnId, assertIdle =>
+    executeExclusiveRewind(sessionId, selector, mode, assertIdle, signal))
+}
+
+async function executeExclusiveRewind(
+  sessionId: string,
+  selector: RewindTargetSelector,
+  mode: SessionRewindMode,
+  assertIdle: () => void,
+  signal?: AbortSignal,
+): Promise<SessionRewindExecuteResult> {
+  signal?.throwIfAborted()
   await assertRewindSupported(sessionId)
+  let previewMode = mode
+  if (selector.previewToken !== undefined) {
+    const match = typeof selector.previewToken === 'string' &&
+      /^v1\.(both|code|conversation)\.[a-f0-9]{64}\.[a-f0-9]{64}$/.exec(selector.previewToken)
+    if (!match) throw ApiError.badRequest('Invalid rewind preview token.')
+    previewMode = parseSessionRewindMode(match[1])
+    // A combined preview offers either narrower choice in the confirmation UI.
+    if (previewMode !== 'both' && previewMode !== mode) throw previewChanged()
+  }
+  const { target: selectedTarget } = await readRewindHistory(sessionId, selector, previewMode, signal)
+
+  // Stop and drain before checking the confirmed history and live bytes. A
+  // tool result or a final checkpoint may land during shutdown.
+  signal?.throwIfAborted()
+  assertIdle()
+  try {
+    await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+  } catch (error) {
+    if (error instanceof ProcessExitUnconfirmedError) {
+      throw ApiError.conflict('The session is still stopping. Review the rewind preview after it exits.')
+    }
+    throw error
+  }
+  signal?.throwIfAborted()
+  assertIdle()
+  const { preview, previewToken, restoreRevision, signature, checkpointBaseDir, plan } = await prepareSessionRewind(
+    sessionId,
+    {
+      targetUserMessageId: selectedTarget.targetUserMessageId,
+      expectedContent: selector.expectedContent,
+      expectedUserMessageCount: selectedTarget.userMessageCount,
+      expectedLastUserMessageId: selectedTarget.lastUserMessageId,
+      previewToken: selector.previewToken,
+    },
+    previewMode,
+    signal,
+  )
   const restoreFiles = mode !== 'conversation'
-  const selectedTarget = await resolveRewindTarget(sessionId, selector)
-
-  // Stop and drain the runtime before the final completeness check. Otherwise
-  // a late tool result or snapshot can land between validation and restore.
-  await conversationService.stopSessionAndWait(sessionId)
-
-  const target = await resolveRewindTarget(sessionId, {
-    targetUserMessageId: selectedTarget.targetUserMessageId,
-    expectedContent: selector.expectedContent,
-  })
-  const {
-    messages: activeMessages,
-    transcriptEvidenceComplete,
-  } = await sessionService.getSessionMessagesWithEvidence(sessionId)
-  const snapshots = await loadFileHistorySnapshots(sessionId)
-  const workDir = await resolveSessionWorkDir(sessionId)
-  const turnCheckpoint = await buildRewindTurnCheckpointState(
-    sessionId,
-    activeMessages,
-    transcriptEvidenceComplete,
-    snapshots,
-    workDir,
-    target,
-  )
-  if (restoreFiles && !turnCheckpoint.restoreAvailable) {
-    throw ApiError.badRequest(
-      'This turn includes file changes without a complete restorable checkpoint. No messages or files were changed.',
-    )
-  }
-  const checkpointBaseDir = await resolveCheckpointBaseDir(
-    sessionId,
-    target.targetUserMessageId,
-    workDir,
-  )
-  const codePreview = await buildCodePreview(
-    sessionId,
-    checkpointBaseDir,
-    target.targetUserMessageId,
-  )
-  const hasTurnScopedPreview = turnCheckpoint.code.available || !turnCheckpoint.restoreAvailable
-  if (restoreFiles && !hasTurnScopedPreview && !codePreview.restoreAvailable) {
-    throw ApiError.badRequest(
-      'One or more tracked files cannot be safely restored from this checkpoint. No messages or files were changed.',
-    )
-  }
-  const preview = hasTurnScopedPreview ? turnCheckpoint.code : codePreview.preview
-
-  let appliedRestorePlan: RestorePlanEntry[] = []
-  if (restoreFiles && preview.available && snapshots) {
-    const targetSnapshot = findTargetSnapshot(snapshots, target.targetUserMessageId)
-    if (!targetSnapshot) {
-      throw ApiError.badRequest('No file checkpoint is available for the selected message.')
-    }
-    try {
-      appliedRestorePlan = await buildRestorePlan(
-        sessionId,
-        checkpointBaseDir,
-        snapshots,
-        targetSnapshot,
-        preview.filesChanged,
-      )
-    } catch (error) {
-      if (error instanceof ApiError) throw error
+  if (restoreFiles) {
+    if (selector.previewToken !== undefined && previewToken !== selector.previewToken) throw previewChanged()
+    if (!preview.restoreAvailable) {
       throw ApiError.badRequest(
-        'The checkpoint could not be prepared safely. No messages or files were changed.',
+        'This turn includes file changes without a complete restorable checkpoint. No messages or files were changed. Restore the missing backup or rewind the conversation only.',
       )
     }
-    await applyRestorePlan(checkpointBaseDir, appliedRestorePlan)
+    if (selector.expectedRestoreRevision !== undefined && selector.expectedRestoreRevision !== restoreRevision) {
+      throw ApiError.conflict(
+        'Files changed after the rewind preview. Review the changes again or rewind the conversation only.',
+      )
+    }
   }
 
+  const applied: AppliedRestore[] = []
+  const beforeCommit = async () => {
+    for (const entry of applied) {
+      signal?.throwIfAborted()
+      await checkRestoreDirectories(entry)
+      await assertFileUnchanged(entry.absolutePath, entry.targetState)
+    }
+    await assertHistoryUnchanged(sessionId, signature, signal)
+    assertIdle()
+    if (conversationService.hasSession(sessionId)) throw previewChanged()
+  }
+  let filesReady = false
   let trimResult: Pick<Awaited<ReturnType<typeof sessionService.trimSessionMessagesFrom>>, 'removedCount' | 'removedMessageIds'> = { removedCount: 0, removedMessageIds: [] }
   try {
-    if (mode !== 'code') {
+    if (restoreFiles && plan.length > 0) {
+      try {
+        for (const entry of plan) {
+          signal?.throwIfAborted()
+          await verifyRestorePath(checkpointBaseDir, entry)
+          await assertRestoreTargetWritable(entry.absolutePath, entry.originalState, entry.targetState)
+        }
+        // A writable probe can yield to edits anywhere in the plan. Recheck
+        // all originals and backups before staging even the first file.
+        for (const entry of plan) {
+          signal?.throwIfAborted()
+          await verifyRestorePoint(sessionId, checkpointBaseDir, entry)
+          await assertFileUnchanged(entry.absolutePath, entry.originalState)
+        }
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (error instanceof ApiError) throw error
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw previewChanged()
+        throw ApiError.badRequest(
+          'Check file permissions and checkpoint backups or rewind the conversation only. No messages or files were changed.',
+        )
+      }
+      await assertHistoryUnchanged(sessionId, signature, signal)
+      assertIdle()
+      for (const entry of plan) {
+        signal?.throwIfAborted()
+        await verifyRestorePoint(sessionId, checkpointBaseDir, entry)
+        await applyRestoreFile(entry, applied, assertIdle, signal)
+      }
+    }
+    filesReady = true
+    if (mode === 'code') {
+      await beforeCommit()
+    } else {
+      await assertHistoryUnchanged(sessionId, signature, signal)
+      assertIdle()
       trimResult = await sessionService.trimSessionMessagesFrom(
-        sessionId,
-        target.targetUserMessageId,
+        sessionId, preview.target.targetUserMessageId, { beforeCommit, signal },
       )
     }
   } catch (error) {
-    const rollbackErrors = await rollbackRestorePlan(
-      checkpointBaseDir,
-      appliedRestorePlan,
-    )
+    const { rollbackErrors, conflict } = await rollbackRestorePlan(checkpointBaseDir, applied)
     if (rollbackErrors.length > 0) {
       throw new Error(
-        `Transcript trim failed and file rollback was incomplete: ${rollbackErrors.join('; ')}`,
+        `Rewind failed and file rollback was incomplete: ${rollbackErrors.join('; ')}`,
         { cause: error },
       )
+    }
+    // Keep unexpected publication failures (e.g. a failed stat) diagnosable.
+    // A rejected restore or failed trim must still report any newer saves.
+    if (conflict && !signal?.aborted && (filesReady || error instanceof ApiError)) {
+      const changed = new ApiError(
+        409,
+        'Files changed during rewind. Newer changes were preserved. Review the files before trying again.',
+        error instanceof ApiError && error.code === 'REWIND_PREVIEW_CHANGED' ? error.code : 'CONFLICT',
+      )
+      changed.cause = error
+      throw changed
     }
     throw error
   }
 
+  // The transcript (or code-only selection) is committed. A cleanup error
+  // cannot safely roll it back or justify repeating the rewind.
+  for (const entry of applied) {
+    await discardPreviousFile(entry).catch(error => {
+      console.warn('[SessionRewind] Could not remove displaced original', entry.previous, error)
+    })
+  }
+
   return {
-    target: {
-      targetUserMessageId: target.targetUserMessageId,
-      userMessageIndex: target.userMessageIndex,
-      userMessageCount: target.userMessageCount,
-    },
+    ...preview,
     conversation: {
       messagesRemoved: trimResult.removedCount,
       removedMessageIds: trimResult.removedMessageIds,
     },
-    code: preview,
-    // For `both` this is necessarily true — we threw above otherwise. For
-    // `conversation` it reports whether the files *could* have been restored,
-    // so the caller can tell "user chose not to" from "we could not".
-    restoreAvailable: hasTurnScopedPreview
-      ? turnCheckpoint.restoreAvailable
-      : codePreview.restoreAvailable,
-    unverifiedChangeSources: turnCheckpoint.unverifiedChangeSources,
     mode,
   }
 }

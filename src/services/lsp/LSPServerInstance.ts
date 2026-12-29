@@ -3,10 +3,10 @@ import { pathToFileURL } from 'url'
 import type { InitializeParams } from 'vscode-languageserver-protocol'
 import { getCwd } from '../../utils/cwd.js'
 import { logForDebugging } from '../../utils/debug.js'
-import { errorMessage } from '../../utils/errors.js'
+import { AbortError, errorMessage, toError } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
-import { sleep } from '../../utils/sleep.js'
-import type { createLSPClient as createLSPClientType } from './LSPClient.js'
+import { sleep, withTimeout } from '../../utils/sleep.js'
+import type { createLSPClient as createLSPClientType, LSPClient } from './LSPClient.js'
 import type { LspServerState, ScopedLspServerConfig } from './types.js'
 
 /**
@@ -26,6 +26,8 @@ const MAX_RETRIES_FOR_TRANSIENT_ERRORS = 3
  * Actual delays: 500ms, 1000ms, 2000ms
  */
 const RETRY_BASE_DELAY_MS = 500
+const DEFAULT_STARTUP_TIMEOUT_MS = 60_000
+
 /**
  * LSP server instance interface returned by createLSPServerInstance.
  * Manages the lifecycle of a single LSP server with state tracking and health monitoring.
@@ -51,17 +53,16 @@ export type LSPServerInstance = {
   restart(): Promise<void>
   /** Check if server is healthy and ready for requests */
   isHealthy(): boolean
+  /** Whether the next use can start or reuse this server. */
+  canStart(): boolean
   /** Send an LSP request to the server */
-  sendRequest<T>(method: string, params: unknown): Promise<T>
+  sendRequest: LSPClient['sendRequest']
   /** Send an LSP notification to the server (fire-and-forget) */
   sendNotification(method: string, params: unknown): Promise<void>
   /** Register a handler for LSP notifications */
   onNotification(method: string, handler: (params: unknown) => void): void
   /** Register a handler for LSP requests from the server */
-  onRequest<TParams, TResult>(
-    method: string,
-    handler: (params: TParams) => TResult | Promise<TResult>,
-  ): void
+  onRequest: LSPClient['onRequest']
 }
 
 /**
@@ -111,45 +112,50 @@ export function createLSPServerInstance(
     createLSPClient: typeof createLSPClientType
   }
   let state: LspServerState = 'stopped'
+  let starting: Promise<void> | undefined
+  let stopping: Promise<void> | undefined
+  let stopGeneration = 0
   let startTime: Date | undefined
   let lastError: Error | undefined
   let restartCount = 0
-  let crashRecoveryCount = 0
+  let consecutiveFailures = 0
   // Propagate crash state so ensureServerStarted can restart on next use.
   // Without this, state stays 'running' after crash and the server is never
   // restarted (zombie state).
   const client = createLSPClient(name, error => {
+    // A failed handshake is counted by startClient, including a lost transport.
+    if (state !== 'running') return
     state = 'error'
     lastError = error
-    crashRecoveryCount++
+    consecutiveFailures++
   })
 
-  /**
-   * Starts the LSP server and initializes it with workspace information.
-   *
-   * If the server is already running or starting, this method returns immediately.
-   * On failure, sets state to 'error', logs for monitoring, and throws.
-   *
-   * @throws {Error} If server fails to start or initialize
-   */
-  async function start(): Promise<void> {
-    if (state === 'running' || state === 'starting') {
-      return
-    }
-
-    // Cap crash-recovery attempts so a persistently crashing server doesn't
-    // spawn unbounded child processes on every incoming request.
+  function canStart(): boolean {
     const maxRestarts = config.maxRestarts ?? 3
-    if (state === 'error' && crashRecoveryCount > maxRestarts) {
+    return !stopping && (state !== 'error' || consecutiveFailures <= maxRestarts)
+  }
+
+  // All callers must wait for the same initialize/initialized exchange.
+  function start(): Promise<void> {
+    if (stopping) return Promise.reject(new Error(`LSP server '${name}' is stopping`))
+    if (starting) return starting
+    if (state === 'running') return Promise.resolve()
+    starting = startClient().finally(() => {
+      starting = undefined
+    })
+    return starting
+  }
+
+  async function startClient(): Promise<void> {
+    if (!canStart()) {
       const error = new Error(
-        `LSP server '${name}' exceeded max crash recovery attempts (${maxRestarts})`,
+        `LSP server '${name}' exceeded max crash recovery attempts (${config.maxRestarts ?? 3})`,
       )
       lastError = error
       logError(error)
       throw error
     }
 
-    let initPromise: Promise<unknown> | undefined
     try {
       state = 'starting'
       logForDebugging(`Starting LSP server instance: ${name}`)
@@ -236,54 +242,60 @@ export function createLSPServerInstance(
         },
       }
 
-      initPromise = client.initialize(initParams)
-      if (config.startupTimeout !== undefined) {
-        await withTimeout(
-          initPromise,
-          config.startupTimeout,
-          `LSP server '${name}' timed out after ${config.startupTimeout}ms during initialization`,
-        )
-      } else {
-        await initPromise
-      }
+      const timeout = config.startupTimeout ?? DEFAULT_STARTUP_TIMEOUT_MS
+      await withTimeout(
+        client.initialize(initParams),
+        timeout,
+        `LSP server '${name}' timed out after ${timeout}ms during initialization`,
+      )
 
+      if (stopping || !client.isInitialized) {
+        throw new Error(`LSP server '${name}' stopped during initialization`)
+      }
       state = 'running'
+      lastError = undefined
       startTime = new Date()
-      crashRecoveryCount = 0
+      consecutiveFailures = 0
       logForDebugging(`LSP server instance started: ${name}`)
     } catch (error) {
-      // Clean up the spawned child process on timeout/error
-      client.stop().catch(() => {})
-      // Prevent unhandled rejection from abandoned initialize promise
-      initPromise?.catch(() => {})
+      if (stopping) throw error
+      // Finish releasing the failed connection before a retry can replace it.
+      await client.stop().catch(logError)
       state = 'error'
-      lastError = error as Error
+      consecutiveFailures++
+      lastError = toError(error)
       logError(error)
       throw error
     }
   }
 
-  /**
-   * Stops the LSP server gracefully.
-   *
-   * If already stopped or stopping, returns immediately.
-   * On failure, sets state to 'error', logs for monitoring, and throws.
-   *
-   * @throws {Error} If server fails to stop
-   */
-  async function stop(): Promise<void> {
-    if (state === 'stopped' || state === 'stopping') {
-      return
-    }
+  function stop(): Promise<void> {
+    // An explicit stop supersedes a restart even if both share the same teardown.
+    stopGeneration++
+    return ensureStopped()
+  }
 
+  function ensureStopped(): Promise<void> {
+    if (stopping) return stopping
+    // Even a lazy server must reject a restart racing the manager's shutdown.
+    const pending = state === 'stopped' ? Promise.resolve() : stopClient()
+    stopping = pending.finally(() => {
+      stopping = undefined
+    })
+    return stopping
+  }
+
+  async function stopClient(): Promise<void> {
     try {
       state = 'stopping'
       await client.stop()
+      // Disposing the RPC connection rejects an unfinished initialization.
+      await starting?.catch(() => {})
       state = 'stopped'
       logForDebugging(`LSP server instance stopped: ${name}`)
     } catch (error) {
       state = 'error'
-      lastError = error as Error
+      lastError = toError(error)
       logError(error)
       throw error
     }
@@ -298,8 +310,10 @@ export function createLSPServerInstance(
    * @throws {Error} If stop or start fails, or if restartCount exceeds config.maxRestarts (default: 3)
    */
   async function restart(): Promise<void> {
+    if (stopping) throw new Error(`LSP server '${name}' is stopping`)
+    const generation = stopGeneration
     try {
-      await stop()
+      await ensureStopped()
     } catch (error) {
       const stopError = new Error(
         `Failed to stop LSP server '${name}' during restart: ${errorMessage(error)}`,
@@ -308,6 +322,9 @@ export function createLSPServerInstance(
       throw stopError
     }
 
+    if (generation !== stopGeneration) {
+      throw new Error(`LSP server '${name}' was stopped during restart`)
+    }
     restartCount++
 
     const maxRestarts = config.maxRestarts ?? 3
@@ -352,7 +369,11 @@ export function createLSPServerInstance(
    * @returns The server's response
    * @throws {Error} If server is not healthy or request fails after all retries
    */
-  async function sendRequest<T>(method: string, params: unknown): Promise<T> {
+  async function sendRequest<T>(
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
     if (!isHealthy()) {
       const error = new Error(
         `Cannot send request to LSP server '${name}': server is ${state}` +
@@ -362,6 +383,7 @@ export function createLSPServerInstance(
       throw error
     }
 
+    const started = startTime
     let lastAttemptError: Error | undefined
 
     for (
@@ -370,15 +392,15 @@ export function createLSPServerInstance(
       attempt++
     ) {
       try {
-        return await client.sendRequest(method, params)
+        return await client.sendRequest<T>(method, params, signal)
       } catch (error) {
-        lastAttemptError = error as Error
+        if (error instanceof AbortError) throw error
+        lastAttemptError = toError(error)
 
         // Check if this is a transient "content modified" error that we should retry
         // This commonly happens with rust-analyzer during initial project indexing.
-        // We use duck typing instead of instanceof because there may be multiple
-        // versions of vscode-jsonrpc in the dependency tree (8.2.0 vs 8.2.1).
-        const errorCode = (error as { code?: number }).code
+        // Other dependencies can use a different copy of vscode-jsonrpc.
+        const errorCode = error && typeof error === 'object' && 'code' in error ? error.code : undefined
         const isContentModifiedError =
           typeof errorCode === 'number' &&
           errorCode === LSP_ERROR_CONTENT_MODIFIED
@@ -392,7 +414,8 @@ export function createLSPServerInstance(
             `LSP request '${method}' to '${name}' got ContentModified error, ` +
               `retrying in ${delay}ms (attempt ${attempt + 1}/${MAX_RETRIES_FOR_TRANSIENT_ERRORS})…`,
           )
-          await sleep(delay)
+          await sleep(delay, signal, { abortError: () => new AbortError() })
+          if (!isHealthy() || startTime !== started) break
           continue
         }
 
@@ -449,22 +472,6 @@ export function createLSPServerInstance(
     client.onNotification(method, handler)
   }
 
-  /**
-   * Registers a handler for LSP requests from the server.
-   *
-   * Some LSP servers send requests TO the client (reverse direction).
-   * This allows registering handlers for such requests.
-   *
-   * @param method - LSP request method (e.g., 'workspace/configuration')
-   * @param handler - Callback function to handle the request and return a response
-   */
-  function onRequest<TParams, TResult>(
-    method: string,
-    handler: (params: TParams) => TResult | Promise<TResult>,
-  ): void {
-    client.onRequest(method, handler)
-  }
-
   // Return public API
   return {
     name,
@@ -485,27 +492,10 @@ export function createLSPServerInstance(
     stop,
     restart,
     isHealthy,
+    canStart,
     sendRequest,
     sendNotification,
     onNotification,
-    onRequest,
+    onRequest: client.onRequest,
   }
-}
-
-/**
- * Race a promise against a timeout. Cleans up the timer regardless of outcome
- * to avoid unhandled rejections from orphaned setTimeout callbacks.
- */
-function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  message: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout((rej, msg) => rej(new Error(msg)), ms, reject, message)
-  })
-  return Promise.race([promise, timeoutPromise]).finally(() =>
-    clearTimeout(timer!),
-  )
 }

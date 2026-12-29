@@ -3,7 +3,7 @@ import ReactDOM, { type Root } from 'react-dom/client'
 import { DESKTOP_PERSISTENCE_VERSION_KEY } from './legacyPreferenceMigration'
 import { act, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { INTERMEDIATE_DESKTOP_STORAGE_KEYS, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE, INTERMEDIATE_DESKTOP_STORAGE_KEYS, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 
 const mocks = vi.hoisted(() => ({
   renderedEditors: [] as (string | null)[],
@@ -48,13 +48,13 @@ vi.mock('../App', async () => {
 let root: Root | undefined
 
 afterEach(async () => {
+  vi.unstubAllGlobals()
   await act(async () => root?.unmount())
   document.body.innerHTML = ''
   localStorage.clear()
   delete window.__AGENTMATES_BOOTSTRAPPED__
   delete window.__AGENTMATES_SHOW_STARTUP_ERROR__
   vi.restoreAllMocks()
-  vi.unstubAllGlobals()
 })
 
 it('shows the migrated editor on the first render even when its store was imported before main', async () => {
@@ -112,6 +112,85 @@ it.each([
   expect(report.status).toBe('unsupported')
   expect(useTabBehaviorStore.getState().saveFailed).toBe(true)
   expect(remove).not.toHaveBeenCalled()
+  expect(write).not.toHaveBeenCalled()
+})
+
+it('retains reading preferences and editor extensions on edits following a failed copy', async () => {
+  vi.resetModules()
+  const { useOpenTargetStore, initializeOpenTargetPreferences } = await import('../stores/openTargetStore')
+  const { readChatAppearance, persistChatAppearance, CHAT_APPEARANCE_STORAGE_KEY } = await import('./chatAppearance')
+  const { runDesktopPersistenceMigrations } = await import('./persistenceMigrations')
+  const editorKey = 'agentmates-open-target-preferences'
+  const editor = { version: 1, editorTargetId: 'sublime', extra: 42 }
+  const chat = { version: 1, font: 'serif', fontSize: 18, width: 'wide', extra: 43 }
+  localStorage.setItem(LEGACY_STORAGE_KEY_MAP.openTargetPreferences, JSON.stringify(editor))
+  localStorage.setItem(LEGACY_STORAGE_KEY_MAP.chatAppearance, JSON.stringify(chat))
+  const report = runDesktopPersistenceMigrations({
+    getItem: localStorage.getItem.bind(localStorage),
+    removeItem: localStorage.removeItem.bind(localStorage),
+    setItem(key, value) {
+      if (key === editorKey || key === CHAT_APPEARANCE_STORAGE_KEY) throw new Error('quota')
+      localStorage.setItem(key, value)
+    },
+  })
+  expect(report.failedKeys).toEqual(expect.arrayContaining([editorKey, CHAT_APPEARANCE_STORAGE_KEY]))
+  initializeOpenTargetPreferences()
+  expect.soft(useOpenTargetStore.getState().editorTargetId).toBe('sublime')
+  expect.soft(readChatAppearance()).toEqual({ font: 'serif', fontSize: 18, width: 'wide' })
+  useOpenTargetStore.getState().setEditorTargetId('vscode')
+  persistChatAppearance({ ...readChatAppearance(), fontSize: 20 })
+  expect(runDesktopPersistenceMigrations().status).toBe('completed')
+  expect.soft(JSON.parse(localStorage.getItem(editorKey)!)).toEqual({ ...editor, editorTargetId: 'vscode' })
+  expect(JSON.parse(localStorage.getItem(CHAT_APPEARANCE_STORAGE_KEY)!)).toEqual({ ...chat, fontSize: 20 })
+})
+
+it('uses the old zoom after a failed copy without overriding a later clear', async () => {
+  const { readStoredAppZoomLevel, APP_ZOOM_STORAGE_KEY } = await import('./appZoom')
+  const { runDesktopPersistenceMigrations } = await import('./persistenceMigrations')
+  localStorage.setItem(LEGACY_STORAGE_KEY_MAP.appZoom, '1.25')
+  const report = runDesktopPersistenceMigrations({
+    getItem: localStorage.getItem.bind(localStorage),
+    removeItem: localStorage.removeItem.bind(localStorage),
+    setItem(key, value) {
+      if (key === APP_ZOOM_STORAGE_KEY) throw new Error('quota')
+      localStorage.setItem(key, value)
+    },
+  })
+  expect(report.failedKeys).toContain(APP_ZOOM_STORAGE_KEY)
+  expect(readStoredAppZoomLevel()).toBe(1.25)
+  expect(localStorage.getItem(APP_ZOOM_STORAGE_KEY)).toBeNull()
+  runDesktopPersistenceMigrations()
+  localStorage.removeItem(APP_ZOOM_STORAGE_KEY)
+  expect(readStoredAppZoomLevel()).toBe(1)
+})
+
+it.each(['pending', 'unknown'])('blocks preference edits when the copy marker is %s', async marker => {
+  vi.resetModules()
+  const { useOpenTargetStore } = await import('../stores/openTargetStore')
+  const { persistChatAppearance, DEFAULT_CHAT_APPEARANCE, CHAT_APPEARANCE_STORAGE_KEY } = await import('./chatAppearance')
+  const { applyAppZoomLevel, APP_ZOOM_STORAGE_KEY } = await import('./appZoom')
+  const keys = ['agentmates-open-target-preferences', CHAT_APPEARANCE_STORAGE_KEY, APP_ZOOM_STORAGE_KEY]
+  for (const key of keys) localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key, marker)
+  useOpenTargetStore.getState().setEditorTargetId('sublime')
+  persistChatAppearance(DEFAULT_CHAT_APPEARANCE)
+  vi.stubGlobal('document', document.implementation.createHTMLDocument())
+  await applyAppZoomLevel(1.25)
+  expect(keys.map(key => localStorage.getItem(key))).toEqual([null, null, null])
+})
+
+it('protects editor, zoom and chat preferences when the global version advances after startup', async () => {
+  vi.resetModules()
+  const { useOpenTargetStore } = await import('../stores/openTargetStore')
+  const { persistChatAppearance, DEFAULT_CHAT_APPEARANCE } = await import('./chatAppearance')
+  const { applyAppZoomLevel } = await import('./appZoom')
+  const { runDesktopPersistenceMigrations } = await import('./persistenceMigrations')
+  runDesktopPersistenceMigrations()
+  localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+  const write = vi.spyOn(Storage.prototype, 'setItem')
+  useOpenTargetStore.getState().setEditorTargetId('sublime')
+  persistChatAppearance({ ...DEFAULT_CHAT_APPEARANCE, fontSize: 18 })
+  vi.stubGlobal('document', document.implementation.createHTMLDocument())
+  await applyAppZoomLevel(1.25)
   expect(write).not.toHaveBeenCalled()
 })
 

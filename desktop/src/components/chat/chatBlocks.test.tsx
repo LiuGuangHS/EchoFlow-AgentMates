@@ -723,6 +723,40 @@ describe('chat blocks', () => {
     expect(container.textContent).toContain('Generating content')
   })
 
+  it.each([
+    ['{"nested":{"content":"other"},"content":"ok', 'ok'],
+    ['{"values":[{"content":"other"}],"co\\u006etent":"ok\\', 'ok'],
+    ['{"x":"content","y":"other","content":"ok\\ud83d\\uDE', 'ok'],
+    ['{"content":"other","content":"ok"}', 'ok'],
+    ['{"content":"ok\\ud83d\\ude00', 'ok😀'],
+  ])('uses the same top-level text for Writer and progress for %s', (partialInput, expected) => {
+    const { container } = render(
+      <ToolCallBlock toolName="Write" input={{}} isPending defaultExpanded partialInput={partialInput} />,
+    )
+    expect(container.querySelector('pre')?.textContent).toBe(expected)
+    expect(container.textContent).toContain(expected.length + ' chars')
+  })
+
+  it.each([
+    '{"meta":{"content":"nested"},',
+    '{"content":"old","content":null,',
+    '{"content":"old","content":{',
+    '{"content":"invalid\\q',
+  ])('keeps raw input visible without claiming Writer progress for %s', (partialInput) => {
+    const { container } = render(
+      <ToolCallBlock toolName="Write" input={{}} isPending defaultExpanded partialInput={partialInput} />,
+    )
+    expect(container.textContent).toContain('Partial input')
+    expect(container.textContent).not.toContain('Writer')
+  })
+
+  it('counts the top-level replacement when a pending edit has nested edits', () => {
+    const { container } = render(
+      <ToolCallBlock toolName="Edit" input={{}} isPending partialInput={'{"examples":[{"new_string":"nested"}],"new_string":"ok'} />,
+    )
+    expect(container.textContent).toContain('2 chars')
+  })
+
   it('shows pending Write line and character progress in the collapsed header', () => {
     const { container } = render(
       <ToolCallBlock
@@ -755,6 +789,33 @@ describe('chat blocks', () => {
     expect(container.textContent).toContain('# 第一章')
     expect(container.textContent).toContain('正文正在生成')
     expect(container.textContent).not.toContain('"content"')
+  })
+
+  it.each(['card', 'row'] as const)('shows one set of live counts when a %s Write preview opens', (chrome) => {
+    const { container } = render(
+      <ToolCallBlock
+        chrome={chrome}
+        toolName="Write"
+        input={{ file_path: '/work/report.md' }}
+        isPending
+        partialInput={'{"content":"hello'}
+      />,
+    )
+    const disclosure = screen.getByRole('button', { name: /report\.md/ })
+    expect(disclosure.textContent).toContain('5 chars')
+    fireEvent.click(disclosure)
+    expect(disclosure.textContent).toContain('Generating content')
+    expect(disclosure.title).toContain('/work/report.md')
+    expect(container.textContent?.match(/5 chars/g)).toHaveLength(1)
+    expect(container.querySelector('pre')?.textContent).toBe('hello')
+    fireEvent.click(disclosure)
+    expect(disclosure.textContent).toContain('5 chars')
+  })
+
+  it('names the writing preview in the current language', () => {
+    useSettingsStore.setState({ locale: 'zh' })
+    render(<ToolCallBlock toolName="Write" input={{}} isPending defaultExpanded partialInput={'{"content":"一行'} />)
+    expect(screen.getByText('写入预览')).toBeTruthy()
   })
 
   it('formats and wraps pending Bash partial JSON input when expanded', () => {
@@ -954,6 +1015,21 @@ describe('chat blocks', () => {
     expect(container.textContent).toContain('allowed applications')
   })
 
+  it('keeps diff line numbers readable without a pointer hovering the gutter', async () => {
+    render(
+      <ToolCallBlock
+        toolName="Edit"
+        input={{ file_path: 'report.md', old_string: 'old', new_string: 'new' }}
+        result={{ content: 'updated', isError: false }}
+        defaultExpanded
+      />,
+    )
+    const numbers = await screen.findAllByText('1', { selector: 'td pre' })
+    for (const number of numbers) {
+      expect(Number(getComputedStyle(number).opacity || 1)).toBe(1)
+    }
+  })
+
   it('shows a diff preview for edit permission requests', async () => {
     useChatStore.setState({
       sessions: {
@@ -971,8 +1047,8 @@ describe('chat blocks', () => {
             toolName: 'Edit',
             input: {
               file_path: '/tmp/example.ts',
-              old_string: 'const count = 1',
-              new_string: 'const count = 2',
+              old_string: 'const count = 1\nlog(count)',
+              new_string: '// count\nconst count = 1\nlog(count)',
             },
           },
           pendingComputerUsePermission: null,
@@ -995,8 +1071,8 @@ describe('chat blocks', () => {
           toolName="Edit"
           input={{
             file_path: '/tmp/example.ts',
-            old_string: 'const count = 1',
-            new_string: 'const count = 2',
+            old_string: 'const count = 1\nlog(count)',
+            new_string: '// count\nconst count = 1\nlog(count)',
           }}
         />,
       ).container
@@ -1005,6 +1081,8 @@ describe('chat blocks', () => {
 
     expect(container.textContent).toContain('/tmp/example.ts')
     expect(container.textContent).toContain('Allow')
+    expect(container.textContent).toContain('+1')
+    expect(container.textContent).toContain('−0')
     // react-diff-viewer-continued uses styled-components tables that don't
     // fully render in jsdom, so we verify the DiffViewer wrapper is mounted
     expect(container.querySelector('[class*="rounded-[var(--radius-lg)]"]')).toBeTruthy()

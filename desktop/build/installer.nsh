@@ -397,6 +397,28 @@ Function AgentMatesCanSkipLegacyRecovery
     Exch $R3
 FunctionEnd
 
+; $9 is the effective target, $4 and $5 are the registered roots (or empty).
+; A registration authorizes its own directory only. The uninstaller removes the
+; entire target, so a move to another folder must satisfy the fresh-install rule.
+Function AgentMatesCheckInstallTarget
+  StrCpy $0 "0"
+  ${If} $9 != ""
+    ${If} $9 == $4
+    ${OrIf} $9 == $5
+      Return
+    ${EndIf}
+    Push "$9"
+    Push ""
+    Call AgentMatesIsAbsentOrEmptyDirectory
+    Pop $R0
+    ${If} $R0 == "1"
+      Return
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 "20"
+  StrCpy $1 "请选择新的文件夹或可访问的空文件夹，以免卸载时删除原有文件。"
+FunctionEnd
+
 Function AgentMatesRecoverLegacy
   ReadRegStr $4 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
   ReadRegStr $5 HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
@@ -425,9 +447,10 @@ Function AgentMatesRecoverLegacy
     Pop $5
   ${EndIf}
 
-  Push "$INSTDIR"
-  Call AgentMatesFinalInstallDir
-  Pop $9
+  Call AgentMatesCheckInstallTarget
+  ${If} $0 != "0"
+    Return
+  ${EndIf}
 
   ${If} $4 == ""
   ${AndIf} $5 == ""
@@ -504,10 +527,26 @@ FunctionEnd
       ${EndIf}
     !endif
 
+    ; Silent /D skips instFilesPre. Resolve once in the installing process
+    ; and pass $9 to the user-context recovery helper via UAC_SYNCREGISTERS.
+    Push "$INSTDIR"
+    ${IfNot} ${Silent}
+      Call AgentMatesFinalInstallDir
+    ${EndIf}
+    Pop $9
+
     ${If} $agentMatesPerUserInstallLocation == ""
     ${AndIf} $agentMatesPerMachineInstallLocation == ""
     ${AndIf} $agentMatesPerUserUninstallString == ""
     ${AndIf} $agentMatesPerMachineUninstallString == ""
+      StrCpy $4 ""
+      StrCpy $5 ""
+      Call AgentMatesCheckInstallTarget
+      ${If} $0 != "0"
+        MessageBox MB_ICONSTOP|MB_OK "安装已暂停。$1" /SD IDOK
+        SetErrorLevel 20
+        Quit
+      ${EndIf}
       StrCpy $agentMatesRecoveryDone "1"
       DetailPrint "No registered installation needs legacy data recovery"
     ${Else}
@@ -523,6 +562,7 @@ FunctionEnd
       Call AgentMatesCanSkipLegacyRecovery
       Pop $R0
       ${If} $R0 == "1"
+      ${AndIf} $agentMatesPerUserInstallLocation == $9
         StrCpy $agentMatesRecoveryDone "1"
         DetailPrint "No legacy data candidates found for the registered per-user installation"
       ${Else}

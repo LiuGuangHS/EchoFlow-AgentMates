@@ -249,14 +249,10 @@ export function buildTraceViewModel(
     const turn = findTurn(call.startedAt)
     const spanId = `llm:${call.id}`
     const status = getCallStatus(call)
-    const derivedCallTiming = call.durationMs !== undefined
-      ? {
-          ...(call.completedAt ? { completedAt: call.completedAt } : {}),
-          durationMs: call.durationMs,
-        }
-      : spanTimingFromTimestamps(call.startedAt, call.completedAt ?? (status === 'pending' ? nowTimestamp : undefined), {
-          completed: Boolean(call.completedAt),
-        })
+    const derivedCallTiming = status === 'pending'
+      ? spanTimingFromTimestamps(call.startedAt, nowTimestamp)
+      : spanTimingFromTimestamps(call.startedAt, call.completedAt, { completed: true })
+    if (status !== 'pending' && call.durationMs !== undefined) derivedCallTiming.durationMs = call.durationMs
     addSpan(spans, {
       id: spanId,
       parentId: turn.id,
@@ -744,10 +740,12 @@ function summarizeToolInput(input: unknown): string {
   return previewTraceValue(input, 140)
 }
 
-function getCallStatus(call: TraceCallRecord): TraceSpanStatus {
-  if (call.status === 'error' || call.error || (call.response?.status ?? 200) >= 400) return 'error'
-  if (call.status === 'pending' || !call.response) return 'pending'
-  return 'ok'
+export function getCallStatus(call: TraceCallRecord): TraceSpanStatus {
+  if (call.status === 'pending' || call.status === 'ok' || call.status === 'error') return call.status
+  if (call.error || (call.response?.status ?? 200) >= 400) return 'error'
+  if (call.response) return 'ok'
+  const end = typeof call.completedAt === 'string' ? Date.parse(call.completedAt) : NaN
+  return Number.isFinite(end) && end >= Date.parse(call.startedAt) ? 'ok' : 'pending'
 }
 
 function getEventStatus(event: TraceEventRecord): TraceSpanStatus {

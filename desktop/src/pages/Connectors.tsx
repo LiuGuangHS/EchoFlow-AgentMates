@@ -23,6 +23,8 @@ import { useSessionStore } from '@/stores/sessionStore'
 import { useChatStore } from '@/stores/chatStore'
 import { useTabStore } from '@/stores/tabStore'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { connectorSections, isServiceConnector } from '../../../src/shared/connectorCatalog'
 import { hasStoredCredentials, primaryAction, safeConnectorUrl } from '@/components/connectors/model'
 import type { ConnectorAction, ConnectorActionOptions, ConnectorAuthMode, ConnectorDto, ConnectorId } from '@/types/connector'
 
@@ -45,9 +47,27 @@ function sessionOptions(): ConnectorActionOptions {
   return sessionId ? { sessionId } : {}
 }
 
-export function Connectors({ mode = 'plugins', embedded = false, externalQuery, installedFilter = 'all', management = false, focusConnectorId, onFocusHandled }: { mode?: 'plugins' | 'skills', embedded?: boolean, externalQuery?: string, installedFilter?: 'all' | 'installed' | 'installable', management?: boolean, focusConnectorId?: string, onFocusHandled?: () => void } = {}) {
+type ConnectorsProps = {
+  mode?: 'plugins' | 'skills'
+  embedded?: boolean
+  externalQuery?: string
+  installedFilter?: 'all' | 'installed' | 'installable'
+  management?: boolean
+  readOnly?: boolean
+  focusConnectorId?: string
+  onFocusHandled?: () => void
+}
+
+export function Connectors({
+  mode = 'plugins', embedded = false, externalQuery, installedFilter = 'all', management = false,
+  readOnly: catalogOnly = false, focusConnectorId, onFocusHandled,
+}: ConnectorsProps = {}) {
   const t = useTranslation()
+  const workspace = getPhoneWorkspace()
+  const localPhone = !!workspace?.projectRoot
+  const readOnly = catalogOnly || !!workspace
   const { items, loading, error, pending, refresh, act } = useConnectorStore()
+  const [reload, setReload] = useState(0)
   const [query, setQuery] = useState('')
   const [region, setRegion] = useState<'all' | 'china' | 'global'>('all')
   const [filter, setFilter] = useState<'all' | 'added'>('all')
@@ -70,12 +90,13 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
   const [confirmation, setConfirmation] = useState<{ item: ConnectorDto, action: ConnectorAction, options: ConnectorActionOptions } | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
-  const operating = items.some(item => item.operation) || Object.values(pending).some(Boolean)
+  const operating = !readOnly && (items.some(item => item.operation) || Object.values(pending).some(Boolean))
   useEffect(() => {
+    if (localPhone) return
     const controller = new AbortController()
     void refresh(controller.signal)
     return () => controller.abort()
-  }, [refresh])
+  }, [localPhone, refresh, reload])
   useEffect(() => {
     if (!operating) return
     const controller = new AbortController()
@@ -92,6 +113,7 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
     const translated = t(key)
     if (translated !== key) return translated
     if (item.id === 'feishu' || item.id === 'dingtalk' || item.id === 'wecom') return t(`connectors.${item.id}.${field}`)
+    if (readOnly) return field === 'name' ? item.displayName || item.id : item.description || ''
     if (field === 'name') return item.displayName || item.packageName || item.id
     if (field === 'description') return item.description || item.capabilities?.join(' · ') || ''
     if (item.custom?.transport === 'json') {
@@ -101,7 +123,7 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
     return item.requirements || t('connectors.remoteRequirements')
   }
   const name = (item: ConnectorDto) => nativeText(item, 'name')
-  const isTool = (item: ConnectorDto) => item.collection === 'tools' || item.transport === 'skills'
+  const isTool = (item: ConnectorDto) => !isServiceConnector(item)
   const statusLabel = (item: ConnectorDto) => isTool(item) && ['ready', 'configured', 'needs-auth', 'not-installed'].includes(item.status)
     ? t(item.enabled && (item.status === 'ready' || item.status === 'configured') ? 'connectors.skillsLoaded' : 'connectors.skillsPending')
     : item.transport === 'mcp' && item.status === 'needs-auth' ? t('connectors.needsService') : t(`connectors.status.${item.status}`)
@@ -116,7 +138,8 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
     return 'neutral'
   }
   const phaseLabel = (phase: string) => t(PHASE_KEYS[phase] || 'connectors.waiting')
-  const detail = items.find(item => item.id === selected)
+  // Paired lists have only the public summary. Keep them out of the setup and action paths.
+  const detail = readOnly ? undefined : items.find(item => item.id === selected)
   const authChanged = !!authMode && authMode !== detail?.authMode
   const fieldsFor = (item: ConnectorDto): ConnectorDto['setupFields'] => {
     if (!item.custom) return item.setupFields
@@ -134,12 +157,13 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
   // Opened from the composer at one connector: its detail shows as soon as the
   // catalog has it (the modal reads `items`, so an early id simply waits).
   useEffect(() => {
-    if (!focusConnectorId) return
+    if (!focusConnectorId || localPhone) return
+    if (readOnly) setQuery('')
     setAuthMode(undefined)
     setConfiguration({}); setInvalidFields([]); setLocalError(null)
     setSelected(focusConnectorId)
     onFocusHandled?.()
-  }, [focusConnectorId, onFocusHandled])
+  }, [focusConnectorId, onFocusHandled, localPhone, readOnly])
   const requestAction = (item: ConnectorDto, action: ConnectorAction, fromDetail = false) => {
     if (!(management && action === 'remove' && !fromDetail)) showDetail(item)
     const fields = fieldsFor(item) || []
@@ -208,29 +232,57 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
       </>}
     </div>
   }
+  if (localPhone) return null
   const inMode = (item: ConnectorDto) => mode === 'skills' ? isTool(item) && !TOOL_PLUGIN_IDS.has(item.id) : !isTool(item) || TOOL_PLUGIN_IDS.has(item.id)
-  const availableCategories = CATEGORIES.filter(value => items.some(item => inMode(item) && (item.category || 'office') === value))
-  const visible = items.filter(item => {
-    const matchesQuery = `${name(item)} ${nativeText(item, 'description')} ${item.packageName} ${(item.capabilities || []).join(' ')}`.toLowerCase().includes((externalQuery ?? query).toLowerCase())
+  const availableCategories = filtersOpen ? CATEGORIES.filter(value => items.some(item => inMode(item) && (item.category || 'office') === value)) : []
+  const needle = (externalQuery ?? query).toLowerCase()
+  const matches = (item: ConnectorDto) => {
+    const text = `${name(item)} ${nativeText(item, 'description')}`
+    if (readOnly) return `${text} ${item.id}`.toLowerCase().includes(needle.trim())
+    const matchesQuery = `${text} ${item.packageName} ${(item.capabilities || []).join(' ')}`.toLowerCase().includes(needle)
     if (management) return matchesQuery && (item.installed || !!item.operation || !!pending[item.id] || !!item.cleanupPending)
     return matchesQuery && inMode(item)
       && (mode === 'skills' || region === 'all' || !isTool(item) && (item.region || (['feishu', 'dingtalk', 'wecom'].includes(item.id) ? 'china' : 'global')) === region)
       && (filter === 'all' || item.installed)
       && (installedFilter === 'all' || (installedFilter === 'installed' ? item.installed : !item.installed && item.supported))
       && (category === 'all' || (item.category || 'office') === category)
-  })
+  }
+  // Classify before filtering: a search must not promote a fourth suggestion.
+  const sections = readOnly ? connectorSections(error ? [] : items) : null
+  const groups: { label?: TranslationKey, rows: ConnectorDto[] }[] = sections ? [
+    { label: 'chat.capabilities.connectorsConnected', rows: sections.connected },
+    { label: 'chat.capabilities.connectorsNeedsAction', rows: sections.attention },
+    { label: 'chat.capabilities.connectorsSuggested', rows: sections.suggested },
+    { label: 'sidebar.other', rows: sections.rest },
+  ] : [{ rows: items }]
+  const visible = groups.map(group => ({ ...group, rows: group.rows.filter(matches) })).filter(group => group.rows.length)
+  const current = readOnly ? visible.flatMap(group => group.rows).find(item => item.id === selected) : detail
+  const searchLabel = t(readOnly ? 'connectors.search' : mode === 'skills' ? 'extensions.searchSkills' : 'extensions.searchPlugins')
+  const row = (item: ConnectorDto) => (
+    <ConnectorRow
+      key={item.id} id={item.id} name={name(item)} description={nativeText(item, 'description')}
+      kind={isTool(item) && mode !== 'skills' ? t('connectors.toolKind') : undefined}
+      status={!item.supported ? t('connectors.unsupported') : readOnly || item.installed || item.operation || item.status === 'error' ? statusLabel(item) : undefined}
+      statusTone={statusTone(item)} added={item.installed || !!item.operation || management}
+      actionLabel={t('connectors.details')}
+      action={readOnly ? false : management && item.installed && !item.operation
+        ? <Button size="sm" variant="secondary" disabled={pending[item.id]} onClick={() => requestAction(item, 'remove')}>{t('market.uninstall.action')}</Button>
+        : undefined}
+      onDetails={() => showDetail(item)} onAction={() => showDetail(item)}
+    />
+  )
   return <section className={`${embedded ? '' : 'h-full overflow-y-auto'} bg-[var(--color-surface)] text-[var(--color-text-primary)]`}>
     <div className={embedded ? 'py-4' : cx(EXTENSION_PAGE_COLUMN, 'pb-10 pt-5')}>
-      <h1 className="sr-only">{t(mode === 'skills' ? 'extensions.skills' : 'extensions.plugins')}</h1>
+      <h1 className="sr-only">{t(readOnly ? 'chat.capabilities.connectors' : mode === 'skills' ? 'extensions.skills' : 'extensions.plugins')}</h1>
       <header className={embedded ? '' : 'mb-4'}>
-        {embedded && <h2 className="mb-3 text-[13px] font-semibold text-[var(--color-text-secondary)]">{t('extensions.featuredSkills')}</h2>}
+        {embedded && !readOnly && <h2 className="mb-3 text-[13px] font-semibold text-[var(--color-text-secondary)]">{t('extensions.featuredSkills')}</h2>}
         {!embedded && <>
           <div className="flex items-center gap-2">
-            <SearchField size="md" value={query} onChange={setQuery} label={t(mode === 'skills' ? 'extensions.searchSkills' : 'extensions.searchPlugins')} placeholder={t(mode === 'skills' ? 'extensions.searchSkills' : 'extensions.searchPlugins')} clearLabel={t('connectors.clear')} containerClassName="min-w-0 flex-1" />
-            {!management && mode === 'plugins' && (
+            <SearchField size={readOnly ? 'xl' : 'md'} value={query} onChange={setQuery} label={searchLabel} placeholder={searchLabel} clearLabel={t('connectors.clear')} containerClassName="min-w-0 flex-1" />
+            {!readOnly && !management && mode === 'plugins' && (
               <Button size="base" variant="secondary" onClick={() => setCreating(true)}>{t('connectors.custom.add')}</Button>
             )}
-            {!management && <div ref={filterRef} className="relative shrink-0">
+            {!readOnly && !management && <div ref={filterRef} className="relative shrink-0">
               <Button ref={filterButtonRef} size="base" variant="secondary" icon={<SlidersHorizontal aria-hidden="true" size={14} strokeWidth={1.75} />} aria-expanded={filtersOpen} aria-controls={filterPanelId} onClick={() => setFiltersOpen(value => !value)}>
                 {t('extensions.filter')}{activeFilters.length > 0 && <span className="font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{activeFilters.length}</span>}
               </Button>
@@ -242,20 +294,35 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
               </div>}
             </div>}
           </div>
-          {!management && activeFilters.length > 0 && <p className="mt-2 text-xs text-[var(--color-text-tertiary)]">{activeFilters.join(' · ')}</p>}
+          {!readOnly && !management && activeFilters.length > 0 && <p className="mt-2 text-xs text-[var(--color-text-tertiary)]">{activeFilters.join(' · ')}</p>}
         </>}
       </header>
-      {(error || localError) && (!detail || confirmation) && <div id="connector-error" className="mb-4"><ErrorState size="sm" title={t('connectors.loadFailed')} detail={localError || error} onRetry={() => { setLocalError(null); void refresh() }} retryLabel={t('connectors.retry')} /></div>}
+      {(error || localError) && (!detail || confirmation) && <div id="connector-error" className="mb-4">
+        <ErrorState size="sm" title={t('connectors.loadFailed')} detail={readOnly ? undefined : localError || error}
+          onRetry={() => { setLocalError(null); setReload(value => value + 1) }} retryLabel={t('connectors.retry')} />
+      </div>}
       {loading ? <div role="status" aria-label={t('connectors.loading')} className={EXTENSION_CARD_GRID}>{Array.from({ length: 8 }, (_, index) => <div key={index} className="flex min-h-[104px] items-start gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-4"><Skeleton shape="block" width="40px" height="40px" /><div className="flex-1 space-y-2 pt-1"><Skeleton width="40%" /><Skeleton /><Skeleton width="72%" /></div></div>)}</div>
-        : visible.length ? <div className={EXTENSION_CARD_GRID}>{visible.map(item => <ConnectorRow key={item.id} id={item.id} name={name(item)} description={nativeText(item, 'description')} kind={isTool(item) && mode !== 'skills' ? t('connectors.toolKind') : undefined} status={!item.supported ? t('connectors.unsupported') : item.installed || item.operation || item.status === 'error' ? statusLabel(item) : undefined} statusTone={statusTone(item)} added={item.installed || !!item.operation || management} actionLabel={t('connectors.details')} action={management && item.installed && !item.operation ? <Button size="sm" variant="secondary" disabled={pending[item.id]} onClick={() => requestAction(item, 'remove')}>{t('market.uninstall.action')}</Button> : undefined} onDetails={() => showDetail(item)} onAction={() => showDetail(item)} />)}</div>
+        : visible.length ? visible.map(({ label, rows }) => (
+          <div key={label ?? 'catalog'} className={label ? 'mb-5' : undefined}>
+            {label && <h2 className="mb-3 text-[13px] font-semibold text-[var(--color-text-secondary)]">{t(label)}</h2>}
+            <div className={EXTENSION_CARD_GRID}>{rows.map(row)}</div>
+          </div>
+        ))
+          : readOnly ? !error && <EmptyState variant="plain" title={t('connectors.empty')} />
           : <EmptyState variant="plain" size="md" title={t('extensions.empty')} description={t(management ? (externalQuery ?? query).trim() ? 'connectors.emptySearch' : 'connectors.emptyAdded' : filter === 'added' ? 'connectors.emptyAdded' : 'connectors.emptySearch')} action={embedded || management ? undefined : { label: t('connectors.resetFilters'), variant: 'secondary', onClick: () => { setFilter('all'); setCategory('all'); setRegion('all'); setQuery('') } }} />}
     </div>
-    {creating && <CustomConnectorDialog onClose={() => setCreating(false)} onPrepared={id => {
+    {!readOnly && creating && <CustomConnectorDialog onClose={() => setCreating(false)} onPrepared={id => {
       closeDetail()
       setCreating(false)
       setSelected(id)
     }} />}
-    <Modal open={!!detail && !confirmation} onClose={closeDetail} title={detail ? name(detail) : ''} width={600} footer={detail ? actions(detail) : undefined}>
+    <Modal open={!!current && !confirmation} onClose={closeDetail} title={current ? name(current) : ''} width={600} footer={detail ? actions(detail) : undefined}>
+      {readOnly && current && <div className="space-y-3 break-words text-[13px] leading-5">
+        <p className="text-[var(--color-text-secondary)]">{nativeText(current, 'description')}</p>
+        <Badge tone={statusTone(current)}>{statusLabel(current)}</Badge>
+        {current.accountLabel && <p>{t('connectors.account')} · {current.accountLabel}</p>}
+        <p className="font-mono text-xs text-[var(--color-text-tertiary)]">{current.id}</p>
+      </div>}
       {detail && <div className="space-y-4 text-[13px] leading-5">
         <p className="text-[var(--color-text-secondary)]">{nativeText(detail, 'description')}</p>
         <div className="flex items-center gap-2"><Badge tone={statusTone(detail)}>{statusLabel(detail)}</Badge>
@@ -301,6 +368,6 @@ export function Connectors({ mode = 'plugins', embedded = false, externalQuery, 
         {detail.operation && <div role="status" className="space-y-2 border-t border-[var(--color-border)] pt-3"><p>{phaseLabel(detail.operation.phase)}</p>{!isTool(detail) && detail.operation.authUrl && <Button size="sm" variant="secondary" onClick={() => void openUrl(detail.operation!.authUrl!)}>{t('connectors.authorize')}</Button>}</div>}
       </div>}
     </Modal>
-    <ConfirmDialog open={!!confirmation} onClose={() => setConfirmation(null)} title={t('connectors.confirm')} body={confirmation?.action === 'remove' ? t(confirmation && isTool(confirmation.item) ? 'connectors.toolsRemoveInfo' : 'connectors.removeInfo') : t('connectors.shared')} confirmLabel={t('connectors.continue')} cancelLabel={t('common.cancel')} confirmVariant="primary" onConfirm={() => { if (confirmation) void act(confirmation.item.id, confirmation.action, { ...confirmation.options, acknowledgeSharedCredentials: true }); setConfiguration({}); setConfirmation(null) }} />
+    <ConfirmDialog open={!readOnly && !!confirmation} onClose={() => setConfirmation(null)} title={t('connectors.confirm')} body={confirmation?.action === 'remove' ? t(confirmation && isTool(confirmation.item) ? 'connectors.toolsRemoveInfo' : 'connectors.removeInfo') : t('connectors.shared')} confirmLabel={t('connectors.continue')} cancelLabel={t('common.cancel')} confirmVariant="primary" onConfirm={() => { if (confirmation) void act(confirmation.item.id, confirmation.action, { ...confirmation.options, acknowledgeSharedCredentials: true }); setConfiguration({}); setConfirmation(null) }} />
   </section>
 }

@@ -28,7 +28,7 @@ For customer service, template messages, an official SLA, or broadcasting, you w
 The login state is saved locally and the adapter restarts on its own; no separate save is needed. The default directory is:
 
 ```text
-~/.claude/whatsapp-auth/default
+<active data directory>/whatsapp-auth/default
 ```
 
 That directory is equivalent to a credential that can send and receive messages as you. Do not share it and do not commit it.
@@ -82,10 +82,9 @@ bun install
 bun run whatsapp
 ```
 
-Optional overrides:
+The adapter uses the active data directory by default. If you set `WHATSAPP_AUTH_DIR`, point it to the complete account folder inside that directory. The following overrides are optional.
 
 ```bash
-export WHATSAPP_AUTH_DIR="$HOME/.claude/whatsapp-auth/default"
 export WHATSAPP_ACCOUNT_JID="15551234567@s.whatsapp.net"
 export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 ```

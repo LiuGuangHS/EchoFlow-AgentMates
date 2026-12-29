@@ -205,6 +205,8 @@ describe('CurrentTurnChangeCard – disclosure', () => {
     expect(screen.getByText('+10')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'chat.turnChangesLatestUndoAria' })).toBeEnabled()
     const toggle = screen.getByRole('button', { name: /chat.turnChangesExpand/ })
+    expect(toggle.parentElement).toHaveClass('h-10')
+    expect(screen.getByRole('button', { name: 'chat.turnChangesLatestUndoAria' })).not.toHaveClass('min-h-11')
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(toggle)
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
@@ -749,17 +751,60 @@ describe('CurrentTurnChangeCard on a phone', () => {
     vi.restoreAllMocks()
   })
 
-  it('offers the file reader next to the turn diff without listing desktop applications', async () => {
+  it('keeps 44px disclosure and historical undo targets independent on a narrow screen', () => {
+    const onUndo = vi.fn()
+    renderCard(['/w/proj/src/index.ts'], false, true, [], onUndo)
+    const toggle = screen.getByRole('button', { name: 'chat.turnChangesExpand' })
+    const undo = screen.getByRole('button', { name: 'chat.turnChangesHistoricalUndoAria' })
+    expect(toggle).toHaveClass('relative', 'min-h-11', 'min-w-11')
+    expect(toggle.parentElement).toHaveClass('flex-wrap')
+    expect(toggle).toHaveAttribute('data-turn-change-disclosure', 'true')
+    expect(undo).toHaveClass('min-h-11', 'min-w-11')
+    fireEvent.click(undo)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(screen.getByText('chat.turnChangesTitle'))
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(onUndo).toHaveBeenCalledOnce()
+  })
+
+  it('gives the filename and menu separate 44px targets and keeps all files reachable', () => {
+    const directory = 'src/features/very-long-directory/components/nested/'
+    renderExpandedCard(Array.from({ length: 6 }, (_, i) => `/w/proj/${directory}file-${i}.ts`))
+    const file = screen.getByTitle(`${directory}file-0.ts`)
+    expect(file).toHaveClass('h-11', 'min-w-11')
+    expect(screen.getByText('file-0.ts')).toHaveClass('block', 'truncate')
+    expect(screen.getAllByText(directory)[0]).toHaveClass('block', 'truncate')
+    expect(screen.getAllByRole('button', { name: 'openWith.title' })[0]).toHaveClass('h-11', 'w-11')
+    const more = screen.getByRole('button', { name: 'chat.turnChangesShowMore' })
+    expect(more).toHaveAttribute('data-chat-disclosure', 'true')
+    expect(more.closest('[id]')).toHaveClass('[&_button]:min-h-11')
+    fireEvent.click(more)
+    expect(screen.getByText('file-5.ts')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'chat.turnChangesShowLess' }))
+    expect(screen.queryByText('file-5.ts')).not.toBeInTheDocument()
+  })
+
+  it.each(['local', 'paired'])('offers a 44px file reader next to the turn diff on a %s phone', async (host) => {
     vi.stubEnv('MODE', 'phone-workspace')
+    viewport.mobile = host === 'paired'
     const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
     const postMessage = vi.fn()
     const phone = new phoneWorkspace.PhoneWorkspace({ postMessage })
     phone.connected = true
+    if (host === 'local') phone.projectRoot = '/w/proj'
     vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(phone)
     getTargetsForPathMock.mockClear()
     renderExpandedCard(['/w/proj/notes/tasks.md'], true, true, [], vi.fn(), sessionId)
-    fireEvent.click(screen.getByRole('button', { name: 'openWith.title' }))
+    expect(screen.getByRole('button', { name: 'chat.turnChangesCollapse' })).toHaveClass('min-h-11')
+    const undoLabel = host === 'local' ? 'chat.conversationRewindAction' : 'chat.turnChangesLatestUndoAria'
+    const undo = screen.getByRole('button', { name: undoLabel })
+    expect(undo).toHaveClass('min-h-11', 'min-w-11')
+    if (host === 'local') expect(undo).toHaveAttribute('title', 'chat.editResendFilesUntouched')
+    const menu = screen.getByRole('button', { name: 'openWith.title' })
+    expect(menu).toHaveClass('h-11', 'w-11')
+    fireEvent.click(menu)
     fireEvent.click(await screen.findByRole('menuitem', { name: 'openWith.workspacePreview' }))
+    expect(turnDiff.get).not.toHaveBeenCalled()
     expect(getTargetsForPathMock).not.toHaveBeenCalled()
     expect(postMessage).toHaveBeenCalledOnce()
     expect(JSON.parse(postMessage.mock.calls[0]![0])).toEqual({ type: 'file', sessionId, path: 'notes/tasks.md' })

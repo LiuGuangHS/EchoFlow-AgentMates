@@ -85,6 +85,55 @@ describe('wsManager reconnect buffering', () => {
     vi.useRealTimers()
   })
 
+  it('waits for the original socket without sending a first turn or opening a new connection', async () => {
+    const id = 'initial-open'
+    expect(await wsManager.waitForInitialOpen(id)).toBe(false)
+    expect(FakeWebSocket.instances).toHaveLength(0)
+    wsManager.connect(id)
+    const socket = FakeWebSocket.instances[0]!
+    const ready = wsManager.waitForInitialOpen(id)
+    expect(wsManager.isSynchronized(id)).toBe(false)
+    socket.open()
+    expect(await ready).toBe(true)
+    expect(await wsManager.waitForInitialOpen(id)).toBe(true)
+    expect(socket.sent).toEqual([])
+  })
+
+  it('retires a failed first handshake and requires a valid state snapshot for manual retry', async () => {
+    const id = 'failed-handshake'
+    wsManager.connect(id)
+    const ready = wsManager.waitForInitialOpen(id)
+    FakeWebSocket.instances[0]!.fail()
+    expect(await ready).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    replacement.open()
+    replacement.receive({ type: 'session_state' })
+    expect(wsManager.isSynchronized(id)).toBe(false)
+    replacement.receive({ type: 'session_state', turnState: 'idle' })
+    expect(wsManager.isSynchronized(id)).toBe(true)
+    expect(replacement.sent.map(data => JSON.parse(data))).toEqual([{ type: 'sync_state' }])
+  })
+
+  it.each(['abort', 'timeout', 'replace'] as const)('rejects a late first open after %s', async reason => {
+    const id = 'cancel-open'
+    wsManager.connect(id)
+    const controller = new AbortController()
+    const ready = wsManager.waitForInitialOpen(id, controller.signal)
+    if (reason === 'abort') controller.abort()
+    if (reason === 'timeout') vi.advanceTimersByTime(12_000)
+    if (reason === 'replace') {
+      wsManager.disconnect(id)
+      wsManager.connect(id)
+    }
+    expect(vi.getTimerCount()).toBe(0)
+    FakeWebSocket.instances.at(-1)!.open()
+    expect(await ready).toBe(false)
+    expect(wsManager.isSynchronized(id)).toBe(true)
+    controller.abort()
+    expect(await wsManager.waitForInitialOpen(id, controller.signal)).toBe(false)
+  })
+
   it('waits only for the requested intentional close and shares its confirmation', async () => {
     const id = 'delayed-close'
     wsManager.connect(id)
@@ -256,6 +305,37 @@ describe('wsManager reconnect buffering', () => {
     expect(second.sent.filter(frame => JSON.parse(frame).type === 'stop_generation')).toHaveLength(2)
   })
 
+  it('correlates CLI refusals before the handshake and keeps approval errors separate', () => {
+    wsManager.connect('cli')
+    const socket = FakeWebSocket.instances[0]!
+    const receive = vi.fn()
+    expect(wsManager.createClientMessageId('cli')).toBeUndefined()
+    wsManager.onMessage('cli', receive)
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
+    let clientMessageId: string | undefined
+    try {
+      clientMessageId = wsManager.createClientMessageId('cli')
+      expect(clientMessageId).toBeTruthy()
+      expect(wsManager.createClientMessageId('cli')).not.toBe(clientMessageId)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    wsManager.send('cli', { type: 'user_message', content: 'first', clientMessageId })
+    socket.open()
+    expect(socket.sent.map(raw => JSON.parse(raw))).toEqual([{ type: 'user_message', content: 'first', clientMessageId }])
+    socket.receive({ type: 'connected', sessionId: 'cli' })
+    const busy = { type: 'error', message: 'Busy', code: 'RUNTIME_BUSY', clientMessageId }
+    socket.receive({ ...busy, requestId: 'approval', permissionType: 'tool' })
+    socket.receive({ ...busy, attachmentAttemptId: 'approval-upload' })
+    socket.receive({ ...busy, guideId: 'runtime-guide' })
+    socket.receive({ ...busy, clientMessageId: '' })
+    socket.receive({ type: 'input_turn_start', messageUuids: 'one' })
+    socket.receive({ type: 'input_turn_snapshot', messageUuids: ['one', null] })
+    socket.receive({ type: 'status', state: 'thinking', clientMessageId, stopTurnId: 42 })
+    socket.receive(busy)
+    expect(receive.mock.calls.map(([msg]) => msg)).toEqual([{ type: 'connected', sessionId: 'cli' }, busy])
+  })
+
   it('replays queued messages after an unexpected reconnect', async () => {
     wsManager.connect('session-reconnect')
     const states: string[] = []
@@ -337,6 +417,30 @@ describe('wsManager reconnect buffering', () => {
     replacement.receive({ type: 'session_state', turnState: 'running' })
     stop()
     expect(replacement.sent.map(data => JSON.parse(data))).toEqual([{ type: 'sync_state' }, message])
+  })
+
+  it('sends the approval image with its attempt id once, without replay on reconnect', async () => {
+    const id = 'image-approval'
+    wsManager.connect(id)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    const attachments = [{ type: 'image' as const, name: 'reply.png', data: 'data:image/png;base64,YQ==' }]
+    wsManager.send(id, {
+      type: 'permission_response',
+      requestId: 'question',
+      allowed: true,
+      attachments,
+      attachmentAttemptId: 'attempt-1',
+    })
+    expect(first.sent.map(payload => JSON.parse(payload))).toEqual([{
+      type: 'permission_response', requestId: 'question', allowed: true, attachments, attachmentAttemptId: 'attempt-1',
+    }])
+    first.fail()
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    replacement.open()
+    replacement.receive({ type: 'session_state', turnState: 'running' })
+    expect(replacement.sent.map(payload => JSON.parse(payload))).toEqual([{ type: 'sync_state' }])
   })
 
   it('never queues offline approvals ahead of owner reconciliation', async () => {

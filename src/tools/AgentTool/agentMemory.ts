@@ -1,14 +1,20 @@
-import { join, normalize, sep } from 'path'
-import { getProjectRoot } from '../../bootstrap/state.js'
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'path'
 import {
   buildMemoryPrompt,
+  ENTRYPOINT_NAME,
   ensureMemoryDirExists,
 } from '../../memdir/memdir.js'
-import { getMemoryBaseDir } from '../../memdir/paths.js'
+import { getAutoMemPath, getMemoryBaseDir, getMemoryLaunchOptions } from '../../memdir/paths.js'
+import {
+  checkMemoryLink,
+  checkProjectMemoryDirectory,
+  memoryProjectLabel,
+  projectMemoryIdentity,
+} from '../../memdir/projectMemory.js'
 import { getCwd } from '../../utils/cwd.js'
-import { findCanonicalGitRoot } from '../../utils/git.js'
-import { sanitizePath } from '../../utils/path.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
+import { sanitizePath } from '../../utils/path.js'
+import { getSettingsForSource } from '../../utils/settings/settings.js'
 
 // Persistent agent memory scope: 'user' (~/.claude/agent-memory/), 'project' (.claude/agent-memory/), or 'local' (.claude/agent-memory-local/)
 export type AgentMemoryScope = 'user' | 'project' | 'local'
@@ -22,6 +28,43 @@ function sanitizeAgentTypeForPath(agentType: string): string {
   return agentType.replace(/:/g, '-')
 }
 
+function remoteAgentProject(base: string): string {
+  const projects = join(base, 'projects')
+  const active = getAutoMemPath()
+  const { cwd } = getMemoryLaunchOptions()
+  const { id, root, legacyId, prefix } = projectMemoryIdentity(cwd)
+  const current = join(projects, id)
+  if (active === join(current, 'memory') + sep) return current
+
+  // /memory recover records an absolute choice for this launch directory.
+  // A shared or SDK auto-memory override cannot select a sibling agent tree.
+  const selected = dirname(active)
+  const selectedId = basename(selected)
+  const matchesProject = selectedId === legacyId || selectedId === sanitizePath(root) ||
+    ((selectedId === prefix || selectedId.startsWith(prefix + '~')) && !!memoryProjectLabel(selectedId))
+  if (matchesProject && dirname(selected) === projects && active === join(selected, 'memory') + sep) {
+    const local = getSettingsForSource('localSettings', cwd)?.autoMemoryDirectory
+    if (local && isAbsolute(local) && resolveManagedStoragePath(local, 'local memory directory') + sep === active) {
+      return selected
+    }
+  }
+
+  checkProjectMemoryDirectory(current)
+  return current
+}
+
+function checkRemoteAgentPath(project: string, file: string): void {
+  const root = join(project, 'agent-memory-local')
+  if (!file.startsWith(root + sep)) throw new Error('Path outside local agent memory')
+  resolveManagedStoragePath(file, 'local agent memory path')
+  checkMemoryLink(project, root)
+  let child = root
+  for (const part of file.slice(root.length + 1).split(sep)) {
+    child = join(child, part)
+    checkMemoryLink(root, child)
+  }
+}
+
 /**
  * Returns the local agent memory directory, which is project-specific and not checked into VCS.
  * When CLAUDE_CODE_REMOTE_MEMORY_DIR is set, persists to the mount with project namespacing.
@@ -29,17 +72,11 @@ function sanitizeAgentTypeForPath(agentType: string): string {
  */
 function getLocalAgentMemoryDir(dirName: string): string {
   if (process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR) {
-    return (
-      resolveManagedStoragePath(join(
-        getMemoryBaseDir(),
-        'projects',
-        sanitizePath(
-          findCanonicalGitRoot(getProjectRoot()) ?? getProjectRoot(),
-        ),
-        'agent-memory-local',
-        dirName,
-      ), 'local agent memory directory') + sep
-    )
+    const project = remoteAgentProject(getMemoryBaseDir())
+    const directory = join(project, 'agent-memory-local', dirName)
+    // buildMemoryPrompt reads the index directly, before any tool permission checks.
+    checkRemoteAgentPath(project, join(directory, ENTRYPOINT_NAME))
+    return directory + sep
   }
   return join(getCwd(), '.claude', 'agent-memory-local', dirName) + sep
 }
@@ -72,18 +109,21 @@ export function isAgentMemoryPath(absolutePath: string): boolean {
   const memoryBase = getMemoryBaseDir()
 
   // Product memory needs physical containment, including appended descendants.
-  if (
-    normalizedPath.startsWith(join(memoryBase, 'agent-memory') + sep) ||
-    (process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR &&
-      normalizedPath.includes(sep + 'agent-memory-local' + sep) &&
-      normalizedPath.startsWith(join(memoryBase, 'projects') + sep))
-  ) {
-    try {
+  try {
+    if (normalizedPath.startsWith(join(memoryBase, 'agent-memory') + sep)) {
       resolveManagedStoragePath(normalizedPath, 'agent memory path')
       return true
-    } catch {
-      return false
     }
+    if (
+      process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR &&
+      normalizedPath.includes(sep + 'agent-memory-local' + sep) &&
+      normalizedPath.startsWith(join(memoryBase, 'projects') + sep)
+    ) {
+      checkRemoteAgentPath(remoteAgentProject(memoryBase), normalizedPath)
+      return true
+    }
+  } catch {
+    return false
   }
 
   // Project scope: always cwd-based (not redirected)
@@ -113,7 +153,7 @@ export function getAgentMemoryEntrypoint(
   agentType: string,
   scope: AgentMemoryScope,
 ): string {
-  return join(getAgentMemoryDir(agentType, scope), 'MEMORY.md')
+  return join(getAgentMemoryDir(agentType, scope), ENTRYPOINT_NAME)
 }
 
 export function getMemoryScopeDisplay(

@@ -12,10 +12,12 @@ import {
 } from '../../constants/oauth.js'
 import {
   checkAndRefreshOAuthTokenIfNeeded,
+  clearOAuthTokenCache,
   getClaudeAIOAuthTokens,
   hasProfileScope,
   isClaudeAISubscriber,
-  saveApiKey,
+  type LoginConfig,
+  sameConfiguredLogin,
 } from '../../utils/auth.js'
 import type { AccountInfo } from '../../utils/config.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
@@ -23,8 +25,10 @@ import { logForDebugging } from '../../utils/debug.js'
 import { getAxiosProxyOptions } from '../../utils/proxy.js'
 import { getClaudeCodeUserAgent } from '../../utils/userAgent.js'
 import { getOauthProfileFromOauthToken } from './getOauthProfile.js'
+import { parseOAuthTokenResponse, sameOAuthGrant } from './types.js'
 import type {
   BillingType,
+  OAuthLoginProfile,
   OAuthProfileResponse,
   OAuthTokenExchangeResponse,
   OAuthTokens,
@@ -43,6 +47,14 @@ export function shouldUseClaudeAIAuth(scopes: string[] | undefined): boolean {
 
 export function parseScopes(scopeString?: string): string[] {
   return scopeString?.split(' ').filter(Boolean) ?? []
+}
+
+export function sameOAuthAccount(
+  current: AccountInfo | undefined,
+  expected: AccountInfo | undefined,
+): boolean {
+  return current?.accountUuid === expected?.accountUuid &&
+    current?.organizationUuid === expected?.organizationUuid
 }
 
 export function buildAuthUrl({
@@ -130,7 +142,7 @@ export async function exchangeCodeForTokens(
     requestBody.expires_in = expiresIn
   }
 
-  const response = await axios.post(getOauthConfig().TOKEN_URL, requestBody, {
+  const response = await axios.post<unknown>(getOauthConfig().TOKEN_URL, requestBody, {
     headers: { 'Content-Type': 'application/json' },
     timeout: 15000,
     ...getAxiosProxyOptions(proxyUrl),
@@ -143,8 +155,45 @@ export async function exchangeCodeForTokens(
         : `Token exchange failed (${response.status}): ${response.statusText}`,
     )
   }
+  const tokens = parseOAuthTokenResponse(response.data)
   logEvent('tengu_oauth_token_exchange_success', {})
-  return response.data
+  return tokens
+}
+
+export function formatOAuthTokens(
+  response: OAuthTokenExchangeResponse,
+  profileInfo: OAuthLoginProfile,
+  expectedAccount?: AccountInfo,
+): OAuthTokens {
+  const accounts = new Set([
+    expectedAccount?.accountUuid,
+    response.account?.uuid,
+    profileInfo.rawProfile?.account.uuid,
+  ].filter(Boolean))
+  const organizations = new Set([
+    expectedAccount?.organizationUuid,
+    response.organization?.uuid,
+    profileInfo.rawProfile?.organization.uuid,
+  ].filter(Boolean))
+  if (accounts.size > 1 || organizations.size > 1) {
+    throw new Error('OAuth token and profile identify different accounts or organizations')
+  }
+  return {
+    accessToken: response.access_token,
+    refreshToken: response.refresh_token ?? null,
+    expiresAt: Date.now() + response.expires_in * 1000,
+    scopes: parseScopes(response.scope),
+    subscriptionType: profileInfo.subscriptionType,
+    rateLimitTier: profileInfo.rateLimitTier ?? null,
+    profile: profileInfo.rawProfile,
+    tokenAccount: response.account
+      ? {
+          uuid: response.account.uuid,
+          emailAddress: response.account.email_address,
+          organizationUuid: response.organization?.uuid,
+        }
+      : undefined,
+  }
 }
 
 export async function refreshOAuthToken(
@@ -152,8 +201,18 @@ export async function refreshOAuthToken(
   {
     scopes: requestedScopes,
     proxyUrl,
-  }: { scopes?: string[]; proxyUrl?: string | null } = {},
+    existingTokens = getClaudeAIOAuthTokens(),
+  }: {
+    scopes?: string[]
+    proxyUrl?: string | null
+    // Desktop owns a separate grant and explicitly opts out of CLI storage.
+    existingTokens?: OAuthTokens | null
+  } = {},
 ): Promise<OAuthTokens> {
+  // An env-token login exchanges credentials before logging out the previous
+  // account. Only the same grant may reuse the cached CLI profile.
+  const existing = existingTokens?.refreshToken === refreshToken ? existingTokens : null
+  const account = existing ? getGlobalConfig().oauthAccount : undefined
   const requestBody = {
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
@@ -170,7 +229,7 @@ export async function refreshOAuthToken(
   }
 
   try {
-    const response = await axios.post(getOauthConfig().TOKEN_URL, requestBody, {
+    const response = await axios.post<unknown>(getOauthConfig().TOKEN_URL, requestBody, {
       headers: { 'Content-Type': 'application/json' },
       timeout: 15000,
       ...getAxiosProxyOptions(proxyUrl),
@@ -180,90 +239,31 @@ export async function refreshOAuthToken(
       throw new Error(`Token refresh failed: ${response.statusText}`)
     }
 
-    const data = response.data as OAuthTokenExchangeResponse
-    const {
-      access_token: accessToken,
-      refresh_token: newRefreshToken = refreshToken,
-      expires_in: expiresIn,
-    } = data
-
-    const expiresAt = Date.now() + expiresIn * 1000
-    const scopes = parseScopes(data.scope)
-
+    const data = parseOAuthTokenResponse(response.data, existing?.scopes ?? requestedScopes)
     logEvent('tengu_oauth_token_refresh_success', {})
 
-    // Skip the extra /api/oauth/profile round-trip when we already have both
-    // the global-config profile fields AND the secure-storage subscription data.
-    // Routine refreshes satisfy both, so we cut ~7M req/day fleet-wide.
-    //
-    // Checking secure storage (not just config) matters for the
-    // CLAUDE_CODE_OAUTH_REFRESH_TOKEN re-login path: installOAuthTokens runs
-    // performLogout() AFTER we return, wiping secure storage. If we returned
-    // null for subscriptionType here, saveOAuthTokensIfNeeded would persist
-    // null ?? (wiped) ?? null = null, and every future refresh would see the
-    // config guard fields satisfied and skip again, permanently losing the
-    // subscription type for paying users. By passing through existing values,
-    // the re-login path writes cached ?? wiped ?? null = cached; and if secure
-    // storage was already empty we fall through to the fetch.
-    const config = getGlobalConfig()
-    const existing = getClaudeAIOAuthTokens()
     const haveProfileAlready =
-      config.oauthAccount?.billingType !== undefined &&
-      config.oauthAccount?.accountCreatedAt !== undefined &&
-      config.oauthAccount?.subscriptionCreatedAt !== undefined &&
+      account?.billingType !== undefined &&
+      account.accountCreatedAt !== undefined &&
+      account.subscriptionCreatedAt !== undefined &&
       existing?.subscriptionType != null &&
-      existing?.rateLimitTier != null
+      existing.rateLimitTier != null
 
-    const profileInfo = haveProfileAlready
-      ? null
-      : await fetchProfileInfo(accessToken, { proxyUrl })
+    const profile = haveProfileAlready
+      ? undefined
+      : await fetchProfileInfo(data.access_token, { proxyUrl })
 
-    // Update the stored properties if they have changed
-    if (profileInfo && config.oauthAccount) {
-      const updates: Partial<AccountInfo> = {}
-      if (profileInfo.displayName !== undefined) {
-        updates.displayName = profileInfo.displayName
-      }
-      if (typeof profileInfo.hasExtraUsageEnabled === 'boolean') {
-        updates.hasExtraUsageEnabled = profileInfo.hasExtraUsageEnabled
-      }
-      if (profileInfo.billingType !== null) {
-        updates.billingType = profileInfo.billingType
-      }
-      if (profileInfo.accountCreatedAt !== undefined) {
-        updates.accountCreatedAt = profileInfo.accountCreatedAt
-      }
-      if (profileInfo.subscriptionCreatedAt !== undefined) {
-        updates.subscriptionCreatedAt = profileInfo.subscriptionCreatedAt
-      }
-      if (Object.keys(updates).length > 0) {
-        saveGlobalConfig(current => ({
-          ...current,
-          oauthAccount: current.oauthAccount
-            ? { ...current.oauthAccount, ...updates }
-            : current.oauthAccount,
-        }))
-      }
-    }
-
-    return {
-      accessToken,
-      refreshToken: newRefreshToken,
-      expiresAt,
-      scopes,
-      subscriptionType:
-        profileInfo?.subscriptionType ?? existing?.subscriptionType ?? null,
-      rateLimitTier:
-        profileInfo?.rateLimitTier ?? existing?.rateLimitTier ?? null,
-      profile: profileInfo?.rawProfile,
-      tokenAccount: data.account
-        ? {
-            uuid: data.account.uuid,
-            emailAddress: data.account.email_address,
-            organizationUuid: data.organization?.uuid,
-          }
-        : undefined,
-    }
+    // The caller owns persistence. An in-flight exchange can outlive a login,
+    // logout or competing refresh and must not publish profile changes here.
+    return formatOAuthTokens(
+      { ...data, refresh_token: data.refresh_token ?? refreshToken },
+      {
+        subscriptionType: profile?.subscriptionType ?? existing?.subscriptionType ?? null,
+        rateLimitTier: profile?.rateLimitTier ?? existing?.rateLimitTier ?? null,
+        rawProfile: profile?.rawProfile,
+      },
+      account,
+    )
   } catch (error) {
     const responseBody =
       axios.isAxiosError(error) && error.response?.data
@@ -284,7 +284,9 @@ export async function refreshOAuthToken(
 export async function fetchAndStoreUserRoles(
   accessToken: string,
 ): Promise<void> {
-  const response = await axios.get(getOauthConfig().ROLES_URL, {
+  const account = getGlobalConfig().oauthAccount
+  if (!account) throw new Error('OAuth account information not found in config')
+  const response = await axios.get<UserRolesResponse>(getOauthConfig().ROLES_URL, {
     headers: {
       'User-Agent': getClaudeCodeUserAgent(),
       Authorization: `Bearer ${accessToken}`,
@@ -294,24 +296,19 @@ export async function fetchAndStoreUserRoles(
   if (response.status !== 200) {
     throw new Error(`Failed to fetch user roles: ${response.statusText}`)
   }
-  const data = response.data as UserRolesResponse
-  const config = getGlobalConfig()
-
-  if (!config.oauthAccount) {
-    throw new Error('OAuth account information not found in config')
-  }
-
-  saveGlobalConfig(current => ({
-    ...current,
-    oauthAccount: current.oauthAccount
-      ? {
-          ...current.oauthAccount,
-          organizationRole: data.organization_role,
-          workspaceRole: data.workspace_role,
-          organizationName: data.organization_name,
-        }
-      : current.oauthAccount,
-  }))
+  const data = response.data
+  saveGlobalConfig(current => {
+    if (!current.oauthAccount || !sameOAuthAccount(current.oauthAccount, account)) return current
+    return {
+      ...current,
+      oauthAccount: {
+        ...current.oauthAccount,
+        organizationRole: data.organization_role,
+        workspaceRole: data.workspace_role,
+        organizationName: data.organization_name,
+      },
+    }
+  })
 
   logEvent('tengu_oauth_roles_stored', {
     org_role:
@@ -319,7 +316,7 @@ export async function fetchAndStoreUserRoles(
   })
 }
 
-export async function createAndStoreApiKey(
+export async function requestConsoleApiKey(
   accessToken: string,
 ): Promise<string | null> {
   try {
@@ -330,9 +327,8 @@ export async function createAndStoreApiKey(
       },
     })
 
-    const apiKey = response.data?.raw_key
-    if (apiKey) {
-      await saveApiKey(apiKey)
+    const apiKey: unknown = response.data?.raw_key
+    if (typeof apiKey === 'string' && apiKey.trim()) {
       logEvent('tengu_oauth_api_key', {
         status:
           'success' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -487,8 +483,7 @@ export async function populateOAuthAccountInfoIfNeeded(): Promise<boolean> {
     }
   }
 
-  // Wait for any in-flight token refresh to complete first, since
-  // refreshOAuthToken already fetches and stores profile info
+  // A successful CLI refresh may have already populated the profile.
   await checkAndRefreshOAuthTokenIfNeeded()
 
   const config = getGlobalConfig()
@@ -504,65 +499,52 @@ export async function populateOAuthAccountInfoIfNeeded(): Promise<boolean> {
   }
 
   const tokens = getClaudeAIOAuthTokens()
-  if (tokens?.accessToken) {
-    const profile = await getOauthProfileFromOauthToken(tokens.accessToken)
-    if (profile) {
-      if (hasEnvVars) {
-        logForDebugging(
-          'OAuth profile fetch succeeded, overriding env var account info',
-          { level: 'info' },
-        )
-      }
-      storeOAuthAccountInfo({
-        accountUuid: profile.account.uuid,
-        emailAddress: profile.account.email,
-        organizationUuid: profile.organization.uuid,
-        displayName: profile.account.display_name || undefined,
-        hasExtraUsageEnabled:
-          profile.organization.has_extra_usage_enabled ?? false,
-        billingType: profile.organization.billing_type ?? undefined,
-        accountCreatedAt: profile.account.created_at,
-        subscriptionCreatedAt:
-          profile.organization.subscription_created_at ?? undefined,
-      })
-      return true
-    }
+  if (!tokens?.accessToken) return false
+  const login = {
+    oauthAccount: config.oauthAccount && { ...config.oauthAccount },
+    primaryApiKey: config.primaryApiKey,
+    tokens,
   }
-  return false
+  const profile = await getOauthProfileFromOauthToken(tokens.accessToken)
+  if (
+    !profile ||
+    !sameOAuthGrant(getClaudeAIOAuthTokens(), tokens) ||
+    !sameConfiguredLogin(getGlobalConfig(), login)
+  ) return false
+  if (hasEnvVars) {
+    logForDebugging(
+      'OAuth profile fetch succeeded, overriding env var account info',
+      { level: 'info' },
+    )
+  }
+  return storeOAuthAccountInfo({
+    accountUuid: profile.account.uuid,
+    emailAddress: profile.account.email,
+    organizationUuid: profile.organization.uuid,
+    displayName: profile.account.display_name || undefined,
+    hasExtraUsageEnabled: profile.organization.has_extra_usage_enabled ?? false,
+    billingType: profile.organization.billing_type ?? undefined,
+    accountCreatedAt: profile.account.created_at,
+    subscriptionCreatedAt: profile.organization.subscription_created_at ?? undefined,
+  }, login)
 }
 
-export function storeOAuthAccountInfo({
-  accountUuid,
-  emailAddress,
-  organizationUuid,
-  displayName,
-  hasExtraUsageEnabled,
-  billingType,
-  accountCreatedAt,
-  subscriptionCreatedAt,
-}: {
-  accountUuid: string
-  emailAddress: string
-  organizationUuid: string | undefined
-  displayName?: string
-  hasExtraUsageEnabled?: boolean
-  billingType?: BillingType
-  accountCreatedAt?: string
-  subscriptionCreatedAt?: string
-}): void {
-  const accountInfo: AccountInfo = {
-    accountUuid,
-    emailAddress,
-    organizationUuid,
-    hasExtraUsageEnabled,
-    billingType,
-    accountCreatedAt,
-    subscriptionCreatedAt,
+export function storeOAuthAccountInfo(
+  accountInfo: AccountInfo,
+  expected?: LoginConfig & { tokens: OAuthTokens },
+): boolean {
+  function ownsLogin(current: LoginConfig) {
+    if (!expected) return true
+    if (!sameConfiguredLogin(current, expected)) return false
+    // Two profile-less logins look identical in config. Re-read the grant
+    // inside the updater, including when saveGlobalConfig retries a write.
+    clearOAuthTokenCache()
+    return sameOAuthGrant(getClaudeAIOAuthTokens(), expected.tokens)
   }
-  if (displayName) {
-    accountInfo.displayName = displayName
-  }
+  let accepted = false
   saveGlobalConfig(current => {
+    accepted = ownsLogin(current)
+    if (!accepted) return current
     // For oauthAccount we need to compare content since it's an object
     if (
       current.oauthAccount?.accountUuid === accountInfo.accountUuid &&
@@ -580,4 +562,5 @@ export function storeOAuthAccountInfo({
     }
     return { ...current, oauthAccount: accountInfo }
   })
+  return accepted
 }

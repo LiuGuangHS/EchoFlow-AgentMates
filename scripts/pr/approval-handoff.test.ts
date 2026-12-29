@@ -1,20 +1,24 @@
 import { expect, spyOn, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { useChatStore } from '../../desktop/src/stores/chatStore'
 import { useSessionCliRuntimeStore } from '../../desktop/src/stores/sessionCliRuntimeStore'
 import { useTeamPlanStore } from '../../desktop/src/stores/teamPlanStore'
 import { useTeamStore } from '../../desktop/src/stores/teamStore'
 import { notificationPermissionResponse } from '../../mobile/src/core/chatActions'
 import { SessionTransport, type SocketLike } from '../../mobile/src/core/sessionTransport'
-import { decisionResponse } from '../../mobile/src/ui/approvalData'
+import type { PermissionRequest } from '../../mobile/src/core/types'
+import { decisionResponse, type DecisionResponse } from '../../mobile/src/ui/approvalData'
+import { PLAN_REJECTION_MESSAGE } from '../../src/constants/messages'
 import { conversationService } from '../../src/server/services/conversationService'
 import { sessionService } from '../../src/server/services/sessionService'
 import { __resetWebSocketHandlerStateForTests, handleWebSocket, type SessionConnection } from '../../src/server/ws/handler'
 import { createResumableSocketHandler, parseResumeRequest } from '../../src/server/ws/resumableStreams'
 
-// Queue owner frames until the submitting client has recorded its local send.
 function loopback(decisions: string[]) {
   const server = createResumableSocketHandler(handleWebSocket)
+  const frames: Array<() => void> = []
   return class Socket implements SocketLike {
+    static desktop: Socket
     static readonly CONNECTING = 0
     static readonly OPEN = 1
     static readonly CLOSING = 2
@@ -26,6 +30,16 @@ function loopback(decisions: string[]) {
     onerror: SocketLike['onerror'] = null
     readonly peer: SessionConnection
 
+    // A desktop sync triggered by a receipt is a later socket event. It cannot
+    // re-enter the server between a plan transition and its promise cleanup.
+    static async flush() {
+      for (;;) {
+        await new Promise<void>(resolve => setImmediate(resolve))
+        if (!frames.length) return
+        for (const deliver of frames.splice(0)) deliver()
+      }
+    }
+
     constructor(address: string) {
       const url = new URL(address)
       this.peer = {
@@ -35,13 +49,14 @@ function loopback(decisions: string[]) {
           serverPort: 0, serverHost: '127.0.0.1', resume: parseResumeRequest(url.searchParams),
         },
         send: data => {
-          queueMicrotask(() => {
+          frames.push(() => {
             if (this.readyState === Socket.OPEN) this.onmessage?.({ data })
           })
           return 1
         },
         close: () => this.close(),
       }
+      if (!this.peer.data.resume) Socket.desktop = this
       queueMicrotask(() => {
         if (this.readyState !== Socket.CONNECTING) return
         this.readyState = Socket.OPEN
@@ -65,31 +80,128 @@ function loopback(decisions: string[]) {
   }
 }
 
-const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+const modeUpdate = { type: 'setMode', mode: 'default', destination: 'session' }
+const approvals = [
+  { toolName: 'Read', input: { file_path: 'fixture.txt' } },
+  {
+    toolName: 'AskUserQuestion',
+    input: { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] },
+  },
+  {
+    toolName: 'ExitPlanMode',
+    input: { plan: 'Summarize the fixture.' },
+    planUpdates: [modeUpdate],
+  },
+  {
+    toolName: 'ExitPlanMode',
+    input: {
+      plan: '# Update the report\n1. Edit the fixture.\n2. Run the fixture tests.',
+      planFilePath: '/fixture/report-plan.md',
+      allowedPrompts: [{ tool: 'Bash', prompt: 'run the fixture tests' }],
+    },
+    execution: { providerId: null, modelId: 'claude-sonnet-5', effortLevel: 'high' },
+    planUpdates: [
+      modeUpdate,
+      {
+        type: 'addRules', destination: 'session', behavior: 'allow',
+        rules: [{ toolName: 'Bash', ruleContent: 'prompt: run the fixture tests' }],
+      },
+    ],
+  },
+]
 
-const approvalInputs = {
-  Read: { file_path: 'fixture.txt' },
-  AskUserQuestion: { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] },
-  ExitPlanMode: { plan: 'Summarize the fixture.' },
+// Keep React and native view doubles out of the desktop store's process.
+// Use the actual phone controls and Approval's send callback to build the frame.
+function approvePlan(request: PermissionRequest, execution: (typeof approvals)[number]['execution']): DecisionResponse {
+  const script = `
+    import assert from 'node:assert/strict'
+    import { resolve } from 'node:path'
+    import { mock } from 'bun:test'
+    const ui = resolve('../../mobile/src/ui')
+    const states = []
+    let cursor = 0
+    mock.module(Bun.resolveSync('react', ui), () => ({
+      useState(initial) {
+        const index = cursor++
+        if (!(index in states)) states[index] = initial
+        return [states[index], value => { states[index] = value }]
+      },
+    }))
+    const controls = new Map()
+    const jsx = (type, props) => {
+      controls.set(type === 'Button' ? props.title : type, props)
+      return { type, props }
+    }
+    mock.module(Bun.resolveSync('react/jsx-runtime', ui), () => ({ jsx, jsxs: jsx }))
+    mock.module(Bun.resolveSync('react/jsx-dev-runtime', ui), () => ({ jsxDEV: jsx }))
+    const views = (...names) => Object.fromEntries(names.map(name => [name, name]))
+    mock.module('react-native', () => views('Pressable', 'ScrollView', 'View'))
+    mock.module(Bun.resolveSync('./kit', ui), () => ({
+      ...views('Button', 'Callout', 'Card', 'Icon', 'InlineError', 'Mono', 'PageSheet', 'Segmented', 'TextButton'),
+      useColors: () => ({}),
+    }))
+    mock.module(Bun.resolveSync('./decision/parts', ui), () => ({
+      ...views('DecisionHeader', 'DecisionSurface', 'NoteInput', 'SubmittedRow'), useBottomInset: () => 0,
+    }))
+    for (const name of ['Text', 'KeyboardViewport', 'EffortControl', 'decision/QuestionDecision', 'decision/ToolDecision', 'decision/PlanDocument']) {
+      mock.module(Bun.resolveSync('./' + name, ui), () => views(name.split('/').at(-1)))
+    }
+    mock.module(Bun.resolveSync('./RuntimePicker', ui), () => views('RuntimeSheet'))
+    const { Approval } = require('../../mobile/src/ui/Approval')
+    const sent = []
+    function render() {
+      cursor = 0
+      controls.clear()
+      const page = Approval({
+        request: ${JSON.stringify(request)}, ready: true, client: {},
+        send: frame => { sent.push(frame); return true },
+      })
+      page.type(page.props)
+    }
+    render()
+    const mode = controls.get('Segmented')
+    assert.equal(mode.value, 'acceptEdits')
+    mode.onChange(mode.options.find(option => option.value === 'default').value)
+    const execution = ${JSON.stringify(execution)}
+    if (execution) {
+      controls.get('Pressable').onPress()
+      render()
+      assert.equal(controls.get('RuntimeSheet').visible, true)
+      controls.get('RuntimeSheet').onApply(execution)
+    }
+    render()
+    const approve = controls.get('批准并执行')
+    assert.equal(approve.disabled, false)
+    approve.onPress()
+    assert.equal(sent.length, 1)
+    console.log(JSON.stringify(sent[0]))
+  `
+  return JSON.parse(execFileSync(process.execPath, ['--no-env-file', '--no-install', '-e', script], {
+    cwd: import.meta.dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
+  }))
 }
 
-for (const [toolName, input] of Object.entries(approvalInputs)) {
-  const planApproval = toolName === 'ExitPlanMode'
-  const outcomes = planApproval ? ['after receipt'] : ['dropped', 'before receipt', 'after receipt']
+for (const { toolName, input, execution, planUpdates } of approvals) {
+  const approvingPlan = toolName === 'ExitPlanMode'
+  // Without an override the server sends the approval directly, outside the runtime transition.
+  const modeOnly = approvingPlan && !execution
+  const scenario = modeOnly ? 'mode-only ExitPlanMode' : toolName
+  const outcomes = modeOnly ? ['after receipt'] : ['dropped', 'before receipt', 'after receipt']
   test.each(outcomes)(
-    `desktop consumes live and cold ${toolName} approvals after a phone write (%s)`, async outcome => {
+    `desktop consumes live and cold ${scenario} approvals after a phone write (%s)`, async outcome => {
       const sessionId = crypto.randomUUID()
       const requestId = 'approval'
       const question = toolName === 'AskUserQuestion'
       const pending = new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]])
       const received: unknown[] = []
-      let attempts = 0
+      const attempts: unknown[] = []
       const sdkSocket = {
         send(raw: string) {
-          attempts++
-          if (attempts === 1 && outcome === 'dropped') return 0
+          const frame = JSON.parse(raw)
+          attempts.push(frame)
+          if (attempts.length === 1 && outcome === 'dropped') return 0
           if (outcome === 'before receipt') throw new Error('SDK write failed')
-          received.push(JSON.parse(raw).response)
+          received.push(frame.response)
           if (outcome === 'after receipt') throw new Error('SDK receipt lost')
           return 1
         },
@@ -112,49 +224,87 @@ for (const [toolName, input] of Object.entries(approvalInputs)) {
         onState() {}, onConnection() {}, onError(error) { throw error },
       })
       const title = spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+      // Re-selecting the running model enters the plan transition without starting another process.
+      const launch = execution ? spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+        filePath: '/fixture/session.jsonl', projectDir: '/fixture', workDir: '/fixture',
+        transcriptMessageCount: 1, customTitle: null, permissionMode: 'plan',
+        runtimeProviderId: execution.providerId, runtimeModelId: execution.modelId, effortLevel: execution.effortLevel,
+      }) : undefined
       const team = spyOn(useTeamStore.getState(), 'fetchTeamForSession').mockResolvedValue()
       const plan = spyOn(useTeamPlanStore.getState(), 'refresh').mockResolvedValue()
       const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected HTTP request'))
       try {
-        sessions.set(sessionId, { pendingPermissionRequests: pending, sdkSocket, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' } })
+        sessions.set(sessionId, {
+          pendingPermissionRequests: pending, sdkSocket, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+          permissionMode: approvingPlan ? 'plan' : 'default',
+        })
         globalThis.WebSocket = Socket as unknown as typeof WebSocket
         connect()
         phone.start()
-        await flush()
+        await Socket.flush()
         expect(phone.connection).toBe('ready')
         expect(card()).toMatchObject({ requestId, toolName, input })
         expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input }])
-        const answer = decisionResponse({
-          requestId, toolName, input, allowed: true,
+        const request = phone.state.permissions[0]!
+        const answer = approvingPlan ? approvePlan(request, execution) : decisionResponse({
+          requestId: request.requestId, toolName: request.toolName,
+          input: request.input as Record<string, unknown>, allowed: true,
           answers: question ? { 'Which?': 'blue' } : undefined,
-          plan: planApproval ? { mode: 'default' } : undefined,
         })
+        if (approvingPlan) {
+          expect(answer).toEqual({
+            type: 'permission_response', requestId, allowed: true,
+            permissionUpdates: planUpdates, ...(execution && { runtimeOverride: execution }),
+          })
+          expect(notificationPermissionResponse(phone.state, 'allow', requestId)).toBeNull()
+          expect(notificationPermissionResponse(phone.state, 'deny', requestId)).toBeNull()
+        }
         expect(phone.send(answer)).toBe(true)
         expect(phone.send(answer)).toBe(false)
-        await flush()
+        await Socket.flush()
         const retryable = outcome === 'dropped'
         expect(card()).toMatchObject({ requestId, submitting: !retryable })
+        expect(phone.state.error).toMatchObject({
+          requestId, permissionType: 'tool', approvalOutcome: retryable ? 'rejected' : 'uncertain',
+        })
+        if (!retryable) expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         expect(decisions).toEqual(['phone'])
+        if (approvingPlan) {
+          if (execution) expect(launch).toHaveBeenCalledWith(sessionId)
+          expect(attempts).toEqual([{
+            type: 'control_response',
+            response: {
+              subtype: 'success', request_id: requestId,
+              response: { behavior: 'allow', updatedInput: {}, updatedPermissions: planUpdates },
+            },
+          }])
+        }
 
+        Socket.desktop.close()
+        expect(desktop.getSession(sessionId).connectionState).toBe('reconnecting')
+        expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         // The new renderer missed the error. Its only authority is the owner's replay.
         desktop.disconnectSession(sessionId)
+        expect(useChatStore.getState().sessions[sessionId]).toBeUndefined()
         connect()
-        await flush()
-        expect(card()).toMatchObject({ requestId, toolName })
+        expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
+        await Socket.flush()
+        expect(card()).toMatchObject({ requestId, toolName, input })
         expect(Boolean(card()?.submitting)).toBe(!retryable)
-        expect(notificationPermissionResponse(phone.state, 'allow', requestId)).toEqual(retryable && !question ? answer : null)
+        expect(notificationPermissionResponse(phone.state, 'allow', requestId)).toEqual(retryable && toolName === 'Read' ? answer : null)
         if (!retryable) {
           expect(phone.send(answer)).toBe(false)
           if (question) expect(phone.send({ type: 'ask_user_question_activity', requestId })).toBe(false)
         }
         expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(retryable)
         expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
-        await flush()
+        await Socket.flush()
         expect(decisions).toEqual(retryable ? ['phone', 'desktop'] : ['phone'])
-        expect(attempts).toBe(retryable ? 2 : 1)
+        expect(attempts).toHaveLength(retryable ? 2 : 1)
         expect(network).not.toHaveBeenCalled()
         if (retryable) {
-          expect(received).toMatchObject([{ request_id: requestId, response: { behavior: 'deny' } }])
+          const denial = { behavior: 'deny', ...(approvingPlan && { message: PLAN_REJECTION_MESSAGE }) }
+          expect(received).toMatchObject([{ request_id: requestId, response: denial }])
           expect(card()).toBeNull()
           expect(phone.state.permissions).toEqual([])
         } else {
@@ -163,7 +313,7 @@ for (const [toolName, input] of Object.entries(approvalInputs)) {
           const response = {
             behavior: 'allow',
             ...(question && { updatedInput: { answers: { 'Which?': 'blue' } } }),
-            ...(planApproval && { updatedPermissions: [{ type: 'setMode', mode: 'default', destination: 'session' }] }),
+            ...(approvingPlan && { updatedPermissions: planUpdates }),
           }
           expect(received).toMatchObject(outcome === 'before receipt' ? [] : [{ request_id: requestId, response }])
         }
@@ -172,7 +322,7 @@ for (const [toolName, input] of Object.entries(approvalInputs)) {
           // The phone retains unresolved submissions across page disposal.
           pending.clear()
           phone.send({ type: 'sync_state' })
-          await flush()
+          await Socket.flush()
         } finally {
           phone.dispose()
           desktop.disconnectSession(sessionId)
@@ -181,6 +331,7 @@ for (const [toolName, input] of Object.entries(approvalInputs)) {
           __resetWebSocketHandlerStateForTests()
           sessions.delete(sessionId)
           title.mockRestore()
+          launch?.mockRestore()
           team.mockRestore()
           plan.mockRestore()
           network.mockRestore()

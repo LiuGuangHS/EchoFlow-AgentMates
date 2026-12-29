@@ -141,6 +141,12 @@ If the first message fails, open the session on the original device and check th
 
 If pairing was saved but switching failed, tap the device name on the home screen and select the computer again under **切换设备** (Switch device). No new scan is needed.
 
+### Check usage and rewind a turn
+
+Tap **…** in a session, then tap the model and context usage at the top to view the latest turn and session totals. Reported costs retain their currency. Rate-based calculations appear as **估算费用** (Estimated cost). If some or all prices are unknown, check your model provider's bill.
+
+When connected to a computer, open **改动与回退** (Changes and rewind), select a turn and tap **回退到这一轮之前…** (Rewind to before this turn). Check the messages and files in the preview before choosing a rewind mode. Reopen an expired preview. If the connection drops after confirmation, reconnect and check the history and files before continuing. Standalone Android mode offers read-only checkpoints in **改动记录** (Changes).
+
 ### Check a manual run
 
 If you lose the connection after tapping **现在跑一次** (Run now), open the task details and check **最近运行** (Recent runs). Wait for an updated list, check whether the task started, then tap **我已核对** (Checked). Only tap **Run now** again if you want another run. Running a one-time task early cancels its original scheduled run.

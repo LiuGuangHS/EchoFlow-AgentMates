@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { settingsApi } from '@/api/settings'
 import { useOpenTargetStore } from '@/stores/openTargetStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useUIStore } from '@/stores/uiStore'
 import { AgentAutomationSettings } from './AgentAutomationSettings'
 
 describe('Agent automation automatic answers', () => {
@@ -26,6 +27,35 @@ describe('Agent automation automatic answers', () => {
     vi.restoreAllMocks()
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     useOpenTargetStore.setState(useOpenTargetStore.getInitialState(), true)
+  })
+
+  it('requires the same cost confirmation when enabling teams from runtime', async () => {
+    useSettingsStore.setState({ agentTeamsEnabled: false })
+    render(<AgentAutomationSettings />)
+    const toggle = screen.getByRole('switch', { name: '启用 智能体团队' })
+    fireEvent.click(toggle)
+    expect(settingsApi.updateUser).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(toggle).not.toBeChecked()
+    fireEvent.click(toggle)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '仍要开启' })) })
+    expect(settingsApi.updateUser).toHaveBeenCalledExactlyOnceWith({ agentTeamsEnabled: true })
+  })
+
+  it('keeps the dream confirmation available after a failed save', async () => {
+    vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    vi.mocked(settingsApi.updateUser).mockRejectedValueOnce(new Error('private detail'))
+    render(<AgentAutomationSettings />)
+    const toggle = screen.getByRole('switch', { name: '启用自动做梦' })
+    fireEvent.click(toggle)
+    const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: '启用自动做梦' })
+    await act(async () => { fireEvent.click(confirm) })
+    expect(toggle).not.toBeChecked()
+    expect(confirm).toBeEnabled()
+    expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'error', message: '操作失败，请重试。' })
+    await act(async () => { fireEvent.click(confirm) })
+    expect(toggle).toBeChecked()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('starts disabled and saves the enabled wait duration', async () => {

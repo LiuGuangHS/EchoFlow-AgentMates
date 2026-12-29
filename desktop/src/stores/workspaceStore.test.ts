@@ -27,6 +27,7 @@ vi.mock('../lib/workspace/browserHost', () => ({
 import {
   WORKSPACE_SIDE_MAX_WIDTH,
   WORKSPACE_SIDE_MIN_WIDTH,
+  planWorkspaceClose,
   useWorkspaceStore,
   workspaceTabTitle,
 } from './workspaceStore'
@@ -60,6 +61,7 @@ function openFile(path: string, options?: { preview?: boolean; line?: number }) 
 
 beforeEach(() => {
   useWorkspaceStore.setState({ bySession: {}, sideWidth: 860, bottomHeight: 420 })
+  mocks.closeSideChat.mockClear()
   mocks.destroyTerminalRuntime.mockClear()
   mocks.releaseWorkspaceBrowserTab.mockClear()
 })
@@ -318,6 +320,34 @@ describe('closing', () => {
     store().closeTabs(SESSION, a, 'others')
     expect(sideTabs().map((tab) => tab.id)).toEqual([a])
     expect(bottomTabs()).toHaveLength(1)
+  })
+
+  it('rejects the entire stale close before release and keeps a fresh mixed close as one undo group', () => {
+    const anchor = openFile('a.ts')
+    store().openTarget(SESSION, { kind: 'side-chat', sideChatId: 'side-child' })
+    const browser = store().openTarget(SESSION, { kind: 'browser' })!
+    const terminal = store().openTarget(SESSION, { kind: 'terminal' })!
+    const original = planWorkspaceClose(sideTabs(), anchor, 'right')!
+    store().closeTab(SESSION, terminal)
+    store().reopenClosedTab(SESSION)
+    mocks.destroyTerminalRuntime.mockClear()
+
+    const before = store().getSession(SESSION)
+    store().closeTabs(SESSION, anchor, 'right', original.key)
+    expect(store().getSession(SESSION)).toBe(before)
+    expect(mocks.destroyTerminalRuntime).not.toHaveBeenCalled()
+    expect(mocks.releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    expect(mocks.closeSideChat).not.toHaveBeenCalled()
+
+    const fresh = planWorkspaceClose(sideTabs(), anchor, 'right')!
+    store().closeTabs(SESSION, anchor, 'right', fresh.key)
+    expect(sideTabs().map(tab => tab.id)).toEqual([anchor])
+    expect(mocks.closeSideChat.mock.calls).toEqual([['side-child']])
+    expect(mocks.releaseWorkspaceBrowserTab).toHaveBeenCalledTimes(1)
+    expect(mocks.destroyTerminalRuntime).toHaveBeenCalledTimes(1)
+    expect(store().getSession(SESSION).closed).toHaveLength(1)
+    store().reopenClosedTab(SESSION)
+    expect(sideTabs().map(tab => tab.id)).toEqual([anchor, browser, terminal])
   })
 })
 

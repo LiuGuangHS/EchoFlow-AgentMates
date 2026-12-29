@@ -44,10 +44,13 @@ export type SkillMarketMeta = {
   id: string
   source: string
   slug: string
+  owner?: string
   version?: string
   installedAt?: string
   fileCount?: number
 }
+
+export type LocalMarketUninstall = { dirName: string; instanceId: string }
 
 export type SkillDetail = {
   meta: SkillMeta
@@ -56,4 +59,7 @@ export type SkillDetail = {
   skillRoot: string
   /** Present when the skill was installed from the Skills Market. */
   marketMeta?: SkillMarketMeta
+  /** Issued by the current host for this installation, independent of the publisher. */
+  localUninstall?: LocalMarketUninstall
+  marketUninstallToken?: string
 }

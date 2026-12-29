@@ -17,6 +17,7 @@ export const KEYBINDING_CONTEXTS = [
   'Confirmation',
   'Help',
   'Transcript',
+  'Scroll',
   'HistorySearch',
   'Task',
   'ThemePicker',
@@ -26,6 +27,7 @@ export const KEYBINDING_CONTEXTS = [
   'Attachments',
   'Footer',
   'MessageSelector',
+  'MessageActions',
   'DiffDialog',
   'ModelPicker',
   'Select',
@@ -45,6 +47,7 @@ export const KEYBINDING_CONTEXT_DESCRIPTIONS: Record<
   Confirmation: 'When a confirmation/permission dialog is shown',
   Help: 'When the help overlay is open',
   Transcript: 'When viewing the transcript',
+  Scroll: 'When scrolling terminal content or copying a selection',
   HistorySearch: 'When searching command history (ctrl+r)',
   Task: 'When a task/agent is running in the foreground',
   ThemePicker: 'When the theme picker is open',
@@ -53,6 +56,7 @@ export const KEYBINDING_CONTEXT_DESCRIPTIONS: Record<
   Attachments: 'When navigating image attachments in a select dialog',
   Footer: 'When footer indicators are focused',
   MessageSelector: 'When the message selector (rewind) is open',
+  MessageActions: 'When navigating messages with the message actions cursor',
   DiffDialog: 'When the diff dialog is open',
   ModelPicker: 'When the model picker is open',
   Select: 'When a select/list component is focused',
@@ -114,6 +118,18 @@ export const KEYBINDING_ACTIONS = [
   // Transcript viewer actions
   'transcript:toggleShowAll',
   'transcript:exit',
+  // Scrolling and terminal selection
+  'scroll:pageUp',
+  'scroll:pageDown',
+  'scroll:lineUp',
+  'scroll:lineDown',
+  'scroll:halfPageUp',
+  'scroll:halfPageDown',
+  'scroll:fullPageUp',
+  'scroll:fullPageDown',
+  'scroll:top',
+  'scroll:bottom',
+  'selection:copy',
   // History search actions
   'historySearch:next',
   'historySearch:accept',
@@ -144,6 +160,18 @@ export const KEYBINDING_ACTIONS = [
   'messageSelector:top',
   'messageSelector:bottom',
   'messageSelector:select',
+  // Message actions cursor
+  'messageActions:prev',
+  'messageActions:next',
+  'messageActions:prevUser',
+  'messageActions:nextUser',
+  'messageActions:top',
+  'messageActions:bottom',
+  'messageActions:escape',
+  'messageActions:ctrlc',
+  'messageActions:enter',
+  'messageActions:c',
+  'messageActions:p',
   // Diff dialog actions
   'diff:dismiss',
   'diff:previousSource',
@@ -173,6 +201,20 @@ export const KEYBINDING_ACTIONS = [
   'voice:pushToTalk',
 ] as const
 
+export const KeybindingValueSchema = lazySchema(() =>
+  z
+    .union([
+      z.enum(KEYBINDING_ACTIONS),
+      z
+        .templateLiteral(['command:', z.string().regex(/^[a-zA-Z0-9:_-]+$/)])
+        .describe(
+          'Command binding (e.g., "command:help", "command:compact"). Executes the slash command as if typed.',
+        ),
+      z.null().describe('Set to null to unbind a default shortcut'),
+    ])
+    .describe('Action to trigger, command to invoke, or null to unbind'),
+)
+
 /**
  * Schema for a single keybinding block.
  */
@@ -189,20 +231,7 @@ export const KeybindingBlockSchema = lazySchema(() =>
           z
             .string()
             .describe('Keystroke pattern (e.g., "ctrl+k", "shift+tab")'),
-          z
-            .union([
-              z.enum(KEYBINDING_ACTIONS),
-              z
-                .string()
-                .regex(/^command:[a-zA-Z0-9:\-_]+$/)
-                .describe(
-                  'Command binding (e.g., "command:help", "command:compact"). Executes the slash command as if typed.',
-                ),
-              z.null().describe('Set to null to unbind a default shortcut'),
-            ])
-            .describe(
-              'Action to trigger, command to invoke, or null to unbind',
-            ),
+          KeybindingValueSchema(),
         )
         .describe('Map of keystroke patterns to actions'),
     })

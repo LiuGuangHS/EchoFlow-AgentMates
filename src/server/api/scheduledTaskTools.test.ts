@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CronService } from '../services/cronService.js'
@@ -44,6 +44,39 @@ test('creation preserves explicit notification preferences and list pagination k
   const last = await (await invoke({ action: 'list', limit: 1, offset: page.nextOffset })).json() as any
   expect(last.tasks[0].id).not.toBe(page.tasks[0].id)
   expect(last).toMatchObject({ totalCount: 2, truncated: false })
+})
+
+test('list preserves completion so clients can distinguish it from a paused one-shot', async () => {
+  const { task } = await (await invoke(create)).json() as { task: { id: string } }
+  await tasks.updateTask(task.id, { enabled: false, completedAt: '2099-01-01T01:01:00Z' })
+  const page = await (await invoke({ action: 'list' })).json()
+  expect(page).toMatchObject({ tasks: [{ id: task.id, enabled: false, scheduleState: 'completed' }] })
+})
+
+test('list and view supply missing cron mirrors on old snapshots without rewriting schedules or history', async () => {
+  const file = join(dir, 'scheduled_tasks.json')
+  const base = { prompt: 'Review', createdAt: 1, sourceSessionId: 'authenticated-session' }
+  const schedule = { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' }
+  const records = [
+    { ...base, id: 'once', schedule: create.schedule, enabled: false, completedAt: '2099-01-01T01:01:00Z' },
+    { ...base, id: 'zoned', schedule },
+    { ...base, id: 'local', cron: '0 12 * * *', enabled: false, lastFiredAt: '2026-01-01T12:00:00Z' },
+    { ...base, id: 'different', cron: '0 18 * * *', schedule, recurring: false },
+  ]
+  const bytes = JSON.stringify({ tasks: records, extension: true }, null, 2)
+  await writeFile(file, bytes)
+  const expected = [
+    { id: 'once', schedule: create.schedule, cron: '', scheduleState: 'completed' },
+    { id: 'zoned', schedule, cron: schedule.expression, scheduleState: 'active' },
+    { id: 'local', cron: '0 12 * * *', scheduleState: 'paused' },
+    { id: 'different', schedule, cron: '0 18 * * *', scheduleState: 'active' },
+  ]
+  expect(await (await invoke({ action: 'list' })).json()).toMatchObject({ tasks: expected })
+  for (const task of expected) {
+    const view = await (await invoke({ action: 'view', id: task.id })).json()
+    expect(view).toMatchObject({ taskId: task.id, task })
+  }
+  expect(await readFile(file, 'utf8')).toBe(bytes)
 })
 
 test('update is a bounded patch and deletion returns a historical snapshot', async () => {

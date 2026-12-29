@@ -1,36 +1,18 @@
 import { H5Settings } from './settings/H5Settings'
-import { canOpenPhoneSettingsTab, getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { api } from '@/api/client'
+import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { cx } from '@/lib/cx'
 import { getServerBaseUrl, isLoopbackServerUrl } from '@/lib/desktopRuntime'
 import { useMobileShellLayout } from '@/components/mobile/mobileShellLayout'
 import { useEffect, useRef, useState } from 'react'
-import {
-  BookOpen,
-  Bot,
-  Box,
-  ChartNoAxesColumn,
-  Cpu,
-  Database,
-  Globe,
-  HeartPulse,
-  Info,
-  MessageSquare,
-  Mic,
-  Monitor,
-  MousePointer2,
-  Network,
-  PawPrint,
-  Plug,
-  Puzzle,
-  QrCode,
-  Server,
-  SlidersHorizontal,
-  Smartphone,
-  SquareTerminal,
-  Workflow,
-  type LucideIcon,
-} from 'lucide-react'
-import { useTranslation, type TranslationKey } from '../i18n'
+import { List, Smartphone, type LucideIcon } from 'lucide-react'
+import { Button } from '@/components/ui/Button'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
+import { useTranslation } from '../i18n'
+import { InstalledReferences } from './ExtensionMarket'
+import { settingsNavigation, type SettingsNavEntry } from './settings/settingsNavigation'
+import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { AdapterSettings } from './AdapterSettings'
 import { useSkillStore } from '../stores/skillStore'
@@ -65,62 +47,10 @@ export function Settings() {
   const desktop = getDesktopHost().isDesktop
   const shellLayout = useMobileShellLayout(desktop)
   const localPreview = shellLayout === 'desktop' && isLoopbackServerUrl(getServerBaseUrl())
-  return desktop || localPreview || getPhoneWorkspace() ? <DesktopSettings /> : <H5Settings />
+  return desktop || localPreview || getPhoneWorkspace()
+    ? <DesktopSettings compact={shellLayout === 'phone'} />
+    : <H5Settings />
 }
-
-type SettingsNavEntry = { tab: SettingsTab; icon: LucideIcon; label: TranslationKey }
-
-const SETTINGS_NAV_GROUPS: { label: TranslationKey; entries: SettingsNavEntry[] }[] = [
-  {
-    label: 'settings.navGroup.models',
-    entries: [
-      { tab: 'providers', icon: Server, label: 'settings.tab.providers' },
-      { tab: 'runtime', icon: Cpu, label: 'settings.tab.runtime' },
-    ],
-  },
-  {
-    label: 'settings.navGroup.preferences',
-    entries: [
-      { tab: 'general', icon: SlidersHorizontal, label: 'settings.tab.general' },
-      { tab: 'network', icon: Network, label: 'settings.tab.network' },
-      { tab: 'data', icon: Database, label: 'settings.tab.data' },
-      { tab: 'voice', icon: Mic, label: 'settings.tab.voice' },
-      { tab: 'pets', icon: PawPrint, label: 'settings.tab.pets' },
-    ],
-  },
-  {
-    label: 'settings.navGroup.capabilities',
-    entries: [
-      { tab: 'agents', icon: Bot, label: 'settings.tab.agents' },
-      { tab: 'skills', icon: Box, label: 'settings.tab.skills' },
-      { tab: 'plugins', icon: Puzzle, label: 'settings.tab.plugins' },
-      { tab: 'mcp', icon: Plug, label: 'settings.tab.mcp' },
-      { tab: 'memory', icon: BookOpen, label: 'settings.tab.memory' },
-      { tab: 'computerUse', icon: MousePointer2, label: 'settings.tab.computerUse' },
-      { tab: 'browserUse', icon: Globe, label: 'settings.browserUse.title' },
-    ],
-  },
-  {
-    label: 'settings.navGroup.access',
-    entries: [
-      { tab: 'remoteHosts', icon: Monitor, label: 'remoteHost.title' },
-      { tab: 'h5Access', icon: QrCode, label: 'settings.tab.h5Access' },
-      { tab: 'adapters', icon: MessageSquare, label: 'settings.tab.adapters' },
-    ],
-  },
-  {
-    label: 'settings.navGroup.tools',
-    entries: [
-      { tab: 'terminal', icon: SquareTerminal, label: 'settings.tab.terminal' },
-      { tab: 'activity', icon: ChartNoAxesColumn, label: 'settings.tab.activity' },
-      { tab: 'trace', icon: Workflow, label: 'settings.tab.trace' },
-      { tab: 'diagnostics', icon: HeartPulse, label: 'settings.tab.diagnostics' },
-    ],
-  },
-]
-
-/** Set apart below a rule, the way the reference rail ends. */
-const SETTINGS_NAV_ABOUT: SettingsNavEntry = { tab: 'about', icon: Info, label: 'settings.tab.about' }
 
 function locateSetting(content: HTMLElement, title: string) {
   const row = Array.from(content.querySelectorAll<HTMLElement>('[data-setting-title]'))
@@ -133,19 +63,42 @@ function locateSetting(content: HTMLElement, title: string) {
   return row?.querySelector('[data-setting-controls]') ?? target
 }
 
-export function DesktopSettings() {
+// The store fills absent flags with desktop defaults. Only show values the
+// current host actually returned, sharing one read across both settings tabs.
+function usePhoneAutomation(workspace: PhoneWorkspace | null) {
+  const [result, setResult] = useState<{ host: PhoneWorkspace; values: PhoneAutomation }>()
+  useEffect(() => {
+    if (!workspace?.connected) return
+    const controller = new AbortController()
+    const { signal } = controller
+    void api.get<PhoneAutomation>('/api/settings/user', { signal }).then(settings => {
+      if (signal.aborted || !workspace.connected) return
+      const values: PhoneAutomation = {}
+      if (typeof settings?.agentTeamsEnabled === 'boolean') values.agentTeamsEnabled = settings.agentTeamsEnabled
+      if (typeof settings?.autoDreamEnabled === 'boolean') values.autoDreamEnabled = settings.autoDreamEnabled
+      setResult({ host: workspace, values })
+    }).catch(() => {
+      if (!signal.aborted) setResult(undefined)
+    })
+    return () => controller.abort()
+  }, [workspace])
+  return workspace?.connected && result?.host === workspace ? result.values : undefined
+}
+
+export function DesktopSettings({ compact = false }: { compact?: boolean }) {
   const workspace = getPhoneWorkspace()
+  const phoneAutomation = usePhoneAutomation(workspace)
   const selectedTab = useUIStore((s) => s.activeSettingsTab)
-  const groups = workspace ? SETTINGS_NAV_GROUPS.map(group => ({
-    ...group,
-    entries: group.entries.filter(({ tab }) => canOpenPhoneSettingsTab(tab, workspace)),
-  })).filter(group => group.entries.length) : SETTINGS_NAV_GROUPS
-  const activeTab = workspace && !canOpenPhoneSettingsTab(selectedTab, workspace) ? 'general' : selectedTab
+  const groups = settingsNavigation(workspace)
+  const pages = groups.flatMap(group => group.entries)
+  const about = pages.find(entry => entry.tab === 'about')
+  const activeTab = pages.some(entry => entry.tab === selectedTab) ? selectedTab : 'general'
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
   const pendingSettingsTab = useUIStore((s) => s.pendingSettingsTab)
   const contentRef = useRef<HTMLDivElement>(null)
   const loginPaneHost = useRef<HTMLDivElement>(null)
   const [loginActive, setLoginActive] = useState(false)
+  const [directoryOpen, setDirectoryOpen] = useState(false)
   const [target, setTarget] = useState<{ tab: SettingsTab; title: string }>()
   const t = useTranslation()
 
@@ -162,7 +115,7 @@ export function DesktopSettings() {
     const focusSetting = () => {
       if (!controls?.isConnected) controls = locateSetting(content, target.title)
       const control = controls?.querySelector<HTMLElement>(
-        ':is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
+        'output[tabindex="-1"], :is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
       )
       if (!control) return false
       control.focus({ preventScroll: true })
@@ -201,8 +154,35 @@ export function DesktopSettings() {
     useUIStore.getState().setPendingSettingsTab(null)
   }, [pendingSettingsTab, setActiveTab])
 
+  const selectTab = (tab: SettingsTab) => {
+    setDirectoryOpen(false)
+    if (tab !== activeTab && contentRef.current) contentRef.current.scrollTop = 0
+    setActiveTab(tab)
+  }
   const navItem = ({ tab, icon, label }: SettingsNavEntry) => (
-    <TabButton key={tab} icon={icon} label={t(label)} active={activeTab === tab} onClick={() => setActiveTab(tab)} />
+    <TabButton key={tab} icon={icon} label={t(label)} active={activeTab === tab} onClick={() => selectTab(tab)} />
+  )
+  const directory = (
+    <div className={cx('flex flex-col shrink-0', compact ? 'gap-3 p-3' : 'max-md:flex-row max-md:overflow-x-auto')}>
+      {groups.map(({ label, entries }) => (
+        <div key={label} role="group" aria-labelledby={label} className={cx(
+          'flex shrink-0 gap-px',
+          compact ? 'flex-wrap' : 'flex-col md:mt-3 md:first:mt-0 max-md:flex-row',
+        )}>
+          <h2 id={label} className={cx('px-2.5 pb-1 text-xs font-semibold text-[var(--color-text-tertiary)]',
+            compact ? 'w-full' : 'max-md:sr-only')}>{t(label)}</h2>
+          {entries.filter(entry => entry !== about).map(navItem)}
+        </div>
+      ))}
+      <div aria-hidden="true" className={cx('mx-2.5 h-px shrink-0 bg-[var(--color-border)]',
+        !compact && 'my-2 max-md:mx-1 max-md:h-auto max-md:w-px')} />
+      {workspace
+        ? <TabButton icon={Smartphone} label={t('mobile.workspace.phoneSettings')} active={false} onClick={() => {
+          setDirectoryOpen(false)
+          workspace.navigate('settings')
+        }} />
+        : about && navItem(about)}
+    </div>
   )
 
   return (
@@ -219,25 +199,26 @@ export function DesktopSettings() {
           className="w-[216px] flex-shrink-0 flex flex-col overflow-y-auto border-r border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 py-[18px] max-md:w-full max-md:overflow-visible max-md:border-b max-md:border-r-0 max-md:py-2"
         >
           <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)] max-md:sr-only">{t('settings.title')}</div>
-          <div className="mb-3 shrink-0 max-md:mb-1">
-            <SettingsSearch onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
+          <div className={compact ? 'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2' : 'mb-3 shrink-0 max-md:mb-1'}>
+            <SettingsSearch activeTab={activeTab} phoneAutomation={phoneAutomation}
+              onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
               onLocate={(tab, title) => {
                 setTarget({ tab, title })
                 useUIStore.getState().setPendingSettingsTab(tab)
               }} />
+            {compact && (
+              <Button variant="ghost" size="lg" className="min-h-11" icon={<List size={18} aria-hidden="true" />}
+                aria-haspopup="dialog" aria-expanded={directoryOpen} onClick={() => setDirectoryOpen(true)}>
+                {t('h5Settings.allSettings')}
+              </Button>
+            )}
           </div>
-          <div className="flex flex-col shrink-0 max-md:flex-row max-md:overflow-x-auto">
-            {groups.map(({ label, entries }) => (
-              <div key={label} role="group" aria-labelledby={label} className="flex shrink-0 flex-col gap-px md:mt-3 md:first:mt-0 max-md:flex-row">
-                <h2 id={label} className="px-2.5 pb-1 text-xs font-semibold text-[var(--color-text-tertiary)] max-md:sr-only">{t(label)}</h2>
-                {entries.map(navItem)}
-              </div>
-            ))}
-            <div aria-hidden="true" className="mx-2.5 my-2 h-px shrink-0 bg-[var(--color-border)] max-md:mx-1 max-md:h-auto max-md:w-px" />
-            {workspace
-              ? <TabButton icon={Smartphone} label={t('mobile.workspace.phoneSettings')} active={false} onClick={() => workspace.navigate('settings')} />
-              : navItem(SETTINGS_NAV_ABOUT)}
-          </div>
+          {compact ? (
+            <MobileBottomSheet open={directoryOpen} onClose={() => setDirectoryOpen(false)}
+              title={t('h5Settings.allSettings')} closeLabel={t('common.close')}>
+              {directory}
+            </MobileBottomSheet>
+          ) : directory}
         </nav>
 
         {/* The page frame every pane shares — one width, one set of gutters —
@@ -254,11 +235,14 @@ export function DesktopSettings() {
             {...(activeTab === 'providers' && loginActive ? { inert: '' } : {})}
             className="absolute inset-0 overflow-y-auto [scrollbar-gutter:stable]"
           >
-            <div data-testid="settings-page-frame" className="mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px] max-md:px-4 max-md:pt-4">
+            <div data-testid="settings-page-frame" className={cx(
+              'mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px] max-md:px-4 max-md:pt-4',
+              workspace && '[overflow-wrap:anywhere] [&_[data-setting-controls]_:is(button,select,label,input[type=range])]:min-h-11 [&_[data-setting-controls]>label]:min-w-11',
+            )}>
               {activeTab === 'providers' && <ProviderSettings loginPaneHost={loginPaneHost} onLoginActive={setLoginActive} />}
-              {activeTab === 'runtime' && <RuntimeSettings />}
+              {activeTab === 'runtime' && <RuntimeSettings phoneAutomation={phoneAutomation} />}
               {activeTab === 'activity' && <ActivitySettings browserMode={!!workspace} />}
-              {activeTab === 'general' && <GeneralSettings />}
+              {activeTab === 'general' && <GeneralSettings phoneAutomation={phoneAutomation} />}
               {activeTab === 'network' && <NetworkSettings />}
               {activeTab === 'data' && <DataSettings />}
               {activeTab === 'voice' && <VoiceInputSettings />}
@@ -268,9 +252,9 @@ export function DesktopSettings() {
               {activeTab === 'terminal' && <TerminalSettings showPreferences />}
               {activeTab === 'mcp' && <McpSettings />}
               {activeTab === 'agents' && <AgentManager />}
-              {activeTab === 'skills' && <SkillSettings />}
+              {activeTab === 'skills' && (workspace ? <InstalledReferences kind="skill" /> : <SkillSettings />)}
               {activeTab === 'memory' && <MemorySettings />}
-              {activeTab === 'plugins' && <PluginSettings />}
+              {activeTab === 'plugins' && (workspace ? <InstalledReferences kind="plugin" /> : <PluginSettings />)}
               {activeTab === 'pets' && <PetSettings />}
               {activeTab === 'computerUse' && <ComputerUseSettings />}
               {activeTab === 'browserUse' && <BrowserUseSettings />}

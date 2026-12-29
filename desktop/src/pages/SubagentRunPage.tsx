@@ -13,7 +13,7 @@ import type { AgentActivityTarget } from '../components/chat/ToolCallGroup'
 import { ChatInput } from '../components/chat/ChatInput'
 import { SessionChatHeader, SessionChatSurface } from '@/components/chat/SessionChatSurface'
 import { SessionActivityButton } from '../components/activity/SessionActivityButton'
-import { SessionActivityPanel, type OpenSubagentPayload } from '../components/activity/SessionActivityPanel'
+import { SessionActivityPanel, workflowStatusLabel, type OpenSubagentPayload } from '../components/activity/SessionActivityPanel'
 import {
   buildSessionActivityModel,
   hasVisibleSessionActivity,
@@ -36,13 +36,16 @@ import {
 import { SUBAGENT_TAB_PREFIX, useTabStore } from '../stores/tabStore'
 import { teamIdentityKey, useTeamStore } from '../stores/teamStore'
 import { useActivityPanelStore } from '../stores/activityPanelStore'
-import { runsForOwner, runsForSession, useWorkflowStore } from '../stores/workflowStore'
+import {
+  runsForOwner, runsForSession, useWorkflowStore, visibleAttempt, workflowMemberStatus, type WorkflowMemberStatus,
+} from '../stores/workflowStore'
 import { useMobileViewport } from '../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
 import type { UIMessage } from '../types/chat'
 import type { CLITask } from '../types/cliTask'
 
 type TranslationFn = ReturnType<typeof useTranslation>
+type MemberStatus = SubagentRunStatus | WorkflowMemberStatus | 'cached'
 const LIVE_RUN_REFRESH_MS = 2000
 const EMPTY_DISMISSED_BACKGROUND_TASK_KEYS: string[] = []
 const EMPTY_RUN_TASKS: CLITask[] = []
@@ -100,24 +103,24 @@ export function SubagentRunPage({
     return liveTask?.taskId ?? session?.agentTaskNotifications?.[toolUseId]?.taskId
   })
   const resolvedTaskId = taskId ?? discoveredTaskId
-  const workflowAgentStatus = useWorkflowStore((state): SubagentRunStatus | undefined => {
+  const workflowRuns = useWorkflowStore(state => state.runs)
+  const member = useMemo(() => {
     if (!isAgentIdRef(toolUseId)) return undefined
     const agentId = readAgentIdRef(toolUseId)
-    const runs = Object.values(state.runs)
-      .filter((run) => run.sourceSessionId === sourceSessionId)
+    const runs = Object.values(workflowRuns)
+      .filter(run => run.sourceSessionId === sourceSessionId && visibleAttempt(run))
       .sort((left, right) => right.updatedAt - left.updatedAt)
     for (const run of runs) {
-      const event = [...run.progress].reverse().find((candidate) => (
-        candidate.type === 'workflow_agent' && candidate.agentId === agentId
-      ))
-      if (!event || event.type !== 'workflow_agent') continue
-      if (event.state === 'error') return 'failed'
-      if (event.state === 'done') return 'completed'
-      return 'running'
+      const event = run.progress.find(row => row.type === 'workflow_agent' && row.agentId === agentId)
+      if (event?.type !== 'workflow_agent') continue
+      const outcome = workflowMemberStatus(event, run.status)
+      return {
+        status: outcome === 'completed' && event.cached === true ? 'cached' as const : outcome,
+        error: outcome === 'failed' && typeof event.error === 'string' ? event.error : undefined,
+      }
     }
-    return undefined
-  })
-  const effectiveStatus = workflowAgentStatus ?? data?.status
+  }, [sourceSessionId, toolUseId, workflowRuns])
+  const effectiveStatus = member?.status ?? data?.status
   const teamSnapshot = useTeamStore((state) => (
     state.workbenchesBySession[sourceSessionId]?.snapshots.at(-1)
   ))
@@ -226,9 +229,9 @@ export function SubagentRunPage({
     if (!data) return
     // A teammate's completed launch still has a live inbox; it is not the
     // terminal of that member's current turn.
-    const isTerminal = data.canSendMessage !== true && (
-      effectiveStatus === 'completed' || effectiveStatus === 'failed' || effectiveStatus === 'stopped'
-    )
+    const isTerminal = data.canSendMessage !== true && effectiveStatus !== undefined &&
+      effectiveStatus !== 'running' && effectiveStatus !== 'unknown' &&
+      effectiveStatus !== 'queued' && effectiveStatus !== 'pending'
     if (isTerminal) settleAgentRunSession(tabId, responseStreamRevision)
     const transcriptMessages = buildSubagentConversationMessages(data)
     const runActivity = reconstructRunActivityFromTranscript(
@@ -360,7 +363,7 @@ export function SubagentRunPage({
       onRefresh={() => void load()}
       loading={loading}
       loadingLabel={t('subagentRun.loading')}
-      error={error}
+      error={error ?? member?.error ?? null}
       ready={Boolean(data)}
       canSendMessage={data?.canSendMessage === true}
       readOnlyLabel={t('subagentRun.readOnly')}
@@ -423,7 +426,7 @@ export function TeamMemberRunPage({
   const [loading, setLoading] = useState(!hasConversationSnapshot)
 
   useEffect(() => {
-    if (!member || writeAccess !== 'current') return
+    if (!member || (writeAccess !== 'current' && writeAccess !== 'readonly')) return
     const memberTeam = snapshot?.team ?? useTeamStore.getState().getTeamByMemberSessionId(tabId)
     const streamScopeId = teamStreamScopeId(memberTeam ?? undefined)
     // Logical aliases are shared across CLI executions. Only legacy in-process
@@ -597,6 +600,8 @@ export function TeamMemberRunPage({
             {t('subagentRun.openCurrentExecution')}
           </Button>
         </span>
+      ) : writeAccess === 'readonly' ? (
+        <span role="status">{t('settings.agents.readOnly')}</span>
       ) : t('teams.archivedMemberReadOnly')}
       conversationTestId="team-member-conversation"
       readOnlyTestId="team-member-readonly-note"
@@ -647,7 +652,7 @@ function AgentSessionView({
   workflowOwnerAliases?: string[]
   activityMessages?: UIMessage[]
   title: string
-  status?: SubagentRunStatus
+  status?: MemberStatus
   /** The run's served model as the server read it; live stream text names none. */
   model?: string
   /** Launch effort; `null` is the model's default, `undefined` unknown. */
@@ -946,7 +951,7 @@ function effortLabel(effort: string | null, t: TranslationFn): string {
   return Object.hasOwn(EFFORT_LABEL_KEYS, effort) ? t(EFFORT_LABEL_KEYS[effort]!) : effort
 }
 
-function StatusBadge({ status, t }: { status: SubagentRunStatus; t: TranslationFn }) {
+function StatusBadge({ status, t }: { status: MemberStatus; t: TranslationFn }) {
   return (
     <Badge tone={statusTone(status)} size="xs" bordered>
       {getSubagentStatusLabel(status, t)}
@@ -954,16 +959,23 @@ function StatusBadge({ status, t }: { status: SubagentRunStatus; t: TranslationF
   )
 }
 
-function statusTone(status: SubagentRunStatus): BadgeTone {
-  if (status === 'completed') return 'success'
+function statusTone(status: MemberStatus): BadgeTone {
+  if (status === 'completed' || status === 'cached') return 'success'
   if (status === 'failed' || status === 'stopped') return 'danger'
   // Running is a state, and states are never the brand colour (spec §1).
   if (status === 'running') return 'info'
   return 'neutral'
 }
 
-function getSubagentStatusLabel(status: SubagentRunStatus, t: TranslationFn) {
+function getSubagentStatusLabel(status: MemberStatus, t: TranslationFn) {
   switch (status) {
+    case 'queued':
+    case 'pending':
+    case 'interrupted':
+    case 'notStarted':
+    case 'cached':
+    case 'skipped':
+      return workflowStatusLabel(status, t)
     case 'completed':
       return t('subagentRun.status.completed')
     case 'failed':

@@ -151,7 +151,9 @@ Windows 用户可以在这里指定启动 Shell（系统默认 / PowerShell 7 / 
 
 ## 记忆
 
-查看和编辑 Claude 为每个项目写的 Markdown 记忆文件。左边选项目，中间选文件，右边编辑或预览渲染结果。这些文件在 `<data-root>/projects/<project>/memory/`，CLI 运行时会加载它们；数据根位置见[环境变量](../cli/env.md#本地运行与隐私)。
+左边选项目，中间选 Markdown 记忆文件，右边编辑或预览。默认目录是 `<data-root>/projects/<memory-id>/memory/`。同一 Git 仓库的关联工作树默认共享记忆。数据根位置见[环境变量](../cli/env.md#本地运行与隐私)。
+
+升级或迁移磁盘后，旧记忆可能单独列出。手动选择目录，先确认文件属于这个项目。要让新会话继续读写旧目录，请从项目的启动目录打开交互式 CLI，运行 `/memory recover`，核对路径并确认后重启。运行 `/memory reset` 并确认，重启后可恢复原来的目录选择。两处的文件都会保留。
 
 会话里也能直接用 `/memory` 跳到这里。想知道记忆是怎么写入和召回的，看[记忆系统](../internals/memory.md)。
 

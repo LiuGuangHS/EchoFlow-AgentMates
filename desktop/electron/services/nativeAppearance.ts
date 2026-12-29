@@ -30,8 +30,8 @@
  * feature. Do not reintroduce the pin without solving both points above.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { readUnversionedPreference, writeUnversionedPreference } from './localePreference'
 import { areStorageWritesFrozen } from './storageMaintenance'
 import { resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import type { App, BrowserWindow } from 'electron'
@@ -86,10 +86,8 @@ export function isAppliedAppearance(value: unknown): value is AppliedAppearance 
 
 export function readAppearanceState(app: App, env: NodeJS.ProcessEnv = process.env): StoredAppearance | null {
   const statePath = appearanceStatePath(app, env)
-  if (!existsSync(statePath)) return null
   try {
-    const parsed: unknown = JSON.parse(readFileSync(statePath, 'utf-8'))
-    return isAppliedAppearance(parsed) ? parsed : null
+    return readUnversionedPreference(statePath, isAppliedAppearance) ?? null
   } catch (error) {
     console.error(`[desktop] failed to read appearance state ${statePath}:`, error)
     return null
@@ -104,8 +102,8 @@ export function writeAppearanceState(
   if (areStorageWritesFrozen() || !isAppliedAppearance(state)) return
   const statePath = appearanceStatePath(app, env)
   try {
-    mkdirSync(path.dirname(statePath), { recursive: true })
-    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`)
+    const { isDark, background, lightBackground, followSystem } = state
+    writeUnversionedPreference(statePath, isAppliedAppearance, { isDark, background, lightBackground, followSystem })
     failedAppearanceWritePaths.delete(statePath)
   } catch (error) {
     if (!failedAppearanceWritePaths.has(statePath)) {

@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, parse } from 'path'
 import { readNativeProjectDirectoryIdentity } from './projectDirectoryIdentity.js'
 import { readProjectDirectory } from './projectDirectoryIo.js'
 import { getPlatform } from 'src/utils/platform.js'
+import type { McpServerConfigForProcessTransport } from '../../entrypoints/sdk/coreTypes.js'
 import type { PluginError } from '../../types/plugin.js'
 import { getPluginErrorMessage } from '../../types/plugin.js'
 import { isAgentProfileMcpEnabled } from '../../utils/agentProfile.js'
@@ -52,17 +53,13 @@ import { fetchClaudeAIMcpConfigsIfEligible } from './claudeai.js'
 import { expandEnvVarsInString } from './envExpansion.js'
 import {
   type ConfigScope,
-  type McpHTTPServerConfig,
   type McpJsonConfig,
   McpJsonConfigSchema,
   type McpServerConfig,
   McpServerConfigSchema,
-  type McpSSEServerConfig,
-  type McpStdioServerConfig,
-  type McpWebSocketServerConfig,
   type ScopedMcpServerConfig,
 } from './types.js'
-import { getProjectMcpServerStatus } from './utils.js'
+import { getProjectMcpServerStatus, isStdioConfig } from './utils.js'
 
 function getMcpProjectConfig() {
   return getCurrentProjectConfig(getCwd())
@@ -163,6 +160,10 @@ export type ProjectMcpJsonSnapshot = {
   servers: Record<string, unknown>
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 /** Strict, uncached reads for mutations. Only a missing file means an empty file. */
 export function readProjectMcpJsonSnapshot(mcpJsonPath: string): ProjectMcpJsonSnapshot {
   let contents: string
@@ -173,23 +174,27 @@ export function readProjectMcpJsonSnapshot(mcpJsonPath: string): ProjectMcpJsonS
     throw new Error('Cannot read project .mcp.json')
   }
   const config = safeParseJSONWithoutCache(contents, false)
-  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+  if (!isJsonObject(config)) {
     throw new Error('Project .mcp.json must contain a valid JSON object')
   }
-  const raw = config as Record<string, unknown>
-  const servers = raw.mcpServers
-  if (servers !== undefined && (!servers || typeof servers !== 'object' || Array.isArray(servers))) {
+  const { mcpServers: servers = {} } = config
+  if (!isJsonObject(servers)) {
     throw new Error('Project .mcp.json mcpServers must be an object')
   }
   return {
     revision: createHash('sha256').update(contents).digest('hex'),
-    config: raw,
-    servers: (servers ?? {}) as Record<string, unknown>,
+    config,
+    servers,
   }
 }
 
 function readProjectMcpDirectoryIdentity(projectPath: string): { directory: string; dev: number; ino: number } {
-  const identity = readNativeProjectDirectoryIdentity(projectPath, { statSync: getFsImplementation().statSync, realpathSync }, { isAbsolute })
+  const fs = getFsImplementation()
+  const identity = readNativeProjectDirectoryIdentity(
+    projectPath,
+    { statSync: path => fs.statSync(path), realpathSync },
+    { isAbsolute },
+  )
   return { ...identity, directory: getPlatform() === 'windows' ? normalizePathForConfigKey(identity.directory) : identity.directory }
 }
 
@@ -278,17 +283,14 @@ export async function withProjectMcpConfigLock<T>(
   }
 }
 
-/**
- * Extract command array from server config (stdio servers only)
- * Returns null for non-stdio servers
- */
-function getServerCommandArray(config: McpServerConfig): string[] | null {
-  // Non-stdio servers don't have commands
-  if (config.type !== undefined && config.type !== 'stdio') {
+// SDK wire configs may omit args. Validated service configs already default them to [].
+type PolicyServerConfig = McpServerConfig | McpServerConfigForProcessTransport
+
+function getServerCommandArray(config: PolicyServerConfig): string[] | null {
+  if ((config.type !== undefined && config.type !== 'stdio') || !('command' in config)) {
     return null
   }
-  const stdioConfig = config as McpStdioServerConfig
-  return [stdioConfig.command, ...(stdioConfig.args ?? [])]
+  return [config.command, ...(config.args ?? [])]
 }
 
 /**
@@ -305,7 +307,7 @@ function commandArraysMatch(a: string[], b: string[]): boolean {
  * Extract URL from server config (remote servers only)
  * Returns null for stdio/sdk servers
  */
-function getServerUrl(config: McpServerConfig): string | null {
+function getServerUrl(config: PolicyServerConfig): string | null {
   return 'url' in config ? config.url : null
 }
 
@@ -511,7 +513,7 @@ function getMcpDenylistSettings(): SettingsJson {
  */
 function isMcpServerDenied(
   serverName: string,
-  config?: McpServerConfig,
+  config?: PolicyServerConfig,
 ): boolean {
   const settings = getMcpDenylistSettings()
   if (!settings.deniedMcpServers) {
@@ -564,7 +566,7 @@ function isMcpServerDenied(
  */
 function isMcpServerAllowedByPolicy(
   serverName: string,
-  config?: McpServerConfig,
+  config?: PolicyServerConfig,
 ): boolean {
   // Denylist takes absolute precedence
   if (isMcpServerDenied(serverName, config)) {
@@ -671,25 +673,18 @@ function isMcpServerAllowedByPolicy(
  * (no url, no command), and gating by name would silently drop them during
  * installPluginsAndApplyMcpInBackground's sdkMcpConfigs carry-forward.
  *
- * The generic has no type constraint because the two callsites use different
- * config type families: main.tsx uses ScopedMcpServerConfig (service type,
- * args: string[] required), print.ts uses McpServerConfigForProcessTransport
- * (SDK wire type, args?: string[] optional). Both are structurally compatible
- * with what isMcpServerAllowedByPolicy actually reads (type/url/command/args)
- * — the policy check only reads, never requires any field to be present.
- * The `as McpServerConfig` widening is safe for that reason; the downstream
- * checks tolerate missing/undefined fields: `config` is optional, and
- * `getServerCommandArray` defaults `args` to `[]` via `?? []`.
+ * Preserve the caller's service or SDK wire config, including its scope.
  */
-export function filterMcpServersByPolicy<T>(configs: Record<string, T>): {
+export function filterMcpServersByPolicy<T extends PolicyServerConfig>(
+  configs: Record<string, T>,
+): {
   allowed: Record<string, T>
   blocked: string[]
 } {
   const allowed: Record<string, T> = {}
   const blocked: string[] = []
   for (const [name, config] of Object.entries(configs)) {
-    const c = config as McpServerConfig
-    if (c.type === 'sdk' || isMcpServerAllowedByPolicy(name, c)) {
+    if (config.type === 'sdk' || isMcpServerAllowedByPolicy(name, config)) {
       allowed[name] = config
     } else {
       blocked.push(name)
@@ -713,48 +708,20 @@ function expandEnvVars(config: McpServerConfig): {
     return expanded
   }
 
-  let expanded: McpServerConfig
-
-  switch (config.type) {
-    case undefined:
-    case 'stdio': {
-      const stdioConfig = config as McpStdioServerConfig
-      expanded = {
-        ...stdioConfig,
-        command: expandString(stdioConfig.command),
-        args: stdioConfig.args.map(expandString),
-        env: stdioConfig.env
-          ? mapValues(stdioConfig.env, expandString)
-          : undefined,
-      }
-      break
+  let expanded = config
+  if (isStdioConfig(config)) {
+    expanded = {
+      ...config,
+      command: expandString(config.command),
+      args: config.args.map(expandString),
+      env: config.env ? mapValues(config.env, expandString) : undefined,
     }
-    case 'sse':
-    case 'http':
-    case 'ws': {
-      const remoteConfig = config as
-        | McpSSEServerConfig
-        | McpHTTPServerConfig
-        | McpWebSocketServerConfig
-      expanded = {
-        ...remoteConfig,
-        url: expandString(remoteConfig.url),
-        headers: remoteConfig.headers
-          ? mapValues(remoteConfig.headers, expandString)
-          : undefined,
-      }
-      break
+  } else if (config.type === 'sse' || config.type === 'http' || config.type === 'ws') {
+    expanded = {
+      ...config,
+      url: expandString(config.url),
+      headers: config.headers ? mapValues(config.headers, expandString) : undefined,
     }
-    case 'sse-ide':
-    case 'ws-ide':
-      expanded = config
-      break
-    case 'sdk':
-      expanded = config
-      break
-    case 'claudeai-proxy':
-      expanded = config
-      break
   }
 
   return {
@@ -1075,12 +1042,7 @@ export function findProjectMcpConfigPath(name: string): string | null {
     // otherwise make every server in it unremovable. This also keeps lookup and
     // rewrite working off the same view of the file.
     const mcpServers = readRawMcpJsonFile(mcpJsonPath)?.mcpServers
-    if (
-      mcpServers &&
-      typeof mcpServers === 'object' &&
-      !Array.isArray(mcpServers) &&
-      name in mcpServers
-    ) {
+    if (isJsonObject(mcpServers) && name in mcpServers) {
       return mcpJsonPath
     }
   }
@@ -1115,11 +1077,7 @@ function readRawMcpJsonFile(mcpJsonPath: string): Record<string, unknown> | null
   // here let a server removal mutate the cached value, and every .mcp.json
   // with byte-identical content then parsed as already-deleted (GH #1126).
   const parsed = safeParseJSONWithoutCache(contents)
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return null
-  }
-
-  return parsed as Record<string, unknown>
+  return isJsonObject(parsed) ? parsed : null
 }
 
 /**
@@ -1129,12 +1087,7 @@ function readRawMcpJsonFile(mcpJsonPath: string): Record<string, unknown> | null
  */
 export function projectDirDeclaresMcpServers(dir: string): boolean {
   const mcpServers = readRawMcpJsonFile(join(dir, '.mcp.json'))?.mcpServers
-  return (
-    !!mcpServers &&
-    typeof mcpServers === 'object' &&
-    !Array.isArray(mcpServers) &&
-    Object.keys(mcpServers).length > 0
-  )
+  return isJsonObject(mcpServers) && Object.keys(mcpServers).length > 0
 }
 
 /**
@@ -1506,22 +1459,21 @@ export async function getClaudeCodeMcpConfigs(
   }
 
   // Merge in order of precedence: plugin < user < project < local
-  const configs = Object.assign(
-    {},
-    dedupedPluginServers,
-    userServers,
-    approvedProjectServers,
-    localServers,
-  )
+  const configs = {
+    ...dedupedPluginServers,
+    ...userServers,
+    ...approvedProjectServers,
+    ...localServers,
+  }
 
   // Apply policy filtering to merged configs
   const filtered: Record<string, ScopedMcpServerConfig> = {}
 
   for (const [name, serverConfig] of Object.entries(configs)) {
-    if (!isMcpServerAllowedByPolicy(name, serverConfig as McpServerConfig)) {
+    if (!isMcpServerAllowedByPolicy(name, serverConfig)) {
       continue
     }
-    filtered[name] = serverConfig as ScopedMcpServerConfig
+    filtered[name] = serverConfig
   }
 
   return { servers: filtered, errors: mcpErrors }
@@ -1631,7 +1583,7 @@ export function parseMcpConfig(params: {
     // Check for Windows-specific npx usage without cmd wrapper
     if (
       getPlatform() === 'windows' &&
-      (!configToCheck.type || configToCheck.type === 'stdio') &&
+      isStdioConfig(configToCheck) &&
       (configToCheck.command === 'npx' ||
         configToCheck.command.endsWith('\\npx') ||
         configToCheck.command.endsWith('/npx'))
@@ -1819,35 +1771,34 @@ export function isMcpServerDisabled(name: string): boolean {
  * An unreadable or malformed policy must not authorize a new tool execution.
  */
 export function isMcpServerDisabledForExecution(name: string, cwd = getCwd()): boolean {
+  const defaultDisabled = isDefaultDisabledBuiltin(name)
   let contents: string
   try {
     contents = getFsImplementation().readFileSync(getGlobalClaudeFile(), { encoding: 'utf8' })
   } catch (error) {
-    if (getErrnoCode(error) === 'ENOENT') return isDefaultDisabledBuiltin(name)
+    if (getErrnoCode(error) === 'ENOENT') return defaultDisabled
     throw new Error(`Cannot read MCP enablement state for "${name}"`)
   }
   const config = safeParseJSONWithoutCache(contents.replace(/^\uFEFF/, ''))
-  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+  if (!isJsonObject(config)) {
     throw new Error(`Cannot read MCP enablement state for "${name}"`)
   }
-  const projects = (config as { projects?: Record<string, unknown> }).projects
-  if (projects !== undefined && (!projects || typeof projects !== 'object' || Array.isArray(projects))) {
+  const { projects } = config
+  if (projects === undefined) return defaultDisabled
+  if (!isJsonObject(projects)) {
     throw new Error(`Cannot read MCP enablement state for "${name}"`)
   }
-  const project = projects?.[getProjectPathForConfig(cwd)] as {
-    enabledMcpServers?: unknown
-    disabledMcpServers?: unknown
-  } | undefined
-  if (project !== undefined && (!project || typeof project !== 'object' || Array.isArray(project))) {
+  const project = projects[getProjectPathForConfig(cwd)]
+  if (project === undefined) return defaultDisabled
+  if (!isJsonObject(project)) {
     throw new Error(`Cannot read MCP enablement state for "${name}"`)
   }
-  const servers = isDefaultDisabledBuiltin(name) ? project?.enabledMcpServers : project?.disabledMcpServers
-  if (servers !== undefined && (!Array.isArray(servers) || !servers.every(value => typeof value === 'string'))) {
+  const servers = defaultDisabled ? project.enabledMcpServers : project.disabledMcpServers
+  if (servers === undefined) return defaultDisabled
+  if (!Array.isArray(servers) || !servers.every(value => typeof value === 'string')) {
     throw new Error(`Cannot read MCP enablement state for "${name}"`)
   }
-  return isDefaultDisabledBuiltin(name)
-    ? !(servers as string[] | undefined)?.includes(name)
-    : (servers as string[] | undefined)?.includes(name) ?? false
+  return defaultDisabled ? !servers.includes(name) : servers.includes(name)
 }
 
 function toggleMembership(

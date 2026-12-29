@@ -1,3 +1,4 @@
+import { stripAgentTeamRequest } from '../../../../src/shared/agentTeamRequest'
 import { runtimeCatalog, serializeComposer, sessionTargets } from '../../core/composerReferences'
 import { runtimeAllows, runtimeInputError, runtimeTarget } from '../../core/chatRuntime'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
@@ -13,7 +14,8 @@ import { useApp, useConnection } from '../../state/AppContext'
 import { phoneId } from '../../core/localRuntime'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
-import { createChatState, type ChatState } from '../../core/chat'
+import { createChatState, sameReferences, type ChatState } from '../../core/chat'
+import { approvalKey, selectToolApproval, takeNotificationApproval, watchToolApprovals } from '../../core/approvalHandoff'
 import { ChatRecovery } from '../../core/chatRecovery'
 import { setSessionArchived } from '../../core/sessionArchive'
 import { ApiError, type ApiClient } from '../../core/client'
@@ -46,8 +48,9 @@ import {
   type BackgroundTask,
   type Checkpoint,
 } from '../../core/operations'
-import type { ChatItem, ClientMessage, PermissionMode, Session } from '../../core/types'
+import type { ChatItem, ClientMessage, PermissionMode, PermissionRequest, Session } from '../../core/types'
 import { Approval } from '../../ui/Approval'
+import { validApprovalIdentity } from '../../ui/approvalData'
 import { teamLaunchNotice, teamPlanSurface, teamRuntime } from '../../core/teamPlan'
 import { teamStopTarget } from '../../../../src/shared/stopTarget'
 import { useTeamPlan } from '../../ui/team/useTeamPlan'
@@ -58,7 +61,8 @@ import { ChatComposer } from '../../ui/ChatComposer'
 import { Message, type BubbleLayout } from '../../ui/Message'
 import { type Model } from '../../ui/RuntimePicker'
 import { AntigravitySheet, RunSheet } from '../../ui/compose/RunSheet'
-import { nextChosenModel, runCapsule } from '../../ui/compose/runLogic'
+import { nextChosenModel, runCapsule, runSheetReasons } from '../../ui/compose/runLogic'
+import { useTeamsSetting } from '../../ui/compose/useTeamsSetting'
 import { useComputerUse } from '../../core/useComputerUse'
 import { teamMembersAllStopped, useSessionActivity } from '../../core/sessionActivity'
 import { registerSessionSender } from '../../core/sessionSender'
@@ -134,12 +138,16 @@ import { simulatedPhoneChrome } from '../../ui/webChrome'
 
 type Panel = 'menu' | 'rename' | 'delete' | 'run' | 'stop' | 'select' | 'edit' | 'activity' | 'context' | 'workflows' | 'git' | 'browser' | 'team' | null
 type RewindPreview = {
+  previewToken?: string
   target: { targetUserMessageId: string }
   conversation: { messagesRemoved: number; removedMessageIds?: string[] }
 }
 type EditPreview = RewindPreview & {
   sessionReferences?: ChatItem['sessionReferences']
   client: ApiClient
+  epoch: number
+  runtime?: ChatState['runtime']
+  team: boolean
   expectedContent: string
   submitted?: boolean
 }
@@ -149,7 +157,17 @@ type TaskHandoff = {
   networkBaseline?: Promise<void>
   phase: 'initial' | 'history' | 'config' | 'done' | 'failed'
   /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
-  edit?: EditPreview
+  edit?: EditPreview & { message: ReturnType<typeof buildComposerMessage> }
+}
+
+function chatBusy(state: ChatState) {
+  return state.turnActive || state.permissions.length > 0 || state.computerUsePermissions.length > 0 ||
+    state.items.some(item => item.type === 'user' && item.pending)
+}
+
+function matchesEditRuntime(edit: EditPreview, live: ChatState, fallback: ChatState['runtime']) {
+  const current = live.runtime ?? fallback
+  return !live.antigravity && (edit.runtime ? runtimeMatches(current, edit.runtime) : !current)
 }
 
 const firstDeliveryNotice = '连接已更换，首条消息暂未确认。请先核对会话记录，再决定是否发送。'
@@ -169,10 +187,10 @@ const toggle = (set: ReadonlySet<string>, key: string) => {
 }
 
 export default function Chat() {
-  const { id, host, notificationAction, requestId } = useLocalSearchParams<{
+  const { id, host, notificationTap, requestId } = useLocalSearchParams<{
     id: string
     host?: string
-    notificationAction?: string
+    notificationTap?: string
     requestId?: string
   }>()
   // 不带 host 的链接（agentmates://chat/<id>）按当前电脑打开，与其他带 host 参数的页面一致；
@@ -184,7 +202,7 @@ export default function Chat() {
       key={`${hostId}:${id}`}
       id={id}
       hostId={hostId}
-      notificationAction={host ? notificationAction : undefined}
+      notificationTap={host ? notificationTap : undefined}
       notificationRequestId={requestId}
     />
   )
@@ -193,16 +211,19 @@ export default function Chat() {
 function ChatSession({
   id,
   hostId,
-  notificationAction,
+  notificationTap,
   notificationRequestId,
 }: {
   id: string
   hostId: string
-  notificationAction?: string
+  notificationTap?: string
   notificationRequestId?: string
 }) {
   const { client, host, credential, error: connectionError } = useConnection(hostId)
-  const { drafts, startPhone, phoneBusy, phoneError, phoneProject } = useApp()
+  const {
+    drafts, startPhone, phoneBusy, phoneError, phoneProject, registry,
+    ready: loadedRegistry, error: registryError,
+  } = useApp()
   const local = hostId === phoneId
   const colors = useColors()
   const insets = useSafeAreaInsets()
@@ -233,12 +254,17 @@ function ChatSession({
   const focused = useRef(false)
   // 在模型弹层里选过的模型：用它的显示名和上下文大小，其余时候只有模型 id。
   const [chosenModel, setChosenModel] = useState<Model | null>(null)
-  const [loaded, setState] = useState<ChatState & { owner?: ApiClient; taskNotifications?: unknown[] }>(() => createChatState(id))
-  const state = loaded.owner && loaded.owner !== client ? createChatState(id) : loaded
+  const [loaded, setState] = useState<ChatState & {
+    owner?: ApiClient
+    taskNotifications?: unknown[]
+    approval?: ReturnType<typeof selectToolApproval>
+  }>(() => createChatState(id))
+  const state: typeof loaded = loaded.owner && loaded.owner !== client ? createChatState(id) : loaded
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   // 续传、换路接回不重读历史和检查点。
   const [syncEpoch, setSyncEpoch] = useState(0)
   const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number }>()
+  const connectionEpoch = useRef(0)
   // 连着失败的建连次数：两次就不再等满十秒才提示。
   const [failures, setFailures] = useState(0)
   const [session, setSession] = useState<Session | null>(null)
@@ -265,7 +291,6 @@ function ChatSession({
   const [awayFromLatest, setAwayFromLatest] = useState(false)
   // 停在最新处附近：这时不开「保持阅读位置」，新内容由倒置列表自然贴底。
   const [atLatest, setAtLatest] = useState(true)
-  const [submission, setSubmission] = useState<{ requestId: string; error?: ChatState['error'] }>()
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([])
   const [backgroundTasks, setBackgroundTasks] = useState<BackgroundTask[]>([])
   const [ui, setUi] = useState<StepUi>(() => ({ expanded: new Set(), open: new Set(), closed: new Set(), revealed: new Set() }))
@@ -295,7 +320,8 @@ function ChatSession({
   const olderFailedRef = useRef(false)
   // 一次拖动里连续自动翻了几批，见 shouldPrefetchOlder。
   const autoBatches = useRef(0)
-  const notificationSeen = useRef(new Set<string>())
+  const notification = useRef<ReturnType<typeof takeNotificationApproval>>(undefined)
+  const onNotificationFocus = useRef<(() => void) | undefined>(undefined)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const mounted = useRef(true)
   const replaceComposer = useCallback((next: ComposerQueueState) => {
@@ -357,15 +383,52 @@ function ChatSession({
     mounted.current = true
     return () => {
       mounted.current = false
+      // 隐藏页面可能保留 ref。只有 Strict Mode 同步重装 effect 时仍属于本次点击。
+      if (notification.current) queueMicrotask(() => {
+        if (!mounted.current) notification.current = undefined
+      })
       clearTimeout(noticeTimer.current)
     }
   }, [])
 
+  useEffect(() => {
+    if (!notificationTap) return
+    const tap = notification.current ??= takeNotificationApproval(notificationTap)
+    if (tap && (tap.hostId !== hostId || tap.sessionId !== id || tap.requestId !== notificationRequestId))
+      notification.current = undefined
+    return () => {
+      if (mounted.current) notification.current = undefined
+    }
+  }, [notificationTap, hostId, id, notificationRequestId])
+  const selectedId = notificationTap && registry.selectedId
+  const registryReady = notificationTap && loadedRegistry && !registryError &&
+    !(local && selectedId === phoneId && phoneBusy && !host)
+  useEffect(() => {
+    if (!registryReady) return
+    if (!host || connectionError) notification.current = undefined
+    return () => {
+      if (mounted.current) notification.current = undefined
+    }
+  }, [registryReady, host, selectedId, connectionError])
+
   const registration = useRef<ReturnType<typeof registerSessionSender> | undefined>(undefined)
+  const activeApproval = useRef<ReturnType<typeof selectToolApproval>>(undefined)
   useEffect(() => {
     // An H5 page authenticated by its cookie or loopback address has credential ''.
     if (!client || credential === undefined) return
     let alive = true
+    // 同一请求离开后再显示、重连或明确拒绝后，都需要用户在当前卡片重新选择。
+    function selectApproval(value: ChatState) {
+      const next = selectToolApproval(hostId, value)
+      const previous = activeApproval.current
+      if (previous?.request !== next?.request || previous?.index !== next?.index || previous?.waiting !== next?.waiting)
+        activeApproval.current = next
+      return activeApproval.current
+    }
+    function refreshApproval() {
+      const approval = selectApproval(channel.state)
+      setState(previous => previous.approval === approval ? previous : { ...previous, approval })
+    }
     /** 本轮起止时间只在收到状态时记录：亲眼看到开始用本地时间，否则用消息时间。 */
     function trackTurn(value: ChatState) {
       const previous = clockRef.current
@@ -427,21 +490,19 @@ function ChatSession({
       onState: (value) => {
         if (alive) {
           if (local) {
-            // The system may pause JS timers. Use the live chat to wake the
-            // existing notification path only when a decision or turn changes.
-            const request = value.permissions[0]?.requestId
+            // 后台计时器可能暂停。通知跟随服务端活动列表的队首，即使卡片已切到下一条。
+            const request = value.permissions[0] && approvalKey(value.permissions[0])
             if (request !== pendingRequest || (wasRunning && !value.turnActive)) refreshDashboard()
             pendingRequest = request
             wasRunning = value.turnActive
           }
           checkFirstDelivery(value)
           if (value.error) cancelFirstTask(handoff.current)
-          setState({ ...value, owner: client, taskNotifications: channel.historyPage?.taskNotifications })
-          setSubmission(previous => {
-            if (!previous || !value.permissions.some(p => p.requestId === previous.requestId)) return undefined
-            const error = value.error
-            return error !== previous.error && error?.permissionType === 'tool' &&
-              error.requestId === previous.requestId && error.approvalOutcome === 'rejected' ? undefined : previous
+          setState({
+            ...value,
+            owner: client,
+            taskNotifications: channel.historyPage?.taskNotifications,
+            approval: selectApproval(value),
           })
           setHasOlder(Boolean(channel.historyPage?.page?.nextCursor))
           trackTurn(value)
@@ -450,22 +511,26 @@ function ChatSession({
       onConnection: (value) => {
         if (alive) {
           connectionRef.current = value
+          activeApproval.current = undefined
           setConnection(value)
           setSyncEpoch(channel.syncEpoch)
           setFailures(channel.failures)
           // 重新连上后，之前因为断线没翻成的可以再自动翻。
           if (value === 'ready') {
+            refreshApproval()
             // 续传会复用同一个 channel。同步更换登记，旧确认不能跨过重连。
             registered.reconnect()
-            setWorkbench(previous => ({ client, epoch: (previous?.epoch ?? 0) + 1 }))
+            connectionEpoch.current++
+            setWorkbench({ client, epoch: connectionEpoch.current })
             olderFailedRef.current = false
             setOlderFailed(false)
           }
           recovery.onConnection(value)
+          if (value === 'ready' || value === 'syncing' || value === 'connecting') return
+          notification.current = undefined
           // 订阅前的历史读取失败后，退避和重试开始都会通知 reconnecting。
           if (value === 'reconnecting' && handoff.current.phase === 'history' && channel.failures === 1) return
-          if (value !== 'ready' && value !== 'syncing' && value !== 'connecting')
-            cancelFirstTask(handoff.current)
+          cancelFirstTask(handoff.current)
         }
       },
       onError: (value) => {
@@ -482,6 +547,7 @@ function ChatSession({
       },
     })
     transport.current = channel
+    const stopApprovals = watchToolApprovals(hostId, id, refreshApproval)
     const registered = registerSessionSender(hostId, id, message => channel.send(message),
       request => channel.state.permissions.includes(request), client)
     registration.current = registered
@@ -507,7 +573,9 @@ function ChatSession({
       if (alive) setLinkPath(link?.path ?? null)
     })
     const stopPath = link?.onPathChange((path) => {
-      if (alive) setLinkPath(path)
+      if (!alive) return
+      notification.current = undefined
+      setLinkPath(path)
       if (path !== 'cf') channel.migrate()
     })
     // 历史重试可能先于探活完成，切网时立即撤销自动首发。
@@ -515,14 +583,23 @@ function ChatSession({
       () => {
         if (alive && hiddenAt === undefined) channel.resume(undefined, true)
       },
-      () => cancelFirstTask(handoff.current)
+      () => {
+        if (!alive) return
+        notification.current = undefined
+        cancelFirstTask(handoff.current)
+      }
     )
     if (handoff.current.task && !handoff.current.edit) handoff.current.networkBaseline = stopNetwork.baselineReady
     return () => {
       alive = false
+      activeApproval.current = undefined
+      stopApprovals()
       registered()
       registration.current = undefined
-      if (mounted.current) cancelFirstTask(handoff.current)
+      if (mounted.current) {
+        notification.current = undefined
+        cancelFirstTask(handoff.current)
+      }
       checkFirstDelivery()
       recovery.dispose()
       listener.remove()
@@ -562,25 +639,21 @@ function ChatSession({
     discovery.epoch === workbenchEpoch && discovery.owner === commandOwner
     ? discovery.commands : state.runtimeCommands
   const connectionNotice = useConnectionNotice(connection, failures)
-  const busy =
-    state.turnActive ||
-    state.permissions.length > 0 ||
-    state.computerUsePermissions.length > 0 ||
-    state.items.some((item) => item.type === 'user' && item.pending)
+  const busy = chatBusy(state)
   const workspaceMissing =
     session?.workspaceState === 'missing' ||
     session?.workspaceState === 'worktree_removed' ||
     session?.workDirExists === false
   const lean = session?.agentProfile === 'lean'
-  const approval = state.permissions[0]
+  // A disabled team blocks this edit. Never disarm the unrelated composer draft.
+  const editTeams = useTeamsSetting(rewindPreview?.team ? client : null, workbenchEpoch, false, () => {})
+  const teamEditBlocked = rewindPreview?.team && runSheetReasons({ lean, teams: editTeams, local }).team
+  const approval = state.approval?.request
+  const approvalPosition = state.approval && { index: state.approval.index + 1, total: state.permissions.length }
   const choices = approval && runtimeChoices(state, approval)
   // The shared question form submits answers or declines. Only mount it for a matching offer.
   const runtimeCard = approval && isRuntimeRequest(approval) &&
     !(choices?.kind === 'user-input' && choices.allow && choices.deny)
-  const uncertain = approval && state.error?.permissionType === 'tool' &&
-    state.error.requestId === approval.requestId && state.error.approvalOutcome === 'uncertain'
-  const approvalWaiting = uncertain ? '审批结果待确认，请同步会话。'
-    : approval && (approval.submitting || submission?.requestId === approval.requestId) ? '已提交，等待确认。' : undefined
   const pendingUser = state.items.some((item) => item.type === 'user' && item.pending)
   const waitingForDecision =
     state.permissions.length > 0 || state.computerUsePermissions.length > 0
@@ -643,10 +716,14 @@ function ChatSession({
   useFocusEffect(
     useCallback(() => {
       focused.current = true
+      onNotificationFocus.current?.()
       return () => {
         // push 工作区等页面时聊天仍挂载；失焦即停止自动续发并退回输入框。
         focused.current = false
-        if (mounted.current) cancelFirstTask(handoff.current)
+        if (mounted.current) {
+          notification.current = undefined
+          cancelFirstTask(handoff.current)
+        }
         restoreQueue(leaving.current)
       }
     }, [restoreQueue])
@@ -716,7 +793,7 @@ function ChatSession({
     client,
     sessionId: id,
     ready,
-    signal: JSON.stringify([state.teamPlanSignal, state.permissions.map(item => item.requestId)]),
+    signal: JSON.stringify([state.teamPlanSignal, state.permissions.map(approvalKey)]),
     inspecting: panel === 'team',
     turnActive: state.turnActive,
   })
@@ -764,6 +841,37 @@ function ChatSession({
     send: sendRaw,
     teamPlan: teamPlan.plan,
   })
+  // An ordinary leader request has no worker. A conflicting owner must block even
+  // a legacy card, where the server did not send a submitting flag or agentId.
+  function approvalOwner(request: PermissionRequest) {
+    if (!validApprovalIdentity(request)) return null
+    const owners = teamPlan.control?.members.filter(member => member.requestIds.includes(request.requestId))
+    if (!owners?.length) return undefined
+    const [worker] = owners
+    if (owners.length !== 1 || worker?.state !== 'waiting_approval') return null
+    const team = activity.team
+    if (team?.incarnationId && team.incarnationId === teamPlan.plan?.incarnationId) {
+      const members = team.members.filter(member => member.state !== '已退出')
+      const matches = members.filter(member => member.sessionId === worker.sessionId)
+      if (matches.length > 1) return null
+      if (request.agentId && members.some(member =>
+        (member.sessionId === worker.sessionId && member.id !== request.agentId) ||
+        (member.id === request.agentId && member.sessionId && member.sessionId !== worker.sessionId)
+      )) return null
+    }
+    return JSON.stringify([teamPlan.plan?.incarnationId, worker.sessionId])
+  }
+  const owner = approval && approvalOwner(approval)
+  // A matching team snapshot can arrive after the first countdown frame.
+  // Only legacy drafts need to fall back to the session from that snapshot.
+  const legacyOwner = approval?.agentId ? undefined : owner ?? undefined
+  // A temporary conflict must retire callbacks even when the same owner returns.
+  const binding = useMemo(() => ({ owner }), [owner])
+  const currentBinding = useRef(binding)
+  useEffect(() => { currentBinding.current = binding }, [binding])
+  const approvalWaiting = owner === null ? '审批来源待确认，请同步会话。'
+    : state.approval?.waiting === 'uncertain' || approval?.submitting ? '审批结果待确认，请同步会话。'
+    : state.approval?.waiting ? '已提交，等待确认。' : undefined
   // 队长这一轮结束了、已确认的成员还在跑：停止照样要给（同桌面的 background 停止）。
   const teamWorking =
     !state.turnActive &&
@@ -829,19 +937,24 @@ function ChatSession({
 
   const deliverPendingTask = useEffectEvent(() => {
     const value = handoff.current
+    const { task, edit } = value
     if (
-      !value.task || draftOwner.aborted || deleted.current ||
+      (!task && !edit) || draftOwner.aborted || deleted.current ||
       value.phase === 'done' ||
       value.phase === 'failed' ||
       !ready ||
       !session ||
-      state.configPending
+      state.configPending ||
+      (edit?.team && editTeams === 'unknown')
     )
       return
-    const edit = value.edit
+    const live = transport.current?.state
     const staleEdit = edit && (
-      client !== edit.client || session.id !== id ||
-      state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
+      client !== edit.client || session.id !== id || !live || live.sessionId !== id ||
+      connectionRef.current !== 'ready' || live.configPending || chatBusy(live) || live.backgroundTaskIds.length ||
+      teamEditBlocked || !matchesEditRuntime(edit, live, runtime) ||
+      state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId) ||
+      live.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
     )
     if (busy || workspaceMissing || staleEdit ||
         (!edit && (agy || session.id !== id || client?.host.id !== hostId || session.messageCount > 0 || lastUser))) {
@@ -851,7 +964,7 @@ function ChatSession({
       return
     }
     try {
-      const desired = value.task.runtime
+      const desired = task?.runtime
       if (desired && !runtimeMatches(state.runtime, desired)) {
         if (value.phase === 'config') {
           value.phase = 'failed'
@@ -865,9 +978,11 @@ function ChatSession({
         }
         return
       }
-      const message = buildComposerMessage(value.task.content, value.task.attachments, false,
-        edit?.sessionReferences ?? sessionTargets(value.task.references, hostId, id))
-      validateMessageSize(message, host?.auth ?? 'lan')
+      const message = edit?.message ?? (task && buildComposerMessage(
+        task.content, task.attachments, false, sessionTargets(task.references, hostId, id)
+      ))
+      if (!message) return
+      validateMessageSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan')
       value.phase = 'done'
       if (!transport.current?.send(message, { firstTask: !edit })) {
         throw new Error(edit ? '回退后未能发送，请复制修改内容并核对会话。' : '首条任务没发出去，确认连接后手动发送。')
@@ -899,29 +1014,46 @@ function ChatSession({
     return () => {
       active = false
     }
-  }, [ready, session, busy, workspaceMissing, state.configPending, state.runtime])
+  }, [ready, session, busy, workspaceMissing, state.configPending, state.runtime, target, editTeams])
 
   const respondToNotification = useEffectEvent(() => {
-    if (!ready || !notificationAction || !notificationRequestId || client?.host.id !== hostId) return
-    const key = `${notificationRequestId}:${notificationAction}`
-    if (notificationSeen.current.has(key)) return
-    notificationSeen.current.add(key)
-    const response = notificationPermissionResponse(state, notificationAction, notificationRequestId)
+    const tap = notification.current
+    if (!tap || !ready || !registryReady || !focused.current || !mounted.current || AppState.currentState !== 'active') return
+    notification.current = undefined
+    const channel = transport.current
+    if (!tap.current() || tap.token !== notificationTap || draftOwner.aborted || client?.host.id !== hostId ||
+        loaded.owner !== client || channel?.connection !== 'ready' || connectionRef.current !== 'ready') return
+    const request = state.permissions.find(item => item.requestId === tap.requestId)
+    const response = request && channel.state.permissions.includes(request) && approvalOwner(request) !== null &&
+      notificationPermissionResponse(channel.state, tap.action, tap.requestId, tap.requestInstanceId)
     if (!response) {
       setNotice('这条审批已经处理过，或者需要在会话里作答，请核对当前状态。')
       return
     }
-    if (dispatch(response)) setSubmission({ requestId: response.requestId, error: state.error })
+    dispatch(response)
   })
   useEffect(() => {
+    if (!notification.current) return
     let active = true
-    queueMicrotask(() => {
+    const cancel = () => { if (active) notification.current = undefined }
+    const respond = () => {
       if (active) respondToNotification()
+    }
+    onNotificationFocus.current = () => queueMicrotask(respond)
+    if (focused.current) queueMicrotask(respond)
+    // 等凭据时还没有 transport。此时失去前台也必须作废，冷启动则等第一次 active。
+    const listener = AppState.addEventListener('change', value => {
+      if (value === 'background') cancel()
+      if (value === 'active') respond()
     })
+    const blur = Platform.OS === 'android' ? AppState.addEventListener('blur', cancel) : undefined
     return () => {
       active = false
+      onNotificationFocus.current = undefined
+      listener.remove()
+      blur?.remove()
     }
-  }, [ready, notificationAction, notificationRequestId, state])
+  }, [ready, registryReady, notificationTap, state])
 
   /** 发出一条指令；失败原因写到调用处给的位置，同一个错误只显示一次。 */
   function dispatch(message: ClientMessage, report: (message: string) => void = setError) {
@@ -944,7 +1076,11 @@ function ChatSession({
   const send = (message: ClientMessage) => {
     const live = transport.current?.state
     if (message.type === 'permission_response' || message.type === 'ask_user_question_activity') {
-      if (!approval || approvalWaiting || approval.requestId !== message.requestId || live?.permissions[0] !== approval) return false
+      if (!live || !approval || approvalWaiting || approvalKey(approval) !== approvalKey(message) ||
+          activeApproval.current !== state.approval || currentBinding.current !== binding ||
+          connectionEpoch.current !== workbenchEpoch || connectionRef.current !== 'ready') return false
+      const current = selectToolApproval(hostId, live)
+      if (current?.request !== approval || current.waiting) return false
       if (message.type === 'permission_response' && isRuntimeRequest(approval) &&
           !acceptsRuntimeResponse(live, approval, message)) return false
     }
@@ -957,9 +1093,12 @@ function ChatSession({
 
   function respondToRuntime(action: 'allow' | 'deny' | 'always') {
     const response = action === 'always' && approval && choices?.alwaysLabel
-      ? { type: 'permission_response' as const, requestId: approval.requestId, allowed: true, rule: 'always' }
-      : notificationPermissionResponse(state, action, approval?.requestId)
-    if (response && send(response)) setSubmission({ requestId: response.requestId, error: state.error })
+      ? {
+          type: 'permission_response' as const, requestId: approval.requestId, allowed: true, rule: 'always',
+          ...(approval.requestInstanceId && { requestInstanceId: approval.requestInstanceId }),
+        }
+      : notificationPermissionResponse(state, action, approval?.requestId, approval?.requestInstanceId)
+    if (response) send(response)
   }
   /** 往前翻一批（两页）；in-flight 只认 ref，避免重复请求。更早的内容接在倒置列表末尾（画面顶部），阅读位置不动。 */
   function loadOlderBatch() {
@@ -1225,9 +1364,14 @@ function ChatSession({
   async function previewEdit(item: ChatItem) {
     const targetUserMessageId = persistedMessageId(item)
     const expectedContent = item.editableText
-    if (!client || !targetUserMessageId || expectedContent === undefined || busy || working || menuBusy) return
+    const channel = transport.current
+    if (!client || !channel || !targetUserMessageId || !expectedContent?.trim() || busy || working || menuBusy) return
+    const original = stripAgentTeamRequest(expectedContent)
     setMenuBusy('edit')
     try {
+      if (agy || channel.state.antigravity || (original.requested && lean)) {
+        throw new Error('当前运行环境不支持回退这条消息。')
+      }
       const preview = await client.post<RewindPreview>(
         `${sessionPath(id)}/rewind`,
         { targetUserMessageId, expectedContent, dryRun: true, mode: 'conversation' }
@@ -1236,11 +1380,14 @@ function ChatSession({
           !Number.isSafeInteger(preview.conversation?.messagesRemoved) || preview.conversation.messagesRemoved < 1) {
         throw new Error('回退目标已变化，请刷新会话。')
       }
-      if (mounted.current) {
-        const edit = { ...preview, expectedContent, client, sessionReferences: item.sessionReferences }
+      if (mounted.current && channel === transport.current) {
+        const edit = {
+          ...preview, expectedContent, client, runtime, epoch: workbenchEpoch,
+          team: original.requested, sessionReferences: item.sessionReferences,
+        }
         activeEdit.current = edit
         setRewindPreview(edit)
-        setEditText(visibleMessageText(expectedContent))
+        setEditText(original.content)
         openPanel('edit')
       }
     } catch (e) {
@@ -1252,27 +1399,41 @@ function ChatSession({
       if (mounted.current) setMenuBusy(null)
     }
   }
-  function editBlockedReason() {
+  function editBlockedReason(current: ChatState) {
     if (!rewindPreview || rewindPreview.submitted) return
-    if (!ready || !client) return '连接后才能回退。'
-    if (busy || state.configPending) return '请等待当前操作完成后再回退。'
+    if (!ready || !client || !session) return '连接后才能回退。'
+    if (workbenchEpoch !== rewindPreview.epoch) return '连接已变化，请重新选择消息。'
+    if (chatBusy(current) || current.configPending || current.backgroundTaskIds.length) return '请等待当前操作完成后再回退。'
     if (workspaceMissing) return '工作目录不可用，暂时无法重新发送。'
-    if (client !== rewindPreview.client || !state.items.some(item =>
+    if (teamEditBlocked) return teamEditBlocked
+    if (rewindPreview.team && editTeams === 'unknown') return '正在读取团队设置。'
+    if (!matchesEditRuntime(rewindPreview, current, runtime)) {
+      return '会话运行环境已变化，请核对后重试。'
+    }
+    if (client !== rewindPreview.client || session.id !== id || current.sessionId !== id || !current.items.some(item =>
       persistedMessageId(item) === rewindPreview.target.targetUserMessageId &&
-      item.editableText === rewindPreview.expectedContent
+      item.editableText === rewindPreview.expectedContent && sameReferences(item.sessionReferences, rewindPreview.sessionReferences)
     )) return '回退目标已变化，请重新选择消息。'
   }
-  const editBlocked = editBlockedReason()
+  const editBlocked = editBlockedReason(state)
   async function resendEdit() {
-    if (!client || !rewindPreview || activeEdit.current !== rewindPreview || editBlocked || working) return
-    const content = editText.trim()
+    if (!client || !rewindPreview || activeEdit.current !== rewindPreview || editBlocked || working ||
+        !mounted.current || draftOwner.aborted || deleted.current) return
+    const channel = transport.current
+    if (!channel || connectionEpoch.current !== rewindPreview.epoch || connectionRef.current !== 'ready') {
+      setSheetError('连接已变化，请重新选择消息。')
+      return
+    }
+    let message: ReturnType<typeof buildComposerMessage>
     try {
-      validateMessageSize(buildComposerMessage(content, [], false, rewindPreview.sessionReferences), client.host.auth)
+      const blocked = editBlockedReason(channel.state)
+      if (blocked) throw new Error(blocked)
+      message = buildComposerMessage(editText, [], rewindPreview.team, rewindPreview.sessionReferences)
+      validateMessageSize(message, client.host.auth)
     } catch (error) {
       setSheetError(errorText(error))
       return
     }
-    const channel = transport.current
     const { targetUserMessageId } = rewindPreview.target
     activeEdit.current = undefined
     setWorking(true)
@@ -1281,6 +1442,7 @@ function ChatSession({
       const result = await client.post<RewindPreview & { mode: string }>(`${sessionPath(id)}/rewind`, {
         targetUserMessageId,
         expectedContent: rewindPreview.expectedContent,
+        ...(rewindPreview.previewToken !== undefined && { previewToken: rewindPreview.previewToken }),
         mode: 'conversation',
       })
       if (!mounted.current) return
@@ -1290,7 +1452,11 @@ function ChatSession({
           result.conversation.messagesRemoved < 1 || (removed !== undefined && removed[0] !== targetUserMessageId)) {
         throw new Error('回退回执与当前会话不匹配')
       }
-      handoff.current = { task: { content, attachments: [] }, phase: 'initial', edit: rewindPreview }
+      if (connectionEpoch.current !== rewindPreview.epoch || !matchesEditRuntime(rewindPreview, channel.state, runtime)) {
+        setSheetError('会话运行环境已变化，修改内容未发送。请复制保存后核对会话。')
+        return
+      }
+      handoff.current = { phase: 'initial', edit: { ...rewindPreview, message } }
     } catch (e) {
       // HTTP 回退不受 WebSocket cseq 保护。只重读历史，不重试回退或推测应当补发。
       if (mounted.current) setSheetError(`${errorText(e)}。未确认回退，修改内容未发送。请复制保存后核对历史。`)
@@ -1914,20 +2080,21 @@ function ChatSession({
                 choices={choices?.kind === 'tool' ? choices : undefined}
                 waiting={approvalWaiting}
                 ready={ready}
-                total={state.permissions.length}
+                position={approvalPosition}
                 respond={respondToRuntime}
                 onStop={() => openPanel('stop')}
               />
             ) : (
               <Approval
-                key={approval.requestId}
+                key={approvalKey(approval)}
                 request={approval}
+                ownerKey={legacyOwner}
                 client={client}
                 runtime={runtime}
                 ready={ready && !approvalWaiting}
                 send={send}
                 serverError={state.error}
-                position={{ index: 1, total: state.permissions.length }}
+                position={approvalPosition}
                 onStop={() => openPanel('stop')}
                 workDir={session?.workDir ?? undefined}
               />

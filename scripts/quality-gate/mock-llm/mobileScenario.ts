@@ -43,7 +43,7 @@ export function startLocalRuntimeTest(
   const { signal } = abort
   let transport: SessionTransport | undefined
   let phase: LocalRuntimeTestState['phase'] = 'connecting'
-  let requestId: string | undefined
+  let offered: WriteRequest | undefined
   let decision: Decision | undefined
   let baseline: number | undefined
 
@@ -101,7 +101,8 @@ export function startLocalRuntimeTest(
     const [pending] = chat.permissions
     const request = pending && expectedWrite(pending, workDir) ? pending : undefined
     if (chat.computerUsePermissions.length || chat.permissions.length > 1 ||
-        (pending && !request) || (request && requestId && requestId !== request.requestId))
+        (pending && !request) || (request && offered &&
+          (offered.requestId !== request.requestId || offered.requestInstanceId !== request.requestInstanceId)))
       return fail('收到与本次测试不符的审批请求')
     // 只有 message_complete 会递增 usageRevision，停止或断线后的 idle 不算完成。
     if (chat.usageRevision !== baseline) {
@@ -110,7 +111,7 @@ export function startLocalRuntimeTest(
       return
     }
     if (request && !decision) {
-      requestId = request.requestId
+      offered = request
       publish({ phase: 'approval', request })
     } else {
       publish({ phase: 'running' })
@@ -119,7 +120,7 @@ export function startLocalRuntimeTest(
 
   function decide(action: Decision) {
     if (signal.aborted || !transport || phase !== 'approval' || decision) return false
-    const message = notificationPermissionResponse(transport.state, action, requestId)
+    const message = notificationPermissionResponse(transport.state, action, offered?.requestId, offered?.requestInstanceId)
     if (!message || !transport.send(message)) {
       fail('审批提交失败，无法确认执行结果')
       return false

@@ -190,9 +190,10 @@ describe('provider info and pinned assets', () => {
     const items = installItems(pin.spec, 'darwin-arm64')
     const senseVoice = installItems(SENSEVOICE_MODEL, 'darwin-arm64')
 
+    const modelPaths = [...pin.files].map(([path]) => path)
     // The same pinned runtime and VAD as SenseVoice, installed again into this model's own directory.
     expect(items.map(item => item.target)).toEqual([
-      'sherpa-onnx-node', 'sherpa-onnx-darwin-arm64', ...pin.files.map(([path]) => path), 'silero_vad.onnx',
+      'sherpa-onnx-node', 'sherpa-onnx-darwin-arm64', ...modelPaths, 'silero_vad.onnx',
     ])
     expect(items.slice(0, 2)).toEqual(senseVoice.slice(0, 2))
     expect(items.at(-1)).toEqual(senseVoice.at(-1))
@@ -290,7 +291,8 @@ describe('prepare', () => {
     expect(downloading.some(state => state.resource === 'model.int8.onnx' && state.source?.startsWith('http://127.0.0.1'))).toBe(true)
 
     const layout = modelLayout(dataRoot, 'sensevoice')
-    expect(await readFile(join(layout.models, 'tokens.txt'))).toEqual(assets!.byTarget['tokens.txt']!.content)
+    const tokens = await readFile(join(layout.models, 'tokens.txt'))
+    expect(assets?.byTarget['tokens.txt']?.content.equals(tokens)).toBe(true)
     expect(await readFile(join(layout.runtimeRoot, 'node_modules', 'sherpa-onnx-node', 'sherpa-onnx.js'), 'utf8')).toBe('module.exports = {}')
     expect(await readFile(join(layout.runtimeRoot, 'node_modules', 'sherpa-onnx-test-arch', 'sherpa-onnx.node'), 'utf8')).toBe('native-bytes')
     // No tarballs or staging directories are left behind.
@@ -334,7 +336,8 @@ describe('prepare', () => {
     expect((await provider.preparation.status()).phase).toBe('unprepared')
     await prepareCollecting(provider)
     expect(await provider.preparation.status()).toEqual({ phase: 'ready' })
-    expect(await readFile(model)).toEqual(assets!.byTarget['model.int8.onnx']!.content)
+    const repaired = await readFile(model)
+    expect(assets?.byTarget['model.int8.onnx']?.content.equals(repaired)).toBe(true)
 
     await rm(join(layout.models, 'tokens.txt'))
     expect((await provider.preparation.status()).phase).toBe('unprepared')
@@ -374,7 +377,8 @@ describe('prepare', () => {
     const runtimeBytes = assets!.items.slice(0, 2).reduce((sum, item) => sum + item.asset.bytes, 0)
     expect(resumed?.resumedFromBytes).toBe(runtimeBytes + partial)
     expect(assets!.byTarget['model.int8.onnx']!.fixture.gets().at(-1)?.range).toBe(`bytes=${partial}-`)
-    expect(await readFile(join(layout.models, 'model.int8.onnx'))).toEqual(assets!.byTarget['model.int8.onnx']!.content)
+    const downloaded = await readFile(join(layout.models, 'model.int8.onnx'))
+    expect(assets?.byTarget['model.int8.onnx']?.content.equals(downloaded)).toBe(true)
     expect(await provider.preparation.status()).toEqual({ phase: 'ready' })
   })
 
@@ -580,7 +584,8 @@ describe('LLM speech models', () => {
     expect(states.at(-1)).toEqual({ phase: 'ready' })
     const layout = modelLayout(dataRoot, spec.dirName)
     for (const file of files) {
-      expect(await readFile(join(layout.models, ...file.target.split('/')))).toEqual(assets.byTarget[file.target]!.content)
+      const installed = await readFile(join(layout.models, ...file.target.split('/')))
+      expect(assets.byTarget[file.target]?.content.equals(installed), file.target).toBe(true)
     }
     const manifest = JSON.parse(await readFile(layout.manifest, 'utf8')) as { files: Array<{ name: string }> }
     expect(manifest.files.map(entry => entry.name)).toContain(`models/${tokenizerDir}/vocab.json`)

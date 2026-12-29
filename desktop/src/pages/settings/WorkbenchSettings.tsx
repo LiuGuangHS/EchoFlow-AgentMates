@@ -5,6 +5,7 @@ import { SelectField } from '@/components/ui/SelectField'
 import { getDesktopHost, type DesktopLaunchAtLogin } from '@/lib/desktopHost'
 import { useTranslation } from '@/i18n'
 import { playCompletionSound } from '@/lib/completionSound'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { useWorkbenchPreferences, setWorkbenchPreference } from '@/stores/workbenchPreferences'
 
 function LaunchSettings() {
@@ -50,8 +51,9 @@ export function WorkbenchSettings({ mobile = false }: { mobile?: boolean }) {
   const t = useTranslation()
   const { sidebarPosition, activityDisplay, completionSound, fileLinkAction } = useWorkbenchPreferences()
   const desktop = !mobile && getDesktopHost().isDesktop
+  const hasSidebar = !mobile || !!getPhoneWorkspace()
   return <>
-    {!mobile && <SettingsRow title={t('settings.general.sidebarPosition')}>
+    {hasSidebar && <SettingsRow title={t('settings.general.sidebarPosition')}>
       <SelectField<'left' | 'right'> labelHidden label={t('settings.general.sidebarPosition')} value={sidebarPosition}
         options={[{ value: 'left', label: t('settings.general.sidebarLeft') }, { value: 'right', label: t('settings.general.sidebarRight') }]}
         onChange={position => setWorkbenchPreference('sidebarPosition', position)} />

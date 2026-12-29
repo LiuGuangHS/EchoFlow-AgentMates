@@ -25,6 +25,23 @@ describe('DiffViewer', () => {
     useUIStore.setState({ theme: 'white' })
   })
 
+  it('keeps original input and word differences when only line endings change', () => {
+    render(<DiffViewer filePath="source.ts" oldString={'a\r\nb'} newString={'a\nb\n'} />)
+    expect(screen.getByText('+0')).toBeVisible()
+    expect(screen.getByText('−0')).toBeVisible()
+    expect(diffViewerMock).toHaveBeenCalledWith(expect.objectContaining({
+      oldValue: 'a\r\nb', newValue: 'a\nb\n', compareMethod: 'WORDS',
+    }))
+  })
+
+  it('keeps the original preview available without guessed totals on large replacements', () => {
+    const oldString = 'first\n'.repeat(1024)
+    const newString = 'second\n'.repeat(1024)
+    render(<DiffViewer filePath="source.ts" oldString={oldString} newString={newString} />)
+    expect(screen.queryByText(/^[+−]\d+$/)).toBeNull()
+    expect(diffViewerMock).toHaveBeenCalledWith(expect.objectContaining({ oldValue: oldString, newValue: newString }))
+  })
+
   it('passes the current app theme to the underlying diff renderer', () => {
     const { rerender } = render(
       <DiffViewer filePath="src/example.ts" oldString="const a = 1" newString="const a = 2" />,

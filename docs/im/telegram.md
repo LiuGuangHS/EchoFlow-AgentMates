@@ -95,13 +95,13 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 ## 常见问题
 
-**adapter 启动时报缺少 Token**：`TELEGRAM_BOT_TOKEN` 和 `~/.claude/adapters.json` 里的 `telegram.botToken` 都没生效，回设置页把 Token 填好并保存。
+**adapter 启动时报缺少 Token**：`TELEGRAM_BOT_TOKEN` 和 当前数据目录中的 `adapters.json` 里的 `telegram.botToken` 都没生效，回设置页把 Token 填好并保存。
 
 **设置页能打开但机器人没反应**：源码运行时 webapp 只负责写配置，不会自动拉起 `bun run telegram`；发布版桌面端才会通过 sidecar 自动启动。
 
 **发消息提示未授权**：检查是否已生成配对码、码是否还在 60 分钟有效期内、是否发到了正确的机器人私聊里。
 
-**重启后会话没接回来**：检查 `~/.claude/adapter-sessions.json` 能否正常写入，以及桌面端里那条会话是否还在。
+**重启后会话没接回来**：确认原会话仍存在，主机使用相同的数据目录且能读写其中的 `adapter-sessions.json`。升级后若提示重新选择，发 `/sessions` 查看历史，再发 `/resume <编号>`。
 
 ## 源码入口
 

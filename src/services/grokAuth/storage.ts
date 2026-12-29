@@ -155,7 +155,7 @@ function stringField(
 function optionalString(
   record: Record<string, unknown>,
   target: keyof GrokOAuthTokens,
-  source = target,
+  source: string = target,
 ): Partial<GrokOAuthTokens> {
   const value = stringField(record, target, source)
   return value ? { [target]: value } : {}

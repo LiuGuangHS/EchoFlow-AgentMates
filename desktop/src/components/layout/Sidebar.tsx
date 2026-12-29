@@ -4,7 +4,8 @@ import { runSessionMarkdown } from '@/lib/sessionMarkdown'
 import { useSessionPins } from './useSessionPins'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { forwardRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
-import { Archive, Bell, CalendarClock, Check, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, MessageSquare, Pencil, Pin, PinOff, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
+import { Menu } from '@base-ui/react/menu'
+import { Archive, ArrowDown, ArrowUp, Bell, CalendarClock, Check, Clock, Ellipsis, Folder, FolderOpen, FolderPlus, GitBranch, ListChecks, MessageSquare, Pencil, Pin, PinOff, RefreshCw, RotateCcw, Search, Settings, Smartphone, SquarePen, Store, Trash2, X } from 'lucide-react'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
@@ -96,11 +97,22 @@ const ICON_STROKE = 1.75
 const PROJECT_GROUP_VISIBLE_COUNT = SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT
 // Long enough to notice a mistaken archive and take it back.
 const ARCHIVE_UNDO_DURATION_MS = 6000
+// Toast actions can outlive the sidebar. Match the exact action, even when
+// several toasts share the same label or the next host reuses the session ID.
+const archiveUndoOwners = new WeakMap<() => void, AbortSignal>()
 
-type SidebarHeaderMenuType = 'main' | 'organize' | 'sort' | 'create'
+function dismissExpiredArchiveUndos() {
+  const { toasts, removeToast } = useUIStore.getState()
+  for (const { id, action } of toasts) {
+    if (action && archiveUndoOwners.get(action.onClick)?.aborted) removeToast(id)
+  }
+}
+
+type SidebarHeaderMenuType = 'main' | 'organize' | 'sort'
 
 type ProjectGroup = {
   key: string
+  archiveRoot: string
   title: string
   subtitle: string | null
   workDir: string | undefined
@@ -204,7 +216,7 @@ export function Sidebar({
   const [locateProject, setLocateProject] = useState<string | null>(null)
   const [archiveView, setArchiveView] = useState<{ projectRoot?: string } | null>(null)
   const [projectContextMenu, setProjectContextMenu] = useState<{ key: string; x: number; y: number } | null>(null)
-  const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: SidebarHeaderMenuType; x: number; y: number } | null>(null)
+  const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: 'main'; x: number; y: number } | { type: 'create' } | null>(null)
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
@@ -214,12 +226,12 @@ export function Sidebar({
   const [renameValue, setRenameValue] = useState('')
   const [lastSelectedSessionId, setLastSelectedSessionId] = useState<string | null>(null)
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
-  const [collapsedProjectKeys, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
-  const [projectOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
+  const [storedCollapsed, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
+  const [storedOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
   const { ids: pinnedIds, saving: savingPin, toggle: togglePin, forget: forgetPins, canPin } = useSessionPins(desktopUiPreferencesRequest)
   const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds])
-  const [pinnedProjectKeys, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
-  const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
+  const [storedPins, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
+  const [storedHidden, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
   const [projectOrganization, setProjectOrganizationState] = useState<SidebarProjectOrganization>(() => readStoredProjectOrganization())
   const [projectSortBy, setProjectSortByState] = useState<SidebarProjectSortBy>(() => readStoredProjectSortBy())
   const [draggingProjectKey, setDraggingProjectKey] = useState<string | null>(null)
@@ -294,13 +306,14 @@ export function Sidebar({
     if (!sidebarOpen || (touch && activeModal)) closeAllSidebarMenus()
   }, [sidebarOpen, touch, activeModal, closeAllSidebarMenus])
 
+  const createOpen = projectHeaderMenu?.type === 'create'
   const menuOpen = !!(contextMenu || projectContextMenu || projectHeaderMenu || projectHeaderSubmenu)
   // Each menu already stops propagation on its own container, so listing them
   // as "inside" reproduces the previous behavior. `triggerRef` covers the two
   // project-header buttons: without it their own click would reopen the menu
   // this hook just closed.
   useDismissable({
-    open: !touch && menuOpen,
+    open: !touch && !createOpen && menuOpen,
     refs: [sessionContextMenuRef, projectContextMenuRef, projectHeaderMenuRef, projectHeaderSubmenuRef],
     triggerRef: projectHeaderActionsRef,
     onDismiss: closeAllSidebarMenus,
@@ -313,6 +326,26 @@ export function Sidebar({
     () => groupByProject(filteredSessions, projectSortBy, resolveProjectDisplayName, projectArchivedTotals),
     [filteredSessions, projectDisplayNameRevision, projectSortBy, projectArchivedTotals],
   )
+  // A paired host can change the spelling of a root between snapshots. Resolve
+  // aliases to the current original path and retain keys for unloaded projects.
+  const { projectOrder, pinnedProjectKeys, hiddenProjectKeys, collapsedProjectKeys, currentProjectKey } = useMemo(() => {
+    if (!workspace) return {
+      projectOrder: storedOrder,
+      pinnedProjectKeys: storedPins,
+      hiddenProjectKeys: storedHidden,
+      collapsedProjectKeys: storedCollapsed,
+      currentProjectKey: (key: string) => key,
+    }
+    const roots = new Map(projectGroups.map(({ key }) => [normalizePathKey(key), key]))
+    const currentProjectKey = (key: string) => roots.get(normalizePathKey(key)) ?? key
+    return {
+      projectOrder: [...new Set(storedOrder.map(currentProjectKey))],
+      pinnedProjectKeys: new Set([...storedPins].map(currentProjectKey)),
+      hiddenProjectKeys: new Set([...storedHidden].map(currentProjectKey)),
+      collapsedProjectKeys: new Set([...storedCollapsed].map(currentProjectKey)),
+      currentProjectKey,
+    }
+  }, [workspace, projectGroups, storedOrder, storedPins, storedHidden, storedCollapsed])
   const orderedProjectGroups = useMemo(
     () => applyProjectOrder(projectGroups, projectOrder, pinnedProjectKeys, projectOrganization, projectSortBy),
     [projectGroups, projectOrder, pinnedProjectKeys, projectOrganization, projectSortBy],
@@ -323,6 +356,9 @@ export function Sidebar({
       !hiddenProjectKeys.has(project.key)
     ))
   }, [hiddenProjectKeys, orderedProjectGroups])
+  const searchableProjects = useMemo(() => visibleProjectGroups.filter(
+    project => project.sessions.length > 0 || (projectSessionTotals[project.key] ?? 0) > 0,
+  ), [visibleProjectGroups, projectSessionTotals])
   /**
    * 任务视图和「整理侧边栏 → 按时间顺序」是同一个状态：铃铛亮 ⟺ 组织方式是
    * `time`。这个选项本来就承诺按时间排，此前却仍旧按工作区分组，两个入口指向
@@ -343,8 +379,8 @@ export function Sidebar({
   )
   const pinnedRows = useMemo(() => pinnedIds.flatMap(id => {
     const row = sessionsById.get(id)
-    return row && !row.archived && !hiddenProjectKeys.has(getSessionProjectKey(row)) ? [row] : []
-  }), [pinnedIds, sessionsById, hiddenProjectKeys])
+    return row && !row.archived && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(row))) ? [row] : []
+  }), [pinnedIds, sessionsById, hiddenProjectKeys, currentProjectKey])
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>()
     for (const tab of tabs) {
@@ -372,11 +408,11 @@ export function Sidebar({
     // 隐藏的项目在任务视图里也要隐藏，否则两个视图对「有哪些会话」说法不一致。
     const visibleSessions = hiddenProjectKeys.size === 0
       ? filteredSessions
-      : filteredSessions.filter((session) => !hiddenProjectKeys.has(getSessionProjectKey(session)))
+      : filteredSessions.filter((session) => !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(session))))
     // `clockMinute` only schedules the regrouping; the buckets read the clock now.
     void clockMinute
     return buildSidebarTaskGroups(visibleSessions.filter(row => !pinned.has(row.id)), runningSessionIds, Date.now())
-  }, [clockMinute, filteredSessions, hiddenProjectKeys, isTaskView, pinned, runningSessionIds])
+  }, [clockMinute, currentProjectKey, filteredSessions, hiddenProjectKeys, isTaskView, pinned, runningSessionIds])
   const displayedGroups = useMemo(() => pinnedRows.length
     ? [{ id: 'pinned' as const, sessions: pinnedRows }, ...taskGroups] : taskGroups, [pinnedRows, taskGroups])
   const filteredSessionIds = useMemo(() => [
@@ -436,7 +472,7 @@ export function Sidebar({
   const restoreHiddenProjectForWorkDir = useCallback((workDir: string | null | undefined) => {
     if (!workDir) return
     setHiddenProjectKeys((current) => {
-      const next = new Set([...current].filter((projectKey) => !projectPathMatches(projectKey, workDir)))
+      const next = new Set([...current].filter((projectKey) => !projectPathMatches(projectKey, workDir, !!workspace)))
       if (next.size === current.size) return current
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(
         projectOrder,
@@ -447,7 +483,7 @@ export function Sidebar({
       ))
       return next
     })
-  }, [persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy])
+  }, [persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, workspace])
 
   useEffect(() => {
     if (!desktopUiPreferencesRequest) return
@@ -535,16 +571,11 @@ export function Sidebar({
     }, 0)
   }, [])
 
-  const handleProjectDrop = useCallback((event: React.DragEvent<HTMLElement>, targetProjectKey: string) => {
-    event.preventDefault()
-    const sourceProjectKey = draggingProjectKey || event.dataTransfer.getData('text/plain')
-    const dropPosition = projectDropTarget?.key === targetProjectKey
-      ? projectDropTarget.position
-      : getProjectDropPosition(event)
+  const moveProject = useCallback((sourceProjectKey: string, targetProjectKey: string, dropPosition: 'before' | 'after') => {
+    setProjectContextMenu(null)
     if (!sourceProjectKey || sourceProjectKey === targetProjectKey ||
       !orderedProjectGroups.some(project => project.key === sourceProjectKey) ||
       pinnedProjectKeys.has(sourceProjectKey) !== pinnedProjectKeys.has(targetProjectKey)) {
-      clearProjectDragState()
       return
     }
 
@@ -552,19 +583,28 @@ export function Sidebar({
       const next = new Set(moveProjectKey([...pinnedProjectKeys], sourceProjectKey, targetProjectKey, dropPosition))
       setPinnedProjectKeys(next)
       persistSidebarProjectPreferences(buildSidebarProjectPreferences(projectOrder, next, hiddenProjectKeys, projectOrganization, projectSortBy))
-      clearProjectDragState()
       return
     }
+    const loadedOrder = orderedProjectGroups.filter(project => !pinnedProjectKeys.has(project.key)).map(project => project.key)
     const nextOrder = moveProjectKey(
-      orderedProjectGroups.filter(project => !pinnedProjectKeys.has(project.key)).map(project => project.key),
+      workspace ? [...new Set([...projectOrder, ...loadedOrder])] : loadedOrder,
       sourceProjectKey,
       targetProjectKey,
       dropPosition,
     )
     setProjectOrder(nextOrder)
     persistSidebarProjectPreferences(buildSidebarProjectPreferences(nextOrder, pinnedProjectKeys, hiddenProjectKeys, projectOrganization, projectSortBy))
+  }, [hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, workspace])
+
+  const handleProjectDrop = useCallback((event: React.DragEvent<HTMLElement>, targetProjectKey: string) => {
+    event.preventDefault()
+    const sourceProjectKey = draggingProjectKey || event.dataTransfer.getData('text/plain')
+    const dropPosition = projectDropTarget?.key === targetProjectKey
+      ? projectDropTarget.position
+      : getProjectDropPosition(event)
+    moveProject(sourceProjectKey, targetProjectKey, dropPosition)
     clearProjectDragState()
-  }, [clearProjectDragState, draggingProjectKey, hiddenProjectKeys, orderedProjectGroups, persistSidebarProjectPreferences, pinnedProjectKeys, projectDropTarget, projectOrder, projectOrganization, projectSortBy])
+  }, [clearProjectDragState, draggingProjectKey, moveProject, projectDropTarget])
 
   const openDraftForWorkDir = useCallback((workDir?: string) => {
     closeAllSidebarMenus()
@@ -572,11 +612,13 @@ export function Sidebar({
     // the immutable agent profile in the new-chat composer.
     useUIStore.getState().startNewSessionDraft(workDir)
     const draft = useUIStore.getState().newSessionDraft
-    restoreHiddenProjectForWorkDir(draft?.workDir ?? workDir)
-    // An empty draft has just moved to the requested project. Only one holding
-    // unsent content stays where it was, and that is worth saying.
-    if (draft && workDir !== undefined && draft.workDir !== workDir) {
-      addToast({ type: 'info', message: t('sidebar.draftResumed') })
+    // A phone draft can target a different folder, even from the blank origin.
+    restoreHiddenProjectForWorkDir(draft?.origin ?? draft?.workDir ?? workDir)
+    if (draft?.hasContent && workDir !== undefined) {
+      const sameProject = draft.origin === undefined
+        ? draft.workDir === workDir
+        : normalizePathKey(draft.origin) === normalizePathKey(workDir)
+      if (!sameProject) addToast({ type: 'info', message: t('sidebar.draftResumed') })
     }
     useSessionStore.getState().setActiveSession(null)
     useTabStore.getState().setActiveTab(null)
@@ -590,9 +632,8 @@ export function Sidebar({
     const currentSession = currentTabId
       ? useSessionStore.getState().sessions.find((s) => s.id === currentTabId)
       : null
-    const workDir = getSessionSeedWorkDir(currentSession)
-      ?? (!currentTabId ? useUIStore.getState().newSessionDraft?.workDir : undefined)
-    void openDraftForWorkDir(workDir)
+    // With no chat selected, let the store keep the mounted composer and its origin.
+    openDraftForWorkDir(getSessionSeedWorkDir(currentSession))
   }, [openDraftForWorkDir])
   const newSessionRequest = useUIStore((s) => s.newSessionRequest)
   const handledNewSessionRequest = useRef(newSessionRequest)
@@ -602,15 +643,24 @@ export function Sidebar({
     createSessionInCurrentProject()
   }, [createSessionInCurrentProject, newSessionRequest])
 
-  const openProjectHeaderMenu = useCallback((event: React.MouseEvent, type: SidebarHeaderMenuType) => {
+  const setCreateOpen = useCallback((open: boolean) => {
+    if (open) {
+      closeAllSidebarMenus()
+      setProjectHeaderMenu({ type: 'create' })
+    } else {
+      setProjectHeaderMenu(current => current?.type === 'create' ? null : current)
+    }
+  }, [closeAllSidebarMenus])
+
+  const openProjectHeaderMenu = useCallback((event: React.MouseEvent) => {
     event.stopPropagation()
     const rect = event.currentTarget.getBoundingClientRect()
-    const width = type === 'create' ? 250 : 270
+    const width = 270
     setProjectContextMenu(null)
     setContextMenu(null)
     setProjectHeaderSubmenu(null)
     setProjectHeaderMenu({
-      type,
+      type: 'main',
       x: Math.max(10, Math.min(rect.right - width, window.innerWidth - width - 10)),
       y: rect.bottom + 8,
     })
@@ -913,6 +963,7 @@ export function Sidebar({
     setPendingDeleteSessionId(null)
     setPendingBatchDeleteSessionIds(null)
     setIsDeleting(false)
+    setIsBatchArchiving(false)
   }), [])
 
   const handleDelete = useCallback((id: string) => {
@@ -920,30 +971,38 @@ export function Sidebar({
     setPendingDeleteSessionId(id)
   }, [])
 
-  const restoreArchivedSessions = useCallback(async (ids: string[]) => {
-    const { failures } = await setSessionsArchived(ids, false)
-    if (failures.length > 0) addToast({ type: 'error', message: t('sidebar.archiveRestoreFailed') })
+  const showArchiveUndo = useCallback((owner: AbortSignal, ids: string[], message: string) => {
+    const undo = async () => {
+      if (owner.aborted) return
+      const { failures } = await setSessionsArchived(ids, false)
+      if (!owner.aborted && failures.length > 0) addToast({ type: 'error', message: t('sidebar.archiveRestoreFailed') })
+    }
+    archiveUndoOwners.set(undo, owner)
+    owner.addEventListener('abort', dismissExpiredArchiveUndos, { once: true })
+    addToast({
+      type: 'success',
+      message,
+      duration: ARCHIVE_UNDO_DURATION_MS,
+      action: { label: t('common.undo'), onClick: undo },
+    })
   }, [addToast, setSessionsArchived, t])
 
   const handleArchive = useCallback(async (id: string) => {
+    const owner = connectionSignal()
     setContextMenu(null)
     const title = sessions.find((session) => session.id === id)?.title || t('tabs.untitled')
     try {
       await setSessionArchived(id, true)
     } catch (error) {
+      if (owner.aborted) return
       addToast({
         type: 'error',
         message: t(error instanceof ApiError && error.status === 409 ? 'sidebar.archiveBusy' : 'sidebar.archiveFailed'),
       })
       return
     }
-    addToast({
-      type: 'success',
-      message: t('sidebar.archivedToast', { title }),
-      duration: ARCHIVE_UNDO_DURATION_MS,
-      action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions([id]) },
-    })
-  }, [addToast, restoreArchivedSessions, sessions, setSessionArchived, t])
+    if (!owner.aborted) showArchiveUndo(owner, [id], t('sidebar.archivedToast', { title }))
+  }, [addToast, sessions, setSessionArchived, showArchiveUndo, t])
 
   const confirmDelete = useCallback(async () => {
     if (!pendingDeleteSessionId || isDeleting) return
@@ -1007,6 +1066,7 @@ export function Sidebar({
   }, [closeAllSidebarMenus, handleExitBatchMode, isBatchMode])
 
   const handleBatchArchive = useCallback(async (ids: string[]) => {
+    const owner = connectionSignal()
     // Running or waiting sessions would be refused one by one; skip them up
     // front and count them with the server's refusals.
     const busyIds = ids.filter((id) => runningSessionIds.has(id) || attentionSessionIds.has(id))
@@ -1016,13 +1076,9 @@ export function Sidebar({
       const { successes, failures } = eligibleIds.length > 0
         ? await setSessionsArchived(eligibleIds, true)
         : { successes: [], failures: [] }
+      if (owner.aborted) return
       if (successes.length > 0) {
-        addToast({
-          type: 'success',
-          message: t('sidebar.batchArchiveSucceeded', { count: successes.length }),
-          duration: ARCHIVE_UNDO_DURATION_MS,
-          action: { label: t('common.undo'), onClick: () => void restoreArchivedSessions(successes) },
-        })
+        showArchiveUndo(owner, successes, t('sidebar.batchArchiveSucceeded', { count: successes.length }))
       }
       const failedCount = busyIds.length + failures.length
       if (failedCount > 0) {
@@ -1031,9 +1087,9 @@ export function Sidebar({
         handleExitBatchMode()
       }
     } finally {
-      setIsBatchArchiving(false)
+      if (!owner.aborted) setIsBatchArchiving(false)
     }
-  }, [addToast, attentionSessionIds, handleExitBatchMode, restoreArchivedSessions, runningSessionIds, setSessionsArchived, t])
+  }, [addToast, attentionSessionIds, handleExitBatchMode, runningSessionIds, setSessionsArchived, showArchiveUndo, t])
 
   const requestBatchDelete = useCallback((ids: string[]) => {
     if (ids.length === 0) return
@@ -1099,7 +1155,7 @@ export function Sidebar({
       return
     }
     setCollapsedProjectKeys((current) => {
-      const next = new Set(current)
+      const next = new Set([...current].map(currentProjectKey))
       if (next.has(projectKey)) {
         next.delete(projectKey)
       } else {
@@ -1108,7 +1164,7 @@ export function Sidebar({
       writeStoredProjectCollapsed(next)
       return next
     })
-  }, [])
+  }, [currentProjectKey])
 
   const toggleProjectSessionExpansion = useCallback((projectKey: string) => {
     setExpandedProjectKeys((current) => {
@@ -1142,7 +1198,7 @@ export function Sidebar({
   }, [])
 
   useEffect(() => {
-    if (!isBatchMode || (touch && menuOpen)) return
+    if (!isBatchMode || (touch && menuOpen) || createOpen || projectEditor?.mode === 'create') return
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
@@ -1160,7 +1216,7 @@ export function Sidebar({
 
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, menuOpen, selectSessions, touch])
+  }, [filteredSessionIds, handleExitBatchMode, isBatchMode, menuOpen, selectSessions, touch, createOpen, projectEditor?.mode])
 
   return (
     <aside
@@ -1394,8 +1450,11 @@ export function Sidebar({
                   batchLabel={isBatchMode ? t('sidebar.batchExit') : t('sidebar.batchManage')}
                   batchActive={isBatchMode}
                   onToggleBatch={isBatchMode ? handleExitBatchMode : enterBatchMode}
-                  onOpenMenu={(event) => openProjectHeaderMenu(event, 'main')}
-                  onOpenCreate={(event) => openProjectHeaderMenu(event, 'create')}
+                  onOpenMenu={openProjectHeaderMenu}
+                  createOpen={createOpen}
+                  onCreateOpenChange={setCreateOpen}
+                  onCreateBlank={() => openDraftForWorkDir('')}
+                  onUseExistingFolder={workspace ? undefined : openProjectCreator}
                   actionsRef={projectHeaderActionsRef}
                 />
               )}
@@ -1794,11 +1853,19 @@ export function Sidebar({
         if (!project) return null
         const pinned = pinnedProjectKeys.has(project.key)
         const hidden = hiddenProjectKeys.has(project.key)
+        const sameName = touch && visibleProjectGroups.some(group => group !== project && group.title === project.title)
+        // Pinned projects keep their own order even when other projects sort by name.
+        const movable = touch && (pinned || projectOrganization === 'recentProject')
+          ? visibleProjectGroups.filter(group => pinnedProjectKeys.has(group.key) === pinned)
+          : []
+        const index = movable.indexOf(project)
+        const previous = movable[index - 1]
+        const next = index >= 0 ? movable[index + 1] : undefined
         return (
           <SidebarMenu
             ref={projectContextMenuRef}
             touch={touch}
-            title={project.title}
+            title={sameName ? `${project.title} · ${project.key}` : project.title}
             onClose={closeAllSidebarMenus}
             className="min-w-[230px]"
             style={positionProjectMenu(projectContextMenu.x, projectContextMenu.y)}
@@ -1813,7 +1880,7 @@ export function Sidebar({
             )}
             <SidebarMenuItem
               icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-              onClick={() => openArchiveView(project.key)}
+              onClick={() => openArchiveView(project.archiveRoot)}
             >
               {t('sidebar.archivedSessions')}
             </SidebarMenuItem>
@@ -1823,6 +1890,22 @@ export function Sidebar({
             >
               {t(pinned ? 'sidebar.unpinProject' : 'sidebar.pinProject')}
             </SidebarMenuItem>
+            {previous && (
+              <SidebarMenuItem
+                icon={<ArrowUp size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={() => moveProject(project.key, previous.key, 'before')}
+              >
+                {t('sidebar.moveProjectUp')}
+              </SidebarMenuItem>
+            )}
+            {next && (
+              <SidebarMenuItem
+                icon={<ArrowDown size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={() => moveProject(project.key, next.key, 'after')}
+              >
+                {t('sidebar.moveProjectDown')}
+              </SidebarMenuItem>
+            )}
             {!workspace && <SidebarMenuItem
               icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
               onClick={() => void openProjectInFileManager(project)}
@@ -1840,7 +1923,7 @@ export function Sidebar({
         )
       })()}
 
-      {projectHeaderMenu && !(touch && projectHeaderSubmenu) && (
+      {projectHeaderMenu?.type === 'main' && !(touch && projectHeaderSubmenu) && (
         <ProjectHeaderMenu
           ref={projectHeaderMenuRef}
           touch={touch}
@@ -1853,8 +1936,6 @@ export function Sidebar({
           onOpenSubmenu={openProjectHeaderSubmenu}
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
-          onCreateBlank={() => void openDraftForWorkDir('')}
-          onUseExistingFolder={workspace ? undefined : openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
@@ -1875,8 +1956,6 @@ export function Sidebar({
           onOpenSubmenu={openProjectHeaderSubmenu}
           onSetOrganization={updateProjectOrganization}
           onSetSortBy={updateProjectSortBy}
-          onCreateBlank={() => void openDraftForWorkDir('')}
-          onUseExistingFolder={workspace ? undefined : openProjectCreator}
           onRestoreHiddenProjects={restoreAllHiddenProjects}
           onOpenArchives={() => openArchiveView()}
           hiddenProjectCount={hiddenProjectKeys.size}
@@ -1973,7 +2052,7 @@ export function Sidebar({
         loading={isDeleting}
       />
 
-      <GlobalSearchModal open={activeModal === 'globalSearch'} onClose={closeModal} projects={visibleProjectGroups} onProject={showProject} />
+      <GlobalSearchModal open={activeModal === 'globalSearch'} onClose={closeModal} projects={searchableProjects} onProject={showProject} />
       <FindInPageModal open={activeModal === 'findInPage'} onClose={closeModal} />
     </aside>
   )
@@ -2015,7 +2094,10 @@ function ProjectHeaderActions({
   batchActive,
   onToggleBatch,
   onOpenMenu,
-  onOpenCreate,
+  createOpen,
+  onCreateOpenChange,
+  onCreateBlank,
+  onUseExistingFolder,
   actionsRef,
 }: {
   touch: boolean
@@ -2029,11 +2111,62 @@ function ProjectHeaderActions({
   batchActive: boolean
   onToggleBatch: () => void
   onOpenMenu: (event: React.MouseEvent) => void
-  onOpenCreate: (event: React.MouseEvent) => void
+  createOpen: boolean
+  onCreateOpenChange: (open: boolean) => void
+  onCreateBlank: () => void
+  onUseExistingFolder?: () => void
   /** Handed to `useDismissable` as the trigger, so opening does not self-close. */
   actionsRef: React.RefObject<HTMLDivElement>
 }) {
+  const t = useTranslation()
+  const createTrigger = useRef<HTMLButtonElement>(null)
+  const firstItem = useRef<HTMLButtonElement>(null)
+  const returnToTrigger = useRef(false)
+  const createOptions = [{ label: t('sidebar.newBlankSession'), icon: SquarePen, action: onCreateBlank }]
+  if (onUseExistingFolder) {
+    createOptions.push({
+      label: t('sidebar.useExistingFolder'),
+      icon: FolderOpen,
+      action: () => {
+        // The editor remembers its opener. Its menu item is about to unmount.
+        createTrigger.current?.focus({ preventScroll: true })
+        onUseExistingFolder()
+      },
+    })
+  }
   const size = touch ? '2xl' : 'xs'
+  const trigger = (
+    <IconButton
+      ref={createTrigger}
+      icon={<FolderPlus size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+      label={createLabel}
+      size={size}
+      tone="muted"
+      surface="sidebar"
+      aria-haspopup={touch ? 'dialog' : 'menu'}
+      aria-expanded={createOpen}
+      onClick={touch ? () => onCreateOpenChange(true) : undefined}
+    />
+  )
+
+  useEffect(() => {
+    if (!createOpen || touch) return
+    const close = () => onCreateOpenChange(false)
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && !event.target.contains(createTrigger.current)) return
+      returnToTrigger.current = true
+      close()
+    }
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', close)
+    window.addEventListener('blur', close)
+    return () => {
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', close)
+      window.removeEventListener('blur', close)
+    }
+  }, [createOpen, onCreateOpenChange, touch])
+
   return (
     <div
       data-testid="sidebar-projects-header"
@@ -2047,7 +2180,7 @@ function ProjectHeaderActions({
           stays in sight. */}
       <div
         ref={actionsRef}
-        className={`flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 ${touch || batchActive ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
+        className={`flex shrink-0 items-center gap-0.5 transition-opacity focus-within:opacity-100 ${touch || batchActive || createOpen ? 'opacity-100' : 'opacity-0'} group-hover/sidebar-projects:opacity-100 group-hover/sidebar-list:opacity-100`}
       >
         <IconButton
           icon={<RefreshCw size={14} strokeWidth={ICON_STROKE} className={refreshing ? 'animate-spin' : undefined} aria-hidden="true" />}
@@ -2076,14 +2209,56 @@ function ProjectHeaderActions({
           tone="muted"
           surface="sidebar"
         />
-        <IconButton
-          icon={<FolderPlus size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-          label={createLabel}
-          onClick={onOpenCreate}
-          size={size}
-          tone="muted"
-          surface="sidebar"
-        />
+        {touch ? (
+          <>
+            {trigger}
+            {createOpen && (
+              <SidebarMenu touch title={createLabel} style={{}} onClose={() => onCreateOpenChange(false)}>
+                <SidebarMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
+                  {t('sidebar.newBlankSession')}
+                </SidebarMenuItem>
+              </SidebarMenu>
+            )}
+          </>
+        ) : (
+          <Menu.Root
+            modal={false}
+            open={createOpen}
+            onOpenChange={(open, { reason }) => {
+              returnToTrigger.current = !open && (reason === 'escape-key' || reason === 'trigger-press')
+              onCreateOpenChange(open)
+            }}
+          >
+            <Menu.Trigger render={trigger} />
+            <Menu.Portal>
+              <Menu.Positioner positionMethod="fixed" align="end" sideOffset={8} collisionPadding={10} className="z-[var(--z-dropdown)]">
+                <Menu.Popup
+                  aria-label={createLabel}
+                  finalFocus={() => returnToTrigger.current}
+                  onFocus={event => {
+                    if (event.target === event.currentTarget) firstItem.current?.focus({ preventScroll: true })
+                  }}
+                  className="max-h-[var(--available-height)] w-[250px] max-w-[calc(100vw-20px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+                >
+                  {createOptions.map(({ label, icon: Icon, action }, index) => (
+                    <Menu.Item
+                      key={label}
+                      ref={index === 0 ? firstItem : undefined}
+                      nativeButton
+                      render={<button type="button" />}
+                      label={label}
+                      onClick={action}
+                      className="flex min-h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-left text-[13px] text-[var(--color-text-primary)] focus:outline-hidden data-[highlighted]:bg-[var(--color-surface-hover)] focus-visible:bg-[var(--color-surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] forced-colors:data-[highlighted]:underline"
+                    >
+                      <Icon size={16} strokeWidth={ICON_STROKE} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+                      {label}
+                    </Menu.Item>
+                  ))}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
+        )}
       </div>
     </div>
   )
@@ -2105,8 +2280,6 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onOpenSubmenu: (event: React.MouseEvent, type: 'organize' | 'sort') => void
   onSetOrganization: (organization: SidebarProjectOrganization) => void
   onSetSortBy: (sortBy: SidebarProjectSortBy) => void
-  onCreateBlank: () => void
-  onUseExistingFolder?: () => void
   onRestoreHiddenProjects: () => void
   onOpenArchives: () => void
   hiddenProjectCount: number
@@ -2122,28 +2295,13 @@ const ProjectHeaderMenu = forwardRef<HTMLDivElement, {
   onOpenSubmenu,
   onSetOrganization,
   onSetSortBy,
-  onCreateBlank,
-  onUseExistingFolder,
   onRestoreHiddenProjects,
   onOpenArchives,
   hiddenProjectCount,
   t,
 }, ref) {
-  const width = type === 'sort' ? 230 : type === 'create' ? 250 : 270
+  const width = type === 'sort' ? 230 : 270
   const menu = { ref, touch, onClose, style: { left: x, top: y, width } }
-
-  if (type === 'create') {
-    return (
-      <SidebarMenu {...menu} title={t('sidebar.newProject')}>
-        <SidebarMenuItem icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onCreateBlank}>
-          {t('sidebar.newBlankSession')}
-        </SidebarMenuItem>
-        {onUseExistingFolder && <SidebarMenuItem icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />} onClick={onUseExistingFolder}>
-          {t('sidebar.useExistingFolder')}
-        </SidebarMenuItem>}
-      </SidebarMenu>
-    )
-  }
 
   if (type === 'organize') {
     return (
@@ -2213,31 +2371,33 @@ function groupByProject(
   displayNameForProject: (projectKey: string) => string | null,
   archivedTotals: Record<string, number>,
 ): ProjectGroup[] {
-  const groupsByKey = new Map<string, SessionListItem[]>()
+  const groupsByKey = new Map<string, { archiveRoot?: string; sessions: SessionListItem[] }>()
   for (const session of sessions) {
     const compareKey = getSessionProjectCompareKey(session)
     const existing = groupsByKey.get(compareKey)
     if (existing) {
-      existing.push(session)
+      existing.sessions.push(session)
     } else {
-      groupsByKey.set(compareKey, [session])
+      groupsByKey.set(compareKey, { sessions: [session] })
     }
   }
   for (const [root, count] of Object.entries(archivedTotals)) {
     if (count <= 0) continue
     const compareKey = normalizePathKey(root)
-    if (!groupsByKey.has(compareKey)) groupsByKey.set(compareKey, [])
+    const existing = groupsByKey.get(compareKey)
+    if (existing) existing.archiveRoot ??= root
+    else groupsByKey.set(compareKey, { archiveRoot: root, sessions: [] })
   }
 
-  // Map 的 key 是折叠大小写后的比较 key；对外的 group key 保留首次出现
-  // 的原始拼写，这样持久化的顺序 / 置顶 / 隐藏偏好仍按原样匹配。
-  const groups = [...groupsByKey.entries()].map(([compareKey, items]) => {
-    const sortedSessions = [...items].sort((a, b) => compareSessionsByTimestamp(a, b, sortBy))
+  // Only group by normalized paths. Project history and saved preferences use the original root.
+  const groups = [...groupsByKey.values()].map(({ archiveRoot, sessions }) => {
+    const sortedSessions = sessions.sort((a, b) => compareSessionsByTimestamp(a, b, sortBy))
     const newest = sortedSessions[0]
-    const key = newest ? getSessionProjectKey(newest) : compareKey
+    const key = newest ? getSessionProjectKey(newest) : archiveRoot!
     const projectRoot = newest?.projectRoot || newest?.workDir || key
     return {
       key,
+      archiveRoot: archivedTotals[key] ? key : archiveRoot ?? key,
       title: displayNameForProject(key) || projectTitle(projectRoot),
       subtitle: projectSubtitle(projectRoot, key),
       workDir: projectRoot || newest?.workDir || undefined,
@@ -2306,12 +2466,13 @@ function isDriveRootComparisonPath(value: string): boolean {
   return /^[a-z]:$/i.test(value)
 }
 
-function projectPathMatches(projectKey: string, workDir: string): boolean {
-  const normalizedProjectKey = normalizeProjectPathForComparison(projectKey)
-  const normalizedWorkDir = normalizeProjectPathForComparison(workDir)
+function projectPathMatches(projectKey: string, workDir: string, phone: boolean): boolean {
+  const normalize = phone ? normalizePathKey : normalizeProjectPathForComparison
+  const normalizedProjectKey = normalize(projectKey)
+  const normalizedWorkDir = normalize(workDir)
 
   if (normalizedProjectKey === normalizedWorkDir) return true
-  if (isDriveRootComparisonPath(normalizedProjectKey)) return false
+  if (isDriveRootComparisonPath(normalizedProjectKey) || normalizedProjectKey.endsWith('/')) return false
   return normalizedWorkDir.startsWith(`${normalizedProjectKey}/`)
 }
 

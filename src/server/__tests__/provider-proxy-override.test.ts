@@ -176,6 +176,7 @@ describe('per-provider proxy override', () => {
     test('normalizeSavedProvider keeps a valid override and drops a malformed one', () => {
       const base: SavedProvider = {
         id: 'p1', presetId: 'custom', name: 'P', apiKey: 'k',
+        runtimeKind: 'anthropic_compatible',
         baseUrl: 'https://example.com', apiFormat: 'openai_chat',
         models: { main: 'm', haiku: 'm', sonnet: 'm', opus: 'm' },
       }

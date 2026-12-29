@@ -103,6 +103,27 @@ const messages: MessageEntry[] = [
 ]
 
 describe('traceViewModel', () => {
+  it.each([
+    ['explicit success', { status: 'ok' }, 'ok'],
+    ['only a valid completion', { completedAt: '2026-06-09T10:00:02Z' }, 'ok'],
+    ['invalid completion', { completedAt: 'invalid' }, 'pending'],
+    ['end before start', { completedAt: '2026-06-09T10:00:00Z' }, 'pending'],
+    ['no completion evidence', {}, 'pending'],
+    ['legacy failure', { error: { name: 'Error', message: 'failed' } }, 'error'],
+    ['explicit pending', { status: 'pending', completedAt: '2026-06-09T10:00:02Z', error: { name: 'Error', message: 'stale' } }, 'pending'],
+  ] as const)('classifies a call without response or usage from %s', (_, fields, expected) => {
+    const call = { ...trace.calls[0]!, completedAt: undefined, usage: undefined, response: undefined, ...fields }
+    const view = buildTraceViewModel({ ...trace, calls: [call], events: [] }, [], { now: '2026-06-09T10:00:05Z' })
+    const span = view.spansById.get('llm:call-1')!
+    expect(span.status).toBe(expected)
+    expect(view.spansById.get(view.rootId)?.status).toBe(expected)
+    expect(view.diagnosis.pendingModelCalls).toBe(expected === 'pending' ? 1 : 0)
+    if (expected === 'pending') {
+      expect(span.completedAt).toBeUndefined()
+      expect(span.durationMs).toBe(4000)
+    }
+  })
+
   it('builds a turn-centered tree with llm and paired tool spans', () => {
     const viewModel = buildTraceViewModel(trace, messages)
 

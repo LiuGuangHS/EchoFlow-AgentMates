@@ -514,8 +514,7 @@ async function countTokensWithBedrock({
   containsThinking: boolean
 }): Promise<number | null> {
   try {
-    const client = await createBedrockRuntimeClient()
-    // Bedrock CountTokens requires a model ID, not an inference profile / ARN
+    // Keep foundation ARNs intact. Inference profiles need their backing model.
     const modelId = isFoundationModel(model)
       ? model
       : await getInferenceProfileBackingModel(model)
@@ -551,9 +550,13 @@ async function countTokensWithBedrock({
         },
       },
     }
-    const response = await client.send(new CountTokensCommand(input))
-    const tokenCount = response.inputTokens ?? null
-    return tokenCount
+    const client = await createBedrockRuntimeClient()
+    try {
+      const response = await client.send(new CountTokensCommand(input))
+      return response.inputTokens ?? null
+    } finally {
+      client.destroy()
+    }
   } catch (error) {
     logError(error)
     return null

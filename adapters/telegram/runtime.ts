@@ -12,6 +12,7 @@ import { AbortController as GrammyController, type AbortSignal as GrammySignal }
 import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage } from '../common/ws-bridge.js'
+import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
@@ -28,7 +29,11 @@ import {
 } from '../common/permission.js'
 import { SessionStore } from '../common/session-store.js'
 import { createAdapterClient } from '../common/adapter-client.js'
-import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
+import {
+  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  type SessionBinding, type SessionRestoreResult,
+} from '../common/session-recovery.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
@@ -41,7 +46,7 @@ import { ImageBlockWatcher } from '../common/attachment/image-block-watcher.js'
 import type { PendingUpload } from '../common/attachment/attachment-types.js'
 import { sendSafeOutboundImage } from '../common/attachment/outbound-image.js'
 import { syncTelegramBotCommands } from './menu.js'
-import { createTelegramRuntimeCommandController, registerAuthorizedTelegramCommand, registerTelegramExtendedCommands, registerTelegramSessionCommands, shouldProcessTelegramMessage, tryHandleTelegramSelectionCallback, tryHandleTelegramSessionInput } from './commands.js'
+import { createTelegramRuntimeCommandController, ensureAuthorizedTelegramPrivateChat, registerAuthorizedTelegramCommand, registerTelegramExtendedCommands, registerTelegramSessionCommands, shouldProcessTelegramMessage, tryHandleTelegramSelectionCallback, tryHandleTelegramSessionInput } from './commands.js'
 
 // ---------- init ----------
 
@@ -67,7 +72,8 @@ async function withGrammySignal<T>(
   }
 }
 
-export const bot = new Bot(config.telegram.botToken)
+type TelegramContext = Context & { queuedStop?: ReturnType<typeof prepareStop> }
+export const bot = new Bot<TelegramContext>(config.telegram.botToken)
 bot.use((_ctx, next) => adapterMigrationLifecycle.isQuiescing ? Promise.resolve() : adapterMigrationLifecycle.track(next()))
 const bridge = new WsBridge(config.serverUrl, 'tg', undefined, { onDisconnect: discardReply })
 const streamDelivery = new TelegramStreamDelivery({
@@ -85,13 +91,23 @@ const streamDelivery = new TelegramStreamDelivery({
   },
 })
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+const sessionStore = new SessionStore(undefined, {
+  platform: 'telegram',
+  get accountId() {
+    if (!bot.isInited()) return
+    const id = bot.botInfo.id
+    return Number.isSafeInteger(id) && id > 0 ? String(id) : undefined
+  },
+})
 const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.telegram)
 bot.use((ctx, next) => {
   if (!ctx.from || ctx.chat?.type !== 'private' || !isAllowedUser('telegram', ctx.from.id)) return next()
   const identity = ctx.callbackQuery?.id ? `callback:${ctx.callbackQuery.id}` : `message:${ctx.chat.id}:${ctx.message?.message_id}`
   if (!dedup.tryRecord(`telegram:power:${identity}`)) return Promise.resolve()
-  return enqueue(String(ctx.chat.id), async () => { await next() })
+  const chatId = String(ctx.chat.id)
+  // The command handler runs inside this update's queue slot, after the lease.
+  if (ctx.hasCommand('stop')) ctx.queuedStop = prepareStop(bridge, sessionStore, chatId)
+  return enqueue(chatId, async () => { await next() }, (_, message) => ctx.reply(message))
 })
 const attachmentStore = new AttachmentStore()
 const media = new TelegramMediaService(bot, attachmentStore)
@@ -205,8 +221,7 @@ async function ensureExistingSession(chatId: string): Promise<SessionRestoreResu
 
 async function buildStatusText(chatId: string): Promise<string> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
-  if (result.status === 'missing') return formatImStatus(null)
+  if (result.status !== 'restored') return sessionRestoreNotice(result)
   const stored = result.session
 
   const runtime = getRuntimeState(chatId)
@@ -258,11 +273,11 @@ async function buildStatusText(chatId: string): Promise<string> {
 
 // ---------- session management ----------
 
-async function ensureSession(chatId: string): Promise<boolean> {
+async function ensureSession(chatId: string): Promise<SessionBinding | false> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'restored') return true
+  if (result.status === 'restored') return captureSessionBinding(chatId, bridge, sessionStore, result)
   if (result.status === 'unavailable') {
-    await bot.api.sendMessage(Number(chatId), SESSION_RECONNECT_NOTICE)
+    await bot.api.sendMessage(Number(chatId), sessionRestoreNotice(result))
     return false
   }
 
@@ -275,25 +290,31 @@ async function ensureSession(chatId: string): Promise<boolean> {
   return false
 }
 
-async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+async function createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<SessionBinding | false> {
   const numericChatId = Number(chatId)
   try {
+    const previous = checkSessionBinding(chatId, sessionStore, null)
     // Always tear down any stale WS connection before creating a new session.
     // Without this, bridge.connectSession() below would short-circuit when an
     // old OPEN connection still exists, leaving messages routed to the old session.
     bridge.resetSession(chatId)
-
+    rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
-    sessionStore.set(chatId, sessionId, workDir)
-    bridge.connectSession(chatId, sessionId)
-    bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
+    if (rebuild && !rebuild.isCurrent()) return false
+    const target = connectCreatedSession(
+      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
+    )
+    rebuild?.expectBinding(target.session)
     const opened = await bridge.waitForOpen(chatId)
+    if (rebuild && !rebuild.isCurrent()) return false
     if (!opened) {
       await bot.api.sendMessage(numericChatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
-    return true
+    target.assertReady()
+    return target
   } catch (err) {
+    if (rebuild && !rebuild.isCurrent()) return false
     await bot.api.sendMessage(numericChatId,
       `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
     return false
@@ -451,15 +472,16 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       // Auto-recover from stale thinking block signatures by creating a fresh session.
       // This happens when the API key or provider changed since the session was created.
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
-        const stored = sessionStore.get(chatId)
-        const workDir = stored?.workDir || defaultWorkDir
+        const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId))
+        if (!rebuild.isCurrent()) return
+        const workDir = rebuild.workDir
         if (workDir) {
           await bot.api.sendMessage(numericChatId, '⚠️ 会话上下文已失效，正在自动重建...')
-          if (runtimeStates.get(chatId) !== runtime || (stored && bridge.getSessionId(chatId) !== stored.sessionId)) return
+          if (!rebuild.deleteIfCurrent()) return
           clearTransientChatState(chatId)
           bridge.resetSession(chatId)
-          sessionStore.delete(chatId)
-          const ok = await createSessionForChat(chatId, workDir)
+          const ok = await createSessionForChat(chatId, workDir, rebuild)
+          if (!rebuild.isCurrent()) return
           if (ok) {
             await bot.api.sendMessage(numericChatId, '✅ 已重建会话，请重新发送消息。')
           } else {
@@ -494,14 +516,14 @@ registerTelegramSessionCommands(bot, (ctx, text) => routeUserMessage(ctx as Cont
  *  otherwise use the configured/default work directory. */
 async function startNewSession(chatId: string, query?: string): Promise<void> {
   const numericChatId = Number(chatId)
-
+  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId))
   const project = query
     ? await pendingProjectSelection.select(chatId, query, text => bot.api.sendMessage(numericChatId, text))
     : null
   if (query && !project) return
 
+  sessionStore.delete(chatId, expected())
   bridge.resetSession(chatId)
-  sessionStore.delete(chatId)
   clearTransientChatState(chatId)
   pendingProjectSelection.delete(chatId)
   sessionSelection.clear(chatId)
@@ -520,21 +542,16 @@ async function startNewSession(chatId: string, query?: string): Promise<void> {
 
 const isAuthorizedTelegramUser = (userId: number) => isAllowedUser('telegram', userId)
 
-registerAuthorizedTelegramCommand(bot, 'stop', isAuthorizedTelegramUser, (ctx) => {
-  const chatId = String(ctx.chat!.id)
-  return adapterMigrationLifecycle.track((async () => {
-    const result = await ensureExistingSession(chatId)
-    if (result.status !== 'restored') {
-      await ctx.reply(result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
-      return
-    }
-    const sent = bridge.sendStopGeneration(chatId)
-    if (sent) {
-      getRuntimeState(chatId).stopping = true
-      discardReply(chatId)
-    }
-    await ctx.reply(sent ? '⏹ 已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
-  })())
+// Return the command promise to the middleware so a cold restore keeps its queue slot and lease.
+bot.command('stop', async ctx => {
+  if (!await ensureAuthorizedTelegramPrivateChat(ctx, isAuthorizedTelegramUser) || !ctx.queuedStop || !ctx.from) return
+  const chatId = String(ctx.chat.id)
+  const { sent, notice } = await ctx.queuedStop(ensureExistingSession, 'telegram', ctx.from.id)
+  if (sent) {
+    getRuntimeState(chatId).stopping = true
+    discardReply(chatId)
+  }
+  await ctx.reply(sent ? `⏹ ${notice}` : notice)
 })
 
 registerAuthorizedTelegramCommand(bot, 'status', isAuthorizedTelegramUser, async (ctx) => {
@@ -546,8 +563,9 @@ registerAuthorizedTelegramCommand(bot, 'clear', isAuthorizedTelegramUser, (ctx) 
   const chatId = String(ctx.chat!.id)
   return adapterMigrationLifecycle.track((async () => {
     const result = await ensureExistingSession(chatId)
-    if (result.status !== 'restored') {
-      await ctx.reply(result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
+    const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
+    if (notice) {
+      await ctx.reply(notice)
       return
     }
     clearTransientChatState(chatId)
@@ -594,7 +612,11 @@ async function routeUserMessage(
     ctx.message?.photo || ctx.message?.document || ctx.message?.video || ctx.message?.audio || ctx.message?.voice,
   )
   await enqueue(chatId, async () => {
-    if (loadAttachments) attachments = await loadAttachments()
+    if (loadAttachments) {
+      const target = captureSessionBinding(chatId, bridge, sessionStore)
+      attachments = await loadAttachments()
+      target.assertUnchanged()
+    }
     const permissionDecision = !hasAttachments
       ? parsePermissionCommand(text, pendingPermissions.get(chatId))
       : null
@@ -614,11 +636,12 @@ async function routeUserMessage(
       if (text.trim()) await startNewSession(chatId, text.trim())
       return
     }
-    const ready = await ensureSession(chatId)
-    if (!ready) return
+    const target = await ensureSession(chatId)
+    if (!target) return
     const effective =
       text || (attachments.length > 0 ? '(用户发送了附件)' : '')
     if (!effective && attachments.length === 0) return
+    target.assertReady()
     const sent = bridge.sendUserMessage(chatId, effective, attachments.length ? attachments : undefined)
     if (!sent) {
       await bot.api.sendMessage(Number(chatId), '⚠️ 消息发送失败，连接可能已断开。请发送 /new 重新开始。')

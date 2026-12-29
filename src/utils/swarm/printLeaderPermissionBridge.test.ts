@@ -43,6 +43,7 @@ describe('printLeaderPermissionBridge', () => {
     writeSpy = spyOn(mailbox, 'writeToMailbox').mockImplementation(
       async (to, message, teamName) => {
         writes.push({ to, text: message.text, teamName })
+        return true
       },
     )
   }
@@ -130,7 +131,7 @@ describe('printLeaderPermissionBridge', () => {
       input: { command: 'ls' },
     })
     const host: HostToolPermissionPrompt = {
-      askHostForToolPermission: mock(async params => {
+      async askHostForToolPermission(params) {
         expect(params).toEqual({
           toolName: 'Bash',
           input: { command: 'ls' },
@@ -143,7 +144,7 @@ describe('printLeaderPermissionBridge', () => {
           behavior: 'allow',
           updatedInput: { command: 'ls -la' },
         }
-      }),
+      },
     }
 
     await resolveTeammatePermissionRequests({
@@ -181,13 +182,13 @@ describe('printLeaderPermissionBridge', () => {
       host: 'api.example.com',
     })
     const host: HostToolPermissionPrompt = {
-      askHostForToolPermission: mock(async params => {
+      async askHostForToolPermission(params) {
         expect(params.toolName).toBe('SandboxNetworkAccess')
         expect(params.description).toContain('api.example.com')
         expect(params.input).toEqual({ host: 'api.example.com' })
         expect(params.displayName).toBe('researcher')
         return { behavior: 'allow', updatedInput: params.input }
-      }),
+      },
     }
 
     await resolveTeammatePermissionRequests({

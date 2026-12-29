@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { createServer } from 'node:tls'
 import { createOfflineTestEnvironment } from './pr/test-environment.js'
 import { createQualityGateSandbox } from './quality-gate/sandbox.js'
@@ -105,9 +105,23 @@ echo 'export {}' >"$4/assets/entry.js"
     symlinkSync(join(root, 'src'), join(fixture, 'src'))
     symlinkSync(join(deploy, 'systemd'), join(bundle, 'systemd'))
     writeFileSync(join(bundle, 'install.sh'), read('install.sh'))
+    writeFileSync(join(bundle, 'run.sh'), read('run.sh'))
+    // Exercise the real wait loop without sleeping or contacting a gateway.
+    writeFileSync(join(fixture, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
     const fakeBun = join(fixture, 'bun')
     writeFileSync(fakeBun, `#!/bin/sh
-if [ "$1" = --version ]; then echo 1.4.3; else echo "$0"; fi
+set -eu
+if [ "$1" = --version ]; then echo 1.4.3; exit 0; fi
+case "$4" in
+  'console.log(process.execPath)') echo "$0" ;;
+  start)
+    marker=\${ECHOFLOW_STANDALONE_INSTALL_MARKER:-ready}
+    if [ "$marker" != ready ]; then test -f "$marker"; fi
+    echo "$marker" >>"$HOME/start-states"
+    ;;
+  status) test ! -f "$HOME/fail-once" ;;
+  *) test "$3" = -e ;;
+esac
 `, { mode: 0o700 })
     writeFileSync(join(fixture, 'systemctl'), `#!/bin/sh
 set -eu
@@ -130,7 +144,10 @@ case "$2" in
     esac
     ;;
   start)
-    if [ -f "$HOME/fail-once" ]; then
+    current="$HOME/.local/share/echoflow-server/current"
+    export CLAUDE_H5_DIST_DIR="$current/workspace" BUN_BIN="$current/bun" PUBLIC_URL=https://fixture.test
+    sh deploy/standalone/run.sh start
+    if ! sh deploy/standalone/run.sh wait; then
       mv "$HOME/fail-once" "$HOME/.local/share/echoflow-server/state/user-data"
       exit 1
     fi
@@ -145,6 +162,7 @@ esac
     const active = join(sandbox.home, 'active')
     const enablement = join(sandbox.home, 'enablement')
     const operations = join(sandbox.home, 'operations')
+    const startStates = () => readFileSync(join(sandbox.home, 'start-states'), 'utf8').trim().split('\n')
     const install = (stopEvent = '') => Bun.spawnSync(['bash', join(bundle, 'install.sh')], {
       cwd: fixture, env: { ...sandbox.env, PATH: fixture + ':/usr/bin:/bin', STOP_EVENT: stopEvent },
     })
@@ -153,6 +171,8 @@ esac
     writeFileSync(data, 'original')
     const first = readlinkSync(join(base, 'current'))
     expect(existsSync(join(first, 'workspace/index.html'))).toBe(true)
+    expect(startStates()).toEqual([join(first, '.installing')])
+    expect(existsSync(join(first, '.installing'))).toBe(false)
     expect(readFileSync(join(sandbox.home, '.config/systemd/user/echoflow-server.service'), 'utf8'))
       .toContain('CLAUDE_H5_DIST_DIR=%h/.local/share/echoflow-server/current/workspace')
     writeFileSync(join(sandbox.home, 'no-workspace'), '')
@@ -163,6 +183,8 @@ esac
     expect(readFileSync(data, 'utf8')).toBe('original')
     const previous = readlinkSync(join(base, 'current'))
     expect(previous).not.toBe(first)
+    expect(startStates().at(-1)).toBe(join(previous, '.installing'))
+    expect(existsSync(join(previous, '.installing'))).toBe(false)
 
     for (const event of ['fail', 'cancel']) {
       writeFileSync(operations, '')
@@ -179,6 +201,26 @@ esac
     const failure = install()
     expect(failure.exitCode).toBe(1)
     expect(failure.stderr.toString()).toContain('Recovery files')
+    const [candidate, restored] = startStates().slice(-2)
+    expect(restored).toBe('ready')
+    expect(existsSync(candidate!)).toBe(true)
+    const backup = join(base, 'backups', basename(dirname(candidate!)))
+    expect(readFileSync(join(backup, 'state/user-data'), 'utf8')).toBe('original')
+    expect(readFileSync(join(backup, 'failed-state/user-data'), 'utf8')).toBe('failed upgrade')
+    // An interrupted installer can leave this same marker on the current release.
+    for (const command of ['start', 'health']) {
+      const stale = Bun.spawnSync(['sh', join(bundle, 'run.sh'), command], {
+        cwd: fixture,
+        env: {
+          ...sandbox.env, BUN_BIN: fakeBun, PUBLIC_URL: 'https://fixture.test',
+          CLAUDE_H5_DIST_DIR: join(dirname(candidate!), 'workspace'),
+        },
+      })
+      expect(stale.exitCode).toBe(1)
+      expect(stale.stderr.toString()).toContain('install.sh')
+      expect(existsSync(candidate!)).toBe(true)
+    }
+    expect(startStates().at(-1)).toBe('ready')
     expect(readlinkSync(join(base, 'current'))).toBe(previous)
     expect(existsSync(join(previous, 'workspace/assets/entry.js'))).toBe(true)
     expect(readFileSync(active, 'utf8').trim()).toBe('active')
@@ -201,6 +243,27 @@ esac
     expect(readFileSync(enablement, 'utf8').trim()).toBe('disabled')
     expect(readlinkSync(join(base, 'current'))).toBe(previous)
     expect(readFileSync(data, 'utf8')).toBe('original')
+
+    // A failed unlink can leave the marker intact, or lose the acknowledgement
+    // after the scheduler has already observed the removal and written a receipt.
+    writeFileSync(join(fixture, 'unlink'), `#!/bin/sh
+set -eu
+test "$1" -ef "$HOME/.local/share/echoflow-server/current/.installing"
+if [ "$STOP_EVENT" = before-activation ]; then exit 1; fi
+/usr/bin/unlink "$1"
+echo accepted >"$HOME/.local/share/echoflow-server/state/user-data"
+kill -TERM "$PPID"
+exit 1
+`, { mode: 0o700 })
+    expect(install('before-activation').exitCode).toBe(1)
+    expect(readlinkSync(join(base, 'current'))).toBe(previous)
+    expect(existsSync(startStates().at(-1)!)).toBe(true)
+    expect(readFileSync(data, 'utf8')).toBe('original')
+    const activated = install('after-activation')
+    expect(readFileSync(data, 'utf8').trim()).toBe('accepted')
+    expect(activated.exitCode).toBe(0)
+    expect(readlinkSync(join(base, 'current'))).not.toBe(previous)
+    expect(existsSync(startStates().at(-1)!)).toBe(false)
     expect(sandbox.detectUserStateMutations()).toEqual([])
   } finally {
     sandbox.cleanup()

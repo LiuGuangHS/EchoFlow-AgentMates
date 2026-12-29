@@ -6,7 +6,9 @@ import type { ChatState } from '../../core/chat'
 import {
   gitCheckRows, gitRepairText, gitStatusRows, loadChatGit, loadWorktree, sameGitHead, worktreeRows, type ChatGitStatus,
 } from '../../core/chatGit'
-import { loadWorkflowHistory, mergeWorkflowHistory, workflowNotifications, type ChatWorkflow } from '../../core/chatWorkflows'
+import {
+  loadWorkflowHistory, mergeWorkflowHistory, workflowMemberStatus, workflowNotifications, type ChatWorkflow,
+} from '../../core/chatWorkflows'
 import type { ApiClient } from '../../core/client'
 import { Button, Callout, Card, Mono, Sheet, Spinner, TextButton, useColors } from '../kit'
 import { type } from '../palette'
@@ -217,7 +219,10 @@ export function GitSheet({ client, sessionId, git, reload, onClose }: {
 }
 
 const statuses = { running: '运行中', completed: '已完成', stopped: '已停止', failed: '失败' }
-const steps = { start: '已启动', progress: '运行中', done: '已完成', error: '失败' }
+const steps = {
+  ...statuses, pending: '待处理', queued: '排队中', notStarted: '未启动', interrupted: '已中断',
+  skipped: '已跳过', cached: '已缓存',
+}
 const planStates = { pending: '待处理', in_progress: '进行中', completed: '已完成' }
 
 function WorkflowCard({ run, initial, onAgent }: { run: ChatWorkflow; initial: boolean; onAgent?(id: string): void }) {
@@ -251,20 +256,23 @@ function WorkflowCard({ run, initial, onAgent }: { run: ChatWorkflow; initial: b
           <Mono selectable style={{ color: colors.ink3, fontSize: 12 }}>{run.runId ?? run.taskId}</Mono>
           {agents.slice().sort((a, b) => a.index - b.index).map(agent => {
             const phase = agent.phaseTitle ?? phases.get(agent.phaseIndex ?? -1)
+            const outcome = workflowMemberStatus(agent, run.status)
             return (
               <View key={agent.index} style={{ gap: 3 }}>
                 <Text style={{ color: colors.ink, ...type.sub }}>
-                  {[phase, agent.label, agent.skipped ? '已跳过' : steps[agent.state]].filter(Boolean).join(' · ')}
+                  {[phase, agent.label, steps[outcome]].filter(Boolean).join(' · ')}
                 </Text>
-                {agent.error ? <Text selectable style={{ color: colors.err }}>{agent.error}</Text> : null}
-                {agent.agentId && onAgent ? <TextButton title="查看成员记录" onPress={() => onAgent(agent.agentId!)} /> : null}
+                {outcome === 'failed' && agent.error ? <Text selectable style={{ color: colors.err }}>{agent.error}</Text> : null}
+                {agent.agentId && onAgent && !agent.skipped && !agent.cached && !agent.blocked &&
+                  outcome !== 'queued' && outcome !== 'notStarted'
+                  ? <TextButton title="查看成员记录" onPress={() => onAgent(agent.agentId!)} /> : null}
               </View>
             )
           })}
           {!agents.length && [...phases].map(([index, title]) => (
             <Text key={index} style={{ color: colors.ink2 }}>{title}</Text>
           ))}
-          {run.error ? <Callout tone="error">{run.error}</Callout> : null}
+          {run.error ? <Callout tone={run.status === 'stopped' ? 'info' : 'error'}>{run.error}</Callout> : null}
           {run.result ? <Text selectable style={{ color: colors.ink, lineHeight: 21 }}>{run.result}</Text> : null}
         </>
       ) : null}

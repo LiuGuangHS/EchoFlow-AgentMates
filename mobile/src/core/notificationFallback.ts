@@ -1,6 +1,12 @@
 import type { MobileActivity } from './dashboard'
 import { phoneId } from './localRuntime'
-import { notificationData, notificationEvents, type NotificationEvent, type NotificationRequestData } from './notifications'
+import {
+  notificationData,
+  notificationEvents,
+  notificationIdentity,
+  type NotificationEvent,
+  type NotificationRequestData,
+} from './notifications'
 import type { Preferences } from '../state/preferences'
 
 type Snapshot = { hostId: string; activity: MobileActivity[] }
@@ -8,16 +14,25 @@ type Delivery = {
   permitted(): Promise<boolean>
   presented(): Promise<NotificationRequestData[]>
   dismiss(identifier: string): Promise<void>
+  /** The bridge returns false for explicit refusals. Native adapters can also throw a coded error. */
   schedule(event: NotificationEvent): Promise<unknown>
 }
 
 /** Local notification transition state, independent of the native delivery API. */
 export class NotificationFallback {
-  private previous = new Map<string, MobileActivity[]>()
+  private previous = new Map<string, { activity: MobileActivity[]; seen: Set<string> }>()
+  private activeHost?: string
+  private attempts = new Map<string, { startedAt?: number; refused: boolean }>()
+  private legacyFailure = 0
   private epoch = 0
 
   cancel() {
     this.epoch++
+  }
+
+  suspend() {
+    this.cancel()
+    this.attempts.clear()
   }
 
   async observe(
@@ -27,41 +42,96 @@ export class NotificationFallback {
     delivery: Delivery,
     now = new Date()
   ): Promise<void> {
-    const epoch = ++this.epoch
-    if (pushStatus === 'registered') {
-      // Remote push owns these events, including an initial pending request.
-      this.previous.set(snapshot.hostId, snapshot.activity)
-      return
-    }
     // Only the phone skips remote registration. A paired computer's missing
     // or failed registration still leaves delivery ownership unknown.
     const localOnly = snapshot.hostId === phoneId && pushStatus === undefined
-    if (!localOnly && pushStatus !== 'notConfigured') return
-    const prior = this.previous.get(snapshot.hostId) ?? null
-    let events = notificationEvents(prior, snapshot.activity, preferences, now)
+    const local = localOnly || pushStatus === 'notConfigured'
+    const epoch = ++this.epoch
+    if (!local || this.activeHost !== snapshot.hostId) this.attempts.clear()
+    this.activeHost = snapshot.hostId
+    if (!local && pushStatus !== 'registered') return
+    const previous = this.previous.get(snapshot.hostId)
+    const seen = previous?.seen ?? new Set<string>()
+    const rows = new Map(snapshot.activity.map(item => [item.id, item]))
+    const activity = [...rows.values()]
+    // A missing row or a stale poll must not revive a remote, silenced or historical event.
+    const baseline = () => {
+      for (const item of activity) {
+        const key = notificationIdentity(item)
+        if (key) seen.add(key)
+      }
+      this.previous.set(snapshot.hostId, { activity, seen })
+    }
+    if (!local) {
+      baseline()
+      return
+    }
+    const prior = previous?.activity ?? null
+    // Rebuild retries from the current preview, notification preferences and quiet hours.
+    const candidates = notificationEvents(prior, activity, preferences, now, this.attempts)
+    const current = new Set(candidates.map(event => event.key))
+    for (const key of this.attempts.keys()) {
+      if (!current.has(key)) this.attempts.delete(key)
+    }
+    let events = candidates.filter(event =>
+      !seen.has(event.key) || this.attempts.get(event.key)?.refused
+    )
     // Android leaves the notification in the tray after an action button.
     // Reconcile against the phone's current requests, including after restart.
-    const pending = localOnly ? new Map(snapshot.activity
-      .filter(item => item.activityState === 'waiting')
-      .map(item => [item.id, item.requestId ?? ''])) : null
+    const matches = (id: string, requestId: unknown, instance: unknown) => {
+      const row = rows.get(id)
+      return row?.activityState === 'waiting' && (row.requestId ?? '') === (requestId ?? '') &&
+        row.requestInstanceId === instance
+    }
     const resolved = (item: MobileActivity) =>
-      item.activityState === 'waiting' && pending?.get(item.id) !== (item.requestId ?? '')
-    if (pending && (!prior || prior.some(resolved))) {
+      item.activityState === 'waiting' && !matches(item.id, item.requestId, item.requestInstanceId)
+    const retryingDecision = events.some(event => event.kind === 'decision' && this.attempts.has(event.key))
+    if (localOnly && (!prior || prior.some(resolved) || retryingDecision)) {
       const presented = await delivery.presented().catch(() => [])
       if (epoch !== this.epoch) return
       for (const request of presented) {
         const data = notificationData(request)
         if (data?.hostId !== phoneId || data.eventType !== 'decision' || typeof data.sessionId !== 'string') continue
-        if (pending.get(data.sessionId) !== (data.requestId ?? '')) {
+        if (!matches(data.sessionId, data.requestId, data.requestInstanceId)) {
           await delivery.dismiss(request.identifier).catch(() => {})
           if (epoch !== this.epoch) return
         } else {
-          events = events.filter(event => event.kind !== 'decision' || event.sessionId !== data.sessionId)
+          events = events.filter(event => {
+            if (event.kind !== 'decision' || event.sessionId !== data.sessionId) return true
+            this.attempts.delete(event.key)
+            return false
+          })
         }
       }
     }
     if (events.length && (!await delivery.permitted() || epoch !== this.epoch)) return
-    this.previous.set(snapshot.hostId, snapshot.activity)
-    await Promise.all(events.map(event => delivery.schedule(event)))
+    baseline()
+    if (!events.length) return
+    await Promise.all(events.map(async event => {
+      const row = rows.get(event.sessionId)!
+      const key = notificationIdentity(row)
+      if (!key) {
+        // Older hosts can prove a transition but cannot identify it on a later poll.
+        if (row.activityState === 'failed') {
+          this.legacyFailure++
+          if (this.legacyFailure > 1) event.key += `:transition-${this.legacyFailure}`
+        }
+        await delivery.schedule(event)
+        return
+      }
+      // Reserve before native work. Late replies can only update their own attempt.
+      const attempt = { startedAt: row.startedAt, refused: false }
+      this.attempts.set(key, attempt)
+      try {
+        attempt.refused = await delivery.schedule(event) === false
+      } catch (error) {
+        // A lost native receipt may already have produced a visible notification.
+        const code = (error as { code?: string } | null)?.code
+        attempt.refused = code === 'ERR_NOTIFICATIONS_FAILED_TO_SCHEDULE' || code === 'ERR_UNAVAILABLE'
+        throw error
+      } finally {
+        if (!attempt.refused && this.attempts.get(key) === attempt) this.attempts.delete(key)
+      }
+    }))
   }
 }

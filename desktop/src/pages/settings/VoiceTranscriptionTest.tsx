@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Mic, Square } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { voiceApi, type VoiceLanguage, type VoiceTranscript } from '@/api/voice'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '@/i18n'
@@ -64,7 +65,7 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
   const [transcript, setTranscript] = useState<VoiceTranscript | null>(null)
   const [correction, setCorrection] = useState<CorrectionResult | null>(null)
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null)
-  const correctionTarget = useVoiceInputStore(selectVoiceCorrectionTarget)
+  const correctionTarget = useVoiceInputStore(state => getPhoneWorkspace() ? null : selectVoiceCorrectionTarget(state))
   const [startedAt, setStartedAt] = useState(0)
 
   const recordingRef = useRef<ActiveRecording | null>(null)
@@ -211,7 +212,9 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
       {!captureSupported ? (
         <p className="text-[13px] leading-5 text-[var(--color-text-tertiary)]">{t('voice.settings.capture.unsupported')}</p>
       ) : !ready ? (
-        <p className="text-[13px] leading-5 text-[var(--color-text-tertiary)]">{t('voice.settings.test.needModel')}</p>
+        <p className="text-[13px] leading-5 text-[var(--color-text-tertiary)]">
+          {t(getPhoneWorkspace() ? 'voice.composer.error.notReady' : 'voice.settings.test.needModel')}
+        </p>
       ) : null}
 
       {phase === 'recording' || phase === 'transcribing' || phase === 'correcting' ? (

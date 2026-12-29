@@ -2,6 +2,7 @@ import { expect, expectTypeOf, test } from 'bun:test'
 import { BoundedUUIDSet, type BridgeControlRequest, handleIngressMessage } from '../../bridge/bridgeMessaging.js'
 import { normalizeControlMessageKeys } from '../../utils/controlMessageCompat.js'
 import { StdinMessageSchema, StdoutMessageSchema } from './controlSchemas.js'
+import { isFutureControlRequest, isSDKControlRequest } from './controlTypes.js'
 import type {
   SDKControlCancelRequest,
   SDKControlPermissionRequest,
@@ -32,6 +33,16 @@ const cancel: SDKControlCancelRequest = {
   request_id: 'a',
 }
 
+test('a forwarded command only proves its envelope until its payload is recognized', () => {
+  const incoming: unknown = { ...request, request: { subtype: 'future_command', option: 3 } }
+  if (!isSDKControlRequest(incoming)) throw Error('Missing future command')
+  expectTypeOf(incoming).not.toExtend<SDKControlRequest>()
+  expect(isFutureControlRequest(incoming)).toBe(true)
+  expect(isFutureControlRequest(request)).toBe(false)
+  expect(StdinMessageSchema().safeParse(incoming).success).toBe(false)
+  expect(isSDKControlRequest({ ...request, request: { subtype: 'can_use_tool' } })).toBe(false)
+})
+
 test('the bridge ignores incomplete controls and still routes legacy and future peers', () => {
   const requests: BridgeControlRequest[] = []
   const responses: SDKControlResponse[] = []
@@ -51,11 +62,14 @@ test('the bridge ignores incomplete controls and still routes legacy and future 
   expect(responses).toHaveLength(0)
   const future = { ...request, request: { subtype: 'future_command' } }
   deliver(future)
+  const stdinOnly = { ...request, request: { subtype: 'end_session' } }
+  deliver(stdinOnly)
   deliver({ type: 'control_request', requestId: 'a', request: permission })
   deliver({ type: 'control_response', response: { requestId: 'a', subtype: 'success' } })
-  expect(requests).toHaveLength(2)
+  expect(requests).toHaveLength(3)
   expect(requests[0]).toMatchObject(future)
-  expect(requests[1]).toEqual(request)
+  expect(requests[1]).toMatchObject(stdinOnly)
+  expect(requests[2]).toEqual(request)
   expect(responses).toEqual([{ type: 'control_response', response: { request_id: 'a', subtype: 'success' } }])
 })
 
@@ -94,6 +108,53 @@ test('input accepts normalized legacy controls and keeps the outer delivery ID',
     response: { subtype: 'success', requestId: 'a', response: { behavior: 'allow' } },
   })
   expect(StdinMessageSchema().parse(legacy)).toEqual({ ...response, uuid: 'delivery' })
+})
+
+test('headless controls require the fields consumed by their CLI handlers', () => {
+  const controls = [
+    { subtype: 'channel_enable', serverName: 'docs' },
+    { subtype: 'mcp_authenticate', serverName: 'docs' },
+    { subtype: 'mcp_clear_auth', serverName: 'docs' },
+    { subtype: 'mcp_oauth_callback_url', serverName: 'docs', callbackUrl: 'http://localhost/?code=fixture' },
+    { subtype: 'claude_authenticate' },
+    { subtype: 'claude_authenticate', loginWithClaudeAi: false },
+    { subtype: 'claude_oauth_callback', authorizationCode: 'fixture', state: 'state' },
+    { subtype: 'claude_oauth_wait_for_completion' },
+    { subtype: 'generate_session_title', description: 'Review changes', persist: true },
+    { subtype: 'remote_control', enabled: false },
+  ] satisfies SDKControlRequestInner[]
+  const schema = StdinMessageSchema()
+  for (const control of controls) {
+    const frame = { ...request, request: control }
+    expect(schema.parse(frame)).toStrictEqual(frame)
+  }
+  for (const invalid of [
+    { subtype: 'channel_enable' },
+    { subtype: 'mcp_authenticate', serverName: 12 },
+    { subtype: 'mcp_clear_auth' },
+    { subtype: 'mcp_oauth_callback_url', serverName: 'docs' },
+    { subtype: 'claude_authenticate', loginWithClaudeAi: 'true' },
+    { subtype: 'claude_oauth_callback', authorizationCode: 'fixture' },
+    { subtype: 'generate_session_title', persist: true },
+    { subtype: 'remote_control', enabled: 'false' },
+  ]) {
+    expect(schema.safeParse({ ...request, request: invalid }).success).toBe(false)
+  }
+})
+
+test('proactive mode is a boolean stdin control and bridge state is output-only', () => {
+  const mode = { ...request, request: { subtype: 'set_proactive', enabled: false } } as const
+  expectTypeOf<typeof mode>().toExtend<StdinMessage>()
+  expectTypeOf<typeof mode>().not.toExtend<StdoutMessage>()
+  expect(StdinMessageSchema().parse(mode)).toStrictEqual(mode)
+  expect(StdinMessageSchema().safeParse({ ...mode, request: { ...mode.request, enabled: 'false' } }).success).toBe(false)
+  const state = {
+    type: 'system', subtype: 'bridge_state', state: 'failed', detail: 'offline',
+    session_id: 'session', uuid: crypto.randomUUID(),
+  } satisfies StdoutMessage
+  expect(StdoutMessageSchema().parse(state)).toStrictEqual(state)
+  expect(StdoutMessageSchema().safeParse({ ...state, state: 'unexpected' }).success).toBe(false)
+  expect(StdinMessageSchema().safeParse(state).success).toBe(false)
 })
 
 test('graceful session shutdown is an input control, with an optional migration reason', () => {

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import type { MobileActivity } from './dashboard'
 import { phoneId } from './localRuntime'
 import { NotificationFallback } from './notificationFallback'
 import type { NotificationEvent } from './notifications'
@@ -48,6 +49,31 @@ test('the phone withdraws resolved decisions on restart and when a pending reque
   entries.push(notice('next'))
   await fallback.observe({ hostId: phoneId, activity: [] }, undefined, preferences, native)
   expect(dismissed).toEqual(['old', 'current', 'next'])
+})
+
+test('a replacement SDK instance supersedes the same tray ID even while continuously waiting', async () => {
+  const fallback = new NotificationFallback()
+  const dismissed: string[] = []
+  const tray: { identifier: string; content: { data: object } }[] = []
+  const native = {
+    ...delivery(),
+    presented: async () => tray,
+    dismiss: async (id: string) => { dismissed.push(id) },
+  }
+  const poll = (requestInstanceId: string, startedAt: number) => fallback.observe({
+    hostId: phoneId,
+    activity: [{ ...waiting().activity[0]!, requestInstanceId, startedAt }],
+  }, undefined, preferences, native)
+  await poll('first', 100)
+  tray.push({ identifier: 'old', content: { data: {
+    hostId: phoneId, sessionId: 'session', requestId: 'request-1', requestInstanceId: 'first', eventType: 'decision',
+  } } })
+  await poll('first', 200)
+  await poll('second', 200)
+  await poll('second', 300)
+  expect(dismissed).toEqual(['old'])
+  expect(native.scheduled.map(item => item.requestInstanceId)).toEqual(['first', 'second'])
+  expect(new Set(native.scheduled.map(item => item.key)).size).toBe(2)
 })
 
 test('leaving the phone while reading notifications preserves its pending decisions', async () => {
@@ -208,4 +234,236 @@ test('denied or failed permission lookup can be retried once the native state is
   expect(native.scheduled).toEqual([])
   await fallback.observe(waiting(), 'notConfigured', preferences, native)
   expect(native.scheduled.map(event => event.requestId)).toEqual(['request-1'])
+})
+
+const refused = () => Object.assign(new Error('scheduling refused'), { code: 'ERR_NOTIFICATIONS_FAILED_TO_SCHEDULE' })
+
+test.each([phoneId, 'paired'])('only a definite local scheduling refusal can retry on a fresh snapshot for %s', async hostId => {
+  const fallback = new NotificationFallback()
+  const status = hostId === phoneId ? undefined : 'notConfigured'
+  const activity = ['accepted', 'refused', 'unknown'].map(id => ({ ...waiting().activity[0]!, id }))
+  const calls: string[] = []
+  const native = {
+    ...delivery(),
+    schedule: async (event: NotificationEvent) => {
+      calls.push(event.sessionId)
+      if (event.sessionId === 'refused' && calls.length === 2) throw refused()
+      if (event.sessionId === 'unknown') throw new Error('receipt lost')
+    },
+  }
+  await expect(fallback.observe({ hostId, activity }, status, preferences, native)).rejects.toThrow()
+  expect(calls).toEqual(['accepted', 'refused', 'unknown'])
+  await fallback.observe({ hostId, activity }, status, preferences, native)
+  await fallback.observe({ hostId, activity }, status, preferences, native)
+  expect(calls).toEqual(['accepted', 'refused', 'unknown', 'refused'])
+})
+
+test('a refused completion can retry after an identical snapshot arrived during scheduling', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const finished = {
+    hostId: phoneId,
+    activity: [{ id: 'session', activityState: 'idle' as const, terminalOutcome: 'completed' as const, completedAt: 10 }],
+  }
+  const started = deferred<void>()
+  const result = deferred<void>()
+  await fallback.observe(waiting('old', phoneId), undefined, preferences, native)
+  const pending = fallback.observe(finished, undefined, preferences, {
+    ...native, schedule: async () => {
+      started.resolve()
+      await result.promise
+      throw refused()
+    },
+  })
+  await started.promise
+  await fallback.observe({ ...finished, activity: [...finished.activity] }, undefined, preferences, native)
+  expect(native.scheduled.map(event => event.kind)).toEqual(['decision'])
+  result.resolve()
+  await expect(pending).rejects.toThrow('scheduling refused')
+  await fallback.observe(finished, undefined, preferences, native)
+  await fallback.observe(finished, undefined, preferences, native)
+  expect(native.scheduled.map(event => event.key)).toEqual(['session:decision:old', 'session:completed:10'])
+})
+
+test('a late scheduling refusal cannot roll back a newer request or a remote registration', async () => {
+  for (const registered of [true, false]) {
+    const fallback = new NotificationFallback()
+    const native = delivery()
+    const started = deferred<void>()
+    const result = deferred<void>()
+    const pending = fallback.observe(waiting('old'), 'notConfigured', preferences, {
+      ...native, schedule: async () => {
+        started.resolve()
+        await result.promise
+        throw refused()
+      },
+    })
+    await started.promise
+    const current = waiting(registered ? 'old' : 'new')
+    await fallback.observe(current, registered ? 'registered' : 'notConfigured', preferences, native)
+    result.resolve()
+    await expect(pending).rejects.toThrow('scheduling refused')
+    await fallback.observe(current, 'notConfigured', preferences, native)
+    expect(native.scheduled.map(event => event.requestId)).toEqual(registered ? [] : ['new'])
+  }
+})
+
+test('failed alerts follow a new turn, never a poll, a stale timestamp or a same-turn state bounce', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const observe = (activityState: 'failed' | 'running', startedAt?: number) =>
+    fallback.observe({ hostId: phoneId, activity: [{ id: 's', activityState, startedAt }] }, undefined, preferences, native)
+  await observe('running', 120)
+  await observe('failed', 120)
+  await observe('running', 120)
+  await observe('failed', 120)
+  expect(native.scheduled).toHaveLength(1)
+  await observe('failed', 360)
+  await observe('failed', 120)
+  await observe('failed', 360)
+  expect(native.scheduled).toHaveLength(2)
+  for (let turn = 0; turn < 2; turn++) {
+    await observe('running')
+    await observe('failed')
+    await observe('failed')
+  }
+  expect(native.scheduled).toHaveLength(4)
+  expect(new Set(native.scheduled.map(event => event.key)).size).toBe(4)
+})
+
+test('stable remote, quiet and historical baselines stay suppressed across stale snapshots', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const failed = (startedAt: number) => ({ hostId: 'host-a', activity: [{ id: 's', activityState: 'failed' as const, startedAt }] })
+  const quiet = migratePreferences('{"quietHours":{"enabled":true,"start":"01:00","end":"01:00"}}')
+  await fallback.observe(failed(360), 'notConfigured', preferences, native)
+  await fallback.observe(failed(120), 'notConfigured', preferences, native)
+  await fallback.observe(failed(360), 'notConfigured', preferences, native)
+  await fallback.observe(waiting('quiet'), 'notConfigured', quiet, native)
+  await fallback.observe(waiting('remote'), 'registered', preferences, native)
+  await fallback.observe({ hostId: 'host-a', activity: [] }, 'notConfigured', preferences, native)
+  await fallback.observe(waiting('quiet'), 'notConfigured', preferences, native)
+  await fallback.observe(waiting('remote'), 'notConfigured', preferences, native)
+  expect(native.scheduled).toEqual([])
+})
+
+test('only stable identities retry on explicit refusal, with separate results per session', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const attempts: string[] = []
+  const observe = (activity: MobileActivity[]) =>
+    fallback.observe({ hostId: 'host', activity }, 'notConfigured', preferences, {
+      ...native, schedule: async event => {
+        const retry = attempts.includes(event.sessionId)
+        attempts.push(event.sessionId)
+        return retry
+      },
+    })
+  const ids = ['failed', 'done', 'stalled', 'request', 'plan', 'legacy']
+  await observe(ids.map(id => ({ id, activityState: 'running' })))
+  const activity: MobileActivity[] = [
+    { id: 'failed', activityState: 'failed', startedAt: 120 },
+    { id: 'done', activityState: 'idle', terminalOutcome: 'completed', completedAt: 300 },
+    { id: 'stalled', activityState: 'running', stalled: true, lastProgressAt: 60 },
+    { id: 'request', activityState: 'waiting', requestId: 'r' },
+    { id: 'plan', activityState: 'waiting', decision: 'team_plan' },
+    { id: 'legacy', activityState: 'failed' },
+  ]
+  await observe(activity)
+  await observe(activity)
+  await observe(activity)
+  expect(attempts).toEqual([...ids, 'failed', 'done', 'stalled', 'request'])
+})
+
+test('a refusal cannot survive resolution, a device switch, remote ownership or silencing', async () => {
+  for (const transition of ['resolved', 'switch', 'registered', 'loading', 'quiet', 'disabled', 'another turn']) {
+    const fallback = new NotificationFallback()
+    const native = delivery()
+    const snapshot = { hostId: 'host-a', activity: [{ ...waiting().activity[0], startedAt: 120 }] }
+    await fallback.observe(snapshot, 'notConfigured', preferences, { ...native, schedule: async () => false })
+    if (transition === 'resolved') await fallback.observe({ ...snapshot, activity: [] }, 'notConfigured', preferences, native)
+    if (transition === 'switch') await fallback.observe(waiting('request-1', 'host-b'), 'registered', preferences, native)
+    if (transition === 'registered' || transition === 'loading') await fallback.observe(snapshot, transition, preferences, native)
+    if (transition === 'quiet' || transition === 'disabled') {
+      const settings = migratePreferences(null)
+      if (transition === 'quiet') settings.quietHours = { enabled: true, start: '00:00', end: '00:00' }
+      else settings.notifications.decisions = false
+      await fallback.observe(snapshot, 'notConfigured', settings, native)
+    }
+    if (transition === 'another turn') {
+      const activity = snapshot.activity.map(item => ({ ...item, startedAt: 360 }))
+      await fallback.observe({ ...snapshot, activity }, 'notConfigured', preferences, native)
+    }
+    await fallback.observe(snapshot, 'notConfigured', preferences, native)
+    expect([transition, native.scheduled.length]).toEqual([transition, 0])
+  }
+})
+
+async function startOverlappingDelivery() {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const result = deferred<boolean>()
+  const started = deferred<void>()
+  const snapshot = waiting()
+  const pending = fallback.observe({ ...snapshot, activity: [...snapshot.activity, ...snapshot.activity] }, 'notConfigured', preferences, {
+    ...native, schedule: async event => {
+      native.scheduled.push(event)
+      started.resolve()
+      return result.promise
+    },
+  })
+  await started.promise
+  await fallback.observe(snapshot, 'notConfigured', preferences, native)
+  return { fallback, snapshot, native, pending, result }
+}
+
+test('overlapping polls, duplicate rows and late native outcomes cannot resubmit a consumed request', async () => {
+  const { fallback, snapshot, native, pending, result } = await startOverlappingDelivery()
+  await expect(fallback.observe(waiting('request-2'), 'notConfigured', preferences, {
+    ...native, schedule: async event => {
+      native.scheduled.push(event)
+      throw new Error('unknown delivery outcome')
+    },
+  })).rejects.toThrow('unknown delivery outcome')
+  result.resolve(false)
+  await pending
+  await fallback.observe(snapshot, 'notConfigured', preferences, native)
+  await fallback.observe(waiting('request-2'), 'notConfigured', preferences, native)
+  expect(native.scheduled.map(event => event.requestId)).toEqual(['request-1', 'request-2'])
+})
+
+test('an in-flight refusal can recover after overlapping reads and a permission check, without a replay loop', async () => {
+  const { fallback, snapshot, native, pending, result } = await startOverlappingDelivery()
+  result.resolve(false)
+  await pending
+  await fallback.observe(snapshot, 'notConfigured', preferences, { ...native, permitted: async () => false })
+  expect(native.scheduled).toHaveLength(1)
+  await fallback.observe(snapshot, 'notConfigured', preferences, native)
+  await fallback.observe(snapshot, 'notConfigured', preferences, native)
+  expect(native.scheduled.map(event => event.requestId)).toEqual(['request-1', 'request-1'])
+})
+
+test('a phone decision already in the tray supersedes a refused schedule before retry', async () => {
+  const fallback = new NotificationFallback()
+  const snapshot = waiting('r', phoneId)
+  const native = delivery()
+  await fallback.observe(snapshot, undefined, preferences, { ...native, schedule: async () => false })
+  const data = { hostId: phoneId, sessionId: 'session', requestId: 'r', eventType: 'decision' }
+  await fallback.observe(snapshot, undefined, preferences, { ...native, presented: async () => [{ identifier: 'id', content: { data } }] })
+  await fallback.observe(snapshot, undefined, preferences, native)
+  expect(native.scheduled).toEqual([])
+})
+
+test('a later active turn can reuse a request ID without reviving the previous decision', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  for (const startedAt of [120, 360]) {
+    const running = { id: 'session', activityState: 'running' as const, startedAt }
+    const request = { ...waiting().activity[0], startedAt }
+    for (const row of [running, request, request]) {
+      await fallback.observe({ hostId: 'host', activity: [row] }, 'notConfigured', preferences, native)
+    }
+  }
+  expect(native.scheduled.map(event => event.requestId)).toEqual(['request-1', 'request-1'])
+  expect(native.scheduled[0].key).not.toBe(native.scheduled[1].key)
 })

@@ -12,6 +12,7 @@ import type { McpServerRecord, McpReconnectResult, McpToggleResult, McpUpsertPay
 type McpStore = {
   servers: McpServerRecord[]
   selectedServer: McpServerRecord | null
+  selectionVersion: number
   isLoading: boolean
   error: string | null
   fetchServers: (projectPaths?: string[], fallbackCwd?: string) => Promise<void>
@@ -21,7 +22,7 @@ type McpStore = {
   saveProjectSharing: (name: string, payload: McpProjectSharingPayload, currentWorkDir?: string) => Promise<McpProjectSharingResult>
   deleteServer: (server: McpServerRecord, cwd?: string) => Promise<void>
   toggleServer: (server: McpServerRecord, cwd?: string, sessionId?: string) => Promise<McpToggleResult>
-  reconnectServer: (server: McpServerRecord, cwd?: string, sessionId?: string) => Promise<McpReconnectResult>
+  reconnectServer: (server: McpServerRecord, cwd?: string, sessionId?: string) => Promise<McpReconnectResult & { stale?: boolean }>
   refreshServerStatus: (server: McpServerRecord, cwd?: string) => Promise<McpServerRecord>
   selectServer: (server: McpServerRecord | null) => void
 }
@@ -104,6 +105,7 @@ let fetchServersRequestId = 0
 export const useMcpStore = create<McpStore>((set, get) => ({
   servers: [],
   selectedServer: null,
+  selectionVersion: 0,
   isLoading: false,
   error: null,
 
@@ -170,17 +172,19 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   createServer: async (name, payload, cwd) => {
+    const { selectionVersion } = get()
     const response = await mcpApi.create(name, payload, cwd)
     const created = attachProjectPath(response.server, cwd)
     set((state) => ({
       servers: [...state.servers, created],
-      selectedServer: created,
+      selectedServer: state.selectionVersion === selectionVersion ? created : state.selectedServer,
       error: null,
     }))
     return created
   },
 
   updateServer: async (server, payload, cwd) => {
+    const { selectionVersion } = get()
     const previousCwd = isProjectScoped(server) ? server.projectPath : undefined
     const response = await mcpApi.update(server.name, payload, cwd, previousCwd)
     const updated = preserveCurrentContextActivity(
@@ -189,18 +193,21 @@ export const useMcpStore = create<McpStore>((set, get) => ({
     )
     set((state) => ({
       servers: replaceServer(state.servers, server, updated, cwd ?? server.projectPath),
-      selectedServer: state.selectedServer && isSameMcpServer(state.selectedServer, server) ? updated : state.selectedServer,
+      selectedServer: state.selectionVersion === selectionVersion && state.selectedServer && isSameMcpServer(state.selectedServer, server)
+        ? updated
+        : state.selectedServer,
       error: null,
     }))
     return updated
   },
 
   deleteServer: async (server, cwd) => {
+    const { selectionVersion } = get()
     await mcpApi.remove(server.name, server.scope, cwd)
     set((state) => ({
       servers: state.servers.filter((item) => !isSameMcpServer(item, server)),
       selectedServer:
-        state.selectedServer && isSameMcpServer(state.selectedServer, server)
+        state.selectionVersion === selectionVersion && state.selectedServer && isSameMcpServer(state.selectedServer, server)
           ? null
           : state.selectedServer,
       error: null,
@@ -235,11 +242,25 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   reconnectServer: async (server, cwd, sessionId) => {
+    const { servers, selectionVersion } = get()
+    const snapshot = servers.find(item => isSameMcpServer(item, server))
     const response = await mcpApi.reconnect(server.name, cwd, sessionId)
+    const state = get()
+    const current = state.servers.find(item => isSameMcpServer(item, server))
     const updated = preserveCurrentContextActivity(
       attachProjectPath(response.server, cwd ?? server.projectPath),
-      server,
+      current ?? server,
     )
+    // A passive probe or the initial list read can replace the row without
+    // changing its configuration. Never restore a deleted, moved or edited row.
+    const original = snapshot ?? server
+    const changed = current !== snapshot && (
+      !current || current.enabled !== original.enabled ||
+      JSON.stringify(current.config) !== JSON.stringify(original.config)
+    )
+    if (state.selectionVersion !== selectionVersion || changed || !isSameMcpServer(updated, server)) {
+      return { ...response, server: updated, stale: true }
+    }
     set((state) => ({
       servers: replaceServer(state.servers, server, updated, cwd ?? server.projectPath),
       selectedServer: state.selectedServer && isSameMcpServer(state.selectedServer, server) ? updated : state.selectedServer,
@@ -259,6 +280,7 @@ export const useMcpStore = create<McpStore>((set, get) => ({
       attachProjectPath(response.server, cwd ?? server.projectPath),
       server,
     )
+    if (!isSameMcpServer(updated, server)) return current ?? server
     set((state) => ({
       servers: replaceServer(state.servers, server, updated, cwd ?? server.projectPath),
       selectedServer: state.selectedServer && isSameMcpServer(state.selectedServer, server) ? updated : state.selectedServer,
@@ -267,5 +289,9 @@ export const useMcpStore = create<McpStore>((set, get) => ({
     return updated
   },
 
-  selectServer: (server) => set({ selectedServer: server }),
+  // Only explicit navigation starts a new editor, including reopening the same row.
+  selectServer: (server) => set(state => ({
+    selectedServer: server,
+    selectionVersion: state.selectionVersion + 1,
+  })),
 }))

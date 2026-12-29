@@ -77,7 +77,7 @@ export function useDismissable({
     }
 
     const handleKey = (nativeEvent: KeyboardEvent) => {
-      if (nativeEvent.key !== 'Escape' || isImeComposing(nativeEvent)) return
+      if (nativeEvent.defaultPrevented || nativeEvent.key !== 'Escape' || isImeComposing(nativeEvent)) return
       if (stopEscapePropagation) {
         nativeEvent.preventDefault()
         nativeEvent.stopPropagation()

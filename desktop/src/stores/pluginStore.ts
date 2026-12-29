@@ -1,5 +1,8 @@
 import { create } from 'zustand'
+import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { pluginsApi } from '../api/plugins'
+import { t } from '../i18n'
 import type {
   MarketplaceDiscovery,
   MarketplacePlugin,
@@ -53,6 +56,16 @@ type PluginStore = {
 export type PluginActionTarget = {
   id: string
   scope?: PluginScope
+}
+
+export class PluginBatchError extends Error {
+  readonly unconfirmed: boolean
+
+  constructor(error: unknown, readonly appliedCount: number) {
+    super(error instanceof Error ? error.message : String(error))
+    // A transport failure, a malformed reply or a server fault can follow a write.
+    this.unconfirmed = !(error instanceof ApiError && [400, 401, 403, 404, 405, 409, 422].includes(error.status))
+  }
 }
 
 export const usePluginStore = create<PluginStore>((set, get) => ({
@@ -219,39 +232,11 @@ export const usePluginStore = create<PluginStore>((set, get) => ({
     )
   },
 
-  bulkEnablePlugins: async (plugins, cwd, sessionId) => {
-    return enqueuePluginMutation(
-      () => runBulkAction(
-        plugins,
-        (plugin) => pluginsApi.enable({
-          ...plugin,
-          cwd: mutationCwd(plugin.scope, cwd),
-        }),
-        set,
-        get,
-        cwd,
-        sessionId,
-      ),
-      set,
-    )
-  },
+  bulkEnablePlugins: (plugins, cwd, sessionId) =>
+    enqueueBulkAction(plugins, 'enable', set, get, cwd, sessionId),
 
-  bulkDisablePlugins: async (plugins, cwd, sessionId) => {
-    return enqueuePluginMutation(
-      () => runBulkAction(
-        plugins,
-        (plugin) => pluginsApi.disable({
-          ...plugin,
-          cwd: mutationCwd(plugin.scope, cwd),
-        }),
-        set,
-        get,
-        cwd,
-        sessionId,
-      ),
-      set,
-    )
-  },
+  bulkDisablePlugins: (plugins, cwd, sessionId) =>
+    enqueueBulkAction(plugins, 'disable', set, get, cwd, sessionId),
 
   updatePlugin: async (id, scope, cwd, sessionId) => {
     return enqueuePluginMutation(
@@ -303,6 +288,17 @@ let marketplaceDetailRequestVersion = 0
 let mutationQueue: Promise<void> = Promise.resolve()
 let pendingMutations = 0
 
+subscribeConnection(() => {
+  listRequestVersion++
+  detailRequestVersion++
+  marketplaceCatalogRequestVersion++
+  marketplaceBrowseRequestVersion++
+  marketplaceDetailRequestVersion++
+  mutationQueue = Promise.resolve()
+  pendingMutations = 0
+  usePluginStore.setState(usePluginStore.getInitialState())
+})
+
 function mutationCwd(scope: PluginScope | undefined, cwd: string | undefined) {
   return scope === 'project' || scope === 'local' ? cwd : undefined
 }
@@ -311,6 +307,7 @@ async function enqueuePluginMutation<T>(
   mutation: () => Promise<T>,
   set: (updater: Partial<PluginStore>) => void,
 ): Promise<T> {
+  const owner = connectionSignal()
   pendingMutations += 1
   set({
     isApplying: true,
@@ -318,7 +315,10 @@ async function enqueuePluginMutation<T>(
     refreshWarning: null,
   })
 
-  const result = mutationQueue.then(mutation, mutation)
+  const result = mutationQueue.then(() => {
+    owner.throwIfAborted()
+    return mutation()
+  })
   mutationQueue = result.then(
     () => undefined,
     () => undefined,
@@ -327,8 +327,10 @@ async function enqueuePluginMutation<T>(
   try {
     return await result
   } finally {
-    pendingMutations -= 1
-    if (pendingMutations === 0) set({ isApplying: false })
+    if (!owner.aborted) {
+      pendingMutations -= 1
+      if (pendingMutations === 0) set({ isApplying: false })
+    }
   }
 }
 
@@ -346,12 +348,18 @@ async function reloadForProject(
 ) {
   // Always reload the session that accepted the change. Only refresh the
   // visible list and detail if they still belong to that project.
-  const { summary, session } = await pluginsApi.reload(cwd, sessionId)
+  const owner = connectionSignal()
+  const receipt = await pluginsApi.reload(cwd, sessionId)
+  owner.throwIfAborted()
+  if (receipt?.ok !== true || !receipt.summary) throw new Error(t('remoteHost.syncUnknown'))
+  const { summary, session } = receipt
   if (!inProject(get(), cwd)) return summary
   await get().fetchPlugins(cwd)
+  owner.throwIfAborted()
   if (!inProject(get(), cwd)) return summary
   const { selectedPlugin } = get()
   if (selectedPlugin) await get().fetchPluginDetail(selectedPlugin.id, cwd)
+  owner.throwIfAborted()
   if (inProject(get(), cwd)) set({ lastReloadSummary: summary, lastSessionReload: session ?? null })
   return summary
 }
@@ -364,53 +372,68 @@ async function runAction(
   sessionId?: string,
   clearSelection = false,
 ): Promise<string> {
+  const owner = connectionSignal()
   const selected = get().selectedPlugin
   const { message } = await action()
+  if (owner.aborted) return message
   if (clearSelection && get().selectedPlugin === selected && inProject(get(), cwd)) get().clearSelection()
 
   try {
     await reloadForProject(set, get, cwd, sessionId)
   } catch (err) {
-    if (inProject(get(), cwd)) set({
+    if (!owner.aborted && inProject(get(), cwd)) set({
       refreshWarning: err instanceof Error ? err.message : String(err),
     })
   }
   return message
 }
 
-async function runBulkAction(
+async function enqueueBulkAction(
   plugins: PluginActionTarget[],
-  action: (plugin: PluginActionTarget) => Promise<{ ok: true; message: string }>,
+  action: 'enable' | 'disable',
   set: (updater: Partial<PluginStore>) => void,
   get: () => PluginStore,
   cwd?: string,
   sessionId?: string,
 ): Promise<number> {
-  if (plugins.length === 0) return 0
-
-  let appliedCount = 0
-  try {
-    for (const plugin of plugins) {
-      await action(plugin)
-      appliedCount += 1
+  for (const { scope } of plugins) {
+    if (scope === 'managed') throw new Error(t('settings.plugins.managedHint'))
+    if (scope === 'builtin') throw new Error(t('settings.plugins.builtinHint'))
+  }
+  const targets = plugins.map(({ id, scope }) => ({ id, scope, cwd: mutationCwd(scope, cwd) }))
+  const owner = connectionSignal()
+  return enqueuePluginMutation(async () => {
+    let appliedCount = 0
+    let failure: PluginBatchError | undefined
+    for (const target of targets) {
+      owner.throwIfAborted()
+      try {
+        const receipt = await pluginsApi[action](target)
+        if (receipt?.ok !== true) throw new Error(t('remoteHost.syncUnknown'))
+        appliedCount++
+      } catch (error) {
+        failure = new PluginBatchError(error, appliedCount)
+        break
+      }
     }
-  } catch (err) {
+
+    owner.throwIfAborted()
     if (appliedCount > 0) {
       try {
         await reloadForProject(set, get, cwd, sessionId)
-      } catch {
-        // Preserve the original mutation failure while best-effort reconciliation runs.
+      } catch (error) {
+        owner.throwIfAborted()
+        if (inProject(get(), cwd)) {
+          set({ refreshWarning: error instanceof Error ? error.message : String(error) })
+          await get().fetchPlugins(cwd)
+        }
       }
+    } else if (failure?.unconfirmed && inProject(get(), cwd)) {
+      // Read the target back without replaying a possibly accepted POST.
+      await get().fetchPlugins(cwd)
     }
-    throw err
-  }
-
-  try {
-    await reloadForProject(set, get, cwd, sessionId)
-  } catch (err) {
-    if (inProject(get(), cwd)) set({
-      refreshWarning: err instanceof Error ? err.message : String(err),
-    })
-  }
-  return plugins.length
+    owner.throwIfAborted()
+    if (failure) throw failure
+    return appliedCount
+  }, set)
 }

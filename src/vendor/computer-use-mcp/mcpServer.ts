@@ -24,7 +24,7 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
-import type { ScreenshotResult } from "./executor.js";
+import type { ComputerExecutor, ScreenshotResult } from "./executor.js";
 import type { CuCallToolResult } from "./toolCalls.js";
 import { NATIVE_ERROR } from './nativeError.js'
 import {
@@ -94,6 +94,12 @@ function mergePermissionResponse(
   return { apps, flags };
 }
 
+function computerUseRoute(
+  { platform, agentDesktop }: Pick<ComputerExecutor['capabilities'], 'platform' | 'agentDesktop'>,
+) {
+  return agentDesktop || platform === 'linux' ? 'desktop' : platform
+}
+
 /**
  * Build the tool face this platform can actually service.
  *
@@ -113,10 +119,12 @@ export function buildPlatformComputerUseTools(
   coordinateMode: CoordinateMode,
   installedAppNames?: string[],
 ): Tool[] {
-  if (caps.agentDesktop || caps.platform === 'linux') return buildAgentDesktopTools()
-  return caps.platform === "win32"
-    ? buildLegacyComputerUseTools(caps, coordinateMode, installedAppNames)
-    : buildComputerUseTools(caps, coordinateMode, installedAppNames)
+  const route = computerUseRoute(caps)
+  if (route === 'desktop') return buildAgentDesktopTools()
+  const platformCaps = { ...caps, platform: route }
+  return route === 'win32'
+    ? buildLegacyComputerUseTools(platformCaps, coordinateMode, installedAppNames)
+    : buildComputerUseTools(platformCaps, coordinateMode, installedAppNames)
       .filter(tool => tool.name === 'js' || tool.name === 'js_reset');
 }
 
@@ -135,9 +143,8 @@ export function bindSessionContext(
   coordinateMode: CoordinateMode,
   ctx: ComputerUseSessionContext,
 ): (name: string, args: unknown, signal?: AbortSignal) => Promise<CuCallToolResult> {
-  if (adapter.executor.capabilities.agentDesktop || adapter.executor.capabilities.platform === 'linux') {
-    return bindAgentDesktopSession(adapter, ctx)
-  }
+  const route = computerUseRoute(adapter.executor.capabilities)
+  if (route === 'desktop') return bindAgentDesktopSession(adapter, ctx)
   const { logger, serverName } = adapter;
 
   // Screenshot blob persists here across calls — NOT on `ctx`. Hosts hold
@@ -194,7 +201,7 @@ export function bindSessionContext(
   // Everything below — dispatch, lock deferral, stale-mouse cleanup — has to
   // come from the SAME module, or a Windows session would defer the lock by
   // the semantic face's rules while dispatching through the pixel one.
-  const legacyPixelFace = adapter.executor.capabilities.platform === "win32";
+  const legacyPixelFace = route === 'win32'
   const dispatchToolCall = legacyPixelFace
     ? legacyHandleToolCall
     : handleToolCall;
@@ -251,7 +258,7 @@ export function bindSessionContext(
         name,
         args,
         ctx.getGrantFlags(),
-        adapter.executor.capabilities.platform,
+        route,
       );
       if (invalid) return invalid;
     }

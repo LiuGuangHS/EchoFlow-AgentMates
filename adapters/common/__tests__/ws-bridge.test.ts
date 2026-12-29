@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test'
+import { EventEmitter } from 'node:events'
+import * as sockets from 'ws'
 import { WsBridge } from '../ws-bridge.js'
 import { syncImPermissionState } from '../permission-sync.js'
 import { restoreSelectedSession } from '../session-selection.js'
@@ -18,6 +20,171 @@ async function waitFor(
   }
   return predicate()
 }
+
+describe('WsBridge stop targets', () => {
+  let transport: { mockRestore(): void }
+  let bridge: WsBridge
+  let now: number
+  const peers: Peer[] = []
+
+  class Peer extends EventEmitter {
+    static OPEN = 1
+    static CLOSED = 3
+    readyState = Peer.OPEN
+    sent: unknown[] = []
+
+    constructor() {
+      super()
+      peers.push(this)
+    }
+
+    receive(message: object) { this.emit('message', JSON.stringify(message)) }
+    send(payload: string) { this.sent.push(JSON.parse(payload)) }
+    close(code: number) {
+      this.readyState = Peer.CLOSED
+      this.emit('close', code, 'fixture')
+    }
+  }
+
+  beforeEach(() => {
+    now = 0
+    // Spy only on the constructor so ws keeps its CommonJS exports for subsequent tests.
+    const ws = sockets as unknown as { default: () => Peer }
+    const socket = spyOn(ws, 'default').mockImplementation(() => new Peer())
+    transport = Object.assign(socket, { OPEN: Peer.OPEN, CLOSED: Peer.CLOSED })
+  })
+
+  afterEach(() => {
+    try {
+      bridge?.destroy()
+    } finally {
+      transport.mockRestore()
+      peers.length = 0
+    }
+  })
+
+  function open(platform: string) {
+    bridge = new WsBridge('fixture://offline', platform, '', { idleReleaseMs: 100, now: () => now })
+    bridge.connectSession('chat', 'session')
+    return peers[0]!
+  }
+
+  it.each(['feishu', 'dingtalk', 'qq', 'slack', 'tg', 'wechat', 'wecom', 'whatsapp'])(
+    '%s binds stops to the live turn and keeps its replacement busy after a delayed refusal',
+    platform => {
+      const peer = open(platform)
+      const stop = () => bridge.sendStopGeneration('chat')
+      const beforeHandshake = stop()
+      peer.receive({ type: 'connected', sessionId: 'session', stopTurnId: 'A', teamStopApproval: true })
+      const first = stop()
+      peer.receive({ type: 'message_complete' })
+      const idle = stop()
+      peer.receive({ type: 'status', state: 'thinking', stopTurnId: 'B' })
+      peer.receive({ type: 'error', code: 'STOP_TARGET_CHANGED', message: 'old request' })
+      now += 100
+      const released = bridge.releaseIdleSessions()
+      const second = stop()
+      expect(peer.sent).toEqual([
+        { type: 'stop_generation', target: { sessionId: 'session', turnId: 'A' } },
+        { type: 'stop_generation', target: { sessionId: 'session', turnId: 'B' } },
+      ])
+      expect([beforeHandshake, first, idle, second]).toEqual([false, true, false, true])
+      expect(released).toEqual([])
+      peer.receive({ type: 'stop_accepted' })
+      now += 100
+      expect(bridge.releaseIdleSessions()).toEqual([])
+      peer.receive({ type: 'status', state: 'idle' })
+      now += 100
+      expect(bridge.releaseIdleSessions()).toEqual(['chat'])
+    },
+  )
+
+  it('requires a matching handshake and never downgrades missing or invalid modern targets', () => {
+    const peer = open('qq')
+    peer.receive({ type: 'connected', sessionId: 'other', stopTurnId: 'foreign' })
+    peer.receive({ type: 'status', state: 'thinking', stopTurnId: 'before-handshake' })
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    peer.receive({ type: 'connected', sessionId: 'session', teamStopApproval: true })
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    for (const boundary of [
+      { type: 'status', state: 'idle', stopTurnId: 'old' },
+      { type: 'status', stopTurnId: 'old' },
+      { type: 'status', state: 'unknown', stopTurnId: 'old' },
+      { type: 'status', state: 'thinking', stopTurnId: null },
+      { type: 'status', state: 'thinking', stopTurnId: '  ' },
+      { type: 'status', state: 'thinking', stopTurnId: 42 },
+      { type: 'status', state: 'thinking' },
+      { type: 'session_state', turnState: 'running' },
+      { type: 'session_state', turnState: 'idle', stopTurnId: 'old' },
+      { type: 'permission_requests_snapshot', turnActive: false },
+      { type: 'message_complete' },
+      { type: 'error', code: 'FAILED', message: 'failed' },
+    ]) {
+      peer.receive({ type: 'status', state: 'streaming', stopTurnId: 'old' })
+      peer.receive(boundary)
+      expect(bridge.sendStopGeneration('chat')).toBe(false)
+    }
+    expect(peer.sent).toEqual([])
+  })
+
+  it('keeps a local send busy across the opening snapshot and honors the next sync', () => {
+    const peer = open('slack')
+    expect(bridge.sendUserMessage('chat', 'first')).toBe(true)
+    peer.receive({ type: 'connected', sessionId: 'session', stopTurnId: null })
+    peer.receive({ type: 'permission_requests_snapshot', turnActive: false })
+    now += 100
+    expect(bridge.releaseIdleSessions()).toEqual([])
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    peer.receive({ type: 'status', state: 'permission_pending', stopTurnId: 'A' })
+    peer.receive({ type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['p'] })
+    peer.receive({ type: 'status', sessionId: 'other', state: 'thinking', stopTurnId: 'B' })
+    expect(bridge.sendStopGeneration('chat')).toBe(true)
+    expect(peer.sent.at(-1)).toEqual({ type: 'stop_generation', target: { sessionId: 'session', turnId: 'A' } })
+    peer.receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [] })
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    now += 100
+    expect(bridge.releaseIdleSessions()).toEqual(['chat'])
+  })
+
+  it('permits legacy stops only on the negotiated socket and upgrades on a targeted snapshot', () => {
+    const legacy = open('tg')
+    bridge.connectSession('modern', 'second')
+    const modern = peers[1]!
+    legacy.receive({ type: 'connected' })
+    legacy.receive({ type: 'status', state: 'thinking' })
+    legacy.receive({ type: 'message_complete' })
+    modern.receive({ type: 'connected', sessionId: 'second', stopTurnId: null })
+    expect(bridge.sendStopGeneration('chat')).toBe(true)
+    expect(bridge.sendStopGeneration('modern')).toBe(false)
+    legacy.receive({ type: 'session_state', turnState: 'running', stopTurnId: 'A' })
+    expect(bridge.sendStopGeneration('chat')).toBe(true)
+    legacy.receive({ type: 'status', state: 'thinking' })
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    expect(legacy.sent).toEqual([
+      { type: 'stop_generation' },
+      { type: 'stop_generation', target: { sessionId: 'session', turnId: 'A' } },
+    ])
+    expect(modern.sent).toEqual([])
+  })
+
+  it('drops the old socket target on reconnect and never replays a stop', () => {
+    const old = open('wechat')
+    old.receive({ type: 'connected', sessionId: 'session', stopTurnId: 'A' })
+    old.close(1006)
+    expect(bridge.getStopTurnId('chat')).toBeUndefined()
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    bridge.connectSession('chat', 'session')
+    const peer = peers[1]!
+    old.receive({ type: 'status', state: 'thinking', stopTurnId: 'A' })
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    peer.receive({ type: 'connected', sessionId: 'session', stopTurnId: null })
+    expect(bridge.sendStopGeneration('chat')).toBe(false)
+    peer.receive({ type: 'session_state', turnState: 'running', stopTurnId: 'B' })
+    expect(bridge.sendStopGeneration('chat')).toBe(true)
+    expect(peer.sent).toEqual([{ type: 'stop_generation', target: { sessionId: 'session', turnId: 'B' } }])
+    expect(old.sent).toEqual([])
+  })
+})
 
 describe('WsBridge', () => {
   let bridge: WsBridge

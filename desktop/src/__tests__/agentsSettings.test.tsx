@@ -1,9 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
+import { echoflowApi } from '../api/echoflow'
 import { DesktopSettings as Settings } from '../pages/Settings'
 import { useAgentStore } from '../stores/agentStore'
+import { useMagpieStore } from '../stores/magpieStore'
+import { usePluginStore } from '../stores/pluginStore'
+import { useProviderStore } from '../stores/providerStore'
 import { useSkillStore } from '../stores/skillStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -18,22 +22,46 @@ vi.mock('../api/agents', () => ({
 
 const noopFetch = vi.fn()
 
-vi.mock('../stores/providerStore', () => ({
-  useProviderStore: () => ({
-    providers: [],
-    activeId: null,
-    presets: [],
-    isLoading: false,
-    fetchProviders: vi.fn().mockResolvedValue(undefined),
-    deleteProvider: vi.fn(),
-    activateProvider: vi.fn(),
-    activateOfficial: vi.fn(),
-    testProvider: vi.fn(),
-    createProvider: vi.fn(),
-    updateProvider: vi.fn(),
-    testConfig: vi.fn(),
-  }),
-}))
+beforeEach(({ onTestFinished }) => {
+  const providers = useProviderStore.getState()
+  const magpie = useMagpieStore.getState()
+  const agents = useAgentStore.getState()
+  const skills = useSkillStore.getState()
+  const plugins = usePluginStore.getState()
+  const sessions = useSessionStore.getState()
+  const tabs = useTabStore.getState()
+  const settings = useSettingsStore.getState()
+  const ui = useUIStore.getState()
+  const tabKey = 'agentmates-active-settings-tab'
+  const savedTab = localStorage.getItem(tabKey)
+  onTestFinished(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    useProviderStore.setState(providers, true)
+    useMagpieStore.setState(magpie, true)
+    useAgentStore.setState(agents, true)
+    useSkillStore.setState(skills, true)
+    usePluginStore.setState(plugins, true)
+    useSessionStore.setState(sessions, true)
+    useTabStore.setState(tabs, true)
+    useSettingsStore.setState(settings, true)
+    useUIStore.setState(ui, true)
+    if (savedTab === null) localStorage.removeItem(tabKey)
+    else localStorage.setItem(tabKey, savedTab)
+  })
+
+  // The opening pane reads and subscribes to the same provider snapshot.
+  useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
+  useSettingsStore.setState({ locale: 'en' })
+  useProviderStore.setState({
+    providers: [], activeId: null, presets: [], hasLoadedProviders: true,
+    isLoading: false, fetchProviders: async () => {},
+  })
+  useMagpieStore.setState({ refresh: async () => null })
+  usePluginStore.setState({ fetchPlugins: async () => {} })
+  vi.spyOn(echoflowApi, 'getAccounts').mockResolvedValue({ account: null, accounts: { main: null, dedicated: null } })
+  vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockResolvedValue({ loggedIn: false })
+})
 
 vi.mock('../pages/AdapterSettings', () => ({
   AdapterSettings: () => <div>Adapter Settings Mock</div>,
@@ -148,12 +176,10 @@ function switchToSkillsTab() {
 
 describe('Settings > Agents tab', () => {
   beforeEach(() => {
-    useSettingsStore.setState({ locale: 'en' })
     useTabStore.setState({
       activeTabId: 'session-1',
       tabs: [{ sessionId: 'session-1', title: 'Test', type: 'session', status: 'idle' }],
     })
-    useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null })
     useSessionStore.setState({
       sessions: [
         {
@@ -354,7 +380,6 @@ describe('Settings > Agents tab', () => {
 
 describe('Settings > Skills tab', () => {
   beforeEach(() => {
-    useSettingsStore.setState({ locale: 'en' })
     useSkillStore.setState({
       skills: [],
       selectedSkill: null,

@@ -198,6 +198,46 @@ describe('Electron terminal service', () => {
     expect(normalizeTerminalBashPath('   ', () => false)).toBeNull()
   })
 
+  it.each([
+    '{"bash_path":"old","schemaVersion":999,"extension":true}',
+    '{"bash_path":"old","version":999,"extension":true}',
+    '{"bash_path":{"future":true}}',
+    '{broken',
+    '[]',
+  ])('protects the native preference when saving or clearing an unsupported terminal config %s', original => {
+    const env = { CLAUDE_CONFIG_DIR: tempDir(), COMSPEC: 'cmd.exe' }
+    const file = terminalConfigPath(undefined, env)!
+    const service = new ElectronTerminalService({ env, platform: 'win32', isFile: () => true, fileExists: () => true })
+    fs.writeFileSync(file, original)
+    expect(() => service.setBashPath('new')).toThrow()
+    expect(() => service.setBashPath(null)).toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(service.getBashPath()).toBeNull()
+    expect(service.resolveShell()).toBe('cmd.exe')
+  })
+
+  it('protects the native preference after a terminal read failure and retains extensions on retry', () => {
+    const env = { CLAUDE_CONFIG_DIR: tempDir() }
+    const file = terminalConfigPath(undefined, env)!
+    const service = new ElectronTerminalService({ env, isFile: () => true })
+    const original = '{"bash_path":"old","extension":{"keep":[1,2]}}'
+    fs.writeFileSync(file, original)
+    expect(service.getBashPath()).toBe('old')
+    const failure = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+    })
+    try {
+      expect(() => service.setBashPath('new')).toThrow('fixture read failure')
+    } finally {
+      failure.mockRestore()
+    }
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    service.setBashPath('new')
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ bash_path: 'new', extension: { keep: [1, 2] } })
+    service.setBashPath(null)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ bash_path: null, extension: { keep: [1, 2] } })
+  })
+
   it('resolves platform-specific shells from the same settings shape as Tauri', () => {
     expect(resolveDesktopTerminalShell('win32', { startupShell: 'pwsh' })).toBe('pwsh.exe')
     expect(resolveDesktopTerminalShell('win32', { startupShell: 'powershell' })).toBe('powershell.exe')

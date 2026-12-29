@@ -792,6 +792,7 @@ async function sendWorkerMail(launch: TeamLaunch, worker: WorkerRuntime, message
   try {
     accepted = await conversationService.sendMessage(worker.sessionId, text, undefined, {
       messageUuid: id,
+      requireConnected: true,
       onCommitted: () => {
         worker.unstartedMail?.add(id)
         if (!command) clearFailure(worker)

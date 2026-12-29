@@ -8,7 +8,7 @@ describe('renderUser', () => {
   })
 
   test('uses the structured display API contract', () => {
-    expect(formatUser({ name: 'Ada Lovelace', email: 'ada@example.com' })).toEqual({
+    expect(formatUser({ name: 'Ada Lovelace', email: 'ada@example.com' })).toEqual<{ label: string }>({
       label: 'Ada Lovelace <ada@example.com>',
     })
   })

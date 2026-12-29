@@ -1,5 +1,6 @@
 import { ECHOFLOW_PRODUCT_NAME } from './brand.js'
 import { isPathLikeQuery, type AdapterHttpClient, type ProjectMatch, type ProjectScope, type RecentProject } from './http-client.js'
+import type { SessionEntry } from './session-store.js'
 
 type ProjectClient = Pick<AdapterHttpClient, 'listRecentProjects' | 'matchProject'> &
   Partial<Pick<AdapterHttpClient, 'listRecentProjectsWithScope' | 'matchProjectWithScope'>>
@@ -117,7 +118,8 @@ type ProjectSelectionControllerDeps = {
   httpClient: ProjectClient
   picker?: ProjectPicker
   defaultWorkDir: string
-  prepareNewSession: (chatId: string) => void | Promise<void>
+  beforeSelection?: (chatId: string) => () => SessionEntry | null
+  prepareNewSession: (chatId: string, expected?: SessionEntry | null) => void | Promise<void>
   createSession: (chatId: string, workDir: string) => Promise<boolean>
 }
 
@@ -219,13 +221,14 @@ export class ProjectSelectionController {
 
     try {
       const picker = this.deps.picker
+      const expected = this.deps.beforeSelection?.(chatId)
       if (!picker) await this.deps.prepareNewSession(chatId)
       const match = picker
         ? await picker.match(chatId, route.query)
         : await matchScopedProject(this.deps.httpClient, route.query)
       const { project, ambiguous } = match
       if (project) {
-        if (picker) await this.deps.prepareNewSession(chatId)
+        if (picker) await this.deps.prepareNewSession(chatId, expected?.())
         this.clear(chatId)
         const created = await this.deps.createSession(chatId, project.realPath)
         return created ? { kind: 'created', project } : { kind: 'creation_failed' }

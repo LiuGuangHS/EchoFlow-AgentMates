@@ -41,7 +41,6 @@ import {
   rename,
   rm,
   rmdir,
-  stat,
   symlink,
 } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
@@ -106,7 +105,10 @@ import {
 } from './marketplaceManager.js'
 import { getPluginSeedDirs, getPluginsDirectory } from './pluginDirectories.js'
 import { parsePluginIdentifier } from './pluginIdentifier.js'
-import { validatePathWithinBase } from './pluginInstallationHelpers.js'
+import {
+  getMarketplaceDirectory,
+  validatePathWithinBase,
+} from './pluginInstallationHelpers.js'
 import { calculatePluginVersion } from './pluginVersioning.js'
 import {
   type CommandMetadata,
@@ -2099,8 +2101,8 @@ async function loadPluginsFromMarketplaces({
       // project and never fall back to another project's cache.
       if (project && !installEntry && !isLocalPluginSource(result.entry.source)) return null
       const enabled = isEnabledPluginSettingValue(enabledValue)
-      return cacheOnly
-        ? loadPluginFromMarketplaceEntryCacheOnly(
+      const plugin = cacheOnly
+        ? await loadPluginFromMarketplaceEntryCacheOnly(
             result.entry,
             result.marketplaceInstallLocation,
             pluginId,
@@ -2108,7 +2110,7 @@ async function loadPluginsFromMarketplaces({
             errors,
             installEntry?.installPath,
           )
-        : loadPluginFromMarketplaceEntry(
+        : await loadPluginFromMarketplaceEntry(
             result.entry,
             result.marketplaceInstallLocation,
             pluginId,
@@ -2116,6 +2118,25 @@ async function loadPluginsFromMarketplaces({
             errors,
             installEntry?.version,
           )
+
+      // Only supplement from the registered, policy-checked catalog. The raw
+      // cache fallback above can still load a plugin with a damaged registry.
+      const { entry } = result
+      if (
+        !plugin || !marketplaceConfig || marketplace?.name !== marketplaceName ||
+        !entry.strict || entry.name !== plugin.name || !entry.mcpServers
+      ) return plugin
+
+      const { firstMcpbSource } = await import('./mcpbHandler.js')
+      const bundle = firstMcpbSource(entry.mcpServers)
+      const declared = plugin.manifest.mcpServers ?? []
+      if (bundle && !firstMcpbSource(declared)) {
+        // Configure uses the first bundle. Explicit JSON and inline servers
+        // still win name collisions because they are merged last.
+        const overrides = Array.isArray(declared) ? declared : [declared]
+        plugin.manifest.mcpServers = [bundle, ...overrides]
+      }
+      return plugin
     }),
   )
 
@@ -2160,9 +2181,7 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
     // Skip copyPluginToVersionedCache; startup doesn't need a fresh copy.
     let marketplaceDir: string
     try {
-      marketplaceDir = (await stat(marketplaceInstallLocation)).isDirectory()
-        ? marketplaceInstallLocation
-        : join(marketplaceInstallLocation, '..')
+      marketplaceDir = await getMarketplaceDirectory(marketplaceInstallLocation)
     } catch {
       errorsOut.push({
         type: 'plugin-cache-miss',
@@ -2253,11 +2272,9 @@ async function loadPluginFromMarketplaceEntry(
 
   if (isLocalPluginSource(entry.source)) {
     // Relative path - resolve relative to marketplace install location
-    const marketplaceDir = (
-      await stat(marketplaceInstallLocation)
-    ).isDirectory()
-      ? marketplaceInstallLocation
-      : join(marketplaceInstallLocation, '..')
+    const marketplaceDir = await getMarketplaceDirectory(
+      marketplaceInstallLocation,
+    )
     const sourcePluginPath = validatePathWithinBase(marketplaceDir, entry.source)
 
     if (!(await pathExists(sourcePluginPath))) {

@@ -44,11 +44,13 @@ Auxiliary modules:
 Path resolution priority (highest to lowest):
 
 1. CLAUDE_COWORK_MEMORY_PATH_OVERRIDE  <- Cowork environment variable (full path)
-2. settings.json -> autoMemoryDirectory <- User setting (supports ~/ expansion)
-3. {memoryBase}/projects/{sanitized-git-root}/memory/  <- Default computed path
+2. autoMemoryDirectory               <- Policy, flags, local settings, then user settings
+3. {memoryBase}/projects/<memory-id>/memory/  <- Default computed path
 ```
 
 The implementation entry point is `src/memdir/paths.ts`. This priority selects a directory within the same bound data root; it does not authorize external writes. Environment and user-setting paths must also pass the root-containment check. An old external directory requires migration rather than being returned directly as the active location. The default `memoryBase` is `<data-root>`; user-data migration does not take over project-level `.claude` directories.
+
+`src/memdir/projectMemory.ts` resolves physical paths and checks the link from a Git worktree to its main repository. The default ID combines a path digest with a directory identity digest. The latter uses the device, inode and birth time of the Git metadata directory or the ordinary project directory. When an older desktop host passes its default directory, the child process recalculates it from the launch path. Session paths help label folders for display. Users can [select older notes explicitly](./memory.md#recover-older-notes).
 
 ### Path Security Validation
 
@@ -333,7 +335,7 @@ When the `TEAMMEM` feature flag is enabled:
 ### Directory Structure
 
 ```
-<data-root>/projects/{hash}/memory/
+<data-root>/projects/<memory-id>/memory/
 ├── MEMORY.md           <- Personal memory index
 ├── user_*.md           <- Personal memories
 └── team/               <- Team shared directory

@@ -352,6 +352,12 @@ type ApiResolvedAgentDefinition = ApiAgentDefinition & {
   overriddenBy?: SharedAgentDefinition['source']
 }
 
+// Built-ins with a parameter require a live tool context. Listing agents
+// can only evaluate the zero-argument prompt functions.
+function hasStaticPrompt(prompt: SharedAgentDefinition['getSystemPrompt']): prompt is () => string {
+  return prompt.length === 0
+}
+
 function serializeActiveAgent(
   agent: SharedAgentDefinition,
   isActive: boolean,
@@ -371,7 +377,7 @@ function serializeActiveAgent(
     systemPrompt:
       isEditableSource(agent.source) && agent.rawSystemPrompt !== undefined
         ? agent.rawSystemPrompt
-        : agent.getSystemPrompt.length === 0
+        : hasStaticPrompt(agent.getSystemPrompt)
           ? agent.getSystemPrompt()
           : undefined,
     color: agent.color,

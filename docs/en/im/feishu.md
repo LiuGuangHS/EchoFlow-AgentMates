@@ -14,7 +14,7 @@ Best for teams already on Feishu: select **Scan to Create** in Settings, scan wi
 1. Open **Settings → IM Adapters** and select the **Feishu** tab.
 2. Select **Scan to Create**. A QR code appears.
 3. Scan it with Feishu. The confirmation page arrives pre-filled with the bot's name, description, and exactly the scopes, event subscriptions, and card callback this adapter calls — nothing extra is requested.
-4. On confirmation the App ID and App Secret are written to `~/.claude/adapters.json` and the adapter restarts.
+4. On confirmation the App ID and App Secret are written to `adapters.json` in the host's active data directory and the adapter restarts.
 
 The code is valid for 10 minutes; generate a new one if it lapses. Once bound, the button becomes **Scan Again** and an **Unbind Feishu bot** button appears next to it.
 
@@ -105,7 +105,7 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **Still unauthorized.** Check that the code is within its 60-minute window, that it is the current one, and that the account now appears under **Paired Users** in Desktop.
 
-**Session not restored after a restart.** Verify that `~/.claude/adapter-sessions.json` is writable and that the session still exists in Desktop.
+**Session not restored after a restart.** Check that the original session still exists and that the host can read and write `adapter-sessions.json` in its active data directory. If prompted to select a session after upgrading, use `/sessions` and then `/resume <number>`.
 
 ## Source
 

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, HISTORY_SCAN_BYTES, HISTORY_FULL_SCAN_BYTES, HISTORY_RECORD_BYTES, HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, HISTORY_PAGE_ROWS } from './boundedSessionHistory.js'
-import { measureEntryWithMediaRefs } from './toolImageMedia.js'
+import { measureEntryWithMediaRefs, toolResultImages } from './toolImageMedia.js'
 
 let directory: string
 let file: string
@@ -138,10 +138,17 @@ describe('bounded history pages', () => {
     const entry = { type: 'user', uuid: 'image', message: { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }] } }
     await writeFile(file, JSON.stringify(entry) + '\n')
     const result = await readBoundedHistoryPage(file)
-    expect(result.entries[0]!.entry).toEqual(entry)
-    const image = (result.entries[0]!.entry.message as typeof entry.message).content[0]!
-    expect(Buffer.from(image.source.data, 'base64')).toEqual(png)
-    expect((await sharp(Buffer.from(image.source.data, 'base64')).metadata()).width).toBe(128)
+    const stored = result.entries[0]?.entry
+    expect(stored).toEqual(entry)
+    const message = stored?.message
+    if (!message || typeof message !== 'object' || !('content' in message)) {
+      throw new Error('Expected message content in the history entry')
+    }
+    const [image] = toolResultImages(message.content)
+    if (!image) throw new Error('Expected a base64 image in the history entry')
+    const decoded = Buffer.from(image.data, 'base64')
+    expect(decoded.equals(png)).toBe(true)
+    expect((await sharp(decoded).metadata()).width).toBe(128)
     expect(result.page.historyComplete).toBe(true)
   })
 

@@ -100,6 +100,25 @@ test.each([false, true])('joint receipt retains a strict desktop child and binds
   ]) expect(() => verifyJointReceipt(original, mobile, changed, manifest)).toThrow()
 })
 
+test('joint receipts preserve desktop comparison evidence without adding it to Android identity', async () => {
+  const { directory } = fixture()
+  const mobile = await buildMobileReceipt(directory, context)
+  const original = desktop(false)
+  const comparison = { coverage_base_sha: '2'.repeat(40), previous_release_sha: '3'.repeat(40), candidate_sha: sha }
+  const bound = { ...original, schema_version: 1, comparison }
+  const combined = jointReceipt(bound, mobile)
+  const manifest = readFileSync(join(directory, 'mobile-release-android.json'))
+  expect(combined).toMatchObject({ schema_version: 1, comparison })
+  expect(mobile).not.toHaveProperty('comparison')
+  expect(combined.assets).toHaveLength(23)
+  expect(() => jointReceipt({ ...bound, schema_version: 2 }, mobile)).toThrow()
+  expect(verifyJointReceipt(bound, mobile, combined, manifest)).toEqual(combined.assets)
+  expect(() => jointReceipt({ ...original, comparison }, mobile)).toThrow()
+  expect(() => jointReceipt({ ...original, schema_version: 1 }, mobile)).toThrow()
+  expect(() => jointReceipt({ ...bound, comparison: { ...comparison, candidate_sha: '4'.repeat(40) } }, mobile)).toThrow()
+  expect(() => verifyJointReceipt(bound, mobile, { ...combined, comparison: undefined }, manifest)).toThrow()
+})
+
 test('mobile input must be a complete, same-run, same-certificate version increment', async () => {
   const { directory, delivery, build } = fixture()
   for (const change of [

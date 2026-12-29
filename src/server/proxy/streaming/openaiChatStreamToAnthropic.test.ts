@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import type { OpenAIChatStreamChunk, OpenAIChatStreamFrame } from '../transform/types.js'
 import { openaiChatStreamToAnthropic } from './openaiChatStreamToAnthropic.js'
 
 function chunk(delta: Record<string, unknown>, finish: string | null = null): string {
@@ -52,8 +53,56 @@ describe('Chat stream protocol boundaries', () => {
     expect(events.some(e => e.type === 'message_stop')).toBe(false)
   })
 
+  test('non-object JSON frames produce a single invalid response error', async () => {
+    for (const value of [null, false, 42, 'context_length_exceeded', []]) {
+      const events = await collect(`data: ${JSON.stringify(value)}\n\ndata: [DONE]\n\n`)
+      expect(events).toEqual([{
+        type: 'error',
+        error: { type: 'api_error', message: 'OpenAI Chat upstream returned an invalid response' },
+      }])
+    }
+  })
+
+  test('unknown error shapes never identify a rejected request or complete a pending tool', async () => {
+    const partial = chunk({ tool_calls: [tool()] })
+    for (const error of [false, [], 401, { code: ['invalid_prompt'], message: { text: 'bad' } }]) {
+      const events = await collect(partial + `data: ${JSON.stringify({ error })}\n\n` + chunk({}, 'tool_calls'))
+      expect(events.at(-1)).toEqual({
+        type: 'error',
+        error: { type: 'api_error', message: 'OpenAI Chat upstream reported an error' },
+      })
+      expect(events.some(e => ['content_block_stop', 'message_delta', 'message_stop'].includes(e.type))).toBe(false)
+    }
+  })
+
+  test('a numeric provider failure wins over the accompanying choice and any held success', async () => {
+    const failure = {
+      id: 'fixture', object: 'chat.completion.chunk', created: 123, model: 'fixture',
+      error: { code: 502, message: 'Provider disconnected' },
+      choices: [{ index: 0, delta: { content: '' }, finish_reason: 'error' }],
+    } satisfies OpenAIChatStreamChunk
+    const events = await collect(chunk({ content: 'partial' }, 'stop')
+      + `data: ${JSON.stringify(failure)}\n\ndata: [DONE]\n\n`, true)
+    expect(events.filter(e => e.type === 'error')).toEqual([{
+      type: 'error', error: { type: 'api_error', message: 'Provider disconnected' },
+    }])
+    expect(events.some(e => e.type === 'message_delta' || e.type === 'message_stop')).toBe(false)
+  })
+
+  test('a null error field and a standalone usage tail preserve the successful response', async () => {
+    const frame = { error: null, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }
+    const tail = { usage: { completion_tokens: 3 } } satisfies OpenAIChatStreamFrame
+    const events = await collect(`data: ${JSON.stringify(frame)}\n\ndata: ${JSON.stringify(tail)}\n\ndata: [DONE]\n\n`)
+    expect(events.filter(e => e.delta?.text).map(e => e.delta.text)).toEqual(['ok'])
+    expect(events.find(e => e.type === 'message_delta').usage.output_tokens).toBe(3)
+    expect(events.at(-1).type).toBe('message_stop')
+  })
+
   test('only a request the upstream rejected is reported as one, so the client re-sends the rest', async () => {
-    const tooLong = await collect('data: {"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}\n\n')
+    const rejected = {
+      error: { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' },
+    } satisfies OpenAIChatStreamFrame
+    const tooLong = await collect(`data: ${JSON.stringify(rejected)}\n\n`)
     expect(tooLong.at(-1).error).toEqual({
       type: 'invalid_request_error',
       message: 'Your input exceeds the context window of this model.',

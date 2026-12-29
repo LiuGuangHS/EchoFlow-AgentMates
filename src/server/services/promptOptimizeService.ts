@@ -15,6 +15,7 @@ import { CLAUDE_OFFICIAL_PROVIDER_ID } from '../types/provider.js'
 import type { ClaudeCodeRuntimeId } from './claudeCodeRuntimeService.js'
 import { normalizeExplicitClaudeOfficialModelId } from './claudeOfficialRuntime.js'
 import { conversationService } from './conversationService.js'
+import { hahaOAuthService } from './hahaOAuthService.js'
 import { ProviderService } from './providerService.js'
 import { providerTextCompletion } from './providerTextCompletion.js'
 import { sessionService, type MessageEntry } from './sessionService.js'
@@ -124,6 +125,9 @@ async function runOfficial(
   try {
     signal.throwIfAborted()
     checkInactiveSession(sessionId)
+    if (!hahaOAuthService.syncDesktopOAuthEnv(env)) {
+      throw ApiError.conflict('Claude OAuth login changed during draft preparation')
+    }
     // A fresh, single-use CLI is the only recipient of managed Claude auth.
     // Keep the prompt off argv, and inherit neither project tools nor provider overrides.
     const child = Bun.spawn([

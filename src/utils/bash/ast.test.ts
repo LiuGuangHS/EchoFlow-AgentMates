@@ -37,7 +37,7 @@ describe('checkSemantics', () => {
     ]) {
       const result = ok(argv)
       expect(result.ok).toBe(false)
-      if (!result.ok)
+      if (result.ok === false)
         expect(result.reason).toContain('evaluates arguments as shell code')
     }
   })
@@ -111,7 +111,7 @@ describe('checkSemantics', () => {
     test('fails closed on a timeout flag it cannot place', () => {
       const result = ok(['timeout', '--mystery', '5', 'eval', 'id'])
       expect(result.ok).toBe(false)
-      if (!result.ok)
+      if (result.ok === false)
         expect(result.reason).toContain('cannot be statically analyzed')
     })
 
@@ -120,7 +120,7 @@ describe('checkSemantics', () => {
       // leave name='timeout' and never check the wrapped eval.
       const result = ok(['timeout', '.5', 'eval', 'id'])
       expect(result.ok).toBe(false)
-      if (!result.ok)
+      if (result.ok === false)
         expect(result.reason).toContain('cannot be statically analyzed')
     })
 
@@ -134,7 +134,7 @@ describe('checkSemantics', () => {
       for (const flag of ['-S', '-C', '-P']) {
         const result = ok(['env', flag, 'x', 'eval', 'id'])
         expect(result.ok).toBe(false)
-        if (!result.ok)
+        if (result.ok === false)
           expect(result.reason).toContain('cannot be statically analyzed')
       }
     })
@@ -142,13 +142,15 @@ describe('checkSemantics', () => {
     test('fails closed when nice receives an expansion bash would read as a priority', () => {
       const result = ok(['nice', '$((0-5))', 'jq', 'system("id")'])
       expect(result.ok).toBe(false)
-      if (!result.ok) expect(result.reason).toContain('cannot statically determine')
+      if (result.ok === false) {
+        expect(result.reason).toContain('cannot statically determine')
+      }
     })
 
     test('fails closed on a stdbuf flag it does not recognise', () => {
       const result = ok(['stdbuf', '--output', '0', 'eval', 'id'])
       expect(result.ok).toBe(false)
-      if (!result.ok)
+      if (result.ok === false)
         expect(result.reason).toContain('cannot be statically analyzed')
     })
   })

@@ -288,14 +288,20 @@ describe('composerUtils', () => {
   it.each([undefined, '/phone/projects'])('limits phone settings and commands to reachable panes (projectRoot=%s)', projectRoot => {
     const workspace = { projectRoot }
     expect(canOpenPhoneSettingsTab('providers', workspace)).toBe(true)
-    expect(canOpenPhoneSettingsTab('activity', workspace)).toBe(!workspace.projectRoot)
+    for (const tab of ['activity', 'agents', 'runtime', 'skills', 'plugins'] as const)
+      expect(canOpenPhoneSettingsTab(tab, workspace), tab).toBe(true)
+    expect(canOpenPhoneSettingsTab('memory', workspace)).toBe(!!projectRoot)
+    expect(canOpenPhoneSettingsTab('voice', workspace)).toBe(!projectRoot)
     expect(canOpenPhoneSettingsTab('computerUse', workspace)).toBe(!workspace.projectRoot)
     expect(resolveSlashUiAction('settings', workspace)).toEqual({ type: 'settings', tab: 'general' })
     for (const command of ['status', 'cost', 'context']) {
       expect(resolveSlashUiAction(command, workspace)).toEqual({ type: 'panel', command })
       expect(resolveSlashUiAction(command, workspace, 'draft')?.type).toBe('unavailable')
     }
-    for (const command of ['mcp', 'skills', 'save-workflow', 'memory', 'plugins', 'doctor', 'btw why']) {
+    expect(resolveSlashUiAction('skills', workspace)).toEqual({ type: 'settings', tab: 'skills' })
+    expect(resolveSlashUiAction('plugins', workspace)).toEqual({ type: 'settings', tab: 'plugins' })
+    expect(resolveSlashUiAction('memory', workspace)?.type).toBe(projectRoot ? 'settings' : 'unavailable')
+    for (const command of ['mcp', 'save-workflow', 'doctor', 'btw why']) {
       expect(resolveSlashUiAction(command, workspace)?.type).toBe('unavailable')
     }
     expect(resolveSlashUiAction('plugin:check', workspace)).toBeNull()

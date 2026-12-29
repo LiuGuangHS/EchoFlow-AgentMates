@@ -1,10 +1,83 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ConnectorsPersistence } from './connectorsPersistence.js'
 
 describe('connector persistence upgrades', () => {
+  test('does not overwrite invalid UTF-8 embedded in a connector extension', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const store = new ConnectorsPersistence(root)
+      const raw = Buffer.concat([Buffer.from('{"schemaVersion":1,"connectors":{},"extra":"'), Buffer.from([0xff]), Buffer.from('"}')])
+      writeFileSync(store.path, raw)
+      expect(() => store.set('first', { enabled: true })).toThrow(/Cannot read/)
+      expect(readFileSync(store.path)).toEqual(raw)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  test('connector ownership is rechecked after staging even if a writer does not use the lock', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const store = new ConnectorsPersistence(root)
+      store.set('first', { enabled: false })
+      const replacement = JSON.stringify({ schemaVersion: 2, connectors: {}, extra: true })
+      const write = fs.writeFileSync
+      const staged = spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data, options) => {
+        write(target, data, options)
+        write(store.path, replacement)
+      })
+      try {
+        expect(() => store.set('first', { enabled: true })).toThrow()
+      } finally { staged.mockRestore() }
+      expect(readFileSync(store.path, 'utf8')).toBe(replacement)
+      expect(fs.readdirSync(root)).toEqual(['state.json'])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('a previous interrupted staging file cannot block a retry or be silently consumed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const store = new ConnectorsPersistence(root)
+      const leftover = store.path + '.tmp'
+      writeFileSync(leftover, 'previous incomplete data')
+      store.set('first', { enabled: false })
+      expect(new ConnectorsPersistence(root).get('first').enabled).toBe(false)
+      expect(readFileSync(leftover, 'utf8')).toBe('previous incomplete data')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('independent writers keep other connectors and their extensions', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const first = new ConnectorsPersistence(root)
+      const second = new ConnectorsPersistence(root)
+      first.set('first', { enabled: false })
+      const file = JSON.parse(readFileSync(first.path, 'utf8'))
+      file.future = true
+      file.connectors.first.extra = 'untouched'
+      writeFileSync(first.path, JSON.stringify(file))
+      second.set('second', { enabled: true })
+      expect(JSON.parse(readFileSync(second.path, 'utf8'))).toMatchObject({
+        future: true, connectors: { first: { enabled: false, extra: 'untouched' }, second: { enabled: true } },
+      })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('a stale writer cannot restore a changed connector, a future version or a broken file', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const first = new ConnectorsPersistence(root)
+      first.set('first', { enabled: false })
+      const second = new ConnectorsPersistence(root)
+      second.set('first', { enabled: true })
+      expect(() => first.set('first', { enabled: false })).toThrow()
+      expect(new ConnectorsPersistence(root).get('first').enabled).toBe(true)
+      for (const raw of ['{', JSON.stringify({ schemaVersion: 2, connectors: {} })]) {
+        writeFileSync(first.path, raw)
+        expect(() => first.set('other', { enabled: false })).toThrow()
+        expect(readFileSync(first.path, 'utf8')).toBe(raw)
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
   test('authorization URLs live only for the in-memory operation, including during another connector write', () => {
     const root = mkdtempSync(join(tmpdir(), 'connectors-'))
     try {

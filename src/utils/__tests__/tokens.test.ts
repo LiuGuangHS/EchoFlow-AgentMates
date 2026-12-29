@@ -6,6 +6,22 @@ import {
 } from '../tokens.js'
 
 describe('getCurrentUsage', () => {
+  test('reads duration-only cache writes without reviving the cleared fields of a preserved segment', () => {
+    const message = (usage: object) => ({
+      type: 'assistant', message: { model: 'fixture', content: [{ type: 'text', text: 'answer' }], usage },
+    })
+    const cache_creation = { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 }
+    const answer = message({ input_tokens: 100, output_tokens: 20, cache_creation })
+    const preserved = message({
+      input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
+      cache_creation: { ...cache_creation, ephemeral_1h_input_tokens: 190_000 },
+    })
+    expect(getCurrentUsage([answer, preserved] as never)?.cache_creation_input_tokens).toBe(300)
+    expect(getTokenCountFromUsage(answer.message.usage as never)).toBe(420)
+    expect(getTokenCountFromUsage(preserved.message.usage as never)).toBe(0)
+    expect(getCurrentUsage([preserved] as never)).toBeNull()
+  })
+
   test('skips zero placeholder usage and returns the latest meaningful usage', () => {
     const messages = [
       {

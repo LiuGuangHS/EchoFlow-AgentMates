@@ -977,6 +977,11 @@ export async function handleToolCall(
     return errorResult(`Unknown computer-use tool "${name}".`, "bad_args");
   }
 
+  const { platform } = adapter.executor.capabilities
+  if (platform === 'linux') {
+    return errorResult('Use the desktop tool on Linux.', 'feature_unavailable')
+  }
+
   const a = asRecord(args);
   logger.silly(
     `[${serverName}] tool=${name} args=${JSON.stringify(a).slice(0, 200)}`,
@@ -985,12 +990,7 @@ export async function handleToolCall(
   // ─── Gate 2: static request validation (pure — no IO, no prompts) ────
   let request: ParsedRequest;
   try {
-    request = parseRequest(
-      name,
-      a,
-      overrides.grantFlags,
-      adapter.executor.capabilities.platform,
-    );
+    request = parseRequest(name, a, overrides.grantFlags, platform)
   } catch (err) {
     if (err instanceof GrantRequired) {
       return errorResult(err.message, "grant_flag_required");

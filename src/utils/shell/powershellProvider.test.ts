@@ -35,8 +35,9 @@ test.skipIf(process.platform !== 'win32')('native model commands preserve Unicod
           timeout: 10_000,
           encoding: 'utf8',
         }, (error, stdout, stderr) => {
-          if (error && typeof error.code !== 'number') reject(error)
-          else resolve({ code: error?.code ?? 0, stdout, stderr })
+          const code = error ? error.code : 0
+          if (typeof code !== 'number') reject(error)
+          else resolve({ code, stdout, stderr })
         })
       })
     } finally {

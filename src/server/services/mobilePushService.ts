@@ -98,7 +98,9 @@ function hasSuccessfulCompletion(activity: MobileActivity) {
     Number.isFinite(activity.completedAt) && activity.completedAt > 0
 }
 export function pushEvent(previous: MobileActivity | undefined, current: MobileActivity): 'decision' | 'completed' | 'error' | undefined {
-  if (current.activityState === 'waiting' && (!previous || previous.activityState !== 'waiting' || previous.requestId !== current.requestId)) return 'decision'
+  if (current.activityState === 'waiting' && (!previous || previous.activityState !== 'waiting' ||
+      previous.requestId !== current.requestId ||
+      (current.requestInstanceId && previous.requestInstanceId !== current.requestInstanceId))) return 'decision'
   if (current.activityState === 'running' && current.stalled && !previous?.stalled) return 'error'
   if (current.activityState === 'failed' && previous && previous.activityState !== 'failed') return 'error'
   if (previous && hasSuccessfulCompletion(current) &&
@@ -127,7 +129,10 @@ export class MobilePushService {
   constructor(private deps: { transport: PushTransport; pull?: (token: string, ack: string | undefined, signal: AbortSignal) => Promise<PulledNotification[]>; activities(): MobileActivity[] | Promise<MobileActivity[]>; summary(id: string): Promise<{ title?: string } | null>; directory?: string; now?: () => number }) {
     this.file = path.join(deps.directory ?? getEchoFlowInternalDir(), 'mobile-push.json')
   }
-  private signature(activity: MobileActivity) { return `${activity.activityState}:${activity.requestId ?? ''}:${Boolean(activity.stalled)}:${activity.terminalOutcome ?? ''}:${activity.completedAt ?? ''}` }
+  private signature(activity: MobileActivity) {
+    return JSON.stringify([activity.activityState, activity.requestId, activity.requestInstanceId,
+      Boolean(activity.stalled), activity.terminalOutcome, activity.completedAt])
+  }
   private now() { return this.deps.now?.() ?? Date.now() }
   /**
    * `platforms`: this computer signs APNs / FCM itself. `providers`: relays that need
@@ -385,7 +390,11 @@ export class MobilePushService {
           if (latest ? this.signature(latest) !== signature : activity.activityState !== 'idle' || hasSuccessfulCompletion(activity)) { this.retries.delete(retryKey); continue }
           if (!this.active(registration) || !this.stored!.registrations.includes(registration)) continue
           const title = summary?.title?.slice(0, 100) || `${PRODUCT_NAME} 会话`
-          const data = { hostId: registration.hostId, sessionId: activity.id, ...(activity.requestId ? { requestId: activity.requestId } : {}), eventType: event ?? activity.activityState }
+          const data = {
+            hostId: registration.hostId, sessionId: activity.id, eventType: event ?? activity.activityState,
+            ...(activity.requestId && { requestId: activity.requestId }),
+            ...(activity.requestInstanceId && { requestInstanceId: activity.requestInstanceId }),
+          }
           const tool = activity.activityState === 'waiting' && activity.requestId && activity.toolName && registration.preferences.decisions && !inQuietHours(registration, this.now()) && !(typeof activity.autoAnswerDeadline === 'number' && activity.autoAnswerDeadline <= this.now()) && !['AskUserQuestion', 'ExitPlanMode', 'ComputerUse'].includes(activity.toolName)
           // 隐私开关也管锁屏上的普通通知：只有 Bash 的 preview 是命令原文，其他工具的 preview 本来就是通用占位。
           const hideCommand = registration.delivery?.showCommand === false && activity.toolName === 'Bash'
@@ -394,6 +403,8 @@ export class MobilePushService {
           if (registration.kind === 'liveActivity') {
             const base = `codemobile:///chat/${encodeURIComponent(activity.id)}?host=${encodeURIComponent(registration.hostId)}`
             const request = activity.requestId ? `&requestId=${encodeURIComponent(activity.requestId)}` : ''
+            const actionTarget = base + request + (activity.requestInstanceId
+              ? `&requestInstanceId=${encodeURIComponent(activity.requestInstanceId)}` : '')
             const terminal = activity.activityState === 'idle' || activity.activityState === 'review' || activity.activityState === 'failed'
             // 'decisions' mode keeps remote pushes from reviving a running-only activity: end it instead.
             const decisionsOnly = registration.delivery?.liveActivity === 'decisions' && activity.activityState === 'running'
@@ -404,7 +415,7 @@ export class MobilePushService {
             const detail = registration.delivery?.showCommand === false
               ? activity.activityState === 'waiting' ? activity.toolName === 'Bash' ? '打开 App 查看命令' : '需要你做决定' : activity.activityState === 'running' ? '' : '本次运行已结束'
               : activity.preview ?? (activity.activityState === 'running' ? '正在运行' : '本次运行已结束')
-            payload = { aps: { timestamp, event: ended ? 'end' : 'update', 'stale-date': unknownEnd ? timestamp - 1 : timestamp + 90, ...(ended ? { 'dismissal-date': timestamp + (unknownEnd || decisionsOnly ? 0 : 60) } : {}), 'content-state': { name: 'AgentMatesTaskActivity', props: JSON.stringify({ hostId: registration.hostId, hostName: registration.hostName ?? '电脑', sessionId: activity.id, title, detail: detail, status: completed ? 'completed' : unknownEnd ? 'running' : activity.activityState, ...(unknownEnd ? { connectionState: 'stale' } : {}), activeCount: current.filter(row => row.activityState === 'running' || row.activityState === 'waiting').length, requestId: activity.requestId, openUrl: base + request, ...(tool ? { allowUrl: `${base}${request}&notificationAction=allow`, denyUrl: `${base}${request}&notificationAction=deny` } : {}) }) } } }
+            payload = { aps: { timestamp, event: ended ? 'end' : 'update', 'stale-date': unknownEnd ? timestamp - 1 : timestamp + 90, ...(ended ? { 'dismissal-date': timestamp + (unknownEnd || decisionsOnly ? 0 : 60) } : {}), 'content-state': { name: 'AgentMatesTaskActivity', props: JSON.stringify({ hostId: registration.hostId, hostName: registration.hostName ?? '电脑', sessionId: activity.id, title, detail: detail, status: completed ? 'completed' : unknownEnd ? 'running' : activity.activityState, ...(unknownEnd ? { connectionState: 'stale' } : {}), activeCount: current.filter(row => row.activityState === 'running' || row.activityState === 'waiting').length, requestId: activity.requestId, openUrl: base + request, ...(tool ? { allowUrl: `${actionTarget}&notificationAction=allow`, denyUrl: `${actionTarget}&notificationAction=deny` } : {}) }) } } }
           } else payload = alertPayload(registration, { title, body, category: tool ? 'agentmatesTool' : event === 'decision' ? 'agentmatesDecision' : 'agentmatesResult', channel: androidChannel(registration.delivery, event === 'decision' || event === 'completed' || event === 'error' ? event : 'completed'), timeSensitive: event === 'decision' && registration.delivery?.timeSensitive === true, data })
           try {
             const result = await this.deps.transport.send({ platform: registration.platform, kind: registration.kind, ...(registration.provider ? { provider: registration.provider } : {}), token: this.decrypt(registration.encryptedToken), payload } satisfies PushDelivery)

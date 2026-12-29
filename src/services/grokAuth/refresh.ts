@@ -68,6 +68,7 @@ async function refreshGrant(
       if (getGrokOAuthGrant()?.generation !== generation) return null
       const response = await refreshGrokTokens(tokens.refreshToken, {
         ...options,
+        timeoutMs: options.timeoutMs ?? 30_000,
         clientId: tokens.clientId ?? options.clientId,
       })
       lease.assertHeld()

@@ -5,8 +5,9 @@ import { getDesktopHost } from '@/lib/desktopHost'
 import type { DeepSeekHarnessStatus, RuntimeDiscoveryResult, RuntimeInstallation } from '@/lib/desktopHost/types'
 import { useTranslation } from '@/i18n'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
-import { RuntimeBehaviorSettings } from './RuntimeBehaviorSettings'
-import { AgentAutomationSettings } from '@/components/settings/AgentAutomationSettings'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { AgentPreferences, RuntimeBehaviorSettings } from './RuntimeBehaviorSettings'
+import { AgentAutomationSettings, type PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { AntigravityControls } from '@/components/settings/AntigravityControls'
 import { CliRuntimeSelector } from '@/components/controls/CliRuntimeSelector'
 
@@ -21,8 +22,19 @@ const initialDeepSeekStatus: DeepSeekHarnessStatus = {
   nodeSource: null,
 }
 
-export function RuntimeSettings() {
+export function RuntimeSettings({ phoneAutomation }: { phoneAutomation?: PhoneAutomation }) {
   const t = useTranslation()
+  if (getPhoneWorkspace()) {
+    return (
+      <div className="w-full min-w-0">
+        <SettingsPageHeader title={t('settings.runtime.title')} />
+        <AgentPreferences>
+          <RuntimeBehaviorSettings inline />
+          <AgentAutomationSettings inline phoneAutomation={phoneAutomation} />
+        </AgentPreferences>
+      </div>
+    )
+  }
   return (
     <div className="w-full min-w-0">
       <SettingsPageHeader title={t('settings.runtime.title')} description={t('settings.runtime.description')} />

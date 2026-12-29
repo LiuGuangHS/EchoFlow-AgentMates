@@ -5,6 +5,7 @@ import { NewSessionHeading, NewSessionStarter, pickRecentSessions } from './NewS
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
 import type { SessionListItem } from '../../types/session'
 
 const NOW = Date.now()
@@ -30,6 +31,12 @@ function session(
 }
 
 describe('pickRecentSessions', () => {
+  it.each([null, '/workspace/alpha'])('excludes archived threads before taking the recent limit for %s', (project) => {
+    const legacy = session('legacy')
+    const archived = session('archived', { minutesAgo: 0, archived: true })
+    expect(pickRecentSessions([archived, legacy], project, null, 1)).toEqual([legacy])
+  })
+
   it('keeps the project’s threads with content, newest first, three at most', () => {
     const picked = pickRecentSessions([
       session('a', { minutesAgo: 30 }),
@@ -98,6 +105,17 @@ describe('NewSessionStarter', () => {
   afterEach(() => {
     cleanup()
     vi.clearAllMocks()
+  })
+
+  it('gives touch suggestions the same minimum height as the recent rows', () => {
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+    try {
+      render(<NewSessionStarter projectPath={null} onSuggestion={vi.fn()} />)
+      const suggestions = within(screen.getByRole('group', { name: 'Suggestions' }))
+      for (const button of suggestions.getAllByRole('button')) expect(button).toHaveClass('min-h-11')
+    } finally {
+      document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
+    }
   })
 
   it('hands a starter’s words to the caller, which owns the draft', () => {

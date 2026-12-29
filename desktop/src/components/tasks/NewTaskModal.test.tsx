@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { NewTaskModal } from './NewTaskModal'
 import { TaskEditorHost } from './TaskEditorHost'
+import { ScheduledTasks } from '@/pages/ScheduledTasks'
+import { useUIStore } from '@/stores/uiStore'
 import { tasksApi } from '@/api/tasks'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import * as phone from '@/lib/phoneWorkspace'
 import { translate, type Locale } from '@/i18n'
 import { useAdapterStore } from '../../stores/adapterStore'
@@ -32,6 +35,9 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+  useUIStore.setState(useUIStore.getInitialState(), true)
   invalidateRecentProjectsCache()
   useAdapterStore.setState(useAdapterStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
@@ -190,14 +196,155 @@ describe('NewTaskModal', () => {
   })
 
   describe('schedule controls', () => {
-    function renderModal(locale: Locale = 'en') {
+    function renderModal(locale: Locale = 'en', onClose = vi.fn()) {
       useSettingsStore.setState({ locale })
       useAdapterStore.setState({
         fetchConfig: vi.fn(async () => {}),
         config: {},
       } as Partial<ReturnType<typeof useAdapterStore.getState>>)
-      return render(<NewTaskModal open onClose={vi.fn()} />)
+      return render(<NewTaskModal open onClose={onClose} />)
     }
+
+    function fillCreateForm() {
+      fireEvent.change(screen.getByLabelText('Execution'), { target: { value: 'session' } })
+      fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Check' } })
+      fireEvent.change(screen.getByLabelText(translate('en', 'scheduledChat.prompt')), { target: { value: 'Check the build' } })
+      return screen.getByRole('button', { name: 'Create task' })
+    }
+
+    it('retries an unconfirmed create on HTTP with one UUID until the payload changes or creation succeeds', async () => {
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      const post = vi.spyOn(api, 'post')
+        .mockRejectedValueOnce(new Error('lost receipt'))
+        .mockResolvedValueOnce({})
+        .mockResolvedValue({ task: { id: 'abc12345' } })
+      vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
+      try {
+        const close = vi.fn()
+        renderModal('en', close)
+        const submit = fillCreateForm()
+        await act(async () => { fireEvent.click(submit) })
+        expect(screen.getByRole('alert')).toHaveTextContent('lost receipt')
+        const first = post.mock.calls[0]!
+        expect(first[0]).toMatch(/^\/api\/scheduled-tasks\?requestId=[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/)
+        expect(first[1]).toMatchObject({ name: 'Check', execution: { kind: 'session', targetSessionId: 'chat' } })
+        expect(first[1]).not.toHaveProperty('requestId')
+        fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: '  Check  ' } })
+        await act(async () => { fireEvent.click(submit) })
+        expect(post.mock.calls[1]).toEqual(first)
+        expect(close).not.toHaveBeenCalled()
+        expect(useTaskStore.getState().tasks).toEqual([])
+
+        fireEvent.change(screen.getByLabelText('Run time'), { target: { value: '10:00' } })
+        await act(async () => { fireEvent.click(submit) })
+        const changed = post.mock.calls[2]!
+        expect(changed[0]).not.toBe(first[0])
+        expect(changed[1]).toMatchObject({ cron: '0 10 * * *' })
+        expect(close).toHaveBeenCalledOnce()
+        await act(async () => { fireEvent.click(submit) })
+        expect(post.mock.calls[3]![0]).not.toBe(changed[0])
+        expect(post.mock.calls[3]![1]).toEqual(changed[1])
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    })
+
+    it.each(['reopen', 'switch host'])('isolates the same draft and ignores a late creation receipt after %s', async change => {
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      let finish!: (value: unknown) => void
+      const post = vi.spyOn(api, 'post')
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+        .mockRejectedValue(new Error('offline'))
+      const close = vi.fn()
+      const view = renderModal('en', close)
+      const first = fillCreateForm()
+      fireEvent.click(first)
+      expect(first).toBeDisabled()
+      if (change === 'reopen') {
+        view.rerender(<NewTaskModal open={false} onClose={close} />)
+        view.rerender(<NewTaskModal open onClose={close} />)
+      } else {
+        act(() => {
+          endConnection()
+          useSessionStore.setState({ activeSessionId: 'chat' })
+        })
+      }
+      expect(screen.getByLabelText(/^Name/)).toHaveValue('')
+      const second = fillCreateForm()
+      expect(second).toBeEnabled()
+      await act(async () => { fireEvent.click(second) })
+      expect(post.mock.calls[1]![0]).not.toBe(post.mock.calls[0]![0])
+      expect(post.mock.calls[1]![1]).toEqual(post.mock.calls[0]![1])
+      await act(async () => { finish({ task: { id: 'abc12345' } }) })
+      expect(close).not.toHaveBeenCalled()
+      if (change === 'switch host') expect(useTaskStore.getState().tasks).toEqual([])
+      await act(async () => { fireEvent.click(second) })
+      expect(post.mock.calls[2]).toEqual(post.mock.calls[1])
+    })
+
+    it.each([
+      ['daily', '0 0 * * *'],
+      ['weekdays', '0 0 * * 1-5'],
+      ['monthly', '0 0 1 * *'],
+      ['specificDays', '0 0 * * 1'],
+    ])('blocks a cleared %s run time until a valid time is entered', async (frequency, cron) => {
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      const create = vi.spyOn(tasksApi, 'create').mockRejectedValue(new Error('offline'))
+      renderModal()
+      const submit = fillCreateForm()
+      fireEvent.change(screen.getByLabelText('Frequency'), { target: { value: frequency } })
+      const time = screen.getByLabelText('Run time')
+      expect(submit).toBeEnabled()
+      fireEvent.change(time, { target: { value: '' } })
+      expect(submit).toBeDisabled()
+      expect(create).not.toHaveBeenCalled()
+      expect(time).toHaveAttribute('aria-invalid', 'true')
+      expect(time).toHaveAccessibleDescription(screen.getByRole('alert').textContent!)
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(/undefined|NaN/)
+
+      fireEvent.change(time, { target: { value: '00:00' } })
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      await act(async () => { fireEvent.click(submit) })
+      expect(create).toHaveBeenCalledOnce()
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ cron, schedule: expect.objectContaining({ expression: cron }) }))
+    })
+
+    it.each(['legacy', 'session'])('blocks a cleared run time on a %s edit but permits an hourly schedule', async mode => {
+      useSettingsStore.setState({ locale: 'en' })
+      useAdapterStore.setState({ fetchConfig: vi.fn(async () => {}), config: {} })
+      const updateTask = vi.fn(async (_id: string, _updates: unknown) => {})
+      useTaskStore.setState({ updateTask })
+      render(<NewTaskModal open onClose={vi.fn()} editTask={{
+        id: 'task', name: 'Check', prompt: 'Check build', cron: '0 9 * * *', enabled: true, createdAt: 1, revision: 7,
+        execution: mode === 'session' ? { kind: 'session', targetSessionId: 'chat' } : undefined,
+      }} />)
+      const save = screen.getByRole('button', { name: 'Save changes' })
+      fireEvent.change(screen.getByLabelText('Run time'), { target: { value: '' } })
+      expect(save).toBeDisabled()
+      expect(updateTask).not.toHaveBeenCalled()
+      fireEvent.change(screen.getByLabelText('Frequency'), { target: { value: 'everyNHours' } })
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      await act(async () => { fireEvent.click(save) })
+      expect(updateTask).toHaveBeenCalledOnce()
+      expect(updateTask).toHaveBeenCalledWith('task', expect.objectContaining({ cron: '0 */1 * * *', revision: 7 }))
+      expect(updateTask.mock.calls[0]![1]).not.toHaveProperty('requestId')
+    })
+
+    it('keeps a one-time schedule valid when switching away from a cleared daily time', async () => {
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      const createTask = vi.fn(async () => {})
+      useTaskStore.setState({ createTask })
+      renderModal()
+      const submit = fillCreateForm()
+      fireEvent.change(screen.getByLabelText('Run time'), { target: { value: '' } })
+      fireEvent.change(screen.getByLabelText('Frequency'), { target: { value: 'once' } })
+      fireEvent.change(screen.getByLabelText('Date and time'), { target: { value: '2035-10-26T09:00' } })
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      await act(async () => { fireEvent.click(submit) })
+      expect(createTask).toHaveBeenCalledWith(expect.objectContaining({
+        cron: '0 9 * * *', recurring: false, schedule: expect.objectContaining({ kind: 'once' }),
+      }))
+    })
 
     it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('keeps a single prompt label across execution modes in %s', locale => {
       renderModal(locale)
@@ -281,6 +428,157 @@ describe('scheduled tasks in the Android workspace', () => {
     fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Review' } })
     fireEvent.change(screen.getByLabelText(translate('en', 'scheduledChat.prompt')), { target: { value: 'Review notes' } })
   }
+
+  it('opens the same localized phone editor from both 44px page actions and returns focus', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    useSettingsStore.setState({ locale: 'zh' })
+    useTaskStore.setState({ fetchTasks: vi.fn(async () => {}), tasks: [], loaded: true })
+    await act(async () => { render(<ScheduledTasks />) })
+    const triggers = screen.getAllByRole('button', { name: translate('zh', 'tasks.newTask') })
+    expect(triggers).toHaveLength(2)
+    for (const trigger of triggers) {
+      expect(trigger).toHaveClass('min-h-11')
+      trigger.focus()
+      fireEvent.click(trigger)
+      const dialog = screen.getByRole('dialog', { name: translate('zh', 'newTask.title') })
+      const close = within(dialog).getByRole('button', { name: translate('zh', 'common.close') })
+      expect(dialog).toHaveAttribute('aria-modal', 'true')
+      expect(dialog).toHaveClass('[&>div:first-child_button]:min-h-11', '[&>div:first-child_button]:min-w-11')
+      for (const key of ['common.cancel', 'newTask.create'] as const) {
+        expect(within(dialog).getByRole('button', { name: translate('zh', key) })).toHaveClass('min-h-11')
+      }
+      fireEvent.click(close)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(trigger).toHaveFocus()
+    }
+  })
+
+  it('fits the phone schedule fields and weekday targets across all frequency changes', () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    render(<NewTaskModal open onClose={vi.fn()} />)
+    const dialog = screen.getByRole('dialog')
+    const frequency = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Frequency' })
+    for (const option of frequency.options) {
+      fireEvent.change(frequency, { target: { value: option.value } })
+      for (const control of dialog.querySelectorAll('input, select')) {
+        expect(control).toHaveClass('h-11')
+      }
+    }
+    fireEvent.change(frequency, { target: { value: 'specificDays' } })
+    const days = screen.getByRole('group', { name: 'Specific days of week' })
+    const buttons = within(days).getAllByRole('button')
+    expect(buttons).toHaveLength(7)
+    for (const button of buttons) expect(button).toHaveClass('size-11')
+    fireEvent.click(buttons[1]!)
+    expect(buttons[1]).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(buttons[0]!)
+    fireEvent.click(buttons[1]!)
+    expect(buttons[1]).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('keeps a focused phone field and the actions reachable when the keyboard pans and shrinks', () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const viewport = Object.assign(new EventTarget(), { width: 360, height: 800, offsetTop: 0, scale: 1 })
+    vi.stubGlobal('visualViewport', viewport)
+    setup()
+    const view = render(<NewTaskModal open onClose={vi.fn()} />)
+    const panel = screen.getByRole('dialog')
+    const zone = screen.getByLabelText(translate('en', 'scheduledChat.zone'))
+    const body = zone.closest<HTMLElement>('.overflow-y-auto')!
+    const create = screen.getByRole('button', { name: 'Create task' })
+    const footer = create.closest('footer')!
+    expect(body).toHaveClass('overscroll-contain')
+    expect(body).toContainElement(footer)
+    expect(footer.style.position).toBe('sticky')
+    zone.focus()
+    vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 110, 360, 154))
+    vi.spyOn(zone, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 275, 328, 44))
+    Object.assign(viewport, { offsetTop: 32, height: 360 })
+    viewport.dispatchEvent(new Event('resize'))
+    expect(panel.style.bottom).toBe('calc(100% - 392px)')
+    expect(body.scrollTop).toBeGreaterThanOrEqual(55)
+    expect(zone).toHaveFocus()
+    Object.assign(viewport, { offsetTop: 48, height: 208 })
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(panel.style.bottom).toBe('calc(100% - 256px)')
+    expect(footer.style.position).toBe('static')
+    expect(body).toContainElement(create)
+    expect(zone).toHaveFocus()
+    view.unmount()
+    viewport.offsetTop = 0
+    viewport.dispatchEvent(new Event('resize'))
+    expect(panel.style.bottom).toBe('calc(100% - 256px)')
+  })
+
+  it('keeps a failed phone edit reachable with its draft and retry actions', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const { updateTask } = setup()
+    updateTask.mockRejectedValueOnce(new Error('Edit conflict'))
+    const task = {
+      id: '1234abcd', revision: 3, enabled: true, createdAt: 1, name: 'Review',
+      prompt: 'Review notes', cron: '0 9 * * *', execution: { kind: 'new-session' as const },
+    }
+    useTaskStore.setState({ tasks: [task], editorTaskId: task.id, fetchTasks: vi.fn(async () => {}) })
+    await act(async () => { render(<TaskEditorHost />) })
+    expect(screen.getByRole('dialog', { name: 'Edit scheduled task' })).toBeVisible()
+    const save = screen.getByRole('button', { name: 'Save changes' })
+    expect(save).toHaveClass('min-h-11')
+    expect(screen.getByRole('button', { name: 'Pause' })).toHaveClass('min-h-11')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Updated review' } })
+    fireEvent.click(save)
+    expect(await screen.findByRole('alert')).toHaveFocus()
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Updated review')
+    expect(save).toBeEnabled()
+    fireEvent.click(save)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(updateTask).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the phone editor accessible while retrying an unavailable task', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    const fetchTasks = vi.fn(async () => {})
+    useTaskStore.setState({ editorTaskId: 'gone', tasks: [], loaded: true, fetchTasks, error: 'Offline' })
+    await act(async () => { render(<TaskEditorHost />) })
+    const dialog = screen.getByRole('dialog', { name: 'Edit scheduled task' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry' }))
+    expect(fetchTasks).toHaveBeenCalledTimes(2)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    expect(dialog).not.toBeInTheDocument()
+  })
+
+  it('keeps Tab inside the narrow paired editor and Escape inside its model sheet', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(max-width: 767px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }))
+    setup(false)
+    const close = vi.fn()
+    await act(async () => { render(<NewTaskModal open onClose={close} />) })
+    const dialog = screen.getByRole('dialog', { name: 'New scheduled task' })
+    const first = within(dialog).getByRole('button', { name: 'Close' })
+    const last = within(dialog).getByRole('button', { name: 'Cancel' })
+    first.focus()
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true })
+    expect(last).toHaveFocus()
+    fireEvent.keyDown(last, { key: 'Tab' })
+    expect(first).toHaveFocus()
+    const notify = screen.getByRole('checkbox', { name: /Push notification/ })
+    await act(async () => { fireEvent.click(notify) })
+    expect(screen.getByRole('combobox', { name: 'Notifications' })).toHaveClass('h-11')
+    for (const control of screen.getAllByRole('checkbox')) expect(control.closest('label')).toHaveClass('min-h-11')
+    const picker = screen.getByRole('button', { name: /saved-model/i })
+    picker.focus()
+    await act(async () => { fireEvent.click(picker) })
+    expect(screen.getAllByRole('dialog')).toHaveLength(2)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(close).not.toHaveBeenCalled()
+    expect(picker).toHaveFocus()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(close).toHaveBeenCalledOnce()
+  })
 
   it('creates a phone task with the visible saved model and an existing private project', async () => {
     const { createTask, fetchConfig, get } = setup()
@@ -372,6 +670,77 @@ describe('conversation schedules', () => {
     }
   }
 
+  it('uses the explicit paused state when an older snapshot omits enabled', async () => {
+    const task = { ...inheritedNewChatTask(), enabled: undefined, scheduleState: 'paused' as const }
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ tasks: [task], updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Resume' })) })
+    expect(updateTask).toHaveBeenCalledWith(task.id, { enabled: true, revision: 1 })
+  })
+
+  it.each(['Save changes', 'Pause', 'Resume'])('keeps %s bound to the draft until the user loads the updated target', async action => {
+    const task = { ...inheritedNewChatTask(), enabled: action !== 'Resume' }
+    const changed = {
+      ...task, name: 'Different target', revision: 2,
+      execution: { kind: 'session' as const, targetSessionId: 'other' },
+    }
+    const update = vi.spyOn(tasksApi, 'update').mockResolvedValue({ task: { ...changed, revision: 3 } })
+    useTaskStore.setState({ tasks: [task], editorTaskId: task.id, fetchTasks: vi.fn(async () => {}) })
+    render(<TaskEditorHost />)
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'My draft' } })
+    act(() => useTaskStore.setState({ tasks: [changed] }))
+    const button = () => screen.getByRole('button', { name: action })
+    fireEvent.click(button())
+    expect(update).not.toHaveBeenCalled()
+    expect(button()).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent('Task changed')
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('My draft')
+    expect(screen.getByLabelText('Execution')).toHaveValue('new-session')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft and reload' }))
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Different target')
+    expect(screen.getByLabelText('Execution')).toHaveValue('session')
+    expect(screen.getByLabelText('Run in')).toHaveValue('other')
+    await act(async () => { fireEvent.click(button()) })
+    expect(update).toHaveBeenCalledOnce()
+    expect(update).toHaveBeenCalledWith('task', expect.objectContaining({
+      revision: 2, ...(action === 'Save changes' ? { name: 'Different target' } : { enabled: !task.enabled }),
+    }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('guards a legacy revision, refreshes after a conflict and never retries a mutation automatically', async () => {
+    const task = { ...inheritedNewChatTask(), revision: undefined }
+    const changed = { ...task, name: 'Already updated', revision: 2, enabled: false }
+    vi.spyOn(tasksApi, 'list').mockResolvedValueOnce({ tasks: [task] }).mockResolvedValue({ tasks: [changed] })
+    const update = vi.spyOn(api, 'put').mockRejectedValue(new ApiError(409, { message: 'revision conflict' }))
+    useTaskStore.setState({ tasks: [task], editorTaskId: task.id })
+    render(<TaskEditorHost />)
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Keep me' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pause' })) })
+    expect(update).toHaveBeenCalledWith('/api/scheduled-tasks/task', { enabled: false, expectedRevision: 1 })
+    expect(update).toHaveBeenCalledOnce()
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Keep me')
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft and reload' }))
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Already updated')
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled()
+    expect(update).toHaveBeenCalledOnce()
+  })
+
+  it('rejects a changed target even if the previous writer supplied no revision', () => {
+    const task = { ...inheritedNewChatTask(), revision: undefined }
+    const props = { open: true, onClose: vi.fn() }
+    const { rerender } = render(<NewTaskModal {...props} editTask={task} />)
+    rerender(<NewTaskModal {...props} editTask={{ ...task, execution: { kind: 'session', targetSessionId: 'other' } }} />)
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+    rerender(<NewTaskModal {...props} editTask={{ ...task, id: 'new-id', name: 'New task' }} />)
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('New task')
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
+  })
+
   it.each(['Save changes', 'Pause', 'Resume'])('keeps a reopened task draft after a late %s receipt', async action => {
     const task = { ...inheritedNewChatTask(), enabled: action !== 'Resume', execution: { kind: 'session' as const, targetSessionId: 'source' } }
     const saved = { ...task, revision: 2, ...(action === 'Save changes' ? { name: 'First edit' } : { enabled: !task.enabled }) }
@@ -397,6 +766,45 @@ describe('conversation schedules', () => {
     expect(update).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['default', 'Ask permissions'],
+    ['plan', 'Plan mode'],
+    ['acceptEdits', 'Auto accept'],
+    ['bypassPermissions', 'Full permissions (fixed)'],
+    ['future-mode', 'future-mode'],
+    [undefined, 'Use default permissions'],
+  ] as const)('keeps standalone permissions (%s) and notification policy on rename', async (permissionMode, label) => {
+    const task = {
+      ...inheritedNewChatTask(), sourceSessionId: undefined, folderPath: '/workspace/source',
+      permissionMode, notificationPolicy: 'important' as const,
+    }
+    const update = vi.spyOn(api, 'put').mockResolvedValue({ task: { ...task, revision: 2 } })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Rename only' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(update).toHaveBeenCalledOnce()
+    const [path, body] = update.mock.calls[0]!
+    expect(path).toBe('/api/scheduled-tasks/task')
+    expect(body).toMatchObject({ name: 'Rename only', expectedRevision: 1 })
+    for (const field of ['permissionMode', 'notification', 'notificationPolicy']) expect(body).not.toHaveProperty(field)
+    expect(screen.getByText(label)).toBeInTheDocument()
+    expect(!!screen.queryByText(/Bypass mode grants/)).toBe(permissionMode === 'bypassPermissions')
+  })
+
+  it('sends explicit notification changes when editing a task', async () => {
+    const task = inheritedNewChatTask()
+    vi.spyOn(tasksApi, 'notificationCapabilities').mockResolvedValue({ channels: { desktop: true, feishu: false, telegram: false } })
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    fireEvent.click(screen.getByRole('checkbox', { name: /Push notification on completion/ }))
+    fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: 'failed' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(updateTask).toHaveBeenCalledWith('task', expect.objectContaining({
+      notification: { enabled: true, channels: ['desktop'] }, notificationPolicy: 'failed',
+    }))
+  })
+
   it.each([true, false])('keeps workspace and model inheritance when renamed from another chat (source loaded: %s)', async sourceLoaded => {
     const task = inheritedNewChatTask()
     if (!sourceLoaded) useSessionStore.setState(state => ({ sessions: state.sessions.filter(session => session.id !== 'source') }))
@@ -407,7 +815,9 @@ describe('conversation schedules', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(updateTask).toHaveBeenCalledOnce())
     expect(updateTask.mock.calls[0]![1]).toMatchObject({ name: 'Rename only', revision: 1 })
-    for (const field of ['folderPath', 'model', 'providerId']) expect(updateTask.mock.calls[0]![1]).not.toHaveProperty(field)
+    for (const field of ['folderPath', 'model', 'providerId', 'permissionMode']) expect(updateTask.mock.calls[0]![1]).not.toHaveProperty(field)
+    expect(screen.getByText('Use source chat permissions')).toBeInTheDocument()
+    expect(screen.queryByText(/Bypass mode grants/)).toBeNull()
   })
 
   it('snapshots the visible runtime when converting a source-less session task to a new chat', async () => {
@@ -424,6 +834,7 @@ describe('conversation schedules', () => {
     await waitFor(() => expect(updateTask).toHaveBeenCalledOnce())
     expect(updateTask.mock.calls[0]![1]).toMatchObject({
       execution: { kind: 'new-session' }, folderPath: '/workspace/other', model: 'visible-model', providerId: 'provider-a',
+      permissionMode: 'bypassPermissions',
     })
   })
 
@@ -465,6 +876,136 @@ describe('conversation schedules', () => {
     for (const key of ['model', 'providerId', 'permissionMode', 'folderPath']) expect(payload).not.toHaveProperty(key)
   })
 
+  it.each([
+    { cron: '00 09 * * *', legacy: true },
+    { cron: '00 09 * * *', legacy: false },
+    { cron: '0 9 * * 5,1', legacy: false },
+    { cron: '0 9 * * 7,1', legacy: false },
+    { cron: '0 9 * * 1,1', legacy: false },
+  ])('preserves the scheduling anchor when renaming $cron (legacy: $legacy)', async ({ cron, legacy }) => {
+    const task = {
+      ...inheritedNewChatTask(), cron,
+      execution: legacy ? undefined : { kind: 'new-session' as const },
+      schedule: legacy ? undefined : { kind: 'cron' as const, expression: cron, timeZone: 'UTC' },
+      recurring: !legacy, lastFiredAt: '2026-01-01T09:00:00Z',
+    }
+    const updateTask = vi.fn(async (_id: string, _patch: unknown) => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Renamed' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    const patch = updateTask.mock.calls[0]![1]
+    expect(patch).toMatchObject({ name: 'Renamed', revision: 1 })
+    for (const field of ['cron', 'schedule', 'recurring']) expect(patch).not.toHaveProperty(field)
+  })
+
+  it('uses the authoritative expression over an old cron mirror and only submits changed timing', async () => {
+    const task = { ...inheritedNewChatTask(), cron: '0 18 * * *' }
+    const updateTask = vi.fn(async (_id: string, _patch: unknown) => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    const time = screen.getByLabelText('Run time')
+    expect(time).toHaveValue('09:00')
+    fireEvent.change(time, { target: { value: '10:15' } })
+    fireEvent.change(time, { target: { value: '09:00' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(updateTask.mock.calls[0]![1]).not.toHaveProperty('schedule')
+    expect(updateTask.mock.calls[0]![1]).not.toHaveProperty('cron')
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'Asia/Tokyo' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(updateTask.mock.calls[1]![1]).toMatchObject({
+      schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Tokyo' }, recurring: true,
+    })
+  })
+
+  it('keeps a session task without a structured schedule on the legacy local clock', async () => {
+    const task = { ...inheritedNewChatTask(), schedule: undefined, recurring: false }
+    const updateTask = vi.fn(async (_id: string, _patch: unknown) => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    expect(screen.queryByLabelText('Time zone')).toBeNull()
+    fireEvent.change(screen.getByLabelText('Run time'), { target: { value: '10:15' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    const patch = updateTask.mock.calls[0]![1]
+    expect(patch).toMatchObject({ cron: '15 10 * * *' })
+    for (const field of ['schedule', 'recurring']) expect(patch).not.toHaveProperty(field)
+  })
+
+  it.each([
+    ['*/7 * * * *', 'Every N minutes', '7'],
+    ['13 */5 * * *', 'Every N hours', '5'],
+    ['13 */5 * * *', 'at minute :00', '13'],
+    ['0 9 29 * *', 'Monthly', '29'],
+    ['0 9 30 * *', 'Monthly', '30'],
+    ['0 9 31 * *', 'Monthly', '31'],
+  ])('displays the actual saved option in %s for %s', (cron, label, value) => {
+    const initial = inheritedNewChatTask()
+    const task = { ...initial, cron, schedule: { ...initial.schedule, expression: cron } }
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    expect(screen.getByRole('combobox', { name: label })).toHaveValue(value)
+  })
+
+  it('shows Sunday once for equivalent structured weekdays and guards the final selection', async () => {
+    const initial = inheritedNewChatTask()
+    const cron = '0 9 * * 7,0,1,1'
+    const task = { ...initial, cron, schedule: { ...initial.schedule, expression: cron } }
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    const sunday = screen.getByRole('button', { name: 'Sun', pressed: true })
+    expect(screen.getByText(/Runs every/).textContent?.match(/Sun/g)).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Mon', pressed: true }))
+    fireEvent.click(sunday)
+    expect(sunday).toHaveAttribute('aria-pressed', 'true')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(updateTask).toHaveBeenCalledWith('task', expect.objectContaining({ cron: '0 9 * * 0' }))
+  })
+
+  it.each(['7', '1,7', '5-7'])('keeps legacy weekday %s literal instead of promising a Sunday run', dow => {
+    const cron = '0 9 * * ' + dow
+    const task = { ...inheritedNewChatTask(), cron, schedule: undefined }
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    expect(screen.getByLabelText('Custom cron expression')).toHaveValue(cron)
+    expect(screen.getByText('Custom: ' + cron)).toBeVisible()
+    expect(screen.queryByText(/Runs every.*Sun/)).toBeNull()
+  })
+
+  it('requires a new date to reschedule a one-shot completed early', async () => {
+    const task = {
+      ...inheritedNewChatTask(), enabled: false, scheduleState: 'completed' as const,
+      schedule: { kind: 'once' as const, runAt: '2099-01-01T10:00:00Z', timeZone: 'UTC' },
+    }
+    const updateTask = vi.fn(async (_id: string, _updates: unknown) => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    expect(screen.queryByRole('button', { name: /Resume|Pause/ })).toBeNull()
+    fireEvent.change(screen.getByLabelText('Date and time'), { target: { value: '2099-01-02T11:00' } })
+    expect(updateTask).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+      revision: 1, recurring: false,
+      schedule: { kind: 'once', runAt: '2099-01-02T11:00:00.000Z', timeZone: 'UTC' },
+    }))
+    expect(updateTask.mock.calls[0]![1]).not.toHaveProperty('enabled')
+  })
+
+  it('retires resume if a paused one-shot finishes without a revision change', () => {
+    const paused = {
+      ...inheritedNewChatTask(), enabled: false, scheduleState: 'paused' as const,
+      schedule: { kind: 'once' as const, runAt: '2099-01-01T10:00:00Z', timeZone: 'UTC' },
+    }
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ updateTask })
+    const { rerender } = render(<NewTaskModal open onClose={vi.fn()} editTask={paused} />)
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled()
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'My draft' } })
+    rerender(<NewTaskModal open onClose={vi.fn()} editTask={{ ...paused, scheduleState: 'completed' }} />)
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('My draft')
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull()
+    expect(updateTask).not.toHaveBeenCalled()
+  })
+
   it.each(['once', 'cron'] as const)('does not reschedule an unchanged %s schedule when editing its name', async kind => {
     useSettingsStore.setState({ locale: 'en' })
     useAdapterStore.setState({ fetchConfig: vi.fn(async () => {}), config: {} })
@@ -479,7 +1020,7 @@ describe('conversation schedules', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(updateTask).toHaveBeenCalledOnce())
     expect(updateTask.mock.calls[0]![1]).toMatchObject({ name: 'Renamed', revision: 3 })
-    for (const field of ['schedule', 'recurring', 'cron']) expect(updateTask.mock.calls[0]![1]).not.toHaveProperty(field)
+    for (const field of ['schedule', 'recurring', 'cron', 'enabled']) expect(updateTask.mock.calls[0]![1]).not.toHaveProperty(field)
   })
 
   it('requires a workspace before creating a new-chat task without a source chat', () => {

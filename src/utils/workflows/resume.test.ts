@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'fs/promises'
+import { appendFile, mkdtemp, readFile, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
@@ -13,11 +13,12 @@ import {
   useWorkflowStore,
 } from '../../../desktop/src/stores/workflowStore.js'
 import { createWorkflowHarness } from './harness.js'
-import { WorkflowJournal } from './journal.js'
+import { WorkflowJournal, type WorkflowJournalEntry } from './journal.js'
 import type {
   WorkflowAgentRunParams,
   WorkflowAgentRunResult,
 } from './runWorkflowAgent.js'
+import { executeWorkflowScript, prepareWorkflowScript } from './runtime.js'
 import { isWorkflowAgentEvent, type WorkflowProgressEvent } from './types.js'
 
 function makeHarness(options: {
@@ -53,7 +54,342 @@ function makeHarness(options: {
   return { harness, events }
 }
 
+const firstKey = '|A|{}'
+const secondKey = '|A|{}|B|{}'
+const summaryKey = '|A|{}|B|{}|summary|{}'
+const branches = [
+  "const values = await parallel([() => agent('A'), () => agent('B')])",
+  "return [values, await agent('summary')]",
+].join('\n')
+
+function started(key: string, agentId: string): WorkflowJournalEntry {
+  return { type: 'started', key, agentId }
+}
+
+function result(key: string, agentId: string, value: unknown = agentId): WorkflowJournalEntry {
+  return { type: 'result', key, agentId, result: value }
+}
+
+async function resumeFrom(entries: readonly WorkflowJournalEntry[], body: string, tail = '') {
+  const dir = await mkdtemp(join(tmpdir(), 'wf-attempt-'))
+  try {
+    const journal = new WorkflowJournal(join(dir, 'journal.jsonl'))
+    for (const entry of entries) await journal.append(entry)
+    if (tail || !entries.length) await appendFile(journal.filePath, tail)
+    const before = await readFile(journal.filePath, 'utf8')
+    const script = prepareWorkflowScript(
+      "export const meta = { name: 'resume', description: 'Test resume' }\n" + body,
+    )
+    if ('error' in script) throw new Error(script.error)
+    const live: string[] = []
+    const cached: string[] = []
+    const outcome = await executeWorkflowScript({
+      vmScript: script.vmScript,
+      workflowName: script.meta.name,
+      runId: 'wf_12345678-abc',
+      toolUseContext: {
+        abortController: new AbortController(),
+        options: { mainLoopModel: 'test-model' },
+      } as unknown as ToolUseContext,
+      canUseTool: (() => {}) as unknown as CanUseToolFn,
+      journal,
+      journalSnapshot: await journal.load(),
+      onAgentController: () => {},
+      onProgress: event => {
+        if (isWorkflowAgentEvent(event) && event.cached) cached.push(event.agentId!)
+      },
+      runAgentImpl: async params => {
+        live.push(params.prompt)
+        params.onAgentId('live')
+        return { agentId: 'live', value: 'live', tokens: 1, toolCalls: 0 }
+      },
+    })
+    const unchanged = await readFile(journal.filePath, 'utf8') === before
+    return { outcome, live, cached, unchanged }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+describe('workflow resume attempts', () => {
+  test('parallel B can report and finish before A receives an id, then both replay in call order', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wf-start-order-'))
+    const path = join(dir, 'journal.jsonl')
+    const bDone = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const cached: string[] = []
+    try {
+      const script = prepareWorkflowScript(
+        "export const meta = { name: 'parallel', description: 'Start order' }\n" + branches,
+      )
+      if ('error' in script) throw new Error(script.error)
+      const run = async (resume: boolean) => {
+        const journal = new WorkflowJournal(path)
+        return executeWorkflowScript({
+          vmScript: script.vmScript,
+          workflowName: script.meta.name,
+          runId: 'wf_parallel-abc',
+          journal,
+          journalSnapshot: resume ? await journal.load() : undefined,
+          toolUseContext: {
+            abortController: new AbortController(),
+            options: { mainLoopModel: 'test-model' },
+          } as unknown as ToolUseContext,
+          canUseTool: (() => {}) as unknown as CanUseToolFn,
+          onAgentController: () => {},
+          onProgress: event => {
+            if (!isWorkflowAgentEvent(event)) return
+            if (event.state === 'done' && event.agentId === 'B') bDone.resolve()
+            if (event.cached) cached.push(event.agentId!)
+          },
+          runAgentImpl: async params => {
+            const id = params.prompt
+            calls.push(id)
+            if (id === 'A') await bDone.promise
+            params.onAgentId(id)
+            return { agentId: id, value: id, tokens: 1, toolCalls: 0 }
+          },
+        })
+      }
+      const first = await run(false)
+      expect(first.result).toEqual([['A', 'B'], 'summary'])
+      const original = await readFile(path, 'utf8')
+      expect(original.trim().split('\n').map(line => JSON.parse(line).agentId))
+        .toEqual(['B', 'B', 'A', 'A', 'summary', 'summary'])
+      const replay = await run(true)
+      expect(calls).toEqual(['A', 'B', 'summary'])
+      expect(cached).toEqual(['A', 'B', 'summary'])
+      expect(replay.error).toBeUndefined()
+      expect(replay.result).toEqual(first.result)
+      expect(await readFile(path, 'utf8')).toBe(original)
+    } finally {
+      bDone.resolve()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a missing intermediate start can arrive after a longer key without invalidating it', async () => {
+    const run = await resumeFrom([
+      started(firstKey, 'A'), started(summaryKey, 'C'), started(secondKey, 'B'),
+      result(secondKey, 'B'), result(summaryKey, 'C'), result(firstKey, 'A'),
+    ], branches)
+    expect(run.live).toEqual([])
+    expect(run.cached).toEqual(['A', 'B', 'C'])
+    expect(run.outcome.result).toEqual([['A', 'B'], 'C'])
+  })
+
+  test.each(['missing', 'started'])('an unconfirmed earlier branch cannot dispatch again: %s', async reported => {
+    const rows = [started(secondKey, 'B'), result(secondKey, 'B')]
+    if (reported === 'started') rows.push(started(firstKey, 'A'))
+    const replay = await resumeFrom(rows, branches)
+    expect(replay.live).toEqual([])
+    expect(replay.outcome.error).toMatch(/resume.*journal/i)
+    expect(replay.unchanged).toBe(true)
+  })
+
+  test('reverse starts with delimiter-like prompts preserve only the current branch', async () => {
+    const a = '|A|{}'
+    const b = a + '|B|{}|text|{}'
+    const c = b + '|C|{}'
+    const rows = [
+      started(c, 'C'), result(c, 'C'), started(b, 'B'), result(b, 'B'),
+      started(a, 'A'), result(a, 'A'),
+    ]
+    const script = "return [await agent('A'), await agent('B|{}|text'), await agent('C')]"
+    const replay = await resumeFrom(rows, script)
+    expect(replay.outcome.result).toEqual(['A', 'B', 'C'])
+    expect(replay.live).toEqual([])
+    const edited = await resumeFrom([
+      ...rows, started(a + '|X|{}', 'X'), result(a + '|X|{}', 'X'), result(c, 'C'),
+    ], script)
+    expect(edited.cached).toEqual(['A'])
+    expect(edited.outcome.error).toMatch(/resume.*journal/i)
+    expect(edited.live).toEqual([])
+  })
+
+  // The old VM reran the full suffix after the first branch failed.
+  // Finish B2 before A2 to exercise out-of-order completions as well.
+  const partial = [
+    started(firstKey, 'A1'), started(secondKey, 'B1'), result(secondKey, 'B1'),
+    started(summaryKey, 'summary1'), result(summaryKey, 'summary1'),
+  ]
+  const next = [
+    ...partial, started(firstKey, 'A2'), started(secondKey, 'B2'),
+    result(secondKey, 'B2'), result(firstKey, 'A2'),
+  ]
+  test.each(['before summary', 'during summary', 'late result'])(
+    'a third resume cannot splice an obsolete summary into new branches: %s',
+    async interruption => {
+      const entries = [...next]
+      if (interruption !== 'before summary') entries.push(started(summaryKey, 'summary2'))
+      if (interruption === 'late result') entries.push(result(summaryKey, 'summary1'))
+      const run = await resumeFrom(entries, branches)
+      expect(run.live).toEqual([])
+      expect(run.cached).toEqual(['A2', 'B2'])
+      expect(run.outcome.result).toBeNull()
+      expect(run.outcome.error).toMatch(/resume.*journal/i)
+      expect(run.unchanged).toBe(true)
+    },
+  )
+
+  test('only the current started agent can complete the summary, even after a late result', async () => {
+    const run = await resumeFrom([
+      ...next, started(summaryKey, 'summary2'), result(summaryKey, 'summary2'),
+      result(summaryKey, 'summary1'),
+    ], branches)
+    expect(run.live).toEqual([])
+    expect(run.outcome.result).toEqual([['A2', 'B2'], 'summary2'])
+    expect(run.unchanged).toBe(true)
+  })
+
+  test.each([
+    ['caught refusal', "try { await parallel([() => agent('A'), () => agent('B')]) } catch {}\nreturn agent('new summary')"],
+    ['reordered branches', "return parallel([() => agent('B'), () => agent('A')])"],
+    ['unsettled sibling', "return parallel([() => agent('A'), () => new Promise(() => {})])"],
+    ['detached call', "void agent('A')\nreturn 'continued'"],
+  ])('an unresolved branch stops replay and further calls: %s', async (_name, body) => {
+    const run = await resumeFrom(partial, body)
+    expect(run.live).toEqual([])
+    expect(run.outcome.result).toBeNull()
+    expect(run.outcome.error).toMatch(/resume.*journal/i)
+    expect(run.unchanged).toBe(true)
+  })
+
+  test('the same serialized key at a different call position cannot replay', async () => {
+    const run = await resumeFrom(next, "return agent('A|{}|B')")
+    expect(run.live).toEqual([])
+    expect(run.cached).toEqual([])
+    expect(run.outcome.error).toMatch(/resume.*journal/i)
+  })
+
+  test('a new matching attempt resolves the earlier start even if the old agent finishes last', async () => {
+    const run = await resumeFrom([
+      started(firstKey, 'old'), started(firstKey, 'new'),
+      result(firstKey, 'new'), result(firstKey, 'old'),
+    ], "return agent('A')")
+    expect(run.live).toEqual([])
+    expect(run.outcome.result).toBe('new')
+  })
+
+  test('unambiguous result-only rows can replay even in reverse completion order', async () => {
+    const run = await resumeFrom([
+      result(secondKey, 'old-B', null), result(firstKey, 'old-A'),
+    ], "return [await agent('A'), await agent('B')]")
+    expect(run.live).toEqual([])
+    expect(run.outcome.result).toEqual(['old-A', null])
+    expect(run.unchanged).toBe(true)
+  })
+
+  test('a tracked completion replaces a legacy receipt even when the old result arrives late', async () => {
+    const run = await resumeFrom([
+      result(firstKey, 'legacy'), started(firstKey, 'current'),
+      result(firstKey, 'current'), result(firstKey, 'legacy'),
+    ], "return agent('A')")
+    expect(run.live).toEqual([])
+    expect(run.cached).toEqual(['current'])
+    expect(run.outcome.result).toBe('current')
+  })
+
+  test.each(['unpaired result', 'displaced start'])('a script edit cannot clear missing evidence: %s', async gap => {
+    const entries = [started(firstKey, 'A1'), result(firstKey, 'A1')]
+    if (gap === 'unpaired result') entries.push(result(secondKey, 'old-B'))
+    else entries.unshift(started('|X|{}', 'unknown'))
+    const run = await resumeFrom(entries, "return [await agent('A'), await agent('new')]")
+    expect(run.cached).toEqual(['A1'])
+    expect(run.live).toEqual([])
+    expect(run.outcome.error).toMatch(/resume.*journal/i)
+    expect(run.unchanged).toBe(true)
+  })
+
+  test('a pipe in the prompt and options does not break a confirmed prefix', async () => {
+    const run = await resumeFrom([
+      result('|A|{test}|{"label":"B|{test}"}', 'legacy'),
+    ], "return [await agent('A|{test}', { label: 'B|{test}' }), await agent('new')]")
+    expect(run.cached).toEqual(['legacy'])
+    expect(run.live).toEqual(['new'])
+    expect(run.outcome.result).toEqual(['legacy', 'live'])
+  })
+
+  test('an old default-options key without a final newline supports a new suffix', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wf-legacy-'))
+    try {
+      const journal = new WorkflowJournal(join(dir, 'journal.jsonl'))
+      await appendFile(journal.filePath, JSON.stringify(result('|A|null', 'old-A')))
+      for (const round of [1, 2]) {
+        const live: string[] = []
+        const { harness } = makeHarness({
+          journal,
+          journalSnapshot: await journal.load(),
+          onRun: params => live.push(params.prompt),
+        })
+        expect(await harness.agent('A')).toBe('old-A')
+        expect(await harness.agent('B')).toBe('live:B')
+        await journal.flush()
+        expect(live).toEqual(round === 1 ? ['B'] : [])
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  const unverifiable: [string, WorkflowJournalEntry[], string?][] = [
+    ['two result-only candidates', [result(firstKey, 'one'), result(firstKey, 'two')]],
+    ['conflicting legacy values', [result(firstKey, 'one'), result(firstKey, 'one', 'changed')]],
+    ['unmatched completion', [started(firstKey, 'one'), result(firstKey, 'two')]],
+    ['unconfirmed legacy start', [started('|A|null', 'old')]],
+    ['reused agent id', [started(firstKey, 'one'), started(firstKey, 'one'), result(firstKey, 'one')]],
+    ['reused legacy agent across steps', [result(firstKey, 'one'), result(secondKey, 'one')]],
+    ['reused legacy id followed by a later attempt', [
+      result(firstKey, 'one'), result(secondKey, 'one'),
+      started(firstKey, 'two'), result(firstKey, 'two'),
+    ]],
+    ['divergent result-only roots', [result(firstKey, 'old'), result('|X|{}', 'other')]],
+    ['overlapping parent and child roots', [
+      started(firstKey, 'parent'), result(firstKey, 'parent'),
+      started(firstKey, 'child'), result(firstKey, 'child'),
+    ]],
+    ['damaged middle', [result(firstKey, 'old')], 'broken\n' + JSON.stringify(started(firstKey, 'new'))],
+    ['truncated journal', [], '{"type":"started","key":'],
+    ['empty existing journal', []],
+    ['opaque legacy key', [result('unknown', 'old')]],
+  ]
+  for (const [name, entries, tail] of unverifiable) {
+    test(`unverifiable journal cannot authorize new work: ${name}`, async () => {
+      const run = await resumeFrom(entries, "return agent('A')", tail)
+      expect(run.live).toEqual([])
+      expect(run.cached).toEqual([])
+      expect(run.outcome.error).toMatch(/resume.*journal/i)
+      expect(run.unchanged).toBe(true)
+    })
+  }
+})
+
 describe('workflow resume', () => {
+  test('a missing journal starts empty and a truncated final line preserves earlier results', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wf-journal-'))
+    try {
+      const journal = new WorkflowJournal(join(dir, 'journal.jsonl'))
+      const empty = await journal.load()
+      expect(empty.results.size).toBe(0)
+      expect(empty.started.size).toBe(0)
+      const first = makeHarness({ journal, journalSnapshot: empty })
+      expect(await first.harness.agent('one')).toBe('live:one')
+      await journal.flush()
+      await appendFile(journal.filePath, '{"type":"started","key":')
+
+      const liveRuns: string[] = []
+      const resumed = makeHarness({
+        journal,
+        journalSnapshot: await journal.load(),
+        onRun: params => liveRuns.push(params.prompt),
+      })
+      expect(await resumed.harness.agent('one')).toBe('live:one')
+      expect(liveRuns).toEqual([])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   test('replays cached results and stops replaying at the first miss', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'wf-journal-'))
     try {

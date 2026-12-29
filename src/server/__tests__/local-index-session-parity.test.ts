@@ -20,6 +20,9 @@ import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 const SESSION_A = '11111111-1111-4111-8111-111111111111'
 const SESSION_B = '22222222-2222-4222-8222-222222222222'
 
+type IndexListOptions = Parameters<LocalIndexGateway['listSessions']>[0] &
+  Parameters<SessionService['listSessions']>[0]
+
 class FakeLocalIndexGateway implements LocalIndexGateway {
   mode: LocalIndexMode = 'off'
   ready = false
@@ -42,7 +45,8 @@ class FakeLocalIndexGateway implements LocalIndexGateway {
   listCalls = 0
   findCalls = 0
   titleWrites: Array<{ sessionId: string; title: string }> = []
-  lastListOptions: { project?: string; limit?: number; offset?: number } | undefined
+  lastListOptions: IndexListOptions | undefined
+  getSessionEntryLocators?: LocalIndexGateway['getSessionEntryLocators']
 
   async start(): Promise<void> {}
   async stop(): Promise<void> {}
@@ -50,7 +54,7 @@ class FakeLocalIndexGateway implements LocalIndexGateway {
   getMode(): LocalIndexMode { return this.mode }
   getPublicStatus(): LocalIndexStatus { return { ...this.status, mode: this.mode } }
   isSessionScopeReady(): boolean { return this.ready }
-  listSessions(options?: { project?: string; limit?: number; offset?: number }): SessionIndexPage {
+  listSessions(options?: IndexListOptions): SessionIndexPage {
     this.listCalls += 1
     this.lastListOptions = options
     if (this.listError) throw this.listError
@@ -106,7 +110,7 @@ class SourceScopedDegradedGateway extends FakeLocalIndexGateway {
     this.status = { ...this.status, state: 'degraded', lastErrorCode: 'LOCAL_INDEX_SOURCE_LIMIT' }
   }
 
-  override listSessions(options?: { project?: string; limit?: number; offset?: number }): SessionIndexPage {
+  override listSessions(options?: IndexListOptions): SessionIndexPage {
     this.listCalls += 1
     this.lastListOptions = options
     const rows = this.rows
@@ -325,9 +329,7 @@ describe('SessionService local-index routing parity', () => {
   ] as const)('keeps serving the list from the index when one transcript %s only if the failure is not a read error', async (_label, failure, coolsDown) => {
     const projectDir = '-tmp-project'
     const filePath = await writeSession(projectDir, SESSION_A, 'File title', '2026-07-15T00:00:00.000Z')
-    const gateway = new FakeLocalIndexGateway() as FakeLocalIndexGateway & {
-      getSessionEntryLocators(transcriptPath: string): unknown
-    }
+    const gateway = new FakeLocalIndexGateway()
     gateway.setReady()
     gateway.page = { sessions: [indexedRow(filePath, projectDir, SESSION_A, 'Indexed title')], total: 1 }
     gateway.matches = [{ filePath, projectDir }]

@@ -95,13 +95,36 @@ import { TaskListTool } from './tools/TaskListTool/TaskListTool.js'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { isToolSearchEnabledOptimistic } from './utils/toolSearch.js'
 import { isTodoV2Enabled } from './utils/tasks.js'
+
+// Generated placeholders can export callable proxies. Only use a real named
+// tool, shared by registration, the classifier and request normalization.
+function getOptionalTool<K extends string>(
+  source: Record<K, Tool> | { __stubMissing: true },
+  key: K,
+): Tool | null {
+  if ('__stubMissing' in source) return null
+  const tool = source[key]
+  if (
+    typeof tool !== 'object' ||
+    typeof tool?.name !== 'string' ||
+    !tool.name.trim() ||
+    typeof tool.call !== 'function' ||
+    typeof tool.isEnabled !== 'function'
+  ) {
+    return null
+  }
+  return tool
+}
+
 // Dead code elimination: conditional import for CLAUDE_CODE_VERIFY_PLAN
 /* eslint-disable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
-const VerifyPlanExecutionTool =
-  process.env.CLAUDE_CODE_VERIFY_PLAN === 'true'
-    ? require('./tools/VerifyPlanExecutionTool/VerifyPlanExecutionTool.js')
-        .VerifyPlanExecutionTool
-    : null
+const verifyPlanModule:
+  | typeof import('./tools/VerifyPlanExecutionTool/VerifyPlanExecutionTool.js')
+  | null = process.env.CLAUDE_CODE_VERIFY_PLAN === 'true'
+  ? require('./tools/VerifyPlanExecutionTool/VerifyPlanExecutionTool.js')
+  : null
+export const VerifyPlanExecutionTool =
+  verifyPlanModule && getOptionalTool(verifyPlanModule, 'VerifyPlanExecutionTool')
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 import { SYNTHETIC_OUTPUT_TOOL_NAME } from './tools/SyntheticOutputTool/SyntheticOutputTool.js'
 export {
@@ -113,25 +136,32 @@ export {
 import { feature } from 'bun:bundle'
 // Dead code elimination: conditional import for OVERFLOW_TEST_TOOL
 /* eslint-disable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
-const OverflowTestTool = feature('OVERFLOW_TEST_TOOL')
-  ? require('./tools/OverflowTestTool/OverflowTestTool.js').OverflowTestTool
+const overflowModule:
+  | typeof import('./tools/OverflowTestTool/OverflowTestTool.js')
+  | null = feature('OVERFLOW_TEST_TOOL')
+  ? require('./tools/OverflowTestTool/OverflowTestTool.js')
   : null
-const CtxInspectTool = feature('CONTEXT_COLLAPSE')
-  ? require('./tools/CtxInspectTool/CtxInspectTool.js').CtxInspectTool
-  : null
-const TerminalCaptureTool = feature('TERMINAL_PANEL')
+export const OverflowTestTool =
+  overflowModule && getOptionalTool(overflowModule, 'OverflowTestTool')
+const inspectModule: typeof import('./tools/CtxInspectTool/CtxInspectTool.js') | null =
+  feature('CONTEXT_COLLAPSE') ? require('./tools/CtxInspectTool/CtxInspectTool.js') : null
+const CtxInspectTool = inspectModule && getOptionalTool(inspectModule, 'CtxInspectTool')
+const terminalModule:
+  | typeof import('./tools/TerminalCaptureTool/TerminalCaptureTool.js')
+  | null = feature('TERMINAL_PANEL')
   ? require('./tools/TerminalCaptureTool/TerminalCaptureTool.js')
-      .TerminalCaptureTool
   : null
+export const TerminalCaptureTool =
+  terminalModule && getOptionalTool(terminalModule, 'TerminalCaptureTool')
 const WebBrowserTool = feature('WEB_BROWSER_TOOL')
   ? require('./tools/WebBrowserTool/WebBrowserTool.js').WebBrowserTool
   : null
 const coordinatorModeModule = feature('COORDINATOR_MODE')
   ? (require('./coordinator/coordinatorMode.js') as typeof import('./coordinator/coordinatorMode.js'))
   : null
-const SnipTool = feature('HISTORY_SNIP')
-  ? require('./tools/SnipTool/SnipTool.js').SnipTool
-  : null
+const snipModule: typeof import('./tools/SnipTool/SnipTool.js') | null =
+  feature('HISTORY_SNIP') ? require('./tools/SnipTool/SnipTool.js') : null
+const SnipTool = snipModule && getOptionalTool(snipModule, 'SnipTool')
 const ListPeersTool = feature('UDS_INBOX')
   ? require('./tools/ListPeersTool/ListPeersTool.js').ListPeersTool
   : null

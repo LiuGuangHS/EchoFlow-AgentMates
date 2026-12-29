@@ -8,10 +8,9 @@ import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/ec
 import { acquireStorageWriter } from './storageMigration.js'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 
-function ttyInput(value: string): NodeJS.ReadableStream & { isTTY: true } {
-  const input = Readable.from([value]) as NodeJS.ReadableStream & { isTTY: true }
-  input.isTTY = true
-  return input
+function ttyInput(value: string | AsyncIterable<string>) {
+  const input = Readable.from(typeof value === 'string' ? [value] : value)
+  return Object.assign(input, { isTTY: true })
 }
 
 describe('storage adoption command', () => {
@@ -87,12 +86,11 @@ describe('storage adoption command', () => {
       await fs.mkdir(directory)
       await fs.writeFile(source, contents, { mode: 0o600 })
       await fs.writeFile(replacement, contents, { mode: 0o600 })
-      const input = Readable.from((async function* () {
+      const input = ttyInput((async function* () {
         await fs.rename(source, `${source}.original`)
         await fs.rename(replacement, source)
         yield 'yes\n'
-      })()) as NodeJS.ReadableStream & { isTTY: true }
-      input.isTTY = true
+      })())
       const output: string[] = []
       await runStorageAdoptionCommand(['storage', 'adopt', 'openai-oauth', '--file', source], {
         input,
@@ -189,7 +187,7 @@ describe('storage adoption command', () => {
     }
   })
 
-  test.each(['invalid', 'external-auth', 'target-conflict', 'late-target', 'live-writer', 'replaced'] as const)(
+  test.each(['invalid', 'future-session', 'external-auth', 'target-conflict', 'late-target', 'live-writer', 'replaced'] as const)(
     'preserves the IM pair when adoption encounters %s', async scenario => {
       const home = await fs.mkdtemp(path.join(os.tmpdir(), 'echoflow-im-blocked-'))
       const binding = resolveStorageBinding({ env: {}, roots: [path.join(home, 'product')] })
@@ -197,6 +195,9 @@ describe('storage adoption command', () => {
       const config = path.join(directory, 'adapters.json')
       const sessions = path.join(directory, 'adapter-sessions.json')
       const target = path.join(binding.root, 'adapter-sessions.json')
+      const sessionBytes = scenario === 'future-session'
+        ? JSON.stringify({ ['\0im2:' + 'a'.repeat(64) + '\0private-fixture']: { sessionId: 'fixture', workDir: '/work', updatedAt: 1 } })
+        : '{}'
       const configBytes = scenario === 'invalid' ? '{"telegram":["private-fixture"]}' : scenario === 'external-auth'
         ? JSON.stringify({ whatsapp: { authDir: path.join(directory, 'private-fixture') } }) : '{}'
       const previousExitCode = process.exitCode
@@ -207,24 +208,24 @@ describe('storage adoption command', () => {
         await fs.mkdir(binding.root)
         await fs.writeFile(path.join(binding.root, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
         await fs.writeFile(config, configBytes)
-        await fs.writeFile(sessions, '{}')
+        await fs.writeFile(sessions, sessionBytes)
         if (scenario === 'target-conflict') await fs.writeFile(target, '{"different":true}')
         if (scenario === 'live-writer') lease = await acquireStorageWriter(binding)
-        const input = Readable.from((async function* () {
+        const input = ttyInput((async function* () {
           if (scenario === 'late-target') await fs.writeFile(target, '{"different":true}')
           if (scenario === 'replaced') {
             await fs.rename(sessions, `${sessions}.original`)
             await fs.writeFile(sessions, '{}')
           }
           yield 'yes\n'
-        })()) as NodeJS.ReadableStream & { isTTY: true }
-        input.isTTY = true
+        })())
         await runStorageAdoptionCommand(['storage', 'adopt', 'im-adapters', '--file', config, '--file', sessions], {
           binding, input, output: { write: value => { messages.push(String(value)); return true } },
           hooks: { assertQuiescent: async () => {} },
         })
         const expected = {
-          invalid: 'Invalid IM adapter configuration', 'external-auth': 'migrate the complete account first',
+          invalid: 'Invalid IM adapter configuration', 'future-session': 'Unsupported IM session key',
+          'external-auth': 'migrate the complete account first',
           'target-conflict': 'Conflicting IM storage file', 'late-target': 'Conflicting IM storage file',
           'live-writer': 'Active storage writer', replaced: 'Approved storage file changed',
         }
@@ -232,7 +233,7 @@ describe('storage adoption command', () => {
         expect(messages.join('')).not.toContain('private-fixture')
         expect(process.exitCode).toBe(1)
         expect(await fs.readFile(config, 'utf8')).toBe(configBytes)
-        expect(await fs.readFile(sessions, 'utf8')).toBe('{}')
+        expect(await fs.readFile(sessions, 'utf8')).toBe(sessionBytes)
         await expect(fs.lstat(path.join(binding.root, 'adapters.json'))).rejects.toMatchObject({ code: 'ENOENT' })
       } finally {
         await lease?.release()

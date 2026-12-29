@@ -2,6 +2,7 @@ import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BrowserActivity, BrowserTimeline } from '@/lib/workspace/browserActivity'
+import * as phone from '@/lib/phoneWorkspace'
 import { BrowserActivityCard } from './BrowserActivityCard'
 
 const { watch, control, input } = vi.hoisted(() => ({
@@ -28,6 +29,62 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.clearAllMocks()
+  vi.restoreAllMocks()
+})
+
+it('hands live and closed tabs to the paired workspace without mounting a second viewer', async () => {
+  const messages: unknown[] = []
+  const workspace = new phone.PhoneWorkspace({ postMessage: data => messages.push(JSON.parse(data)) })
+  const receive = (data: object) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) }))
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  try {
+    const start = workspace.start()
+    receive({ type: 'welcome', name: 'Desk', browserViewer: true })
+    await start
+    workspace.connect('s')
+    expect(messages.pop()).toEqual({ type: 'connect', sessionId: 's', id: 1 })
+    receive({ type: 'open', id: 1 })
+    const show = vi.fn()
+    const view = render(<BrowserActivityCard activity={activity} liveRunId="r" onShowMessage={show} />)
+    expect(button('message')).toHaveClass('min-h-11')
+    expect(button('watch')).toHaveClass('min-h-11')
+    fireEvent.click(button('message'))
+    expect(show).toHaveBeenCalledWith(activity)
+    fireEvent.click(button('watch'))
+    expect(watch).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'pin' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'popout' })).toBeNull()
+    const closed = { ...activity, state: 'closed' as const, action: 'close' as const }
+    view.rerender(<BrowserActivityCard activity={closed} replay={replay} />)
+    fireEvent.click(button('replay'))
+    expect(messages).toEqual([
+      { type: 'hello' },
+      { type: 'browser', id: 1, target: { runId: 'r', tabId: 'tab' } },
+      { type: 'browser', id: 1, target: { runId: 'r', tabId: 'tab' } },
+    ])
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('img')).toBeNull()
+    receive({ type: 'closed', id: 1 })
+    fireEvent.click(button('replay'))
+    expect(button('replay')).toHaveAccessibleDescription('disconnected')
+    expect(messages).toHaveLength(3)
+  } finally {
+    window.dispatchEvent(new Event('pagehide'))
+  }
+})
+
+it('keeps the packaged renderer out of direct browser requests on old hosts and stale cards', () => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.connected = true
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const view = render(<BrowserActivityCard activity={activity} liveRunId="r" />)
+  expect(screen.queryByRole('button', { name: 'watch' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'pin' })).toBeNull()
+  workspace.browserViewer = true
+  view.rerender(<BrowserActivityCard activity={activity} />)
+  expect(screen.queryByRole('button', { name: 'replay' })).toBeNull()
+  view.rerender(<BrowserActivityCard activity={{ ...activity, hostId: 'other' }} liveRunId="r" />)
+  expect(screen.queryByRole('button', { name: 'watch' })).toBeNull()
 })
 
 it('pins one non-modal viewer, seeks a recorded action and masks disconnected controls', () => {

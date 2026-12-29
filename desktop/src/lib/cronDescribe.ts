@@ -4,6 +4,8 @@
  */
 
 import type { TranslationKey } from '../i18n'
+import { parseCronExpression } from '../../../src/shared/cron'
+import { parseCron as parseSchedule, type ParsedCron } from '../../../src/shared/taskSchedule'
 
 type TFunc = (key: TranslationKey, params?: Record<string, string | number>) => string
 
@@ -15,23 +17,17 @@ function formatTime(hour: number, minute: number): string {
   return `${pad(hour)}:${pad(minute)}`
 }
 
-function describeDow(field: string, t: TFunc): string {
-  const parts = field.split(',')
-  const days: number[] = []
-  for (const part of parts) {
-    const range = part.match(/^(\d+)-(\d+)$/)
-    if (range) {
-      const start = parseInt(range[1]!)
-      const end = parseInt(range[2]!)
-      for (let i = start; i <= end; i++) days.push(i)
-    } else {
-      days.push(parseInt(part))
-    }
+export function parseCron(cron: string, legacyClock = false): ParsedCron {
+  const parsed = parseSchedule(cron)
+  if (parsed.frequency !== 'specificDays') return parsed
+  // The original host clock only matches Date.getDay() (0 through 6).
+  if (legacyClock && parsed.selectedDays.includes(7)) {
+    return { ...parsed, frequency: 'customCron', customCron: cron }
   }
-  return days.map((d) => t(`cron.dow.${d % 7}` as any)).join(', ') // dynamic key
+  return { ...parsed, selectedDays: [...new Set(parsed.selectedDays.map(day => day % 7))] }
 }
 
-export function describeCron(cron: string, t: TFunc): string {
+export function describeCron(cron: string, t: TFunc, legacyClock = false): string {
   const fields = cron.trim().split(/\s+/)
   if (fields.length !== 5) return t('cron.customSchedule', { cron })
 
@@ -77,7 +73,11 @@ export function describeCron(cron: string, t: TFunc): string {
       return t('cron.weekdaysAt', { time })
     }
     if (/^[\d,\-]+$/.test(dow)) {
-      const days = describeDow(dow, t)
+      const parsed = parseCronExpression(cron)
+      if (!parsed || (legacyClock && dow.split(/[,-]/).some(day => Number(day) === 7))) {
+        return t('cron.customSchedule', { cron })
+      }
+      const days = parsed.dayOfWeek.map(day => t(`cron.dow.${day}` as TranslationKey)).join(', ')
       return t('cron.specificDaysAt', { days, time })
     }
   }
@@ -91,5 +91,5 @@ export function describeCron(cron: string, t: TFunc): string {
   return t('cron.customSchedule', { cron })
 }
 
-export { parseCron, isValidCron, buildCron } from '../../../src/shared/taskSchedule'
+export { isValidCron, buildCron } from '../../../src/shared/taskSchedule'
 export type { FrequencyKey, ParsedCron } from '../../../src/shared/taskSchedule'

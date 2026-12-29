@@ -46,6 +46,16 @@ test('classifyGuiEditor uses the executable basename, including quoted Windows p
   expect(classifyGuiEditor('start /wait notepad')).toBeUndefined()
 })
 
+test('an existing absolute editor path can include a literal apostrophe without whitespace', () => {
+  const directory = mkdtempSync(join(tmpdir(), "O'Connor-"))
+  try {
+    const editor = makeEditor(directory, 'nvim')
+    expect(buildEditorCommand(editor, 'a b.txt', 42)).toEqual({ file: editor, args: ['+42', 'a b.txt'] })
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test('buildEditorCommand keeps the prompt wait flag and the file as separate arguments', () => {
   expect(buildEditorCommand('code -w', '中文 文件.txt')).toEqual({
     file: 'code',

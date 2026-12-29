@@ -191,6 +191,7 @@ import {
 import { isHumanTurn } from './messagePredicates.js'
 import { isEnvTruthy, getClaudeConfigHomeDir } from './envUtils.js'
 import { feature } from 'bun:bundle'
+import { getHistorySnip } from '../services/compact/optional.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
 const BRIEF_TOOL_NAME: string | null =
   feature('KAIROS') || feature('KAIROS_BRIEF')
@@ -1055,7 +1056,7 @@ const peripheralAttachmentProducers = new Set([
   'team_context',
 ])
 
-async function maybe<A>(label: string, f: () => Promise<A[]>): Promise<A[]> {
+async function maybe(label: string, f: () => Promise<Attachment[]>): Promise<Attachment[]> {
   if (getAgentProfile() === 'lean' && peripheralAttachmentProducers.has(label)) {
     return []
   }
@@ -1139,7 +1140,7 @@ export async function getQueuedCommandAttachments(
 }
 
 export function getAgentPendingMessageAttachments(
-  toolUseContext: ToolUseContext,
+  toolUseContext: Pick<ToolUseContext, 'agentId' | 'getAppState' | 'setAppState' | 'setAppStateForTasks' | 'skillSelectionState'>,
 ): Attachment[] {
   const agentId = toolUseContext.agentId
   if (!agentId) return []
@@ -4135,19 +4136,8 @@ export function getCompactionReminderAttachment(
 export function getContextEfficiencyAttachment(
   messages: Message[],
 ): Attachment[] {
-  if (!feature('HISTORY_SNIP')) {
-    return []
-  }
-  // Gate must match SnipTool.isEnabled() — don't nudge toward a tool that
-  // isn't in the tool list. Lazy require keeps this file snip-string-free.
-  const { isSnipRuntimeEnabled, shouldNudgeForSnips } =
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('../services/compact/snipCompact.js') as typeof import('../services/compact/snipCompact.js')
-  if (!isSnipRuntimeEnabled()) {
-    return []
-  }
-
-  if (!shouldNudgeForSnips(messages)) {
+  const snip = getHistorySnip()
+  if (!snip?.isSnipRuntimeEnabled() || !snip.shouldNudgeForSnips(messages)) {
     return []
   }
 

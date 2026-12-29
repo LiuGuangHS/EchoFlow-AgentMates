@@ -1,4 +1,4 @@
-import { useState, useEffect, useId, useMemo, useRef } from 'react'
+import { useState, useEffect, useId, useMemo, useRef, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ArrowUp,
@@ -12,6 +12,7 @@ import {
   Plus,
 } from 'lucide-react'
 import { usePickerPopover } from '@/components/controls/usePickerPopover'
+import { isImeComposing } from '@/lib/ime'
 import { sessionsApi, type RecentProject } from '../../api/sessions'
 import { filesystemApi } from '../../api/filesystem'
 import { useTranslation } from '../../i18n'
@@ -31,6 +32,7 @@ import {
 import { SearchField } from '@/components/ui/SearchField'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
+import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 
@@ -42,7 +44,8 @@ type Props = {
   isGitProject?: boolean
 }
 
-type DirEntry = { name: string; path: string; isDirectory: boolean }
+type BrowseTarget = { path?: string }
+type Directory = Awaited<ReturnType<typeof filesystemApi.browse>>
 
 export type DirectoryPanelMode = 'recent' | 'browse'
 
@@ -173,15 +176,14 @@ export function RecentProjectsPanel({
   onCreateProject,
 }: PanelProps) {
   const t = useTranslation()
-  const [mode, setMode] = useState<DirectoryPanelMode>('recent')
-  const [projects, setProjects] = useState<RecentProject[]>([])
-  const [browseEntries, setBrowseEntries] = useState<DirEntry[]>([])
-  const [browsePath, setBrowsePath] = useState('')
-  const [browseParent, setBrowseParent] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [projects, setProjects] = useState<RecentProject[] | null>(null)
+  const [browseTarget, setBrowseTarget] = useState<BrowseTarget | null>(null)
+  const [response, setResponse] = useState<{ target: BrowseTarget; directory: Directory | null }>()
+  const mode = browseTarget ? 'browse' : 'recent'
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const searchRef = useRef<HTMLInputElement>(null)
+  const backRef = useRef<HTMLButtonElement>(null)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
   const listboxId = useId()
   const displayNameRevision = useProjectDisplayNameRevision()
@@ -211,16 +213,32 @@ export function RecentProjectsPanel({
       onProjectsChangeRef.current?.(cachedProjects)
       return
     }
-    setLoading(true)
+    let active = true
+    setProjects(null)
     sessionsApi.getRecentProjects(500, 5000)
       .then(({ projects: p }) => {
+        if (!active) return
         setCachedRecentProjects(p)
         setProjects(p)
         onProjectsChangeRef.current?.(p)
       })
-      .catch(() => setProjects([]))
-      .finally(() => setLoading(false))
+      .catch(() => { if (active) setProjects([]) })
+    return () => { active = false }
   }, [mode])
+
+  useEffect(() => {
+    if (!browseTarget) return
+    // Browsing replaces the button that opened the folder.
+    if (document.activeElement === document.body) backRef.current?.focus({ preventScroll: true })
+    const controller = new AbortController()
+    const finish = (directory: Directory | null) => {
+      if (!controller.signal.aborted) setResponse({ target: browseTarget, directory })
+    }
+    filesystemApi.browse(browseTarget.path, { signal: controller.signal })
+      .then(directory => finish(directory.currentPath.trim() ? directory : null))
+      .catch(() => finish(null))
+    return () => controller.abort()
+  }, [browseTarget])
 
   // Pointer users get a focused search box on open; on touch that would only
   // pop the software keyboard over the list they came for.
@@ -233,7 +251,7 @@ export function RecentProjectsPanel({
   const filteredProjects = useMemo(() => {
     // Recompute when a rename lands even though `projects` itself is unchanged.
     void displayNameRevision
-    return fuzzyFilter(projects, query, (project) => [
+    return fuzzyFilter(projects ?? [], query, (project) => [
       resolveProjectDisplayName(project.realPath) || project.repoName || project.projectName,
       project.realPath,
     ])
@@ -253,16 +271,7 @@ export function RecentProjectsPanel({
     setSelectedIndex((index) => Math.max(0, Math.min(index + delta, filteredProjects.length - 1)))
   }
 
-  const loadBrowseDir = async (path?: string) => {
-    setLoading(true)
-    try {
-      const result = await filesystemApi.browse(path)
-      setBrowsePath(result.currentPath)
-      setBrowseParent(result.parentPath)
-      setBrowseEntries(result.entries)
-    } catch { /* API not available */ }
-    setLoading(false)
-  }
+  const loadBrowseDir = (path?: string) => setBrowseTarget({ path })
 
   // Every selection path funnels through here, including the native dialog —
   // which used to call `onChange` directly and so left a stale cache behind.
@@ -288,21 +297,24 @@ export function RecentProjectsPanel({
       }
     } else {
       // Web browser: directory tree via backend API
-      setMode('browse')
       loadBrowseDir(value || undefined)
     }
   }
 
-  if (mode === 'browse') {
+  if (browseTarget) {
+    // A retry or revisit to the same path must wait for its own response.
+    const directory = response?.target === browseTarget ? response.directory : undefined
+    const browsePath = directory?.currentPath ?? browseTarget.path ?? ''
     return (
       <>
         <div className={`flex flex-wrap items-center gap-1 border-b border-[var(--color-border)] pb-1 ${touch ? 'px-3 pt-1' : 'px-1'}`}>
           <Button
+            ref={backRef}
             variant="ghost"
             size="sm"
             className={touch ? 'min-h-11' : 'min-h-7'}
             icon={<ChevronLeft size={14} strokeWidth={1.75} aria-hidden="true" />}
-            onClick={() => setMode('recent')}
+            onClick={() => setBrowseTarget(null)}
           >
             {t('dirPicker.recent')}
           </Button>
@@ -319,26 +331,34 @@ export function RecentProjectsPanel({
           ))}
         </div>
 
-        <div className={`${touch ? 'px-1.5' : 'max-h-[240px]'} overflow-y-auto py-1`}>
-          {loading ? (
+        <div id={listboxId} className={`${touch ? 'px-1.5' : 'max-h-[240px]'} overflow-y-auto py-1`}>
+          {directory === undefined ? (
             <LoadingState label={t('common.loading')} variant="block" size="sm" />
+          ) : directory === null ? (
+            <ErrorState
+              title={t('fileSearch.loadFailed')}
+              size="sm"
+              retryLabel={t('common.retry')}
+              onRetry={() => loadBrowseDir(browseTarget.path)}
+              className={touch ? '[&_button]:min-h-11 [&_button]:min-w-11' : undefined}
+            />
           ) : (
             <>
-              {browseParent && browseParent !== browsePath && (
+              {directory.parentPath && directory.parentPath !== browsePath && (
                 <Button
                   variant="ghost"
                   size="base"
                   block
                   className={touch ? 'min-h-11' : undefined}
                   icon={<ArrowUp size={14} strokeWidth={1.75} aria-hidden="true" />}
-                  onClick={() => loadBrowseDir(browseParent)}
+                  onClick={() => loadBrowseDir(directory.parentPath)}
                 >
                   <span className="flex-1 text-left">..</span>
                 </Button>
               )}
-              {browseEntries.length === 0 ? (
+              {directory.entries.length === 0 ? (
                 <EmptyState description={t('dirPicker.noSubdirs')} variant="plain" size="sm" />
-              ) : browseEntries.map((entry) => (
+              ) : directory.entries.map((entry) => (
                 <div
                   key={entry.path}
                   className="flex min-h-[30px] w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 transition-colors hover:bg-[var(--color-surface-hover)]"
@@ -362,7 +382,13 @@ export function RecentProjectsPanel({
 
         <div className={`flex items-center justify-between gap-3 border-t border-[var(--color-border)] pt-1 ${touch ? 'px-3 pb-2' : 'px-1'}`}>
           <span className="min-w-0 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">{browsePath}</span>
-          <Button size="sm" className="shrink-0" onClick={() => handleSelect(browsePath)}>
+          <Button
+            size="sm"
+            className={touch ? 'min-h-11 shrink-0' : 'shrink-0'}
+            disabled={!directory}
+            aria-describedby={directory === null ? listboxId : undefined}
+            onClick={() => directory && handleSelect(directory.currentPath)}
+          >
             {t('dirPicker.useThisFolder')}
           </Button>
         </div>
@@ -405,7 +431,7 @@ export function RecentProjectsPanel({
         aria-label={t('dirPicker.selectProject')}
         className={`${touch ? 'px-1.5' : 'max-h-[300px]'} overflow-y-auto`}
       >
-        {loading ? (
+        {projects === null ? (
           <LoadingState label={t('common.loading')} variant="block" size="sm" />
         ) : projects.length === 0 ? (
           <EmptyState description={t('dirPicker.noRecent')} variant="plain" size="sm" />
@@ -479,9 +505,31 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
   })
 
   const handleSelect = (path: string) => {
+    // A native folder dialog can outlive the field that requested it.
+    if (!triggerRef.current?.isConnected) return
     onChange(path)
     closePicker()
     setMode('recent')
+  }
+
+  // Both portals bubble through this owner. Leave the middle of the sequence
+  // to the browser, and wrap only the live endpoints of this picker.
+  const handlePanelKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    const panel = dropdownRef.current
+    if (!panel || !panel.contains(event.target as Node)) return
+    if (event.defaultPrevented || isImeComposing(event.nativeEvent)) {
+      if (event.key === 'Escape') event.stopPropagation()
+      return
+    }
+    if (event.key !== 'Tab') return
+    event.stopPropagation()
+    const controls = panel.querySelectorAll<HTMLElement>('input:not(:disabled), button:not(:disabled)')
+    const first = controls[0]
+    const last = controls[controls.length - 1]
+    if (event.target !== panel && event.target !== (event.shiftKey ? first : last)) return
+    event.preventDefault()
+    const next = event.shiftKey ? last : first
+    next?.focus()
   }
 
   // Find selected project info
@@ -500,6 +548,9 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
     : 'relative'
 
   const dropdownClassName = 'fixed z-[var(--z-dropdown)] flex flex-col overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]'
+  const dialog = isOpen && !isMobileBrowser ? triggerRef.current?.closest<HTMLElement>('[aria-modal="true"]') : null
+  // The anchor and fixed offsets are already measured in viewport pixels.
+  const zoom = dialog?.currentCSSZoom ? 1 / dialog.currentCSSZoom : undefined
   const dropdownTitle = mode === 'recent' ? t('dirPicker.recent') : t('dirPicker.chooseProjectFolder')
   const dropdownContent = (
     <RecentProjectsPanel
@@ -508,13 +559,20 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
       touch={isMobileBrowser}
       showRecentHeading={!isMobileBrowser}
       onBeforeNativeDialog={closePicker}
-      onModeChange={setMode}
+      onModeChange={next => {
+        setMode(next)
+        // Returning from the browser removes the back button. A touch sheet
+        // should regain keyboard focus without raising the software keyboard.
+        if (isMobileBrowser && mode === 'browse' && next === 'recent' && document.activeElement === document.body) {
+          dropdownRef.current?.focus({ preventScroll: true })
+        }
+      }}
       onProjectsChange={setProjects}
     />
   )
 
   return (
-    <div className={containerClassName}>
+    <div className={containerClassName} onKeyDown={handlePanelKey}>
       <Button
         ref={triggerRef}
         variant={isWorkbar || value ? 'secondary' : 'ghost'}
@@ -550,11 +608,11 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
             ref={dropdownRef}
             data-testid="directory-picker-menu"
             className={dropdownClassName}
-            style={position ?? undefined}
+            style={{ ...position, zoom }}
           >
             {dropdownContent}
           </div>,
-          document.body,
+          dialog ?? document.body,
         )
       )}
     </div>

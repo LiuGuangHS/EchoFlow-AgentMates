@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { render } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, render } from '@testing-library/react'
+import { getBaseUrl, setBaseUrl } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
 import { useScheduledTaskDesktopNotifications } from './useScheduledTaskDesktopNotifications'
 
 const { listMock, getRecentRunsMock, getRunDetailMock, notifyDesktopMock, serverReadyMock } = vi.hoisted(() => ({
@@ -22,8 +24,10 @@ vi.mock('../lib/desktopNotifications', () => ({
   notifyDesktop: notifyDesktopMock,
 }))
 
-vi.mock('../lib/desktopRuntime', () => ({
+vi.mock('../lib/desktopRuntime', async importOriginal => ({
+  ...await importOriginal<typeof import('../lib/desktopRuntime')>(),
   whenDesktopServerReady: serverReadyMock,
+  isDesktopRuntime: () => true,
 }))
 
 function Harness() {
@@ -45,13 +49,207 @@ describe('useScheduledTaskDesktopNotifications', () => {
     serverReadyMock.mockResolvedValue(undefined)
   })
 
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    localStorage.clear()
+  })
+
+  describe('run identity after a task or connection change', () => {
+    const current = {
+      id: 'task', name: 'B', notificationPolicy: 'all',
+      notification: { enabled: true, channels: ['desktop'] },
+      execution: { kind: 'session', targetSessionId: 'session-B' },
+    }
+    const summary = {
+      id: 'run', taskId: 'task', sessionId: 'session-A', status: 'completed',
+      startedAt: '2026-05-03T00:00:29Z', completedAt: '2026-05-03T00:00:35Z',
+      hasOutput: true, hasError: false,
+    }
+    const original = {
+      ...summary, taskName: 'A', notificationPolicy: 'important', notificationDecision: 'notify',
+      prompt: 'private prompt', output: 'private output',
+    }
+
+    beforeEach(() => {
+      listMock.mockResolvedValue({ tasks: [current] })
+      getRecentRunsMock.mockImplementation((_limit, options) =>
+        Promise.resolve({ runs: options?.nonterminalOnly ? [] : [summary] }))
+      getRunDetailMock.mockResolvedValue({ run: original })
+    })
+
+    it('uses the original name, session and policy before filtering a successful run by the new failed-only policy', async () => {
+      listMock.mockResolvedValue({ tasks: [{ ...current, notificationPolicy: 'failed' }] })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).toHaveBeenCalledWith({
+        dedupeKey: 'scheduled-task:run', title: '定时任务 A', body: '状态: 完成',
+        target: { type: 'session', sessionId: 'session-A', title: 'A' },
+      })
+    })
+
+    it.each(['important', 'failed', 'none'])('honors the original %s restriction after rebinding to all', async notificationPolicy => {
+      getRunDetailMock.mockResolvedValue({ run: { ...original, notificationPolicy, notificationDecision: 'silent' } })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(notifyDesktopMock).not.toHaveBeenCalled()
+      expect(getRunDetailMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('still resolves a missing important decision on legacy rows that include the prompt', async () => {
+      listMock.mockResolvedValue({ tasks: [{ ...current, notificationPolicy: 'important' }] })
+      const legacy = { ...summary, taskName: 'Original', prompt: 'review' }
+      getRecentRunsMock.mockResolvedValue({ runs: [legacy] })
+      getRunDetailMock.mockResolvedValue({ run: { ...legacy, notificationDecision: 'silent' } })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).not.toHaveBeenCalled()
+      expect(getRunDetailMock).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      ['deleted', []],
+      ['disabled', [{ ...current, notification: { enabled: false, channels: ['desktop'] } }]],
+      ['removed', [{ ...current, notification: { enabled: true, channels: ['telegram'] } }]],
+      ['muted', [{ ...current, notificationPolicy: 'none' }]],
+    ])('checks whether desktop delivery was %s while fetching details', async (_reason, tasks) => {
+      listMock.mockResolvedValueOnce({ tasks: [current] }).mockResolvedValue({ tasks })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getRunDetailMock).toHaveBeenCalledTimes(1)
+      expect(notifyDesktopMock).not.toHaveBeenCalled()
+    })
+
+    it('rechecks authorization between native calls and keeps the accepted ID after revocation', async () => {
+      getRecentRunsMock.mockImplementation((_limit, options) => Promise.resolve({
+        runs: options?.nonterminalOnly ? [] : [original, { ...original, id: 'later' }],
+      }))
+      notifyDesktopMock.mockImplementationOnce(async () => {
+        listMock.mockResolvedValue({ tasks: [{ ...current, notificationPolicy: 'none' }] })
+        return true
+      })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(notifyDesktopMock).toHaveBeenCalledTimes(1)
+      expect(notifyDesktopMock).toHaveBeenCalledWith(expect.objectContaining({ dedupeKey: 'scheduled-task:run' }))
+      expect(JSON.parse(localStorage.getItem('agentmates.notifiedDesktopTaskRuns.v1')!)).toEqual(['run'])
+    })
+
+    it('aborts pending lookups on unmount and limits reads for a page of distinct runs', async () => {
+      const batch = Array.from({ length: 6 }, (_, index) => ({ ...summary, id: 'run-' + index }))
+      getRecentRunsMock.mockImplementation((_limit, options) => Promise.resolve({
+        runs: options?.nonterminalOnly ? [] : [batch[0], ...batch],
+      }))
+      getRunDetailMock.mockImplementation((_id, { signal }: { signal: AbortSignal }) =>
+        new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })))
+      const mounted = render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getRunDetailMock.mock.calls.map(([id]) => id)).toEqual(['run-0', 'run-1', 'run-2', 'run-3'])
+      mounted.unmount()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(getRunDetailMock.mock.calls.every(([, options]) => options.signal.aborted)).toBe(true)
+      expect(getRunDetailMock).toHaveBeenCalledTimes(4)
+      expect(notifyDesktopMock).not.toHaveBeenCalled()
+    })
+
+    it('rechecks an unreadable or mismatched detail without blocking or repeating other deliveries', async () => {
+      const other = { ...summary, id: 'other' }
+      getRecentRunsMock.mockImplementation((_limit, options) =>
+        Promise.resolve({ runs: options?.nonterminalOnly ? [] : [summary, other] }))
+      let attempts = 0
+      getRunDetailMock.mockImplementation(async (id: string) => {
+        if (id === other.id) return { run: { ...original, id, taskName: 'Other' } }
+        attempts++
+        if (attempts === 1) throw new Error('temporary')
+        if (attempts === 2) return { run: { ...original, taskId: 'wrong-task' } }
+        if (attempts === 3) return { run: { ...original, sessionId: 'wrong-session' } }
+        return { run: original }
+      })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(notifyDesktopMock.mock.calls.map(([message]) => message.title)).toEqual(['定时任务 Other'])
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(notifyDesktopMock.mock.calls.map(([message]) => message.title)).toEqual(['定时任务 Other', '定时任务 A'])
+      expect(attempts).toBe(4)
+    })
+
+    it('isolates identical run IDs and scan boundaries across hosts and reuses each on reconnect', async () => {
+      const local = getBaseUrl()
+      const mounted = render(<Harness />)
+      try {
+        await vi.advanceTimersByTimeAsync(0)
+        getRunDetailMock.mockResolvedValue({ run: { ...original, taskName: 'Remote' } })
+        act(() => setBaseUrl('https://remote.invalid/workspace'))
+        await vi.advanceTimersByTimeAsync(0)
+        act(() => endConnection())
+        await vi.advanceTimersByTimeAsync(0)
+        act(() => setBaseUrl(local))
+        await vi.advanceTimersByTimeAsync(30_000)
+        const messages = notifyDesktopMock.mock.calls.map(([message]) => message)
+        expect(messages.map(message => message.title)).toEqual(['定时任务 A', '定时任务 Remote'])
+        expect(new Set(messages.map(message => message.dedupeKey)).size).toBe(2)
+      } finally {
+        mounted.unmount()
+        setBaseUrl(local)
+      }
+    })
+
+    it('aborts an old detail on reconnect and ignores its late response even for the same URL and ID', async () => {
+      let finish!: () => void
+      getRunDetailMock.mockReturnValueOnce(new Promise(resolve => {
+        finish = () => resolve({ run: { ...original, taskName: 'Stale' } })
+      }))
+      listMock.mockResolvedValue({ tasks: [{ ...current, notificationPolicy: 'important' }] })
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      const signal = getRunDetailMock.mock.calls[0]?.[1]?.signal
+      act(() => endConnection())
+      await vi.advanceTimersByTimeAsync(0)
+      finish()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(signal?.aborted).toBe(true)
+      expect(notifyDesktopMock.mock.calls.map(([message]) => message.title)).toEqual(['定时任务 A'])
+    })
+
+    it('retains confirmed IDs when the connection ends before the rest of a batch finishes', async () => {
+      getRecentRunsMock.mockResolvedValue({ runs: [original, { ...original, id: 'later' }] })
+      let finish!: () => void
+      notifyDesktopMock.mockResolvedValueOnce(true).mockReturnValueOnce(new Promise(resolve => {
+        finish = () => resolve(false)
+      }))
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).toHaveBeenCalledTimes(2)
+      act(() => endConnection())
+      await vi.advanceTimersByTimeAsync(0)
+      finish()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(notifyDesktopMock.mock.calls.filter(([message]) => message.dedupeKey === 'scheduled-task:run')).toHaveLength(1)
+    })
+
+    it('stops a delivery batch on unmount without publishing late scan progress', async () => {
+      getRecentRunsMock.mockResolvedValue({ runs: [original, { ...original, id: 'later' }] })
+      let finish!: () => void
+      notifyDesktopMock.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(true) }))
+      const mounted = render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).toHaveBeenCalledTimes(1)
+      mounted.unmount()
+      finish()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(notifyDesktopMock).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(localStorage.getItem('agentmates.scheduledTaskNotificationScan.v1')!))
+        .toMatchObject({ initializationPending: true })
+    })
+  })
+
   it('resolves important decisions from run details when summary rows omit them', async () => {
     listMock.mockResolvedValue({ tasks: [{ id: 'task', name: 'Watch', notificationPolicy: 'important', notification: { enabled: true, channels: ['desktop'] } }] })
     const run = { id: 'silent', taskId: 'task', status: 'completed', startedAt: '2026-05-03T00:00:29Z', completedAt: '2026-05-03T00:00:31Z' }
     getRecentRunsMock.mockImplementation((_limit, options) => Promise.resolve({ runs: options?.nonterminalOnly ? [] : [run] }))
     getRunDetailMock.mockResolvedValue({ run: { ...run, notificationDecision: 'silent' } })
     render(<Harness />)
-    await vi.waitFor(() => expect(getRunDetailMock).toHaveBeenCalledWith('silent'))
+    await vi.waitFor(() => expect(getRunDetailMock).toHaveBeenCalledWith('silent', { signal: expect.any(AbortSignal) }))
     expect(notifyDesktopMock).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(30_000)
     expect(getRunDetailMock).toHaveBeenCalledTimes(1)
@@ -1284,15 +1482,15 @@ describe('useScheduledTaskDesktopNotifications', () => {
         notification: { enabled: true, channels: ['desktop'] },
       }],
     })
-    getRecentRunsMock.mockResolvedValue({
-      runs: [{
-        id: 'fresh-after-legacy-store',
-        taskId: 'task-1',
-        startedAt: '2026-05-03T00:00:29.000Z',
-        completedAt: '2026-05-03T00:00:31.000Z',
-        status: 'completed',
-      }],
-    })
+    const legacyRun = {
+      id: 'fresh-after-legacy-store',
+      taskId: 'task-1',
+      startedAt: '2026-05-03T00:00:29.000Z',
+      completedAt: '2026-05-03T00:00:31.000Z',
+      status: 'completed',
+    }
+    getRecentRunsMock.mockResolvedValue({ runs: [legacyRun] })
+    getRunDetailMock.mockResolvedValue({ run: legacyRun })
 
     render(<Harness />)
     await vi.waitFor(() => expect(notifyDesktopMock).toHaveBeenCalledWith(expect.objectContaining({
@@ -1360,6 +1558,7 @@ describe('useScheduledTaskDesktopNotifications', () => {
       completedAt: '2026-05-03T00:00:31.000Z',
       status: 'completed',
     }
+    getRunDetailMock.mockResolvedValue({ run: completedBetweenSnapshots })
     let completionQueryCount = 0
     listMock.mockResolvedValue({ tasks: [task] })
     getRecentRunsMock.mockImplementation((_limit, options) => {

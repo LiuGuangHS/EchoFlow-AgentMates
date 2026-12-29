@@ -1,10 +1,12 @@
 import { CalendarClock } from 'lucide-react'
 import { Card } from '@/components/ui/Card'
+import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { useTranslation } from '../../i18n'
 
 type Props = {
   onCreateTask: () => void
+  touch: boolean
 }
 
 /**
@@ -13,7 +15,7 @@ type Props = {
  * action is `secondary`: the page head already carries the primary one, and
  * two ink blocks on one screen compete for the same click.
  */
-export function TaskEmptyState({ onCreateTask }: Props) {
+export function TaskEmptyState({ onCreateTask, touch }: Props) {
   const t = useTranslation()
   return (
     <Card radius="lg" surface="lowest" padding="none">
@@ -23,8 +25,11 @@ export function TaskEmptyState({ onCreateTask }: Props) {
         icon={<CalendarClock size={20} strokeWidth={1.75} aria-hidden="true" />}
         title={t('tasks.emptyTitle')}
         description={t('tasks.emptyDesc')}
-        action={{ label: t('tasks.newTask'), onClick: onCreateTask, variant: 'secondary' }}
-      />
+      >
+        <Button variant="secondary" className={touch ? 'min-h-11' : undefined} onClick={onCreateTask}>
+          {t('tasks.newTask')}
+        </Button>
+      </EmptyState>
     </Card>
   )
 }

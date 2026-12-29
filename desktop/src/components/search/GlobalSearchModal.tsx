@@ -1,14 +1,24 @@
-import { useState, useEffect, useRef, useMemo, type ReactNode } from 'react'
+import { useState, useEffect, useId, useRef, useMemo, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Folder, MessageSquare } from 'lucide-react'
+import { Folder, MessageSquare, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTabStore } from '../../stores/tabStore'
+import { currentHistoryLifecycle, useChatStore } from '../../stores/chatStore'
+import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
+import { useUIStore } from '../../stores/uiStore'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { useMobileShellLayout } from '../mobile/mobileShellLayout'
+import type { UIMessage } from '../../types/chat'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { sessionsApi } from '@/api/sessions'
 import { searchApi, type SessionSearchResult, type SessionMatch, type SessionMatchRole } from '../../api/search'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
+import { IconButton } from '@/components/ui/IconButton'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { SearchField } from '@/components/ui/SearchField'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Spinner } from '@/components/ui/Spinner'
@@ -26,7 +36,7 @@ type Props = {
   onProject?: (key: string) => void
 }
 
-/** A row in the result list — either a recent session (no matches) or a search hit. */
+/** Sessions share one title across their individually selectable excerpts. */
 type Row = {
   projectKey?: string
   sessionId: string
@@ -35,15 +45,120 @@ type Row = {
   workDir: string | null
   modifiedAt: string
   matchCount: number
-  matches: SessionMatch[]
+  match?: SessionMatch
+  matchIndex?: number
+}
+
+// Only an absent UUID warrants fetching older history. A conflicting or
+// ambiguous entry is already loaded and should leave the chat at its own position.
+function matchingMessageKey(messages: UIMessage[], match: SessionMatch, checkedHead?: UIMessage) {
+  const type = match.role === 'user' ? 'user_text' : 'assistant_text'
+  const candidates: { id: string; content: string }[] = []
+  for (const message of messages) {
+    // loadOlderHistory prepends rows, retaining the existing message objects.
+    if (message === checkedHead) break
+    if (message.type !== 'user_text' && message.type !== 'assistant_text') continue
+    if ((message.transcriptMessageId ?? message.id) !== match.messageId) continue
+    if (message.type !== type) return null
+    candidates.push(message)
+  }
+  if (!candidates.length) return undefined
+  if (candidates.length === 1) return match.messageId
+  // A tool call can split one assistant entry into several rendered text blocks.
+  // Sending the shared UUID would always select the first one.
+  const excerpt = match.snippet.replace(/^…|…$/g, '').replace(/\s+/g, ' ').trim()
+  if (!excerpt) return null
+  const blocks = candidates.filter(message => message.content.replace(/\s+/g, ' ').includes(excerpt))
+  return blocks.length === 1 ? blocks[0]!.id : null
+}
+
+function revealSearchMatch(sessionId: string, match: SessionMatch, owner: AbortSignal) {
+  // JSONL line numbers do not survive projection into the chat timeline.
+  if (typeof match.messageId !== 'string' || !match.messageId.trim()) return
+  if (owner.aborted || useTabStore.getState().activeTabId !== sessionId) return
+
+  const cursors = new Set<string>()
+  let lifecycle: number | undefined
+  let checkedHead: UIMessage | undefined
+  let stopped = false
+  let paging = false
+  let target: { uuids: string[] } | undefined
+  owner.addEventListener('abort', stop)
+  const unsubscribe = [
+    useTabStore.subscribe(state => {
+      if (state.activeTabId !== sessionId) stop()
+    }),
+    useSessionStore.subscribe((state, previous) => {
+      if (state.sessions !== previous.sessions && state.sessions.some(item => item.id === sessionId && item.archived)) stop()
+    }),
+    useChatStore.subscribe((state, previous) => {
+      const chat = state.sessions[sessionId]
+      const before = previous.sessions[sessionId]
+      if (chat === before) return
+      if (!chat) return stop()
+      if (lifecycle !== undefined && (
+        chat.connectionState === 'disconnected' || currentHistoryLifecycle(sessionId) !== lifecycle
+      )) return stop()
+      // Live edits can change the already scanned part of the conversation.
+      if (chat.messages !== before?.messages && chat.historyPage === before?.historyPage) checkedHead = undefined
+      advance()
+    }),
+    useTrajectoryViewStore.subscribe((state, previous) => {
+      if (state.nav !== previous.nav && !(state.nav?.to === 'chat' && state.nav.target === target)) stop()
+    }),
+  ]
+
+  function stop() {
+    if (stopped) return
+    stopped = true
+    owner.removeEventListener('abort', stop)
+    for (const release of unsubscribe) release()
+    const { nav, consumeNav } = useTrajectoryViewStore.getState()
+    if (nav?.to === 'chat' && nav.target === target) consumeNav(nav.nonce)
+  }
+
+  // ActiveSession owns connection and initial hydration. MessageList consumes
+  // revealInChat once, so wait for the requested row before publishing it.
+  function advance() {
+    if (stopped || paging || target) return
+    const chat = useChatStore.getState().sessions[sessionId]
+    // A reactivated tab can briefly expose its previous connection's cache.
+    if (!chat || chat.connectionState === 'disconnected' || chat.awaitingReconnectSync) return
+    lifecycle ??= currentHistoryLifecycle(sessionId)
+    if (chat.historyStatus === 'loading' || chat.historyPageLoading) return
+    if (chat.historyStatus === 'error') return stop()
+    if (chat.historyStatus === 'idle' && !chat.historyHydrated) return
+    const key = matchingMessageKey(chat.messages, match, checkedHead)
+    if (key === null) return stop()
+    if (key) {
+      target = { uuids: [key] }
+      useTrajectoryViewStore.getState().revealInChat(sessionId, target)
+      return
+    }
+    const cursor = chat.historyPage?.nextCursor
+    if (!chat.historyWindowed || !cursor || chat.historyError || cursors.has(cursor)) return stop()
+    cursors.add(cursor)
+    checkedHead = chat.messages[0]
+    paging = true
+    void useChatStore.getState().loadOlderHistory(sessionId).then(() => {
+      paging = false
+      advance()
+    }, stop)
+  }
+
+  advance()
+  return stop
 }
 
 export function GlobalSearchModal({ open, onClose, projects, onProject }: Props) {
   const t = useTranslation()
+  const touch = isTouchH5Document()
+  const workspace = getPhoneWorkspace()
+  const layout = useMobileShellLayout(isDesktopRuntime())
+  const owner = connectionSignal()
   const sessions = useSessionStore((s) => s.sessions)
 
   const [query, setQuery] = useState('')
-  const [debouncedQuery, setDebouncedQuery] = useState('')
   const [results, setResults] = useState<SessionSearchResult[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(false)
@@ -51,120 +166,82 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
   const [activeIndex, setActiveIndex] = useState(0)
 
   const inputRef = useRef<HTMLInputElement>(null)
+  const listId = useId()
   const listRef = useRef<HTMLDivElement>(null)
-  const requestIdRef = useRef(0)
-  const requestControllerRef = useRef<AbortController | null>(null)
+  const requestRef = useRef<{ controller: AbortController; row?: Row } | null>(null)
+  const stopNavigation = useRef<(() => void) | undefined>(undefined)
   const [isComposing, setIsComposing] = useState(false)
 
-  // Reset + focus whenever the modal opens.
+  // A selected hit outlives the search dialog while ActiveSession loads its chat.
+  useEffect(() => () => stopNavigation.current?.(), [])
+
   useEffect(() => {
-    if (!open) {
-      requestControllerRef.current?.abort()
-      requestControllerRef.current = null
-      requestIdRef.current += 1
-      return
+    if (!open) return
+    stopNavigation.current?.()
+    const reset = () => {
+      requestRef.current?.controller.abort()
+      setQuery('')
+      setIsComposing(false)
     }
-    setQuery('')
-    setDebouncedQuery('')
-    setResults([])
-    setLoading(false)
-    setError(false)
-    setTruncated(false)
-    setActiveIndex(0)
-    setIsComposing(false)
-    requestControllerRef.current?.abort()
-    requestControllerRef.current = null
-    requestIdRef.current += 1 // invalidate any in-flight request
+    reset()
+    const unsubscribe = subscribeConnection(reset)
     const id = requestAnimationFrame(() => inputRef.current?.focus())
     return () => {
       cancelAnimationFrame(id)
-      requestControllerRef.current?.abort()
+      unsubscribe()
     }
   }, [open])
 
-  // Cancel stale work as soon as the visible query changes. Waiting for the
-  // debounce here would leave the previous full-history scan running.
+  // Each visible query owns its debounce, search and any pending summary.
   useEffect(() => {
-    requestControllerRef.current?.abort()
-    requestControllerRef.current = null
-    requestIdRef.current += 1
+    const q = open ? query.trim() : ''
     setResults([])
     setError(false)
     setTruncated(false)
     setActiveIndex(0)
-
-    if (!open || !query.trim()) {
-      setLoading(false)
-      setDebouncedQuery('')
-      return
-    }
-
-    setLoading(true)
-    if (isComposing) return
-    const id = setTimeout(() => setDebouncedQuery(query), DEBOUNCE_MS)
-    return () => clearTimeout(id)
-  }, [isComposing, open, query])
-
-  // Run the search (or clear) when the debounced query changes.
-  useEffect(() => {
+    setLoading(Boolean(q))
     if (!open) return
-    const q = debouncedQuery.trim()
-    if (!q) {
-      setResults([])
-      setLoading(false)
-      setError(false)
-      setTruncated(false)
-      return
-    }
 
-    const reqId = ++requestIdRef.current
     const controller = new AbortController()
-    requestControllerRef.current = controller
-    setLoading(true)
-    setError(false)
-    searchApi
-      .searchSessions(
-        q,
-        { limit: SEARCH_LIMIT, matchesPerSession: MATCH_PREVIEW_PER_SESSION },
-        { signal: controller.signal },
-      )
-      .then((resp) => {
-        if (controller.signal.aborted || reqId !== requestIdRef.current) return
-        setResults(resp.results)
+    requestRef.current = { controller }
+    const { signal } = controller
+    async function search() {
+      if (signal.aborted) return
+      try {
+        const resp = await searchApi.searchSessions(
+          q,
+          { limit: SEARCH_LIMIT, matchesPerSession: MATCH_PREVIEW_PER_SESSION },
+          { signal },
+        )
+        if (signal.aborted) return
+        setResults(resp.results.filter(hit => !('archived' in hit && hit.archived === true)))
         setTruncated(resp.truncated)
-        setLoading(false)
-      })
-      .catch((searchError: unknown) => {
-        if (
-          controller.signal.aborted ||
-          reqId !== requestIdRef.current ||
-          (searchError instanceof Error && searchError.name === 'AbortError')
-        ) return
-        setResults([])
+      } catch (error) {
+        if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
         setError(true)
-        setLoading(false)
-      })
-      .finally(() => {
-        if (requestControllerRef.current === controller) {
-          requestControllerRef.current = null
+      } finally {
+        if (!signal.aborted) {
+          requestRef.current = null
+          setLoading(false)
         }
-      })
-
-    return () => controller.abort()
-  }, [debouncedQuery, open])
-
-  const recentSessions = useMemo(
-    () =>
-      [...sessions]
-        .sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : a.modifiedAt > b.modifiedAt ? -1 : 0))
-        .slice(0, RECENT_LIMIT),
-    [sessions],
-  )
+      }
+    }
+    const id = q && !isComposing ? window.setTimeout(search, DEBOUNCE_MS) : undefined
+    return () => {
+      window.clearTimeout(id)
+      requestRef.current?.controller.abort()
+      requestRef.current = null
+    }
+  }, [isComposing, open, query])
 
   const isSearching = query.trim().length > 0
 
   const rows: Row[] = useMemo(() => {
+    if (!open) return []
     if (!isSearching) {
+      const recentSessions = sessions.filter(session => !session.archived)
+        .sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : a.modifiedAt > b.modifiedAt ? -1 : 0))
+        .slice(0, RECENT_LIMIT)
       return recentSessions.map((s) => ({
         sessionId: s.id,
         title: s.title,
@@ -172,7 +249,6 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
         workDir: s.workDir,
         modifiedAt: s.modifiedAt,
         matchCount: 0,
-        matches: [],
       }))
     }
     const terms = query.trim().toLocaleLowerCase().split(/\s+/)
@@ -181,18 +257,16 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       return terms.every(term => text.includes(term.replaceAll('\\', '/')))
     }).map(project => ({
       projectKey: project.key, sessionId: 'project:' + project.key, title: project.title,
-      projectPath: project.key, workDir: project.workDir ?? null, modifiedAt: '', matchCount: 0, matches: [],
+      projectPath: project.key, workDir: project.workDir ?? null, modifiedAt: '', matchCount: 0,
     }))
-    return [...matches, ...results.map((r) => ({
-      sessionId: r.sessionId,
-      title: r.title,
-      projectPath: r.projectPath,
-      workDir: r.workDir,
-      modifiedAt: r.modifiedAt,
-      matchCount: r.matchCount,
-      matches: r.matches,
-    }))]
-  }, [isSearching, recentSessions, results, projects, query])
+    const archived = new Set(sessions.filter(session => session.archived).map(session => session.id))
+    const hits = results.flatMap(({ matches, ...row }): Row[] => {
+      if (archived.has(row.sessionId)) return []
+      if (!matches.length) return [row]
+      return matches.slice(0, MATCH_PREVIEW_PER_SESSION).map((match, matchIndex) => ({ ...row, match, matchIndex }))
+    })
+    return [...matches, ...hits]
+  }, [open, isSearching, sessions, results, projects, query])
 
   // Keep the active row in view.
   useEffect(() => {
@@ -206,45 +280,61 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
   }, [activeIndex])
 
   async function openRow(row: Row) {
-    requestControllerRef.current?.abort()
-    requestControllerRef.current = null
-    const requestId = ++requestIdRef.current
+    if (owner.aborted) return
+    const pending = requestRef.current
+    if (pending?.row && !row.projectKey && pending.row.sessionId === row.sessionId && !pending.controller.signal.aborted) {
+      pending.row = row
+      return
+    }
+    stopNavigation.current?.()
+    pending?.controller.abort()
+    requestRef.current = null
+    setLoading(false)
     if (row.projectKey) {
       onProject?.(row.projectKey)
       onClose()
       return
     }
-    const session = useSessionStore.getState().sessions.find((item) => item.id === row.sessionId)
-    if (session) {
-      setLoading(false)
-      useSessionStore.getState().openHistoricalSession(session)
-      onClose()
-      return
-    }
-    // Search hits are not necessarily in the bounded sidebar list. Resolve
-    // their metadata before connecting, just like opening project history.
-    const controller = new AbortController()
-    requestControllerRef.current = controller
+
+    const currentSession = () => useSessionStore.getState().sessions.find(item => item.id === row.sessionId)
+    let session = currentSession()
+    let match = row.match
+    if (session?.archived) return
     const runtimeSelections = useSessionRuntimeStore.getState().selections
-    const isCurrent = () => !controller.signal.aborted && requestId === requestIdRef.current
-    setLoading(true)
-    try {
-      const summary = await sessionsApi.getSummary(row.sessionId, { signal: controller.signal, timeout: OPEN_SUMMARY_TIMEOUT_MS })
-      if (!isCurrent()) return
-      useSessionStore.getState().openHistoricalSession(summary, runtimeSelections)
-      onClose()
-    } catch {
-      if (!isCurrent()) return
-      // A transient summary failure must not prevent opening the transcript
-      // or discard the title already supplied by the search result.
-      useTabStore.getState().openTab(row.sessionId, row.title)
-      onClose()
-    } finally {
-      if (requestControllerRef.current === controller) {
-        requestControllerRef.current = null
-        setLoading(false)
+    if (!session) {
+      // Resolve hits outside the sidebar list before activating their tab.
+      const controller = new AbortController()
+      const opening = { controller, row }
+      requestRef.current = opening
+      const unsubscribe = useTabStore.subscribe((state, previous) => {
+        if (state.activeTabId !== previous.activeTabId) controller.abort()
+      })
+      setLoading(true)
+      try {
+        session = await sessionsApi.getSummary(row.sessionId, { signal: controller.signal, timeout: OPEN_SUMMARY_TIMEOUT_MS })
+      } catch {
+        // Older hosts may only provide a title in the search result.
+        session = currentSession()
+      } finally {
+        unsubscribe()
       }
+      if (requestRef.current !== opening) return
+      requestRef.current = null
+      setLoading(false)
+      if (controller.signal.aborted || owner.aborted || currentSession()?.archived) return
+      if (session && (session.id !== row.sessionId || session.archived)) {
+        setResults(hits => hits.filter(hit => hit.sessionId !== row.sessionId))
+        return
+      }
+      match = opening.row.match
     }
+
+    if (session) useSessionStore.getState().openHistoricalSession(session, runtimeSelections)
+    else useTabStore.getState().openTab(row.sessionId, row.title)
+    if (owner.aborted) return
+    if (workspace && layout === 'phone') useUIStore.getState().setSidebarOpen(false)
+    if (match) stopNavigation.current = revealSearchMatch(row.sessionId, match, owner)
+    onClose()
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
@@ -288,7 +378,9 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
         <div className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-[var(--color-border)] px-3.5">
           <SearchField
             ref={inputRef}
-            size="lg"
+            aria-controls={listId}
+            activeDescendantId={rows[activeIndex] ? `${listId}-${activeIndex}` : undefined}
+            size={touch ? 'xl' : 'lg'}
             containerClassName="min-w-0 flex-1"
             value={query}
             onChange={setQuery}
@@ -303,29 +395,38 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
           {loading && rows.length > 0 && (
             <Spinner size={14} label={t('search.global.loading')} className="text-[var(--color-text-tertiary)]" />
           )}
-          {/* Esc closes from the keyboard; this is the same exit for the
-              pointer, drawn as the key it stands for. */}
-          <Button
-            variant="ghost"
-            size="xs"
-            onClick={onClose}
-            aria-label={t('search.global.close')}
-            title={t('search.global.close')}
-            className="shrink-0"
-          >
-            <Keycap>esc</Keycap>
-          </Button>
+          {touch ? (
+            <IconButton
+              icon={<X size={18} aria-hidden="true" />}
+              label={t('search.global.close')}
+              size="2xl"
+              onClick={onClose}
+            />
+          ) : (
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={onClose}
+              aria-label={t('search.global.close')}
+              title={t('search.global.close')}
+              className="shrink-0"
+            >
+              <Keycap>esc</Keycap>
+            </Button>
+          )}
         </div>
 
         {/* Results */}
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto pb-1.5" role="listbox">
+        <div id={listId} ref={listRef} className="min-h-0 flex-1 overflow-y-auto pb-1.5" role="listbox">
           {!isSearching ? (
             <>
               {rows.length > 0 && <SectionTitle>{t('search.global.recentTitle')}</SectionTitle>}
               {rows.map((row, i) => (
                 <ResultRow
                   key={row.sessionId}
+                  listId={listId}
                   row={row}
+                  touch={touch}
                   index={i}
                   active={i === activeIndex}
                   onActivate={setActiveIndex}
@@ -349,8 +450,10 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
               <div className="h-1.5" aria-hidden="true" />
               {rows.map((row, i) => (
                 <ResultRow
-                  key={row.sessionId}
+                  key={`${row.sessionId}:${row.matchIndex ?? 0}`}
+                  listId={listId}
                   row={row}
+                  touch={touch}
                   index={i}
                   active={i === activeIndex}
                   onActivate={setActiveIndex}
@@ -401,6 +504,8 @@ function SectionTitle({ children }: { children: ReactNode }) {
 
 type RowProps = {
   row: Row
+  listId: string
+  touch: boolean
   index: number
   active: boolean
   onActivate: (index: number) => void
@@ -408,27 +513,39 @@ type RowProps = {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string
 }
 
-function ResultRow({ row, index, active, onActivate, onOpen, t }: RowProps) {
+function ResultRow({ row, listId, touch, index, active, onActivate, onOpen, t }: RowProps) {
+  const id = `${listId}-${index}`
+  const titleId = `${listId}-${index - (row.matchIndex ?? 0)}-title`
   const project = projectLabel(row)
   const time = formatRelativeTime(row.modifiedAt, t)
   const meta = row.projectKey ? row.workDir || row.projectKey : [project, time].filter(Boolean).join(' · ')
   const RowIcon = row.projectKey ? Folder : MessageSquare
   return (
-    <button
-      type="button"
+    <div
+      id={id}
       data-index={index}
       role="option"
+      tabIndex={0}
       aria-selected={active}
+      aria-labelledby={row.match ? `${titleId} ${id}-snippet` : undefined}
       title={row.projectKey ? meta : row.title}
+      onFocus={() => onActivate(index)}
       onMouseEnter={() => onActivate(index)}
       onClick={() => onOpen(row)}
-      className={`mx-1.5 flex w-[calc(100%-12px)] flex-col rounded-[var(--radius-md)] px-2.5 text-left transition-colors focus-visible:outline-none ${
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        onOpen(row)
+      }}
+      className={`mx-1.5 flex w-[calc(100%-12px)] cursor-pointer flex-col rounded-[var(--radius-md)] px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+        touch ? 'min-h-11 justify-center' : ''
+      } ${
         active ? 'bg-[var(--color-surface-selected)]' : 'hover:bg-[var(--color-surface-hover)]'
       }`}
     >
-      <div className="flex h-9 w-full min-w-0 items-center gap-2.5">
+      {!row.matchIndex && <div className="flex h-9 w-full min-w-0 items-center gap-2.5">
         <RowIcon size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--color-text-primary)]">
+        <span id={titleId} className="min-w-0 flex-1 truncate text-[13px] text-[var(--color-text-primary)]">
           {row.title}
         </span>
         {row.matchCount > 0 && (
@@ -439,21 +556,18 @@ function ResultRow({ row, index, active, onActivate, onOpen, t }: RowProps) {
         <span className="max-w-[45%] shrink-0 truncate text-[12px] tabular-nums text-[var(--color-text-tertiary)]">
           {meta}
         </span>
-        {active && <Keycap>↵</Keycap>}
-      </div>
-      {row.matches.length > 0 && (
-        <div className="-mt-1 flex w-full flex-col gap-1 pb-2 pl-6">
-          {row.matches.slice(0, MATCH_PREVIEW_PER_SESSION).map((m, j) => (
-            <div key={`${m.lineNumber}-${j}`} className="flex min-w-0 items-center gap-2">
-              <RoleBadge role={m.role} t={t} />
-              <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--color-text-secondary)]">
-                {renderHighlighted(m.snippet, m.highlights)}
-              </span>
-            </div>
-          ))}
+        {active && !touch && <Keycap>↵</Keycap>}
+      </div>}
+      {row.match && (
+        <div id={`${id}-snippet`} className="flex min-h-7 w-full min-w-0 items-center gap-2 py-1 pl-6">
+          <RoleBadge role={row.match.role} t={t} />
+          <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--color-text-secondary)]">
+            {renderHighlighted(row.match.snippet, row.match.highlights)}
+          </span>
+          {active && !!row.matchIndex && !touch && <Keycap>↵</Keycap>}
         </div>
       )}
-    </button>
+    </div>
   )
 }
 

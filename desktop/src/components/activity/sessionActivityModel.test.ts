@@ -2812,16 +2812,52 @@ describe('workflow section', () => {
     } as never
   }
 
-  function build() {
+  function build(workflow = run()) {
     return buildSessionActivityModel({
       sessionId: 'session-1',
       tasks: [],
       completedAndDismissed: false,
       backgroundTasks: [],
       agentNotifications: [],
-      workflowRuns: [run()],
+      workflowRuns: [workflow],
     })
   }
+
+  it('distinguishes stopped slots, explicit skips, queued work and real failures', () => {
+    const member = { type: 'workflow_agent', label: 'Review', state: 'error', skipped: true }
+    const progress = [
+      { ...member, index: 1, phaseIndex: 1, state: 'done', skipped: false, cached: true },
+      { ...member, index: 2, phaseIndex: 1, error: 'skipped by user' },
+      { ...member, index: 3, phaseIndex: 1, startedAt: 20 },
+      { ...member, index: 4, phaseIndex: 1, queuedAt: 10 },
+      { ...member, index: 5, phaseIndex: 2, skipped: false, error: 'compile error' },
+    ]
+    const model = build(run({ progress, status: 'stopped' }))
+    const rows = model.sections.workflow.rows
+    expect(rows.filter(row => row.groupProgress).map(row => row.status)).toEqual(['stopped', 'failed'])
+    expect(rows.filter(row => row.group).map(row => [row.workflowStatus, row.summary])).toEqual([
+      ['completed', undefined], ['skipped', undefined], ['interrupted', undefined],
+      ['notStarted', undefined], ['failed', 'compile error'],
+    ])
+    expect(model.badgeCount).toBe(1)
+    const waiting = build(run({ progress: [{ ...AGENTS[3], queuedAt: 10 }] }))
+    expect(waiting.sections.workflow.rows.at(-1)).toMatchObject({ workflowStatus: 'queued', openable: false })
+    expect(waiting.badgeCount).toBe(1)
+  })
+
+  it('retains a run failure even if no member started and never blames an unfinished member', () => {
+    const failure = { status: 'failed', error: 'invalid script' }
+    const empty = build(run({ ...failure, progress: [] }))
+    expect(empty.sections.workflow.rows).toMatchObject([{
+      label: 'route-survey', summary: 'invalid script', status: 'failed', openable: false,
+    }])
+    expect(empty.badgeCount).toBe(1)
+    const cut = build(run({ ...failure, progress: [
+      { ...AGENTS[2], state: 'error' },
+    ] }))
+    expect(cut.sections.workflow.rows.find(row => row.group)).toMatchObject({ workflowStatus: 'interrupted' })
+    expect(cut.sections.workflow.rows.filter(row => row.summary === 'invalid script')).toHaveLength(1)
+  })
 
   it('lays each phase out as a header followed by its agents', () => {
     const rows = build().sections.workflow.rows

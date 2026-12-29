@@ -73,6 +73,7 @@ describe('AskUserQuestion', () => {
           messages: [],
           chatState: 'permission_pending',
           connectionState: 'connected',
+          connectionSnapshotReady: true,
           streamingText: '',
           streamingToolInput: '',
           activeToolUseId: null,
@@ -210,10 +211,14 @@ describe('AskUserQuestion', () => {
     })
   })
 
-  it('associates images with their own questions and retains the draft when transport refuses it', async () => {
+  it('associates images with their own questions and retains the draft when transport refuses it', async ({ onTestFinished }) => {
     const input = { questions: [{ question: 'One?' }, { question: 'Two?', options: [{ label: 'Green' }] }] }
     const card = <AskUserQuestion toolUseId="tool-1" input={input} />
-    const attempt = vi.spyOn(useChatStore.getState(), 'respondToPermission').mockReturnValue(false)
+    // Draft writes copy the action into new store snapshots, including across remounts.
+    const { respondToPermission } = useChatStore.getState()
+    const attempt = vi.fn(respondToPermission)
+    useChatStore.setState({ respondToPermission: attempt })
+    onTestFinished(() => useChatStore.setState({ respondToPermission }))
     const first = render(card)
     const image = new File(['pixels'], 'first.png', { type: 'image/png' })
     fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [image] } })
@@ -226,12 +231,14 @@ describe('AskUserQuestion', () => {
     expect(await screen.findByAltText('second.jpg')).toBeInTheDocument()
     first.unmount()
     render(card)
+    sendMock.mockImplementationOnce(() => { throw new Error('closed') })
     fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
     expect(attempt).toHaveBeenCalledWith(ACTIVE_TAB, 'perm-1', true, {
       updatedInput: { ...input, answers: { 'One?': '(Image attached)', 'Two?': 'Green' },
         annotations: { 'One?': { notes: 'Attached images: first.png' }, 'Two?': { notes: 'light\nAttached images: second.jpg' } } },
       attachments: [expect.objectContaining({ name: 'first.png', type: 'image' }), expect.objectContaining({ name: 'second.jpg' })],
     })
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
     expect(screen.getByRole('button', { name: 'Submit' })).toBeEnabled()
     expect(screen.getByRole('textbox')).toHaveValue('light')
     fireEvent.click(screen.getByRole('button', { name: /Q1/ }))
@@ -463,6 +470,20 @@ describe('AskUserQuestion', () => {
       .toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'perm-1' }]])
   })
 
+  it('does not repeat activity for a restored draft after the owner cancelled its deadline', () => {
+    const request = { ...useChatStore.getState().sessions[ACTIVE_TAB]!.pendingPermission!,
+      agentId: 'alpha@team', autoAnswerDeadline: 300 }
+    patchSession({ pendingPermission: request })
+    const view = <AskUserQuestion {...request} toolUseId="tool-1" />
+    const first = render(view)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'keep alpha' } })
+    first.unmount()
+    patchSession({ pendingPermission: { ...request, autoAnswerDeadline: null } })
+    render(view)
+    expect(screen.getByRole('textbox')).toHaveValue('keep alpha')
+    expect(sendMock.mock.calls).toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'perm-1' }]])
+  })
+
   it('removes a forged automatic marker from a manual response', () => {
     render(<AskUserQuestion
       toolUseId="tool-1"
@@ -648,7 +669,7 @@ describe('AskUserQuestion', () => {
       }],
     }
 
-    function openMemberPage(leadRequest: { displayName?: string }) {
+    function openMemberPage(leadRequest: { displayName?: string; agentId?: string }) {
       useTabStore.setState({
         activeTabId: MEMBER_TAB,
         tabs: [
@@ -710,7 +731,7 @@ describe('AskUserQuestion', () => {
     })
 
     it('answers the member through the lead session that holds its live request', () => {
-      openMemberPage({ displayName: 'asker' })
+      openMemberPage({ displayName: 'asker', agentId: MEMBER_AGENT })
       render(<AskUserQuestion sessionId={MEMBER_TAB} toolUseId={TOOL_USE} input={QUESTION} />)
 
       const submit = screen.getByRole('button', { name: /^submit$/i })
@@ -733,6 +754,61 @@ describe('AskUserQuestion', () => {
         type: 'permission_resolved', requestId: 'member-request', permissionType: 'tool', allowed: true,
       }))
       expect(screen.getByText(/Hello/, { selector: 'strong' })).toBeTruthy()
+    })
+
+    it('does not infer a member approval from its exact display name on a legacy frame', () => {
+      openMemberPage({ displayName: 'asker' })
+      render(<AskUserQuestion sessionId={MEMBER_TAB} toolUseId={TOOL_USE} input={QUESTION} />)
+      fireEvent.click(screen.getByRole('button', { name: /^Hello/ }))
+      expect(screen.getByRole('button', { name: /^submit$/i })).toBeDisabled()
+      expect(screen.getByRole('button', { name: /chat about this/i })).toBeDisabled()
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it('answers only the selected member when another same-name worker asked first', () => {
+      openMemberPage({ displayName: 'asker', agentId: 'other@greeting-team' })
+      useChatStore.getState().handleServerMessage(LEAD, {
+        type: 'permission_request', toolName: 'AskUserQuestion', toolUseId: TOOL_USE,
+        agentId: MEMBER_AGENT, displayName: 'asker', requestId: 'mine', input: QUESTION,
+      })
+      render(<AskUserQuestion sessionId={MEMBER_TAB} toolUseId={TOOL_USE} input={QUESTION} />)
+      fireEvent.click(screen.getByRole('button', { name: /^Hello/ }))
+      fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+      expect(sendMock.mock.calls.map(([id, frame]) => [id, frame.type, frame.requestId])).toEqual([
+        [LEAD, 'ask_user_question_activity', 'mine'], [LEAD, 'permission_response', 'mine'],
+      ])
+    })
+
+    it('retires member approval controls when the selected worker execution changes', () => {
+      openMemberPage({ displayName: 'asker', agentId: MEMBER_AGENT })
+      render(<AskUserQuestion sessionId={MEMBER_TAB} toolUseId={TOOL_USE} input={QUESTION} />)
+      fireEvent.click(screen.getByRole('button', { name: /^Hello/ }))
+      const team = useTeamStore.getState().memberTeamBySession[MEMBER_TAB]!
+      const previous = useTeamStore.getState().activeTeam
+      try {
+        act(() => useTeamStore.setState({ activeTeam: {
+          ...team, members: [{ ...team.members[0]!, sessionId: 'restarted' }],
+        } }))
+        expect(screen.getByRole('button', { name: /^submit$/i })).toBeDisabled()
+        expect(sendMock.mock.calls.map(([, frame]) => frame.type)).toEqual(['ask_user_question_activity'])
+      } finally {
+        act(() => useTeamStore.setState({ activeTeam: previous }))
+      }
+    })
+
+    it('keeps a withdrawn member question from sending its draft as a new message', () => {
+      const request = { ...useChatStore.getState().sessions[ACTIVE_TAB]!.pendingPermission!,
+        displayName: 'asker', agentId: MEMBER_AGENT }
+      patchSession({ pendingPermission: request })
+      render(<AskUserQuestion {...request} toolUseId="tool-1" />)
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'private draft' } })
+      act(() => useChatStore.getState().handleServerMessage(ACTIVE_TAB, {
+        type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [],
+      }))
+      expect(screen.queryByRole('button', { name: /send as new message/i })).toBeNull()
+      expect(screen.getByRole('button', { name: /^submit$/i })).toBeDisabled()
+      expect(screen.getByRole('button', { name: /chat about this/i })).toBeDisabled()
+      expect(sendMock.mock.calls.map(([, frame]) => frame.type)).toEqual(['ask_user_question_activity'])
     })
 
     it("leaves another agent's request alone when it reuses the tool id", () => {

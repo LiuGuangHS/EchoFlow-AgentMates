@@ -1,11 +1,15 @@
-import type Anthropic from '@anthropic-ai/sdk'
+import { feature } from 'bun:bundle'
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { StdoutMessageSchema } from '../../entrypoints/sdk/controlSchemas.js'
 import type { StdoutMessage } from '../../entrypoints/sdk/controlTypes.js'
+import { createAgentId } from '../../utils/uuid.js'
 
+const runAgentId = createAgentId('stream-reviewer')
 let queryMessages: unknown[] = []
 let queryStarts = 0
 
@@ -162,12 +166,12 @@ describe('runAgent live stream bridge', () => {
   async function createRun(routeOptions: RouteOptions, abortController = new AbortController()) {
     const [
       { getDefaultAppState },
-      { createFileStateCacheWithSizeLimit },
+      { hasPermissionsToUseTool },
       { asSystemPrompt },
       agentModule,
     ] = await Promise.all([
       import('../../state/AppStateStore.js'),
-      import('../../utils/fileStateCache.js'),
+      import('../../utils/permissions/permissions.js'),
       import('../../utils/systemPromptType.js'),
       import('./runAgent.js'),
     ])
@@ -178,34 +182,16 @@ describe('runAgent live stream bridge', () => {
       getSystemPrompt: () => 'Stream.',
       source: 'projectSettings',
     } as const
-    const parentState = getDefaultAppState()
-    const toolUseContext = {
-      options: {
-        commands: [],
-        debug: false,
-        mainLoopModel: 'sonnet',
-        tools: [],
-        verbose: false,
-        thinkingConfig: { type: 'disabled' as const },
-        mcpClients: [],
-        mcpResources: {},
-        isNonInteractiveSession: true,
-        agentDefinitions: { activeAgents: [agentDefinition], allAgents: [agentDefinition] },
-      },
-      abortController,
-      readFileState: createFileStateCacheWithSizeLimit(),
-      getAppState: () => parentState,
-      setAppState: () => {},
-      setResponseLength: () => {},
-      messages: [],
-      toolUseId: 'parent-agent-tool',
-    }
+    const context = createToolUseContext({
+      ...getDefaultAppState(),
+      agentDefinitions: { activeAgents: [agentDefinition], allAgents: [agentDefinition] },
+    }, { mainLoopModel: 'sonnet' })
 
     return agentModule.runAgent({
       agentDefinition,
       promptMessages: [],
-      toolUseContext: toolUseContext as never,
-      canUseTool: (async () => ({ behavior: 'allow' })) as never,
+      toolUseContext: { ...context, abortController, toolUseId: 'parent-agent-tool' },
+      canUseTool: hasPermissionsToUseTool,
       isAsync: 'isAsync' in routeOptions ? routeOptions.isAsync ?? false : false,
       querySource: 'querySource' in routeOptions
         ? routeOptions.querySource
@@ -214,7 +200,7 @@ describe('runAgent live stream bridge', () => {
         userContext: {},
         systemContext: {},
         systemPrompt: asSystemPrompt([]),
-        agentId: 'physical-run-agent' as never,
+        agentId: runAgentId,
       },
       availableTools: [],
       ...('spawningToolUseId' in routeOptions
@@ -283,13 +269,13 @@ describe('runAgent live stream bridge', () => {
       .map(event => event.message)
     expect(forwarded).toEqual(queryMessages)
     expect(new Set(events.map(event => event.uuid)).size).toBe(events.length)
-    expect(events.every(event => event.run_agent_id === 'physical-run-agent')).toBe(true)
+    expect(events.every(event => event.run_agent_id === runAgentId)).toBe(true)
     expect(new Set(events.map(event => event.stream_id)).size).toBe(1)
     expect(events[0]?.stream_id).toBeString()
     expect(events.every(event => event.target_agent_id === (
       'streamTargetAgentId' in routeOptions
         ? routeOptions.streamTargetAgentId
-        : 'physical-run-agent'
+        : runAgentId
     ))).toBe(true)
     expect(events.every(event => event.target_agent_scope_id === (
       'streamTargetAgentId' in routeOptions ? 'team-stream-scope' : undefined
@@ -297,13 +283,13 @@ describe('runAgent live stream bridge', () => {
   })
 
   test('forwards child query retries in order with diagnostics scoped to each request', async () => {
-    const { APIConnectionError, APIError } = await import('@anthropic-ai/sdk')
+    const { default: Anthropic, APIConnectionError, APIError } = await import('@anthropic-ai/sdk')
     const { withRetry } = await import('../../services/api/withRetry.js')
     const { createSystemAPIErrorMessage, createSystemStreamingFallbackMessage } =
       await import('../../utils/messages.js')
     const queue = await import('../../utils/sdkEventQueue.js')
     const retries = withRetry(
-      async () => ({} as Anthropic),
+      async () => new Anthropic({ apiKey: 'fixture-only' }),
       async () => {
         throw new APIError(
           503,
@@ -362,7 +348,7 @@ describe('runAgent live stream bridge', () => {
       'complete',
     ])
     expect(new Set(frames.map(frame => frame.stream_id)).size).toBe(1)
-    expect(frames.every(frame => frame.target_agent_id === 'physical-run-agent')).toBe(true)
+    expect(frames.every(frame => frame.target_agent_id === runAgentId)).toBe(true)
     expect(queue.drainSdkEvents()).toEqual([])
   })
 
@@ -389,7 +375,7 @@ describe('runAgent live stream bridge', () => {
     expect(frames).toMatchObject([
       {
         event_kind: 'message',
-        run_agent_id: 'physical-run-agent',
+        run_agent_id: runAgentId,
         message: {
           type: 'assistant',
           isApiErrorMessage: true,
@@ -397,31 +383,52 @@ describe('runAgent live stream bridge', () => {
           errorDetails: 'retry exhausted',
         },
       },
-      { event_kind: 'complete', run_agent_id: 'physical-run-agent' },
+      { event_kind: 'complete', run_agent_id: runAgentId },
     ])
   })
 
-  test('filters unrelated query events and forwards one error terminal on the same stream', async () => {
+  const queryFailureCase = 'filters unrelated query events and forwards one error terminal on the same stream'
+  const earlyReturnCase = 'emits one terminal event when the consumer returns the generator early'
+
+  if (!feature('MONITOR_TOOL')) {
+    test('MONITOR_TOOL with a missing implementation preserves query failures and early returns', () => {
+      // Bun folds feature() at load time. Run both exit paths against the shipped module.
+      const child = Bun.spawnSync([
+        process.execPath, '--no-env-file', '--no-install',
+        '--feature=MONITOR_TOOL', '--feature=TRANSCRIPT_CLASSIFIER',
+        'test', '--isolate', '--preload', './preload.ts', '--timeout=20000',
+        import.meta.path, '-t', queryFailureCase + '|' + earlyReturnCase,
+      ], {
+        cwd: join(import.meta.dir, '../../..'),
+        env: createSandboxedTestEnvironment(configDir),
+        timeout: 15_000,
+      })
+      expect(child.exitCode, child.stderr.toString()).toBe(0)
+    })
+  }
+
+  test(queryFailureCase, async () => {
     const queue = await import('../../utils/sdkEventQueue.js')
     const delta = queryMessages[2]
+    const failure = new Error('child query failed')
     queryMessages = [
       { type: 'stream_request_start' },
       { type: 'system', subtype: 'init' },
       delta,
-      new Error('child query failed'),
+      failure,
     ]
     const events: StdoutMessage[] = []
     const removeSink = queue.setAgentRunMessageSink(event => events.push(event))
     try {
       const stream = await createRun({ streamTargetAgentId: 'worker@team' })
-      await expect(stream.next()).rejects.toThrow('child query failed')
+      await expect(stream.next()).rejects.toBe(failure)
     } finally {
       removeSink()
     }
     const frames = events.map(parseAgentFrame)
     expect(frames).toHaveLength(2)
     const route = {
-      run_agent_id: 'physical-run-agent',
+      run_agent_id: runAgentId,
       stream_id: frames[0]?.stream_id,
       target_agent_id: 'worker@team',
     }
@@ -440,7 +447,7 @@ describe('runAgent live stream bridge', () => {
     expect(queryStarts).toBe(starts)
   })
 
-  test('emits one terminal event when the consumer returns the generator early', async () => {
+  test(earlyReturnCase, async () => {
     const queue = await import('../../utils/sdkEventQueue.js')
     const { createAttachmentMessage } = await import('../../utils/attachments.js')
     const attachment = createAttachmentMessage({ type: 'structured_output', data: { stop: true } })
@@ -470,7 +477,7 @@ describe('runAgent live stream bridge', () => {
       const generator = await createRun({ spawningToolUseId: 'agent-tool' })
       expect(await generator.next()).toEqual({ done: false, value: attachment })
       expect(events).toMatchObject([{ event_kind: 'message' }])
-      await generator.return()
+      expect((await generator.return()).done).toBe(true)
     } finally {
       removeSink()
     }

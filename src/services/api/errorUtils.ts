@@ -1,6 +1,17 @@
 import type { APIError } from '@anthropic-ai/sdk'
 import { redactSecrets } from '../teamMemorySync/secretScanner.js'
 
+/** Preserve retry instructions when translating a provider error to the SDK format. */
+export function providerErrorHeaders(upstream: Headers, stopRetry = false): Headers {
+  const headers = new Headers()
+  for (const key of ['x-request-id', 'x-should-retry', 'retry-after', 'retry-after-ms']) {
+    const value = upstream.get(key)
+    if (value !== null) headers.set(key, value)
+  }
+  if (stopRetry) headers.set('x-should-retry', 'false')
+  return headers
+}
+
 // SSL/TLS error codes from OpenSSL (used by both Node.js and Bun)
 // See: https://www.openssl.org/docs/man3.1/man3/X509_STORE_CTX_get_error.html
 const SSL_ERROR_CODES = new Set([

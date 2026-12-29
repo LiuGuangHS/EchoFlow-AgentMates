@@ -273,6 +273,79 @@ describe('approval handoff', () => {
     requestId: 'same', permissionType: 'tool', approvalOutcome: 'rejected',
   } as const
 
+  test.each([
+    { code: 'ATTACHMENT_PROCESSING_FAILED', attachmentAttemptId: 'desktop' },
+    { code: 'PERMISSION_RESPONSE_DROPPED', attachmentAttemptId: 'desktop' },
+    { code: 'ATTACHMENT_PROCESSING_FAILED' },
+  ])('a foreign attachment rejection cannot unlock a native text answer: %o', async failure => {
+    const sender = harness()
+    const other = harness()
+    try {
+      const [a, b] = await Promise.all([sender.ready(), other.ready()])
+      const question = { ...toolRequest, toolName: 'AskUserQuestion' }
+      const answer = { ...allow, updatedInput: { answers: { Choice: 'Text' } } }
+      a.receive(question)
+      b.receive(question)
+      expect(sender.transport.send(answer)).toBe(true)
+      b.receive({ ...rejected, ...failure })
+      expect(other.transport.send({ type: 'ask_user_question_activity', requestId: 'same' })).toBe(false)
+      a.receive({ ...rejected, ...failure })
+      expect(sender.transport.state.error).toBeUndefined()
+      expect(other.transport.state.error).toBeUndefined()
+      expect(sender.transport.send(answer)).toBe(false)
+      expect(a.sent.filter(frame => frame.type === 'permission_response')).toEqual([answer])
+      a.receive({ ...rejected, code: 'PERMISSION_RESPONSE_DROPPED' })
+      expect(sender.transport.send(answer)).toBe(true)
+      b.receive({ ...rejected, code: 'PERMISSION_RESPONSE_DROPPED' })
+      expect(other.transport.send(answer)).toBe(false)
+    } finally {
+      sender.sockets.at(-1)?.receive(emptyApprovals)
+      sender.transport.dispose()
+      other.transport.dispose()
+    }
+  })
+
+  test('an attachment rejection with no local submission stays out of both native pages', async () => {
+    const first = harness()
+    const second = harness()
+    try {
+      const [a, b] = await Promise.all([first.ready(), second.ready()])
+      for (const socket of [a, b]) {
+        socket.receive({ ...toolRequest, toolName: 'AskUserQuestion' })
+        socket.receive({ ...rejected, code: 'ATTACHMENT_PROCESSING_FAILED', attachmentAttemptId: 'desktop' })
+      }
+      expect(first.transport.state.error).toBeUndefined()
+      expect(second.transport.state.error).toBeUndefined()
+      expect(second.transport.send(allow)).toBe(true)
+    } finally {
+      first.sockets.at(-1)?.receive(emptyApprovals)
+      first.transport.dispose()
+      second.transport.dispose()
+    }
+  })
+
+  test('only the matching attachment rejection releases an identified image answer', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      socket.receive({ ...toolRequest, toolName: 'AskUserQuestion' })
+      const answer: ClientMessage = {
+        ...allow, attachmentAttemptId: 'current', attachments: [{ type: 'image', data: 'YQ==' }],
+      }
+      expect(h.transport.send(answer)).toBe(true)
+      const failure = { ...rejected, code: 'ATTACHMENT_PROCESSING_FAILED' }
+      socket.receive({ ...failure, attachmentAttemptId: 'other' })
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive(failure)
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive({ ...failure, attachmentAttemptId: 'current' })
+      expect(h.transport.send(allow)).toBe(true)
+    } finally {
+      h.sockets.at(-1)?.receive(emptyApprovals)
+      h.transport.dispose()
+    }
+  })
+
   test.each([undefined, false, true])('cold start honours the owner submitting flag (%s) for notifications and in-app decisions', async submitting => {
     const h = harness(undefined, undefined, undefined, { hostId: 'cold-' + submitting })
     try {
@@ -297,6 +370,48 @@ describe('approval handoff', () => {
       expect(h.transport.send(allow)).toBe(false)
       expect(socket.sent.filter(item => item.type === 'permission_response')).toEqual([allow])
     } finally { h.transport.dispose() }
+  })
+
+  test('a new SDK instance never inherits an older page decision or unlocks it on a late receipt', async () => {
+    const open = () => harness(undefined, undefined, undefined, { hostId: 'sdk-instance' })
+    const sender = open()
+    const peer = open()
+    const first = { ...toolRequest, requestInstanceId: 'first' }
+    const next = { ...toolRequest, requestInstanceId: 'next' }
+    const response = { ...allow, requestInstanceId: first.requestInstanceId }
+    const answer = { ...allow, requestInstanceId: next.requestInstanceId }
+    try {
+      const [a, b] = await Promise.all([sender.ready(), peer.ready()])
+      a.receive(first)
+      b.receive(first)
+      expect(notificationPermissionResponse(sender.transport.state, 'allow', 'same')).toBeNull()
+      expect(notificationPermissionResponse(sender.transport.state, 'allow', 'same', 'first')).toEqual(response)
+      expect(sender.transport.send(response)).toBe(true)
+      a.receive({ ...first, submitting: true })
+      a.receive(next)
+      expect(sender.transport.state.permissions).toEqual([next])
+      expect(sender.transport.send(response)).toBe(false)
+      expect(sender.transport.send(answer)).toBe(true)
+      b.receive({ ...rejected, requestInstanceId: 'first' })
+      b.receive(next)
+      a.receive({ ...rejected, requestInstanceId: 'first' })
+      a.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'same', requestInstanceId: 'first' })
+      expect(sender.transport.state.permissions).toEqual([next])
+      expect(peer.transport.send(answer)).toBe(false)
+      a.receive({ ...rejected, requestInstanceId: 'next' })
+      expect(sender.transport.send(answer)).toBe(true)
+      a.receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'same', requestInstanceId: 'next' })
+      a.receive(next)
+      expect(sender.transport.send(answer)).toBe(false)
+      a.receive({ ...next, requestInstanceId: 'third', toolName: 'AskUserQuestion' })
+      expect(sender.transport.send({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'next' })).toBe(false)
+      expect(sender.transport.send({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'third' })).toBe(true)
+      expect(a.sent.filter(item => item.type === 'permission_response')).toEqual([response, answer, answer])
+      a.receive(emptyApprovals)
+    } finally {
+      sender.transport.dispose()
+      peer.transport.dispose()
+    }
   })
 
   test('a pending question restored on another page blocks activity and answers until the owner rejects it', async () => {
@@ -2491,6 +2606,26 @@ describe('resumable streams', () => {
     expect(second.sent).toEqual([])
     expect(h.transport.state.permissions).toEqual([])
     h.transport.dispose()
+  })
+
+  test('a resumed stream discards an unacknowledged decision for a replaced SDK instance', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true, hostId: 'resume-instance' })
+    try {
+      const { socket, next } = await readyStream(h)
+      socket.frame(next, { ...toolRequest, requestInstanceId: 'previous' })
+      expect(h.transport.send({ ...allow, requestInstanceId: 'previous' })).toBe(true)
+      socket.drop(1001)
+      h.timers.advance(500)
+      await flush()
+      const second = h.sockets.at(-1)!
+      second.open()
+      second.attach({ resumed: true, next: next + 1, last: next + 1 })
+      second.frame(next + 1, { ...toolRequest, requestInstanceId: 'current' })
+      expect(second.sent).toEqual([])
+      expect(h.transport.send({ ...allow, requestInstanceId: 'current' })).toBe(true)
+      expect(second.sent).toEqual([{ ...allow, requestInstanceId: 'current', cseq: 2 }])
+      second.frame(next + 2, emptyApprovals)
+    } finally { h.transport.dispose() }
   })
 
   test('the replay is applied before an unexecuted decision is resent', async () => {

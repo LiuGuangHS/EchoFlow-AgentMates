@@ -9,9 +9,13 @@
  * 不复制粘贴 —— 保证跟 CLI 走同一套协议实现。
  */
 
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import * as fs from 'fs/promises'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
+import { getErrnoCode } from '../../utils/errors.js'
+import { lock, withLease } from '../../utils/lockfile.js'
+import { isProviderManagedEnvVar } from '../../utils/managedEnvConstants.js'
+import { withTimeout } from '../../utils/sleep.js'
 import * as path from 'path'
 import { logTokenRefreshFailure } from './oauthRefreshLog.js'
 import {
@@ -24,27 +28,24 @@ import {
   buildAuthUrl,
   exchangeCodeForTokens,
   fetchProfileInfo,
+  formatOAuthTokens,
   refreshOAuthToken,
   isOAuthTokenExpired,
-  parseScopes,
+  shouldUseClaudeAIAuth,
 } from '../../services/oauth/client.js'
-import type {
-  OAuthTokens,
-  OAuthTokenExchangeResponse,
-  SubscriptionType,
+import {
+  type OAuthLoginProfile,
+  type OAuthTokenExchangeResponse,
+  parseStoredOAuthTokens,
+  sameOAuthGrant,
+  type StoredOAuthTokens,
 } from '../../services/oauth/types.js'
 import { CLAUDE_AI_PROFILE_SCOPE, getOauthConfig } from '../../constants/oauth.js'
 import { getOauthProfileFromOauthToken } from '../../services/oauth/getOauthProfile.js'
 import { getNoProxy, shouldBypassProxy } from '../../utils/proxy.js'
 import { getNetworkProxyUrl, loadNetworkSettings, mergeLoopbackNoProxy } from './networkSettings.js'
 
-export type StoredOAuthTokens = {
-  accessToken: string
-  refreshToken: string | null
-  expiresAt: number | null
-  scopes: string[]
-  subscriptionType: SubscriptionType | null
-}
+export type { StoredOAuthTokens }
 
 export type OAuthSession = {
   state: string
@@ -54,23 +55,11 @@ export type OAuthSession = {
   createdAt: number
 }
 
-type RefreshFn = (
-  refreshToken: string,
-  opts?: { scopes?: string[]; proxyUrl?: string | null },
-) => Promise<OAuthTokens>
-type ExchangeFn = (
-  authorizationCode: string,
-  state: string,
-  codeVerifier: string,
-  port: number,
-  useManualRedirect?: boolean,
-  expiresIn?: number,
-  opts?: { proxyUrl?: string | null },
-) => Promise<OAuthTokenExchangeResponse>
+type RefreshFn = typeof refreshOAuthToken
+type ExchangeFn = typeof exchangeCodeForTokens
 type FetchProfileFn = (
-  accessToken: string,
-  opts?: { proxyUrl?: string | null },
-) => Promise<{ subscriptionType: SubscriptionType | null }>
+  ...args: Parameters<typeof fetchProfileInfo>
+) => Promise<OAuthLoginProfile>
 
 type FetchAccountUuidFn = (
   accessToken: string,
@@ -89,11 +78,26 @@ async function fetchAccountUuid(
   return profile?.account?.uuid ?? null
 }
 
+function usablePeerRotation(tokens: StoredOAuthTokens): StoredOAuthTokens | null {
+  if (isOAuthTokenExpired(tokens.expiresAt) || !shouldUseClaudeAIAuth(tokens.scopes)) return null
+  return tokens
+}
+
 export class HahaOAuthService {
   private sessions = new Map<string, OAuthSession>()
   private tokenRefreshes = new Map<string, Promise<StoredOAuthTokens | null>>()
+  private writes = Promise.resolve()
   private generation = 0
+  private knownGrant?: {
+    // Local to this login and its CLI children. Never serialize it to oauth.json.
+    id: string
+    accessToken: string
+    refreshToken: string | null
+    rotatedFrom?: string
+    allowPeerRotation?: boolean
+  }
   private accountUuid: string | null = null
+  private accountUuidGrantId?: string
   private accountUuidRetryAt = 0
   private refreshFn: RefreshFn = refreshOAuthToken
   private exchangeFn: ExchangeFn = exchangeCodeForTokens
@@ -107,6 +111,7 @@ export class HahaOAuthService {
 
   private forgetAccountUuid(): void {
     this.accountUuid = null
+    this.accountUuidGrantId = undefined
     this.accountUuidRetryAt = 0
   }
 
@@ -128,24 +133,70 @@ export class HahaOAuthService {
 
   async loadTokens(): Promise<StoredOAuthTokens | null> {
     try {
-      const raw = await fs.readFile(this.getOAuthFilePath(), 'utf-8')
-      return JSON.parse(raw) as StoredOAuthTokens
+      const file = this.getOAuthFilePath()
+      await this.writes
+      const raw = await fs.readFile(file, 'utf-8')
+      return parseStoredOAuthTokens(JSON.parse(raw))
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null
+      if (err instanceof SyntaxError || getErrnoCode(err) === 'ENOENT') return null
       throw err
     }
   }
 
-  async saveTokens(tokens: StoredOAuthTokens): Promise<void> {
-    this.writeTokens(tokens)
-    this.generation++
-    this.tokenRefreshes.clear()
-    this.forgetAccountUuid()
+  private readStoredTokensSync(file?: string): StoredOAuthTokens | null {
+    try {
+      const raw = readFileSync(file ?? this.getOAuthFilePath(), 'utf8')
+      return parseStoredOAuthTokens(JSON.parse(raw))
+    } catch {
+      return null
+    }
   }
 
-  private writeTokens(tokens: StoredOAuthTokens): void {
-    const filePath = this.getOAuthFilePath()
-    mkdirSync(path.dirname(filePath), { recursive: true })
+  // Each renewal replaces knownGrant, even when only the refresh token changed.
+  // Never let an older asynchronous read undo the newer grant or its UUID cache.
+  private currentSnapshot(
+    observed: typeof this.knownGrant,
+    stored: StoredOAuthTokens | null,
+  ): StoredOAuthTokens | null {
+    return observed === this.knownGrant ? stored : this.readStoredTokensSync()
+  }
+
+  // Keep local writes in call order. Only the synchronous file transaction
+  // holds oauth.json.lock, never a network exchange or a queued loadTokens().
+  private withTokenLock<T>(update: (file: string) => T): Promise<T> {
+    const file = this.getOAuthFilePath()
+    const write = this.writes.then(async () => {
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      return withLease(onCompromised => lock(file, {
+        realpath: false,
+        retries: { retries: 10, minTimeout: 25, maxTimeout: 250 },
+        onCompromised,
+      }), async () => update(file))
+    })
+    this.writes = write.then(() => {}, () => {})
+    return write
+  }
+
+  async saveTokens(tokens: StoredOAuthTokens): Promise<void> {
+    const generation = ++this.generation
+    this.sessions.clear()
+    this.tokenRefreshes.clear()
+    await this.withTokenLock(file => {
+      const allowPeerRotation = generation === 1 && !existsSync(file)
+      this.writeTokens(file, tokens)
+      // A later login or logout may already be queued behind this write.
+      if (generation !== this.generation) return
+      this.knownGrant = {
+        id: crypto.randomUUID(),
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        allowPeerRotation,
+      }
+      this.forgetAccountUuid()
+    })
+  }
+
+  private writeTokens(filePath: string, tokens: StoredOAuthTokens): void {
     const tmp = `${filePath}.tmp.${process.pid}`
     try {
       writeFileSync(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 })
@@ -157,10 +208,11 @@ export class HahaOAuthService {
 
   async deleteTokens(): Promise<void> {
     this.generation++
+    this.knownGrant = undefined
     this.sessions.clear()
     this.tokenRefreshes.clear()
     this.forgetAccountUuid()
-    rmSync(this.getOAuthFilePath(), { force: true })
+    await this.withTokenLock(file => rmSync(file, { force: true }))
   }
 
   startSession({ serverPort }: { serverPort: number }): OAuthSession {
@@ -223,19 +275,17 @@ export class HahaOAuthService {
       session.codeVerifier,
       session.serverPort,
     )
+    if (generation !== this.generation) throw new Error('OAuth sign-in was cancelled')
     const networkSettings = await loadNetworkSettings()
     const profile = await this.fetchProfileFn(response.access_token, {
       proxyUrl: getNetworkProxyUrl(networkSettings),
     })
 
-    const tokens: StoredOAuthTokens = {
-      accessToken: response.access_token,
-      refreshToken: response.refresh_token ?? null,
-      expiresAt: Date.now() + response.expires_in * 1000,
-      scopes: parseScopes(response.scope),
-      subscriptionType: profile.subscriptionType,
-    }
     if (generation !== this.generation) throw new Error('OAuth sign-in was cancelled')
+    // Keep the desktop file limited to its historical five fields.
+    const { accessToken, refreshToken, expiresAt, scopes, subscriptionType } =
+      formatOAuthTokens(response, profile)
+    const tokens = { accessToken, refreshToken, expiresAt, scopes, subscriptionType }
     await this.saveTokens(tokens)
     return tokens
   }
@@ -271,56 +321,70 @@ export class HahaOAuthService {
   }
 
   async ensureFreshTokens(): Promise<StoredOAuthTokens | null> {
-    const generation = this.generation
-    const tokens = await this.loadTokens()
-    if (!tokens || generation !== this.generation) return null
-
-    if (tokens.expiresAt === null) return tokens
-
-    if (!isOAuthTokenExpired(tokens.expiresAt)) return tokens
-
-    if (!tokens.refreshToken) return null
-
-    return this.refreshTokensOnce(tokens)
+    return this.getFreshTokens()
   }
 
   async recoverFromUnauthorized(
     failedAccessToken: string,
+    grantId?: string,
   ): Promise<StoredOAuthTokens | null> {
     const rejectedToken = failedAccessToken.trim()
     if (!rejectedToken) return null
-    return this.refreshRejectedToken(rejectedToken)
+    const renewed = await this.getFreshTokens(rejectedToken, grantId)
+    return renewed?.accessToken === rejectedToken ? null : renewed
   }
 
-  private async refreshRejectedToken(
-    rejectedToken: string,
+  private observeGrant(tokens: StoredOAuthTokens) {
+    if (
+      !this.knownGrant ||
+      this.knownGrant.accessToken !== tokens.accessToken ||
+      this.knownGrant.refreshToken !== tokens.refreshToken
+    ) {
+      // A peer can renew the access token without rotating the refresh token.
+      // Two missing refresh tokens cannot establish that continuity.
+      const previous = this.knownGrant
+      const sameGrant =
+        previous !== undefined &&
+        tokens.refreshToken !== null &&
+        previous.refreshToken === tokens.refreshToken
+      if (!sameGrant) this.forgetAccountUuid()
+      this.knownGrant = {
+        id: sameGrant ? previous.id : crypto.randomUUID(),
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        rotatedFrom: sameGrant ? previous.accessToken : undefined,
+        allowPeerRotation: !previous && this.generation === 0,
+      }
+    }
+    return this.knownGrant
+  }
+
+  private async getFreshTokens(
+    rejectedToken?: string,
+    grantId?: string,
   ): Promise<StoredOAuthTokens | null> {
     const generation = this.generation
-    const tokens = await this.loadTokens()
+    const observed = this.knownGrant
+    const tokens = this.currentSnapshot(observed, await this.loadTokens())
     if (!tokens || generation !== this.generation) return null
+    const grant = this.observeGrant(tokens)
+    if (grantId && grant.id !== grantId) return null
+    if (rejectedToken && tokens.accessToken !== rejectedToken) {
+      // A bound child can lag several rotations. Without a grant ID, only
+      // accept a peer rotation at startup or a known predecessor.
+      if (!grantId && !grant.allowPeerRotation && grant.rotatedFrom !== rejectedToken) return null
+      return usablePeerRotation(tokens)
+    }
 
-    // Another session may already have rotated the shared token while this
-    // 401 event was in flight. Reuse that value instead of rotating again.
-    if (tokens.accessToken !== rejectedToken) return tokens
-    if (!tokens.refreshToken) return null
-
-    return this.refreshTokensOnce(tokens)
-  }
-
-  private async refreshTokensOnce(
-    tokens: StoredOAuthTokens,
-  ): Promise<StoredOAuthTokens | null> {
     const pending = this.tokenRefreshes.get(tokens.accessToken)
     if (pending) return pending
+    if (!rejectedToken && !isOAuthTokenExpired(tokens.expiresAt)) return tokens
+    if (!tokens.refreshToken) return null
 
-    const refresh = (async () => {
-      try {
-        return await this.refreshStoredTokens(tokens)
-      } catch (err) {
-        logTokenRefreshFailure('[HahaOAuthService]', err)
-        return null
-      }
-    })()
+    const refresh = this.refreshStoredTokens(tokens, rejectedToken).catch(err => {
+      logTokenRefreshFailure('[HahaOAuthService]', err)
+      return null
+    })
     this.tokenRefreshes.set(tokens.accessToken, refresh)
     try {
       return await refresh
@@ -333,26 +397,68 @@ export class HahaOAuthService {
 
   private async refreshStoredTokens(
     tokens: StoredOAuthTokens,
+    rejectedToken?: string,
   ): Promise<StoredOAuthTokens | null> {
     const generation = this.generation
+    const grant = this.knownGrant
+    if (!grant || grant.accessToken !== tokens.accessToken) return null
     if (!tokens.refreshToken) {
       throw new Error('Claude OAuth refresh token is unavailable')
     }
     const networkSettings = await loadNetworkSettings()
+    if (generation !== this.generation) return null
     const refreshed = await this.refreshFn(tokens.refreshToken, {
       scopes: tokens.scopes,
       proxyUrl: getNetworkProxyUrl(networkSettings),
+      existingTokens: null,
     })
-    const updated: StoredOAuthTokens = {
-      accessToken: refreshed.accessToken,
-      refreshToken: refreshed.refreshToken ?? tokens.refreshToken,
-      expiresAt: refreshed.expiresAt,
-      scopes: refreshed.scopes,
-      subscriptionType: refreshed.subscriptionType ?? tokens.subscriptionType,
-    }
-    if (generation !== this.generation) return null
-    this.writeTokens(updated)
-    return updated
+    if (
+      generation !== this.generation ||
+      !refreshed.accessToken ||
+      (refreshed.accessToken === rejectedToken &&
+        (!refreshed.refreshToken || refreshed.refreshToken === tokens.refreshToken)) ||
+      !shouldUseClaudeAIAuth(refreshed.scopes)
+    ) return null
+
+    return this.withTokenLock(file => {
+      if (generation !== this.generation || this.knownGrant?.id !== grant.id) return null
+      if (!refreshed.expiresAt || refreshed.expiresAt <= Date.now()) return null
+      const current = this.readStoredTokensSync(file)
+      if (!current) return null
+      if (!sameOAuthGrant(current, tokens)) {
+        // A peer may have won the race while our request was in flight.
+        if (
+          current.refreshToken !== tokens.refreshToken ||
+          current.accessToken === tokens.accessToken
+        ) return null
+        const rotated = usablePeerRotation(current)
+        if (rotated) this.observeGrant(rotated)
+        return rotated
+      }
+      const refreshedUuid = refreshed.profile?.account.uuid ?? refreshed.tokenAccount?.uuid
+      const sameLogin = this.accountUuidGrantId === grant.id
+      if (sameLogin && this.accountUuid && refreshedUuid && this.accountUuid !== refreshedUuid) {
+        return null
+      }
+      const updated: StoredOAuthTokens = {
+        ...current,
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken ?? current.refreshToken,
+        expiresAt: refreshed.expiresAt,
+        scopes: refreshed.scopes,
+        subscriptionType: refreshed.subscriptionType ?? current.subscriptionType,
+      }
+      this.writeTokens(file, updated)
+      this.knownGrant = {
+        id: grant.id,
+        accessToken: updated.accessToken,
+        refreshToken: updated.refreshToken,
+        rotatedFrom: updated.accessToken === tokens.accessToken
+          ? this.knownGrant?.rotatedFrom
+          : tokens.accessToken,
+      }
+      return updated
+    })
   }
 
   /**
@@ -360,45 +466,113 @@ export class HahaOAuthService {
    * `metadata.user_id`. A token injected through CLAUDE_CODE_OAUTH_TOKEN has no
    * profile scope on the CLI side, so the CLI cannot look this up itself.
    *
-   * Best effort: the answer is cached for the life of the process (it only
-   * changes on login or logout), a slow profile endpoint is not allowed to hold
-   * up a session start, and any failure just leaves the UUID unset. A failed
+   * Best effort: cache the answer across rotations of the same grant. A slow
+   * profile endpoint cannot hold up a session start indefinitely. A failed
    * lookup is not repeated for a while, so an unreachable or refusing endpoint
    * costs one wait rather than one per session.
    */
   async getAccountUuid(accessToken: string): Promise<string | null> {
-    if (this.accountUuid) return this.accountUuid
-    if (Date.now() < this.accountUuidRetryAt) return null
-
     // A token issued before `user:profile` was requested is refused by the
     // profile endpoint; do not ask.
     const generation = this.generation
-    const stored = await this.loadTokens().catch(() => null)
+    const observed = this.knownGrant
+    const stored = this.currentSnapshot(observed, await this.loadTokens().catch(() => null))
     if (generation !== this.generation || (stored && stored.accessToken !== accessToken)) return null
     if (stored && !stored.scopes.includes(CLAUDE_AI_PROFILE_SCOPE)) return null
+    const grantId = stored ? this.observeGrant(stored).id : undefined
+    if (this.accountUuidGrantId !== grantId) {
+      if (!stored) return null
+      this.forgetAccountUuid()
+      this.accountUuidGrantId = grantId
+    }
+    if (this.accountUuid) return this.accountUuid
+    if (Date.now() < this.accountUuidRetryAt) return null
 
     const lookup = (async () => {
       const networkSettings = await loadNetworkSettings()
       const uuid = await this.fetchAccountUuidFn(accessToken, {
         proxyUrl: getNetworkProxyUrl(networkSettings),
       })
-      // A late answer still warms the cache for the next session.
+      // Another process can change accounts without bumping our generation.
+      const beforeRead = this.knownGrant
+      const current = this.currentSnapshot(beforeRead, await this.loadTokens())
       if (generation !== this.generation) return null
+      const currentGrantId = current ? this.observeGrant(current).id : undefined
+      if (currentGrantId !== grantId) return null
       if (uuid) this.accountUuid = uuid
       return uuid
-    })().catch(() => null)
+    })()
 
-    const timeout = new Promise<null>((resolve) => {
-      setTimeout(() => resolve(null), ACCOUNT_UUID_LOOKUP_TIMEOUT_MS).unref?.()
-    })
-    const uuid = await Promise.race([lookup, timeout])
-    if (!uuid && generation === this.generation) this.accountUuidRetryAt = Date.now() + ACCOUNT_UUID_RETRY_BACKOFF_MS
+    const uuid = await withTimeout(lookup, ACCOUNT_UUID_LOOKUP_TIMEOUT_MS, 'OAuth profile lookup timed out')
+      .catch(() => null)
+    if (!uuid && generation === this.generation && this.accountUuidGrantId === grantId) {
+      this.accountUuidRetryAt = Date.now() + ACCOUNT_UUID_RETRY_BACKOFF_MS
+    }
     return uuid
   }
 
-  async ensureFreshAccessToken(): Promise<string | null> {
-    const tokens = await this.ensureFreshTokens()
+  async ensureFreshAccessToken(grantId?: string): Promise<string | null> {
+    const tokens = await this.getFreshTokens(undefined, grantId)
     return tokens?.accessToken ?? null
+  }
+
+  private tokenForGrant(grantId: string, stored: StoredOAuthTokens | null): string | null {
+    if (!stored || this.knownGrant?.id !== grantId) return null
+    if (this.observeGrant(stored).id !== grantId) return null
+    if (stored.expiresAt !== null && stored.expiresAt <= Date.now()) return null
+    return stored.accessToken
+  }
+
+  /** Recheck the shared file at the synchronous spawn or socket write boundary. */
+  currentDesktopAccessToken(grantId: string): string | null {
+    if (!grantId || this.knownGrant?.id !== grantId) return null
+    return this.tokenForGrant(grantId, this.readStoredTokensSync())
+  }
+
+  syncDesktopOAuthEnv(env: NodeJS.ProcessEnv): boolean {
+    if (!env.CLAUDE_CODE_OAUTH_TOKEN) return true
+    const id = env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
+    const token = id && this.currentDesktopAccessToken(id)
+    if (!token) return false
+    env.CLAUDE_CODE_OAUTH_TOKEN = token
+    return true
+  }
+
+  /** Pin a managed login to the official route, including for legacy tokens without a profile. */
+  async prepareDesktopOAuthEnv(inherited?: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+    const env: Record<string, string> = { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }
+    const generation = this.generation
+    const token = await this.ensureFreshAccessToken().catch(error => {
+      logTokenRefreshFailure('[HahaOAuthService]', error)
+      return null
+    })
+    if (generation !== this.generation) throw new Error('Claude OAuth login changed during launch')
+    if (!token) return env
+    const grant = this.knownGrant
+    const uuid = await this.getAccountUuid(token)
+    // A missing UUID is valid. A logout or replacement during the lookup
+    // invalidates the token itself, even when another process wrote the file.
+    const stored = this.currentSnapshot(grant, await this.loadTokens())
+    const current = grant && this.tokenForGrant(grant.id, stored)
+    if (!current) {
+      throw new Error('Claude OAuth login changed during launch')
+    }
+    if (inherited) {
+      for (const key of Object.keys(inherited)) {
+        const upper = key.toUpperCase()
+        if (isProviderManagedEnvVar(key) ||
+            upper === 'ANTHROPIC_CUSTOM_HEADERS' || upper === 'ANTHROPIC_UNIX_SOCKET' ||
+            upper === 'CLAUDE_CODE_ACCOUNT_UUID' || upper === 'CLAUDE_CODE_USER_EMAIL' ||
+            upper === 'CLAUDE_CODE_ORGANIZATION_UUID' || upper === 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID') {
+          delete inherited[key]
+        }
+      }
+    }
+    env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
+    env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID = grant.id
+    env.CLAUDE_CODE_OAUTH_TOKEN = current
+    if (uuid) env.CLAUDE_CODE_ACCOUNT_UUID = uuid
+    return env
   }
 }
 

@@ -1,10 +1,12 @@
 import { expect, mock, test } from 'bun:test'
+import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import type { Tool, ToolUseContext } from '../../Tool.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { buildTool, type ValidationResult } from '../../Tool.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
 const childScenario = readLegacyProductEnv('TOOL_INPUT_GUARD_SCENARIO')
@@ -22,6 +24,7 @@ async function runScenario(root: string, source: string) {
   const { createAssistantMessage, normalizeContentFromAPI } = await import('../../utils/messages.js')
   const { createUnparsedToolInput } = await import('../../utils/unparsedToolInput.js')
   const { runToolUse } = await import('./toolExecution.js')
+  const { getDefaultAppState } = await import('../../state/AppStateStore.js')
   const raw = '{"path":' + 'x'.repeat(3000)
   const marker = createUnparsedToolInput(raw)
   const normalized = normalizeContentFromAPI([{ type: 'tool_use', id: 'bad-call', name: 'OptionalTool', input: raw }], [])[0]!
@@ -32,12 +35,26 @@ async function runScenario(root: string, source: string) {
   const safeParse = mock(inputSchema.safeParse.bind(inputSchema))
   inputSchema.safeParse = safeParse
   const call = mock(async () => ({ data: 'must not run' }))
-  const validateInput = mock(async () => ({ result: true }))
-  const tool = { name: 'OptionalTool', inputSchema, call, validateInput } as unknown as Tool
+  const validateInput = mock(async (): Promise<ValidationResult> => ({ result: true }))
+  const tool = buildTool({
+    name: 'OptionalTool',
+    inputSchema,
+    call,
+    validateInput,
+    maxResultSizeChars: 1000,
+    prompt: async () => 'Submit the optional input',
+    description: async () => 'Check malformed optional arguments',
+    renderToolUseMessage: () => null,
+    mapToolResultToToolResultBlockParam: (data: string, id: string) => ({
+      type: 'tool_result', tool_use_id: id, content: data,
+    }),
+  })
   const canUseTool = mock(async () => ({ behavior: 'allow' as const, updatedInput: {} }))
-  const toolUse = { type: 'tool_use' as const, id: 'bad-call', name: tool.name, input }
+  const toolUse: ToolUseBlock = {
+    type: 'tool_use', id: 'bad-call', name: tool.name, input, caller: { type: 'direct' },
+  }
   const assistant = createAssistantMessage({ content: [toolUse] })
-  const context = { options: { tools: [tool], mcpClients: [] }, abortController: new AbortController(), messages: [] } as unknown as ToolUseContext
+  const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
   const updates = []
   for await (const update of runToolUse(toolUse, assistant, canUseTool, context)) updates.push(update)
   expect(updates).toHaveLength(1)

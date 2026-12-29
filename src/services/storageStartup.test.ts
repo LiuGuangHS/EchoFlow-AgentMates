@@ -183,6 +183,174 @@ describe('headless storage startup', () => {
     expect(readdirSync(join(root, 'echoflow-code', 'migrations', 'writers'))).toEqual([])
   })
 
+  async function runPrintShutdown(script: string, exitCode = 0) {
+    const { root, env } = fixture()
+    const result = await child(['--preload', resolve(repository, 'preload.ts'), '--eval', prelude + `
+      const { spyOn } = await import('bun:test')
+      const { existsSync, writeFileSync } = await import('node:fs')
+      await initializeProcessStorage()
+      const writers = join(getEchoFlowInternalDir(), 'migrations', 'writers')
+      const [receipt] = await readdir(writers)
+      const { setClientType, setIsInteractive } = await import('./src/bootstrap/state.ts')
+      const { gracefulShutdown, gracefulShutdownSync } = await import('./src/utils/gracefulShutdown.ts')
+      const hooks = await import('./src/utils/hooks.ts')
+      const storage = await import('./src/utils/sessionStorage.ts')
+      const finish = () => gracefulShutdownSync(0, 'other', { printComplete: true })
+      setClientType('sdk-cli')
+      setIsInteractive(false)
+      process.argv.push('-p')
+      ${script}
+    `], {
+      ...env, DISABLE_TELEMETRY: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      TEST_ENABLE_SESSION_PERSISTENCE: '1',
+    })
+    expect(result.code, result.stderr).toBe(exitCode)
+    return { ...result, root, writers: readdirSync(join(root, PRODUCT_IDENTITY.configDir, 'migrations', 'writers')) }
+  }
+
+  test('print shutdown drains late transcript bytes exactly once and releases only its own writer', async () => {
+    const entry = { type: 'custom-title', sessionId: crypto.randomUUID(), customTitle: '最后字节🧑‍💻' }
+    const { root, stdout, writers } = await runPrintShutdown(`
+      const { acquireStorageWriter } = await import('./src/services/storageMigration.ts')
+      const { resolveStorageBinding } = await import('./src/utils/echoFlowConfigRoot.ts')
+      await acquireStorageWriter(resolveStorageBinding())
+      console.log((await readdir(writers)).find(name => name !== receipt))
+      spyOn(hooks, 'executeSessionEndHooks').mockImplementation(async () => {
+        if (!existsSync(join(writers, receipt))) throw new Error('Released before SessionEnd')
+        void storage.enqueueSessionEntryAfterPendingForTesting(
+          join(getEchoFlowConfigDir(), 'late.jsonl'), ${JSON.stringify(entry)}, 50,
+        )
+      })
+      finish()
+      finish()
+    `)
+    expect(readFileSync(join(root, 'late.jsonl'), 'utf8')).toBe(JSON.stringify(entry) + '\n')
+    expect(writers).toEqual([stdout.trim()])
+  }, 15_000)
+
+  // Force backpressure even when SessionEnd or an error is the first output.
+  const delayWrite = `
+    stream.write = (data, callback) => {
+      setTimeout(() => stream.emit('drain'), 10)
+      setTimeout(() => {
+        if (callback && existsSync(join(writers, receipt))) {
+          writeFileSync(join(getEchoFlowConfigDir(), 'delivered'), data)
+        }
+        callback?.()
+      }, 50)
+      return false
+    }
+  `
+
+  test('print shutdown waits for the first output queued by SessionEnd', async () => {
+    const { root, writers } = await runPrintShutdown(`
+      const { writeToStdout } = await import('./src/utils/process.ts')
+      const stream = process.stdout
+      ${delayWrite}
+      spyOn(hooks, 'executeSessionEndHooks').mockImplementation(async () => writeToStdout('末尾\\n'))
+      finish()
+    `)
+    expect(readFileSync(join(root, 'delivered'), 'utf8')).toBe('末尾\n')
+    expect(writers).toEqual([])
+  }, 15_000)
+
+  test('print shutdown also delivers output created while flushing the transcript', async () => {
+    const { root, writers } = await runPrintShutdown(`
+      const { writeToStderr } = await import('./src/utils/process.ts')
+      const stream = process.stderr
+      ${delayWrite}
+      const flush = storage.flushSessionStorage
+      spyOn(storage, 'flushSessionStorage').mockImplementation(async () => {
+        writeToStderr('last diagnostic')
+        await flush()
+      })
+      finish()
+    `)
+    expect(readFileSync(join(root, 'delivered'), 'utf8')).toBe('last diagnostic')
+    expect(writers).toEqual([])
+  }, 15_000)
+
+  for (const format of ['text', 'stream-json']) {
+    test(`print shutdown drains a ${format} resume error before releasing and exiting with 1`, async () => {
+      const { root, writers, stdout, stderr } = await runPrintShutdown(`
+        const { __loadInitialMessagesForTests: load } = await import('./src/cli/print.ts')
+        const stream = process.${format === 'text' ? 'stderr' : 'stdout'}
+        ${delayWrite}
+        await load(() => {}, { resume: 'bad-id', outputFormat: '${format}', restoredWorkerState: Promise.resolve(null) })
+      `, 1)
+      const delivered = readFileSync(join(root, 'delivered'), 'utf8')
+      const error = 'Provided value "bad-id" is not a valid UUID'
+      if (format === 'stream-json') {
+        expect(JSON.parse(delivered)).toMatchObject({ is_error: true, errors: [expect.stringContaining(error)] })
+      } else {
+        expect(delivered).toContain(error)
+      }
+      expect({ writers, stdout, stderr }).toEqual({ writers: [], stdout: '', stderr: '' })
+    }, 15_000)
+  }
+
+  test('print shutdown retains the writer on cleanup failure without losing accepted writes', async () => {
+    const { root, writers } = await runPrintShutdown(`
+      const { registerCleanup } = await import('./src/utils/cleanupRegistry.ts')
+      registerCleanup(async () => {
+        void storage.enqueueSessionEntryAfterPendingForTesting(join(getEchoFlowConfigDir(), 'pending.jsonl'), {
+          type: 'custom-title', sessionId: crypto.randomUUID(), customTitle: 'accepted',
+        }, 50)
+        throw new Error('cleanup failed')
+      })
+      finish()
+    `)
+    expect(writers).toHaveLength(1)
+    expect(JSON.parse(readFileSync(join(root, 'pending.jsonl'), 'utf8')).customTitle).toBe('accepted')
+  }, 15_000)
+
+  test('print shutdown reports a failed final transcript drain and retains the writer', async () => {
+    const { writers, stderr } = await runPrintShutdown(`
+      spyOn(storage, 'flushSessionStorage').mockRejectedValue(new Error('final write failed'))
+      finish()
+    `)
+    expect(stderr).toContain('final write failed')
+    expect(writers).toHaveLength(1)
+  }, 15_000)
+
+  test('print shutdown retains the writer on cleanup timeout', async () => {
+    const { writers } = await runPrintShutdown(`
+      const cleanup = await import('./src/utils/cleanupRegistry.ts')
+      spyOn(cleanup, 'getCleanupTimeoutMs').mockReturnValue(30)
+      cleanup.registerCleanup(() => new Promise(() => {}))
+      finish()
+    `)
+    expect(writers).toHaveLength(1)
+  }, 15_000)
+
+  test('print shutdown leaves a replaced writer receipt intact and reports the failure', async () => {
+    const { root, writers, stderr } = await runPrintShutdown(`
+      const { renameSync } = await import('node:fs')
+      const replacement = join(getEchoFlowConfigDir(), 'replacement')
+      writeFileSync(replacement, 'foreign')
+      renameSync(replacement, join(writers, receipt))
+      finish()
+    `)
+    expect(stderr).toContain('[Storage]')
+    expect(writers).toHaveLength(1)
+    expect(readFileSync(join(root, PRODUCT_IDENTITY.configDir, 'migrations', 'writers', writers[0]!), 'utf8')).toBe('foreign')
+  }, 15_000)
+
+  for (const exit of ['finish()', 'void gracefulShutdown(0)']) {
+    test(`print shutdown retains the writer when SessionEnd stalls with no handles during ${exit}`, async () => {
+      const { writers } = await runPrintShutdown(`
+        spyOn(hooks, 'executeSessionEndHooks').mockImplementation(() => new Promise(() => {}))
+        ${exit}
+      `)
+      expect(writers).toHaveLength(1)
+    }, 15_000)
+  }
+
+  test('print shutdown requested during an active query cannot release its writer', async () => {
+    const { writers } = await runPrintShutdown('gracefulShutdownSync(1)', 1)
+    expect(writers).toHaveLength(1)
+  }, 15_000)
+
   test('refuses to create a root when the location file has been truncated', async () => {
     const { home, root, env } = fixture()
     const location = join(home, '.echoflow-storage')

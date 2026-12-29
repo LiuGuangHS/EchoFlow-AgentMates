@@ -9,16 +9,16 @@ import { useAppState } from '../../state/AppState.js';
 import { errorMessage } from '../../utils/errors.js';
 import { capitalize } from '../../utils/stringUtils.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
-import { Select } from '../CustomSelect/index.js';
+import { type OptionWithDescription, Select } from '../CustomSelect/index.js';
 import { Byline } from '../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../design-system/KeyboardShortcutHint.js';
 import { Spinner } from '../Spinner.js';
 import { MCPConnectionStatus } from './MCPConnectionStatus.js'
 import { CapabilitiesSection } from './CapabilitiesSection.js';
-import type { StdioServerInfo } from './types.js';
+import type { DirectServerInfo, StdioServerInfo } from './types.js';
 import { handleReconnectError, handleReconnectResult } from './utils/reconnectHelpers.js';
-type Props = {
-  server: StdioServerInfo;
+type Props<Server extends DirectServerInfo> = {
+  server: Server;
   serverToolsCount: number;
   onViewTools: () => void;
   onCancel: () => void;
@@ -27,14 +27,56 @@ type Props = {
   }) => void;
   borderless?: boolean;
 };
-export function MCPStdioServerMenu({
+
+function endpointLabel(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    // Omit user info, query parameters and fragments from terminal output.
+    if (url.origin !== 'null') return url.origin + url.pathname;
+  } catch {
+    // A failed connection can have a malformed endpoint.
+  }
+}
+
+function TransportDetails({ server }: { server: DirectServerInfo }) {
+  if (server.transport === 'stdio') {
+    return <>
+      <Box>
+        <Text bold>Command: </Text>
+        <Text dimColor>{server.config.command}</Text>
+      </Box>
+      {server.config.args?.length > 0 && <Box>
+        <Text bold>Args: </Text>
+        <Text dimColor>{server.config.args.join(' ')}</Text>
+      </Box>}
+    </>;
+  }
+  if (server.transport === 'sdk') {
+    return <>
+      <Text><Text bold>Transport: </Text>SDK</Text>
+      <Text><Text bold>Name: </Text>{server.config.name}</Text>
+    </>;
+  }
+  const url = endpointLabel(server.config.url);
+  return <>
+    <Text><Text bold>Transport: </Text>{server.transport === 'sse-ide' ? 'SSE' : 'WebSocket'}</Text>
+    {server.transport !== 'ws' && <Text><Text bold>IDE: </Text>{server.config.ideName}</Text>}
+    {url && <Text><Text bold>URL: </Text><Text dimColor>{url}</Text></Text>}
+  </>;
+}
+
+export function MCPStdioServerMenu(props: Props<StdioServerInfo>) {
+  return <MCPDirectServerMenu {...props} />;
+}
+
+export function MCPDirectServerMenu({
   server,
   serverToolsCount,
   onViewTools,
   onCancel,
   onComplete,
   borderless = false
-}: Props): React.ReactNode {
+}: Props<DirectServerInfo>): React.ReactNode {
   const exitState = useExitOnCtrlCDWithKeybindings();
   const mcp = useAppState(s => s.mcp);
   const reconnectMcpServer = useMcpReconnect();
@@ -55,7 +97,7 @@ export function MCPStdioServerMenu({
 
   // Count MCP prompts for this server (skills are shown in /skills, not here)
   const serverCommandsCount = filterMcpPromptsByServer(mcp.commands, server.name).length;
-  const menuOptions = [];
+  const menuOptions: OptionWithDescription<'tools' | 'reconnectMcpServer' | 'toggle-enabled' | 'back'>[] = [];
 
   // Only show "View tools" if server is not disabled and has tools
   if (server.client.type !== 'disabled' && serverToolsCount > 0) {
@@ -65,17 +107,19 @@ export function MCPStdioServerMenu({
     });
   }
 
-  // Only show reconnect option if the server is not disabled
-  if (server.client.type !== 'disabled') {
+  // The embedding SDK owns these connections. The CLI cannot restart them.
+  if (server.transport !== 'sdk') {
+    if (server.client.type !== 'disabled') {
+      menuOptions.push({
+        label: 'Reconnect',
+        value: 'reconnectMcpServer'
+      });
+    }
     menuOptions.push({
-      label: 'Reconnect',
-      value: 'reconnectMcpServer'
+      label: server.client.type !== 'disabled' ? 'Disable' : 'Enable',
+      value: 'toggle-enabled'
     });
   }
-  menuOptions.push({
-    label: server.client.type !== 'disabled' ? 'Disable' : 'Enable',
-    value: 'toggle-enabled'
-  });
 
   // If there are no other options, add a back option so Select handles escape
   if (menuOptions.length === 0) {
@@ -91,7 +135,7 @@ export function MCPStdioServerMenu({
         </Text>
         <Box>
           <Spinner />
-          <Text> Restarting MCP server process</Text>
+          <Text>{server.transport === 'stdio' ? ' Restarting MCP server process' : ' Reconnecting to MCP server'}</Text>
         </Box>
         <Text dimColor>This may take a few moments.</Text>
       </Box>;
@@ -103,22 +147,15 @@ export function MCPStdioServerMenu({
         </Box>
 
         <Box flexDirection="column" gap={0}>
-          <MCPConnectionStatus status={server.client.type} />
-
-          <Box>
-            <Text bold>Command: </Text>
-            <Text dimColor>{server.config.command}</Text>
-          </Box>
-
-          {server.config.args && server.config.args.length > 0 && <Box>
-              <Text bold>Args: </Text>
-              <Text dimColor>{server.config.args.join(' ')}</Text>
-            </Box>}
+          <MCPConnectionStatus status={server.client.type} remote={server.transport !== 'stdio' && server.transport !== 'sdk'} />
+          <TransportDetails server={server} />
 
           <Box>
             <Text bold>Config location: </Text>
             <Text dimColor>
-              {describeMcpConfigFilePath(getMcpConfigByName(server.name)?.scope ?? 'dynamic')}
+              {describeMcpConfigFilePath(server.transport === 'stdio'
+                ? getMcpConfigByName(server.name)?.scope ?? 'dynamic'
+                : server.scope)}
             </Text>
           </Box>
 
