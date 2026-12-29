@@ -114,6 +114,28 @@ const desktopWebExactPaths = new Set([
   'desktop/vitest.config.ts',
 ])
 
+const sharedRuntimeInputs = [
+  'scripts/quality-gate/compiled-cli-zip.ts',
+  'scripts/whatsapp-runtime.ts',
+]
+
+// Bun.build takes the launcher by path. Only direct changes to the build,
+// its frozen packages and the smoke itself need a compiled Linux host.
+const mobileRuntimeInputs = new Set([
+  ...sharedRuntimeInputs,
+  'package.json',
+  'bun.lock',
+  'adapters/package.json',
+  'adapters/bun.lock',
+  'desktop/sidecars/launcherRouting.ts',
+  'mobile/plugins/localRuntimeArtifact.js',
+  'scripts/mobile-runtime.ts',
+  'scripts/build-mobile-runtime.ts',
+  'scripts/quality-gate/mock-llm/mobileRuntime.ts',
+  'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts',
+  'scripts/quality-gate/mock-llm/mobileScenario.ts',
+])
+
 const dedicatedLogin = 'desktop/src/components/settings/EchoFlowAPIOfficialLogin'
 
 const providerContractPrefixes = [
@@ -603,8 +625,7 @@ export function evaluateChangePolicy(
       file !== 'desktop/sidecars/installerStorageRecovery.test.ts') ||
     /^desktop\/[^/]+\.test\.[cm]?[jt]sx?$/.test(file) || desktopWebExactPaths.has(file)
   ))
-  const touchesSharedRuntime = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts') ||
-    changedSet.has('scripts/whatsapp-runtime.ts')
+  const touchesSharedRuntime = sharedRuntimeInputs.some(file => changedSet.has(file))
   const touchesDesktopNative = touchesSharedRuntime || selectionFiles.some((file) => (
     // The directory package reads the worker and its lockfile by path in directory-harness.mjs.
     nativeWorkerExactPaths.has(file) ||
@@ -671,7 +692,7 @@ export function evaluateChangePolicy(
     checks: {
       desktop: touchesDesktopWeb,
       // The smoke shares its mock server and sandbox with unrelated suites.
-      mobile: touchesSharedRuntime || changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
+      mobile: files.some(file => mobileRuntimeInputs.has(file)) || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === 'package.json' || file === 'bun.lock' ||
@@ -839,10 +860,11 @@ export function buildChangePlan(files: string[], labels: string[], options: {
   for (const key of Object.keys(result.checks) as Check[]) {
     if (result.checks[key]) selectedBy[key] = direct[key] ? 'path' : dependency.degraded ? 'fallback' : 'importer'
   }
-  return { result, dependency, selectedBy, skillTests, swift: requiresSwift(result, dependency.dependents) }
+  const mobileRuntimeSmoke = dependency.degraded || result.files.some(file => mobileRuntimeInputs.has(file))
+  return { result, dependency, selectedBy, skillTests, mobileRuntimeSmoke, swift: requiresSwift(result, dependency.dependents) }
 }
 
-function writeGithubOutputs({ result, skillTests, swift, selectedBy }: ReturnType<typeof buildChangePlan>) {
+function writeGithubOutputs({ result, skillTests, mobileRuntimeSmoke, swift, selectedBy }: ReturnType<typeof buildChangePlan>) {
   const outputPath = process.env.GITHUB_OUTPUT
   if (!outputPath) {
     return
@@ -858,6 +880,7 @@ function writeGithubOutputs({ result, skillTests, swift, selectedBy }: ReturnTyp
     cli_core_override: result.cliCoreOverride ?? '',
     desktop_checks: String(result.checks.desktop),
     mobile_checks: String(result.checks.mobile),
+    mobile_runtime_smoke: String(mobileRuntimeSmoke),
     server_checks: String(result.checks.server),
     skill_tests: String(skillTests),
     swift_checks: String(swift),
@@ -918,7 +941,7 @@ if (import.meta.main) {
     console.log('  Independent skill test: running the complete skills module in place of server shards and agent E2E.')
   }
   console.log(formatSummary(result))
-  console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift)
+  console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift + ', mobile-runtime-smoke=' + plan.mobileRuntimeSmoke)
   console.log(`  Dependent files: ${dependency.dependents.length}${dependency.degraded ? ' (degraded fallback)' : ''}`)
   console.log('  Selection reasons:', JSON.stringify(plan.selectedBy))
   writeGithubOutputs(plan)
