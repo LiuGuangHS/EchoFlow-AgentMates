@@ -76,8 +76,8 @@ export function useKeybinding(
           keybindingContext.setPendingChord(result.pending)
           event.stopImmediatePropagation()
           break
+        case 'invalid':
         case 'chord_cancelled':
-          // Chord was cancelled (escape or invalid key)
           keybindingContext.setPendingChord(null)
           break
         case 'unbound':
@@ -175,8 +175,8 @@ export function useKeybindings(
           keybindingContext.setPendingChord(result.pending)
           event.stopImmediatePropagation()
           break
+        case 'invalid':
         case 'chord_cancelled':
-          // Chord was cancelled (escape or invalid key)
           keybindingContext.setPendingChord(null)
           break
         case 'unbound':

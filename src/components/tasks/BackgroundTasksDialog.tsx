@@ -4,7 +4,7 @@ import figures from 'figures';
 import React, { type ReactNode, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { isCoordinatorMode } from 'src/coordinator/coordinatorMode.js';
 import { useTerminalSize } from 'src/hooks/useTerminalSize.js';
-import { useAppState, useSetAppState } from 'src/state/AppState.js';
+import { useAppState, useAppStateStore } from 'src/state/AppState.js';
 import { enterTeammateView, exitTeammateView } from 'src/state/teammateViewHelpers.js';
 import type { ToolUseContext } from 'src/Tool.js';
 import { DreamTask, type DreamTaskState } from 'src/tasks/DreamTask/DreamTask.js';
@@ -16,9 +16,8 @@ import type { LocalShellTaskState } from 'src/tasks/LocalShellTask/guards.js';
 import { LocalShellTask } from 'src/tasks/LocalShellTask/LocalShellTask.js';
 // Type import is erased at build time — safe even though module is ant-gated.
 import type { LocalWorkflowTaskState } from 'src/tasks/LocalWorkflowTask/LocalWorkflowTask.js';
-import type { MonitorMcpTaskState } from 'src/tasks/MonitorMcpTask/MonitorMcpTask.js';
 import { RemoteAgentTask, type RemoteAgentTaskState } from 'src/tasks/RemoteAgentTask/RemoteAgentTask.js';
-import { type BackgroundTaskState, isBackgroundTask, type TaskState } from 'src/tasks/types.js';
+import { type BackgroundTaskState, isBackgroundTask, type MonitorMcpTaskState, type TaskState } from 'src/tasks/types.js';
 import type { DeepImmutable } from 'src/types/utils.js';
 import { intersperse } from 'src/utils/array.js';
 import { TEAM_LEAD_NAME } from 'src/utils/swarm/constants.js';
@@ -41,10 +40,9 @@ import { InProcessTeammateDetailDialog } from './InProcessTeammateDetailDialog.j
 import { RemoteSessionDetailDialog } from './RemoteSessionDetailDialog.js';
 import { ShellDetailDialog } from './ShellDetailDialog.js';
 type ViewState = {
-  mode: 'list';
-} | {
-  mode: 'detail';
-  itemId: string;
+  mode: 'list' | 'detail';
+  itemId?: string;
+  workflow?: ReturnType<typeof workflowTarget>;
 };
 type Props = {
   onDone: (result?: string, options?: {
@@ -105,23 +103,54 @@ type ListItem = {
 // Lazy require, not a static import: the workflow detail dialog and the task
 // module both reach back into the tools/tasks graph this file is part of.
 /* eslint-disable @typescript-eslint/no-require-imports */
-const WorkflowDetailDialog = (require('./WorkflowDetailDialog.js') as typeof import('./WorkflowDetailDialog.js')).WorkflowDetailDialog;
-const workflowTaskModule = require('src/tasks/LocalWorkflowTask/LocalWorkflowTask.js') as typeof import('src/tasks/LocalWorkflowTask/LocalWorkflowTask.js');
+const { WorkflowDetailDialog, matchesWorkflow, workflowTarget }: typeof import('./WorkflowDetailDialog.js') = require('./WorkflowDetailDialog.js');
+const workflowTaskModule: typeof import('src/tasks/LocalWorkflowTask/LocalWorkflowTask.js') = require('src/tasks/LocalWorkflowTask/LocalWorkflowTask.js');
 const killWorkflowTask = workflowTaskModule?.killWorkflowTask ?? null;
 const skipWorkflowAgent = workflowTaskModule?.skipWorkflowAgent ?? null;
 const retryWorkflowAgent = workflowTaskModule?.retryWorkflowAgent ?? null;
 // Relative path, not `src/...` path-mapping — Bun's DCE can statically
 // resolve + eliminate `./` requires, but path-mapped strings stay opaque
 // and survive as dead literals in the bundle. Matches tasks.ts pattern.
-const monitorMcpModule = feature('MONITOR_TOOL') ? require('../../tasks/MonitorMcpTask/MonitorMcpTask.js') as typeof import('../../tasks/MonitorMcpTask/MonitorMcpTask.js') : null;
-const killMonitorMcp = monitorMcpModule?.killMonitorMcp ?? null;
-const MonitorMcpDetailDialog = feature('MONITOR_TOOL') ? (require('./MonitorMcpDetailDialog.js') as typeof import('./MonitorMcpDetailDialog.js')).MonitorMcpDetailDialog : null;
+const monitorMcpModule: typeof import('../../tasks/MonitorMcpTask/MonitorMcpTask.js') | null =
+  feature('MONITOR_TOOL') ? require('../../tasks/MonitorMcpTask/MonitorMcpTask.js') : null;
+const monitorDetailModule: typeof import('./MonitorMcpDetailDialog.js') | null =
+  feature('MONITOR_TOOL') ? require('./MonitorMcpDetailDialog.js') : null;
 /* eslint-enable @typescript-eslint/no-require-imports */
+
+function isMonitorDetailDialog(value: unknown): value is React.ComponentType<{
+  task: MonitorMcpTaskState;
+  onBack: () => void;
+  onKill?: () => void;
+}> {
+  return typeof value === 'function';
+}
+
+const killMonitorMcp = monitorMcpModule &&
+  !Object.hasOwn(monitorMcpModule, '__stubMissing') &&
+  'killMonitorMcp' in monitorMcpModule &&
+  typeof monitorMcpModule.killMonitorMcp === 'function'
+  ? monitorMcpModule.killMonitorMcp : null;
+const MonitorMcpDetailDialog = monitorDetailModule &&
+  !Object.hasOwn(monitorDetailModule, '__stubMissing') &&
+  'MonitorMcpDetailDialog' in monitorDetailModule &&
+  isMonitorDetailDialog(monitorDetailModule.MonitorMcpDetailDialog)
+  ? monitorDetailModule.MonitorMcpDetailDialog : null;
+
+function canShowDetails(type: ListItem['type'] | undefined): boolean {
+  return type !== undefined && (type !== 'monitor_mcp' || MonitorMcpDetailDialog !== null);
+}
 
 // Helper to get filtered background tasks (excludes foregrounded local_agent)
 function getSelectableBackgroundTasks(tasks: Record<string, TaskState> | undefined, foregroundedTaskId: string | undefined): TaskState[] {
   const backgroundTasks = Object.values(tasks ?? {}).filter(isBackgroundTask);
   return backgroundTasks.filter(task => !(task.type === 'local_agent' && task.id === foregroundedTaskId));
+}
+function listSelection(item?: ListItem): ViewState {
+  return {
+    mode: 'list',
+    itemId: item?.id,
+    workflow: item?.type === 'local_workflow' ? workflowTarget(item.task) : undefined
+  };
 }
 export function BackgroundTasksDialog({
   onDone,
@@ -131,36 +160,11 @@ export function BackgroundTasksDialog({
   const tasks = useAppState(s => s.tasks);
   const foregroundedTaskId = useAppState(s_0 => s_0.foregroundedTaskId);
   const showSpinnerTree = useAppState(s_1 => s_1.expandedView) === 'teammates';
-  const setAppState = useSetAppState();
+  const { getState: getAppState, setState: setAppState } = useAppStateStore();
   const killAgentsShortcut = useShortcutDisplay('chat:killAgents', 'Chat', 'ctrl+x ctrl+k');
-  const typedTasks = tasks as Record<string, TaskState> | undefined;
 
   // Track if we skipped list view on mount (for back button behavior)
   const skippedListOnMount = useRef(false);
-
-  // Compute initial view state - skip list if caller provided a specific task,
-  // or if there's exactly one task
-  const [viewState, setViewState] = useState<ViewState>(() => {
-    if (initialDetailTaskId) {
-      skippedListOnMount.current = true;
-      return {
-        mode: 'detail',
-        itemId: initialDetailTaskId
-      };
-    }
-    const allItems = getSelectableBackgroundTasks(typedTasks, foregroundedTaskId);
-    if (allItems.length === 1) {
-      skippedListOnMount.current = true;
-      return {
-        mode: 'detail',
-        itemId: allItems[0]!.id
-      };
-    }
-    return {
-      mode: 'list'
-    };
-  });
-  const [selectedIndex, setSelectedIndex] = useState<number>(0);
 
   // Register as modal overlay so parent Chat keybindings (up/down for history)
   // are deactivated while this dialog is open
@@ -178,7 +182,7 @@ export function BackgroundTasksDialog({
     allSelectableItems
   } = useMemo(() => {
     // Filter to only show running/pending background tasks, matching the status bar count
-    const backgroundTasks = Object.values(typedTasks ?? {}).filter(isBackgroundTask);
+    const backgroundTasks = Object.values(tasks ?? {}).filter(isBackgroundTask);
     const allItems_0 = backgroundTasks.map(toListItem);
     const sorted = allItems_0.sort((a, b) => {
       const aStatus = a.status;
@@ -218,14 +222,37 @@ export function BackgroundTasksDialog({
       // visually downward.
       allSelectableItems: [...leaderItem, ...teammates, ...bash, ...monitorMcp, ...remote, ...agent, ...workflows, ...dreamTasks]
     };
-  }, [typedTasks, foregroundedTaskId, showSpinnerTree]);
-  const currentSelection = allSelectableItems[selectedIndex] ?? null;
+  }, [tasks, foregroundedTaskId, showSpinnerTree]);
+  const [viewState, setViewState] = useState<ViewState>(() => {
+    let itemId = initialDetailTaskId;
+    if (!itemId) {
+      const allItems = getSelectableBackgroundTasks(tasks, foregroundedTaskId);
+      if (allItems.length === 1) itemId = allItems[0]?.id;
+    }
+    if (!itemId) return listSelection(allSelectableItems[0]);
+    const task = tasks?.[itemId];
+    if (task && !canShowDetails(task.type)) {
+      return listSelection(allSelectableItems.find(item => item.id === itemId));
+    }
+    skippedListOnMount.current = true;
+    return {
+      mode: 'detail',
+      itemId,
+      workflow: task?.type === 'local_workflow' ? workflowTarget(task) : undefined
+    };
+  });
+  // A new row at the same position must not inherit a stop shortcut.
+  const task = viewState.itemId ? tasks?.[viewState.itemId] : undefined;
+  const sameRun = viewState.workflow ? matchesWorkflow(task, viewState.workflow) : task?.type !== 'local_workflow';
+  const selectedIndex = sameRun ? allSelectableItems.findIndex(item => item.id === viewState.itemId) : -1;
+  const currentSelection = allSelectableItems[selectedIndex];
+  const detailTask = sameRun && viewState.mode === 'detail' ? task : undefined;
 
   // Use configurable keybindings for standard navigation and confirm/cancel.
   // confirm:no is handled by Dialog's onCancel prop.
   useKeybindings({
-    'confirm:previous': () => setSelectedIndex(prev => Math.max(0, prev - 1)),
-    'confirm:next': () => setSelectedIndex(prev_0 => Math.min(allSelectableItems.length - 1, prev_0 + 1)),
+    'confirm:previous': () => setViewState(listSelection(allSelectableItems[Math.max(0, selectedIndex - 1)])),
+    'confirm:next': () => setViewState(listSelection(allSelectableItems[Math.min(allSelectableItems.length - 1, selectedIndex + 1)])),
     'confirm:yes': () => {
       const current = allSelectableItems[selectedIndex];
       if (current) {
@@ -234,11 +261,8 @@ export function BackgroundTasksDialog({
           onDone('Viewing leader', {
             display: 'system'
           });
-        } else {
-          setViewState({
-            mode: 'detail',
-            itemId: current.id
-          });
+        } else if (canShowDetails(current.type)) {
+          setViewState({ ...viewState, mode: 'detail' });
         }
       }
     }
@@ -262,7 +286,10 @@ export function BackgroundTasksDialog({
 
     // Compute current selection at the time of the key press
     const currentSelection_0 = allSelectableItems[selectedIndex];
-    if (!currentSelection_0) return; // everything below requires a selection
+    if (!currentSelection_0) {
+      if (e.key === 'x' || e.key === 'r') e.preventDefault();
+      return;
+    }
 
     if (e.key === 'x') {
       e.preventDefault();
@@ -273,7 +300,10 @@ export function BackgroundTasksDialog({
       } else if (currentSelection_0.type === 'in_process_teammate' && currentSelection_0.status === 'running') {
         void killTeammateTask(currentSelection_0.id);
       } else if (currentSelection_0.type === 'local_workflow' && currentSelection_0.status === 'running' && killWorkflowTask) {
-        killWorkflowTask(currentSelection_0.id, setAppState);
+        const current = getAppState().tasks[currentSelection_0.id];
+        if (matchesWorkflow(current, currentSelection_0.task) && current.status === 'running') {
+          killWorkflowTask(currentSelection_0.id, setAppState);
+        }
       } else if (currentSelection_0.type === 'monitor_mcp' && currentSelection_0.status === 'running' && killMonitorMcp) {
         killMonitorMcp(currentSelection_0.id, setAppState);
       } else if (currentSelection_0.type === 'dream' && currentSelection_0.status === 'running') {
@@ -323,10 +353,9 @@ export function BackgroundTasksDialog({
   const onDoneEvent = useEffectEvent(onDone);
   useEffect(() => {
     if (viewState.mode !== 'list') {
-      const task = (typedTasks ?? {})[viewState.itemId];
       // Workflow tasks get a grace: their detail view stays open through
       // completion so the user sees the final state before eviction.
-      if (!task || task.type !== 'local_workflow' && !isBackgroundTask(task)) {
+      if (!detailTask || detailTask.type !== 'local_workflow' && !isBackgroundTask(detailTask)) {
         // Task was removed or is no longer a background task (e.g. killed).
         // If we skipped the list on mount, close the dialog entirely.
         if (skippedListOnMount.current) {
@@ -339,12 +368,10 @@ export function BackgroundTasksDialog({
           });
         }
       }
+    } else if (viewState.itemId && !currentSelection) {
+      setViewState({ mode: 'list' });
     }
-    const totalItems = allSelectableItems.length;
-    if (selectedIndex >= totalItems && totalItems > 0) {
-      setSelectedIndex(totalItems - 1);
-    }
-  }, [viewState, typedTasks, selectedIndex, allSelectableItems, onDoneEvent]);
+  }, [viewState, detailTask, currentSelection, onDoneEvent]);
 
   // Helper to go back to list view (or close dialog if we skipped list on
   // mount AND there's still only ≤1 item). Checking current count prevents
@@ -357,15 +384,13 @@ export function BackgroundTasksDialog({
       });
     } else {
       skippedListOnMount.current = false;
-      setViewState({
-        mode: 'list'
-      });
+      setViewState({ ...viewState, mode: 'list' });
     }
   };
 
   // If an item is selected, show the appropriate view
-  if (viewState.mode !== 'list' && typedTasks) {
-    const task_0 = typedTasks[viewState.itemId];
+  if (viewState.mode !== 'list') {
+    const task_0 = detailTask;
     if (!task_0) {
       return null;
     }
@@ -410,7 +435,23 @@ export function BackgroundTasksDialog({
               {runningAgentCount}{' '}
               {runningAgentCount !== 1 ? 'active agents' : 'active agent'}
             </Text>] : [])], index => <Text key={`separator-${index}`}> · </Text>);
-  const actions = [<KeyboardShortcutHint key="upDown" shortcut="↑/↓" action="select" />, <KeyboardShortcutHint key="enter" shortcut="Enter" action="view" />, ...(currentSelection?.type === 'in_process_teammate' && currentSelection.status === 'running' ? [<KeyboardShortcutHint key="foreground" shortcut="f" action="foreground" />] : []), ...((currentSelection?.type === 'local_bash' || currentSelection?.type === 'local_agent' || currentSelection?.type === 'in_process_teammate' || currentSelection?.type === 'local_workflow' || currentSelection?.type === 'monitor_mcp' || currentSelection?.type === 'dream' || currentSelection?.type === 'remote_agent') && currentSelection.status === 'running' ? [<KeyboardShortcutHint key="kill" shortcut="x" action="stop" />] : []), ...(agentTasks.some(t => t.status === 'running') ? [<KeyboardShortcutHint key="kill-all" shortcut={killAgentsShortcut} action="stop all agents" />] : []), <KeyboardShortcutHint key="esc" shortcut="←/Esc" action="close" />];
+  const canStop = currentSelection?.status === 'running' && (
+    currentSelection.type === 'local_bash' ||
+    currentSelection.type === 'local_agent' ||
+    currentSelection.type === 'in_process_teammate' ||
+    currentSelection.type === 'local_workflow' ||
+    (currentSelection.type === 'monitor_mcp' && killMonitorMcp !== null) ||
+    currentSelection.type === 'dream' ||
+    currentSelection.type === 'remote_agent'
+  );
+  const actions = [
+    <KeyboardShortcutHint key="upDown" shortcut="↑/↓" action="select" />,
+    ...(canShowDetails(currentSelection?.type) ? [<KeyboardShortcutHint key="enter" shortcut="Enter" action="view" />] : []),
+    ...(currentSelection?.type === 'in_process_teammate' && currentSelection.status === 'running' ? [<KeyboardShortcutHint key="foreground" shortcut="f" action="foreground" />] : []),
+    ...(canStop ? [<KeyboardShortcutHint key="kill" shortcut="x" action="stop" />] : []),
+    ...(agentTasks.some(t => t.status === 'running') ? [<KeyboardShortcutHint key="kill-all" shortcut={killAgentsShortcut} action="stop all agents" />] : []),
+    <KeyboardShortcutHint key="esc" shortcut="←/Esc" action="close" />
+  ];
   const handleCancel = () => onDone('Background tasks dialog dismissed', {
     display: 'system'
   });

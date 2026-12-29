@@ -15,7 +15,7 @@ import { render, useApp } from '../ink.js';
  * before exiting. This is more robust than process.nextTick() for React 19's
  * async render cycle.
  */
-function RenderOnceAndExit(t0) {
+function RenderOnceAndExit(t0: { children: React.ReactNode }) {
   const $ = _c(5);
   const {
     children
@@ -71,39 +71,24 @@ function extractFirstFrame(output: string): string {
 /**
  * Renders a React node to a string with ANSI escape codes (for terminal output).
  */
-export function renderToAnsiString(node: React.ReactNode, columns?: number): Promise<string> {
-  return new Promise(async resolve => {
-    let output = '';
-
-    // Capture all writes. Set .columns so Ink (ink.tsx:~165) picks up a
-    // chosen width instead of PassThrough's undefined → 80 fallback —
-    // useful for rendering at terminal width for file dumps that should
-    // match what the user sees on screen.
-    const stream = new PassThrough();
-    if (columns !== undefined) {
-      ;
-      (stream as unknown as {
-        columns: number;
-      }).columns = columns;
-    }
-    stream.on('data', chunk => {
-      output += chunk.toString();
-    });
-
-    // Render the component wrapped in RenderOnceAndExit
-    // Non-TTY stdout (PassThrough) gives full-frame output instead of diffs
+export async function renderToAnsiString(node: React.ReactNode, columns?: number): Promise<string> {
+  let output = '';
+  // Non-TTY streams get whole frames. Preserve the requested terminal width.
+  const stream = Object.assign(new PassThrough(), { columns });
+  stream.setEncoding('utf8');
+  stream.on('data', chunk => {
+    output += chunk;
+  });
+  try {
     const instance = await render(<RenderOnceAndExit>{node}</RenderOnceAndExit>, {
-      stdout: stream as unknown as NodeJS.WriteStream,
+      stdout: stream,
       patchConsole: false
     });
-
-    // Wait for the component to exit naturally
     await instance.waitUntilExit();
-
-    // Extract only the first frame's content to avoid duplication
-    // (Ink outputs multiple frames in non-TTY mode)
-    await resolve(extractFirstFrame(output));
-  });
+    return extractFirstFrame(output);
+  } finally {
+    stream.destroy();
+  }
 }
 
 /**

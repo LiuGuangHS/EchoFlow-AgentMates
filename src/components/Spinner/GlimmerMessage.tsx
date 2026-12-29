@@ -20,7 +20,7 @@ const ERROR_RED = {
   g: 43,
   b: 63
 };
-export function GlimmerMessage(t0) {
+export function GlimmerMessage(t0: Props) {
   const $ = _c(75);
   const {
     message,
@@ -244,7 +244,10 @@ export function GlimmerMessage(t0) {
   let before = "";
   let shim = "";
   let after = "";
-  if ($[48] !== after || $[49] !== before || $[50] !== clampedStart || $[51] !== colPos || $[52] !== segments || $[53] !== shim || $[54] !== shimmerEnd) {
+  if (
+    $[50] !== clampedStart || $[52] !== segments || $[54] !== shimmerEnd ||
+    typeof $[55] !== 'string' || typeof $[56] !== 'string' || typeof $[57] !== 'string'
+  ) {
     for (const {
       segment: segment_0,
       width
@@ -260,22 +263,16 @@ export function GlimmerMessage(t0) {
       }
       colPos = colPos + width;
     }
-    $[48] = after;
-    $[49] = before;
     $[50] = clampedStart;
-    $[51] = colPos;
     $[52] = segments;
-    $[53] = shim;
     $[54] = shimmerEnd;
     $[55] = before;
     $[56] = after;
     $[57] = shim;
-    $[58] = colPos;
   } else {
     before = $[55];
     after = $[56];
     shim = $[57];
-    colPos = $[58];
   }
   let t3;
   if ($[59] !== before || $[60] !== messageColor) {

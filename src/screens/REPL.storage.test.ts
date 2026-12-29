@@ -1,25 +1,29 @@
 import { expect, test } from 'bun:test'
+import { parse } from 'acorn'
+import { simple } from 'acorn-walk'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import ts from 'typescript'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
 
 // Run the actual key handler without mounting the provider-connected REPL.
-const source = ts.createSourceFile('REPL.tsx', readFileSync(new URL('./REPL.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const source = new Bun.Transpiler({ loader: 'tsx' }).transformSync(
+  readFileSync(new URL('./REPL.tsx', import.meta.url), 'utf8'),
+)
 const handlers: string[] = []
-function visit(node: ts.Node): void {
-  if (ts.isCallExpression(node) && node.expression.getText(source) === 'useInput') {
+simple(parse(source, { ecmaVersion: 'latest', sourceType: 'module' }), {
+  CallExpression(node) {
+    if (node.callee.type !== 'Identifier' || node.callee.name !== 'useInput') return
     const handler = node.arguments[0]
-    if (handler && ts.isArrowFunction(handler) && handler.getText(source).includes('editorRenderingRef.current')) handlers.push(handler.getText(source))
-  }
-  ts.forEachChild(node, visit)
-}
-visit(source)
+    if (handler?.type !== 'ArrowFunctionExpression') return
+    const code = source.slice(handler.start, handler.end)
+    if (code.includes('editorRenderingRef.current')) handlers.push(code)
+  },
+})
 if (handlers.length !== 1) throw new Error('Expected exactly one transcript editor key handler')
-const handlerCode = ts.transpileModule(`(${handlers[0]})`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
+const handlerCode = handlers[0]
 
 const fixture = `
 import assert from 'node:assert/strict'

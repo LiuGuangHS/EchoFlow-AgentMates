@@ -50,7 +50,7 @@ test('local REPL identifies itself once per prompt and keeps relevant installati
     spyOn(await import('../bootstrap/state.js'), 'getLastInteractionTime').mockReturnValue(0)
 
     root = await ink.createRoot({
-      stdin: stdin as unknown as NodeJS.ReadStream, stdout: stdout as unknown as NodeJS.WriteStream, patchConsole: false,
+      stdin, stdout, patchConsole: false,
     })
     const { REPL } = await import('./REPL.js')
     const ready = Promise.withResolvers<ReturnType<typeof ink.useStdin>['internal_eventEmitter']>()

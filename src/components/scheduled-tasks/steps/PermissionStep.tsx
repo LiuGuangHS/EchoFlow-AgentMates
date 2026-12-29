@@ -2,8 +2,7 @@ import React, { type ReactNode } from 'react'
 import { Box, Text } from '../../../ink.js'
 import { Select } from '../../CustomSelect/select.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
-import { useWizard } from '../../wizard/useWizard.js'
-import type { ScheduledTaskWizardData } from '../types.js'
+import type { ScheduledTaskStepProps } from '../types.js'
 
 const PERMISSION_OPTIONS = [
   {
@@ -28,10 +27,12 @@ const PERMISSION_OPTIONS = [
   },
 ]
 
-export function PermissionStep(): ReactNode {
-  const { goNext, goBack, updateWizardData, wizardData } =
-    useWizard<ScheduledTaskWizardData>()
-
+export function PermissionStep({
+  goNext,
+  goBack,
+  updateWizardData,
+  wizardData,
+}: ScheduledTaskStepProps): ReactNode {
   return (
     <WizardDialogLayout subtitle="Permission mode">
       <Box flexDirection="column">

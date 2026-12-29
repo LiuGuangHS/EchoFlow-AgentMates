@@ -7,7 +7,7 @@ import type { Command } from '../commands.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { Box } from '../ink.js';
 import type { Tools } from '../Tool.js';
-import { type ConnectorTextBlock, isConnectorTextBlock } from '../types/connectorText.js';
+import { readConnectorText } from '../types/connectorText.js';
 import type { AssistantMessage, AttachmentMessage as AttachmentMessageType, CollapsedReadSearchGroup as CollapsedReadSearchGroupType, GroupedToolUseMessage as GroupedToolUseMessageType, NormalizedUserMessage, ProgressMessage, SystemMessage } from '../types/message.js';
 import { type AdvisorBlock, isAdvisorBlock } from '../utils/advisor.js';
 import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
@@ -452,14 +452,15 @@ function AssistantMessageBlock(t0) {
     advisorModel
   } = t0;
   if (feature("CONNECTOR_TEXT")) {
-    if (isConnectorTextBlock(param)) {
+    const connectorText = readConnectorText(param);
+    if (connectorText !== undefined) {
       let t1;
-      if ($[0] !== param.connector_text) {
+      if ($[0] !== connectorText) {
         t1 = {
           type: "text",
-          text: param.connector_text
+          text: connectorText
         };
-        $[0] = param.connector_text;
+        $[0] = connectorText;
         $[1] = t1;
       } else {
         t1 = $[1];

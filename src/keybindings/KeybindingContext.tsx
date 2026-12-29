@@ -212,9 +212,11 @@ export function useOptionalKeybindingContext() {
  * }
  * ```
  */
-export function useRegisterKeybindingContext(context, t0) {
+export function useRegisterKeybindingContext(
+  context: KeybindingContextName,
+  isActive = true,
+) {
   const $ = _c(5);
-  const isActive = t0 === undefined ? true : t0;
   const keybindingContext = useOptionalKeybindingContext();
   let t1;
   let t2;

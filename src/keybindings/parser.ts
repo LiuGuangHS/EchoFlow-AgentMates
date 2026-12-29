@@ -1,8 +1,9 @@
 import type {
   Chord,
-  KeybindingBlock,
+  InvalidKeybindingAction,
   ParsedBinding,
   ParsedKeystroke,
+  ValidatedKeybindingBlock,
 } from './types.js'
 
 /**
@@ -74,13 +75,16 @@ export function parseKeystroke(input: string): ParsedKeystroke {
   return keystroke
 }
 
+export function splitChord(input: string): string[] {
+  // A lone space character IS the space key binding, not a separator
+  return input === ' ' ? ['space'] : input.trim().split(/\s+/)
+}
+
 /**
  * Parse a chord string like "ctrl+k ctrl+s" into an array of ParsedKeystrokes.
  */
 export function parseChord(input: string): Chord {
-  // A lone space character IS the space key binding, not a separator
-  if (input === ' ') return [parseKeystroke('space')]
-  return input.trim().split(/\s+/).map(parseKeystroke)
+  return splitChord(input).map(parseKeystroke)
 }
 
 /**
@@ -144,6 +148,14 @@ export function chordToString(chord: Chord): string {
   return chord.map(keystrokeToString).join(' ')
 }
 
+/** Terminal input folds Alt and Meta together, but keeps Super distinct. */
+export function chordToComparisonKey(chord: Chord): string {
+  const normalized = chord.map(ks =>
+    ks.meta ? { ...ks, alt: true, meta: false } : ks,
+  )
+  return chordToString(normalized).toLowerCase()
+}
+
 /**
  * Display platform type - a subset of Platform that we care about for display.
  * WSL and unknown are treated as linux for display purposes.
@@ -185,16 +197,20 @@ export function chordToDisplayString(
   return chord.map(ks => keystrokeToDisplayString(ks, platform)).join(' ')
 }
 
-/**
- * Parse keybinding blocks (from JSON config) into a flat list of ParsedBindings.
- */
-export function parseBindings(blocks: KeybindingBlock[]): ParsedBinding[] {
+export function isInvalidAction(
+  value: ValidatedKeybindingBlock['bindings'][string],
+): value is InvalidKeybindingAction {
+  return typeof value === 'object' && value !== null
+}
+
+/** Parse keybinding blocks into a flat list of runtime bindings. */
+export function parseBindings(blocks: ValidatedKeybindingBlock[]): ParsedBinding[] {
   const bindings: ParsedBinding[] = []
   for (const block of blocks) {
     for (const [key, action] of Object.entries(block.bindings)) {
       bindings.push({
         chord: parseChord(key),
-        action,
+        action: isInvalidAction(action) ? undefined : action,
         context: block.context,
       })
     }
