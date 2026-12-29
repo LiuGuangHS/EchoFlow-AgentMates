@@ -8,7 +8,7 @@
 import { remoteImRequest } from '../services/remoteHostIm.js'
 import { adapterService, type AdapterFileConfig, type PairedUser } from '../services/adapterService.js'
 import * as crypto from 'node:crypto'
-import { lstatSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
@@ -28,7 +28,9 @@ import {
   pollWhatsAppLoginWithQr,
   startWhatsAppLoginWithQr,
 } from '../../../adapters/whatsapp/protocol.js'
-import { loadConfig } from '../../../adapters/common/config.js'
+import { isWhatsAppAuthFile } from '../../../adapters/whatsapp/storageAdoption.js'
+import { isAdapterPlatform, loadConfig } from '../../../adapters/common/config.js'
+import { QrSessions, readQrJson } from '../../../adapters/common/qr-sessions.js'
 import {
   beginFeishuRegistration,
   cancelAllFeishuRegistrations,
@@ -42,8 +44,11 @@ import {
   startWecomQrLogin,
 } from '../../../adapters/wecom/qr-auth.js'
 import {
+  cancelAllQqQrLogins,
   cancelQqQrLogin,
+  currentQqQrUrl,
   pollQqQrLogin,
+  QQ_LOGIN_NOT_STARTED,
   startQqQrLogin,
 } from '../../../adapters/qq/qr-auth.js'
 import { buildSlackCreateAppUrl, buildSlackManifestJson } from '../../../adapters/slack/manifest.js'
@@ -53,16 +58,19 @@ const MAX_TEXT_LENGTH = 16_384
 const MAX_PATH_LENGTH = 4_096
 const MAX_LIST_LENGTH = 1_000
 const WHATSAPP_STAGING_TTL_MS = 3 * 60 * 1000
-const whatsappLoginDirs = new Map<string, {
+type WhatsAppLogin = {
   stagingDir: string
+  stagingId: string
   targetDir: string
-  createdAt: number
+  targetStamp?: string
+  accountJid: string
+  sessionKey?: string
   polling?: boolean
-}>()
+}
 
 // Starting a socket can take seconds. Only serialize changes to the live directory.
-const whatsappStartingDirs = new Set<string>()
-let whatsappUnbindVersion = 0
+let whatsappLogin: WhatsAppLogin | undefined
+let whatsappVersion = 0
 let whatsappChanges = Promise.resolve()
 
 function queueWhatsAppChange(change: () => Promise<Response>): Promise<Response> {
@@ -71,9 +79,16 @@ function queueWhatsAppChange(change: () => Promise<Response>): Promise<Response>
   return result
 }
 
-async function discardWhatsAppLogin(stagingDir: string): Promise<void> {
-  await cancelWhatsAppLogin(stagingDir)
-  await removeManagedWhatsAppDir(stagingDir)
+function revokeWhatsAppLogin(): WhatsAppLogin | undefined {
+  const previous = whatsappLogin
+  whatsappVersion += 1
+  whatsappLogin = undefined
+  return previous
+}
+
+async function discardWhatsAppLogin(login: WhatsAppLogin): Promise<void> {
+  await cancelWhatsAppLogin(login.stagingDir)
+  await removeManagedWhatsAppDir(login.stagingDir, login.stagingId)
 }
 
 function expiredWhatsAppLogin(): Response {
@@ -124,18 +139,27 @@ function assertSafeManagedWhatsAppAuthDirs(...directories: string[]): void {
   }
 }
 
-async function removeManagedWhatsAppDir(candidate: string): Promise<void> {
-  if (!isSafeManagedWhatsAppAuthDir(candidate)) return
-  await fs.rm(candidate, { recursive: true, force: true })
+function directoryId(directory: string): string | undefined {
+  const stat = lstatSync(directory, { bigint: true, throwIfNoEntry: false })
+  if (stat?.isDirectory()) return `${stat.dev}:${stat.ino}`
 }
 
-async function cleanupExpiredWhatsAppStaging(): Promise<void> {
-  const now = Date.now()
-  for (const [sessionKey, loginDirs] of whatsappLoginDirs) {
-    if (loginDirs.polling || now - loginDirs.createdAt <= WHATSAPP_STAGING_TTL_MS) continue
-    whatsappLoginDirs.delete(sessionKey)
-    await discardWhatsAppLogin(loginDirs.stagingDir)
-  }
+function whatsAppTargetStamp(directory: string): string | undefined {
+  const id = directoryId(directory)
+  if (!id) return
+  const file = lstatSync(path.join(directory, 'creds.json'), { bigint: true, throwIfNoEntry: false })
+  return file ? `${id}:${file.ino}:${file.ctimeNs}:${file.size}` : id
+}
+
+async function containsOnlyAuthFiles(directory: string): Promise<boolean> {
+  const entries = await fs.readdir(directory, { withFileTypes: true })
+  return entries.every(entry => entry.isFile() && isWhatsAppAuthFile(entry.name))
+}
+
+async function removeManagedWhatsAppDir(candidate: string, expectedId: string): Promise<void> {
+  if (!isSafeManagedWhatsAppAuthDir(candidate) || directoryId(candidate) !== expectedId) return
+  if (!await containsOnlyAuthFiles(candidate) || directoryId(candidate) !== expectedId) return
+  await fs.rm(candidate, { recursive: true, force: true })
 }
 
 export async function cleanupStaleWhatsAppLoginDirectories(): Promise<void> {
@@ -146,43 +170,66 @@ export async function cleanupStaleWhatsAppLoginDirectories(): Promise<void> {
   for (const entry of entries) {
     if (!entry.startsWith('.login-')) continue
     const fullPath = path.join(root, entry)
-    const stat = await fs.lstat(fullPath).catch(() => null)
+    const stat = await fs.lstat(fullPath, { bigint: true }).catch(() => null)
     if (!stat?.isDirectory()) continue
-    if (now - stat.mtimeMs > WHATSAPP_STAGING_TTL_MS) {
-      await removeManagedWhatsAppDir(fullPath)
+    if (now - Number(stat.mtimeMs) > WHATSAPP_STAGING_TTL_MS) {
+      await removeManagedWhatsAppDir(fullPath, `${stat.dev}:${stat.ino}`)
     }
   }
 }
 
 cleanupStaleWhatsAppLoginDirectories().catch(() => {})
 
-async function promoteWhatsAppAuth(stagingDir: string, targetDir: string, accountJid: string): Promise<void> {
-  assertSafeManagedWhatsAppAuthDirs(stagingDir, targetDir)
-  const root = getManagedWhatsAppRoot()
-  await fs.mkdir(root, { recursive: true, mode: 0o700 })
-  const backupDir = path.join(root, `.backup-${crypto.randomUUID()}`)
-  const targetExists = await fs.lstat(targetDir).then(() => true, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return false
-    throw error
-  })
-  assertSafeManagedWhatsAppAuthDirs(stagingDir, targetDir)
-  if (!accountJid?.trim() || !lstatSync(path.join(stagingDir, 'creds.json')).isFile()) {
-    throw ApiError.internal('Incomplete WhatsApp credentials')
+async function changeWhatsAppAuth(targetDir: string, persist: () => Promise<void>, login?: WhatsAppLogin): Promise<void> {
+  assertSafeManagedWhatsAppAuthDirs(targetDir)
+  const targetStamp = whatsAppTargetStamp(targetDir)
+  if (targetStamp && !await containsOnlyAuthFiles(targetDir)) {
+    throw ApiError.conflict('WhatsApp directory contains unrelated files')
   }
-  if (targetExists) await fs.rename(targetDir, backupDir)
+  if (login) {
+    const current = loadConfig().whatsapp
+    assertSafeManagedWhatsAppAuthDirs(login.stagingDir)
+    if (current.authDir !== targetDir || current.accountJid !== login.accountJid || login.targetStamp !== targetStamp ||
+        directoryId(login.stagingDir) !== login.stagingId || !await containsOnlyAuthFiles(login.stagingDir)) {
+      throw ApiError.conflict('WhatsApp login directory or account changed')
+    }
+    if (!lstatSync(path.join(login.stagingDir, 'creds.json')).isFile()) throw ApiError.internal('Incomplete WhatsApp credentials')
+  } else {
+    const fallback = getDefaultManagedWhatsAppAuthDir()
+    assertSafeManagedWhatsAppAuthDirs(fallback)
+    if (targetDir !== fallback && directoryId(fallback) && (await fs.readdir(fallback)).length) {
+      throw ApiError.conflict('Another WhatsApp account occupies the default directory')
+    }
+    await cancelWhatsAppLogin(targetDir)
+  }
+  assertSafeManagedWhatsAppAuthDirs(targetDir)
+  if (targetStamp !== whatsAppTargetStamp(targetDir)) {
+    throw ApiError.conflict('WhatsApp login directory changed')
+  }
+  const backupDir = path.join(getManagedWhatsAppRoot(), `.backup-${crypto.randomUUID()}`)
+  if (targetStamp) await fs.rename(targetDir, backupDir)
   let activated = false
   try {
-    await fs.rename(stagingDir, targetDir)
-    activated = true
-    await adapterService.updateConfig({ whatsapp: { accountJid, authDir: targetDir, pairedUsers: [] } })
+    if (login) {
+      await fs.rename(login.stagingDir, targetDir)
+      activated = true
+    }
+    await persist()
   } catch {
-    if (activated) await fs.rename(targetDir, stagingDir)
-    if (targetExists) await fs.rename(backupDir, targetDir)
-    throw ApiError.internal('Failed to activate WhatsApp authentication')
+    if (login && activated) await fs.rename(targetDir, login.stagingDir)
+    if (targetStamp) await fs.rename(backupDir, targetDir)
+    throw ApiError.internal('Failed to update WhatsApp authentication')
   }
-  if (targetExists) await removeManagedWhatsAppDir(backupDir).catch(() => {
-    console.warn('[WhatsApp] Previous account backup cleanup failed')
-  })
+  if (targetStamp) {
+    try {
+      assertSafeManagedWhatsAppAuthDirs(backupDir)
+      if (whatsAppTargetStamp(backupDir) === targetStamp && await containsOnlyAuthFiles(backupDir)) {
+        await logoutWhatsAppAuth(backupDir)
+      }
+    } catch {
+      console.warn('[WhatsApp] Previous account backup cleanup failed')
+    }
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -230,6 +277,19 @@ function readTelegramUsers(value: unknown): number[] {
   })
 }
 
+function readPairedUserId(userId: unknown, label: string): string | number {
+  if (typeof userId === 'string' && userId.length > 0 && userId.length <= 1_024) return userId
+  if (typeof userId === 'number' && Number.isSafeInteger(userId)) return userId
+  throw ApiError.badRequest(`${label}.userId is invalid`)
+}
+
+function readPairedAt(pairedAt: unknown, label: string): number {
+  if (typeof pairedAt !== 'number' || !Number.isFinite(pairedAt) || pairedAt < 0) {
+    throw ApiError.badRequest(`${label}.pairedAt is invalid`)
+  }
+  return pairedAt
+}
+
 function readPairedUsers(value: unknown, label: string): PairedUser[] {
   if (!Array.isArray(value) || value.length > MAX_LIST_LENGTH) {
     throw ApiError.badRequest(`${label} must be an array`)
@@ -237,18 +297,10 @@ function readPairedUsers(value: unknown, label: string): PairedUser[] {
   return value.map((item, index) => {
     const user = requireRecord(item, `${label}[${index}]`)
     assertKnownKeys(user, ['userId', 'displayName', 'pairedAt'], `${label}[${index}]`)
-    const userId = user.userId
-    if (
-      !(typeof userId === 'string' && userId.length > 0 && userId.length <= 1_024)
-      && !Number.isSafeInteger(userId)
-    ) {
-      throw ApiError.badRequest(`${label}[${index}].userId is invalid`)
-    }
+    const userId = readPairedUserId(user.userId, `${label}[${index}]`)
+    const pairedAt = readPairedAt(user.pairedAt, `${label}[${index}]`)
     const displayName = readString(user.displayName, `${label}[${index}].displayName`, 1_024)
-    if (typeof user.pairedAt !== 'number' || !Number.isFinite(user.pairedAt) || user.pairedAt < 0) {
-      throw ApiError.badRequest(`${label}[${index}].pairedAt is invalid`)
-    }
-    return { userId: userId as string | number, displayName, pairedAt: user.pairedAt }
+    return { userId, displayName, pairedAt }
   })
 }
 
@@ -459,6 +511,16 @@ type RegistrationBeginPayload = {
   qrDataUrl?: string
 }
 
+type DingtalkPoll = {
+  status: string
+  failReason?: string
+  credentials?: { clientId: string; clientSecret: string }
+}
+
+const dingtalkRegistrations = new QrSessions<
+  { deviceCode: string; expiresAt: number; pending: DingtalkPoll }, RegistrationBeginPayload, DingtalkPoll
+>({ status: 'EXPIRED' }, session => session.pending)
+
 const DINGTALK_REGISTRATION_BASE_URL =
   process.env.DINGTALK_REGISTRATION_BASE_URL?.trim() || 'https://oapi.dingtalk.com'
 const DINGTALK_REGISTRATION_SOURCE =
@@ -468,13 +530,16 @@ async function postDingtalkRegistration<T extends Record<string, unknown>>(
   path: string,
   body: Record<string, unknown>,
   action: string,
+  signal: AbortSignal,
 ): Promise<RegistrationApiResponse<T>> {
   const res = await fetch(`${DINGTALK_REGISTRATION_BASE_URL}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   })
-  const data = await res.json().catch(() => null) as RegistrationApiResponse<T> | null
+  const data = await readQrJson(res, signal) as RegistrationApiResponse<T> | null
+  signal.throwIfAborted()
   if (!res.ok || !data || data.errcode !== 0) {
     throw ApiError.internal(`[DingTalk ${action}] ${data?.errmsg || res.statusText || 'unknown error'}`)
   }
@@ -490,11 +555,12 @@ async function createQrDataUrl(text: string): Promise<string | undefined> {
   }
 }
 
-async function beginDingtalkRegistration(): Promise<RegistrationBeginPayload> {
+async function beginDingtalkRegistration(signal: AbortSignal): Promise<RegistrationBeginPayload> {
   const initData = await postDingtalkRegistration<{ nonce?: string }>(
     '/app/registration/init',
     { source: DINGTALK_REGISTRATION_SOURCE },
     'init',
+    signal,
   )
   const nonce = String(initData.nonce ?? '').trim()
   if (!nonce) throw ApiError.internal('[DingTalk init] missing nonce')
@@ -506,7 +572,7 @@ async function beginDingtalkRegistration(): Promise<RegistrationBeginPayload> {
     verification_uri_complete?: string
     expires_in?: number
     interval?: number
-  }>('/app/registration/begin', { nonce }, 'begin')
+  }>('/app/registration/begin', { nonce }, 'begin', signal)
 
   const deviceCode = String(beginData.device_code ?? '').trim()
   const verificationUriComplete = String(beginData.verification_uri_complete ?? '').trim()
@@ -527,15 +593,13 @@ async function beginDingtalkRegistration(): Promise<RegistrationBeginPayload> {
   }
 }
 
-async function pollDingtalkRegistration(deviceCode: string): Promise<Response> {
-  if (!deviceCode) throw ApiError.badRequest('deviceCode is required')
-
+async function requestDingtalkPoll(deviceCode: string, signal: AbortSignal): Promise<DingtalkPoll> {
   const pollData = await postDingtalkRegistration<{
     status?: string
     client_id?: string
     client_secret?: string
     fail_reason?: string
-  }>('/app/registration/poll', { device_code: deviceCode }, 'poll')
+  }>('/app/registration/poll', { device_code: deviceCode }, 'poll', signal)
 
   const status = String(pollData.status ?? '').trim().toUpperCase()
   if (status === 'SUCCESS') {
@@ -544,22 +608,25 @@ async function pollDingtalkRegistration(deviceCode: string): Promise<Response> {
     if (!clientId || !clientSecret) {
       throw ApiError.internal('DingTalk authorization succeeded but credentials are missing')
     }
-    await adapterService.updateConfig({
-      dingtalk: {
-        clientId,
-        clientSecret,
-      },
-    })
-    return Response.json({
-      status,
-      config: await adapterService.getConfig(),
-    })
+    return { status, credentials: { clientId, clientSecret } }
   }
 
-  return Response.json({
+  return {
     status: status || 'UNKNOWN',
     failReason: String(pollData.fail_reason ?? '').trim() || undefined,
-  })
+  }
+}
+
+async function pollDingtalkRegistration(key: string): Promise<Response> {
+  const result = await dingtalkRegistrations.poll(key, async (session, signal) => {
+    const poll = await requestDingtalkPoll(session.deviceCode, signal)
+    if (poll.credentials || poll.status === 'FAIL' || poll.status === 'EXPIRED') return poll
+    session.pending = poll
+  }, poll => poll.credentials && adapterService.updateConfig({ dingtalk: poll.credentials }))
+  if (result.credentials) {
+    return Response.json({ status: result.status, config: await adapterService.getConfig() })
+  }
+  return Response.json(result)
 }
 
 export async function handleAdaptersApi(
@@ -569,6 +636,15 @@ export async function handleAdaptersApi(
 ): Promise<Response> {
   try {
     const tail = _segments.slice(2)
+    if (req.method === 'POST' && tail.length === 2 && tail[0] === 'paired-users' && tail[1] === 'remove') {
+      const body = requireRecord(await req.json().catch(() => null), 'request body')
+      assertKnownKeys(body, ['platform', 'userId', 'pairedAt'], 'pairing')
+      if (!isAdapterPlatform(body.platform)) throw ApiError.badRequest('Invalid pairing platform')
+      const userId = readPairedUserId(body.userId, 'pairing')
+      const pairedAt = body.pairedAt === null ? null : readPairedAt(body.pairedAt, 'pairing')
+      await adapterService.removePairedUser(body.platform, userId, pairedAt)
+      return Response.json(await adapterService.getConfig())
+    }
     if (tail[0] === 'wechat') {
       if (req.method === 'GET' && tail.length === 2 && tail[1] === 'status') {
         const result = await remoteImRequest('wechat-status', req.signal).catch(() => null)
@@ -592,6 +668,7 @@ export async function handleAdaptersApi(
       return await handleSlackAdaptersApi(req, tail.slice(1))
     }
     if (tail[0] === 'dingtalk' && req.method === 'POST' && tail[1] === 'unbind') {
+      dingtalkRegistrations.cancelAll()
       await adapterService.updateConfig({
         dingtalk: {
           clientId: undefined,
@@ -605,7 +682,18 @@ export async function handleAdaptersApi(
     }
     if (tail[0] === 'dingtalk' && tail[1] === 'registration') {
       if (req.method === 'POST' && tail[2] === 'begin') {
-        return Response.json(await beginDingtalkRegistration())
+        dingtalkRegistrations.cancelAll()
+        // Keep the client round-trip field opaque even if the vendor reuses a device code.
+        const key = crypto.randomUUID()
+        const result = await dingtalkRegistrations.start(key, async signal => {
+          const registration = await beginDingtalkRegistration(signal)
+          const expiresAt = Date.now() + registration.expiresInSeconds * 1000
+          return {
+            session: { deviceCode: registration.deviceCode, expiresAt, pending: { status: 'WAITING' } },
+            result: { ...registration, deviceCode: key },
+          }
+        })
+        return Response.json(result)
       }
       if (req.method === 'POST' && tail[2] === 'poll') {
         const body = await req.json().catch(() => {
@@ -615,7 +703,7 @@ export async function handleAdaptersApi(
         if (typeof deviceCode !== 'string' || !deviceCode.trim() || deviceCode.length > 256) {
           throw ApiError.badRequest('deviceCode is required')
         }
-        return pollDingtalkRegistration(deviceCode.trim())
+        return await pollDingtalkRegistration(deviceCode.trim())
       }
     }
 
@@ -640,15 +728,19 @@ export async function handleAdaptersApi(
 }
 
 /** Read the `sessionKey` a QR poll must carry, or reject the request. */
-async function readSessionKey(req: Request): Promise<string> {
+async function readQrRequest(req: Request) {
   const body = await req.json().catch(() => {
     throw ApiError.badRequest('Request body must be valid JSON')
   })
-  const sessionKey = isRecord(body) ? body.sessionKey : undefined
+  const { sessionKey, qrRevision } = requireRecord(body, 'request body')
   if (typeof sessionKey !== 'string' || !sessionKey || sessionKey.length > 256) {
     throw ApiError.badRequest('Missing or invalid sessionKey')
   }
-  return sessionKey
+  return { sessionKey, qrRevision }
+}
+
+async function readSessionKey(req: Request): Promise<string> {
+  return (await readQrRequest(req)).sessionKey
 }
 
 /**
@@ -660,6 +752,7 @@ async function readSessionKey(req: Request): Promise<string> {
  */
 async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Response> {
   if (req.method === 'POST' && tail[0] === 'registration' && tail[1] === 'begin') {
+    cancelAllFeishuRegistrations()
     // Both fields are editable on Feishu's confirmation page.
     const begun = await beginFeishuRegistration({
       appName: PRODUCT_NAME,
@@ -729,6 +822,7 @@ async function handleFeishuAdaptersApi(req: Request, tail: string[]): Promise<Re
 /** Enterprise WeChat QR provisioning: scan once, credentials land in config. */
 async function handleWecomAdaptersApi(req: Request, tail: string[]): Promise<Response> {
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'start') {
+    cancelAllWecomQrLogins()
     const started = await startWecomQrLogin({ force: true })
     return Response.json({
       ...started,
@@ -783,15 +877,20 @@ async function handleWecomAdaptersApi(req: Request, tail: string[]): Promise<Res
 async function handleQqAdaptersApi(req: Request, tail: string[]): Promise<Response> {
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'start') {
     const started = await startQqQrLogin({})
-    return Response.json({
-      ...started,
-      qrDataUrl: await createQrDataUrl(started.verificationUrl),
-    })
+    const qrDataUrl = await createQrDataUrl(started.verificationUrl)
+    const verificationUrl = currentQqQrUrl(started.sessionKey)
+    if (!verificationUrl) throw new DOMException('', 'AbortError')
+    // A rotation during rendering leaves the new image for the first poll.
+    if (verificationUrl !== started.verificationUrl) return Response.json({ ...started, verificationUrl })
+    return Response.json({ ...started, qrDataUrl })
   }
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
-    const sessionKey = await readSessionKey(req)
-    const result = pollQqQrLogin({ sessionKey })
+    const { sessionKey, qrRevision } = await readQrRequest(req)
+    if (qrRevision !== undefined && (typeof qrRevision !== 'number' || !Number.isSafeInteger(qrRevision) || qrRevision < 0)) {
+      throw ApiError.badRequest('Invalid qrRevision')
+    }
+    const result = pollQqQrLogin({ sessionKey, qrRevision: typeof qrRevision === 'number' ? qrRevision : undefined })
     if (result.connected === true) {
       await adapterService.updateConfig({
         qq: {
@@ -805,11 +904,13 @@ async function handleQqAdaptersApi(req: Request, tail: string[]): Promise<Respon
       })
       return Response.json(await adapterService.getConfig())
     }
-    return Response.json({
-      ...result,
-      // The connector rotates the code on expiry; redraw when it does.
-      qrDataUrl: result.verificationUrl ? await createQrDataUrl(result.verificationUrl) : undefined,
-    })
+    const { verificationUrl, qrRevision: renderedRevision, ...state } = result
+    if (!verificationUrl) return Response.json(state)
+    const qrDataUrl = await createQrDataUrl(verificationUrl)
+    const currentUrl = currentQqQrUrl(sessionKey)
+    if (!currentUrl) return Response.json(QQ_LOGIN_NOT_STARTED)
+    if (currentUrl !== verificationUrl) return Response.json(state)
+    return Response.json({ ...state, verificationUrl, qrRevision: renderedRevision, qrDataUrl })
   }
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'cancel') {
@@ -819,6 +920,7 @@ async function handleQqAdaptersApi(req: Request, tail: string[]): Promise<Respon
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
+    cancelAllQqQrLogins()
     await adapterService.updateConfig({
       qq: {
         appId: undefined,
@@ -903,88 +1005,86 @@ async function handleWechatAdaptersApi(req: Request, tail: string[]): Promise<Re
 
 async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<Response> {
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'start') {
-    const version = whatsappUnbindVersion
-    await whatsappChanges
-    await cleanupExpiredWhatsAppStaging()
-    if (version !== whatsappUnbindVersion) throw ApiError.badRequest('WhatsApp login expired')
+    const previous = revokeWhatsAppLogin()
+    const version = whatsappVersion
+    await Promise.all([whatsappChanges, previous && discardWhatsAppLogin(previous)])
+    if (version !== whatsappVersion) throw ApiError.badRequest('WhatsApp login expired')
     const config = loadConfig()
-    const configuredTarget = path.resolve(config.whatsapp.authDir)
-    if (!isManagedWhatsAppAuthDir(configuredTarget) || path.basename(configuredTarget).startsWith('.')) {
+    const targetDir = path.resolve(config.whatsapp.authDir)
+    if (!isManagedWhatsAppAuthDir(targetDir) || path.basename(targetDir).startsWith('.')) {
       throw ApiError.badRequest('WhatsApp QR login requires a managed account directory')
     }
-    const targetDir = configuredTarget
-    const stagingDir = path.join(getManagedWhatsAppRoot(), `.login-${crypto.randomUUID()}`)
-    assertSafeManagedWhatsAppAuthDirs(stagingDir, targetDir)
-    whatsappStartingDirs.add(stagingDir)
+    assertSafeManagedWhatsAppAuthDirs(targetDir)
+    const targetStamp = whatsAppTargetStamp(targetDir)
+    // Reserve the directory before starting the socket. A late start cannot claim a replacement.
+    mkdirSync(getManagedWhatsAppRoot(), { recursive: true, mode: 0o700 })
+    const stagingDir = mkdtempSync(path.join(getManagedWhatsAppRoot(), '.login-'))
+    const stagingId = directoryId(stagingDir)
+    if (!stagingId) throw ApiError.conflict('WhatsApp staging directory changed')
+    const login: WhatsAppLogin = {
+      stagingDir, stagingId, targetDir, targetStamp, accountJid: config.whatsapp.accountJid,
+    }
+    whatsappLogin = login
     try {
-      const result = await startWhatsAppLoginWithQr({
-        authDir: stagingDir,
-        force: true,
-      })
+      const result = await startWhatsAppLoginWithQr({ authDir: stagingDir })
       const qrDataUrl = result.qr ? await createQrDataUrl(result.qr) : undefined
-      if (version !== whatsappUnbindVersion) throw ApiError.badRequest('WhatsApp login expired')
-      whatsappLoginDirs.set(result.sessionKey, {
-        stagingDir,
-        targetDir,
-        createdAt: Date.now(),
-      })
+      if (whatsappLogin !== login) throw ApiError.badRequest('WhatsApp login expired')
+      login.sessionKey = result.sessionKey
       return Response.json({ ...result, qrDataUrl })
     } catch (error) {
-      await discardWhatsAppLogin(stagingDir)
-      if (version !== whatsappUnbindVersion) throw ApiError.badRequest('WhatsApp login expired')
+      if (whatsappLogin === login) whatsappLogin = undefined
+      await discardWhatsAppLogin(login)
+      if (version !== whatsappVersion) throw ApiError.badRequest('WhatsApp login expired')
       throw error
-    } finally {
-      whatsappStartingDirs.delete(stagingDir)
     }
   }
 
   if (req.method === 'POST' && tail[0] === 'login' && tail[1] === 'poll') {
     const sessionKey = await readSessionKey(req)
-    const loginDirs = whatsappLoginDirs.get(sessionKey)
-    if (!loginDirs) return expiredWhatsAppLogin()
+    const login = whatsappLogin
+    if (login?.sessionKey !== sessionKey) return expiredWhatsAppLogin()
     // A second poll must not consume an expired result and delete the first poll's files.
-    if (loginDirs.polling) {
+    if (login.polling) {
       return Response.json({ connected: false, status: 'waiting', message: 'Waiting for WhatsApp scan confirmation...' })
     }
-    loginDirs.polling = true
+    login.polling = true
     try {
       const result = await pollWhatsAppLoginWithQr({ sessionKey })
-      if (whatsappLoginDirs.get(sessionKey) !== loginDirs) return expiredWhatsAppLogin()
+      if (whatsappLogin !== login) return expiredWhatsAppLogin()
       if (result.connected === true) {
         return await queueWhatsAppChange(async () => {
-          if (whatsappLoginDirs.get(sessionKey) !== loginDirs) return expiredWhatsAppLogin()
-          whatsappLoginDirs.delete(sessionKey)
+          if (whatsappLogin !== login) return expiredWhatsAppLogin()
+          whatsappLogin = undefined
           try {
-            if (path.resolve(result.authDir) !== loginDirs.stagingDir || loadConfig().whatsapp.authDir !== loginDirs.targetDir) {
-              throw ApiError.badRequest('WhatsApp login directory changed')
+            if (path.resolve(result.authDir) !== login.stagingDir || !result.accountJid?.trim()) {
+              throw ApiError.badRequest('Invalid WhatsApp login result')
             }
-            await promoteWhatsAppAuth(loginDirs.stagingDir, loginDirs.targetDir, result.accountJid)
+            await adapterService.updateConfig({
+              whatsapp: { accountJid: result.accountJid, authDir: login.targetDir, pairedUsers: [] },
+            }, (_, persist) => changeWhatsAppAuth(login.targetDir, persist, login))
           } finally {
-            await removeManagedWhatsAppDir(loginDirs.stagingDir)
+            await discardWhatsAppLogin(login)
           }
           return Response.json(await adapterService.getConfig())
         })
       }
       if (result.status === 'expired' || result.status === 'error') {
-        whatsappLoginDirs.delete(sessionKey)
-        await discardWhatsAppLogin(loginDirs.stagingDir)
+        whatsappLogin = undefined
+        await discardWhatsAppLogin(login)
         return Response.json(result)
       }
       const qrDataUrl = result.qr ? await createQrDataUrl(result.qr) : undefined
-      if (whatsappLoginDirs.get(sessionKey) !== loginDirs) return expiredWhatsAppLogin()
+      if (whatsappLogin !== login) return expiredWhatsAppLogin()
       return Response.json({ ...result, qrDataUrl })
     } finally {
-      loginDirs.polling = false
+      login.polling = false
     }
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
-    whatsappUnbindVersion += 1
-    const revoked = [...whatsappStartingDirs, ...Array.from(whatsappLoginDirs.values(), login => login.stagingDir)]
-    whatsappStartingDirs.clear()
-    whatsappLoginDirs.clear()
+    const revoked = revokeWhatsAppLogin()
     return queueWhatsAppChange(async () => {
-      await Promise.all(revoked.map(discardWhatsAppLogin))
+      if (revoked) await discardWhatsAppLogin(revoked)
       return unbindWhatsApp()
     })
   }
@@ -993,15 +1093,6 @@ async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<
 }
 
 async function unbindWhatsApp(): Promise<Response> {
-  const config = await adapterService.getRawConfig()
-  const configuredAuthDir = process.env.WHATSAPP_AUTH_DIR || config.whatsapp?.authDir || getDefaultManagedWhatsAppAuthDir()
-  const authDir = path.resolve(expandTilde(readString(configuredAuthDir, 'whatsapp.authDir', MAX_PATH_LENGTH).trim() || getDefaultManagedWhatsAppAuthDir()))
-  // Resolve the recorded move before deciding whether it is safe to inspect the directory.
-  const relocatedAuthDir = relocateManagedStoragePath(authDir, 'whatsapp.authDir')
-  if (isManagedWhatsAppAuthDir(relocatedAuthDir)) {
-    assertSafeManagedWhatsAppAuthDirs(relocatedAuthDir)
-    await logoutWhatsAppAuth(resolveManagedStoragePath(relocatedAuthDir, 'whatsapp.authDir'))
-  }
   await adapterService.updateConfig({
     whatsapp: {
       accountJid: undefined,
@@ -1009,6 +1100,14 @@ async function unbindWhatsApp(): Promise<Response> {
       pairedUsers: [],
       allowedUsers: [],
     },
+  }, (current, persist) => {
+    const configuredAuthDir = process.env.WHATSAPP_AUTH_DIR || current?.authDir || getDefaultManagedWhatsAppAuthDir()
+    const authDir = path.resolve(expandTilde(readString(configuredAuthDir, 'whatsapp.authDir', MAX_PATH_LENGTH).trim() || getDefaultManagedWhatsAppAuthDir()))
+    const relocated = relocateManagedStoragePath(authDir, 'whatsapp.authDir')
+    if (!isManagedWhatsAppAuthDir(relocated)) return persist()
+    if (path.basename(relocated).startsWith('.')) throw ApiError.conflict('Reserved WhatsApp directory')
+    assertSafeManagedWhatsAppAuthDirs(relocated)
+    return changeWhatsAppAuth(resolveManagedStoragePath(relocated, 'whatsapp.authDir'), persist)
   })
   return Response.json(await adapterService.getConfig())
 }

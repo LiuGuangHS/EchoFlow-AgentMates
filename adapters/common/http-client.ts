@@ -40,6 +40,8 @@ export type SessionListItem = {
   permissionMode?: string
 }
 
+export type SessionAccess = 'available' | 'missing' | 'unavailable'
+
 export type ProviderSummary = {
   id: string
   name: string
@@ -192,21 +194,27 @@ export class AdapterHttpClient {
   }
 
   async sessionExists(sessionId: string): Promise<boolean> {
+    return await this.sessionAccess(sessionId) === 'available'
+  }
+
+  /** Only a missing session permits automatic replacement of a stored binding. */
+  async sessionAccess(sessionId: string): Promise<SessionAccess> {
     const { controller, timer } = this.createTimeoutController()
     try {
       const res = await this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
         signal: controller.signal,
       })
-      if (res.status === 404) return false
+      if (res.status === 404) return 'missing'
+      if (res.status === 401 || res.status === 403) return 'unavailable'
       if (!res.ok) {
         const err = await res.json().catch(() => ({ message: res.statusText }))
         throw new Error(`Failed to check session: ${(err as any).message}`)
       }
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => undefined)) as {
         workDir?: string
         permissionMode?: string
-      }
-      return this.isSafeRemoteSession(data)
+      } | undefined
+      return this.isSafeRemoteSession(data) ? 'available' : 'unavailable'
     } finally {
       clearTimeout(timer)
     }
@@ -514,7 +522,7 @@ export class AdapterHttpClient {
   private isSafeRemoteSession(
     status: { workDir?: string | null; permissionMode?: string } | undefined,
   ): boolean {
-    if (!status?.workDir || status.permissionMode === 'bypassPermissions') {
+    if (typeof status?.workDir !== 'string' || status.permissionMode === 'bypassPermissions') {
       return false
     }
     return Boolean(this.resolveAllowedProjectPath(status.workDir))

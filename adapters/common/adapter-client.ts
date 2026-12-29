@@ -5,13 +5,18 @@ import {
 } from './config.js'
 import { AdapterHttpClient } from './http-client.js'
 import { enqueueInboundPowerActivity } from './inbound-power-activity.js'
+import { SessionStoreError } from './session-store.js'
 
 export type AdapterWorkspace = {
   httpClient: AdapterHttpClient
   /** Where a new IM session starts. Guaranteed to sit inside the allowed roots. */
   defaultWorkDir: string
   /** Authorized inbound work, including attachment download and queued commands. */
-  enqueue: (chatId: string, task: () => Promise<void>) => Promise<void>
+  enqueue: (
+    chatId: string,
+    task: () => Promise<void>,
+    notifyStorageFailure?: (chatId: string, message: string) => Promise<unknown>,
+  ) => Promise<void>
 }
 
 /**
@@ -34,6 +39,9 @@ export function createAdapterClient(
   return {
     httpClient,
     defaultWorkDir,
-    enqueue: (chatId, task) => enqueueInboundPowerActivity(httpClient, chatId, task),
+    enqueue: (chatId, task, notifyStorageFailure) => enqueueInboundPowerActivity(httpClient, chatId, task, async error => {
+      if (!(error instanceof SessionStoreError) || !notifyStorageFailure) throw error
+      await notifyStorageFailure(chatId, error.message)
+    }),
   }
 }

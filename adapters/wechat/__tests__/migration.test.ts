@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { ensureEchoFlowConfigRoot, getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
+import { SessionStore } from '../../common/session-store.js'
 
 const repo = resolve(import.meta.dirname, '../../..')
 const token = 'fixture-migration-token'
@@ -255,6 +256,10 @@ it('cancels the retry delay without making another poll', async () => {
 }, 25_000)
 
 it('drains a session write already accepted and skips the rest of the poll batch', async () => {
+  const file = join(data, 'adapter-sessions.json')
+  const sessions = new SessionStore(file, { platform: 'wechat', accountId: 'fixture-account' })
+  const other = new SessionStore(file, { platform: 'wechat', accountId: 'other-account' })
+  other.set('authorized', 'other-session', home)
   const createSession = Promise.withResolvers<Response>()
   const deniedReply = Promise.withResolvers<Response>()
   let polls = 0
@@ -296,7 +301,8 @@ it('drains a session write already accepted and skips the rest of the poll batch
     await eventually(() => expect(stdout, stderr).toContain('Shutting down'))
     deniedReply.resolve(Response.json({ ret: 0 }))
     expect(await readdir(writers)).toHaveLength(1)
-    expect(JSON.parse(await readFile(join(data, 'adapter-sessions.json'), 'utf8')).authorized).toBeUndefined()
+    expect(sessions.get('authorized')).toBeNull()
+    expect(other.get('authorized')?.sessionId).toBe('other-session')
     expect(stdout).not.toContain('migration_quiesced')
     createSession.resolve(Response.json({ sessionId: 'fixture-session' }))
     await expectStopped()
@@ -304,9 +310,10 @@ it('drains a session write already accepted and skips the rest of the poll batch
     expect(replies).toHaveLength(2)
     expect(replies[1]).toBe('已新建会话，可以开始对话了。')
     expect(leaseChanges).toEqual([true, false])
-    expect(JSON.parse(await readFile(join(data, 'adapter-sessions.json'), 'utf8')).authorized).toMatchObject({
+    expect(sessions.get('authorized')).toMatchObject({
       sessionId: 'fixture-session', workDir: home,
     })
+    expect(other.get('authorized')?.sessionId).toBe('other-session')
     expect(JSON.parse(await readFile(join(data, 'adapters.json'), 'utf8')).pairing).toEqual(pairing)
   } finally {
     deniedReply.resolve(Response.json({ ret: 0 }))

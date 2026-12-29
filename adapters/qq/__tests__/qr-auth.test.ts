@@ -10,6 +10,7 @@ import {
 } from '../qr-auth.js'
 
 type Controls = {
+  started: Promise<void>
   displayQr: (url: string) => void
   succeed: (credentials: Array<{ appId: string; appSecret: string; userOpenid?: string }>) => void
   fail: (error: Error) => void
@@ -25,6 +26,7 @@ type Controls = {
  * Actions queued before the connector starts are replayed the moment it does.
  */
 function installFakeConnector(): Controls {
+  const started = Promise.withResolvers<void>()
   let callbacks: Parameters<StartQrConnect>[0] | null = null
   let options: Parameters<StartQrConnect>[1]
   let disposeCount = 0
@@ -38,6 +40,7 @@ function installFakeConnector(): Controls {
   const impl: StartQrConnect = (cb, opts) => {
     callbacks = cb
     options = opts
+    started.resolve()
     for (const action of queued.splice(0)) action(cb)
     return () => {
       disposeCount += 1
@@ -46,6 +49,7 @@ function installFakeConnector(): Controls {
   setQqQrConnector(impl)
 
   return {
+    started: started.promise,
     displayQr: (url) => run((cb) => cb.onQrDisplayed?.(url)),
     succeed: (credentials) => run((cb) => cb.onSuccess(credentials)),
     fail: (error) => run((cb) => cb.onFailure(error)),
@@ -84,6 +88,46 @@ describe('startQqQrLogin', () => {
 
     await expect(pending).rejects.toThrow('connector exploded')
     expect(controls.disposed()).toBe(1)
+  })
+
+  it('cancels before connector resolution without launching a stale scan', async () => {
+    const controls = installFakeConnector()
+    const pending = startQqQrLogin({ sessionKey: 'early' })
+    cancelQqQrLogin('early')
+    controls.displayQr('https://qq.example/late')
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(controls.options()).toBeUndefined()
+    expect(pollQqQrLogin({ sessionKey: 'early' })).toMatchObject({ status: 'not_started' })
+  })
+
+  it.each(['old', 'replacement'])('retires a pending %s key even if its first QR arrives last', async (sessionKey) => {
+    const first = installFakeConnector()
+    const pending = startQqQrLogin({ sessionKey }).catch(error => error)
+    await first.started
+    const second = installFakeConnector()
+    const replacement = startQqQrLogin({ sessionKey: 'replacement' })
+    second.displayQr('https://qq.example/current')
+    await replacement
+    first.displayQr('https://qq.example/late')
+    first.succeed([{ appId: 'old', appSecret: 'old-secret' }])
+    expect(await pending).toMatchObject({ name: 'AbortError' })
+    expect(first.disposed()).toBe(1)
+    if (sessionKey !== 'replacement') {
+      expect(pollQqQrLogin({ sessionKey })).toMatchObject({ status: 'not_started' })
+    }
+    second.succeed([{ appId: 'new', appSecret: 'new-secret' }])
+    expect(pollQqQrLogin({ sessionKey: 'replacement' })).toMatchObject({ connected: true, appId: 'new' })
+    expect(second.disposed()).toBe(1)
+  })
+
+  it('returns the latest QR if it rotates before start resolves', async () => {
+    const controls = installFakeConnector()
+    const pending = startQqQrLogin({ sessionKey: 'fast' })
+    controls.displayQr('https://qq.example/first')
+    controls.displayQr('https://qq.example/current')
+    expect((await pending).verificationUrl).toBe('https://qq.example/current')
+    expect(pollQqQrLogin({ sessionKey: 'fast' })).toMatchObject({ status: 'waiting', verificationUrl: undefined })
   })
 
   // Each start mints a fresh key, so without superseding, an abandoned scan
@@ -153,6 +197,15 @@ describe('pollQqQrLogin', () => {
     expect(pollQqQrLogin({ sessionKey: 'poll' })).toMatchObject({ status: 'not_started' })
   })
 
+  it('keeps the first terminal callback until a poll consumes it once', async () => {
+    const controls = await started()
+    controls.succeed([{ appId: 'first', appSecret: 'secret-1' }])
+    controls.fail(new Error('late failure'))
+    expect(pollQqQrLogin({ sessionKey: 'poll' })).toMatchObject({ connected: true, appId: 'first' })
+    expect(pollQqQrLogin({ sessionKey: 'poll' })).toMatchObject({ status: 'not_started' })
+    expect(controls.disposed()).toBe(1)
+  })
+
   it('treats incomplete credentials as a failure rather than binding a broken bot', async () => {
     const controls = await started()
     controls.succeed([{ appId: 'app-1', appSecret: '' }])
@@ -168,6 +221,22 @@ describe('pollQqQrLogin', () => {
     const failing = await started('other')
     failing.fail(new Error('network down'))
     expect(pollQqQrLogin({ sessionKey: 'other' })).toMatchObject({ status: 'failed' })
+  })
+
+  it('returns the latest unacknowledged rotation again without replaying success', async () => {
+    const controls = await started()
+    const poll = (qrRevision: number) => pollQqQrLogin({ sessionKey: 'poll', qrRevision })
+    expect(poll(0)).not.toHaveProperty('qrRevision')
+    controls.displayQr('https://qq.example/second')
+    const lost = poll(0)
+    expect(lost).toMatchObject({ verificationUrl: 'https://qq.example/second', qrRevision: 1 })
+    expect(poll(0)).toEqual(lost)
+    expect(poll(1)).toMatchObject({ status: 'waiting', verificationUrl: undefined })
+    controls.displayQr('https://qq.example/third')
+    expect(poll(1)).toMatchObject({ verificationUrl: 'https://qq.example/third', qrRevision: 2 })
+    controls.succeed([{ appId: 'fixture', appSecret: 'secret' }])
+    expect(poll(1)).toMatchObject({ connected: true })
+    expect(poll(1)).toMatchObject({ status: 'not_started' })
   })
 
   it('reports a rotated QR exactly once so the UI redraws without flicker', async () => {

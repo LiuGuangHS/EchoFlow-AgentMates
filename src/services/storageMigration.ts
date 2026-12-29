@@ -18,6 +18,7 @@ import { relocateManagedStoragePath } from '../utils/managedStoragePath'
 import { readStorageRelocations } from '../utils/storageRelocations'
 
 import { resolveWhatsAppAuthPath, validateStoredAdapterConfig } from '../../adapters/common/config'
+import { validateStoredSessionMap } from '../../adapters/common/session-store'
 
 import { listLegacyArchiveTranscripts, migrateArchiveState, parseSessionArchiveMarker, readLegacyArchiveTranscript, sessionArchiveMarkerName, sessionArchiveStateName } from '../utils/sessionArchiveData'
 
@@ -522,10 +523,8 @@ async function inspectImFile(binding: StorageBinding, file: string, name: string
   if (name === 'adapters.json') {
     const config = validateStoredAdapterConfig(value)
     await assertImAuthDependency(binding, sourceDirectory, config)
-  } else if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.values(value).every(entry =>
-    entry && typeof entry === 'object' && typeof entry.sessionId === 'string' && entry.sessionId.length && !entry.sessionId.includes('\0') &&
-    typeof entry.workDir === 'string' && entry.workDir.length && !entry.workDir.includes('\0') && Number.isFinite(entry.updatedAt))) {
-    throw new Error('Invalid IM session map')
+  } else {
+    validateStoredSessionMap(value)
   }
   return { dev: String(before.dev), ino: String(before.ino), size: bytes.length, mode: Number(before.mode), digest: createHash('sha256').update(bytes).digest('hex') }
 }

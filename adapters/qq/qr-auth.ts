@@ -10,6 +10,7 @@
 
 import * as crypto from 'node:crypto'
 import { LEGACY_IM_OAUTH_SOURCES } from '../../src/shared/brandCompatibility.js'
+import { QrSessions } from '../common/qr-sessions.js'
 
 export type QqQrCredentials = { appId: string; appSecret: string; userOpenid?: string }
 
@@ -46,6 +47,7 @@ export type QqQrPollResult =
       message: string
       /** Present when the connector rotated the code and the UI must redraw. */
       verificationUrl?: string
+      qrRevision?: number
     }
 
 const DEFAULT_SOURCE = LEGACY_IM_OAUTH_SOURCES.default
@@ -54,19 +56,24 @@ const SESSION_TTL_MS = 10 * 60_000
 export const QQ_POLL_INTERVAL_MS = 2_000
 
 type QqLoginSession = {
-  sessionKey: string
+  expiresAt: number
   verificationUrl: string
-  /** Bumped on every QR rotation so a poll can tell the UI to redraw. */
-  urlVersion: number
-  deliveredUrlVersion: number
-  status: 'waiting' | 'success' | 'expired' | 'failed'
-  credentials?: QqQrCredentials
-  failureMessage?: string
-  dispose: () => void
-  startedAt: number
+  qrRevision: number
+  legacyRevision: number
+  terminal?: QqQrPollResult
 }
 
-const activeLogins = new Map<string, QqLoginSession>()
+export const QQ_LOGIN_NOT_STARTED = {
+  connected: false, status: 'not_started', message: '当前没有进行中的 QQ 绑定，请重新生成二维码。',
+} as const
+
+const waiting = { connected: false, status: 'waiting', message: '等待 QQ 扫码确认...' } as const
+const activeLogins = new QrSessions<QqLoginSession, QqQrStartResult, QqQrPollResult>(QQ_LOGIN_NOT_STARTED, session => {
+  // Older clients expect the image only once per rotation.
+  const verificationUrl = session.legacyRevision === session.qrRevision ? undefined : session.verificationUrl
+  session.legacyRevision = session.qrRevision
+  return { ...waiting, verificationUrl }
+})
 
 let startQrConnectImpl: StartQrConnect | null = null
 
@@ -81,174 +88,103 @@ async function resolveConnector(): Promise<StartQrConnect> {
   return mod.startQrConnect as unknown as StartQrConnect
 }
 
-function purgeExpiredLogins(): void {
-  const now = Date.now()
-  for (const [key, session] of activeLogins) {
-    if (now - session.startedAt <= SESSION_TTL_MS) continue
-    activeLogins.delete(key)
-    safeDispose(session)
-  }
-}
-
-function safeDispose(session: QqLoginSession): void {
-  try {
-    session.dispose()
-  } catch {
-    // The connector is already finished in the common case.
-  }
-}
-
-export async function startQqQrLogin(
+export function startQqQrLogin(
   opts: { sessionKey?: string; source?: string } = {},
 ): Promise<QqQrStartResult> {
-  purgeExpiredLogins()
-
   const sessionKey = opts.sessionKey || crypto.randomUUID()
-  // Only one scan can be in flight: the settings page shows one QR at a time,
-  // and every start mints a fresh key. Without this, closing the page without
-  // cancelling leaves a connector polling the vendor until its TTL, and each
-  // retry stacks another one on top.
-  for (const [key, session] of activeLogins) {
-    activeLogins.delete(key)
-    safeDispose(session)
-  }
-
-  const startQrConnect = await resolveConnector()
-
-  // The session record exists before the connector runs: a user who scans
-  // faster than the first `await` still lands their result somewhere the poll
-  // can read it, instead of into a `null` that silently drops the credentials.
-  const session: QqLoginSession = {
-    sessionKey,
-    verificationUrl: '',
-    urlVersion: 0,
-    deliveredUrlVersion: 0,
-    status: 'waiting',
-    dispose: () => {},
-    startedAt: Date.now(),
-  }
-
-  let resolveReady: ((url: string) => void) | null = null
-  let rejectReady: ((error: Error) => void) | null = null
-  const ready = new Promise<string>((resolve, reject) => {
-    resolveReady = resolve
-    rejectReady = reject
-  })
-
-  const dispose = startQrConnect(
-    {
+  // The settings page owns one connector, including while its first code is pending.
+  activeLogins.cancelAll()
+  return activeLogins.start(sessionKey, async signal => {
+    const startQrConnect = await resolveConnector()
+    signal.throwIfAborted()
+    const session: QqLoginSession = {
+      expiresAt: Date.now() + SESSION_TTL_MS,
+      verificationUrl: '',
+      qrRevision: 0,
+      legacyRevision: 0,
+    }
+    const ready = Promise.withResolvers<void>()
+    const dispose = startQrConnect({
       onQrDisplayed(url) {
+        if (signal.aborted) return
         session.verificationUrl = url
-        session.urlVersion += 1
-        resolveReady?.(url)
+        session.qrRevision += 1
+        ready.resolve()
       },
       onSuccess(credentials) {
+        if (signal.aborted || session.terminal) return
         const first = credentials?.[0]
-        if (!first?.appId || !first?.appSecret) {
-          session.status = 'failed'
-          session.failureMessage = 'QQ 返回的机器人凭据不完整，请重新扫码。'
+        if (!first?.appId || !first.appSecret) {
+          session.terminal = { connected: false, status: 'failed', message: 'QQ 返回的机器人凭据不完整，请重新扫码。' }
           return
         }
-        session.status = 'success'
-        session.credentials = first
+        session.terminal = {
+          connected: true, appId: first.appId, appSecret: first.appSecret, userOpenid: first.userOpenid,
+        }
       },
       onFailure(error) {
+        if (signal.aborted || session.terminal) return
         const message = error?.message ?? 'QQ 扫码授权失败。'
-        // The connector reports expiry through onFailure once it stops retrying.
-        session.status = /expire|timeout|过期/i.test(message) ? 'expired' : 'failed'
-        session.failureMessage = message
-        rejectReady?.(error instanceof Error ? error : new Error(message))
+        const status = /expire|timeout|过期/i.test(message) ? 'expired' : 'failed'
+        session.terminal = { connected: false, status, message }
+        ready.reject(error instanceof Error ? error : new Error(message))
       },
-    },
-    { displayQrCodeToConsole: false, source: opts.source || DEFAULT_SOURCE },
-  )
-  session.dispose = dispose
+    }, { displayQrCodeToConsole: false, source: opts.source || DEFAULT_SOURCE })
 
-  let verificationUrl: string
-  let readyTimer: ReturnType<typeof setTimeout> | undefined
-  try {
-    verificationUrl = await Promise.race([
-      ready,
-      new Promise<string>((_, reject) => {
-        readyTimer = setTimeout(
-          () => reject(new Error('QQ 二维码获取超时，请重试。')),
-          QR_READY_TIMEOUT_MS,
-        )
-      }),
-    ])
-  } catch (err) {
-    safeDispose(session)
-    throw err
-  } finally {
-    // Without this the timer holds the event loop for its full duration after
-    // every successful start.
-    if (readyTimer) clearTimeout(readyTimer)
-  }
+    const stop = () => {
+      ready.reject(signal.reason)
+      try {
+        dispose()
+      } catch {
+        // The connector may already have finished.
+      }
+    }
+    signal.addEventListener('abort', stop, { once: true })
+    const timer = setTimeout(() => ready.reject(new Error('QQ 二维码获取超时，请重试。')), QR_READY_TIMEOUT_MS)
+    try {
+      await ready.promise
+    } catch (error) {
+      if (!signal.aborted) {
+        signal.removeEventListener('abort', stop)
+        stop()
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
 
-  session.deliveredUrlVersion = session.urlVersion
-  activeLogins.set(sessionKey, session)
-
-  return {
-    sessionKey,
-    verificationUrl,
-    pollIntervalMs: QQ_POLL_INTERVAL_MS,
-    message: '使用 QQ 扫描二维码，创建并授权机器人。',
-  }
+    // Several callbacks can precede this continuation. Deliver the newest code once.
+    session.qrRevision = 0
+    return {
+      session,
+      result: {
+        sessionKey,
+        verificationUrl: session.verificationUrl,
+        pollIntervalMs: QQ_POLL_INTERVAL_MS,
+        message: '使用 QQ 扫描二维码，创建并授权机器人。',
+      },
+    }
+  })
 }
 
-export function pollQqQrLogin(opts: { sessionKey: string }): QqQrPollResult {
-  purgeExpiredLogins()
+export function pollQqQrLogin(opts: { sessionKey: string; qrRevision?: number }): QqQrPollResult {
+  const { sessionKey, qrRevision } = opts
+  return activeLogins.pollSync(sessionKey, session => session.terminal, qrRevision === undefined ? undefined : session => {
+    if (qrRevision === session.qrRevision) return { ...waiting, verificationUrl: undefined }
+    return { ...waiting, verificationUrl: session.verificationUrl, qrRevision: session.qrRevision }
+  })
+}
 
-  const session = activeLogins.get(opts.sessionKey)
-  if (!session) {
-    return {
-      connected: false,
-      status: 'not_started',
-      message: '当前没有进行中的 QQ 绑定，请重新生成二维码。',
-    }
-  }
-
-  if (session.status === 'success' && session.credentials) {
-    activeLogins.delete(opts.sessionKey)
-    safeDispose(session)
-    return {
-      connected: true,
-      appId: session.credentials.appId,
-      appSecret: session.credentials.appSecret,
-      userOpenid: session.credentials.userOpenid,
-    }
-  }
-
-  if (session.status === 'expired' || session.status === 'failed') {
-    activeLogins.delete(opts.sessionKey)
-    safeDispose(session)
-    return {
-      connected: false,
-      status: session.status,
-      message: session.failureMessage
-        ?? (session.status === 'expired' ? '二维码已过期，请重新生成。' : 'QQ 授权失败，请重新扫码。'),
-    }
-  }
-
-  const rotated = session.urlVersion !== session.deliveredUrlVersion
-  session.deliveredUrlVersion = session.urlVersion
-  return {
-    connected: false,
-    status: 'waiting',
-    message: '等待 QQ 扫码确认...',
-    verificationUrl: rotated ? session.verificationUrl : undefined,
-  }
+export function currentQqQrUrl(sessionKey: string): string | undefined {
+  return activeLogins.current(sessionKey)?.verificationUrl
 }
 
 export function cancelQqQrLogin(sessionKey: string): void {
-  const session = activeLogins.get(sessionKey)
-  if (!session) return
-  activeLogins.delete(sessionKey)
-  safeDispose(session)
+  activeLogins.cancel(sessionKey)
 }
 
-/** Test seam: the module-level session map must not leak across test cases. */
-export function resetQqQrLoginsForTest(): void {
-  for (const session of activeLogins.values()) safeDispose(session)
-  activeLogins.clear()
+export function cancelAllQqQrLogins(): void {
+  activeLogins.cancelAll()
 }
+
+export const resetQqQrLoginsForTest = cancelAllQqQrLogins

@@ -62,6 +62,8 @@ export type QrLoginPoll =
       status: 'waiting' | 'expired' | 'failed' | 'not_started'
       message: string
       qrDataUrl?: string
+      verificationUrl?: string
+      qrRevision?: number
     }
 
 export type SlackManifestInfo = {
@@ -80,6 +82,10 @@ export const adaptersApi = {
 
   updateConfig(patch: Partial<AdapterFileConfig>) {
     return api.put<AdapterFileConfig>('/api/adapters', patch)
+  },
+
+  removePairedUser(platform: string, userId: string | number, pairedAt: number | null) {
+    return api.post<AdapterFileConfig>('/api/adapters/paired-users/remove', { platform, userId, pairedAt })
   },
 
   startWechatLogin() {
@@ -153,8 +159,8 @@ export const adaptersApi = {
     return api.post<QrLoginStart>('/api/adapters/qq/login/start', {}, { timeout: 45_000 })
   },
 
-  pollQqLogin(sessionKey: string) {
-    return api.post<QrLoginPoll>('/api/adapters/qq/login/poll', { sessionKey }, { timeout: 45_000 })
+  pollQqLogin(sessionKey: string, qrRevision?: number) {
+    return api.post<QrLoginPoll>('/api/adapters/qq/login/poll', { sessionKey, qrRevision }, { timeout: 45_000 })
   },
 
   unbindQq() {

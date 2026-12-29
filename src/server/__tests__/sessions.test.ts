@@ -10,6 +10,8 @@ import * as os from 'node:os'
 import type { SkillSlashCommand } from '../api/skills.js'
 import type { SessionTurnCheckpointPreview } from '../services/sessionRewindService.js'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { SessionStore } from '../../../adapters/common/session-store.js'
+import { observeSessionTurns } from '../services/sessionTurnEvents.js'
 import {
   createRepositoryBranch,
   getRepositoryContext,
@@ -4343,8 +4345,10 @@ describe('SessionService', () => {
 describe('Sessions API', () => {
   let baseUrl: string
   let server: ReturnType<typeof Bun.serve> | null = null
+  let retireSession: ((id: string) => Promise<void>) | undefined
 
   beforeEach(async () => {
+    retireSession = undefined
     await setupTmpConfigDir()
     service = new SessionService()
 
@@ -4365,7 +4369,7 @@ describe('Sessions API', () => {
           if (segments[3] === 'chat') {
             return handleConversationsApi(req, url, segments)
           }
-          return handleSessionsApi(req, url, segments)
+          return handleSessionsApi(req, url, segments, { retireSession })
         }
 
         return new Response('Not Found', { status: 404 })
@@ -5651,6 +5655,59 @@ describe('Sessions API', () => {
     }
     expect(secondRecent.projects.some((project) => project.realPath === realWorkDir)).toBe(false)
   })
+
+  for (const batch of [false, true]) {
+    it(`finishes committed deletions across IM accounts when a runtime fails to retire, batch=${batch}`, async () => {
+      const first = crypto.randomUUID()
+      const second = crypto.randomUUID()
+      const ids = batch ? [first, second] : [first]
+      const kept = crypto.randomUUID()
+      for (const id of [...ids, kept]) await writeSessionFile('-tmp-api-test', id, [makeSnapshotEntry()])
+      const file = path.join(tmpDir, 'adapter-sessions.json')
+      const chat = 'same-id'
+      const wechat = () => new SessionStore(file, { platform: 'wechat', accountId: 'first' })
+      const telegram = () => new SessionStore(file, { platform: 'telegram', accountId: 'first' })
+      const other = () => new SessionStore(file, { platform: 'wechat', accountId: 'second' })
+      new SessionStore(file).set(chat, first, tmpDir)
+      wechat().set(chat, first, tmpDir)
+      telegram().set(chat, batch ? second : first, tmpDir)
+      other().set(chat, kept, tmpDir)
+      const deleted: string[] = []
+      const retired: string[] = []
+      const remove = observeSessionTurns(event => {
+        if (event.type === 'deleted' && ids.includes(event.sessionId)) deleted.push(event.sessionId)
+      })
+      retireSession = async id => {
+        retired.push(id)
+        if (id === first) throw new Error('fixture retirement failed')
+      }
+      try {
+        const res = batch
+          ? await fetch(`${baseUrl}/api/sessions/batch-delete`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sessionIds: ids }),
+            })
+          : await fetch(`${baseUrl}/api/sessions/${first}`, { method: 'DELETE' })
+        expect(wechat().get(chat)).toBeNull()
+        expect(telegram().get(chat)).toBeNull()
+        expect(new SessionStore(file).get(chat)).toBeNull()
+        expect(other().get(chat)?.sessionId).toBe(kept)
+        expect(deleted).toEqual(ids)
+        expect(retired).toEqual(ids)
+        expect(res.status).toBe(200)
+        expect(await res.json()).toEqual({
+          ok: true,
+          ...(batch ? { successes: ids, failures: [] } : {}),
+          cleanupFailures: [{ sessionId: first, stage: 'runtime' }],
+        })
+        for (const id of ids) expect((await fetch(`${baseUrl}/api/sessions/${id}`)).status).toBe(404)
+        expect((await fetch(`${baseUrl}/api/sessions/${kept}`)).status).toBe(200)
+      } finally {
+        remove()
+        conversationService.unmarkSessionsDeleted(ids)
+      }
+    })
+  }
 
   it('DELETE /api/sessions/:id should remove matching IM adapter session mappings', async () => {
     const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'

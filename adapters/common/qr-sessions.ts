@@ -43,7 +43,11 @@ export class QrSessions<Session extends { expiresAt: number }, Start, Result ext
       if (attempt.session && now >= attempt.session.expiresAt) this.cancel(id)
     }
     const previous = this.attempts.get(key)
-    if (reuse && previous?.starting) return previous.starting
+    if (reuse && previous?.starting) {
+      const result = await previous.starting
+      previous.controller.signal.throwIfAborted()
+      return result
+    }
     if (reuse && previous?.session) return reuse(previous.session)
 
     const attempt: Attempt<Session, Start> = { controller: new AbortController() }
@@ -55,13 +59,30 @@ export class QrSessions<Session extends { expiresAt: number }, Start, Result ext
         attempt.session = session
         return result
       })
-      return await attempt.starting
+      const result = await attempt.starting
+      attempt.controller.signal.throwIfAborted()
+      return result
     } catch (error) {
       if (this.attempts.get(key) === attempt) this.attempts.delete(key)
       throw error
     } finally {
       delete attempt.starting
     }
+  }
+
+  current(key: string): Readonly<Session> | undefined {
+    return this.lookup(key)?.session
+  }
+
+  /** Callback-driven connectors already have their result. Consume it before
+   * returning so the caller can queue the config write without yielding. */
+  pollSync(key: string, terminal: (session: Session) => Result | undefined, waiting = this.waiting): Result {
+    const session = this.lookup(key)?.session
+    if (!session) return { ...this.notStarted }
+    const result = terminal(session)
+    if (!result) return waiting(session)
+    this.cancel(key)
+    return result
   }
 
   async poll(

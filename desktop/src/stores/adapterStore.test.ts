@@ -15,6 +15,7 @@ describe('adapterStore IM pairing behavior', () => {
   const adaptersApi = {
     getConfig: vi.fn(),
     updateConfig: vi.fn(),
+    removePairedUser: vi.fn(),
     startWechatLogin: vi.fn(),
     pollWechatLogin: vi.fn(),
     startWhatsAppLogin: vi.fn(),
@@ -117,14 +118,20 @@ describe('adapterStore IM pairing behavior', () => {
       },
     })
 
+    const latest = {
+      ...useAdapterStore.getState().config.wechat,
+      pairedUsers: [
+        { userId: 'wx-user-2', displayName: 'User 2', pairedAt: 2 },
+        { userId: 'wx-user-3', displayName: 'User 3', pairedAt: 3 },
+      ],
+    }
+    adaptersApi.removePairedUser.mockResolvedValueOnce({ wechat: latest })
     await useAdapterStore.getState().removePairedUser('wechat', 'wx-user-1')
 
     expect(adaptersApi.unbindWechat).not.toHaveBeenCalled()
-    expect(adaptersApi.updateConfig).toHaveBeenCalledWith({
-      wechat: {
-        pairedUsers: [{ userId: 'wx-user-2', displayName: 'User 2', pairedAt: 2 }],
-      },
-    })
+    expect(adaptersApi.updateConfig).not.toHaveBeenCalled()
+    expect(adaptersApi.removePairedUser).toHaveBeenCalledWith('wechat', 'wx-user-1', 1)
+    expect(useAdapterStore.getState().config.wechat).toEqual(latest)
   })
 
   it('unbinds the WeChat account only through the explicit account action', async () => {
@@ -249,8 +256,10 @@ describe('adapterStore scan-to-bind flows', () => {
   }
 
   it.each([
+    ['pollDingtalkRegistration', 'unbindDingtalkBot', 'unbindDingtalk', { status: 'SUCCESS', config: { dingtalk: { clientId: 'old' } } }, { status: 'EXPIRED' }],
     ['pollFeishuRegistration', 'unbindFeishuApp', 'unbindFeishu', { status: 'success', config: { feishu: { appId: 'old' } } }, { status: 'not_started' }],
     ['pollWecomLogin', 'unbindWecomBot', 'unbindWecom', { wecom: { botId: 'old' } }, { connected: false, status: 'not_started' }],
+    ['pollQqLogin', 'unbindQqBot', 'unbindQq', { qq: { appId: 'old' } }, { connected: false, status: 'not_started' }],
     ['pollWechatLogin', 'unbindWechatAccount', 'unbindWechat', { wechat: { accountId: 'old' } }, { connected: false, status: 'not_started' }],
     ['pollWhatsAppLogin', 'unbindWhatsAppAccount', 'unbindWhatsApp', { whatsapp: { accountJid: 'old' } }, { connected: false, status: 'expired' }],
   ] as const)('ignores a late %s success after unbind', async (poll, unbind, apiCall, success, inactive) => {
@@ -270,6 +279,74 @@ describe('adapterStore scan-to-bind flows', () => {
     expect(adaptersApi[poll]).toHaveBeenCalledTimes(1)
     expect(useAdapterStore.getState().config).toEqual(cleared)
     expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['pollDingtalkRegistration', { status: 'SUCCESS', config: { dingtalk: { pairedUsers: [] } } }, { status: 'EXPIRED' }],
+    ['pollFeishuRegistration', { status: 'success', config: { feishu: { pairedUsers: [] } } }, { status: 'not_started' }],
+    ['pollWecomLogin', { wecom: { pairedUsers: [] } }, { connected: false }],
+    ['pollQqLogin', { qq: { pairedUsers: [] } }, { connected: false }],
+    ['pollWechatLogin', { telegram: { pairedUsers: [] } }, { connected: false }],
+    ['pollWhatsAppLogin', { whatsapp: { pairedUsers: [] } }, { connected: false }],
+  ] as const)('rejects a %s receipt read after credentials have been cleared', async (poll, receipt, inactive) => {
+    const restart = installDesktop()
+    adaptersApi[poll].mockResolvedValueOnce(receipt)
+    const { useAdapterStore } = await import('./adapterStore')
+    useAdapterStore.setState({ config: { defaultProjectDir: '/keep' } })
+    expect(await useAdapterStore.getState()[poll]('old')).toMatchObject(inactive)
+    expect(useAdapterStore.getState().config).toEqual({ defaultProjectDir: '/keep' })
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('shares one pending DingTalk poll across interval ticks and applies the result once', async () => {
+    const restart = installDesktop()
+    const pending = deferred<unknown>()
+    adaptersApi.pollDingtalkRegistration.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ status: 'EXPIRED' })
+    const { useAdapterStore } = await import('./adapterStore')
+    const poll = useAdapterStore.getState().pollDingtalkRegistration
+    const ticks = [poll('current'), poll('current')]
+    const success = { status: 'SUCCESS', config: { dingtalk: { clientId: 'bound' } } }
+    pending.resolve(success)
+    expect(await Promise.all(ticks)).toEqual([success, success])
+    expect(adaptersApi.pollDingtalkRegistration).toHaveBeenCalledTimes(1)
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a newer DingTalk scan after an earlier device code returns success', async () => {
+    const restart = installDesktop()
+    const late = deferred<unknown>()
+    adaptersApi.beginDingtalkRegistration.mockResolvedValueOnce({ deviceCode: 'new' })
+    adaptersApi.pollDingtalkRegistration.mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce({ status: 'SUCCESS', config: { dingtalk: { clientId: 'new' }, qq: { appId: 'stale' } } })
+    const { useAdapterStore } = await import('./adapterStore')
+    useAdapterStore.setState({ config: { qq: { appId: 'keep' } } })
+    const store = useAdapterStore.getState()
+    const pending = store.pollDingtalkRegistration('old')
+    const current = await store.beginDingtalkRegistration()
+    expect(await store.pollDingtalkRegistration(current.deviceCode)).toMatchObject({ status: 'SUCCESS' })
+    late.resolve({ status: 'SUCCESS', config: { dingtalk: { clientId: 'old' } } })
+    expect(await pending).toEqual({ status: 'EXPIRED' })
+    expect(useAdapterStore.getState().config).toEqual({ dingtalk: { clientId: 'new' }, qq: { appId: 'keep' } })
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['unbindSlackApp', 'unbindSlack', 'slack'],
+    ['unbindDingtalkBot', 'unbindDingtalk', 'dingtalk'],
+  ] as const)('does not undo QQ revocation with an older %s snapshot', async (unbind, request, platform) => {
+    const delayed = deferred<unknown>()
+    adaptersApi[request].mockReturnValueOnce(delayed.promise)
+    adaptersApi.unbindQq.mockResolvedValueOnce({ qq: { pairedUsers: [] } })
+    const { useAdapterStore } = await import('./adapterStore')
+    useAdapterStore.setState({ config: { qq: { appId: 'before' }, defaultProjectDir: '/current' } })
+    const store = useAdapterStore.getState()
+    const pending = store[unbind]()
+    await store.unbindQqBot()
+    delayed.resolve({ qq: { appId: 'before' }, [platform]: { pairedUsers: [] }, defaultProjectDir: '/old' })
+    await pending
+    expect(useAdapterStore.getState().config).toEqual({
+      qq: { pairedUsers: [] }, [platform]: { pairedUsers: [] }, defaultProjectDir: '/current',
+    })
   })
 
   it('keeps WeChat gateway progress and applies only the replacement account', async () => {
@@ -477,18 +554,105 @@ describe('adapterStore scan-to-bind flows', () => {
     expect(useAdapterStore.getState().config).toEqual({})
   })
 
-  it('forwards a rotated QQ QR image to the caller', async () => {
+  it('rejects a QQ start that returns after unbind', async () => {
+    const old = deferred<unknown>()
+    adaptersApi.startQqLogin.mockReturnValueOnce(old.promise)
+    adaptersApi.unbindQq.mockResolvedValueOnce({})
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    const start = store.startQqLogin()
+    await store.unbindQqBot()
+    old.resolve({ sessionKey: 'old', verificationUrl: 'https://qq.example/old' })
+    await expect(start).rejects.toMatchObject({ name: 'AbortError' })
+    expect(await store.pollQqLogin('old')).toEqual({ connected: false, status: 'not_started' })
+    expect(adaptersApi.pollQqLogin).not.toHaveBeenCalled()
+  })
+
+  it('discards a late QQ rotation and applies the replacement only once across an outstanding unbind', async () => {
+    const restart = installDesktop()
+    const old = deferred<unknown>()
+    const cleared = deferred<unknown>()
+    adaptersApi.unbindQq.mockReturnValueOnce(cleared.promise)
+    adaptersApi.startQqLogin.mockResolvedValueOnce({ sessionKey: 'new' })
+    adaptersApi.pollQqLogin.mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ qq: { appId: 'new' }, feishu: { appId: 'stale' } })
+    const { useAdapterStore } = await import('./adapterStore')
+    useAdapterStore.setState({ config: { feishu: { appId: 'keep' } } })
+    const store = useAdapterStore.getState()
+    const pending = store.pollQqLogin('old')
+    const unbind = store.unbindQqBot()
+    const next = await store.startQqLogin()
+    old.resolve({ connected: false, status: 'waiting', verificationUrl: 'https://qq.example/old', qrDataUrl: 'old' })
+    const rotated = await pending
+    const result = await store.pollQqLogin(next.sessionKey)
+    cleared.resolve({ qq: { pairedUsers: [] } })
+    await unbind
+    expect(rotated).toEqual({ connected: false, status: 'not_started' })
+    expect(result).toEqual({ connected: true })
+    expect(await store.pollQqLogin(next.sessionKey)).toEqual({ connected: false, status: 'not_started' })
+    expect(useAdapterStore.getState().config).toEqual({ qq: { appId: 'new' }, feishu: { appId: 'keep' } })
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('acknowledges only received QQ rotations and ignores an older concurrent receipt', async () => {
+    const late = deferred<unknown>()
+    const rotated = { connected: false, status: 'waiting', verificationUrl: 'https://qq.example/new', qrRevision: 2 }
+    adaptersApi.pollQqLogin.mockRejectedValueOnce(new Error('lost'))
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(rotated)
+      .mockResolvedValue({ connected: false, status: 'waiting' })
+    adaptersApi.startQqLogin.mockResolvedValueOnce({ sessionKey: 'next' })
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    await expect(store.pollQqLogin('current')).rejects.toThrow('lost')
+    const pending = store.pollQqLogin('current')
+    expect(await store.pollQqLogin('current')).toMatchObject({ verificationUrl: rotated.verificationUrl, qrDataUrl: '' })
+    late.resolve({ ...rotated, verificationUrl: 'https://qq.example/old', qrRevision: 1 })
+    expect(await pending).not.toHaveProperty('verificationUrl')
+    await store.pollQqLogin('current')
+    await store.startQqLogin()
+    await store.pollQqLogin('next')
+    expect(adaptersApi.pollQqLogin.mock.calls).toEqual([
+      ['current', 0], ['current', 0], ['current', 0], ['current', 2], ['next', 0],
+    ])
+  })
+
+  it('forwards a rotated QQ QR image and its link together', async () => {
     adaptersApi.pollQqLogin.mockResolvedValue({
       connected: false,
       status: 'waiting',
       message: 'scan it',
       qrDataUrl: 'data:image/png;base64,rotated',
+      verificationUrl: 'https://qq.example/rotated',
     })
     const { useAdapterStore } = await import('./adapterStore')
 
     const result = await useAdapterStore.getState().pollQqLogin('session-1')
 
     expect(result.qrDataUrl).toBe('data:image/png;base64,rotated')
+    expect(result.verificationUrl).toBe('https://qq.example/rotated')
+  })
+
+  it('clears the previous QQ image on a URL-only rotation and keeps the current code on a plain wait', async () => {
+    adaptersApi.pollQqLogin
+      .mockResolvedValueOnce({ connected: false, status: 'waiting', verificationUrl: 'https://qq.example/new' })
+      .mockResolvedValueOnce({ connected: false, status: 'waiting' })
+    const { useAdapterStore } = await import('./adapterStore')
+    const store = useAdapterStore.getState()
+    expect(await store.pollQqLogin('current')).toMatchObject({
+      verificationUrl: 'https://qq.example/new', qrDataUrl: '',
+    })
+    const waiting = await store.pollQqLogin('current')
+    expect(waiting.qrDataUrl).toBeUndefined()
+    expect(waiting.verificationUrl).toBeUndefined()
+  })
+
+  it('removes the old QQ link when only a replacement image is available', async () => {
+    adaptersApi.pollQqLogin.mockResolvedValueOnce({ connected: false, status: 'waiting', qrDataUrl: 'new-image' })
+    const { useAdapterStore } = await import('./adapterStore')
+    expect(await useAdapterStore.getState().pollQqLogin('current')).toMatchObject({
+      qrDataUrl: 'new-image', verificationUrl: '',
+    })
   })
 
   it.each([

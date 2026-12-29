@@ -1465,15 +1465,30 @@ async function deleteSession(sessionId: string, context: ApiRequestContext): Pro
   return finishSessionDeletion(sessionId, context)
 }
 
-async function finishSessionDeletion(sessionId: string, context: ApiRequestContext): Promise<Response> {
-  closeSessionConnection(sessionId, 'session deleted')
-  await context.retireSession?.(sessionId)
-  emitSessionTurnEvent({ type: 'deleted', sessionId })
-  cleanupAdapterSessionMappings(sessionId)
+// The transcript is gone. A failed observer must not turn this into a
+// retryable DELETE or prevent the other owners from retiring their state.
+async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestContext) {
+  const cleanupFailures: Array<{ sessionId: string; stage: string }> = []
+  if (!sessionIds.length) return {}
   recentProjectsCache = null
-  // A deleted lead ends its reviewed team for good; Stop and lead restarts only pause it.
-  void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
-  return Response.json({ ok: true })
+  for (const sessionId of sessionIds) {
+    const report = (stage: string) => {
+      cleanupFailures.push({ sessionId, stage })
+      console.warn(`[Sessions] Deleted ${sessionId}, but ${stage} cleanup failed`)
+    }
+    try { closeSessionConnection(sessionId, 'session deleted') } catch { report('socket') }
+    try { await context.retireSession?.(sessionId) } catch { report('runtime') }
+    try { emitSessionTurnEvent({ type: 'deleted', sessionId }) } catch { report('observer') }
+    try { cleanupAdapterSessionMappings(sessionId) } catch { report('adapter') }
+    // A deleted lead ends its reviewed team for good; Stop and lead restarts only pause it.
+    void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
+  }
+  return cleanupFailures.length ? { cleanupFailures } : {}
+}
+
+async function finishSessionDeletion(sessionId: string, context: ApiRequestContext): Promise<Response> {
+  const cleanup = await cleanupDeletedSessions([sessionId], context)
+  return Response.json({ ok: true, ...cleanup })
 }
 
 async function batchDeleteSessions(req: Request, context: ApiRequestContext): Promise<Response> {
@@ -1492,21 +1507,13 @@ async function batchDeleteSessions(req: Request, context: ApiRequestContext): Pr
     conversationService.unmarkSessionsDeleted(result.failures.map((failure) => failure.sessionId))
   }
 
-  for (const sessionId of result.successes) {
-    closeSessionConnection(sessionId, 'session deleted')
-    await context.retireSession?.(sessionId)
-    emitSessionTurnEvent({ type: 'deleted', sessionId })
-    cleanupAdapterSessionMappings(sessionId)
-    void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
-  }
-  if (result.successes.length > 0) {
-    recentProjectsCache = null
-  }
+  const cleanup = await cleanupDeletedSessions(result.successes, context)
 
   return Response.json({
     ok: result.failures.length === 0,
     successes: result.successes,
     failures: result.failures,
+    ...cleanup,
   })
 }
 

@@ -7,10 +7,9 @@
 
 import * as fs from 'fs/promises'
 import * as path from 'path'
-import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
-import * as crypto from 'crypto'
+import { lock, replaceLockedFile, withLease } from '../../utils/lockfile.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { adapterCredentialFields } from '../../../adapters/common/config.js'
+import { adapterCredentialFields, getAdapterConfigPath, type AdapterPlatform } from '../../../adapters/common/config.js'
 
 export type PairedUser = {
   userId: string | number
@@ -102,11 +101,6 @@ export type AdapterFileConfig = {
   }
 }
 
-function getConfigPath(): string {
-  const configDir = getEchoFlowConfigDir()
-  return path.join(configDir, 'adapters.json')
-}
-
 function maskSecret(value: string | undefined): string | undefined {
   if (!value) return value
   if (value.length <= 4) return '****'
@@ -146,19 +140,23 @@ function validateCredentialPatch(current: AdapterFileConfig, patch: Partial<Adap
   }
 }
 
+// WhatsApp swaps its credential directory around the config write under the same lease.
+type WhatsAppAuthChange = (current: AdapterFileConfig['whatsapp'], persist: () => Promise<void>) => Promise<void>
+
 class AdapterService {
   private updateQueue: Promise<void> = Promise.resolve()
 
   /** 读取原始配置（不脱敏） */
   async getRawConfig(): Promise<AdapterFileConfig> {
     try {
-      const raw = await fs.readFile(getConfigPath(), 'utf-8')
+      const raw = await fs.readFile(getAdapterConfigPath(), 'utf-8')
       return JSON.parse(raw) as AdapterFileConfig
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return {}
       }
-      console.error('[AdapterService] Failed to read adapter config:', err)
+      // JSON.parse can quote a credential from the malformed input in its error.
+      console.error('[AdapterService] Failed to read adapter config:', err instanceof SyntaxError ? 'Invalid JSON' : err)
       throw ApiError.internal('Failed to read adapter config')
     }
   }
@@ -197,13 +195,39 @@ class AdapterService {
   }
 
   /** 更新配置（浅合并，敏感字段如果是脱敏值则保留原值） */
-  async updateConfig(patch: Partial<AdapterFileConfig>): Promise<void> {
-    const update = this.updateQueue.then(() => this.applyConfigPatch(patch))
+  async updateConfig(patch: Partial<AdapterFileConfig>, changeAuth?: WhatsAppAuthChange): Promise<void> {
+    return this.enqueueChange(() => this.applyConfigPatch(patch, changeAuth))
+  }
+
+  removePairedUser(platform: AdapterPlatform, userId: string | number, pairedAt: number | null): Promise<void> {
+    return this.enqueueChange(async () => {
+      const current = await this.getRawConfig()
+      const settings = current[platform]
+      if (!settings?.pairedUsers) return
+      const remaining = settings.pairedUsers.filter(user => {
+        if (String(user.userId) !== String(userId)) return true
+        if ((user.pairedAt ?? null) !== pairedAt) throw ApiError.conflict('Pairing changed. Refresh before removing it.')
+        return false
+      })
+      if (remaining.length === settings.pairedUsers.length) return
+      settings.pairedUsers = remaining
+      await this.writeConfig(current)
+    })
+  }
+
+  private enqueueChange(change: () => Promise<void>): Promise<void> {
+    const update = this.updateQueue.then(async () => {
+      const file = getAdapterConfigPath()
+      await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+      await withLease(onCompromised => lock(file, {
+        realpath: false, onCompromised, retries: { retries: 20, minTimeout: 10, maxTimeout: 25 },
+      }), change)
+    })
     this.updateQueue = update.catch(() => {})
     return update
   }
 
-  private async applyConfigPatch(patch: Partial<AdapterFileConfig>): Promise<void> {
+  private async applyConfigPatch(patch: Partial<AdapterFileConfig>, changeAuth?: WhatsAppAuthChange): Promise<void> {
     const current = await this.getRawConfig()
     validateCredentialPatch(current, patch)
 
@@ -250,24 +274,14 @@ class AdapterService {
       pairing: patch.pairing !== undefined ? { ...current.pairing, ...patch.pairing } : current.pairing,
     }
 
+    if (changeAuth) return changeAuth(current.whatsapp, () => this.writeConfig(merged))
     await this.writeConfig(merged)
   }
 
   private async writeConfig(data: AdapterFileConfig): Promise<void> {
-    const filePath = getConfigPath()
-    const dir = path.dirname(filePath)
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 })
-
-    const tmpFile = `${filePath}.tmp.${crypto.randomUUID()}`
     try {
-      await fs.writeFile(tmpFile, JSON.stringify(data, null, 2) + '\n', {
-        encoding: 'utf-8',
-        mode: 0o600,
-      })
-      await fs.rename(tmpFile, filePath)
-      await fs.chmod(filePath, 0o600).catch(() => {})
+      await replaceLockedFile(getAdapterConfigPath(), JSON.stringify(data, null, 2) + '\n')
     } catch (err) {
-      await fs.unlink(tmpFile).catch(() => {})
       console.error('[AdapterService] Failed to write adapter config:', err)
       throw ApiError.internal('Failed to write adapter config')
     }
