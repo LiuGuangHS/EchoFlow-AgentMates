@@ -205,7 +205,13 @@ function describeSandboxRemainder(directory: string) {
  * retry; anything still in the way (macOS runners have reported EROFS) becomes a
  * warning. The sandbox lives under the OS temp dir, so nothing user-owned leaks.
  */
-export function removeTestSandbox(directory: string, label: string, warn: (message: string) => void = console.warn) {
+export function removeTestSandbox(
+  directory: string,
+  label: string,
+  warn: (message: string) => void = console.warn,
+  assertOwned?: () => void,
+) {
+  assertOwned?.()
   let initialError: unknown
   try {
     rmSync(directory, { recursive: true, force: true })
@@ -215,8 +221,10 @@ export function removeTestSandbox(directory: string, label: string, warn: (messa
   }
   let stage = 'open-directory-tree'
   try {
+    assertOwned?.()
     openDirectoryTree(directory)
     stage = 'retry-rm'
+    assertOwned?.()
     rmSync(directory, { recursive: true, force: true })
   } catch (error) {
     const prefix = process.env.GITHUB_ACTIONS === 'true' ? '::warning::' : ''

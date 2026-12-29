@@ -25,11 +25,14 @@ function cleanupCommand(command: string, args: string[], env: Record<string, str
 function sandboxImageDevices(sandboxHome: string, env: Record<string, string>) {
   const plist = cleanupCommand('/usr/bin/hdiutil', ['info', '-plist'], env)
   // hdiutil includes data/date values which plutil cannot convert to JSON.
-  // Python's isolated stdlib parser extracts only the mounted-device metadata.
+  // plistlib seeks when detecting the format. macOS supplies a non-seekable
+  // pipe, so parse the bounded hdiutil output from bytes.
   const parser = [
     'import json, plistlib, sys',
     'images = plistlib.loads(sys.stdin.buffer.read())["images"]',
-    'json.dump([image["system-entities"] for image in images], sys.stdout)',
+    'def device(entity):',
+    '    return {k: v for k, v in entity.items() if k in ("mount-point", "dev-entry")}',
+    'json.dump([[device(e) for e in image["system-entities"]] for image in images], sys.stdout)',
   ].join('\n')
   const images: unknown = JSON.parse(cleanupCommand('/usr/bin/python3', ['-I', '-c', parser], {}, plist))
   if (!Array.isArray(images)) throw new Error('invalid hdiutil image list')
@@ -106,8 +109,7 @@ export async function runSwiftChecks(options: {
       }
     }
     try {
-      assertOwnedSandbox()
-      const failure = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning = message })
+      const failure = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning = message }, assertOwnedSandbox)
       if (failure && (failure.error as NodeJS.ErrnoException)?.code === 'EROFS') {
         assertOwnedSandbox()
         // Xcode mounts MetalToolchain images beneath its sandboxed HOME. rm and
@@ -115,14 +117,20 @@ export async function runSwiftChecks(options: {
         const env = createSandboxedTestEnvironment(sandboxHome, { CFFIXED_USER_HOME: sandboxHome }, {})
         const devices = sandboxImageDevices(sandboxHome, env)
         if (devices.length === 0) throw new Error('no owned disk image found; retaining sandbox')
-        for (const device of devices) {
+        for (const [index, device] of devices.entries()) {
+          // Device numbers can be reused as soon as an image is detached.
+          if (index > 0) {
+            assertOwnedSandbox()
+            if (!sandboxImageDevices(sandboxHome, env).includes(device)) {
+              throw new Error('disk image ownership changed; refusing detach')
+            }
+          }
           assertOwnedSandbox()
           cleanupCommand('/usr/bin/hdiutil', ['detach', device], env)
         }
         assertOwnedSandbox()
         if (sandboxImageDevices(sandboxHome, env).length !== 0) throw new Error('sandbox disk image remains mounted after detach')
-        assertOwnedSandbox()
-        const retry = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning += `; after-detach=${message}` })
+        const retry = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning += `; after-detach=${message}` }, assertOwnedSandbox)
         if (retry) throw new Error('sandbox removal still failed after detach')
         console.log(`[swift-checks] detached ${devices.length} sandbox disk image(s) and removed sandbox after EROFS`)
         cleanupWarning = ''
