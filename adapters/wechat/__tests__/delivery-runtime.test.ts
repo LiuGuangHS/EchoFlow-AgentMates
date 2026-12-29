@@ -1511,6 +1511,23 @@ it('keeps one client ID across explicit context rejection, fallback and server r
   expect(new Set(attempts.map(msg => msg.client_id)).size).toBe(1)
 })
 
+it('locks an approval after a malformed context fallback receipt, even across restart and /retry', async () => {
+  await setContext()
+  replies.push(Response.json({ ret: 0, errcode: -14 }), Response.json({ ret: 0, errcode: '40001' }))
+  await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow('invalid receipt')
+  expect(attempts).toHaveLength(2)
+  expect(attempts[0]!.context_token).toBe('fixture-context')
+  expect(attempts[1]!.context_token).toBeUndefined()
+  expect(attempts[1]!.client_id).toBe(attempts[0]!.client_id)
+
+  await restart()
+  await runtime.handleServerMessage(chat, snapshot)
+  await runtime.handleServerMessage(chat, request)
+  expect(await command('/delivery')).toContain('已确认 0，明确拒绝 0，未知 1')
+  expect(await command('/retry')).toContain('审批投递状态待核对')
+  expect(approvalRecipients(request.requestId)).toEqual([chat, chat])
+})
+
 it.each([
   ['disconnect', new Error('connection lost')],
   ['gateway failure', new Response('unavailable', { status: 503 })],

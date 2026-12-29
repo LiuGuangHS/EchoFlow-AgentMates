@@ -155,6 +155,7 @@ export async function startWechatLoginWithQr(opts: {
   sessionKey?: string
   botType?: string
 } = {}): Promise<WechatQrStartResult> {
+  if (opts.force && !opts.sessionKey) cancelAllWechatLogins()
   const sessionKey = opts.sessionKey || crypto.randomUUID()
   const botType = opts.botType || WECHAT_DEFAULT_BOT_TYPE
   return activeLogins.start(sessionKey, async signal => {

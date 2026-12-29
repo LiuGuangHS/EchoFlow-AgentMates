@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { buildClientVersion, extractWechatText, getWechatUpdates, sendWechatText, sendWechatTyping } from '../protocol.js'
+import {
+  buildClientVersion, cancelAllWechatLogins, extractWechatText, getWechatUpdates, pollWechatLoginWithQr,
+  sendWechatText, sendWechatTyping, startWechatLoginWithQr, type WechatQrPollResult,
+} from '../protocol.js'
 import { collectWechatMediaCandidates, WechatMediaService } from '../media.js'
 import { AttachmentStore } from '../../common/attachment/attachment-store.js'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -11,6 +14,115 @@ const originalFetch = globalThis.fetch
 
 afterEach(() => {
   globalThis.fetch = originalFetch
+})
+
+describe('WeChat QR binding', () => {
+  afterEach(cancelAllWechatLogins)
+
+  function qr(code: string) {
+    return Response.json({ qrcode: code, qrcode_img_content: `https://fixture.invalid/${code}` })
+  }
+
+  function mockQrRequests(...responses: Array<Response | Promise<Response>>) {
+    const requests: Array<{ url: URL; signal?: AbortSignal | null }> = []
+    globalThis.fetch = (async (input, init) => {
+      requests.push({ url: new URL(String(input)), signal: init?.signal })
+      const response = responses.shift()
+      if (!response) throw Error('Unexpected QR request')
+      return response
+    }) as typeof fetch
+    return requests
+  }
+
+  it('does not overwrite a replacement account when the previous scan confirms late', async () => {
+    const late = Promise.withResolvers<Response>()
+    const requests = mockQrRequests(qr('old'), late.promise, qr('new'),
+      Response.json({ status: 'confirmed', ilink_bot_id: 'new', bot_token: 'fixture-new' }))
+    const saved: WechatQrPollResult[] = []
+    const poll = (sessionKey: string) => pollWechatLoginWithQr({
+      sessionKey, onSuccess: async credentials => { saved.push(credentials) },
+    })
+    const old = await startWechatLoginWithQr({ force: true })
+    const pending = poll(old.sessionKey)
+    try {
+      const replacement = await startWechatLoginWithQr({ force: true })
+      expect(replacement.sessionKey).not.toBe(old.sessionKey)
+      expect(await poll(replacement.sessionKey)).toMatchObject({ connected: true, accountId: 'new' })
+    } finally {
+      late.resolve(Response.json({ status: 'confirmed', ilink_bot_id: 'old', bot_token: 'fixture-old' }))
+      await pending
+    }
+    expect(saved.map(result => result.accountId)).toEqual(['new'])
+    expect(await pending).toMatchObject({ connected: false, status: 'not_started' })
+    expect(requests[1]!.signal?.aborted).toBe(true)
+    expect(await poll(old.sessionKey)).toMatchObject({ connected: false, status: 'not_started' })
+    expect(requests).toHaveLength(4)
+  })
+
+  it('keeps the redirected gateway across an outage and commits a concurrent confirmation only once', async () => {
+    const requests = mockQrRequests(
+      qr('scan+/='),
+      Response.json({ status: 'scaned_but_redirect', redirect_host: 'gateway.fixture.invalid' }),
+      new Response('unavailable', { status: 503 }),
+      Response.json({ status: 'scaned' }),
+      Response.json({ status: 'confirmed', ilink_bot_id: 'bot', ilink_user_id: 'owner', bot_token: 'fixture-token' }),
+    )
+    const { sessionKey, qrcodeUrl } = await startWechatLoginWithQr({ force: true })
+    const saved: WechatQrPollResult[] = []
+    const poll = () => pollWechatLoginWithQr({ sessionKey, onSuccess: async result => { saved.push(result) } })
+    expect(await poll()).toMatchObject({ connected: false, status: 'scaned_but_redirect' })
+    expect(await poll()).toMatchObject({ connected: false, status: 'wait' })
+    expect(await startWechatLoginWithQr({ sessionKey })).toMatchObject({ qrcodeUrl, sessionKey })
+    expect(await poll()).toMatchObject({ connected: false, status: 'scaned' })
+    expect(saved).toHaveLength(0)
+    const [confirmed, concurrent] = await Promise.all([poll(), poll()])
+    expect(concurrent).toMatchObject({ connected: false, status: 'scaned' })
+    expect(confirmed).toMatchObject({
+      connected: true, status: 'confirmed', accountId: 'bot', userId: 'owner',
+      botToken: 'fixture-token', baseUrl: 'https://gateway.fixture.invalid',
+    })
+    expect(await poll()).toMatchObject({ connected: false, status: 'not_started' })
+    expect(saved).toEqual([confirmed])
+    expect(requests).toHaveLength(5)
+    for (const { url } of requests.slice(2)) {
+      expect(url.origin + url.pathname).toBe('https://gateway.fixture.invalid/ilink/bot/get_qrcode_status')
+      expect(url.searchParams.get('qrcode')).toBe('scan+/=')
+    }
+  })
+
+  it('cancels the unfinished confirmation body on unbind instead of resuming the poll', async () => {
+    const reading = Promise.withResolvers<void>()
+    let cancelled = false
+    const body = new ReadableStream({
+      pull() { reading.resolve() },
+      cancel() { cancelled = true },
+    }, { highWaterMark: 0 })
+    const requests = mockQrRequests(qr('pending'), new Response(body))
+    const { sessionKey } = await startWechatLoginWithQr({ force: true })
+    const pending = pollWechatLoginWithQr({ sessionKey })
+    await reading.promise
+    cancelAllWechatLogins()
+    expect(await pending).toMatchObject({ connected: false, status: 'not_started' })
+    expect(cancelled).toBe(true)
+    expect(await pollWechatLoginWithQr({ sessionKey })).toMatchObject({ connected: false, status: 'not_started' })
+    expect(requests).toHaveLength(2)
+  })
+
+  it.each([
+    { status: 'expired' },
+    { status: 'confirmed', bot_token: 'fixture-incomplete' },
+  ])('retires an unusable QR result without saving credentials: %j', async receipt => {
+    const requests = mockQrRequests(qr('invalid'), Response.json(receipt))
+    const { sessionKey } = await startWechatLoginWithQr({ force: true })
+    const saved: WechatQrPollResult[] = []
+    const poll = () => pollWechatLoginWithQr({ sessionKey, onSuccess: async result => { saved.push(result) } })
+    const result = await poll()
+    expect(result).toMatchObject({ connected: false, status: receipt.status })
+    expect(result.botToken).toBeUndefined()
+    expect(await poll()).toMatchObject({ connected: false, status: 'not_started' })
+    expect(saved).toHaveLength(0)
+    expect(requests).toHaveLength(2)
+  })
 })
 
 describe('WeChat protocol helpers', () => {
