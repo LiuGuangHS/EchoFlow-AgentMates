@@ -731,26 +731,20 @@ describe('coverage gate helpers', () => {
 
 describe('coverage gate scope and process reporting', () => {
   async function fixture(options: {
-    strategy: 'explicit-base' | 'dirty-worktree' | 'branch-fallback' | 'staged-only' | 'none'
+    strategy: 'explicit-base' | 'dirty-worktree' | 'branch-fallback' | 'staged-only' | 'none' | 'reporters-only'
     missingSources?: Record<string, string>
     signal?: 'root-server' | 'adapters' | 'desktop'
     baseRef?: string
     missingDesktopLcov?: boolean
   }) {
     const root = mkdtempSync(join(tmpdir(), 'agentmates-coverage-scope-'))
-    const git = (...args: string[]) => {
-      const result = Bun.spawnSync(['git', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' })
-      expect(result.exitCode).toBe(0)
-      return new TextDecoder().decode(result.stdout).trim()
-    }
-    let spawn: ReturnType<typeof spyOn> | undefined
-    try {
-      for (const directory of ['src/server', 'src/tools', 'src/utils', 'src/services', 'adapters', 'desktop']) {
-        mkdirSync(join(root, directory), { recursive: true })
+    const files = ['src/server/routes.ts', 'src/tools/tool.ts', 'src/utils/util.ts', 'src/services/runtime.ts']
+    function prepareDiff() {
+      const git = (...args: string[]) => {
+        const result = Bun.spawnSync(['git', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' })
+        expect(result.exitCode).toBe(0)
+        return new TextDecoder().decode(result.stdout).trim()
       }
-      const files = ['src/server/routes.ts', 'src/tools/tool.ts', 'src/utils/util.ts', 'src/services/runtime.ts']
-      for (const file of files) writeFileSync(join(root, file), 'export const first = 1\nexport const second = 2\n')
-      writeFileSync(join(root, 'src/fixture.test.ts'), '')
       git('init', '-b', 'main')
       git('config', 'user.name', 'Coverage Fixture')
       git('config', 'user.email', 'coverage@example.invalid')
@@ -778,8 +772,19 @@ describe('coverage gate scope and process reporting', () => {
         writeFileSync(join(root, files[1]!), 'export const first = 1\nexport const unstaged = 5\n')
       }
       writeFileSync(join(root, 'src/server/untracked.ts'), 'export const untracked = true\n')
+      return base
+    }
+    let spawn: ReturnType<typeof spyOn> | undefined
+    try {
+      for (const directory of ['src/server', 'src/tools', 'src/utils', 'src/services', 'adapters', 'desktop']) {
+        mkdirSync(join(root, directory), { recursive: true })
+      }
+      for (const file of files) writeFileSync(join(root, file), 'export const first = 1\nexport const second = 2\n')
+      writeFileSync(join(root, 'src/fixture.test.ts'), '')
+      const base = options.strategy === 'reporters-only' ? undefined : prepareDiff()
       const thresholdsPath = join(root, 'thresholds.json')
-      writeFileSync(thresholdsPath, JSON.stringify({ schemaVersion: 1, minimums: {}, changedLines: { minimumPercent: 90 } }))
+      const changedLines = base === undefined ? undefined : { minimumPercent: 90 }
+      writeFileSync(thresholdsPath, JSON.stringify({ schemaVersion: 1, minimums: {}, changedLines }))
       spawn = spyOn(coverageRuntime, 'spawn').mockImplementation((_command, config) => {
         expect(fstatSync(config.stdout).isFile()).toBe(true)
         expect(config.stderr).toBe(config.stdout)
@@ -818,6 +823,26 @@ describe('coverage gate scope and process reporting', () => {
       rmSync(root, { recursive: true, force: true })
     }
   }
+
+  test.each([
+    ['true', 'lcovonly'],
+    ['false', 'lcov'],
+  ])('keeps desktop LCOV and limits HTML to local runs with GITHUB_ACTIONS=%s', async (actions, reporter) => {
+    const original = process.env.GITHUB_ACTIONS
+    try {
+      process.env.GITHUB_ACTIONS = actions
+      const { report } = await fixture({ strategy: 'reporters-only' })
+      const desktop = report.suites.find(suite => suite.id === 'desktop')
+      expect(desktop?.status).toBe('passed')
+      expect(desktop?.command.filter(arg => arg.startsWith('--coverage.reporter='))).toEqual([
+        '--coverage.reporter=json-summary',
+        `--coverage.reporter=${reporter}`,
+      ])
+    } finally {
+      if (original === undefined) delete process.env.GITHUB_ACTIONS
+      else process.env.GITHUB_ACTIONS = original
+    }
+  })
 
   test.each([
     ['explicit-base', ['src/server/routes.ts'], { committed: true, staged: false, unstaged: false, untracked: false }],

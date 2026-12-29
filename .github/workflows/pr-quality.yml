@@ -636,7 +636,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: coverage-report
-          path: artifacts/coverage/
+          path: |
+            artifacts/coverage/
+            !artifacts/coverage/**/lcov-report/**
           retention-days: 14
 
   pr-quality-technical:
@@ -660,7 +662,7 @@ jobs:
       - persistence-checks
       - docs-checks
     if: ${{ always() && !github.event.label }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Require every selected quality job to pass
         env:

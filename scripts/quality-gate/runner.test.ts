@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { Lexer, Parser, type Tokens } from 'marked'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -1122,6 +1123,7 @@ describe('renderMarkdownReport', () => {
   })
 
   test('renders impact and coverage summaries in one markdown report', () => {
+    const windowsLog = '\\\\build\\artifacts\\.ci\\coverage.log'
     const report: QualityGateReport = {
       schemaVersion: 1,
       runId: 'example',
@@ -1144,7 +1146,7 @@ describe('renderMarkdownReport', () => {
           status: 'passed',
           command: ['bun', 'run', 'check:coverage'],
           durationMs: 2500,
-          logPath: '/tmp/coverage.log',
+          logPath: windowsLog,
         },
       ],
       impact: {
@@ -1169,6 +1171,11 @@ describe('renderMarkdownReport', () => {
             branches: { pct: 75, covered: 15, total: 20 },
             statements: { pct: 82, covered: 82, total: 100 },
           },
+          {
+            id: 'windows',
+            title: 'Desktop | CI\r\nC:\\build\\|D:\\logs\\\rWindows\nx64',
+            status: 'passed',
+          },
         ],
       },
       artifacts: [{ title: 'Coverage report markdown', path: '/tmp/coverage-report.md' }],
@@ -1183,6 +1190,18 @@ describe('renderMarkdownReport', () => {
     expect(markdown).toContain('Changed files: 3')
     expect(markdown).toContain('| Desktop React | passed | 82% (82/100)')
     expect(markdown).toContain('Coverage report markdown: /tmp/coverage-report.md')
+
+    const renderRow = (row: Tokens.TableCell[]) => row.map(cell => Parser.parseInline(cell.tokens))
+    const tables = Lexer.lex(markdown, { gfm: true })
+      .filter((token): token is Tokens.Table => token.type === 'table')
+      .map(table => table.rows.map(renderRow))
+    expect(tables).toEqual([
+      [['coverage', 'unknown', '-', 'passed', '-', 'Coverage', 'no', '2.5s', windowsLog]],
+      [
+        ['Desktop React', 'passed', '82% (82/100)', '80% (8/10)', '75% (15/20)', '82% (82/100)'],
+        ['Desktop | CI<br>C:\\build\\|D:\\logs\\<br>Windows<br>x64', 'passed', '-', '-', '-', '-'],
+      ],
+    ])
   })
 
   test('renders JUnit report for CI test-summary consumers', () => {

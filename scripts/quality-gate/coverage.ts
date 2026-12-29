@@ -1116,7 +1116,8 @@ export async function runCoverageGate(options: {
       '--run',
       '--coverage',
       '--coverage.reporter=json-summary',
-      '--coverage.reporter=lcov',
+      // Istanbul's lcov reporter also writes an HTML copy of every covered file.
+      process.env.GITHUB_ACTIONS === 'true' ? '--coverage.reporter=lcovonly' : '--coverage.reporter=lcov',
       `--coverage.reportsDirectory=${join(outputDir, 'desktop')}`,
       '--testTimeout=20000',
     ],

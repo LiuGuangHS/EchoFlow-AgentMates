@@ -132,11 +132,12 @@ type CleanupSpawn = (
   options: childProcess.SpawnSyncOptionsWithStringEncoding,
 ) => childProcess.SpawnSyncReturns<string>
 
-describe('Swift sandbox disk image lifecycle', () => {
+describe('Swift sandbox disk image lifecycle with non-seekable plist input', () => {
   test.skipIf(process.platform === 'win32').each([
     'success', 'failed-swift', 'busy', 'info-failure', 'invalid-plist', 'still-mounted',
     'outside', 'sibling', 'mixed', 'symlink-escape', 'invalid-device', 'replacement',
-    'replacement-directory', 'other-error', 'cleanup-failure', 'parser-failure', 'invalid-json', 'changed-after-first-detach',
+    'replacement-directory', 'other-error', 'cleanup-failure', 'parser-failure', 'invalid-json',
+    'changed-after-first-detach', 'changed-during-recheck',
   ])('detaches only sandbox-owned images and preserves failures: %s', async scenario => {
     const outside = mkdtempSync(join(tmpdir(), 'swift-image-external-'))
     writeFileSync(join(outside, 'keep'), 'external fixture')
@@ -144,6 +145,11 @@ describe('Swift sandbox disk image lifecycle', () => {
     let sibling = ''
     let plist = ''
     let infos = 0
+    const replaceSandbox = () => {
+      fs.renameSync(home, join(outside, 'original-sandbox'))
+      if (scenario === 'replacement') symlinkSync(outside, home, 'dir')
+      else mkdirSync(home)
+    }
     const commands: string[][] = []
     const originalRemove = fs.rmSync
     const cleanupProcess: { spawnSync: CleanupSpawn } = childProcess
@@ -165,7 +171,9 @@ describe('Swift sandbox disk image lifecycle', () => {
         expect(options.env).toEqual({})
         if (scenario === 'parser-failure') return result('', 1, 'fixture parser failed')
         if (scenario === 'invalid-json') return result('not json')
-        return originalSpawn(command, args, options)
+        return originalSpawn('/bin/bash', [
+          '-o', 'pipefail', '-c', '/bin/cat | "$@"', 'plist-pipe', command, ...args,
+        ], options)
       }
       expect(command).toBe('/usr/bin/hdiutil')
       expect(options.env?.HOME).toBe(home)
@@ -177,13 +185,11 @@ describe('Swift sandbox disk image lifecycle', () => {
         infos++
         if (scenario === 'info-failure') return result('', 1, 'fixture info failed')
         if (scenario === 'invalid-plist') return result('<plist><dict>')
+        if (scenario === 'changed-during-recheck' && infos === 2) replaceSandbox()
         return result(infos === 1 || scenario === 'still-mounted' ? plist : document([]))
       }
       expect(args).toEqual(['detach', '/dev/disk9s1'])
-      if (scenario === 'changed-after-first-detach') {
-        fs.renameSync(home, join(outside, 'original-sandbox'))
-        mkdirSync(home)
-      }
+      if (scenario === 'changed-after-first-detach') replaceSandbox()
       return scenario === 'busy' ? result('', 1, 'fixture resource busy') : result()
     })
     const exit = scenario === 'success' || scenario === 'busy' ? 0 : 7
@@ -211,9 +217,8 @@ describe('Swift sandbox disk image lifecycle', () => {
         plist = document([image(mounts, scenario === 'invalid-device' ? '/dev/invalid' : '/dev/disk9s1'), image([outside], '/dev/disk22s1')])
         if (scenario === 'changed-after-first-detach') plist = document([image([mount]), image([extraMount], '/dev/disk10s1')])
         if (scenario.startsWith('replacement')) {
-          fs.renameSync(home, join(outside, 'original-sandbox'))
-          if (scenario === 'replacement') symlinkSync(outside, home, 'dir')
-          else mkdirSync(home)
+          replaceSandbox()
+          return exit
         }
         const code = scenario === 'other-error' ? 'EACCES' : 'EROFS'
         remove.mockImplementationOnce(() => { throw Object.assign(new Error('initial removal'), { code }) })
@@ -226,8 +231,10 @@ describe('Swift sandbox disk image lifecycle', () => {
       } })).toBe(exit)
       expect(existsSync(join(outside, 'keep'))).toBe(true)
       const detaches = commands.filter(command => command[1] === 'detach')
-      const shouldDetach = ['success', 'failed-swift', 'busy', 'still-mounted', 'cleanup-failure', 'changed-after-first-detach'].includes(scenario)
-      expect(detaches).toEqual(shouldDetach ? [['/usr/bin/hdiutil', 'detach', '/dev/disk9s1']] : [])
+      const shouldDetach = [
+        'success', 'failed-swift', 'busy', 'still-mounted', 'cleanup-failure', 'changed-after-first-detach', 'changed-during-recheck',
+      ].includes(scenario)
+      expect(detaches, warn.mock.calls.flat().join(' ')).toEqual(shouldDetach ? [['/usr/bin/hdiutil', 'detach', '/dev/disk9s1']] : [])
       expect(commands.some(command => command[0] === '/bin/rm')).toBe(false)
       if (scenario === 'success' || scenario === 'failed-swift') {
         expect(existsSync(home)).toBe(false)
@@ -242,7 +249,9 @@ describe('Swift sandbox disk image lifecycle', () => {
       if (scenario === 'busy') expect(warn.mock.calls.flat().join(' ')).toContain('fixture resource busy')
       if (scenario === 'mixed') expect(warn.mock.calls.flat().join(' ')).toContain('mount outside sandbox')
       if (scenario === 'symlink-escape') expect(warn.mock.calls.flat().join(' ')).toContain('resolves outside sandbox')
-      if (scenario === 'changed-after-first-detach') expect(warn.mock.calls.flat().join(' ')).toContain('identity changed')
+      if (scenario.startsWith('changed-') || scenario.startsWith('replacement')) {
+        expect(warn.mock.calls.flat().join(' ')).toContain('identity changed')
+      }
       if (scenario === 'parser-failure') expect(warn.mock.calls.flat().join(' ')).toContain('fixture parser failed')
       if (scenario === 'still-mounted') expect(warn.mock.calls.flat().join(' ')).toContain('remains mounted')
     } finally {

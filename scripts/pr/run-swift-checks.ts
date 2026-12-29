@@ -26,9 +26,12 @@ function sandboxImageDevices(sandboxHome: string, env: Record<string, string>) {
   const plist = cleanupCommand('/usr/bin/hdiutil', ['info', '-plist'], env)
   // hdiutil includes data/date values which plutil cannot convert to JSON.
   // Python's isolated stdlib parser extracts only the mounted-device metadata.
-  const images: unknown = JSON.parse(cleanupCommand('/usr/bin/python3', ['-I', '-c',
-    'import json, plistlib, sys; p = plistlib.load(sys.stdin.buffer); json.dump([i["system-entities"] for i in p["images"]], sys.stdout)',
-  ], {}, plist))
+  const parser = [
+    'import json, plistlib, sys',
+    'images = plistlib.loads(sys.stdin.buffer.read())["images"]',
+    'json.dump([image["system-entities"] for image in images], sys.stdout)',
+  ].join('\n')
+  const images: unknown = JSON.parse(cleanupCommand('/usr/bin/python3', ['-I', '-c', parser], {}, plist))
   if (!Array.isArray(images)) throw new Error('invalid hdiutil image list')
   const canonicalHome = realpathSync(sandboxHome)
   const within = (parent: string, child: string) => {
@@ -96,15 +99,16 @@ export async function runSwiftChecks(options: {
     // The tests already reported. A leftover the runner refuses to delete must not
     // turn a passing Swift lane red (seen as EROFS on GitHub macOS runners).
     let cleanupWarning = ''
-    const failure = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning = message })
-    if (failure && (failure.error as NodeJS.ErrnoException)?.code === 'EROFS') {
-      try {
-        const assertOwnedSandbox = () => {
-          const current = lstatSync(sandboxHome)
-          if (!current.isDirectory() || current.dev !== sandboxIdentity.dev || current.ino !== sandboxIdentity.ino) {
-            throw new Error('sandbox identity changed; refusing image cleanup')
-          }
-        }
+    const assertOwnedSandbox = () => {
+      const current = lstatSync(sandboxHome)
+      if (!current.isDirectory() || current.dev !== sandboxIdentity.dev || current.ino !== sandboxIdentity.ino) {
+        throw new Error('sandbox identity changed; refusing cleanup')
+      }
+    }
+    try {
+      assertOwnedSandbox()
+      const failure = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning = message })
+      if (failure && (failure.error as NodeJS.ErrnoException)?.code === 'EROFS') {
         assertOwnedSandbox()
         // Xcode mounts MetalToolchain images beneath its sandboxed HOME. rm and
         // chmod cannot clean a mounted read-only filesystem: release it first.
@@ -117,12 +121,17 @@ export async function runSwiftChecks(options: {
         }
         assertOwnedSandbox()
         if (sandboxImageDevices(sandboxHome, env).length !== 0) throw new Error('sandbox disk image remains mounted after detach')
+        assertOwnedSandbox()
         const retry = removeTestSandbox(sandboxHome, 'swift-checks', message => { cleanupWarning += `; after-detach=${message}` })
         if (retry) throw new Error('sandbox removal still failed after detach')
         console.log(`[swift-checks] detached ${devices.length} sandbox disk image(s) and removed sandbox after EROFS`)
         cleanupWarning = ''
-      } catch (error) {
-        cleanupWarning += `; image-cleanup=${error instanceof Error ? error.message : String(error)}`
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      if (cleanupWarning) cleanupWarning += `; image-cleanup=${reason}`
+      else if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        cleanupWarning = `[swift-checks] could not remove test sandbox ${sandboxHome}: ${reason}`
       }
     }
     if (cleanupWarning) console.warn(cleanupWarning)

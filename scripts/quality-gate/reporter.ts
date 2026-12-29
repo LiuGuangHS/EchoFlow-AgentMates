@@ -25,7 +25,7 @@ export function writeReport(report: QualityGateReport, outputDir: string) {
 }
 
 function escapeMarkdownTable(value: string | number | boolean | undefined) {
-  return String(value ?? '').replace(/\|/g, '\\|').replace(/\n/g, '<br>')
+  return String(value ?? '').replace(/[\\|]/g, '\\$&').replace(/\r\n?|\n/g, '<br>')
 }
 
 function formatDuration(ms: number) {

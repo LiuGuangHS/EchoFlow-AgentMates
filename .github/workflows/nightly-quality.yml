@@ -280,6 +280,7 @@ jobs:
             artifacts/agent-e2e/
             artifacts/desktop-ui-smoke/
             artifacts/coverage/
+            !artifacts/coverage/**/lcov-report/**
           retention-days: 14
 
   macos-swift-checks:

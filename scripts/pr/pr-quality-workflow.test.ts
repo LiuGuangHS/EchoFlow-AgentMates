@@ -608,13 +608,20 @@ describe('PR quality workflow', () => {
     expect(step?.env?.COVERAGE_BASE_REF).toBe('${{ github.event.before || github.event.pull_request.base.sha }}')
   })
 
-  test('keeps coverage artifacts observable in CI', () => {
-    const workflow = readFileSync('.github/workflows/pr-quality.yml', 'utf8')
-
-    expect(workflow).toContain('cat "$latest_report" >> "$GITHUB_STEP_SUMMARY"')
-    expect(workflow).toContain('uses: actions/upload-artifact@v6')
-    expect(workflow).toContain('path: artifacts/coverage/')
-    expect(workflow).toContain('retention-days: 14')
+  test.each([
+    ['pr-quality', 'coverage-checks', 'coverage-report'],
+    ['nightly-quality', 'full-deterministic', 'nightly-quality'],
+  ])('%s uploads coverage evidence without the HTML source tree', (file, job, name) => {
+    const workflow = readFileSync(`.github/workflows/${file}.yml`, 'utf8')
+    const steps = workflowJobs(workflow)[job].steps!
+    if (file === 'pr-quality') expect(workflow).toContain('cat "$latest_report" >> "$GITHUB_STEP_SUMMARY"')
+    const upload = steps.find(step => step.with?.name === name)
+    expect(upload?.uses).toBe('actions/upload-artifact@v6')
+    expect(upload?.if).toBe('always()')
+    expect(upload?.with?.['retention-days']).toBe(14)
+    const paths = String(upload?.with?.path).trim().split('\n')
+    expect(paths).toContain('artifacts/coverage/')
+    expect(paths).toContain('!artifacts/coverage/**/lcov-report/**')
   })
 
   test('installs and validates the isolated React site for docs changes', () => {
@@ -756,6 +763,7 @@ describe('PR quality workflow', () => {
     const { jobs } = parse(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
     const technical = jobs['pr-quality-technical']
     const approval = jobs['pr-quality-gate']
+    expect(technical['runs-on']).toBe('ubuntu-slim')
     // These job names and conditions use the same short-circuit operators as JS.
     function evaluate(expression: string, event: string, label?: string) {
       if (!expression.startsWith('${{')) return expression
