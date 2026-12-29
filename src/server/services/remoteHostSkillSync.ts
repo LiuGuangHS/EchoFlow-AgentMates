@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, open, opendir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import { z } from 'zod/v4'
-import { getMarketSkillsDir, MARKET_META_FILENAME, parseMarketMeta } from './market/marketService.js'
+import { getMarketSkillsDir, MARKET_META_FILENAME, matchesMarketInstall, parseMarketMeta } from './market/marketService.js'
+import { MARKET_OWNER_PATTERN, sanitizeDirName } from './market/types.js'
 import type { RemoteSyncStatus } from './remoteHostProtocol.js'
 
 const maxEntries = 256
@@ -18,7 +19,8 @@ const part = z.strictObject({
 const verification = z.strictObject({
   action: z.literal('verify'), digest: digest.optional(),
   marketId: z.string().min(1).max(160).optional(), version: z.string().max(256).optional(),
-}).refine(value => value.digest ? !value.marketId && value.version === undefined : Boolean(value.marketId))
+  owner: z.string().regex(MARKET_OWNER_PATTERN).optional(),
+}).refine(value => value.digest ? !value.marketId && value.version === undefined && !value.owner : Boolean(value.marketId))
 const command = z.discriminatedUnion('action', [
   verification,
   part,
@@ -183,10 +185,12 @@ async function exists(path: string) {
 
 async function verifySkill(name: string, input: z.infer<typeof verification>, signal: AbortSignal): Promise<Result['status']> {
   const root = getMarketSkillsDir()
-  if (!await exists(root)) return 'missing'
-  await directory(root)
+  if (await exists(root)) await directory(root)
   const folder = join(root, name)
-  if (!await exists(folder)) return 'missing'
+  if (!await exists(folder)) {
+    await assertNoPendingSkillReplacement(root, name)
+    return 'missing'
+  }
   await directory(folder)
   if (input.digest) {
     for await (const entry of await opendir(folder)) {
@@ -201,8 +205,8 @@ async function verifySkill(name: string, input: z.infer<typeof verification>, si
   check(document.isFile() && document.nlink === 1 && document.size > 0)
   const { bytes } = await readSkillFile(metadata, 64 * 1024, signal)
   const meta = parseMarketMeta(JSON.parse(bytes.toString('utf8')))
-  check(meta && meta.slug === name)
-  if (meta.id !== input.marketId) return 'conflict'
+  check(meta && sanitizeDirName(meta.slug) === name)
+  if (!input.marketId || !matchesMarketInstall(meta, input.marketId, input.owner)) return 'conflict'
   if (!meta.version?.trim() || !input.version?.trim()) return 'failed'
   return meta.version === input.version ? 'matched' : 'conflict'
 }
@@ -215,50 +219,141 @@ async function currentVersion(root: string, name: string, signal: AbortSignal) {
   if (names.includes(name)) return hash(await snapshot(join(root, name), signal))
 }
 
-async function recoverInterruptedPublish(root: string, requested: string | undefined, signal: AbortSignal) {
+type PendingReplacement = {
+  name: string
+  version: string
+  backup: string
+  old: string
+  workspace: string
+  staged: boolean
+  owner: number
+}
+
+// A marker owned by our PID can still belong to a live operation. Only retry
+// workspaces whose own publish has already returned, or those found at startup.
+const deferredCleanup = new Set<string>()
+const activeWorkspaces = new Set<string>()
+
+async function pendingReplacements(root: string, requested?: string, signal?: AbortSignal) {
+  const pending = new Map<string, PendingReplacement | null>()
   const storage = join(dirname(root), '.skill-sync')
-  if (!await exists(storage)) return
+  if (!await exists(storage)) return pending
   await directory(storage)
-  await directory(root)
   for (const entry of await readdir(storage, { withFileTypes: true })) {
+    signal?.throwIfAborted()
     if (!entry.isDirectory() || !/^upload-[a-zA-Z0-9]{6}$/.test(entry.name)) continue
     const workspace = join(storage, entry.name)
-    const files = await readdir(workspace)
-    const marker = files.find(file => file.startsWith('pending-'))
-    const match = marker?.match(/^pending-([1-9]\d{0,9})-(old|backup)-([a-f0-9]{64})-(.+)$/)
-    if (!match || !portableSkillName(match[4]) || (requested && match[4] !== requested)) continue
-    const name = match[4]
-    const owner = Number(match[1])
-    if (owner === process.pid) {
-      if (requested !== undefined) continue
-    } else {
-      try {
-        process.kill(owner, 0)
+    let files: string[]
+    try {
+      files = await readdir(workspace)
+    } catch (error) {
+      // A concurrent publisher may finish cleanup between directory reads.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+    const markers = files.filter(file => file.startsWith('pending-'))
+    for (const marker of markers) {
+      const match = marker.match(/^pending-([1-9]\d{0,9})-(old|backup)-([a-f0-9]{64})-(.+)$/)
+      if (!match || !portableSkillName(match[4])) continue
+      const name = match[4]
+      const key = name.toUpperCase()
+      if (requested && key !== requested.toUpperCase()) continue
+      if (markers.length !== 1 || pending.has(key) || (match[2] === 'backup' && files.includes('old'))) {
+        pending.set(key, null)
         continue
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
       }
+      const version = match[3]
+      const backup = join(storage, name + '-' + version)
+      const old = match[2] === 'old' ? join(workspace, 'old') : backup
+      pending.set(key, { name, version, backup, old, workspace, staged: files.includes('new'), owner: Number(match[1]) })
     }
-    const backup = join(storage, name + '-' + match[3])
-    const old = match[2] === 'old' ? join(workspace, 'old') : backup
-    const target = join(root, name)
-    if (await exists(old)) {
-      check(hash(await snapshot(old, signal)) === match[3])
-      if (files.includes('new') && !await exists(target)) {
-        const caches = requested ? await import('../../skills/loadSkillsDir.js') : undefined
-        if (await currentVersion(root, name, signal) !== undefined) continue
-        signal.throwIfAborted()
-        await rename(old, target)
-        caches?.clearSkillCaches()
-      } else if (old !== backup) {
-        check(hash(await snapshot(backup, signal)) === match[3])
-      }
-    }
-    await rm(workspace, { recursive: true, force: true })
+  }
+  return pending
+}
+
+// Between the two renames the destination can be absent while the original
+// still belongs to a live writer or an interrupted replacement.
+export async function assertNoPendingSkillReplacement(root: string, name: string) {
+  if ((await pendingReplacements(root, name)).size) throw new Error('Skill replacement pending')
+}
+
+function canRecover({ owner, workspace }: PendingReplacement, startup = false) {
+  if (activeWorkspaces.has(workspace)) return false
+  if (owner === process.pid) return startup || deferredCleanup.has(workspace)
+  try {
+    process.kill(owner, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
   }
 }
 
-await recoverInterruptedPublish(getMarketSkillsDir(), undefined, new AbortController().signal).catch(() => {})
+// A desktop retry can only reach apply through a ready preview. Compare the
+// displaced original in place, leaving restoration and cleanup to the writer.
+async function previewDisplacedVersion(root: string, name: string, signal: AbortSignal) {
+  const pending = await pendingReplacements(root, name, signal)
+  if (!pending.size) return
+  const entry = pending.get(name.toUpperCase())
+  check(entry && entry.name === name && entry.staged && canRecover(entry))
+  check(hash(await snapshot(entry.old, signal)) === entry.version)
+  return entry.version
+}
+
+async function recoverInterruptedPublish(root: string, requested: string | undefined, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const pending = await pendingReplacements(root, requested, signal)
+  for (const entry of pending.values()) {
+    signal.throwIfAborted()
+    try {
+      check(entry)
+      if (requested && entry.name !== requested) continue
+      if (!canRecover(entry, !requested)) continue
+      activeWorkspaces.add(entry.workspace)
+      try {
+        await recoverWorkspace(root, entry, signal)
+      } finally {
+        activeWorkspaces.delete(entry.workspace)
+      }
+    } catch (error) {
+      if (entry?.owner === process.pid) deferredCleanup.add(entry.workspace)
+      if (requested || signal.aborted) throw error
+      console.warn('[RemoteHost] Unresolved skill replacement retained for recovery')
+    }
+  }
+}
+
+async function recoverWorkspace(root: string, entry: PendingReplacement, signal: AbortSignal) {
+  const { name, version, backup, old, workspace, staged } = entry
+  if (await exists(root)) await directory(root)
+  const target = join(root, name)
+  // Without staging or a published destination the outcome is unknown.
+  if (!staged) check(await exists(target))
+  if (await exists(old)) {
+    check(hash(await snapshot(old, signal)) === version)
+    if (staged && !await exists(target)) {
+      const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
+      signal.throwIfAborted()
+      await directory(root, true)
+      if (await currentVersion(root, name, signal) !== undefined) return
+      signal.throwIfAborted()
+      await rename(old, target)
+      clearSkillCaches()
+    } else if (old !== backup) {
+      check(hash(await snapshot(backup, signal)) === version)
+    }
+  } else if (staged) {
+    // The marker may have been written just before displacement, or a
+    // rollback may have restored the old file. Both require the original.
+    check(await currentVersion(root, name, signal) === version)
+  }
+  signal.throwIfAborted()
+  await rm(workspace, { recursive: true, force: true })
+  deferredCleanup.delete(workspace)
+}
+
+export async function recoverInterruptedSkillPublishes(signal: AbortSignal) {
+  await recoverInterruptedPublish(getMarketSkillsDir(), undefined, signal)
+}
 
 async function publish(root: string, name: string, bytes: Buffer, previous: string | undefined, signal: AbortSignal) {
   const files = manifest.parse(JSON.parse(bytes.toString()))
@@ -271,8 +366,10 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
   const staging = join(workspace, 'new')
   const target = join(root, name)
   const backup = previous && join(storage, name + '-' + previous)
+  let marker: string | undefined
   let displaced: string | undefined
   let preserveWorkspace = false
+  activeWorkspaces.add(workspace)
   try {
     await mkdir(staging, { mode: 0o700 })
     for (const file of files) {
@@ -283,6 +380,7 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
     }
     check((await snapshot(staging, signal)).equals(bytes))
     if (await currentVersion(root, name, signal) !== previous) return false
+    await assertNoPendingSkillReplacement(root, name)
     if (backup) {
       let destination = backup
       if (await exists(backup)) {
@@ -290,7 +388,8 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
         destination = join(workspace, 'old')
       }
       const location = destination === backup ? 'backup' : 'old'
-      await writeFile(join(workspace, `pending-${process.pid}-${location}-${previous}-${name}`), '', {
+      marker = join(workspace, `pending-${process.pid}-${location}-${previous}-${name}`)
+      await writeFile(marker, '', {
         mode: 0o600, flag: 'wx', signal,
       })
       signal.throwIfAborted()
@@ -302,7 +401,8 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
     await rename(staging, target)
   } catch (error) {
     if (displaced) {
-      preserveWorkspace = displaced !== backup
+      // Keep the marker until a failed publish has a confirmed rollback.
+      preserveWorkspace = true
       if (!await exists(target)) {
         await rename(displaced, target)
         preserveWorkspace = false
@@ -310,7 +410,16 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
     }
     throw error
   } finally {
-    if (!preserveWorkspace) await rm(workspace, { recursive: true, force: true })
+    if (preserveWorkspace) {
+      deferredCleanup.add(workspace)
+    } else {
+      // Revocation can leave a marker even before the first rename.
+      await rm(workspace, { recursive: true, force: true }).catch(async () => {
+        if (marker && await exists(marker).catch(() => true)) deferredCleanup.add(workspace)
+        console.warn('[RemoteHost] Skill synchronization cleanup deferred')
+      })
+    }
+    activeWorkspaces.delete(workspace)
   }
   clearSkillCaches()
   return true
@@ -346,11 +455,18 @@ export async function syncSkillBundle(
     return { status: apply ? 'added' : 'ready' }
   }
   const root = getMarketSkillsDir()
-  await recoverInterruptedPublish(root, name, signal)
-  const previous = await currentVersion(root, name, signal)
+  if (apply) await recoverInterruptedPublish(root, name, signal)
+  const installed = await currentVersion(root, name, signal)
+  let previous = installed
+  if (!installed) {
+    if (apply) await assertNoPendingSkillReplacement(root, name)
+    else previous = await previewDisplacedVersion(root, name, signal)
+  }
+  signal.throwIfAborted()
   const receipt = replacements.get(grant)?.get(name)
   const replacement = receipt?.root === root && receipt.current === previous ? receipt : undefined
   if (previous === input.version) {
+    if (!installed) return { status: 'ready', next: 0 }
     if (apply && matches) transfers.delete(grant)
     if (input.action === 'upload' && replacement && await readBackup(root, name, replacement.previous, signal)) {
       signal.throwIfAborted()

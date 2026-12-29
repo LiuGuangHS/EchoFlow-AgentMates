@@ -370,7 +370,7 @@ function sanitizeSharedIdentifier(value: string, fallback: string, maxLength: nu
 }
 
 function projectProviderScalar(value: unknown): string | number | boolean | null {
-  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return value
   if (typeof value !== 'string') return null
   return sanitizeSharedIdentifier(value, '[REDACTED]', MAX_SHARED_IDENTIFIER_LENGTH)
 }

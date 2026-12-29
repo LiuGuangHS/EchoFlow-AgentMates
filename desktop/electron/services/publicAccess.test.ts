@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PublicAccessManager, PUBLIC_ACCESS_CONSENT_VERSION, classifyPublicAccessError, migratePublicAccessSettings, readPublicAccessControlResponse } from './publicAccess'
@@ -159,6 +159,228 @@ describe('Cloudflare settings migration', () => {
     expect(() => f.manager.setAutoStart(true)).toThrow('configuration')
     expect(readFileSync(f.file, 'utf8')).toBe(serialized)
     expect(f.manager.getStatus()).toMatchObject({ state: 'unconfigured', error: 'configuration' })
+  })
+})
+
+describe('public access settings write protection', () => {
+  const saved = { ...quick, version: 6, autoStart: true, consentVersion: PUBLIC_ACCESS_CONSENT_VERSION }
+  const future = JSON.stringify({ ...saved, version: 8, extra: { keep: true } }, null, 2)
+
+  it.each([{ version: 8 }, { version: '6' }, { version: null }, { version: -1 }, { version: 5.5 }, { schemaVersion: 8 }])(
+    'leaves unsupported settings untouched through launch, restore and reconfiguration: %j',
+    async marker => {
+      const original = JSON.stringify({ ...saved, ...marker, extra: true }, null, 2)
+      const f = fixture(original)
+      expect(readFileSync(f.file, 'utf8')).toBe(original)
+      expect(await f.manager.restore()).toMatchObject({ state: 'unconfigured', error: 'configuration', autoStart: false })
+      await expect(f.manager.configure(named)).rejects.toThrow(/configuration/i)
+      expect(f.request).not.toHaveBeenCalled()
+      await f.manager.stop()
+      expect(() => f.manager.setP2PEnabled(false)).toThrow(/configuration/i)
+      expect(() => f.manager.setAutoStart(true)).toThrow(/configuration/i)
+      await expect(f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).rejects.toThrow(/configuration/i)
+      expect(f.startTunnel).not.toHaveBeenCalled()
+      expect(readFileSync(f.file, 'utf8')).toBe(original)
+    },
+  )
+
+  it.each([future, '{"version":"8"}', '{broken', null])('rejects stale changes after replacement or deletion: %s', async replacement => {
+    const f = fixture({ ...quick, version: 6 })
+    if (replacement === null) rmSync(f.file)
+    else writeFileSync(f.file, replacement)
+    expect(() => f.manager.setP2PEnabled(false)).toThrow(/configuration/i)
+    expect(() => f.manager.setAutoStart(true)).toThrow(/configuration/i)
+    await expect(f.manager.configure(named)).rejects.toThrow(/configuration/i)
+    await expect(f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).rejects.toThrow(/configuration/i)
+    expect(f.manager.getStatus()).toMatchObject({ mode: 'quick', autoStart: false, p2pEnabled: true, consentVersion: 0 })
+    expect(f.request).not.toHaveBeenCalled()
+    expect(f.startTunnel).not.toHaveBeenCalled()
+    if (replacement === null) expect(fs.existsSync(f.file)).toBe(false)
+    else expect(readFileSync(f.file, 'utf8')).toBe(replacement)
+  })
+
+  it('keeps corruption protected across a stop until an explicit repair of the same record', async () => {
+    const f = fixture('{broken')
+    await f.manager.stop()
+    expect(() => f.manager.setAutoStart(true)).toThrow(/configuration/i)
+    expect(readFileSync(f.file, 'utf8')).toBe('{broken')
+    await f.manager.configure(quick)
+    expect(f.manager.setAutoStart(true)).toMatchObject({ state: 'disabled', error: null, autoStart: true })
+  })
+
+  it('preserves extensions and an opt-out when explicitly replacing an invalid listener', async () => {
+    const f = fixture({ ...saved, localPort: null, p2pEnabled: false, extra: { keep: 7 } })
+    expect(f.manager.getStatus().error).toBe('configuration')
+    await f.manager.configure(quick)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toMatchObject({
+      ...quick, autoStart: false, consentVersion: 0, p2pEnabled: false, extra: { keep: 7 },
+    })
+  })
+
+  it('merges only the changed switch with the latest settings and honours removed fields', () => {
+    const f = fixture({ ...saved, removed: true })
+    const latest = { ...saved, autoStart: false, extra: { keep: [1, 2] } }
+    writeFileSync(f.file, JSON.stringify(latest))
+    expect(f.manager.setP2PEnabled(false)).toMatchObject({ autoStart: false, p2pEnabled: false })
+    const updated = JSON.parse(readFileSync(f.file, 'utf8'))
+    expect(updated).toMatchObject({ ...latest, p2pEnabled: false })
+    expect(updated).not.toHaveProperty('removed')
+    writeFileSync(f.file, JSON.stringify({ ...updated, extra: 7, p2pEnabled: true }))
+    expect(f.manager.setAutoStart(true)).toMatchObject({ autoStart: true, p2pEnabled: true })
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toMatchObject({ extra: 7, p2pEnabled: true, autoStart: true })
+  })
+
+  it('keeps an explicit route clear and the latest extensions when a save waits for shutdown', async () => {
+    const f = fixture({ ...named, version: 6, requireCustomUrl: true })
+    const pending = f.manager.configure({ ...tokenOnly, tunnelToken: '' })
+    const latest = { ...named, version: 6, requireCustomUrl: true, extra: 'later', p2pEnabled: false }
+    writeFileSync(f.file, JSON.stringify(latest))
+    await pending
+    const updated = JSON.parse(readFileSync(f.file, 'utf8'))
+    expect(updated).toMatchObject({ ...tokenOnly, extra: 'later', p2pEnabled: false, consentVersion: 0 })
+    expect(updated).not.toHaveProperty('requireCustomUrl')
+    expect(f.manager.getStatus()).toMatchObject({ tokenSet: true, customUrl: '', p2pEnabled: false })
+  })
+
+  it('rechecks the destination after shutdown and discards an interrupted configuration', async () => {
+    const f = fixture(saved)
+    const pending = f.manager.configure(named)
+    expect(f.request).toHaveBeenCalledWith('/disable', 'POST')
+    writeFileSync(f.file, future)
+    await expect(pending).rejects.toThrow(/configuration/i)
+    expect(readFileSync(f.file, 'utf8')).toBe(future)
+    expect(f.manager.getStatus()).toMatchObject({ mode: 'quick', tokenSet: false, consentVersion: PUBLIC_ACCESS_CONSENT_VERSION })
+  })
+
+  it.each([{ autoStart: false }, { consentVersion: 0 }, { localPort: 18321 }])('does not restore stale consent or a changed listener: %j', async patch => {
+    const f = fixture(saved)
+    const latest = JSON.stringify({ ...saved, ...patch })
+    writeFileSync(f.file, latest)
+    await f.manager.restore()
+    expect(f.request).not.toHaveBeenCalled()
+    expect(f.startTunnel).not.toHaveBeenCalled()
+    expect(readFileSync(f.file, 'utf8')).toBe(latest)
+  })
+
+  it('reflects an explicit auto-start opt-out even when no write is needed', async () => {
+    const f = fixture(saved)
+    const latest = JSON.stringify({ ...saved, autoStart: false, p2pEnabled: false })
+    writeFileSync(f.file, latest)
+    expect(await f.manager.restore()).toMatchObject({ autoStart: false, p2pEnabled: false, state: 'disabled' })
+    expect(f.request).not.toHaveBeenCalled()
+    expect(readFileSync(f.file, 'utf8')).toBe(latest)
+  })
+
+  it('blocks writes after a read error even during explicit configuration, then allows retry', async () => {
+    const f = fixture({ ...quick, version: 6, extra: true })
+    const before = readFileSync(f.file, 'utf8')
+    const failure = vi.spyOn(fs, 'readFileSync').mockImplementation(() => {
+      throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+    })
+    try {
+      expect(() => f.manager.setP2PEnabled(false)).toThrow()
+      await expect(f.manager.configure(named)).rejects.toThrow()
+    } finally {
+      failure.mockRestore()
+    }
+    expect(f.manager.getStatus()).toMatchObject({ mode: 'quick', p2pEnabled: true })
+    expect(readFileSync(f.file, 'utf8')).toBe(before)
+    f.manager.setP2PEnabled(false)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toMatchObject({ extra: true, p2pEnabled: false })
+  })
+
+  it('does not treat an initial read failure as a corrupt file the user can reset', async () => {
+    const original = JSON.stringify({ ...saved, extra: 'keep' })
+    const failure = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+    })
+    let f: ReturnType<typeof fixture>
+    try {
+      f = fixture(original)
+    } finally {
+      failure.mockRestore()
+    }
+    await f.manager.restore()
+    await expect(f.manager.configure(named)).rejects.toThrow(/configuration/i)
+    expect(f.request).not.toHaveBeenCalled()
+    expect(readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it('cannot repair a different file after a corrupt launch', async () => {
+    const f = fixture('{broken')
+    writeFileSync(f.file, future)
+    await expect(f.manager.configure(quick)).rejects.toThrow(/configuration/i)
+    expect(readFileSync(f.file, 'utf8')).toBe(future)
+  })
+
+  it('keeps a replacement made while staging the new settings', () => {
+    const f = fixture(saved)
+    const originalWrite = fs.writeFileSync
+    const write = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data, options) => {
+      originalWrite(target, data, options)
+      originalWrite(f.file, future)
+    })
+    try {
+      expect(() => f.manager.setAutoStart(false)).toThrow(/configuration/i)
+    } finally {
+      write.mockRestore()
+    }
+    expect(readFileSync(f.file, 'utf8')).toBe(future)
+    expect(f.manager.getStatus().autoStart).toBe(true)
+    expect(fs.readdirSync(f.directory)).toEqual([path.basename(f.file)])
+  })
+
+  it('does not publish a switch change or leave temporary data after a failed replacement', () => {
+    const f = fixture(saved)
+    const onState = vi.fn()
+    const manager = new PublicAccessManager({ directory: f.directory, backend: { request: f.request as never }, startTunnel: f.startTunnel, onState })
+    managers.push(manager)
+    const before = readFileSync(f.file, 'utf8')
+    const failure = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('fixture rename failure') })
+    try {
+      expect(() => manager.setP2PEnabled(false)).toThrow()
+    } finally {
+      failure.mockRestore()
+    }
+    expect(manager.getStatus().p2pEnabled).toBe(true)
+    expect(onState).not.toHaveBeenCalled()
+    expect(readFileSync(f.file, 'utf8')).toBe(before)
+    expect(fs.readdirSync(f.directory)).toEqual([path.basename(f.file)])
+    manager.setP2PEnabled(false)
+    expect(onState).toHaveBeenCalledTimes(1)
+  })
+
+  it('abandons a scheduled retry when the file is upgraded during the delay', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    f.exit()
+    await advance(0)
+    expect(f.manager.getStatus().state).toBe('reconnecting')
+    writeFileSync(f.file, future)
+    await advance(1000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'failed', error: 'configuration' })
+    expect(readFileSync(f.file, 'utf8')).toBe(future)
+  })
+
+  it('cancels a pending retry after a manual start failed to read its settings', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    f.exit()
+    await advance(0)
+    const failure = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+    })
+    try {
+      await expect(f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)).rejects.toThrow(/configuration/i)
+    } finally {
+      failure.mockRestore()
+    }
+    await advance(1000)
+    expect(f.startTunnel).toHaveBeenCalledTimes(1)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'failed', error: 'configuration' })
   })
 })
 

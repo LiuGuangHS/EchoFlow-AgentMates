@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { api } from '@/api/client'
 import { publicAccessApi } from '@/api/publicAccess'
@@ -206,6 +206,44 @@ it('requires an MCP preflight before adding the selected configuration', async (
   request.mockResolvedValueOnce({ connection, mcpChoice: { ...choice, status: 'added', operation: 'rollback' } })
   fireEvent.click(add)
   expect(await screen.findByRole('button', { name: 'remoteHost.mcpRollback' })).toBeEnabled()
+})
+
+it('requires a fresh confirmation for an added MCP after reconnect and drops it on capability loss', async () => {
+  const { connection, change, request } = setup()
+  Object.assign(connection.hello!.capabilities, { extensions: true, mcpAddRollback: true })
+  render(<RemoteHostSettings />)
+  await screen.findByText('/srv/one')
+  const review = async (active: RemoteConnection, id: string) => {
+    const choice = { id, name: 'Demo', status: 'idle', operation: 'preflight' } as const
+    request.mockResolvedValueOnce({ connection: active, choices: [], mcpChoices: [choice] })
+    fireEvent.click(screen.getByRole('button', { name: 'common.select' }))
+    const check = await screen.findByRole('button', { name: 'remoteHost.mcpPreflight' })
+    request.mockResolvedValueOnce({ connection: active, mcpChoice: { ...choice, status: 'added', operation: 'rollback' } })
+    fireEvent.click(check)
+    fireEvent.click(await screen.findByRole('button', { name: 'remoteHost.mcpRollback' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('remoteHost.mcpRollbackHint')
+    expect(request).toHaveBeenLastCalledWith({
+      action: 'syncMcp', operation: 'preflight', candidate: id, id: active.activeId, generation: active.generation,
+    })
+  }
+  await review(connection, 'old')
+  const reconnected = { ...connection, generation: 8, revision: 2 }
+  act(() => change(reconnected))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await review(reconnected, 'new')
+  const restored = { id: 'new', name: 'Demo', status: 'restored', operation: 'preflight' } as const
+  request.mockResolvedValueOnce({ connection: reconnected, mcpChoice: restored })
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'remoteHost.mcpRollback' }))
+  expect(await screen.findByText('remoteHost.mcpRestored')).toBeVisible()
+  expect(request).toHaveBeenLastCalledWith({
+    action: 'syncMcp', operation: 'rollback', candidate: 'new', id: 'a', generation: 8,
+  })
+  await review(reconnected, 'withdrawn')
+  act(() => change({ ...reconnected, revision: 3, hello: {
+    ...reconnected.hello!, capabilities: { ...reconnected.hello!.capabilities, mcpAddRollback: false },
+  } }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'remoteHost.mcpRollback' })).toBeNull()
 })
 
 it('only offers the confirmed deletion for manual retry when reviewing installed skills', async () => {

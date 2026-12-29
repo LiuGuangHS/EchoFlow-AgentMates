@@ -959,6 +959,54 @@ describe('paired workspace lifecycle', () => {
     expect(readdirSync(dir)).toEqual(['server-profiles.json'])
   })
 
+  it('requires an owner-aware host before copying ClawHub skills and rechecks the same author after restart', async () => {
+    const dir = directory()
+    const data = { id: 'clawhub:demo', source: 'clawhub', slug: 'demo', version: '2', owner: 'alice', installedAt: 'x', fileCount: 1 }
+    const item = { kind: 'skill', name: 'demo', data }
+    const legacy = { kind: 'skill', name: 'old', data: { ...data, id: 'clawhub:old', slug: 'old', owner: undefined } }
+    const writes: unknown[] = []
+    const checks: unknown[] = []
+    let status = 'unsupported'
+    const transport: HostFetch = async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const response = hello('a')
+        response.capabilities.extensions = true
+        return Response.json(response)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items: [item, legacy] })
+      const request = JSON.parse(String(init.body))
+      if (url.endsWith('/sync/preview')) {
+        if (request.data.action !== 'verify') return Response.json({ status: 'ready' })
+        checks.push(request.data)
+        return Response.json({ status })
+      }
+      writes.push(request)
+      return Response.json({ status: 'added' })
+    }
+    const initial = fixture(transport, new RemoteHostProfiles(dir, cipher))
+    await initial.select(initial.store.pair(record('a'), native('a')))
+    const copy = async () => {
+      const first = await initial.manager.request({ ...initial.target(), action: 'preview' })
+      expect(first.choices?.[1]?.status).toBe('unsupported')
+      const result = await initial.manager.request({ ...initial.target(), action: 'apply', selection: [first.choices![0]!.id] })
+      return result.choices?.[0]?.status
+    }
+    expect(await copy()).toBe('unsupported')
+    expect(writes).toEqual([])
+    status = 'missing'
+    expect(await copy()).toBe('added')
+    expect(writes).toEqual([item])
+    initial.manager.reset()
+    status = 'conflict'
+    const host = fixture(transport, new RemoteHostProfiles(dir, cipher))
+    await host.manager.request({ action: 'status' })
+    const preview = await host.manager.request({ ...host.target(), action: 'preview' })
+    expect(preview.choices?.[0]?.status).toBe('conflict')
+    const check = { action: 'verify', marketId: data.id, owner: 'alice', version: '2' }
+    expect(checks).toEqual([check, check, check])
+    expect(writes).toEqual([item])
+  })
+
   it('rechecks installed skills by content after restart without consulting chat suggestions or resending files', async () => {
     const dir = directory()
     const items = [

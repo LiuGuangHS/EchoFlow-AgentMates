@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Trash2 } from 'lucide-react'
 import { useSkillStore } from '../../stores/skillStore'
 import { useTranslation } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
+import { ApiError } from '../../api/client'
 import { marketApi } from '../../api/market'
-import { useMarketStore } from '../../stores/marketStore'
+import { mergeMarketRemoval, useMarketStore } from '../../stores/marketStore'
 import { SkillDetailView, type SkillDetailMetaItem } from '../market/SkillDetailView'
 import type { PreviewFileContent } from '../market/FilePreview'
 import { Button } from '@/components/ui/Button'
@@ -14,8 +15,13 @@ import { LoadingState } from '@/components/ui/LoadingState'
 export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
   const { selectedSkill, selectedSkillReturnTab, selectedSkillContext, isDetailLoading, clearSelection, fetchSkills } = useSkillStore()
   const t = useTranslation()
-  const [confirmUninstall, setConfirmUninstall] = useState(false)
-  const [uninstalling, setUninstalling] = useState(false)
+  const [target, setTarget] = useState<typeof selectedSkill>(null)
+  const [removing, setRemoving] = useState<typeof selectedSkill>(null)
+
+  useEffect(() => useSkillStore.subscribe((state, previous) => {
+    if (state.isDetailLoading || state.selectedSkill !== previous.selectedSkill ||
+        state.selectedSkillContext !== previous.selectedSkillContext) setTarget(null)
+  }), [])
 
   const handleBack = useCallback(() => {
     const returnTab = selectedSkillReturnTab
@@ -57,6 +63,10 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
         }),
       },
     ]
+    if (selectedSkill.marketMeta?.source === 'clawhub') {
+      const { owner } = selectedSkill.marketMeta
+      items.push({ label: t('market.detail.author'), value: owner ? `@${owner}` : t('settings.skills.unavailable') })
+    }
     if (selectedSkill.marketMeta?.installedAt) {
       items.push({
         label: t('market.install.state.installed'),
@@ -76,55 +86,72 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
   if (!selectedSkill) return null
 
   const skillMeta = selectedSkill.meta
-  const marketMeta = selectedSkill.marketMeta
+  const { marketMeta, localUninstall, marketUninstallToken } = selectedSkill
+  const owner = marketMeta?.source === 'clawhub' ? marketMeta.owner : undefined
+  const name = skillMeta.displayName || skillMeta.name
+  const removalName = owner ? `${name} · @${owner}` : name
+  const uninstalling = removing === selectedSkill
+  const localMarketSkill = marketMeta && skillMeta.source === 'user' && skillMeta.rootFlavor !== 'agents' &&
+    marketMeta.id === `${marketMeta.source}:${marketMeta.slug}` && marketMeta.slug.toLowerCase() === skillMeta.name &&
+    (marketMeta.source === 'skillhub' || marketMeta.source === 'clawhub')
+  // The host-local instance binds both the directory and its files, and expires on restart.
+  const confirmation = localUninstall ?? marketUninstallToken
+  const canUninstall = localMarketSkill && confirmation && (!localUninstall || localUninstall.dirName === skillMeta.name) &&
+    /^[a-f0-9]{64}$/.test(typeof confirmation === 'string' ? confirmation : confirmation.instanceId)
+  const hint = localMarketSkill && !canUninstall ? (
+    <>
+      <strong className="mr-2 font-medium text-[var(--color-text-primary)]">{t('market.uninstall.confirmTitle')}</strong>
+      <span>{t('remoteHost.incompatible')}</span>
+    </>
+  ) : embedded && !marketMeta ? t('extensions.managedSkillHint') : null
   const entryFile = selectedSkill.files.find((f) => f.isEntry)
   const description = entryFile ? (entryFile.body ?? entryFile.content) : ''
   const descriptionFrontmatter = entryFile?.frontmatter
 
+  const isCurrent = () => {
+    const state = useSkillStore.getState()
+    return !state.isDetailLoading && state.selectedSkill === selectedSkill && state.selectedSkillContext === selectedSkillContext
+  }
+
   const runUninstall = async () => {
-    if (!marketMeta) return
-    setUninstalling(true)
+    if (!canUninstall || target !== selectedSkill || uninstalling || !isCurrent()) return
+    setRemoving(selectedSkill)
     try {
-      await marketApi.uninstall(marketMeta.id)
+      if (typeof confirmation === 'string') {
+        await marketApi.uninstall(marketMeta.id, { local: true, uninstallToken: confirmation })
+      } else {
+        await marketApi.uninstallLocal(confirmation)
+      }
+      useMarketStore.setState(state => mergeMarketRemoval(state, marketMeta.id, owner))
+      if (!isCurrent()) return
       useUIStore.getState().addToast({
         type: 'success',
-        message: t('market.uninstall.success', { name: skillMeta.displayName || skillMeta.name }),
+        message: t('market.uninstall.success', { name: removalName }),
       })
-      setConfirmUninstall(false)
       clearSelection()
       void fetchSkills(selectedSkillContext || undefined)
-      // Keep the market list in sync when it has this skill loaded.
-      const market = useMarketStore.getState()
-      // ClawHub entries are cached per owner, so drop every copy of this id.
-      const detailCache = new Map(
-        [...market.detailCache].filter(([, cached]) => cached.id !== marketMeta.id),
-      )
-      useMarketStore.setState({
-        detailCache,
-        items: market.items.map((item) =>
-          item.id === marketMeta.id
-            ? { ...item, installState: 'installable', installedInfo: undefined, notInstallableReason: undefined }
-            : item,
-        ),
-      })
     } catch (err) {
-      useUIStore.getState().addToast({
-        type: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      })
+      if (!isCurrent()) return
+      setTarget(null)
+      let message = err instanceof Error ? err.message : String(err)
+      if (err instanceof ApiError) {
+        if (err.status === 409) message = t('remoteHost.skillChanged')
+        if (err.status === 404 || err.status === 405) message = t('remoteHost.incompatible')
+      }
+      useUIStore.getState().addToast({ type: 'error', message })
     } finally {
-      setUninstalling(false)
+      setRemoving(current => current === selectedSkill ? null : current)
     }
   }
 
-  const actions = marketMeta ? (
+  const actions = canUninstall ? (
     <Button
       variant="danger-outline"
       size="base"
       data-testid="local-skill-uninstall-button"
       loading={uninstalling}
       icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
-      onClick={() => setConfirmUninstall(true)}
+      onClick={() => setTarget(selectedSkill)}
     >
       {uninstalling ? t('market.uninstall.uninstalling') : t('market.uninstall.action')}
     </Button>
@@ -133,13 +160,14 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
   return (
     <>
       <SkillDetailView
+        key={localUninstall?.instanceId ?? marketUninstallToken ?? selectedSkill.skillRoot}
         framed={!embedded}
-        banner={embedded && !marketMeta ? (
+        banner={hint ? (
           <p className="mt-4 text-xs leading-5 text-[var(--color-text-tertiary)]">
-            {t('extensions.managedSkillHint')}
+            {hint}
           </p>
         ) : undefined}
-        name={skillMeta.displayName || skillMeta.name}
+        name={name}
         version={skillMeta.version}
         sourceLabel={t(`settings.skills.source.${skillMeta.source}`)}
         summary={skillMeta.description}
@@ -159,14 +187,19 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
       />
 
       <ConfirmDialog
-        open={confirmUninstall}
-        onClose={() => setConfirmUninstall(false)}
+        open={!!canUninstall && target === selectedSkill}
+        onClose={() => setTarget(null)}
         onConfirm={() => void runUninstall()}
         title={t('market.uninstall.confirmTitle')}
-        body={t('market.uninstall.confirmMessage', {
-          name: skillMeta.displayName || skillMeta.name,
-          path: selectedSkill.skillRoot,
-        })}
+        body={(
+          <div className="space-y-2 text-sm leading-6 text-[var(--color-text-secondary)]">
+            {marketMeta?.source === 'clawhub' && !owner && <p>{t('market.uninstall.ownerUnknown')}</p>}
+            <p className="break-words">{t('market.uninstall.confirmMessage', {
+              name: removalName,
+              path: selectedSkill.skillRoot,
+            })}</p>
+          </div>
+        )}
         confirmLabel={t('market.uninstall.action')}
         cancelLabel={t('market.installConfirm.cancel')}
         confirmVariant="danger"

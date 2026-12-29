@@ -50,6 +50,7 @@ export type RemoteHostHello = {
     imSelection?: boolean
     imReconnect?: boolean
     extensions: boolean
+    mcpAddRollback?: boolean
     localRuntimeControl: false
   }
   diagnostics: {

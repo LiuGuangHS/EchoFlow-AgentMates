@@ -1,14 +1,15 @@
-import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { describe, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ConnectorService, type ConnectorServiceDependencies } from './connectorService.js'
-import type { ConnectorAdapter } from '../../services/connectors/types.js'
+import type { ConnectorAdapter, ConnectorProgress } from '../../services/connectors/types.js'
 
 const definition = { id: 'feishu' as const, pluginId: 'feishu@test', packageName: 'fake', version: '1.0.0', homepage: 'https://example.test', credentialMode: 'shared' as const, platforms: [`${process.platform}-${process.arch}`] }
-async function settled(service: ConnectorService) {
-  for (let index = 0; index < 100 && service.get('feishu').operation; index++) await new Promise(resolve => setTimeout(resolve, 1))
-  expect(service.get('feishu').operation).toBeUndefined()
+async function settled(service: ConnectorService, id = 'feishu') {
+  for (let index = 0; index < 100 && service.get(id).operation; index++) await new Promise(resolve => setTimeout(resolve, 1))
+  expect(service.get(id).operation).toBeUndefined()
 }
 function fixture(overrides: Partial<ConnectorAdapter> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'connector-service-'))
@@ -24,6 +25,338 @@ function fixture(overrides: Partial<ConnectorAdapter> = {}) {
       removeConnectorPlugin: async () => { calls.push('remove-plugin') }, isConnectorPluginReady: async () => true, reloadConnectorSessions: async () => { calls.push('reload') } } }
   return { service: new ConnectorService(deps), deps, calls, cleanup: () => rmSync(root, { recursive: true, force: true }) }
 }
+
+describe('connector ownership', () => {
+  const skill = { ...definition, credentialMode: 'isolated' as const, transport: 'skills' as const }
+  const installation = { directory: 'fixture', command: 'fake', args: [], env: {} }
+
+  function pausedPrepare() {
+    let release!: () => void
+    const paused = new Promise<void>(resolve => { release = resolve })
+    let attempts = 0
+    let enabled = false
+    const f = fixture({
+      prepare: async () => {
+        if (++attempts === 1) await paused
+        return installation
+      },
+      check: async () => ({ authenticated: true, verification: 'local' }),
+    })
+    f.deps.definitions = [skill, { ...skill, id: 'other', pluginId: 'other@test' }]
+    f.deps.bridge.setConnectorPluginEnabled = async (def, next) => {
+      if (def.id === skill.id) enabled = next
+      f.calls.push(`${def.id}:${next}`)
+    }
+    const file = join(f.deps.root, 'state.json')
+    const initial = f.service.action('feishu', 'prepare')
+    return { ...f, file, initial, release, attempts: () => attempts, enabled: () => enabled }
+  }
+
+  test('a second service cannot take over a live prepare or disable its publication', async () => {
+    const f = pausedPrepare()
+    try {
+      const second = new ConnectorService(f.deps)
+      let conflict: unknown
+      try { second.action('feishu', 'prepare') } catch (error) { conflict = error }
+      if (!conflict) await settled(second)
+      f.release()
+      await settled(f.service)
+      const disk = JSON.parse(readFileSync(f.file, 'utf8')).connectors.feishu
+      expect({ disk: disk.enabled, bridge: f.enabled(), attempts: f.attempts() }).toEqual({ disk: true, bridge: true, attempts: 1 })
+      expect(conflict).toMatchObject({ statusCode: 409 })
+      expect(f.calls.filter(call => call === 'install')).toHaveLength(1)
+      second.action('feishu', 'check')
+      await settled(second)
+      expect(second.get('feishu')).toMatchObject({ runtime: 'ready', enabled: true })
+      expect(fs.readdirSync(f.deps.root)).toEqual(['state.json'])
+    } finally {
+      f.release()
+      await settled(f.service)
+      f.cleanup()
+    }
+  })
+
+  test('a competing prepare in another process returns HTTP 409 without changing the owner', async () => {
+    const f = pausedPrepare()
+    try {
+      const before = readFileSync(f.file, 'utf8')
+      const child = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--eval', `
+        import { ConnectorService } from './src/server/services/connectorService.ts'
+        import { createConnectorsApi } from './src/server/api/connectors.ts'
+        const service = new ConnectorService({ root: process.env.FIXTURE_ROOT, definitions: [${JSON.stringify(skill)}], bridge: {} })
+        const handler = createConnectorsApi(async () => service)
+        const url = new URL('http://localhost/api/connectors/feishu/prepare')
+        const request = new Request(url, { method: 'POST', body: '{}' })
+        const response = await handler(request, url, url.pathname.split('/').filter(Boolean))
+        console.log(response.status, (await response.json()).error)
+      `], {
+        cwd: join(import.meta.dir, '../../..'), timeout: 4000,
+        env: { HOME: f.deps.root, CLAUDE_CONFIG_DIR: f.deps.root, FIXTURE_ROOT: f.deps.root },
+      })
+      expect(child.exitCode).toBe(0)
+      expect(child.stdout.toString().trim()).toBe('409 CONFLICT')
+      expect(readFileSync(f.file, 'utf8')).toBe(before)
+      f.release()
+      await settled(f.service)
+      expect(f.enabled()).toBe(true)
+    } finally { f.release(); await settled(f.service); f.cleanup() }
+  })
+
+  test('a resumed operation cannot release the successor lease after stale lock recovery', async () => {
+    const f = pausedPrepare()
+    let resume!: () => void
+    const pending = new Promise<void>(resolve => { resume = resolve })
+    const second = new ConnectorService(f.deps)
+    const third = new ConnectorService(f.deps)
+    try {
+      const lock = fs.readdirSync(f.deps.root).find(name => name.endsWith('.lock'))!
+      fs.utimesSync(join(f.deps.root, lock), 1, 1)
+      f.deps.createAdapter(skill, f.deps.root).prepare = async () => { await pending; return installation }
+      second.action('feishu', 'prepare')
+      f.release()
+      await settled(f.service)
+      expect(f.calls).toEqual([])
+      expect(() => third.action('feishu', 'prepare')).toThrow('already running')
+      resume()
+      await settled(second)
+      expect(second.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
+      expect(f.calls.filter(call => call === 'install')).toHaveLength(1)
+      expect(fs.readdirSync(f.deps.root)).toEqual(['state.json'])
+    } finally {
+      f.release()
+      resume()
+      await Promise.all([settled(f.service), settled(second), settled(third)])
+      f.cleanup()
+    }
+  })
+
+  test('a missing operation lock stops publication before the next renewal', async () => {
+    const f = pausedPrepare()
+    try {
+      const before = readFileSync(f.file, 'utf8')
+      const lock = fs.readdirSync(f.deps.root).find(name => name.endsWith('.lock'))!
+      fs.rmdirSync(join(f.deps.root, lock))
+      f.release()
+      await settled(f.service)
+      expect(f.calls).toEqual([])
+      expect(readFileSync(f.file, 'utf8')).toBe(before)
+      expect(f.service.get('feishu').failedPhase).toBe('persistence')
+    } finally { f.release(); await settled(f.service); f.cleanup() }
+  })
+
+  test('losing the operation lock while staging an update prevents its rename', async () => {
+    const f = pausedPrepare()
+    const before = readFileSync(f.file, 'utf8')
+    const lock = fs.readdirSync(f.deps.root).find(name => name.endsWith('.lock'))!
+    const write = fs.writeFileSync
+    const staged = spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data, options) => {
+      write(target, data, options)
+      fs.rmdirSync(join(f.deps.root, lock))
+    })
+    try {
+      f.release()
+      await settled(f.service)
+      expect(readFileSync(f.file, 'utf8')).toBe(before)
+      expect(f.calls).toEqual([])
+      expect(fs.readdirSync(f.deps.root)).toEqual(['state.json'])
+    } finally { staged.mockRestore(); f.release(); await settled(f.service); f.cleanup() }
+  })
+
+  test('a different connector can finish while the owner cancels and drains its adapter', async () => {
+    const f = pausedPrepare()
+    try {
+      const second = new ConnectorService(f.deps)
+      const operationId = f.initial.operation!.id
+      expect(() => second.action('feishu', 'cancel', { operationId })).toThrow('No operation')
+      f.service.action('feishu', 'cancel', { operationId })
+      second.action('other', 'prepare')
+      await settled(second, 'other')
+      expect(second.get('other')).toMatchObject({ enabled: true, runtime: 'ready' })
+      expect(f.service.get('feishu').operation?.phase).toBe('cancelling')
+      expect(() => second.action('feishu', 'prepare')).toThrow('already running')
+      f.release()
+      await settled(f.service)
+      second.action('feishu', 'prepare')
+      await settled(second)
+      expect(second.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
+    } finally {
+      f.release()
+      await settled(f.service)
+      f.cleanup()
+    }
+  })
+
+  test('an external replacement prevents stale bridge cleanup and allows a fresh explicit check', async () => {
+    const f = pausedPrepare()
+    try {
+      const replacement = JSON.stringify({ schemaVersion: 1, connectors: { feishu: {
+        installed: true, enabled: true, installedVersion: '1.0.0', installation, extra: 'other writer',
+      } } })
+      writeFileSync(f.file, replacement)
+      f.release()
+      await settled(f.service)
+      expect(f.calls).toEqual([])
+      expect(readFileSync(f.file, 'utf8')).toBe(replacement)
+      f.service.action('feishu', 'check')
+      await settled(f.service)
+      expect(f.service.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
+      expect(JSON.parse(readFileSync(f.file, 'utf8')).connectors.feishu.extra).toBe('other writer')
+      expect(f.attempts()).toBe(1)
+    } finally {
+      f.release()
+      await settled(f.service)
+      f.cleanup()
+    }
+  })
+
+  test('a changed operation during bridge readback prevents rollback and compensating disables', async () => {
+    const f = fixture()
+    try {
+      const file = join(f.deps.root, 'state.json')
+      f.deps.bridge.installConnectorPlugin = async () => { throw new Error('fixture: read back publication') }
+      f.deps.bridge.isConnectorPluginInstalled = async () => {
+        writeFileSync(file, JSON.stringify({ schemaVersion: 1, connectors: { feishu: {
+          installed: true, enabled: true, installation, operation: { id: 'successor' },
+        } } }))
+        return true
+      }
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      expect(f.calls).toEqual([])
+      expect(JSON.parse(readFileSync(file, 'utf8')).connectors.feishu).toMatchObject({
+        enabled: true, operation: { id: 'successor' },
+      })
+    } finally { f.cleanup() }
+  })
+
+  test('losing the operation lease during install fences subsequent state and bridge writes', async () => {
+    const locks = await import('../../utils/lockfile.js')
+    const acquire = locks.lockSync
+    const f = fixture()
+    const path = join(f.deps.root, 'state.json')
+    let revoke!: () => void
+    const lock = spyOn(locks, 'lockSync').mockImplementation((file, options) => {
+      const release = acquire(file, options)
+      const lost = options?.onCompromised
+      if (lost) revoke = () => {
+        release()
+        lost(new Error('fixture: operation lease lost'))
+      }
+      return release
+    })
+    let before = ''
+    f.deps.bridge.installConnectorPlugin = async () => {
+      before = readFileSync(path, 'utf8')
+      revoke()
+    }
+    try {
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      expect(f.calls).toEqual([])
+      expect(readFileSync(path, 'utf8')).toBe(before)
+      expect(f.service.get('feishu')).toMatchObject({ status: 'error', failedPhase: 'persistence' })
+      expect(fs.readdirSync(f.deps.root)).toEqual(['state.json'])
+    } finally { lock.mockRestore(); f.cleanup() }
+  })
+
+  test('an unreadable ownership record stops late cleanup until an explicit retry', async () => {
+    const f = pausedPrepare()
+    const previous = readFileSync(f.file, 'utf8')
+    const read = spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+    })
+    try {
+      f.release()
+      await settled(f.service)
+      expect(f.calls).toEqual([])
+      expect(readFileSync(f.file, 'utf8')).toBe(previous)
+      expect(f.service.get('feishu')).toMatchObject({ status: 'error', failedPhase: 'persistence' })
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      expect(f.service.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
+    } finally { read.mockRestore(); f.release(); f.cleanup() }
+  })
+
+  test('a stale service retries from the current installation without claiming runtime readiness', async () => {
+    const f = fixture({ check: async () => ({ authenticated: true, verification: 'local' }) })
+    try {
+      f.deps.definitions = [skill]
+      const second = new ConnectorService(f.deps)
+      second.action('feishu', 'prepare')
+      await settled(second)
+      f.service.action('feishu', 'check')
+      await settled(f.service)
+      expect(f.service.get('feishu')).toMatchObject({ status: 'configured', enabled: true, runtime: 'ready' })
+      expect(f.calls.filter(call => call === 'install')).toHaveLength(1)
+      expect(() => second.action('feishu', 'prepare')).toThrow('already installed')
+      expect(second.get('feishu').runtime).toBe('missing')
+    } finally { f.cleanup() }
+  })
+
+  test('a rejected refresh clears cached readiness and allows an explicit retry after repair', async () => {
+    const f = fixture({ check: async () => ({ authenticated: true, verification: 'local' }) })
+    try {
+      f.deps.definitions = [skill]
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      expect(f.service.get('feishu').runtime).toBe('ready')
+      const file = join(f.deps.root, 'state.json')
+      const previous = readFileSync(file, 'utf8')
+      const future = JSON.stringify({ schemaVersion: 8, connectors: {}, extra: true })
+      writeFileSync(file, future)
+      f.calls.length = 0
+      expect(() => f.service.action('feishu', 'check')).toThrow()
+      expect(f.calls).toEqual([])
+      expect(readFileSync(file, 'utf8')).toBe(future)
+      expect(f.service.get('feishu')).toMatchObject({ runtime: 'error', enabled: false, failedPhase: 'persistence' })
+      writeFileSync(file, previous)
+      f.service.action('feishu', 'check')
+      await settled(f.service)
+      expect(f.service.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
+      expect(f.calls).not.toContain('install')
+    } finally { f.cleanup() }
+  })
+
+  test('a late adapter progress callback cannot modify the next operation or resurrect the old one', async () => {
+    let report!: ConnectorProgress
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const f = fixture({
+      prepare: async (_signal, progress) => { report = progress; return installation },
+      check: async () => { await pending; return { authenticated: true } },
+    })
+    try {
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      f.service.action('feishu', 'check', { acknowledgeSharedCredentials: true })
+      const before = f.service.get('feishu').operation
+      report('awaiting-authorization', 'https://fixture.invalid/obsolete')
+      const during = f.service.get('feishu').operation
+      release()
+      await settled(f.service)
+      report('downloading')
+      expect(during).toEqual(before)
+      expect(f.service.get('feishu').operation).toBeUndefined()
+    } finally { release(); f.cleanup() }
+  })
+
+  test('a restarted service can explicitly recover an interrupted operation without rerunning setup', async () => {
+    const f = fixture({ check: async () => ({ authenticated: true }) })
+    try {
+      writeFileSync(join(f.deps.root, 'state.json'), JSON.stringify({ schemaVersion: 1, connectors: { feishu: {
+        installed: true, enabled: true, installation, sharedCredentialsAcknowledged: true, operation: { id: 'previous' },
+      } } }))
+      const restarted = new ConnectorService(f.deps)
+      expect(restarted.get('feishu')).toMatchObject({ runtime: 'missing', error: expect.stringContaining('interrupted') })
+      expect(f.calls).toEqual([])
+      restarted.action('feishu', 'check')
+      await settled(restarted)
+      expect(restarted.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
+      expect(f.calls).not.toContain('install')
+      expect(f.calls).not.toContain('authenticate')
+    } finally { f.cleanup() }
+  })
+})
 
 test('cancellation during first publication retains a disabled, removable registration', async () => {
   const f = fixture()
@@ -314,11 +647,21 @@ test('background persistence failure is contained and cannot leave ready or a st
   try {
     f.service.action('feishu', 'prepare'); await settled(f.service)
     const adapter = f.deps.createAdapter(definition, f.deps.root)
-    adapter.authenticate = async () => { mkdirSync(join(f.deps.root, 'state.json.tmp')) }
-    f.service.action('feishu', 'authenticate', { acknowledgeSharedCredentials: true })
-    await settled(f.service)
+    const target = join(f.deps.root, 'state.json')
+    const rename = fs.renameSync
+    let failPublish = false
+    const publish = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (failPublish && to === target) throw new Error('fixture: publication failed')
+      rename(from, to)
+    })
+    try {
+      adapter.authenticate = async () => { failPublish = true }
+      f.service.action('feishu', 'authenticate', { acknowledgeSharedCredentials: true })
+      await settled(f.service)
+      expect(publish.mock.calls.some(([, destination]) => destination === target)).toBe(true)
+      expect(fs.readdirSync(f.deps.root).filter(name => name.endsWith('.tmp') || name.endsWith('.lock'))).toEqual([])
+    } finally { publish.mockRestore() }
     expect(f.service.get('feishu')).toMatchObject({ status: 'error', runtime: 'error', enabled: false, failedPhase: 'persistence' })
-    rmSync(join(f.deps.root, 'state.json.tmp'), { recursive: true })
     f.service.action('feishu', 'check', { acknowledgeSharedCredentials: true })
     await settled(f.service)
     expect(f.service.get('feishu').status).toBe('needs-auth')

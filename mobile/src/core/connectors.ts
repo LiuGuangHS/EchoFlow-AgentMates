@@ -1,53 +1,30 @@
-/**
- * 电脑上「连接器」目录在手机上的样子，规则和桌面输入框「＋」菜单一致
- * （desktop/src/components/chat/capabilityMenuModel.ts）：
- * 已连接、需要处理、推荐（固定名单，跳过已安装的）、其余。
- * 手机上不能安装也不能授权，这里只负责分类和展示。
- */
+import type { ConnectorCatalogEntry, ConnectorSections as Sections } from '../../../src/shared/connectorCatalog'
 
-import { isPluginIdVisible } from './capabilityVisibility'
+export {
+  connectorNeedsAttention,
+  connectorSections,
+  isServiceConnector,
+  isVisibleConnector,
+  SUGGESTED_CONNECTOR_IDS,
+  SUGGESTED_CONNECTOR_LIMIT,
+} from '../../../src/shared/connectorCatalog'
+export { isPluginIdVisible } from './capabilityVisibility'
 
 /** 手机拿到的一个连接器：服务端对远程请求已经裁掉授权链接、错误原文和安装细节。 */
-export type Connector = {
-  id: string
+export type Connector = ConnectorCatalogEntry & {
   displayName?: string
   description?: string
   category?: string
-  transport?: string
-  collection?: string
-  pluginId?: string
-  status?: string
-  connection?: string
-  supported?: boolean
-  installed?: boolean
   enabled?: boolean
   accountLabel?: string
   custom?: boolean
-  /** 正在安装或授权中：只有「有没有」有意义。 */
-  operation?: { kind?: string; phase?: string }
 }
 
-/** 同桌面：推荐给还没添加的人，固定顺序；已安装的跳过，后面的顺位补上。 */
-export const SUGGESTED_CONNECTOR_IDS = [
-  'github',
-  'feishu',
-  'context7',
-  'notion',
-  'figma',
-  'tencent-docs',
-  'linear',
-  'dingtalk',
-  'wecom',
-  'amap',
-]
-export const SUGGESTED_CONNECTOR_LIMIT = 3
-
-export { isPluginIdVisible }
+export type ConnectorSections = Sections<Connector>
 
 const text = (value: unknown) => (typeof value === 'string' ? value : undefined)
 const flag = (value: unknown) => (typeof value === 'boolean' ? value : undefined)
 
-/** `/api/connectors` 的返回体：不是 `{ items: [...] }`（接口不存在、被拦截后的错误体）就当作不可用。 */
 /** 电脑端对这三个原生连接器不发名称（桌面端用多语言文案显示），手机端用同样的中文名。 */
 const nativeNames: Record<string, { name: string; description: string }> = {
   feishu: { name: '飞书', description: '管理飞书文档、日历与办公协作。' },
@@ -55,6 +32,7 @@ const nativeNames: Record<string, { name: string; description: string }> = {
   wecom: { name: '企业微信', description: '使用企业微信开展团队协作。' },
 }
 
+/** `/api/connectors` 的返回体：不是 `{ items: [...] }`（接口不存在、被拦截后的错误体）就当作不可用。 */
 export function normalizeConnectors(value: unknown): Connector[] | null {
   if (!value || typeof value !== 'object') return null
   const list = (value as Record<string, unknown>).items
@@ -88,38 +66,4 @@ export function normalizeConnectors(value: unknown): Connector[] | null {
     })
   }
   return connectors
-}
-
-/** 技能包也在目录里，但它们不是要连接的服务。 */
-export const isServiceConnector = (connector: Connector) =>
-  connector.collection !== 'tools' && connector.transport !== 'skills'
-
-export const isVisibleConnector = (connector: Connector) =>
-  connector.supported === true && isServiceConnector(connector) && isPluginIdVisible(connector.pluginId ?? '')
-
-/** 已安装、没有正在进行的操作、又没连上，而且是要授权或出错了。 */
-export const connectorNeedsAttention = (connector: Connector) =>
-  !!connector.installed &&
-  !connector.operation &&
-  connector.connection !== 'connected' &&
-  (connector.connection === 'needs-auth' || connector.status === 'needs-auth' || connector.status === 'error')
-
-export type ConnectorSections = {
-  connected: Connector[]
-  attention: Connector[]
-  suggested: Connector[]
-  /** 「浏览全部」展开后的其余连接器：上面三段没列出的。 */
-  rest: Connector[]
-}
-
-export function connectorSections(connectors: Connector[]): ConnectorSections {
-  const visible = connectors.filter(isVisibleConnector)
-  const connected = visible.filter((connector) => connector.connection === 'connected')
-  const attention = visible.filter(connectorNeedsAttention)
-  const byId = new Map(visible.map((connector) => [connector.id, connector]))
-  const suggested = SUGGESTED_CONNECTOR_IDS.map((id) => byId.get(id))
-    .filter((connector): connector is Connector => !!connector && !connector.installed && !connector.operation)
-    .slice(0, SUGGESTED_CONNECTOR_LIMIT)
-  const shown = new Set([...connected, ...attention, ...suggested].map((connector) => connector.id))
-  return { connected, attention, suggested, rest: visible.filter((connector) => !shown.has(connector.id)) }
 }

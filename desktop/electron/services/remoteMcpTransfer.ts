@@ -13,7 +13,7 @@ export class RemoteMcpTransfer {
   private candidates = new Map<string, Candidate>()
   private running = false
 
-  constructor(private readonly send: Send) {}
+  constructor(private readonly send: Send, private readonly recoverAddition = false) {}
 
   list(items: RemoteSyncEntry[]) {
     if (this.running) throw new RemoteHostFault('failed')
@@ -36,9 +36,12 @@ export class RemoteMcpTransfer {
     const { choice } = candidate
     const preview = operation === 'preflight'
     const data = preview
-      ? { scope: 'user', action: operation, config: candidate.config }
+      ? { scope: 'user', action: operation, config: candidate.config, ...(this.recoverAddition && { recoverAddition: true }) }
       : { scope: 'user', action: operation, receipt: candidate.receipt }
-    if (operation === 'replace' || operation === 'rollback') choice.operation = 'preflight'
+    // A missing response can follow a committed write. Reconcile before another mutation.
+    if (operation === 'replace' || operation === 'rollback' || (operation === 'apply' && this.recoverAddition)) {
+      choice.operation = 'preflight'
+    }
     this.running = true
     try {
       const reply = await this.send(preview ? '/sync/preview' : '/sync/apply', { kind: 'mcp', name: choice.name, data })

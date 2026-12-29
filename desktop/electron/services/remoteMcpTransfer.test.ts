@@ -46,6 +46,25 @@ it('requires a fresh preflight if the replacement or rollback response is lost',
   }
 })
 
+it('opts in only for supported hosts and requires a new preflight after an unconfirmed addition', async () => {
+  const send = vi.fn()
+    .mockResolvedValueOnce({ status: 'ready', receipt, checks: { connection: 'ok' } })
+    .mockRejectedValueOnce(new Error('lost response'))
+    .mockResolvedValueOnce({ status: 'added', receipt, checks: { connection: 'ok' } })
+    .mockResolvedValueOnce({ status: 'restored' })
+  const transfer = new RemoteMcpTransfer(send, true)
+  const { id } = transfer.list([item])[0]!
+  expect((await transfer.run(id, 'preflight')).operation).toBe('apply')
+  expect(send).toHaveBeenCalledWith('/sync/preview', {
+    ...item, data: { action: 'preflight', scope: 'user', config: item.data, recoverAddition: true },
+  })
+  expect(await transfer.run(id, 'apply')).toMatchObject({ status: 'failed', operation: 'preflight' })
+  await expect(transfer.run(id, 'apply')).rejects.toThrow()
+  expect((await transfer.run(id, 'preflight')).operation).toBe('rollback')
+  expect((await transfer.run(id, 'rollback')).status).toBe('restored')
+  expect(send.mock.calls.map(([, input]) => input.data.action)).toEqual(['preflight', 'apply', 'preflight', 'rollback'])
+})
+
 it('does not grant rollback for missing or malformed receipts or failed checks', async () => {
   for (const reply of [
     { checks: { connection: 'ok' } },
