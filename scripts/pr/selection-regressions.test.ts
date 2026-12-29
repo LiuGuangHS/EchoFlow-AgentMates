@@ -167,7 +167,64 @@ test('a quarantined root test still selects its contract but cannot satisfy the 
 const tabStore = 'desktop/src/stores/tabStore.ts'
 const tabRegression = 'desktop/src/stores/tabStore.test.ts'
 
+// An importer must not be the only path from a persisted format to its upgrade checks.
 test.each([
+  'desktop/electron/services/idlePowerPersistence.ts',
+  'desktop/electron/services/localePreference.ts',
+  'desktop/electron/services/nativeAppearance.ts',
+  'desktop/electron/services/publicAccess.ts',
+  'desktop/electron/services/terminal.ts',
+  'desktop/electron/services/windows.ts',
+  'desktop/src/i18n/locale.ts',
+  'desktop/src/lib/appZoom.ts',
+  'desktop/src/lib/chatAppearance.ts',
+  'desktop/src/lib/desktopRuntime.ts',
+  'desktop/src/lib/preventSleepPreference.ts',
+  'desktop/src/lib/workspace/persistenceBridge.ts',
+  'desktop/src/stores/settingsStore.ts',
+  'desktop/src/stores/uiStore.ts',
+  'desktop/src/theme/systemAppearance.ts',
+  'scripts/pr/contract-tests.ts',
+  'src/server/api/models.ts',
+  'src/server/api/sessions.ts',
+  'src/server/api/remoteHost.ts',
+  'src/server/services/cronService.ts',
+  'src/server/services/providerSettingsCommit.ts',
+  'src/utils/jsonRead.ts',
+  'src/server/services/connectorService.ts',
+  'src/server/services/providerRuntimeEnv.ts',
+  'src/server/services/recoverableJsonFile.ts',
+  'src/server/services/settingsService.ts',
+  'src/server/services/remoteHostSkillSync.ts',
+  'src/utils/sessionMessageInbox.ts',
+  'src/utils/lockfile.ts',
+  'src/server/services/scheduledTaskFileLock.ts',
+  'src/server/services/scheduledTaskRuntime.ts',
+  'src/server/services/teamPlanService.ts',
+  'src/server/services/teamPlanRuntime.ts',
+  'src/server/services/connectorsPersistence.ts',
+  'src/server/services/echoflowApiService.ts',
+  'src/server/services/managedSettingsService.ts',
+  'src/server/services/providerService.ts',
+  'src/server/services/scheduledTaskMigrations.ts',
+  'src/server/services/sessionService.ts',
+  'src/shared/brandCompatibility.ts',
+  'src/utils/sessionArchiveData.ts',
+  'src/utils/sessionArchiveStore.ts',
+  'src/utils/sessionStorage.ts',
+  'src/utils/statsCache.ts',
+  'src/utils/swarm/teamPlanStore.ts',
+  'src/utils/teammateMailbox.ts',
+])('selects persistence directly for %s even without a dependency graph', file => {
+  const plan = buildChangePlan([file], [], direct)
+  expect(plan.selectedBy.persistence).toBe('path')
+  expect(localCheckCommands(plan.result.checks)).toContainEqual(['bun', 'run', 'check:persistence-upgrade'])
+})
+
+test.each([
+  { files: ['desktop/src/lib/workspace/persistenceBridge.ts', 'desktop/src/lib/workspace/persistenceBridge.test.ts'], reason: 'path' },
+  { files: ['desktop/electron/services/idlePowerPersistence.ts', 'desktop/electron/services/idlePowerPersistence.test.ts'], reason: 'path' },
+  { files: ['src/server/services/connectorsPersistence.ts', 'src/server/services/connectorsPersistence.test.ts'], reason: 'path' },
   { files: [tabStore], reason: 'path' },
   { files: [tabStore, tabRegression], reason: 'path' },
   { files: [tabStore, tabRegression, 'desktop/src/lib/tabBehavior.ts'], reason: 'path' },
