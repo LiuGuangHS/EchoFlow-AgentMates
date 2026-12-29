@@ -206,14 +206,35 @@ export function toggleGroupOpen<T extends GroupDisclosure>(ui: T, key: string, l
 }
 
 /** done = 有结果；missing = 这一轮已经结束却没拿到结果（例如被停止）。 */
-export type StepState = 'running' | 'waiting' | 'background' | 'error' | 'done' | 'missing'
+export type StepState = 'running' | 'waiting' | 'background' | 'stopped' | 'error' | 'done' | 'missing'
+
+// CLI synthetic tool results from query.ts and utils/messages.ts.
+const interruptedResults = new Set([
+  'Interrupted by user',
+  '[Request interrupted by user for tool use]',
+  "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.",
+])
+
+// A tool can fail before a user stops the turn. Only the tool's own result
+// can identify an interruption. Older shell frames only carry the CLI trailer.
+export function toolErrorState(item: ChatItem & { commandInterrupted?: boolean }): 'error' | 'stopped' | undefined {
+  if (item.type !== 'tool' || !item.isError) return
+  if (interruptedResults.has(item.text)) return 'stopped'
+  if (item.toolName === 'Bash' || item.toolName === 'PowerShell') {
+    const interrupted = item.commandInterrupted ?? record(item.result)?.interrupted
+    if (interrupted === true || (interrupted === undefined &&
+        /(?:^|\n)<error>Command was aborted before completion<\/error>$/.test(item.text))) return 'stopped'
+  }
+  return 'error'
+}
 
 /** 摘要行尾的状态：等批准 > 失败 > 后台进行中，颜色之外有文字。 */
-export function groupTail(states: readonly StepState[]): { text: string; tone: 'attn' | 'err' | 'run' } | null {
+export function groupTail(states: readonly StepState[]): { text: string; tone: 'attn' | 'err' | 'run' | 'muted' } | null {
   if (states.includes('waiting')) return { text: '等你批准', tone: 'attn' }
   const failed = states.filter((state) => state === 'error').length
   if (failed) return { text: failed === 1 ? '失败' : `${failed} 项失败`, tone: 'err' }
   if (states.includes('background')) return { text: '后台进行中', tone: 'run' }
+  if (states.includes('stopped')) return { text: '已停止', tone: 'muted' }
   return null
 }
 
@@ -248,7 +269,7 @@ export function turnFoldLabel(
   const end = lastStamp ?? clock?.endedAt
   const duration = start !== undefined && end !== undefined ? formatTurnDuration(end - start) : ''
   // 失败的工具调用折进去之后不能无声无息：折叠条上写明有几步失败，展开才看得到是哪一步。
-  const failed = turnItems.filter((item) => item.type === 'tool' && !item.parentToolUseId && item.isError === true).length
+  const failed = turnItems.filter(item => !item.parentToolUseId && toolErrorState(item) === 'error').length
   const base = duration ? `用时 ${duration}` : '处理过程'
   return failed ? `${base} · ${failed} 步失败` : base
 }

@@ -25,7 +25,7 @@ function renderHostlessChat(selectedId: string | undefined, action?: string) {
     mock.module('react-native', () => ({ Image: 'Image', TextInput: 'TextInput', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'android' }, AppState: {} }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 24, bottom: 16 }) }))
     mock.module('expo-router', () => ({ router: {}, useFocusEffect: () => {}, useLocalSearchParams: () => ({
-      id: 'cold-start', ...${JSON.stringify(action ? { notificationAction: action, requestId: 'same-on-two-computers' } : {})},
+      id: 'cold-start', ...${JSON.stringify(action ? { notificationAction: action, notificationTap: 'old-tap', requestId: 'same-on-two-computers' } : {})},
     }) }))
     mock.module('expo-clipboard', () => ({}))
     mock.module('expo-crypto', () => ({ getRandomValues: array => array }))
@@ -69,6 +69,7 @@ function renderHostlessChat(selectedId: string | undefined, action?: string) {
     const { default: Chat } = require(${JSON.stringify(import.meta.resolve('../../app/chat/[id]'))})
     const page = Chat()
     assert.equal(page.props.notificationAction, undefined, 'a hostless link cannot apply a decision to the selected host')
+    assert.equal(page.props.notificationTap, undefined)
     page.type(page.props)
     console.log(JSON.stringify({ key: page.key, hostId: page.props.hostId, connections }))
   `

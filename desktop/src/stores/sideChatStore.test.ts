@@ -5,7 +5,12 @@ import { useSideChatStore } from './sideChatStore'
 import { isSideChatSession } from '@/lib/sideChatSessions'
 import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
 const mocks = vi.hoisted(() => ({
-  chat: { sessions: {} as Record<string, { chatState: string }>, connectToSession: vi.fn(), disconnectSession: vi.fn(), stopGeneration: vi.fn(), sendMessage: vi.fn(), queueUserMessage: vi.fn(), queueComposerInsertion: vi.fn(), queueComposerPrefill: vi.fn() },
+  chat: {
+    sessions: {} as Record<string, { chatState: string; connectionState: string }>,
+    connectToSession: vi.fn(), disconnectSession: vi.fn(), stopGeneration: vi.fn(),
+    queueUserMessage: vi.fn(() => 'row'), sendQueuedUserMessage: vi.fn(),
+    queueComposerInsertion: vi.fn(), queueComposerPrefill: vi.fn(),
+  },
   runtime: { selections: { parent: { providerId: 'provider-a', modelId: 'model-a' } }, setSelection: vi.fn(), clearSelection: vi.fn() },
 }))
 vi.mock('@/api/sideChats', () => ({ sideChatsApi: { create: vi.fn(), discard: vi.fn(), exists: vi.fn(), bindCleanup: vi.fn(), bindStudioCleanup: vi.fn() } }))
@@ -21,6 +26,9 @@ beforeEach(() => {
   useSideChatStore.setState({ entries: {} })
   useWorkspaceChatContextStore.setState({ referencesBySession: {} })
   mocks.chat.sessions = {}
+  mocks.chat.connectToSession.mockImplementation((id: string) => {
+    mocks.chat.sessions[id] = { chatState: 'idle', connectionState: 'connected' }
+  })
   vi.mocked(sideChatsApi.create).mockResolvedValue({ sessionId: 'side-child', parentSessionId: 'parent', workDir: '/repo', title: 'Side chat', ephemeral: true })
   vi.mocked(sideChatsApi.discard).mockResolvedValue({})
 })
@@ -38,7 +46,8 @@ it('never submits a late question to another host with the same parent ID', asyn
   finish()
   await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
   expect(cleanup).toHaveBeenCalledWith('side-old')
-  expect(mocks.chat.sendMessage).not.toHaveBeenCalled()
+  expect(mocks.chat.sendQueuedUserMessage).not.toHaveBeenCalled()
+  expect(mocks.chat.queueUserMessage).not.toHaveBeenCalled()
   expect(mocks.chat.connectToSession).toHaveBeenCalledOnce()
   endConnection()
   expect(useSideChatStore.getState().entries).toEqual({})
@@ -57,7 +66,8 @@ it('survives transport loss and requires a fresh child after confirmed expiry wi
   expect(useSideChatStore.getState().entries[id]?.expired).toBe(true)
   vi.mocked(sideChatsApi.create).mockResolvedValueOnce({ sessionId: 'side-new', parentSessionId: 'parent', workDir: '/repo', title: 'New', ephemeral: true })
   expect(await store.open('parent')).toBe('side-new')
-  expect(mocks.chat.sendMessage).toHaveBeenCalledOnce()
+  expect(mocks.chat.sendQueuedUserMessage).toHaveBeenCalledExactlyOnceWith(id, 'row')
+  expect(mocks.chat.queueUserMessage).toHaveBeenCalledOnce()
   await store.close(id)
   expect(sideChatsApi.discard).not.toHaveBeenCalled()
 })
@@ -94,7 +104,8 @@ it('sends the first ACP side question without pinning the parent CLI provider', 
   expect(mocks.chat.connectToSession).toHaveBeenCalledWith('side-acp', {
     prewarm: false, applyRuntimeSelection: false, engine: 'antigravity',
   })
-  expect(mocks.chat.sendMessage).toHaveBeenCalledWith('side-acp', 'Is this safe?')
+  expect(mocks.chat.queueUserMessage).toHaveBeenCalledWith('side-acp', { content: 'Is this safe?', displayContent: 'Is this safe?', paused: true })
+  expect(mocks.chat.sendQueuedUserMessage).toHaveBeenCalledExactlyOnceWith('side-acp', 'row')
   await useSideChatStore.getState().close('side-acp')
 })
 
@@ -107,18 +118,34 @@ it('creates independent runtime and attaches selected text only to the child', a
   expect(mocks.chat.connectToSession).toHaveBeenCalledWith(child, { prewarm: false, applyRuntimeSelection: false })
   expect(useWorkspaceChatContextStore.getState().referencesBySession[child]?.[0]).toMatchObject(reference)
   expect(useWorkspaceChatContextStore.getState().referencesBySession.parent).toBeUndefined()
-  expect(mocks.chat.sendMessage).not.toHaveBeenCalled()
+  expect(mocks.chat.sendQueuedUserMessage).not.toHaveBeenCalled()
   expect(mocks.chat.queueUserMessage).not.toHaveBeenCalled()
 })
 it('reuses the child for /btw and sends or queues exclusively to that child', async () => {
   const store = useSideChatStore.getState()
   await store.open('parent', { question: 'Why?', submit: true })
-  expect(mocks.chat.sendMessage).toHaveBeenCalledWith('side-child', 'Why?')
-  mocks.chat.sessions['side-child'] = { chatState: 'streaming' }
+  expect(mocks.chat.queueUserMessage).toHaveBeenCalledWith('side-child', { content: 'Why?', displayContent: 'Why?', paused: true })
+  mocks.chat.sessions['side-child'] = { chatState: 'streaming', connectionState: 'connected' }
   await store.open('parent', { question: 'Follow up', submit: true })
   expect(mocks.chat.queueUserMessage).toHaveBeenCalledWith('side-child', { content: 'Follow up', displayContent: 'Follow up' })
+  expect(mocks.chat.sendQueuedUserMessage).toHaveBeenCalledExactlyOnceWith('side-child', 'row')
   expect(sideChatsApi.create).toHaveBeenCalledTimes(1)
 })
+it('keeps disconnected submissions separate from an existing draft and the next automatic turn', async () => {
+  const store = useSideChatStore.getState()
+  const child = await store.open('parent')
+  const original = { chatState: 'idle', connectionState: 'reconnecting', composerDraft: { input: 'private draft' } }
+  mocks.chat.sessions[child] = original
+  await Promise.all(['First', 'Second'].map(question => store.open('parent', { question, submit: true })))
+  expect(mocks.chat.sendQueuedUserMessage).not.toHaveBeenCalled()
+  expect(mocks.chat.queueUserMessage.mock.calls).toEqual([
+    [child, { content: 'First', displayContent: 'First', paused: true }],
+    [child, { content: 'Second', displayContent: 'Second', paused: true }],
+  ])
+  expect(mocks.chat.queueComposerInsertion).not.toHaveBeenCalled()
+  expect(original.composerDraft.input).toBe('private draft')
+})
+
 it('deduplicates simultaneous opens and keeps both selected snippets', async () => {
   const reference = { kind: 'chat-selection' as const, path: '', name: 'Selection', quote: 'one' }
   await Promise.all([useSideChatStore.getState().open('parent', { reference }), useSideChatStore.getState().open('parent', { reference: { ...reference, quote: 'two' } })])

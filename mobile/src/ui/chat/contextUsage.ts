@@ -32,8 +32,9 @@ export type SessionUsageStats = {
   tokensPerSecond: number | null
   /** 缓存命中率 0..1；还没发过提示就是 null。 */
   cacheHitRate: number | null
-  /** 服务端格式化好的费用，原样显示。 */
+  /** 仅展示服务商返回的金额或没有已知报价缺口的估算。 */
   cost?: string
+  costKind?: 'reported' | 'estimate' | 'unknown' | 'includes-unknown'
 }
 
 const record = (value: unknown): Record<string, unknown> | null =>
@@ -80,7 +81,7 @@ function runtimeStats({ cost, sessionUsage }: UsageFields): SessionUsageStats | 
   if (!sessionUsage && !cost) return null
   return {
     tokensPerSecond: null, cacheHitRate: null, sessionUsage,
-    cost: cost ? String(cost.amount) + ' ' + cost.currency : undefined,
+    ...(cost ? { costKind: 'reported', cost: `${cost.amount} ${cost.currency}` } : {}),
   }
 }
 
@@ -101,14 +102,21 @@ export function parseSessionUsage(raw: unknown): SessionUsageStats | null {
   if (input + output + cacheRead + cacheWrite === 0 && !latency) return null
   const prompt = input + cacheRead + cacheWrite
   const apiMs = count(usage.totalAPIDuration) ?? 0
-  const cost = typeof usage.costDisplay === 'string' && usage.costDisplay.trim() ? usage.costDisplay.trim() : undefined
-  return {
+  const cost = typeof usage.costDisplay === 'string' ? usage.costDisplay.trim() : ''
+  const stats: SessionUsageStats = {
     tokensPerSecond: apiMs > 0 && output > 0 ? output / (apiMs / 1000) : null,
     cacheHitRate: prompt > 0 ? cacheRead / prompt : null,
     ...(totalTtftMs ? { totalTtftMs } : {}),
     ...(latency ? { latency } : {}),
-    cost,
   }
+  if (usage.hasUnknownModelCost === true) {
+    // 费用合计含兜底价格，快照未单列有报价的部分。
+    stats.costKind = Array.isArray(usage.models) && usage.models.length > 1 ? 'includes-unknown' : 'unknown'
+  } else if (cost) {
+    stats.costKind = 'estimate'
+    stats.cost = cost
+  }
+  return stats
 }
 
 /** An older host can report per-request samples on the tail page but no session denominator. */
@@ -183,6 +191,11 @@ export async function fetchContextInspection(
   const usageBody = usage.status === 'fulfilled' ? usage.value : null
   const runtime = contextBody?.runtimeUsage ?? usageBody?.runtimeUsage
   const runtimeUsage = runtime ? readUsageFields(runtime) : undefined
+  // 上下文快照可能只包含窗口用量，保留同一会话用量请求明确返回的金额。
+  if (runtimeUsage && !runtimeUsage.cost) {
+    const cost = readUsageFields(usageBody?.runtimeUsage).cost
+    if (cost) runtimeUsage.cost = cost
+  }
   return {
     snapshot: parseContextInspection(contextBody) ?? (runtimeUsage ? runtimeContext(runtimeUsage) : null),
     stats: runtimeUsage ? runtimeStats(runtimeUsage) : parseSessionUsage(usageBody),

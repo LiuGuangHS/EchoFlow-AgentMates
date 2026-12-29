@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ApiClient } from '../../core/client'
+import { phoneScreen } from '../test/phoneScreen'
 import {
   categoryRows,
   contextSummary,
@@ -67,13 +68,44 @@ describe('parseContextInspection', () => {
 })
 
 describe('parseSessionUsage', () => {
+  test('unknown model prices never pass the fallback amount to the sheet', () => {
+    const usage = { totalInputTokens: 5, totalOutputTokens: 7, costDisplay: '$9.99', hasUnknownModelCost: true }
+    const stats = parseSessionUsage({ usage })
+    expect(stats?.cost).toBeUndefined()
+    expect(stats?.cacheHitRate).toBe(0)
+    const runtimeUsage = { cost: { amount: 0, currency: 'CNY' } }
+    expect(parseSessionUsage({ usage, runtimeUsage })?.cost).toBe('0 CNY')
+  })
+
+  test('the context sheet distinguishes unknown prices, estimated cost and reported zero', () => {
+    phoneScreen(`
+      const { ContextSheet } = require('./src/ui/chat/ContextSheet')
+      const { parseSessionUsage } = require('./src/ui/chat/contextUsage')
+      const usage = { totalInputTokens: 1, costDisplay: '$9.99', hasUnknownModelCost: true }
+      const show = body => JSON.stringify(ContextSheet({
+        visible: true, onClose() {}, summary: { source: null }, stats: parseSessionUsage(body),
+      }))
+      const unknown = show({ usage })
+      assert.match(unknown, /报价未知/)
+      assert.doesNotMatch(unknown, /9[.]99/)
+      const mixed = show({ usage: { ...usage, models: [{ model: 'one' }, { model: 'two' }] } })
+      assert.match(mixed, /含未知报价/)
+      assert.doesNotMatch(mixed, /9[.]99/)
+      const estimate = show({ usage: { ...usage, hasUnknownModelCost: false } })
+      assert.match(estimate, /估算费用.*9[.]99/)
+      const reported = show({ runtimeUsage: { cost: { amount: 0, currency: 'CNY' } }, usage })
+      assert.match(reported, /会话费用.*0 CNY/)
+      assert.doesNotMatch(reported, /估算费用|9[.]99/)
+    `)
+  })
+
   test('AGY inspections carry session counters and the original currency without invented cache or speed', () => {
     const runtimeUsage = {
       sessionUsage: { inputTokens: 19, outputTokens: 7 },
       cost: { amount: 0.014, currency: 'CAD' }, contextUsed: 20, contextSize: 80,
     }
     expect(parseSessionUsage({ runtimeUsage })).toEqual({
-      sessionUsage: runtimeUsage.sessionUsage, cost: '0.014 CAD', cacheHitRate: null, tokensPerSecond: null,
+      sessionUsage: runtimeUsage.sessionUsage, cost: '0.014 CAD', costKind: 'reported', cacheHitRate: null, tokensPerSecond: null,
     })
     expect(parseSessionUsage({ runtimeUsage: { contextUsed: 20, contextSize: 80 } })).toBeNull()
     expect(parseSessionUsage({ runtimeUsage: { cost: { amount: -1, currency: 'CNY' } } })).toBeNull()
@@ -102,7 +134,7 @@ describe('parseSessionUsage', () => {
         costDisplay: '$0.42',
       },
     })
-    expect(stats).toEqual({ tokensPerSecond: 50, cacheHitRate: 0.6, cost: '$0.42' })
+    expect(stats).toEqual({ tokensPerSecond: 50, cacheHitRate: 0.6, cost: '$0.42', costKind: 'estimate' })
   })
   test('没有 API 时长不编速度；什么都没产生返回 null', () => {
     expect(parseSessionUsage({ usage: { totalInputTokens: 10, totalOutputTokens: 5 } })?.tokensPerSecond).toBeNull()
@@ -149,6 +181,16 @@ describe('fetchContextInspection', () => {
     expect(result.snapshot).toMatchObject({ used: 0, window: 100 })
     expect(result.stats?.sessionUsage).toEqual(runtimeUsage.sessionUsage)
     expect(result.stats?.cost).toBeUndefined()
+  })
+  test('retains a reported zero when the matching context response only has window usage', async () => {
+    const result = await fetchContextInspection(clientWith(path => ({
+      status: { sessionId: 's' },
+      runtimeUsage: path.includes('usageOnly')
+        ? { cost: { amount: 0, currency: 'JPY' } }
+        : { contextUsed: 20, contextSize: 100 },
+    })), 's')
+    expect(result.snapshot?.used).toBe(20)
+    expect(result.stats).toMatchObject({ costKind: 'reported', cost: '0 JPY' })
   })
   test('一路失败不影响另一路；两路都失败才标 failed', async () => {
     const half = await fetchContextInspection(

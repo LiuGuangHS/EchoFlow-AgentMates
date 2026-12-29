@@ -75,6 +75,34 @@ test('checkpoint APIs bind to host, exact message and explicit rewind mode', asy
   expect(canRestoreCode(undefined)).toBe(false)
 })
 
+test('mobile confirms the returned rewind preview once, without retrying a conflict', async () => {
+  const calls: unknown[] = []
+  const client = new ApiClient(
+    { id: 'a', name: 'A', url: 'http://192.168.1.8:3456', auth: 'lan' },
+    'fixture-only',
+    {
+      fetch: async (url, options) => {
+        const body = JSON.parse(String(options.body))
+        calls.push(body)
+        return {
+          ok: body.dryRun, status: body.dryRun ? 200 : 409, url, redirected: false,
+          text: async () => JSON.stringify(body.dryRun
+            ? { target, previewToken: 'confirmed-files' }
+            : { error: 'REWIND_PREVIEW_CHANGED', message: 'Review again' }),
+        }
+      },
+    }
+  )
+  const target = { targetUserMessageId: 'prompt', userMessageIndex: 1, userMessageCount: 3 }
+  const preview = await rewind(client, 'session-a', target, 'both', true)
+  await expect(rewind(client, 'session-a', preview.target, 'code', false, undefined, preview.previewToken))
+    .rejects.toMatchObject({ status: 409 })
+  expect(calls).toEqual([
+    { targetUserMessageId: 'prompt', mode: 'both', dryRun: true },
+    { targetUserMessageId: 'prompt', mode: 'code', dryRun: false, previewToken: 'confirmed-files' },
+  ])
+})
+
 test('a completed task cannot be revived by a late progress frame or an unrelated child', () => {
   const tasks = [{ taskId: 'a', status: 'completed' as const, toolUseId: 'tool', result: 'complete' }]
   expect(activityFromEvent(tasks, { type: 'system_notification', subtype: 'task_progress', data: { task_id: 'a' } })).toBe(tasks)

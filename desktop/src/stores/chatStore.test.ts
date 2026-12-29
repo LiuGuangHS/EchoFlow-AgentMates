@@ -15,6 +15,8 @@ import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
 import { wsManager } from '../api/websocket'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
+import { withAgentTeamRequest } from '../lib/agentTeamRequest'
+import { ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX, ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX } from '../../../src/constants/messages'
 import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideChatSessions'
 
 const {
@@ -863,6 +865,165 @@ describe('chatStore session CLI runtime', () => {
       { content: 'First', transcriptMessageId: 'first' }, { content: 'Second', transcriptMessageId: 'second' },
     ])
     expect(state().streamingMessageUuid).toBeUndefined()
+  })
+
+  describe('queued turn handoff', () => {
+    const session = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const frames = () => sendMock.mock.calls.map(([, frame]) => frame).filter(frame => frame.type === 'user_message')
+    const complete = () => receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+
+    function queuePair() {
+      receive({ type: 'status', state: 'thinking' })
+      return ['one', 'two'].map(name => useChatStore.getState().queueUserMessage(TEST_SESSION_ID, {
+        content: 'same', displayContent: 'same', attachments: [{ type: 'file', path: '/' + name }],
+      }))
+    }
+
+    it('reconciles an unconfirmed terminal without resending the first prompt or releasing the tail', () => {
+      const [, second] = queuePair()
+      complete()
+      receive({ type: 'status', state: 'thinking', stopTurnId: 'new' })
+      complete()
+      expect(sendMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, { type: 'sync_state' })
+      expect(session().stopTurnId).toBe('new')
+      receive({ type: 'session_state', turnState: 'idle' })
+      complete()
+      expect(session().chatState).toBe('idle')
+      expect(session().queuedUserMessages?.map(item => item.id)).toEqual([second])
+      expect(frames()).toHaveLength(1)
+    })
+
+    it.each(['late', 'repeated'])('does not let a %s replay with the same text confirm the next queued turn', timing => {
+      receive({ type: 'status', state: 'thinking' })
+      const store = useChatStore.getState()
+      for (const content of ['same', 'same', 'last']) {
+        store.queueUserMessage(TEST_SESSION_ID, { content, displayContent: content })
+      }
+      const earlier = { type: 'user_message_replay', content: 'same', messageUuid: 'first' } as const
+      complete()
+      receive({ type: 'status', state: 'thinking', stopTurnId: 'first' })
+      if (timing === 'late') receive({ type: 'content_start', blockType: 'text' })
+      else receive(earlier)
+      complete()
+      receive({ type: 'status', state: 'thinking', stopTurnId: 'second' })
+      receive(earlier)
+      complete()
+      expect(frames().map(frame => frame.content)).toEqual(['same', 'same'])
+      receive({ type: 'user_message_replay', content: 'same', messageUuid: 'second' })
+      complete()
+      expect(frames().map(frame => frame.content)).toEqual(['same', 'same', 'last'])
+      expect(session().messages.filter(row => row.type === 'user_text')).toMatchObject([
+        { content: 'same', transcriptMessageId: 'first' },
+        { content: 'same', transcriptMessageId: 'second' },
+        { content: 'last', awaitingReplay: true },
+      ])
+    })
+
+    it('keeps an over-budget head in front and refuses to guide a row that is being edited', async () => {
+      const [first, second] = queuePair()
+      const store = useChatStore.getState()
+      const budget = vi.spyOn(await import('@/lib/userMessageBudget'), 'checkUserMessageBudget').mockReturnValueOnce(false)
+      try {
+        complete()
+        expect(frames()).toEqual([])
+        expect(session().queuedUserMessages?.map(item => item.id)).toEqual([first, second])
+      } finally {
+        budget.mockRestore()
+      }
+      store.setQueuedUserMessageEdit(TEST_SESSION_ID, first!, { text: 'pending', mentions: [] })
+      expect(store.sendQueuedUserMessage(TEST_SESSION_ID, first!)).toBe(false)
+      store.removeQueuedUserMessage(TEST_SESSION_ID, first!)
+      expect(session().queuedEdit).toBeUndefined()
+      expect(session().queuedUserMessages?.map(item => item.id)).toEqual([second])
+      expect(frames()).toEqual([])
+    })
+
+    it('keeps a refused ACP guide ahead of the tail until its explicit retry is acknowledged', () => {
+      receive({ type: 'antigravity_session', state: 'active' })
+      const [first, second] = queuePair()
+      const store = useChatStore.getState()
+      expect(store.sendQueuedUserMessage(TEST_SESSION_ID, first!)).toBe(true)
+      receive({ type: 'error', code: 'RUNTIME_BUSY', message: 'busy', guideId: first })
+      complete()
+      expect(frames()).toHaveLength(1)
+      expect(session().queuedUserMessages).toMatchObject([{ id: first, delivery: 'rejected' }, { id: second }])
+      receive({ type: 'status', state: 'thinking' })
+      expect(store.sendQueuedUserMessage(TEST_SESSION_ID, first!)).toBe(true)
+      const retry = frames()[1]!
+      expect(retry.guideId).not.toBe(first)
+      receive({ type: 'user_message_replay', content: 'same', guideId: retry.guideId, messageUuid: 'confirmed' })
+      complete()
+      expect(frames().map(frame => frame.attachments[0].path)).toEqual(['/one', '/one', '/two'])
+      expect(frames()[2]?.attachmentRequestId).toBeTruthy()
+    })
+
+    it.each(['running', 'idle'] as const)('checks an early completion during an ACP upload against the %s snapshot', turnState => {
+      receive({ type: 'antigravity_session', state: 'active' })
+      const [, second] = queuePair()
+      complete()
+      const { attachmentRequestId } = frames()[0]!
+      receive({ type: 'status', state: 'idle' })
+      receive({ type: 'status', state: 'thinking' })
+      complete()
+      expect(session().chatState).toBe('thinking')
+      expect(session().pendingRuntimeAttachment?.id).toBe(attachmentRequestId)
+      receive({ type: 'session_state', turnState })
+      if (turnState === 'idle') {
+        expect(session().queuedUserMessages).toMatchObject([
+          { id: attachmentRequestId, delivery: 'uncertain' }, { id: second },
+        ])
+        expect(frames()).toHaveLength(1)
+        return
+      }
+      receive({ type: 'user_message_replay', content: 'same', attachmentRequestId, messageUuid: 'accepted' })
+      complete()
+      expect(frames().map(frame => frame.attachments[0].path)).toEqual(['/one', '/two'])
+    })
+
+    it('recovers a queued ACP attachment in its original position and matches only its own late receipt', () => {
+      receive({ type: 'antigravity_session', state: 'active' })
+      const [, second] = queuePair()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000)
+      try {
+        complete()
+      } finally {
+        clock.mockRestore()
+      }
+      expect(frames()).toHaveLength(1)
+      const { attachmentRequestId } = frames()[0]!
+      expect(attachmentRequestId).toBeTruthy()
+      receive({ type: 'status', state: 'idle' })
+      receive({ type: 'status', state: 'thinking' })
+      receive({ type: 'user_message_replay', content: 'same', attachmentRequestId: 'another', messageUuid: 'other' })
+      receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'upload interrupted' })
+      receive({ type: 'status', state: 'thinking' })
+      complete()
+      expect(session().queuedUserMessages).toMatchObject([
+        { id: attachmentRequestId, delivery: 'uncertain', attachments: [{ path: '/one' }] }, { id: second },
+      ])
+      receive({ type: 'user_message_replay', content: 'same', attachmentRequestId, messageUuid: 'confirmed' })
+      complete()
+      expect(frames()).toHaveLength(1)
+      expect(session().queuedUserMessages?.map(item => item.id)).toEqual([second])
+      receive({ type: 'status', state: 'thinking' })
+      complete()
+      expect(frames().map(frame => frame.attachments[0].path)).toEqual(['/one', '/two'])
+    })
+
+    it.each(['closed', 'reconnecting', 'throw'] as const)('keeps both rows without an optimistic send on socket failure (%s)', fault => {
+      const ids = queuePair()
+      if (fault === 'closed') vi.mocked(wsManager.isConnected).mockReturnValueOnce(false)
+      if (fault === 'reconnecting') {
+        connectionStateHandlers.get(TEST_SESSION_ID)!('reconnecting')
+        connectionStateHandlers.get(TEST_SESSION_ID)!('connected')
+      }
+      if (fault === 'throw') sendMock.mockImplementationOnce(() => { throw new Error('closed') })
+      complete()
+      expect(session().queuedUserMessages?.map(item => item.id)).toEqual(ids)
+      expect(session().chatState).toBe('idle')
+      expect(session().messages.some(row => row.type === 'user_text')).toBe(false)
+      expect(frames()).toHaveLength(fault === 'throw' ? 1 : 0)
+    })
   })
 
   it('keeps unacknowledged ACP attachments for review without resending at completion', () => {
@@ -5647,6 +5808,37 @@ describe('chatStore history mapping', () => {
     const id = store.queueUserMessage(TEST_SESSION_ID, { content: 'keep', displayContent: 'keep' })
     expect(store.updateQueuedUserMessage(TEST_SESSION_ID, id, large)).toBe(false)
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.queuedUserMessages?.[0]?.content).toBe('keep')
+  })
+
+  it.each([
+    ['delete @"/repo/main.ts" @same', 'delete @main.ts @same'],
+    ['hidden old instruction\n\n@same', '@same'],
+    ['@same', '@same'],
+  ])('drops unverifiable inline references when editing a legacy queue item with %s', (content, displayContent) => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'streaming' }) } })
+    const store = useChatStore.getState()
+    const attachments = [{ type: 'file' as const, path: '/repo/keep.txt' }]
+    const id = store.queueUserMessage(TEST_SESSION_ID, {
+      content, displayContent, attachments, sessionReferences: [{ sessionId: 'old' }],
+    })
+    expect(store.updateQueuedUserMessage(TEST_SESSION_ID, id, 'review @same')).toBe(true)
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, {
+      type: 'user_message', content: 'review @same', attachments,
+    })
+  })
+
+  it.each([
+    [withAgentTeamRequest('delete @"/repo/a.ts"'), 'delete @a.ts', withAgentTeamRequest('revised')],
+    [ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX + 'old', 'old', ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX + 'revised'],
+    [ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX + '\n\nAnswer: old', 'old', ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX + '\n\nrevised'],
+  ])('retains only the recognized queue wrapper when editing %s', (content, displayContent, expected) => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'streaming' }) } })
+    const store = useChatStore.getState()
+    const id = store.queueUserMessage(TEST_SESSION_ID, { content, displayContent })
+    expect(store.updateQueuedUserMessage(TEST_SESSION_ID, id, 'revised')).toBe(true)
+    expect(store.sendQueuedUserMessage(TEST_SESSION_ID, id)).toBe(true)
+    expect(sendMock).toHaveBeenCalledWith(TEST_SESSION_ID, { type: 'user_message', content: expected })
   })
 
   it('keeps queued message model context when editing the visible prompt text', () => {
@@ -19041,6 +19233,22 @@ describe('chatStore composer prefill references', () => {
     })
   })
 
+  it('retains a team edit when an older prefill is acknowledged in the same millisecond', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100)
+    try {
+      const chat = useChatStore.getState()
+      chat.queueComposerPrefill(sessionId, { text: 'Earlier prompt' })
+      const previous = useChatStore.getState().sessions[sessionId]!.composerPrefill!
+      chat.queueComposerPrefill(sessionId, { text: 'Edited prompt', agentTeam: true })
+      chat.clearComposerPrefill(sessionId, previous.nonce)
+      expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).toMatchObject({
+        text: 'Edited prompt', agentTeam: true,
+      })
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('keeps the existing prefill shape when no session references were supplied', () => {
     useChatStore.getState().queueComposerPrefill(sessionId, { text: 'Existing prefill' })
     expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).not.toHaveProperty('sessionReferences')
@@ -19054,6 +19262,7 @@ describe('chatStore closed-session edit recovery', () => {
   const sessionId = 'closed-edit-recovery'
   const prefill = {
     text: 'Recovered edit',
+    agentTeam: true,
     attachments: [{ type: 'file' as const, name: 'app.ts', path: '/repo/app.ts' }],
     sessionReferences: [{ sessionId: 'context-session' }],
   }
@@ -19309,6 +19518,14 @@ describe('chatStore discardUnconfirmedUserMessage', () => {
     expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'lost')).toBe(false)
     seed([lost])
     expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'missing')).toBe(false)
+    expect(messageIds()).toEqual(['lost'])
+  })
+
+  it('keeps an unconfirmed prompt while its connection state is unknown', () => {
+    useChatStore.setState({ sessions: { [sessionId]: makeSession({
+      chatState: 'idle', messages: [lost], awaitingReconnectSync: true,
+    }) } })
+    expect(useChatStore.getState().discardUnconfirmedUserMessage(sessionId, 'lost')).toBe(false)
     expect(messageIds()).toEqual(['lost'])
   })
 })

@@ -21,6 +21,8 @@ export type ClientMessage =
       updatedInput?: Record<string, unknown>
       denyMessage?: string
       permissionUpdates?: PermissionUpdate[]
+      attachments?: AttachmentRef[]
+      attachmentAttemptId?: string
       // Execution-model switch applied together with an ExitPlanMode approval.
       runtimeOverride?: RuntimeSelection
     }

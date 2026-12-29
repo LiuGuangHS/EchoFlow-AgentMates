@@ -1,5 +1,25 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
+import { expoNavigation } from '../test/routeParams'
+
+test('session and child transcript file links preserve literal escapes on their own session', () => {
+  phoneScreen(expoNavigation + `
+    const { useSessionImages, useRunImages } = require('./src/ui/chat/useSessionImages')
+    const client = { host: { id: 'desk' }, get: async () => ({ workDir: '/child' }) }
+    const main = screen(() => useSessionImages(client, 'main', '/project'))
+    const child = screen(() => useRunImages(client, 'main', { sessionId: 'child', cwd: '/child' }))
+    child.render()
+    await tick()
+    const path = '文档/任务%2F1%20%23.md'
+    main.render().openFile(path)
+    child.render().openFile(path)
+    assert.deepEqual(navigation.map(routeParams), [
+      { id: 'main', host: 'desk', path }, { id: 'child', host: 'desk', path },
+    ])
+    main.dispose()
+    child.dispose()
+  `)
+})
 
 test('child transcripts bind absolute images to a verified workspace once per focus and never resolve a different member cwd against the leader', () => {
   phoneScreen(`

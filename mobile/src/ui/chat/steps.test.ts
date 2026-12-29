@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ChatItem } from '../../core/types'
-import { chatReducer, createChatState } from '../../core/chat'
+import { chatReducer, createChatState, normalizeHistory } from '../../core/chat'
 import {
   activityLabel,
   buildChatRows,
@@ -196,6 +196,63 @@ describe('step group disclosure', () => {
 })
 
 describe('group status tail', () => {
+  test('only explicit tool interruptions are excluded from the failure count of a stopped turn', () => {
+    const calls = [
+      { id: 'failure', name: 'Bash', content: 'Exit code 137' },
+      { id: 'cancel', name: 'Read', content: 'Interrupted by user' },
+      { id: 'shell', name: 'Bash', content: 'partial output\n<error>Command was aborted before completion</error>' },
+      { id: 'powershell', name: 'PowerShell', content: 'partial', toolUseResult: { interrupted: true } },
+      { id: 'other', name: 'Read', content: 'Log: Interrupted by user' },
+      { id: 'rejected', name: 'Edit', content: 'User rejected tool use' },
+      { id: 'sibling', name: 'Bash', content: '<tool_use_error>Cancelled: parallel tool call errored</tool_use_error>' },
+    ]
+    const items = normalizeHistory([
+      { id: 'prompt', type: 'user', timestamp: '', content: 'Run' },
+      ...calls.flatMap(call => [
+        { id: call.id, type: 'tool_use' as const, timestamp: '', content: [{ type: 'tool_use', id: call.id, name: call.name }] },
+        { id: call.id + '-result', type: 'tool_result' as const, timestamp: '', toolUseResult: call.toolUseResult,
+          content: [{ type: 'tool_result', tool_use_id: call.id, content: call.content, is_error: true }] },
+      ]),
+      { id: 'stop', type: 'system', timestamp: '', content: { subtype: 'generation_stopped' } },
+    ])
+    const rows = visibleChatRows(buildChatRows(items, false), new Set())
+    expect(rows.map(row => row.kind === 'turn' ? row.label : row.kind === 'message' ? row.item.text : row.key))
+      .toEqual(['Run', '处理过程 · 4 步失败', '已停止'])
+    expect(turnFoldLabel(items[0], items.slice(2, 5))).toBe('处理过程')
+  })
+
+  test('a late success replaces a tool interruption without hiding other failures', () => {
+    let state = createChatState('session')
+    state = chatReducer(state, { type: 'tool_use_complete', toolName: 'Bash', toolUseId: 'one', input: {} })
+    state = chatReducer(state, { type: 'tool_result', toolUseId: 'one', content: 'Interrupted by user', isError: true })
+    state = chatReducer(state, { type: 'tool_result', toolUseId: 'two', content: 'invalid argument', isError: true })
+    expect(turnFoldLabel(undefined, state.items)).toBe('处理过程 · 1 步失败')
+    state = chatReducer(state, { type: 'tool_result', toolUseId: 'one', content: 'success', isError: false })
+    expect(state.items[0]).toMatchObject({ text: 'success', isError: false })
+    expect(turnFoldLabel(undefined, state.items)).toBe('处理过程 · 1 步失败')
+  })
+
+  test('uses the CLI interrupt sentinel and clears structured interruption evidence on a later failure', () => {
+    const sentinel = '[Request interrupted by user for tool use]'
+    const call = { id: 'call', type: 'tool_use' as const, timestamp: '', content: [{ type: 'tool_use', name: 'Bash', id: 'one' }] }
+    const result = (id: string, content: string) => ({
+      id, type: 'tool_result' as const, timestamp: '', content: [{ type: 'tool_result', tool_use_id: 'one', content, is_error: true }],
+    })
+    const interrupted = { ...result('stop', 'partial'), toolUseResult: { interrupted: true } }
+    expect(turnFoldLabel(undefined, normalizeHistory([call, result('legacy', sentinel)]))).toBe('处理过程')
+    expect(turnFoldLabel(undefined, normalizeHistory([call, interrupted, result('late', 'Exit code 1')]))).toBe('处理过程 · 1 步失败')
+    expect(turnFoldLabel(undefined, normalizeHistory([call, {
+      ...result('conflict', '<error>Command was aborted before completion</error>'), toolUseResult: { interrupted: false },
+    }]))).toBe('处理过程 · 1 步失败')
+  })
+
+  test('recognizes the CLI cancellation before tool launch without matching quoted log lines', () => {
+    const cancelled = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed."
+    const stopped = tool('cmd', 'Read', {}, { isError: true, text: cancelled })
+    expect(turnFoldLabel(undefined, [stopped])).toBe('处理过程')
+    expect(turnFoldLabel(undefined, [{ ...stopped, text: 'Log: ' + cancelled }])).toBe('处理过程 · 1 步失败')
+  })
+
   test('approval outranks failure outranks background; finished groups say nothing', () => {
     expect(groupTail(['done', 'missing'])).toBeNull()
     expect(groupTail(['done', 'background'])).toEqual({ text: '后台进行中', tone: 'run' })
