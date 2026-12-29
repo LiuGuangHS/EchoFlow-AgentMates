@@ -9,10 +9,6 @@
  * sdk/controlTypes.ts directly.
  */
 
-import type {
-  CallToolResult,
-  ToolAnnotations,
-} from '@modelcontextprotocol/sdk/types.js'
 import type { CronTask } from '../utils/cron.js'
 
 // Control protocol types for SDK builders (bridge subpath consumers)
@@ -47,7 +43,6 @@ import type {
   ForkSessionOptions,
   ForkSessionResult,
   GetSessionMessagesOptions,
-  InferShape,
   InternalOptions,
   InternalQuery,
   McpSdkServerConfigWithInstance,
@@ -71,24 +66,16 @@ export function tool<Schema extends AnyZodRawShape>(
   _name: string,
   _description: string,
   _inputSchema: Schema,
-  _handler: (
-    args: InferShape<Schema>,
-    extra: unknown,
-  ) => Promise<CallToolResult>,
-  _extras?: {
-    annotations?: ToolAnnotations
-    searchHint?: string
-    alwaysLoad?: boolean
-  },
+  _handler: SdkMcpToolDefinition<Schema>['handler'],
+  _extras?: Pick<SdkMcpToolDefinition<Schema>, 'annotations' | 'searchHint' | 'alwaysLoad'>,
 ): SdkMcpToolDefinition<Schema> {
   throw new Error('not implemented')
 }
 
-type CreateSdkMcpServerOptions = {
+type CreateSdkMcpServerOptions<Shapes extends AnyZodRawShape[]> = {
   name: string
   version?: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  tools?: Array<SdkMcpToolDefinition<any>>
+  tools?: { [Index in keyof Shapes]: SdkMcpToolDefinition<Shapes[Index]> }
 }
 
 /**
@@ -97,8 +84,8 @@ type CreateSdkMcpServerOptions = {
  *
  * If your SDK MCP calls will run longer than 60s, override CLAUDE_CODE_STREAM_CLOSE_TIMEOUT
  */
-export function createSdkMcpServer(
-  _options: CreateSdkMcpServerOptions,
+export function createSdkMcpServer<Shapes extends AnyZodRawShape[]>(
+  _options: CreateSdkMcpServerOptions<Shapes>,
 ): McpSdkServerConfigWithInstance {
   throw new Error('not implemented')
 }

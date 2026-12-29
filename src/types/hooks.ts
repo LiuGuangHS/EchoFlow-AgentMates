@@ -5,12 +5,11 @@ import {
   type HookEvent,
   HOOK_EVENTS,
   type HookInput,
-  type PermissionUpdate,
+  type PermissionUpdate as SDKPermissionUpdate,
 } from 'src/entrypoints/agentSdkTypes.js'
 import type {
   HookJSONOutput,
   AsyncHookJSONOutput,
-  SyncHookJSONOutput,
 } from 'src/entrypoints/agentSdkTypes.js'
 import type { Message } from 'src/types/message.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
@@ -46,9 +45,9 @@ export type PromptResponse = {
   selected: string
 }
 
-// Sync hook response schema
-export const syncHookResponseSchema = lazySchema(() =>
-  z.object({
+// Local command and HTTP hooks can use the classifier-enabled permission modes.
+function createSyncHookResponseSchema<Update extends z.ZodType>(update: Update) {
+  return z.object({
     continue: z
       .boolean()
       .describe('Whether Claude should continue after hook (default: true)')
@@ -123,7 +122,7 @@ export const syncHookResponseSchema = lazySchema(() =>
             z.object({
               behavior: z.literal('allow'),
               updatedInput: z.record(z.string(), z.unknown()).optional(),
-              updatedPermissions: z.array(permissionUpdateSchema()).optional(),
+              updatedPermissions: z.array(update).optional(),
             }),
             z.object({
               behavior: z.literal('deny'),
@@ -162,7 +161,11 @@ export const syncHookResponseSchema = lazySchema(() =>
         }),
       ])
       .optional(),
-  }),
+  })
+}
+
+export const syncHookResponseSchema = lazySchema(() =>
+  createSyncHookResponseSchema(permissionUpdateSchema()),
 )
 
 // Zod schema for hook JSON output validation
@@ -175,28 +178,31 @@ export const hookJSONOutputSchema = lazySchema(() => {
   return z.union([asyncHookResponseSchema, syncHookResponseSchema()])
 })
 
-// Infer the TypeScript type from the schema
-type SchemaHookJSONOutput = z.infer<ReturnType<typeof hookJSONOutputSchema>>
+export type LocalHookJSONOutput = z.infer<ReturnType<typeof hookJSONOutputSchema>>
+export type LocalSyncHookJSONOutput = z.infer<ReturnType<typeof syncHookResponseSchema>>
 
 // Type guard function to check if response is sync
 export function isSyncHookJSONOutput(
-  json: HookJSONOutput,
-): json is SyncHookJSONOutput {
+  json: LocalHookJSONOutput,
+): json is LocalSyncHookJSONOutput {
   return !('async' in json && json.async === true)
 }
 
 // Type guard function to check if response is async
 export function isAsyncHookJSONOutput(
-  json: HookJSONOutput,
+  json: LocalHookJSONOutput,
 ): json is AsyncHookJSONOutput {
   return 'async' in json && json.async === true
 }
 
-// Compile-time assertion that SDK and Zod types match
+// With SDK permission modes selected, both schemas must agree on every field.
 import type { IsEqual } from 'type-fest'
 type Assert<T extends true> = T
+type SDKSyncResponse = z.infer<
+  ReturnType<typeof createSyncHookResponseSchema<z.ZodType<SDKPermissionUpdate>>>
+>
 type _assertSDKTypesMatch = Assert<
-  IsEqual<SchemaHookJSONOutput, HookJSONOutput>
+  IsEqual<Extract<LocalHookJSONOutput, { async: true }> | SDKSyncResponse, HookJSONOutput>
 >
 
 /** Context passed to callback hooks for state access */
@@ -245,17 +251,10 @@ export type HookBlockingError = {
   command: string
 }
 
-export type PermissionRequestResult =
-  | {
-      behavior: 'allow'
-      updatedInput?: Record<string, unknown>
-      updatedPermissions?: PermissionUpdate[]
-    }
-  | {
-      behavior: 'deny'
-      message?: string
-      interrupt?: boolean
-    }
+export type PermissionRequestResult = Extract<
+  LocalSyncHookJSONOutput['hookSpecificOutput'],
+  { hookEventName: 'PermissionRequest' }
+>['decision']
 
 export type HookResult = {
   message?: Message

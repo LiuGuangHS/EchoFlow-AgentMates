@@ -67,7 +67,11 @@ export const OutputFormatSchema = lazySchema(() =>
 // ============================================================================
 
 export const ApiKeySourceSchema = lazySchema(() =>
-  z.enum(['user', 'project', 'org', 'temporary', 'oauth']),
+  z.enum([
+    'user', 'project', 'org', 'temporary', 'oauth',
+    // buildSystemInitMessage forwards the CLI's key source verbatim.
+    'ANTHROPIC_API_KEY', 'apiKeyHelper', '/login managed key', 'none',
+  ]),
 )
 
 export const ConfigScopeSchema = lazySchema(() =>
@@ -151,13 +155,29 @@ export const McpSdkServerConfigSchema = lazySchema(() =>
   }),
 )
 
-export const McpServerConfigForProcessTransportSchema = lazySchema(() =>
+const sharedMcpServerConfigSchema = lazySchema(() =>
   z.union([
     McpStdioServerConfigSchema(),
     McpSSEServerConfigSchema(),
     McpHttpServerConfigSchema(),
     McpSdkServerConfigSchema(),
   ]),
+)
+
+// StructuredIO forwards the original object after validation. Keep host-only
+// fields such as headersHelper and pluginSource out of the WebSocket wire config.
+export const McpWebSocketServerConfigSchema = lazySchema(() =>
+  z.strictObject({
+    type: z.literal('ws'),
+    url: z.url({ protocol: /^wss?$/ }).refine(url => !url.includes('#')),
+    headers: z.record(z.string(), z.string()).optional(),
+  }),
+)
+
+// Legacy mcp_set_servers accepts WebSockets. Agent definitions and status
+// responses have their own contracts and use the shared transports below.
+export const McpServerConfigForProcessTransportSchema = lazySchema(() =>
+  z.union([...sharedMcpServerConfigSchema().options, McpWebSocketServerConfigSchema()]),
 )
 
 export const McpClaudeAIProxyServerConfigSchema = lazySchema(() =>
@@ -168,10 +188,10 @@ export const McpClaudeAIProxyServerConfigSchema = lazySchema(() =>
   }),
 )
 
-// Broader config type for status responses (includes claudeai-proxy which is output-only)
+// The Claude.ai proxy is output-only.
 export const McpServerStatusConfigSchema = lazySchema(() =>
   z.union([
-    McpServerConfigForProcessTransportSchema(),
+    sharedMcpServerConfigSchema(),
     McpClaudeAIProxyServerConfigSchema(),
   ]),
 )
@@ -1029,7 +1049,7 @@ export const AccountInfoSchema = lazySchema(() =>
 export const AgentMcpServerSpecSchema = lazySchema(() =>
   z.union([
     z.string(),
-    z.record(z.string(), McpServerConfigForProcessTransportSchema()),
+    z.record(z.string(), sharedMcpServerConfigSchema()),
   ]),
 )
 
@@ -1189,24 +1209,73 @@ export const RewindFilesResultSchema = lazySchema(() =>
 // External Type Placeholders
 // ============================================================================
 //
-// These schemas use z.unknown() as placeholders for external types.
-// The generation script uses TypeOverrideMap to output the correct TS type references.
-// This allows us to define SDK message types in Zod while maintaining proper typing.
+// Validate the fields consumed at the transport boundary. Keep the original
+// payload so provider-specific fields survive parsing and transcript replay.
+function externalPayload(schema: z.ZodType) {
+  return z.unknown().refine(value => schema.safeParse(value).success)
+}
+
+const imageSource = lazySchema(() =>
+  z.looseObject({ type: z.string() }).refine(source => {
+    if (source.type === 'url') return typeof source.url === 'string'
+    if (source.type !== 'base64') return true
+    // Older clients use mediaType. The resizer defaults a missing media_type.
+    return typeof source.data === 'string' &&
+      (source.media_type == null || typeof source.media_type === 'string')
+  }),
+)
+
+const contentBlock = lazySchema(() =>
+  z.looseObject({ type: z.string() })
+    .refine(block => block.type !== 'text' || typeof block.text === 'string'),
+)
+// Only prompt images are passed to the input resizer. Providers may emit
+// their own image blocks when replaying an assistant response.
+const promptBlock = lazySchema(() =>
+  contentBlock().refine(block => block.type !== 'image' || imageSource().safeParse(block.source).success),
+)
+const tokenCounts = lazySchema(() => z.object({
+  input_tokens: z.number(),
+  output_tokens: z.number(),
+}))
+
+// Output-only relays record billing without a prompt token count. Zero is
+// the existing sentinel for a response that cannot anchor context estimation.
+export const SDKInputUsageSchema = lazySchema(() =>
+  tokenCounts().loose().extend({ input_tokens: z.number().default(0) }),
+)
 
 /** Placeholder for APIUserMessage from @anthropic-ai/sdk */
-export const APIUserMessagePlaceholder = lazySchema(() => z.unknown())
+export const APIUserMessagePlaceholder = lazySchema(() =>
+  externalPayload(z.object({
+    role: z.literal('user'),
+    content: z.union([z.string(), z.array(promptBlock())]),
+  })),
+)
 
 /** Placeholder for APIAssistantMessage from @anthropic-ai/sdk */
-export const APIAssistantMessagePlaceholder = lazySchema(() => z.unknown())
+export const APIAssistantMessagePlaceholder = lazySchema(() =>
+  externalPayload(z.object({
+    role: z.literal('assistant'),
+    content: z.array(contentBlock()),
+    // Older transcript entries only carry the role and content.
+    id: z.string().optional(),
+    model: z.string().optional(),
+    stop_reason: z.string().nullish(),
+    usage: tokenCounts().optional(),
+  })),
+)
 
 /** Placeholder for RawMessageStreamEvent from @anthropic-ai/sdk */
-export const RawMessageStreamEventPlaceholder = lazySchema(() => z.unknown())
+export const RawMessageStreamEventPlaceholder = lazySchema(() =>
+  externalPayload(z.object({ type: z.string() })),
+)
 
 /** Placeholder for UUID from crypto */
 export const UUIDPlaceholder = lazySchema(() => z.string())
 
 /** Placeholder for NonNullableUsage (mapped type over Usage) */
-export const NonNullableUsagePlaceholder = lazySchema(() => z.unknown())
+export const NonNullableUsagePlaceholder = lazySchema(() => externalPayload(tokenCounts()))
 
 // ============================================================================
 // SDK Message Types
@@ -1252,6 +1321,7 @@ export const SDKUserMessageSchema = lazySchema(() =>
   SDKUserMessageContentSchema().extend({
     uuid: UUIDPlaceholder().optional(),
     session_id: z.string().optional(),
+    isReplay: z.literal(false).optional(),
   }),
 )
 
@@ -1514,6 +1584,7 @@ export const SDKStatusMessageSchema = lazySchema(() =>
     type: z.literal('system'),
     subtype: z.literal('status'),
     status: SDKStatusSchema(),
+    compact_progress: z.object({ output_chars: z.number() }).optional(),
     permissionMode: PermissionModeSchema().optional(),
     uuid: UUIDPlaceholder(),
     session_id: z.string(),
@@ -1580,6 +1651,17 @@ export const SDKStreamingFallbackMessageSchema = lazySchema(() =>
     .describe(
       'Emitted when a streaming request is recovered by either a bounded safe stream retry or a non-streaming fallback.',
     ),
+)
+
+// Dispatch echoes the caller's original command ID, including legacy opaque IDs.
+export const SDKLocalCommandMessageSchema = lazySchema(() =>
+  z.object({
+    type: z.literal('system'),
+    subtype: z.literal('local_command'),
+    content: z.string(),
+    uuid: z.string(),
+    session_id: z.string(),
+  }),
 )
 
 export const SDKLocalCommandOutputMessageSchema = lazySchema(() =>
@@ -1871,7 +1953,7 @@ export const SDKMessageSchema = lazySchema(() =>
     SDKAssistantMessageSchema(),
     // A replay must satisfy its own required fields. The generic user
     // schema otherwise silently strips isReplay and scheduledTask.
-    SDKUserMessageSchema().extend({ isReplay: z.literal(false).optional() }),
+    SDKUserMessageSchema(),
     SDKUserMessageReplaySchema(),
     SDKResultMessageSchema(),
     SDKSystemMessageSchema(),
@@ -1880,6 +1962,7 @@ export const SDKMessageSchema = lazySchema(() =>
     SDKStatusMessageSchema(),
     SDKAPIRetryMessageSchema(),
     SDKStreamingFallbackMessageSchema(),
+    SDKLocalCommandMessageSchema(),
     SDKLocalCommandOutputMessageSchema(),
     SDKHookStartedMessageSchema(),
     SDKHookProgressMessageSchema(),

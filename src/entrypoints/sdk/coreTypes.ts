@@ -78,10 +78,30 @@ type RequiredFields<T, Keys extends PropertyKey> = T extends unknown
 export type ModelUsage = FromSchema<typeof schemas.ModelUsageSchema>
 export type ApiKeySource = FromSchema<typeof schemas.ApiKeySourceSchema>
 export type ModelInfo = FromSchema<typeof schemas.ModelInfoSchema>
+export type McpStdioServerConfig = FromSchema<typeof schemas.McpStdioServerConfigSchema>
+export type McpSSEServerConfig = FromSchema<typeof schemas.McpSSEServerConfigSchema>
+export type McpHttpServerConfig = FromSchema<typeof schemas.McpHttpServerConfigSchema>
+export type McpSdkServerConfig = FromSchema<typeof schemas.McpSdkServerConfigSchema>
+export type McpServerConfigForProcessTransport = FromSchema<
+  typeof schemas.McpServerConfigForProcessTransportSchema
+>
+export type McpServerStatusConfig = FromSchema<typeof schemas.McpServerStatusConfigSchema>
 export type McpServerStatus = FromSchema<typeof schemas.McpServerStatusSchema>
+export type McpSetServersResult = FromSchema<typeof schemas.McpSetServersResultSchema>
+export type PermissionMode = FromSchema<typeof schemas.PermissionModeSchema>
+export type PermissionBehavior = FromSchema<typeof schemas.PermissionBehaviorSchema>
+export type PermissionRuleValue = FromSchema<typeof schemas.PermissionRuleValueSchema>
+export type PermissionUpdateDestination = FromSchema<typeof schemas.PermissionUpdateDestinationSchema>
+export type PermissionUpdate = FromSchema<typeof schemas.PermissionUpdateSchema>
+export type PermissionDecisionClassification = FromSchema<
+  typeof schemas.PermissionDecisionClassificationSchema
+>
 export type PermissionResult = FromSchema<typeof schemas.PermissionResultSchema>
 export type RewindFilesResult = FromSchema<typeof schemas.RewindFilesResultSchema>
 
+export type AsyncHookJSONOutput = FromSchema<typeof schemas.AsyncHookJSONOutputSchema>
+export type SyncHookJSONOutput = FromSchema<typeof schemas.SyncHookJSONOutputSchema>
+export type HookJSONOutput = FromSchema<typeof schemas.HookJSONOutputSchema>
 export type HookInput = RequiredFields<
   FromSchema<typeof schemas.HookInputSchema>,
   'custom_instructions'
@@ -113,6 +133,8 @@ export type TaskCompletedHookInput = InputFor<'TaskCompleted'>
 export type ElicitationHookInput = InputFor<'Elicitation'>
 export type ElicitationResultHookInput = InputFor<'ElicitationResult'>
 export type ConfigChangeHookInput = InputFor<'ConfigChange'>
+export type WorktreeCreateHookInput = InputFor<'WorktreeCreate'>
+export type WorktreeRemoveHookInput = InputFor<'WorktreeRemove'>
 export type InstructionsLoadedHookInput = InputFor<'InstructionsLoaded'>
 export type CwdChangedHookInput = InputFor<'CwdChanged'>
 export type FileChangedHookInput = InputFor<'FileChanged'>
@@ -123,7 +145,7 @@ export type SDKRateLimitInfo = FromSchema<typeof schemas.SDKRateLimitInfoSchema>
 export type SDKPermissionDenial = FromSchema<typeof schemas.SDKPermissionDenialSchema>
 
 // Restore UUID placeholders, including the preserved segment of a compaction.
-type WithUUIDs<T> = {
+type WithUUIDs<T> = T extends { subtype: 'local_command' } ? T : {
   [K in keyof T]: K extends 'uuid' | 'head_uuid' | 'anchor_uuid' | 'tail_uuid'
     ? UUID
     : K extends 'compact_metadata' | 'preserved_segment'
@@ -132,19 +154,27 @@ type WithUUIDs<T> = {
 }
 
 type WireMessage = WithUUIDs<
-  RequiredFields<FromSchema<typeof schemas.SDKMessageSchema>, 'parent_tool_use_id' | 'stop_reason'>
+  RequiredFields<
+    FromSchema<typeof schemas.SDKMessageSchema>,
+    'parent_tool_use_id' | 'stop_reason' | 'status' | 'error_status'
+  >
 >
 
+export type SDKUserMessage = Extract<WireMessage, { type: 'user', isReplay?: false }> & {
+  message: MessageParam
+}
 export type SDKUserMessageReplay = Extract<WireMessage, { type: 'user', isReplay: true }> & {
   message: MessageParam
 }
 export type SDKAssistantMessage = Extract<WireMessage, { type: 'assistant' }> & {
   // Local providers and older transcripts can omit response-only SDK metadata.
-  message: Pick<BetaMessage, 'id' | 'model' | 'role' | 'content' | 'stop_reason' | 'usage'> &
-    Partial<BetaMessage>
+  message: Pick<BetaMessage, 'role' | 'content'> & Partial<BetaMessage>
 }
 export type SDKAPIRetryMessage = Extract<WireMessage, { subtype: 'api_retry' }>
 export type SDKSystemMessage = Extract<WireMessage, { type: 'system', subtype: 'init' }>
+export type SDKStatusMessage = Extract<WireMessage, { type: 'system', subtype: 'status' }>
+export type SDKLocalCommandMessage = Extract<WireMessage, { subtype: 'local_command' }>
+export type SDKLocalCommandOutputMessage = Extract<WireMessage, { subtype: 'local_command_output' }>
 export type SDKCompactBoundaryMessage = Extract<WireMessage, { subtype: 'compact_boundary' }>
 export type SDKToolProgressMessage = Extract<WireMessage, { type: 'tool_progress' }>
 export type SDKPartialAssistantMessage = Extract<WireMessage, { type: 'stream_event' }> & {
@@ -154,3 +184,13 @@ export type SDKResultMessage = Extract<WireMessage, { type: 'result' }> & {
   usage: NonNullableUsage
 }
 export type SDKResultSuccess = Extract<SDKResultMessage, { subtype: 'success' }>
+export type SDKResultError = Exclude<SDKResultMessage, SDKResultSuccess>
+
+// Replace only the wire variants that contain external API placeholders.
+export type SDKMessage =
+  | Exclude<WireMessage, { type: 'user' | 'assistant' | 'stream_event' | 'result' }>
+  | SDKUserMessage
+  | SDKUserMessageReplay
+  | SDKAssistantMessage
+  | SDKPartialAssistantMessage
+  | SDKResultMessage
