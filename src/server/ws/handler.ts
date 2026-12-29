@@ -7575,6 +7575,9 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
       effort = await normalizeSavedProviderRuntimeEffort(resolvedActiveId, model, effort)
     } else {
       const activeProvider = providers.find((provider) => provider.id === resolvedActiveId)
+      // Activation persists the main pick. Let the runtime supply that default
+      // so the provider's context mapping (including [1m]) still takes effect.
+      if (activeProvider && model === activeProvider.models.main) model = undefined
       effort = await normalizeSavedProviderRuntimeEffort(
         resolvedActiveId,
         model ?? activeProvider?.models.main ?? '',

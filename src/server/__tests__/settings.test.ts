@@ -13,6 +13,7 @@ import { handleSettingsApi } from '../api/settings.js'
 import { handleModelsApi } from '../api/models.js'
 import { handleStatusApi, resetUsage, addUsage } from '../api/status.js'
 import { ProviderService } from '../services/providerService.js'
+import { ManagedSettingsService } from '../services/managedSettingsService.js'
 import { clearDeepSeekAccountModelCatalogCache } from '../../services/deepseekAuth/modelCatalog.js'
 import { hahaOAuthService } from '../services/hahaOAuthService.js'
 import * as claudeModelCatalog from '../services/claudeModelCatalog.js'
@@ -493,6 +494,54 @@ describe('SettingsService', () => {
     })
     expect(saved.env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
   })
+
+  it('merges alias-only changes with the latest user selection under the same file lock', async () => {
+    const svc = new SettingsService()
+    const models = { main: 'claude-main', haiku: 'quick', sonnet: 'changed', opus: 'long' }
+    await svc.updateUserSettings({
+      model: models.main, env: { CUSTOM: 'keep', ANTHROPIC_DEFAULT_FABLE_MODEL: 'retired' }, future: { version: 9 },
+    })
+    await Promise.all([
+      new SettingsService().updateUserSettings({ model: 'claude-picked', modelContext: '1m' }),
+      svc.updateOfficialModelMapping(models, false),
+    ])
+    const saved = await svc.getUserSettings()
+    expect(saved).toMatchObject({
+      model: 'claude-picked', modelContext: '1m', future: { version: 9 },
+      env: { CUSTOM: 'keep', ANTHROPIC_MODEL: models.main, ANTHROPIC_DEFAULT_SONNET_MODEL: 'changed' },
+    })
+    expect(saved.env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
+  })
+
+  it.each(['user', 'official', 'project', 'local', 'agent'])(
+    'preserves a concurrent %s settings edit made by an older client before publication', async action => {
+      const root = path.join(tmpDir, 'workspace')
+      const service = new SettingsService(root)
+      const file = action === 'project' || action === 'local'
+        ? path.join(root, '.claude', action === 'project' ? 'settings.json' : 'settings.local.json')
+        : path.join(tmpDir, 'settings.json')
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      await fs.writeFile(file, '{"extra":1}')
+      const newer = '{"extra":2,"env":{"CUSTOM":"untouched"}}'
+      const write = fs.writeFile
+      const intercept = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await write(...args)
+        if (String(args[0]).startsWith(file + '.tmp.')) await write(file, newer)
+      })
+      const change = () => {
+        if (action === 'official') return service.updateOfficialModelMapping({ main: 'm', haiku: '', sonnet: '', opus: '' })
+        if (action === 'agent') return service.updateBuiltInAgentOverride('fixture', { model: 'm' })
+        if (action === 'project') return service.updateProjectSettings({ theme: 'light' })
+        if (action === 'local') return service.updateLocalSettings({ theme: 'light' })
+        return service.updateUserSettings({ theme: 'light' })
+      }
+      try {
+        await expect(change()).rejects.toMatchObject({ statusCode: 409 })
+      } finally { intercept.mockRestore() }
+      expect(await fs.readFile(file, 'utf8')).toBe(newer)
+      expect((await fs.readdir(path.dirname(file))).filter(name => name.endsWith('.lock') || name.includes('.tmp.'))).toEqual([])
+    },
+  )
 
   it('should serialize concurrent user settings writes to the same file', async () => {
     const svc = new SettingsService()
@@ -1589,6 +1638,64 @@ describe('Models API', () => {
 
     const globalSettings = await settingsSvc.getUserSettings()
     expect(globalSettings.model).toBeUndefined()
+  })
+
+  it.each([true, false])('PUT /api/models/current rejects a stale selection after switching providers (custom=%s)', async custom => {
+    const provider = new ProviderService()
+    const selected = await provider.addProvider({
+      presetId: 'custom', name: 'Fixture', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main: 'first', haiku: '', sonnet: '', opus: '' },
+    })
+    if (custom) await provider.activateProvider(selected.id)
+    const list = ProviderService.prototype.listProviders
+    const change = spyOn(ProviderService.prototype, 'listProviders').mockImplementationOnce(async () => {
+      const before = await list.call(provider)
+      if (custom) await provider.activateOfficial()
+      else await provider.activateProvider(selected.id)
+      return before
+    })
+    try {
+      const { req, url, segments } = makeRequest('PUT', '/api/models/current', { modelId: 'stale-selection' })
+      expect((await handleModelsApi(req, url, segments)).status).toBe(409)
+      expect((await provider.getManagedSettings()).model).not.toBe('stale-selection')
+      expect((await new SettingsService().getUserSettings()).model).not.toBe('stale-selection')
+    } finally {
+      change.mockRestore()
+    }
+  })
+
+  it('PUT /api/models/current retains provider environment updates already queued by another window', async () => {
+    const provider = new ProviderService()
+    const selected = await provider.addProvider({
+      presetId: 'custom', name: 'Fixture', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main: 'first', haiku: '', sonnet: '', opus: '' },
+    })
+    await provider.activateProvider(selected.id)
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const first = new ManagedSettingsService().updateSettings(async current => {
+      entered.resolve()
+      await release.promise
+      const env = { ...(current.env as Record<string, string>), OTHER_WINDOW: 'retained' }
+      return { settings: { ...current, env }, result: undefined }
+    })
+    await entered.promise
+    const update = spyOn(ManagedSettingsService.prototype, 'updateSettings')
+    const { req, url, segments } = makeRequest('PUT', '/api/models/current', { modelId: 'second' })
+    const second = handleModelsApi(req, url, segments)
+    try {
+      for (let attempt = 0; attempt < 100 && !update.mock.calls.length; attempt++) await Bun.sleep(5)
+      expect(update).toHaveBeenCalledTimes(1)
+    } finally {
+      release.resolve()
+      update.mockRestore()
+      await Promise.allSettled([first, second])
+    }
+    await first
+    expect((await second).status).toBe(200)
+    expect(await provider.getManagedSettings()).toMatchObject({
+      model: 'second', env: { OTHER_WINDOW: 'retained', CLAUDE_CODE_ATTRIBUTION_HEADER: '0' },
+    })
   })
 
   it('GET /api/models should return the OpenAI model catalog when ChatGPT Official is active', async () => {

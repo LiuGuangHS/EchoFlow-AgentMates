@@ -8,6 +8,7 @@ import {
   type ModelReasoningProviderKind,
 } from '../../shared/modelReasoning.js'
 import type { ModelApiFormatRule } from '../../shared/modelApiFormats.js'
+import { decodeJsonText } from '../../utils/jsonRead.js'
 import {
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
@@ -26,6 +27,7 @@ import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import type {
   ApiFormat,
   ModelApiFormat,
+  ModelMapping,
   ProviderAuthStrategy,
   ProviderProxyConfig,
   ProvidersIndex,
@@ -197,11 +199,18 @@ export function normalizeDisableExperimentalBetas(value: unknown): boolean {
   return false
 }
 
-export function normalizeModelMapping(models: SavedProvider['models']): SavedProvider['models'] {
+export function normalizeModelMapping(models: ModelMapping, previous?: ModelMapping): ModelMapping {
+  const { fable: _fable, ...rest } = { ...previous, ...models }
+  return { ...rest, ...runtimeModelMapping(models) }
+}
+
+// Only known slots participate in model selection and capability detection.
+export function runtimeModelMapping(models: ModelMapping): ModelMapping {
   const main = models.main.trim()
+  const fable = models.fable?.trim()
   return {
     main,
-    ...(models.fable?.trim() ? { fable: models.fable.trim() } : {}),
+    ...(fable ? { fable } : {}),
     haiku: models.haiku.trim() || main,
     sonnet: models.sonnet.trim() || main,
     opus: models.opus.trim() || main,
@@ -213,13 +222,15 @@ function normalizeModel1mSupport(
 ): SavedProvider['model1mSupport'] | undefined {
   if (!model1mSupport) return undefined
   const normalized = {
+    ...model1mSupport,
     main: model1mSupport.main === true,
     fable: model1mSupport.fable === true,
     haiku: model1mSupport.haiku === true,
     sonnet: model1mSupport.sonnet === true,
     opus: model1mSupport.opus === true,
   }
-  return Object.values(normalized).some(Boolean) ? normalized : undefined
+  const hasExtensions = Object.keys(normalized).some(key => key !== 'fable' && !MODEL_SLOTS.some(slot => slot === key))
+  return hasExtensions || Object.values(normalized).some(Boolean) ? normalized : undefined
 }
 
 export function normalizeImageGeneration(
@@ -267,12 +278,19 @@ function applyModel1mSupportMapping(
  */
 export function normalizeProviderProxyConfig(value: unknown): ProviderProxyConfig | undefined {
   if (!isProviderProxyConfig(value)) return undefined
+  const { url: savedUrl, ...rest } = value
   if (value.mode === 'manual') {
-    const url = value.url?.trim()
+    const url = savedUrl?.trim()
     if (!url) return undefined
-    return { mode: 'manual', url }
+    return { ...rest, mode: 'manual', url }
   }
-  return { mode: value.mode }
+  return rest
+}
+
+// Keep the original field order for native route fingerprints.
+export function runtimeProviderProxy(proxy?: ProviderProxyConfig): ProviderProxyConfig | undefined {
+  if (!proxy || proxy.mode === 'follow_global') return undefined
+  return proxy.mode === 'manual' ? { mode: 'manual', url: proxy.url } : { mode: 'direct' }
 }
 
 export function normalizeSavedProvider(provider: SavedProvider): SavedProvider {
@@ -643,7 +661,7 @@ export function buildProviderManagedEnv(
     ? `http://127.0.0.1:${serverPort}${proxyPath}`
     : provider.baseUrl
 
-  const models = normalizeModelMapping(provider.models)
+  const models = runtimeModelMapping(provider.models)
   const runtimeModels = applyModel1mSupportMapping(models, provider.model1mSupport)
   const fable52 = 'claude-fable-5-2'
   const modelContextWindows = {
@@ -691,13 +709,18 @@ export function buildProviderManagedEnv(
   }
 }
 
+function readProvidersIndexSync(configDir: string): ProvidersIndex | null {
+  const file = path.join(getEchoFlowInternalDir(configDir), 'providers.json')
+  const raw = decodeJsonText(fs.readFileSync(file))
+  return normalizeProvidersIndex(JSON.parse(raw))
+}
+
 export function readActiveProviderManagedEnv(
   configDir: string,
   options?: { serverPort?: number },
 ): Record<string, string> | null {
   try {
-    const raw = fs.readFileSync(path.join(getEchoFlowInternalDir(configDir), 'providers.json'), 'utf-8')
-    const index = normalizeProvidersIndex(JSON.parse(raw))
+    const index = readProvidersIndexSync(configDir)
     if (!index?.activeId) return null
 
     if (isOpenAIOfficialProviderId(index.activeId)) {
@@ -741,8 +764,7 @@ export function readSavedProviderRuntime(
   providerId: string,
 ): SavedProviderRuntime | null {
   try {
-    const raw = fs.readFileSync(path.join(getEchoFlowInternalDir(configDir), 'providers.json'), 'utf-8')
-    const index = normalizeProvidersIndex(JSON.parse(raw))
+    const index = readProvidersIndexSync(configDir)
     const provider = index?.providers.find((entry) => entry.id === providerId)
     if (
       !provider ||
@@ -760,8 +782,7 @@ export function readSavedProviderRuntime(
 
 export function activeProviderNeedsProxy(configDir: string): boolean {
   try {
-    const raw = fs.readFileSync(path.join(getEchoFlowInternalDir(configDir), 'providers.json'), 'utf-8')
-    const index = normalizeProvidersIndex(JSON.parse(raw))
+    const index = readProvidersIndexSync(configDir)
     if (
       !index?.activeId ||
       isOpenAIOfficialProviderId(index.activeId) ||
