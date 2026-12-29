@@ -264,10 +264,7 @@ export async function handleSessionsApi(
       if (segments.length !== 4) throw ApiError.notFound('Placeholder route not found')
       if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
       await sessionService.discardPlaceholder(sessionId, () => {
-        if (context.deviceSignal?.aborted || context.isDeviceCurrent?.() === false) {
-          throw new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
-        }
-        if (req.signal.aborted) throw new ApiError(499, 'Request cancelled', 'ABORTED')
+        assertSessionRequestCurrent(req, context)
         assertSessionCanDiscardPlaceholder(sessionId)
       })
       // Marking a deletion stops the runtime and side chats. Only do it after a successful discard.
@@ -389,13 +386,14 @@ export async function handleSessionsApi(
     }
 
     if (subResource === 'branch') {
+      if (segments.length !== 4) throw ApiError.notFound('Branch route not found')
       if (req.method !== 'POST') {
         return Response.json(
           { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
           { status: 405 }
         )
       }
-      return await branchSession(req, sessionId, Boolean(context.localRuntime))
+      return await branchSession(req, sessionId, context)
     }
 
     if (subResource === 'side-chats') {
@@ -2094,7 +2092,15 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
   return Response.json(result)
 }
 
-async function branchSession(req: Request, sessionId: string, desktopControl: boolean): Promise<Response> {
+function assertSessionRequestCurrent(req: Request, context: ApiRequestContext): void {
+  if (context.deviceSignal?.aborted || context.isDeviceCurrent?.() === false) {
+    throw new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
+  }
+  if (req.signal.aborted) throw new ApiError(499, 'Request cancelled', 'ABORTED')
+}
+
+async function branchSession(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
+  assertSessionRequestCurrent(req, context)
   if (isSideChatId(sessionId)) throw ApiError.conflict('Temporary side chats cannot be branched')
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
   if (launchInfo?.agentProfile === 'lean') throw ApiError.conflict('Forking is unavailable in lean sessions')
@@ -2105,7 +2111,7 @@ async function branchSession(req: Request, sessionId: string, desktopControl: bo
     throw ApiError.badRequest('Invalid JSON body')
   }
 
-  if (typeof body.targetMessageId !== 'string' || body.targetMessageId.trim().length === 0) {
+  if (typeof body?.targetMessageId !== 'string' || body.targetMessageId.trim().length === 0) {
     throw ApiError.badRequest('targetMessageId (string) is required in request body')
   }
 
@@ -2121,9 +2127,10 @@ async function branchSession(req: Request, sessionId: string, desktopControl: bo
   const antigravity = original?.driverId === 'antigravity-acp'
     ? { original, child: inheritAntigravityBinding(sessionId, launchInfo) }
     : undefined
-  if (antigravity && !desktopControl) throw new ApiError(403, 'Antigravity forks require desktop control')
+  if (antigravity && !context.localRuntime) throw new ApiError(403, 'Antigravity forks require desktop control')
   try {
     const result = await createSessionBranch({
+      assertCurrent: () => assertSessionRequestCurrent(req, context),
       antigravity,
       sourceSessionId: sessionId,
       sourceTranscriptPath: launchInfo.filePath,
@@ -2145,6 +2152,7 @@ async function branchSession(req: Request, sessionId: string, desktopControl: bo
     }, { status: 201 })
   } catch (error) {
     if (error instanceof SessionBranchingError) {
+      if (error.code === 'SOURCE_CHANGED') throw ApiError.conflict(error.message)
       if (error.code === 'SOURCE_NOT_FOUND') {
         throw ApiError.notFound(error.message)
       }

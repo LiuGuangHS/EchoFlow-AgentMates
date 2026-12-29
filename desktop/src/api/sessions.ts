@@ -463,6 +463,15 @@ export type BackgroundOutput = {
   startOffset?: number
 }
 
+// A transport can finish decoding a successful response after its connection
+// has closed. Never apply the old host's session or preview to its successor.
+async function postForCurrentHost<T>(path: string, body: unknown, timeout?: number): Promise<T> {
+  const signal = connectionSignal()
+  const result = await api.post<T>(path, body, { signal, timeout })
+  signal.throwIfAborted()
+  return result
+}
+
 export const sessionsApi = {
   optimizeDraft(sessionId: string | null, text: string, signal: AbortSignal, selection?: DraftSelection) {
     const target = sessionId ? '/' + encodeURIComponent(sessionId) : ''
@@ -625,11 +634,11 @@ export const sessionsApi = {
     const body = typeof input === 'string'
       ? (input ? { workDir: input } : {})
       : (input ?? {})
-    return api.post<CreateSessionResponse>('/api/sessions', body)
+    return postForCurrentHost<CreateSessionResponse>('/api/sessions', body)
   },
 
   branch(sessionId: string, body: BranchSessionRequest) {
-    return api.post<BranchSessionResponse>(`/api/sessions/${sessionId}/branch`, body)
+    return postForCurrentHost<BranchSessionResponse>(`/api/sessions/${sessionId}/branch`, body)
   },
 
   delete(sessionId: string) {
@@ -783,8 +792,6 @@ export const sessionsApi = {
     dryRun?: boolean
     mode?: SessionRewindMode
   }) {
-    return api.post<SessionRewindResponse>(`/api/sessions/${sessionId}/rewind`, body, {
-      timeout: 60_000,
-    })
+    return postForCurrentHost<SessionRewindResponse>(`/api/sessions/${sessionId}/rewind`, body, 60_000)
   },
 }
