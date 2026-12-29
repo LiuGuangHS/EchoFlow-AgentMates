@@ -1,5 +1,6 @@
 import type { z } from 'zod/v4'
 import type { ModelUsageSchema } from '../entrypoints/sdk/coreSchemas.js'
+import { cacheCreationTokens, usageCount as count, validUsageCount } from '../services/api/emptyUsage.js'
 import {
   COST_FABLE_51,
   COST_FABLE_52,
@@ -68,13 +69,7 @@ export type TranscriptUsage = {
   iterations?: unknown
 }
 
-export function validUsageCount(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-}
-
-function count(value: unknown): number {
-  return validUsageCount(value) ? value : 0
-}
+export { validUsageCount }
 
 function pricedTokens(usage: TranscriptUsage): PricedTokens {
   return {
@@ -84,14 +79,6 @@ function pricedTokens(usage: TranscriptUsage): PricedTokens {
     cacheCreationInputTokens: cacheCreationTokens(usage),
     webSearchRequests: count(usage.server_tool_use?.web_search_requests),
   }
-}
-
-function cacheCreationTokens(usage: TranscriptUsage): number {
-  const split = usage.cache_creation
-  if (split && (validUsageCount(split.ephemeral_5m_input_tokens) || validUsageCount(split.ephemeral_1h_input_tokens))) {
-    return count(split.ephemeral_5m_input_tokens) + count(split.ephemeral_1h_input_tokens)
-  }
-  return count(usage.cache_creation_input_tokens)
 }
 
 // Advisor messages are separate calls. Other iterations are already included in the parent.

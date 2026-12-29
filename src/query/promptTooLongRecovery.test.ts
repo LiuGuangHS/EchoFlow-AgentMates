@@ -4,7 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
 import type { ToolUseContext } from '../Tool.js'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
 import type { QueryParams } from '../query.js'
 
 let query: typeof import('../query.js')['query']
@@ -76,24 +78,7 @@ afterAll(async () => {
 })
 
 function context(): ToolUseContext {
-  let state = getDefaultAppState()
-  return {
-    options: {
-      commands: [], debug: false, mainLoopModel: 'custom-200k', tools: [],
-      verbose: false, thinkingConfig: { type: 'disabled' },
-      mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    abortController: new AbortController(),
-    readFileState: new Map(),
-    getAppState: () => state,
-    setAppState: update => { state = update(state) },
-    setInProgressToolUseIDs: () => {},
-    setResponseLength: () => {},
-    updateFileHistoryState: () => {},
-    updateAttributionState: () => {},
-    messages: [],
-  } as ToolUseContext
+  return createToolUseContext(getDefaultAppState(), { mainLoopModel: 'custom-200k' })
 }
 
 const PROVIDER_REJECTION = "This model's maximum context length is 80000 tokens. However, you requested 112000 tokens. Please reduce the length of the messages."
@@ -130,7 +115,7 @@ function tooLarge() {
 function reply(text: string) {
   const message = messagesModule.createAssistantMessage({
     content: text,
-    usage: { input_tokens: 30_000, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } as never,
+    usage: normalizeUsage({ input_tokens: 30_000, output_tokens: 50 }),
   })
   message.message.model = 'custom-200k'
   return message

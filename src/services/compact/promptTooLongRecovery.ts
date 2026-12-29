@@ -1,7 +1,7 @@
 import { BUSINESS_ERROR_CODES } from '../../constants/businessErrors.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
-import type { AssistantMessage, Message } from '../../types/message.js'
+import type { AssistantMessage, Message, StreamEvent } from '../../types/message.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
 import type { CacheSafeParams } from '../../utils/forkedAgent.js'
@@ -46,7 +46,9 @@ import { runPostCompactCleanup } from './postCompactCleanup.js'
  * summaries, memory extraction) are short-lived and share the main thread's
  * module state, so they keep surfacing the error.
  */
-export function canRecoverFromPromptTooLong(querySource: QuerySource): boolean {
+export function canRecoverFromPromptTooLong(
+  querySource: QuerySource | 'repl_main_thread:outputStyle',
+): boolean {
   const isAgentLoop =
     querySource === 'sdk' ||
     querySource.startsWith('repl_main_thread') ||
@@ -55,12 +57,9 @@ export function canRecoverFromPromptTooLong(querySource: QuerySource): boolean {
 }
 
 export function isPromptTooLongApiError(
-  message: unknown,
-): message is AssistantMessage {
-  return (
-    (message as Message | undefined)?.type === 'assistant' &&
-    isPromptTooLongMessage(message as AssistantMessage)
-  )
+  message: Message | StreamEvent,
+): boolean {
+  return message?.type === 'assistant' && isPromptTooLongMessage(message)
 }
 
 function hasMediaBlocks(content: unknown): boolean {
@@ -78,15 +77,14 @@ function hasMediaBlocks(content: unknown): boolean {
  * normalization applies on the next turn, which keeps the text intact.
  */
 export function isRecoverableContextRejection(
-  message: unknown,
+  message: Message | StreamEvent,
   messages: readonly Message[],
-): message is AssistantMessage {
+): boolean {
   if (isPromptTooLongApiError(message)) return true
   return (
-    (message as Message | undefined)?.type === 'assistant' &&
-    (message as AssistantMessage).isApiErrorMessage === true &&
-    (message as AssistantMessage).businessErrorCode ===
-      BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE &&
+    message?.type === 'assistant' &&
+    message.isApiErrorMessage === true &&
+    message.businessErrorCode === BUSINESS_ERROR_CODES.REQUEST_TOO_LARGE &&
     !messages.some(
       candidate =>
         candidate.type === 'user' && hasMediaBlocks(candidate.message.content),

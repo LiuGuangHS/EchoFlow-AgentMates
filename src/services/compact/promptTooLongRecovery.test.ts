@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { startMockLlmServer, type MockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import type { MockReply, MockRequest } from '../../../scripts/quality-gate/mock-llm/scriptedModel.js'
 import type { ToolUseContext } from '../../Tool.js'
@@ -80,24 +81,7 @@ afterAll(async () => {
 })
 
 function context(): ToolUseContext {
-  let state = getDefaultAppState()
-  return {
-    options: {
-      commands: [], debug: false, mainLoopModel: 'mock-model', tools: [],
-      verbose: false, thinkingConfig: { type: 'disabled' },
-      mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    abortController: new AbortController(),
-    readFileState: new Map(),
-    getAppState: () => state,
-    setAppState: update => { state = update(state) },
-    setInProgressToolUseIDs: () => {},
-    setResponseLength: () => {},
-    updateFileHistoryState: () => {},
-    updateAttributionState: () => {},
-    messages: [],
-  } as ToolUseContext
+  return createToolUseContext(getDefaultAppState(), { mainLoopModel: 'mock-model' })
 }
 
 /** A history long enough that dropping its oldest rounds still leaves something to summarize. */
@@ -167,15 +151,17 @@ describe('compacting a history the provider rejected as too long', () => {
 
 describe('which rejections the query loop recovers from', () => {
   test('only agent loops, and only while automatic compaction is on', () => {
-    for (const source of ['sdk', 'repl_main_thread', 'repl_main_thread:outputStyle', 'agent:custom']) {
-      expect(recovery.canRecoverFromPromptTooLong(source as never)).toBe(true)
+    for (const source of [
+      'sdk', 'repl_main_thread', 'repl_main_thread:outputStyle', 'repl_main_thread:outputStyle:Learning', 'agent:custom',
+    ] as const) {
+      expect(recovery.canRecoverFromPromptTooLong(source)).toBe(true)
     }
-    for (const source of ['prompt_suggestion', 'compact', 'session_memory', 'side_question']) {
-      expect(recovery.canRecoverFromPromptTooLong(source as never)).toBe(false)
+    for (const source of ['prompt_suggestion', 'compact', 'session_memory', 'side_question'] as const) {
+      expect(recovery.canRecoverFromPromptTooLong(source)).toBe(false)
     }
     process.env.DISABLE_AUTO_COMPACT = '1'
     try {
-      expect(recovery.canRecoverFromPromptTooLong('sdk' as never)).toBe(false)
+      expect(recovery.canRecoverFromPromptTooLong('sdk')).toBe(false)
     } finally {
       delete process.env.DISABLE_AUTO_COMPACT
     }
@@ -185,9 +171,10 @@ describe('which rejections the query loop recovers from', () => {
     const rejection = (details: string) => messagesModule.createAssistantAPIErrorMessage({
       content: 'Prompt is too long', error: 'invalid_request', errorDetails: details,
     })
-    expect(recovery.getProviderContextLimit(rejection("This model's maximum context length is 131072 tokens. However, you requested 140000 tokens."))).toBe(131_072)
-    expect(recovery.getProviderContextLimit(rejection('prompt is too long: 210000 tokens > 200000 maximum'))).toBe(200_000)
-    expect(recovery.getProviderContextLimit(rejection('Request too large'))).toBeUndefined()
+    expect(recovery.getProviderContextLimit(rejection("This model's maximum context length is 131072 tokens. However, you requested 140000 tokens."), 140_000)).toBe(131_072)
+    expect(recovery.getProviderContextLimit(rejection('prompt is too long: 210000 tokens > 200000 maximum'), 210_000)).toBe(200_000)
+    expect(recovery.getProviderContextLimit(rejection('Request too large'), 0)).toBeUndefined()
+    expect(recovery.getProviderContextLimit(rejection('Request too large'), 100_000)).toBe(100_000)
     expect(recovery.isPromptTooLongApiError(rejection('x'))).toBe(true)
     expect(recovery.isPromptTooLongApiError(messagesModule.createAssistantMessage({ content: 'fine' }))).toBe(false)
   })

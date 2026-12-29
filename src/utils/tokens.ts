@@ -1,4 +1,5 @@
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { contextCacheCreationTokens } from '../services/api/emptyUsage.js'
 import { roughTokenCountEstimationForMessages } from '../services/tokenEstimation.js'
 import type { AssistantMessage, Message } from '../types/message.js'
 import { SYNTHETIC_MESSAGES, SYNTHETIC_MODEL } from './messages.js'
@@ -46,7 +47,7 @@ function getAssistantMessageId(message: Message): string | undefined {
 export function getTokenCountFromUsage(usage: Usage): number {
   return (
     safeUsageTokenCount(usage.input_tokens) +
-    safeUsageTokenCount(usage.cache_creation_input_tokens) +
+    contextCacheCreationTokens(usage) +
     safeUsageTokenCount(usage.cache_read_input_tokens) +
     safeUsageTokenCount(usage.output_tokens)
   )
@@ -68,7 +69,7 @@ function hasValidUsageShape(usage: Usage): boolean {
     usage.output_tokens >= 0 &&
     [usage.cache_creation_input_tokens, usage.cache_read_input_tokens].every(
       value =>
-        value === undefined ||
+        value == null ||
         (typeof value === 'number' && Number.isFinite(value) && value >= 0),
     )
   )
@@ -83,7 +84,7 @@ export function isUsableContextUsage(usage: Usage): boolean {
   return (
     hasValidUsageShape(usage) &&
     safeUsageTokenCount(usage.input_tokens) +
-      safeUsageTokenCount(usage.cache_creation_input_tokens) +
+      contextCacheCreationTokens(usage) +
       safeUsageTokenCount(usage.cache_read_input_tokens) >
       0
   )
@@ -215,9 +216,7 @@ export function getCurrentUsage(messages: Message[]): {
       return {
         input_tokens: safeUsageTokenCount(usage.input_tokens),
         output_tokens: safeUsageTokenCount(usage.output_tokens),
-        cache_creation_input_tokens: safeUsageTokenCount(
-          usage.cache_creation_input_tokens,
-        ),
+        cache_creation_input_tokens: contextCacheCreationTokens(usage),
         cache_read_input_tokens: safeUsageTokenCount(
           usage.cache_read_input_tokens,
         ),
