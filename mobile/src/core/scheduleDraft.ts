@@ -33,12 +33,25 @@ export function newScheduleDraft(timeZone = Intl.DateTimeFormat().resolvedOption
   }
 }
 
+function parseTaskCron(expression: string, legacy: boolean): ParsedCron {
+  const parsed = parseCron(expression)
+  if (parsed.frequency !== 'specificDays') return parsed
+  // The old host clock compares Date.getDay() directly. Only zoned plans alias 7 to Sunday.
+  if (legacy && parsed.selectedDays.includes(7)) {
+    // Switching to the weekly picker must not preselect a day the host never matched.
+    const selectedDays = [...new Set(parsed.selectedDays.filter(day => day !== 7))]
+    return { ...parsed, frequency: 'customCron', customCron: expression, selectedDays }
+  }
+  return { ...parsed, selectedDays: [...new Set(parsed.selectedDays.map(day => day % 7))] }
+}
+
 export function scheduleDraftForTask(task: Pick<ScheduledTask, 'cron' | 'schedule'>): ScheduleDraft {
   const draft = newScheduleDraft(task.schedule?.timeZone)
   if (task.schedule?.kind === 'once') {
     return { ...draft, frequency: 'once', runAt: dateTimeInZone(task.schedule.runAt, task.schedule.timeZone), runAtInstant: task.schedule.runAt }
   }
-  return { ...draft, ...parseCron(task.schedule?.expression ?? task.cron), ...(!task.schedule ? { legacy: true } : {}) }
+  const parsed = parseTaskCron(task.schedule?.expression ?? task.cron, !task.schedule)
+  return { ...draft, ...parsed, ...(!task.schedule ? { legacy: true } : {}) }
 }
 
 export type SchedulePreset = 'halfHour' | 'tomorrow' | 'workdays'
@@ -75,26 +88,26 @@ export function scheduleFromDraft(draft: ScheduleDraft, now = Date.now(), origin
   }
   if (draft.frequency === 'specificDays' && (!draft.selectedDays.length || draft.selectedDays.some(day => !Number.isInteger(day) || day < 0 || day > 7))) throw new Error('请至少选择一周中的一天')
   if (['daily', 'weekdays', 'specificDays', 'monthly'].includes(draft.frequency) && !/^\d{1,2}:\d{2}$/.test(draft.time)) throw new Error('请输入有效时间，例如 09:00')
-  const expression = buildCron(draft.frequency, draft.time, draft)
+  let expression = buildCron(draft.frequency, draft.time, draft)
   if (!isValidCron(expression)) throw new Error('请输入有效的五段 Cron 表达式或执行时间')
+  if (original?.kind === 'cron') {
+    const saved = parseTaskCron(original.expression, false)
+    // A change to another field must not rewrite padding, day order or aliases.
+    if (expression === buildCron(saved.frequency, saved.time, saved)) expression = original.expression
+  }
   return { kind: 'cron', expression, timeZone: draft.timeZone }
 }
 
 export function scheduleUpdate(draft: ScheduleDraft, task: ScheduledTask, now = Date.now()) {
   const revision = task.revision === undefined ? {} : { expectedRevision: task.revision }
-  const initial = scheduleDraftForTask(task)
-  if (draft.frequency !== 'once' && initial.frequency !== 'once') {
-    const unchanged = buildCron(draft.frequency, draft.time, draft) === buildCron(initial.frequency, initial.time, initial)
-    if (draft.legacy && !task.schedule) {
-      const schedule = scheduleFromDraft(draft, now)
-      if (unchanged) return null
-      // Old cron tasks retain host-local timing and their existing recurring flag.
-      return { cron: schedule.kind === 'cron' ? schedule.expression : '', ...revision }
-    }
-    if (unchanged && draft.timeZone === task.schedule?.timeZone) return null
-  }
   const schedule = scheduleFromDraft(draft, now, task.schedule)
   const previous = task.schedule
+  if (draft.legacy && !previous && schedule.kind === 'cron') {
+    const saved = parseTaskCron(task.cron, true)
+    if (schedule.expression === buildCron(saved.frequency, saved.time, saved)) return null
+    // Old cron tasks retain host-local timing and their existing recurring flag.
+    return { cron: schedule.expression, ...revision }
+  }
   if (previous?.timeZone === schedule.timeZone && (
     schedule.kind === 'once' && previous.kind === 'once' ? schedule.runAt === previous.runAt
       : schedule.kind === 'cron' && previous.kind === 'cron' && schedule.expression === previous.expression

@@ -64,8 +64,8 @@ class DutyService : Service() {
     fun removeHost(context: Context, hostId: String) =
       sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId != hostId } })
 
-    fun retireAddress(context: Context, hostId: String, origin: String, proof: String, credential: String) {
-      val remaining = DutyStore.retireAddress(context, hostId, origin, proof, credential) ?: return
+    internal fun retireAddress(context: Context, hostId: String, matches: (DutyHost, String?) -> Boolean) {
+      val remaining = DutyStore.retireAddress(context, hostId, matches) ?: return
       sync(context, remaining)
     }
 
@@ -165,10 +165,10 @@ class DutyService : Service() {
    * if the app re-registered it meanwhile (a new token or credential), keep it.
    */
   private fun forget(host: DutyHost) {
+    val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
     synchronized(workers) {
       if (workers[host.hostId]?.host == host) workers.remove(host.hostId)
     }
-    val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
     if (remaining.isEmpty()) stopSelf() else refreshOngoing()
   }
 

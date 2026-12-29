@@ -22,4 +22,16 @@ fun main() {
   check(moved.sameBinding(previous))
   check(!pairedAgain.sameBinding(previous))
   check(!previous.copy(token = "another-pull-token").sameBinding(previous))
+
+  fun afterRestart(host: DutyHost, pending: String? = proof) =
+    host.canRetireAfterRestart(previous.hostId, nextOrigin, proof, credential, pending)
+
+  check(afterRestart(previous))
+  check(!afterRestart(previous, null))
+  check(!afterRestart(previous, "B".repeat(64)))
+  check(!afterRestart(previous.copy(hostId = "office")))
+  check(!afterRestart(moved))
+  check(!afterRestart(pairedAgain))
+  check(!previous.canRetireAfterRestart(previous.hostId, "", proof, credential, proof))
+  check(!previous.canRetireAfterRestart(previous.hostId, nextOrigin, "", credential, ""))
 }

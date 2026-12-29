@@ -91,6 +91,42 @@ test.each([
   expect(update).toEqual({ schedule: { kind: 'cron', expression, timeZone: 'Asia/Shanghai' }, cron: expression, recurring: true, expectedRevision: 3 })
 })
 
+test.each(['7', '1,7', '0,7', '07', '1,7,1'])('weekday %s keeps host-local matching separate from a zoned schedule', days => {
+  const expression = '00 09 * * ' + days
+  const task: ScheduledTask = { id: 'old', prompt: 'check', cron: expression, createdAt: 0, revision: 3 }
+  const legacy = scheduleDraftForTask(task)
+  expect(legacy).toMatchObject({ frequency: 'customCron', customCron: expression, legacy: true })
+  expect(scheduleUpdate(legacy, task, now)).toBeNull()
+  expect(scheduleUpdate({ ...legacy, customCron: '00 10 * * ' + days }, task, now)).toEqual({
+    cron: '00 10 * * ' + days, expectedRevision: 3,
+  })
+
+  const schedule = { kind: 'cron' as const, expression, timeZone: 'Asia/Tokyo' }
+  const zoned = { ...task, schedule, cron: '0 18 * * *' }
+  const draft = scheduleDraftForTask(zoned)
+  const selectedDays = days.includes('1') ? [1, 0] : [0]
+  expect(draft).toMatchObject({ frequency: 'specificDays', selectedDays })
+  expect(scheduleUpdate(draft, { ...zoned, name: 'Renamed' }, now)).toBeNull()
+  const cron = days.includes('1') ? '30 10 * * 0,1' : '30 10 * * 0'
+  expect(scheduleUpdate({ ...draft, time: '10:30' }, zoned, now)).toEqual({
+    cron, schedule: { ...schedule, expression: cron }, recurring: true, expectedRevision: 3,
+  })
+})
+
+test.each(['*/07 * * * *', '013 */05 * * *', '00 09 31 * *', '00 09 * * 7,1,0', '00 09  13 * 5', '0 9 * * 5-7', '0 9 * * 1-5/2'])(
+  'retains the saved expression %s through re-open and edits to other fields', expression => {
+    const schedule = { kind: 'cron' as const, expression, timeZone: 'UTC' }
+    const task: ScheduledTask = { id: 'old', prompt: 'check', cron: '0 1 * * *', schedule, createdAt: 1, revision: 4 }
+    const draft = scheduleDraftForTask(task)
+    expect(scheduleUpdate(draft, task, now)).toBeNull()
+    expect(scheduleFromDraft(draft, now, schedule)).toEqual(schedule)
+    const update = scheduleUpdate({ ...draft, timeZone: 'Asia/Tokyo' }, task, now)
+    expect(update).toEqual({ schedule: { ...schedule, timeZone: 'Asia/Tokyo' }, cron: expression, recurring: true, expectedRevision: 4 })
+    const reopened = { ...task, ...update, revision: 5, name: 'Renamed' }
+    expect(scheduleUpdate(scheduleDraftForTask(reopened), reopened, now)).toBeNull()
+  }
+)
+
 test('single execution is sent using the same explicit schedule and execution target as desktop', () => {
   const draft = applySchedulePreset(newScheduleDraft('UTC', now), 'halfHour', now)
   const input = createScheduleInput(options, draft, now)

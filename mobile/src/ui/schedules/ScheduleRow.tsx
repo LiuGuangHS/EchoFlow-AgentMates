@@ -28,6 +28,7 @@ export function ScheduleRow({
 }) {
   const colors = useColors()
   const name = task.name || '未命名任务'
+  const completed = task.scheduleState === 'completed'
   const line = latestRunLine(run, task, now)
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14 }}>
@@ -45,17 +46,19 @@ export function ScheduleRow({
         </Text>
         <ScheduleLine
           task={task}
-          extras={[scheduleTarget(task, phoneProject), task.scheduleState === 'completed' ? '已完成' : enabled ? '' : '已暂停']}
+          extras={[scheduleTarget(task, phoneProject), completed ? '已完成' : enabled ? '' : '已暂停']}
           color={enabled ? colors.ink2 : colors.ink3}
         />
         {enabled && <DotLine tone={line.tone} text={line.text} />}
       </Pressable>
-      <Switch
-        label={`启用${name}`}
-        value={enabled}
-        disabled={disabled}
-        onValueChange={onToggle}
-      />
+      {!completed && (
+        <Switch
+          label={`启用${name}`}
+          value={enabled}
+          disabled={disabled}
+          onValueChange={onToggle}
+        />
+      )}
     </View>
   )
 }

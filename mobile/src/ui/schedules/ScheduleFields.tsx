@@ -12,6 +12,18 @@ import type { TaskSchedule } from '../../../../src/shared/taskSchedule'
 const fieldStyle = { paddingVertical: 8, borderRadius: 10, fontSize: type.body.fontSize, flex: 1 }
 const numberStyle = { ...fieldStyle, flex: 0, width: 72 }
 
+function withSavedChoice(options: number[], saved: number) {
+  return options.includes(saved) ? options : [...options, saved].sort((a, b) => a - b)
+}
+
+// An empty offset must stay invalid until the user explicitly enters a minute, including zero.
+function numberInput(value: number, change: (value: number) => void) {
+  return {
+    value: Number.isFinite(value) ? String(value) : '',
+    onChangeText: (text: string) => change(/^\d+$/.test(text) ? Number(text) : NaN),
+  }
+}
+
 /** Large, wrapping targets stay usable on narrow screens and with larger text. */
 export function ScheduleChoice({ label, selected, disabled, compact, onPress }: { label: string; selected?: boolean; disabled?: boolean; compact?: boolean; onPress(): void }) {
   const colors = useColors()
@@ -19,6 +31,7 @@ export function ScheduleChoice({ label, selected, disabled, compact, onPress }: 
     accessibilityRole="button"
     accessibilityLabel={label}
     accessibilityState={{ selected, disabled }}
+    aria-selected={selected}
     disabled={disabled}
     onPress={onPress}
     style={({ pressed }) => ({ minHeight: 44, minWidth: compact ? 0 : 44, paddingHorizontal: compact ? 0 : 12, paddingVertical: 10, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: selected ? colors.ink : colors.fill, opacity: disabled ? 0.4 : pressed ? 0.65 : 1 })}
@@ -44,17 +57,23 @@ export function ScheduleFields({ value, onChange, disabled = false, originalSche
   const [zoneOpen, setZoneOpen] = useState(false)
   const [calendar, setCalendar] = useState(false)
   const [month, setMonth] = useState('')
+  const [initial] = useState(value)
+  const byMinute = value.frequency === 'everyNMinutes'
+  const intervals = byMinute
+    ? withSavedChoice([5, 10, 15, 20, 30], initial.minuteInterval)
+    : withSavedChoice([1, 2, 3, 4, 6, 8, 12], initial.hourInterval)
   const edit = (patch: Partial<ScheduleDraft>) => onChange({ ...value, ...patch })
   const advanced = frequencies.slice(4).some(item => item.value === value.frequency)
   const showTime = ['daily', 'weekdays', 'specificDays', 'monthly'].includes(value.frequency)
   let preview = ''
   let invalid = ''
   try {
-    const schedule = scheduleFromDraft(value, now, originalSchedule)
+    const schedule = scheduleFromDraft(value, now, originalSchedule?.kind === 'once' ? originalSchedule : undefined)
     if (schedule.kind === 'once') preview = `仅一次 · ${value.runAt.replace('T', ' ')}`
+    else if (value.frequency === 'customCron') preview = schedule.expression
     else {
       const parts = scheduleParts(schedule.expression)
-      preview = parts ? `${parts.repeat} ${parts.time}` : schedule.expression
+      preview = parts ? `${parts.repeat} ${parts.time}`.trim() : schedule.expression
     }
   } catch (e) { invalid = (e as Error).message }
   const selectedDate = value.runAt.slice(0, 10)
@@ -102,16 +121,23 @@ export function ScheduleFields({ value, onChange, disabled = false, originalSche
       </View> : null}
       {value.frequency === 'specificDays' ? <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, padding: 14 }}>{days.map(day => {
         const selected = value.selectedDays.some(item => item % 7 === day)
-        return <ScheduleChoice key={day} label={`周${dayNames[day]}`} selected={selected} disabled={disabled} onPress={() => edit({ selectedDays: selected ? value.selectedDays.filter(item => item % 7 !== day) : [...value.selectedDays, day] })} />
+        const lastDay = selected && value.selectedDays.every(item => item % 7 === day)
+        return <ScheduleChoice key={day} label={`周${dayNames[day]}`} selected={selected} disabled={disabled || lastDay} onPress={() => edit({ selectedDays: selected ? value.selectedDays.filter(item => item % 7 !== day) : [...value.selectedDays, day] })} />
       })}</View> : null}
       {value.frequency === 'monthly' ? <View style={{ padding: 14, gap: 8 }}>
-        <FormRow label="每月几号" labelFlex><Input accessibilityLabel="每月几号" value={String(value.monthDay)} onChangeText={text => edit({ monthDay: Number(text) })} keyboardType="number-pad" editable={!disabled} style={numberStyle} /></FormRow>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{[1, 5, 10, 15, 20, 25, 28].map(day => <ScheduleChoice key={day} label={`${day} 号`} selected={day === value.monthDay} disabled={disabled} onPress={() => edit({ monthDay: day })} />)}</View>
+        <FormRow label="每月几号" labelFlex><Input accessibilityLabel="每月几号" {...numberInput(value.monthDay, monthDay => edit({ monthDay }))} keyboardType="number-pad" editable={!disabled} style={numberStyle} /></FormRow>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{withSavedChoice([1, 5, 10, 15, 20, 25, 28, 29, 30, 31], initial.monthDay).map(day => <ScheduleChoice key={day} label={`${day} 号`} selected={day === value.monthDay} disabled={disabled} onPress={() => edit({ monthDay: day })} />)}</View>
         {value.monthDay > 28 ? <Text style={{ fontSize: 13, color: colors.ink3 }}>没有 {value.monthDay} 号的月份会跳过。</Text> : null}
       </View> : null}
       {value.frequency === 'everyNMinutes' || value.frequency === 'everyNHours' ? <View style={{ padding: 14, gap: 10 }}>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{(value.frequency === 'everyNMinutes' ? [5, 10, 15, 20, 30] : [1, 2, 3, 4, 6, 8, 12]).map(n => <ScheduleChoice key={n} label={`${n} ${value.frequency === 'everyNMinutes' ? '分钟' : '小时'}`} selected={n === (value.frequency === 'everyNMinutes' ? value.minuteInterval : value.hourInterval)} disabled={disabled} onPress={() => edit(value.frequency === 'everyNMinutes' ? { minuteInterval: n } : { hourInterval: n })} />)}</View>
-        {value.frequency === 'everyNHours' ? <FormRow label="第几分钟" labelFlex><Input accessibilityLabel="每小时的第几分钟" value={String(value.minuteOffset)} onChangeText={text => edit({ minuteOffset: Number(text) })} keyboardType="number-pad" editable={!disabled} style={numberStyle} /></FormRow> : null}
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{intervals.map(n => <ScheduleChoice
+          key={n}
+          label={`${n} ${byMinute ? '分钟' : '小时'}`}
+          selected={n === (byMinute ? value.minuteInterval : value.hourInterval)}
+          disabled={disabled}
+          onPress={() => edit(byMinute ? { minuteInterval: n } : { hourInterval: n })}
+        />)}</View>
+        {value.frequency === 'everyNHours' ? <FormRow label="第几分钟" labelFlex><Input accessibilityLabel="每小时的第几分钟" {...numberInput(value.minuteOffset, minuteOffset => edit({ minuteOffset }))} keyboardType="number-pad" editable={!disabled} style={numberStyle} /></FormRow> : null}
         <Text style={{ fontSize: 13, color: colors.ink3 }}>按时钟刻度触发，和桌面端一致。</Text>
       </View> : null}
       {value.frequency === 'customCron' ? <View style={{ padding: 14, gap: 6 }}><Input accessibilityLabel="自定义 Cron" value={value.customCron} onChangeText={customCron => edit({ customCron })} editable={!disabled} autoCapitalize="none" autoCorrect={false} placeholder="0 9 * * 1-5" style={fieldStyle} /><Text style={{ fontSize: 12, color: colors.ink3 }}>分 时 日 月 星期 · 与桌面端使用相同规则</Text></View> : null}

@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
-import { Pressable, ScrollView, TextInput, View } from 'react-native'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Platform, Pressable, ScrollView, TextInput, View } from 'react-native'
+import { getRandomValues, randomUUID } from 'expo-crypto'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import type { ApiClient } from '../../core/client'
 import { phoneId, projectDirectory } from '../../core/localRuntime'
 import { projectChoices, projectNameFromPath, type RecentProject } from '../../core/newTask'
+import { randomRequestId } from '../../core/requestId'
 import { configurePhoneModel, createScheduleInput, newScheduleDraft, type ScheduleCreateOptions } from '../../core/scheduleDraft'
 import { projectLabel } from '../../core/schedulesView'
 import { runtimeProviderIdentity, type Model, type ProviderList } from '../../core/runtimeCatalog'
@@ -74,7 +76,36 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
   const [runtimeError, setRuntimeError] = useState('')
   const [reload, setReload] = useState(0)
   const request = useRef<AbortController | null>(null)
-  useEffect(() => () => request.current?.abort(), [])
+  const creation = useRef<{ signature: string; id: string } | null>(null)
+  const [binding, setBinding] = useState({ client, visible, owner: client })
+  const active = useRef<typeof binding | null>(null)
+  let current = binding
+  if (binding.client !== client || binding.visible !== visible) {
+    // Retain the draft across a temporary disconnect, but never across a new pairing.
+    const switched = client && binding.owner !== client && !binding.owner?.sameConnection(client)
+    current = { client, visible, owner: switched ? client : binding.owner }
+    setBinding(current)
+    if (switched) {
+      setOptions(emptyOptions(local))
+      setSchedule(newScheduleDraft())
+      setProjects(null)
+      setProjectsError('')
+      setRuntimeError('')
+      setPicking(false)
+      setAdvanced(false)
+    }
+    setBusy(false)
+    setError('')
+  }
+  useLayoutEffect(() => { creation.current = null }, [current.owner, visible])
+  useLayoutEffect(() => {
+    active.current = current.visible ? current : null
+    return () => {
+      active.current = null
+      request.current?.abort()
+      request.current = null
+    }
+  }, [current])
   useEffect(() => {
     if (!visible || !client) return
     const controller = new AbortController()
@@ -102,13 +133,13 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
     setError('')
   }
   const close = () => {
-    if (busy || request.current) return
+    if (active.current !== current || busy || request.current) return
     setPicking(false)
     if (local) setOptions(value => ({ ...value, runtime: undefined }))
     onClose()
   }
   const create = async () => {
-    if (!client || busy || request.current) return
+    if (!client || active.current !== current || busy || request.current) return
     if (options.execution.kind === 'new-session' && !options.runtime) {
       setError(runtimeError || '正在读取默认模型，请稍后再试')
       return
@@ -121,8 +152,16 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
     setBusy(true)
     setError('')
     try {
-      await client.post('/api/scheduled-tasks', payload, { signal: controller.signal })
+      const signature = JSON.stringify(payload)
+      if (creation.current?.signature !== signature) {
+        const id = randomRequestId(Platform.OS === 'web' ? globalThis.crypto : { randomUUID, getRandomValues })
+        creation.current = { signature, id }
+      }
+      const path = `/api/scheduled-tasks?requestId=${creation.current.id}`
+      const reply = await client.post<{ task: { id: string } }>(path, payload, { signal: controller.signal })
       if (controller.signal.aborted) return
+      if (typeof reply?.task?.id !== 'string' || !reply.task.id.trim()) throw new Error('创建未确认，请刷新后检查')
+      creation.current = null
       setOptions(emptyOptions(local))
       setSchedule(newScheduleDraft())
       setAdvanced(false)

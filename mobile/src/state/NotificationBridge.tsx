@@ -9,17 +9,36 @@ import { usePushRegistration } from './PushRegistrationContext'
 import { useApp } from './AppContext'
 import { usePreferences } from './PreferencesContext'
 import { useDashboard } from './DashboardContext'
-import { notificationData, routeNotificationResponse, type NotificationRequestData } from '../core/notifications'
+import { phoneId } from '../core/localRuntime'
+import {
+  cancelNotificationApproval,
+  pendingNotificationHost,
+  queueNotificationApproval,
+  takeNotificationApproval,
+} from '../core/approvalHandoff'
+import {
+  isResultNotification,
+  notificationData,
+  notificationResponseKey,
+  routeNotificationResponse,
+  type NotificationRequestData,
+  type NotificationTarget,
+} from '../core/notifications'
 import { addressNotice } from './hostAddress'
 import AgentMatesDuty from '../../modules/agentmates-duty'
 import { NotificationFallback } from '../core/notificationFallback'
+import { openWorkspaceTarget } from '../ui/navigation'
 import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/shared/brandCompatibility'
 
 /** System buttons always open the app and revalidate the exact pending request. */
 export function NotificationBridge() {
-  const { registry, ready: loaded, error, recoverAddress } = useApp()
+  const { registry, ready: loaded, error, recoverAddress, phoneBusy } = useApp()
   const ready = loaded && !error
+  // A registry retry can finish before the saved phone has its verified runtime receipt.
+  const restoringPhone = registry.selectedId === phoneId && phoneBusy
   const navigation = useRootNavigationState()
+  // A mounted editor can still own the create or first-send receipt after its draft was cleared.
+  const nativeEditor = navigation?.routes?.some(route => route.name === 'new' || route.name === 'chat/[id]')
   const {
     preferences,
     ready: preferencesReady,
@@ -29,6 +48,8 @@ export function NotificationBridge() {
   const push = usePushRegistration(snapshot?.hostId)
   const fallback = useRef(new NotificationFallback())
   const handled = useRef(new Set<string>())
+  const selection = useRef<string | null | undefined>(undefined)
+  const pendingLocation = useRef<Omit<NotificationTarget, 'action'> | null>(null)
   const recovery = useRef(recoverAddress)
   useEffect(() => { recovery.current = recoverAddress }, [recoverAddress])
   useEffect(() => {
@@ -93,6 +114,7 @@ export function NotificationBridge() {
     const response = Notifications.getLastNotificationResponse()
     if (response) receive(response.notification.request, true)
     const listener = AppState.addEventListener('change', state => {
+      if (state === 'background') cancelNotificationApproval()
       if (state === 'active') {
         if (lifetime.signal.aborted) lifetime = new AbortController()
         presented()
@@ -160,52 +182,97 @@ export function NotificationBridge() {
     ]).catch(() => {})
   }, [])
   useEffect(() => {
-    if (Platform.OS === 'web' || !ready || !navigation?.key) return
+    if (Platform.OS === 'web' || !ready) return
     let active = true
     const hostIds = new Set(registry.hosts.map((host) => host.id))
-    function respond(response: Notifications.NotificationResponse | null) {
-      if (!active || !response) return
-      if (notificationData(response.notification.request)?.eventType === 'host_address') {
-        Notifications.clearLastNotificationResponse()
-        return
-      }
-      const routed = routeNotificationResponse(response, {
-        ready,
-        hostIds,
-        handled: handled.current,
-        open: (target) => router.push({
+    const waitingForPhone = (hostId: unknown) => restoringPhone && hostId === phoneId && !hostIds.has(phoneId)
+    // Navigation can be queued before the destination has mounted its own listeners.
+    const pendingHost = pendingNotificationHost()
+    const switched = selection.current !== undefined && selection.current !== registry.selectedId
+    if (switched || (pendingHost && !hostIds.has(pendingHost) && !waitingForPhone(pendingHost)))
+      cancelNotificationApproval()
+    selection.current = registry.selectedId
+    function open(target: NotificationTarget, preferWorkspace = false) {
+      if (!navigation?.key) return false
+      const notificationTap = queueNotificationApproval(target)
+      try {
+        if (preferWorkspace && target.hostId === registry.selectedId &&
+            openWorkspaceTarget(target.hostId, { type: 'session', sessionId: target.sessionId })) {
+          pendingLocation.current = null
+          return true
+        }
+        router.push({
           pathname: '/chat/[id]',
           params: {
             id: target.sessionId,
             host: target.hostId,
             ...(target.requestId ? { requestId: target.requestId } : {}),
-            ...(target.action ? { notificationAction: target.action } : {}),
+            ...(notificationTap ? { notificationTap } : {}),
           },
-        }),
-      })
-      if (routed) Notifications.clearLastNotificationResponse()
+        })
+      } catch {
+        if (notificationTap) takeNotificationApproval(notificationTap)
+        // Leave the tap or read-only location available for the next navigation attempt.
+        return false
+      }
+      pendingLocation.current = null
+      return true
+    }
+    function respond(response: Notifications.NotificationResponse | null, live = false) {
+      if (!active || !response) return
+      const data = notificationData(response.notification.request)
+      if (waitingForPhone(data?.hostId)) return
+      const key = notificationResponseKey(response)
+      const unavailablePhone = data?.hostId === phoneId && !hostIds.has(phoneId)
+      if (data?.eventType !== 'host_address') {
+        // Only a live body tap may return to the workspace. Explicit buttons stay native.
+        const resultTap = live && !nativeEditor && response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER &&
+          isResultNotification(data, response.notification.request.content.categoryIdentifier)
+        routeNotificationResponse(response, {
+          ready,
+          hostIds,
+          handled: handled.current,
+          open: target => open(target, resultTap),
+          keepLocation: target => {
+            // A tap on an inactive phone must not navigate when the user later switches back.
+            // During cold launch only the read-only location can wait for navigation.
+            if (unavailablePhone && navigation?.key) return
+            const latest = Notifications.getLastNotificationResponse()
+            if (!latest || notificationResponseKey(latest) === key) pendingLocation.current = target
+          },
+        })
+        if (!unavailablePhone && !handled.current.has(key)) return
+      }
+      // Expo clears the latest response, which may already belong to a newer tap.
+      const latest = Notifications.getLastNotificationResponse()
+      if (latest && notificationResponseKey(latest) === key) Notifications.clearLastNotificationResponse()
     }
     const subscription =
-      Notifications.addNotificationResponseReceivedListener(respond)
+      Notifications.addNotificationResponseReceivedListener(response => respond(response, true))
     respond(Notifications.getLastNotificationResponse())
+    const target = pendingLocation.current
+    if (target && hostIds.has(target.hostId) && !Notifications.getLastNotificationResponse()) open(target)
     return () => {
       active = false
       subscription.remove()
     }
-  }, [registry.hosts, ready, navigation?.key])
+  }, [registry.hosts, registry.selectedId, ready, restoringPhone, navigation?.key, nativeEditor])
   useEffect(() => {
+    const currentFallback = fallback.current
+    const host = registry.hosts.find((item) => item.id === snapshot?.hostId)
     if (
       Platform.OS === 'web' ||
       !ready ||
       !snapshot ||
+      !host ||
+      (registry.selectedId !== undefined && registry.selectedId !== snapshot.hostId) ||
       !fresh ||
       !preferencesReady ||
       preferencesError
-    )
+    ) {
+      currentFallback.suspend()
       return
-    const host = registry.hosts.find((item) => item.id === snapshot.hostId)
-    if (!host) return
-    const currentFallback = fallback.current
+    }
     void currentFallback
       .observe(snapshot, push?.status, preferences, {
         permitted: async () => (await Notifications.getPermissionsAsync()).granted,
@@ -231,6 +298,11 @@ export function NotificationBridge() {
               },
             },
             trigger: channelTriggerFor(Platform.OS, event.kind),
+          }).then(() => true, (error: unknown) => {
+            // An interrupted bridge may have already handed the notification to the OS.
+            const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+            if (code === 'ERR_NOTIFICATIONS_FAILED_TO_SCHEDULE' || code === 'ERR_UNAVAILABLE') return false
+            throw error
           }),
       })
       .catch(() => {})
@@ -240,6 +312,7 @@ export function NotificationBridge() {
     snapshot,
     fresh,
     registry.hosts,
+    registry.selectedId,
     preferences,
     preferencesReady,
     preferencesError,

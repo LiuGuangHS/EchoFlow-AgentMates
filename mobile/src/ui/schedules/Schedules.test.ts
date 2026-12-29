@@ -17,7 +17,7 @@ const setup = `
   const taskPath = base + '/' + taskId
   const reads = [], writes = []
   const tasks = [], runs = []
-  let replyToRun, replyToDelete
+  let replyToCreate, replyToRun, replyToDelete
   const responses = {
     [base]: { tasks },
     [base + '/runs?limit=100&summaryOnly=true']: { runs },
@@ -35,8 +35,8 @@ const setup = `
     '/api/sessions?limit=100': { sessions: [{ id: sessionId, title: '整理记录', workDir: '/private/project/笔记' }] },
   }
   const { ApiClient } = require('./src/core/client')
-  const client = new ApiClient(host, 'fixture', {
-    localInstanceId: local ? app.phoneInstance : undefined,
+  const connect = (credential = 'fixture', instance = app.phoneInstance) => new ApiClient(host, credential, {
+    localInstanceId: local ? instance : undefined,
     async fetch(input, { method, body }) {
       const url = new URL(input)
       assert.equal(url.origin, host.url)
@@ -48,11 +48,15 @@ const setup = `
         return Response.json(responses[path])
       }
       writes.push([method, path, body && JSON.parse(body)])
+      if (method === 'POST' && url.pathname === base)
+        return replyToCreate ? replyToCreate() : Response.json({ task: { id: taskId } }, { status: 201 })
       if (replyToDelete && method === 'DELETE') return replyToDelete()
       if (replyToRun && method === 'POST' && path.endsWith('/run')) return replyToRun()
       return Response.json({ ok: true })
     },
   })
+  let client = connect()
+  mock.module('expo-crypto', () => ({ randomUUID: () => crypto.randomUUID(), getRandomValues: bytes => crypto.getRandomValues(bytes) }))
   mock.module('./src/state/AppContext', () => ({
     useApp: () => app,
     useConnection: id => { assert.equal(id, host.id); return { host, client, error: '' } },
@@ -94,12 +98,104 @@ const openForm = `
   await tick()
   find(form(), 'TextInput').props.onChangeText('写日报')
   const submit = () => find(form(), 'Button', '创建定时任务').props
+  const creationId = ([method, path, body]) => {
+    const url = new URL(path, host.url)
+    assert.deepEqual([method, url.pathname], ['POST', base])
+    assert.deepEqual([...url.searchParams.keys()], ['requestId'])
+    assert.ok(!('requestId' in body))
+    const id = url.searchParams.get('requestId')
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    return id
+  }
   const fields = screen(ScheduleExecutionFields)
   const execution = () => fields.render(find(form(), ScheduleExecutionFields).props)
   const picker = screen(ProjectPickerSheet)
   const project = () => picker.render(find(form(), ProjectPickerSheet).props)
   const dispose = () => { picker.dispose(); fields.dispose(); sheet.dispose(); page.dispose() }
 `
+
+test.each(['@phone', 'desk'])('%s 创建未确认时同稿重试复用 ID，提交改稿和重新打开各自独立', hostId => {
+  phoneScreen('route.host = ' + JSON.stringify(hostId) + '\n' + setup + openForm + `
+    try {
+      replyToCreate = () => { throw new Error('lost receipt') }
+      submit().onPress()
+      await tick()
+      assert.equal(form().props.visible, true)
+      const first = creationId(writes[0])
+      client = null
+      assert.equal(submit().disabled, true)
+      client = connect()
+      form()
+      await tick()
+      find(form(), 'TextInput').props.onChangeText('  写日报  ')
+      replyToCreate = () => Response.json({ task: {} })
+      submit().onPress()
+      await tick()
+      assert.deepEqual(writes[1], writes[0])
+      assert.equal(form().props.visible, true)
+      assert.match(JSON.stringify(form()), /创建未确认/)
+
+      find(form(), 'TextInput').props.onChangeText('写周报')
+      const beforeClose = submit()
+      beforeClose.onPress()
+      await tick()
+      const changed = creationId(writes[2])
+      assert.notEqual(changed, first)
+      assert.equal(writes[2][2].prompt, '写周报')
+      form().props.onClose()
+      assert.equal(form().props.visible, false)
+      find(list(), 'NavBar').props.right.props.onPress()
+      form()
+      await tick()
+      replyToCreate = undefined
+      beforeClose.onPress()
+      assert.equal(writes.length, 3)
+      submit().onPress()
+      await tick()
+      assert.notEqual(creationId(writes[3]), changed)
+      assert.deepEqual(writes[3][2], writes[2][2])
+      assert.equal(form().props.visible, false)
+      assert.equal(writes.length, 4)
+    } finally { dispose() }
+  `)
+})
+
+test.each(['@phone', 'desk'])('%s 同名主机更换本机实例或凭据后隔离迟到的创建回执', hostId => {
+  phoneScreen('route.host = ' + JSON.stringify(hostId) + '\n' + setup + openForm + `
+    const old = Promise.withResolvers()
+    const current = Promise.withResolvers()
+    try {
+      replyToCreate = () => old.promise
+      const previous = submit()
+      previous.onPress()
+      assert.equal(submit().busy, true)
+      client = local ? connect('fixture', 'second') : connect('other-credential')
+      form()
+      await tick()
+      assert.equal(submit().busy, false)
+      assert.equal(find(form(), 'TextInput').props.value, '')
+      previous.onPress()
+      assert.equal(writes.length, 1)
+      find(form(), 'TextInput').props.onChangeText('写日报')
+      replyToCreate = () => current.promise
+      submit().onPress()
+      assert.notEqual(creationId(writes[1]), creationId(writes[0]))
+      assert.deepEqual(writes[1][2], writes[0][2])
+      old.resolve(Response.json({ task: { id: 'old' } }))
+      await tick()
+      assert.equal(form().props.visible, true)
+      assert.equal(submit().busy, true)
+      current.resolve(Response.json({ task: { id: taskId } }))
+      await tick()
+      assert.equal(form().props.visible, false)
+      assert.equal(writes.length, 2)
+    } finally {
+      old.resolve(Response.json({}))
+      current.resolve(Response.json({}))
+      dispose()
+    }
+  `)
+})
 
 test.each(['默认项目', '笔记'])('本机新建定时任务选择%s，连点只提交一次', project => {
   phoneScreen("route.host = '@phone'\n" + setup + openForm + `
@@ -120,8 +216,8 @@ test.each(['默认项目', '笔记'])('本机新建定时任务选择%s，连点
     create.onPress()
     await tick()
     assert.equal(writes.length, 1)
-    const [method, path, body] = writes[0]
-    assert.deepEqual([method, path], ['POST', base])
+    creationId(writes[0])
+    const body = writes[0][2]
     assert.deepEqual(body.execution, { kind: 'new-session' })
     assert.equal(body.schedule.kind, 'cron')
     assert.equal(body.providerId, 'mine')
@@ -241,6 +337,83 @@ test('单次任务显示完整的时区和项目，立即运行前说明原计�
   `)
 })
 
+test('旧计划的列表、详情和编辑说明按同名任务各自的完整快照显示', () => {
+  phoneScreen("route.host = 'desk'\n" + setup + `
+    const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')
+    const { ScheduleLine } = require('./src/ui/schedules/parts')
+    const { EditTimeSheet } = require('./src/ui/schedules/EditTimeSheet')
+    const old = { name: '同名检查', prompt: '检查', createdAt: 1, enabled: true, revision: 3, cron: '0 9 * * 1,7' }
+    tasks.push({ ...old, id: 'other', recurring: true }, { ...old, id: taskId })
+    const summary = tree => JSON.stringify(ScheduleLine(find(tree, ScheduleLine).props).props.children)
+    list()
+    await tick()
+    const first = ScheduleRow(find(list(), ScheduleRow).props)
+    assert.match(summary(first), /0 9 \\* \\* 1,7/)
+    assert.doesNotMatch(summary(first), /仅一次|每周|周日/)
+    route.id = taskId
+    const detail = screen(Detail().type)
+    const view = () => detail.render(Detail().props)
+    view()
+    await tick()
+    assert.match(summary(view()), /仅一次.*0 9 \\* \\* 1,7/)
+    find(view(), 'Button', '改执行时间').props.onPress()
+    const editor = screen(EditTimeSheet)
+    const edit = () => editor.render(find(view(), EditTimeSheet).props)
+    assert.match(JSON.stringify(find(edit(), 'Callout').props.children), /只运行一次/)
+    find(edit(), 'Button', '保存').props.onPress()
+    await tick()
+    assert.deepEqual(writes, [])
+    editor.dispose()
+    detail.dispose()
+    page.dispose()
+  `)
+})
+
+test('旧计划手动运行只提示已启用的完整单次任务，沿用版本和目标', () => {
+  phoneScreen("route.host = 'desk'\n" + setup + `
+    const { ConfirmSheet } = require('./src/ui/activity/ConfirmSheet')
+    const { EditTimeSheet } = require('./src/ui/schedules/EditTimeSheet')
+    const old = { id: taskId, name: '同名检查', cron: '0 9 * * *', prompt: '检查', createdAt: 0 }
+    route.id = taskId
+    for (const [task, warn, explanation] of [
+      [old, true, '只运行一次'],
+      [{ ...old, recurring: false, enabled: true, revision: 3 }, true, '只运行一次'],
+      [{ ...old, recurring: true }, false, '按原规则重复'],
+      [{ ...old, enabled: false }, false, '只运行一次'],
+      [{ ...old, scheduleState: 'paused' }, false, '只运行一次'],
+      [{ ...old, recurring: false, schedule: { kind: 'cron', expression: old.cron, timeZone: 'UTC' } }, false],
+      [{ id: taskId, name: old.name, cron: old.cron, promptPreview: old.prompt, revision: 3 }, false],
+    ]) {
+      tasks.splice(0, tasks.length, { ...old, id: 'other', recurring: !task.recurring }, task)
+      const detail = screen(Detail().type)
+      const view = () => detail.render(Detail().props)
+      view()
+      await tick()
+      find(view(), 'Button', '改执行时间').props.onPress()
+      const editor = screen(EditTimeSheet)
+      const edit = editor.render(find(view(), EditTimeSheet).props)
+      const hint = JSON.stringify(find(edit, 'Callout')?.props.children ?? '')
+      if (explanation) assert.ok(hint.includes(explanation), hint)
+      else assert.doesNotMatch(hint, /只运行一次|按原规则重复/)
+      edit.props.onClose()
+      editor.dispose()
+      find(view(), 'Button', '现在跑一次').props.onPress()
+      const sheet = find(view(), ConfirmSheet).props
+      assert.equal(sheet.visible, true)
+      assert.match(sheet.detail, /电脑.*可修改文件和执行命令/)
+      assert.equal(sheet.detail.includes('原定时间不会再次执行'), warn)
+      assert.deepEqual(writes, [])
+      if (warn) {
+        find(ConfirmSheet(sheet), 'Button', '立即运行').props.onPress()
+        await tick()
+        assert.deepEqual(writes.splice(0), [['POST', taskPath + '/run', task.revision ? { expectedRevision: task.revision } : {}]])
+      } else sheet.onClose()
+      detail.dispose()
+    }
+    page.dispose()
+  `)
+})
+
 test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、运行、查看结果和删除都使用原设备', id => {
   phoneScreen('route.host = ' + JSON.stringify(id) + '\n' + setup + `
     const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')
@@ -317,6 +490,140 @@ test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、�
     assert.deepEqual(writes, [['DELETE', taskPath, { expectedRevision: 6 }]])
     assert.equal(navigation.pop(), 'back')
     detail.dispose()
+  `)
+})
+
+test('配对设备定时任务的运行记录打开工作区原会话', () => {
+  phoneScreen("route.host = 'desk'\n" + setup + `
+    const { RunRow } = require('./src/ui/schedules/RunRow')
+    route.id = taskId
+    tasks.push({
+      id: taskId, prompt: '检查', enabled: true, revision: 1, execution: { kind: 'new-session' },
+      schedule: { kind: 'once', runAt: '2035-10-23T10:00:00Z', timeZone: 'UTC' },
+    })
+    runs.push({ id: runId, taskId, sessionId, status: 'completed', startedAt: new Date().toISOString() })
+    const targets = []
+    require('expo-router').router.dismissTo = target => navigation.push(target)
+    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, assert.fail, {
+      drafts: new Map(), open: target => targets.push(target),
+    })
+    const detail = screen(Detail().type)
+    const view = () => detail.render(Detail().props)
+    view()
+    await tick()
+    find(view(), RunRow).props.onPress()
+    assert.deepEqual(targets, [{ type: 'session', sessionId }])
+    assert.deepEqual(navigation, ['/'])
+    assert.deepEqual(writes, [])
+    release()
+    detail.dispose()
+    page.dispose()
+  `)
+})
+
+test.each(['@phone', 'desk'])('%s 单次任务已认领就撤下下次时间，完成后列表和详情的旧开关也失效', host => {
+  phoneScreen('route.host = ' + JSON.stringify(host) + '\n' + setup + `
+    const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')
+    const { DotLine, ScheduleLine } = require('./src/ui/schedules/parts')
+    const schedule = { kind: 'once', runAt: '2099-01-01T01:00:00Z', timeZone: 'Asia/Shanghai' }
+    tasks.push({ id: taskId, prompt: '检查', cron: '', schedule })
+    runs.push({ id: runId, taskId, status: 'completed', startedAt: new Date().toISOString() })
+    route.id = taskId
+    const detail = screen(Detail().type)
+    const view = () => detail.render(Detail().props)
+    const row = () => ScheduleRow(find(list(), ScheduleRow).props)
+    const polls = []
+    const original = globalThis.setInterval
+    globalThis.setInterval = (callback, ms, ...args) => {
+      if (ms === 5000) polls.push(callback)
+      return original(callback, ms, ...args)
+    }
+    const refresh = async patch => {
+      tasks[0] = { ...tasks[0], ...patch }
+      for (const poll of polls) poll()
+      await tick()
+    }
+    try {
+      list()
+      view()
+      await tick()
+      assert.match(find(row(), DotLine).props.text, /下次.*09:00/)
+      assert.match(find(view(), ScheduleLine).props.extras[1], /下次.*09:00/)
+      await refresh({ revision: 1, scheduleState: 'active', lastFiredAt: runs[0].startedAt })
+      assert.doesNotMatch(find(row(), DotLine).props.text, /下次/)
+      assert.doesNotMatch(find(view(), ScheduleLine).props.extras[1], /下次/)
+      await refresh({ revision: 2, scheduleState: 'paused' })
+      assert.equal(find(row(), 'Switch').props.value, false)
+      assert.equal(find(view(), 'Switch').props.value, false)
+      await refresh({ revision: 2, scheduleState: 'paused', enabled: false })
+      const listToggle = find(row(), 'Switch').props.onValueChange
+      const detailToggle = find(view(), 'Switch').props.onValueChange
+      await refresh({ revision: 3, scheduleState: 'completed' })
+      assert.equal(find(row(), ScheduleLine).props.extras[1], '已完成')
+      assert.equal(find(view(), ScheduleLine).props.extras[1], '已完成')
+      listToggle(true)
+      detailToggle(true)
+      await tick()
+      assert.deepEqual(writes, [])
+      assert.equal(find(row(), 'Switch'), undefined)
+      assert.equal(find(view(), 'Switch'), undefined)
+      find(row(), 'Pressable').props.onPress()
+      assert.deepEqual(navigation.pop().params, { id: taskId, host: host.id })
+      assert.equal(find(view(), 'Button', '现在跑一次').props.disabled, false)
+    } finally {
+      globalThis.setInterval = original
+      detail.dispose()
+      page.dispose()
+    }
+  `)
+})
+
+test.each(['@phone', 'desk'])('%s 完成单次换时区仍是原时刻时不改期，换到新时刻后按新版本恢复', host => {
+  phoneScreen('route.host = ' + JSON.stringify(host) + '\n' + setup + `
+    const { EditTimeSheet } = require('./src/ui/schedules/EditTimeSheet')
+    const { ScheduleLine, TimeField } = require('./src/ui/schedules/parts')
+    route.id = taskId
+    tasks.push({
+      id: taskId, prompt: '检查', cron: '', revision: 2, enabled: false,
+      scheduleState: 'completed', lastFiredAt: new Date().toISOString(),
+      schedule: { kind: 'once', runAt: '2099-01-01T09:00:00+08:00', timeZone: 'Asia/Shanghai' },
+    })
+    const detail = screen(Detail().type)
+    const view = () => detail.render(Detail().props)
+    const editor = screen(EditTimeSheet)
+    const edit = () => editor.render(find(view(), EditTimeSheet).props)
+    const fields = screen(ScheduleFields)
+    const form = () => fields.render(find(edit(), ScheduleFields).props)
+    try {
+      view()
+      await tick()
+      find(view(), 'Button', '改执行时间').props.onPress()
+      find(form(), 'TextButton', '时区 · Asia/Shanghai').props.onPress()
+      find(form(), ScheduleChoice, 'UTC').props.onPress()
+      find(form(), TimeField).props.onChangeText('01:00')
+      find(edit(), 'Button', '保存').props.onPress()
+      await tick()
+      assert.deepEqual(writes, [])
+      assert.match(find(edit(), 'InlineError').props.text, /已完成/)
+      find(form(), TimeField).props.onChangeText('02:00')
+      find(edit(), 'Button', '保存').props.onPress()
+      const schedule = { kind: 'once', runAt: '2099-01-01T02:00:00.000Z', timeZone: 'UTC' }
+      tasks[0] = { ...tasks[0], schedule, revision: 3, scheduleState: 'paused' }
+      await tick()
+      assert.deepEqual(writes.shift(), ['PUT', taskPath, { schedule, recurring: false, expectedRevision: 2 }])
+      assert.equal(find(view(), EditTimeSheet).props.visible, false)
+      const resume = find(view(), 'Switch').props
+      assert.equal(resume.value, false)
+      resume.onValueChange(true)
+      tasks[0] = { ...tasks[0], revision: 4, scheduleState: 'active', enabled: true, nextRunAt: Date.parse(schedule.runAt) }
+      await tick()
+      assert.deepEqual(writes, [['PUT', taskPath, { enabled: true, expectedRevision: 3 }]])
+      assert.match(find(view(), ScheduleLine).props.extras[1], /下次.*02:00/)
+    } finally {
+      fields.dispose()
+      editor.dispose()
+      detail.dispose()
+    }
   `)
 })
 
