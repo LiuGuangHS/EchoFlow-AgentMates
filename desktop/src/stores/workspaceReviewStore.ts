@@ -6,6 +6,7 @@ import {
   type GitReviewSource,
   type ResolvedReviewSource,
   type ReviewDiffResult,
+  type ReviewFile,
   type ReviewStatusResult,
   type ReviewWriteResult,
 } from '../api/review'
@@ -83,6 +84,14 @@ export type WorkspaceReviewRevertPlan = {
   unknownPaths: string[]
 }
 
+export type WorkspaceReviewRevertConfirmation = {
+  key: string
+  generation: number | undefined
+  snapshot: string
+  writeSnapshot: string
+  plan: WorkspaceReviewRevertPlan
+}
+
 export type WorkspaceReviewEntry = {
   status: WorkspaceReviewStatus | null
   loading: boolean
@@ -154,9 +163,19 @@ type WorkspaceReviewStore = {
     source: WorkspaceReviewSource,
     paths: string[],
   ) => WorkspaceReviewRevertPlan
+  prepareRevert: (
+    sessionId: string,
+    source: WorkspaceReviewSource,
+    paths: string[],
+  ) => WorkspaceReviewRevertConfirmation | null
   stage: (sessionId: string, source: WorkspaceReviewSource, paths: string[]) => Promise<WorkspaceReviewWriteOutcome>
   unstage: (sessionId: string, source: WorkspaceReviewSource, paths: string[]) => Promise<WorkspaceReviewWriteOutcome>
-  revert: (sessionId: string, source: WorkspaceReviewSource, paths: string[]) => Promise<WorkspaceReviewWriteOutcome>
+  revert: (
+    sessionId: string,
+    source: WorkspaceReviewSource,
+    paths: string[],
+    confirmation?: WorkspaceReviewRevertConfirmation,
+  ) => Promise<WorkspaceReviewWriteOutcome>
   stageHunk: (sessionId: string, source: WorkspaceReviewSource, patch: string) => Promise<WorkspaceReviewWriteOutcome>
   unstageHunk: (sessionId: string, source: WorkspaceReviewSource, patch: string) => Promise<WorkspaceReviewWriteOutcome>
   clearSession: (sessionId: string) => void
@@ -166,6 +185,10 @@ type WorkspaceReviewStore = {
 /** `turn` history is not Git data and never reaches this service. */
 export function toGitReviewSource(source: WorkspaceReviewSource): GitReviewSource | null {
   return source.kind === 'turn' ? null : source
+}
+
+export function isIndexOnlyReviewFile(source: WorkspaceReviewSource, file: ReviewFile): boolean {
+  return source.kind === 'staged' || (source.kind === 'uncommitted' && file.staged && !file.unstaged)
 }
 
 function entryKey(sessionId: string, source: WorkspaceReviewSource) {
@@ -386,9 +409,24 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
     return plan
   },
 
+  prepareRevert: (sessionId, source, paths) => {
+    const entry = get().getEntry(sessionId, source)
+    if (entry.loading || entry.error !== null || entry.stale || entry.readOnly || get().isWriting(sessionId)) return null
+    const status = entry.status
+    if (!status?.snapshot || status.state !== 'ok' || status.readOnly) return null
+    const writeSnapshot = status.writeSnapshot ?? status.snapshot
+    if (!writeSnapshot || !paths.length || source.kind === 'staged' || !isWritableReviewSource(source)) return null
+    const plan = get().describeRevert(sessionId, source, paths)
+    if (plan.unknownPaths.length || status.files.some(file =>
+      (file.sessionOnly || isIndexOnlyReviewFile(source, file)) && paths.includes(file.path)
+    )) return null
+    const key = entryKey(sessionId, source)
+    return { key, generation: requests.get(key), snapshot: status.snapshot, writeSnapshot, plan }
+  },
+
   stage: (sessionId, source, paths) => runWrite(set, get, sessionId, source, paths, 'stage'),
   unstage: (sessionId, source, paths) => runWrite(set, get, sessionId, source, paths, 'unstage'),
-  revert: (sessionId, source, paths) => runWrite(set, get, sessionId, source, paths, 'revert'),
+  revert: (sessionId, source, paths, confirmation) => runWrite(set, get, sessionId, source, paths, 'revert', confirmation),
 
   stageHunk: (sessionId, source, patch) => runHunkWrite(set, get, sessionId, source, patch, 'stageHunk'),
   unstageHunk: (sessionId, source, patch) => runHunkWrite(set, get, sessionId, source, patch, 'unstageHunk'),
@@ -426,6 +464,16 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
     }),
 }))
 
+function samePaths(a: string[], b: string[]) {
+  return a.length === b.length && a.every((path, index) => path === b[index])
+}
+
+function sameRevert(a: WorkspaceReviewRevertConfirmation, b: WorkspaceReviewRevertConfirmation) {
+  return a.key === b.key && a.generation === b.generation &&
+    a.snapshot === b.snapshot && a.writeSnapshot === b.writeSnapshot &&
+    samePaths(a.plan.revertPaths, b.plan.revertPaths) && samePaths(a.plan.deletePaths, b.plan.deletePaths)
+}
+
 async function runWrite(
   set: SetState,
   get: () => WorkspaceReviewStore,
@@ -433,6 +481,7 @@ async function runWrite(
   source: WorkspaceReviewSource,
   paths: string[],
   operation: 'stage' | 'unstage' | 'revert',
+  confirmation?: WorkspaceReviewRevertConfirmation,
 ): Promise<WorkspaceReviewWriteOutcome> {
   const git = toGitReviewSource(source)
   // `branch`, `commit` and `turn` all describe something already written: a
@@ -449,13 +498,30 @@ async function runWrite(
   if (current?.readOnly || current?.status?.files.some(file => file.sessionOnly && paths.includes(file.path))) {
     return refuse('read_only_source')
   }
-  const snapshot = current?.status?.writeSnapshot ?? current?.status?.snapshot
+  const snapshot = confirmation?.writeSnapshot ?? current?.status?.writeSnapshot ?? current?.status?.snapshot
   // Without a snapshot there is nothing to compare against, so the guard that
   // stops a write landing on content the user never saw would be inert.
   if (!snapshot) return refuse('no_snapshot')
 
+  if (operation === 'revert') {
+    // A refresh or another write consumes the old decision even if the same
+    // revision later returns. Check before nextRequest can supersede a read.
+    const live = get().prepareRevert(sessionId, source, paths)
+    if (!live || (confirmation && !sameRevert(live, confirmation))) {
+      return { state: 'stale', snapshot: current?.status?.snapshot ?? '', results: [] }
+    }
+  }
+
   const generation = nextRequest(key)
-  const result = await withReviewWrite(sessionId, () => reviewApi[operation](sessionId, { paths, snapshot, source: git }))
+  let result: ReviewWriteResult
+  try {
+    result = await withReviewWrite(sessionId, () => reviewApi[operation](sessionId, { paths, snapshot, source: git }))
+  } catch (error) {
+    // The server may already have discarded the files. Block another decision
+    // against the cached status until a successful read establishes the result.
+    if (operation !== 'revert') throw error
+    result = { state: 'error', snapshot, results: [], error: error instanceof Error ? error.message : String(error) }
+  }
   if (requests.get(key) !== generation || !get().byKey[key]) return result
 
   set((state) => {

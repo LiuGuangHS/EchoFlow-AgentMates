@@ -18,6 +18,10 @@ import {
   type WorkspaceTextSelection,
 } from './textSelection'
 
+// Match CodeViewer's highlighting budget without truncating the workspace text.
+const MAX_HIGHLIGHT_LINE_LENGTH = 8_192
+const MAX_HIGHLIGHT_CHARS = 30_000
+
 /**
  * Shiki's font-style bitmask, minus italics: comments are frequently CJK, which
  * has no italic face. Bold maps to 500, the heaviest weight the monospace face
@@ -43,8 +47,8 @@ export function CodeSurface({
   language: string
   reveal?: WorkspaceReveal
   revealScroll?: boolean
-  onAddLineComment: (lineStart: number, lineEnd: number, note: string, quote: string) => void
-  onAddSelection: (selection: WorkspaceTextSelection) => void
+  onAddLineComment?: (lineStart: number, lineEnd: number, note: string, quote: string) => void
+  onAddSelection?: (selection: WorkspaceTextSelection) => void
 }) {
   const t = useTranslation()
   const surfaceRef = useRef<HTMLDivElement>(null)
@@ -61,8 +65,10 @@ export function CodeSurface({
   const activeQuote = commentLineStart && commentLineEnd
     ? visibleLines.slice(commentLineStart - 1, commentLineEnd).join('\n')
     : ''
-  const usePlainLargePreview = showAllLines && lines.length > WORKSPACE_PREVIEW_LINE_LIMIT
-  const visibleCode = usePlainLargePreview ? '' : visibleLines.join('\n')
+  const visibleCode = visibleLines.length === lines.length ? value : visibleLines.join('\n')
+  const usePlainLargePreview = visibleLines.length > WORKSPACE_PREVIEW_LINE_LIMIT
+    || visibleCode.length > MAX_HIGHLIGHT_CHARS
+    || visibleLines.some(line => line.length > MAX_HIGHLIGHT_LINE_LENGTH)
 
   useEffect(() => {
     setShowAllLines(false)
@@ -131,7 +137,7 @@ export function CodeSurface({
   })
 
   const submitLineComment = () => {
-    if (!commentLineStart || !commentLineEnd || !commentDraft.trim()) return
+    if (!onAddLineComment || !commentLineStart || !commentLineEnd || !commentDraft.trim()) return
     onAddLineComment(commentLineStart, commentLineEnd, commentDraft.trim(), activeQuote)
     setCommentRange(null)
     setCommentDraft('')
@@ -155,7 +161,7 @@ export function CodeSurface({
   }
 
   const addCurrentSelectionToChat = () => {
-    if (!selectionMenu) return
+    if (!selectionMenu || !onAddSelection) return
     onAddSelection({
       text: selectionMenu.text,
       startLine: selectionMenu.startLine,
@@ -234,6 +240,9 @@ export function CodeSurface({
   }
 
   const renderLineNumberButton = (lineNumber: number) => {
+    if (!onAddLineComment) {
+      return <span className="select-none text-right tabular-nums text-[var(--color-text-tertiary)]">{lineNumber}</span>
+    }
     const selected = isCommentLineSelected(lineNumber)
     return (
       <button
@@ -263,7 +272,7 @@ export function CodeSurface({
       ref={surfaceRef}
       data-workspace-scroll-surface=""
       className="min-h-0 flex-1 overflow-auto bg-[var(--color-surface)]"
-      onMouseUp={handleSelectionMouseUp}
+      onMouseUp={onAddSelection ? handleSelectionMouseUp : undefined}
       onKeyDown={(event) => {
         if (event.key === 'Escape') setSelectionMenu(null)
       }}
@@ -273,6 +282,7 @@ export function CodeSurface({
           <pre
             data-workspace-code=""
             data-testid="workspace-code"
+            data-highlight-engine="plain"
             className="m-0 font-mono text-[13px] leading-[22px]"
             style={{ color: 'var(--color-code-fg)', background: 'transparent' }}
           >
@@ -377,7 +387,7 @@ export function CodeSurface({
               variant="ghost"
               size="sm"
               onClick={() => setShowAllLines((current) => !current)}
-              className="ml-auto"
+              className={onAddLineComment ? 'ml-auto' : 'ml-auto min-h-11'}
             >
               {showAllLines ? t('workspace.collapsePreview') : t('workspace.showAllLoadedLines')}
             </Button>

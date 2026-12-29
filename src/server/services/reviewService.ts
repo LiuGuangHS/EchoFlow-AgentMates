@@ -884,6 +884,14 @@ export class ReviewService {
           continue
         }
 
+        // Older clients include index-only rows in "discard all". A staged
+        // deletion can also have an untracked file at the same path.
+        const replacement = entry?.code[0] === 'D' && stat.kind === 'ok'
+        if (entry?.stagedChange && !entry.unstagedChange && !replacement) {
+          results.push({ path: target.relativePath, ok: true, action: 'noop' })
+          continue
+        }
+
         if (stat.kind === 'ok') {
           const backup = await this.writeBackup(backupDir, target.relativePath, target.absolutePath)
           if (backup.ok !== true) {
@@ -1352,8 +1360,10 @@ export class ReviewService {
 
     for (const entry of entries) {
       hash.update(`${entry.code}:${entry.path}:${entry.oldPath ?? ''}`)
-      const stat = await this.safeStat(entry.absolutePath)
-      hash.update(stat.kind === 'ok' ? `:${stat.stat.mtimeMs}:${stat.stat.size} ` : ':absent ')
+      // Editors can preserve size and mtime. Track atomic replacements by file
+      // identity and in-place rewrites by change time without reading file bodies.
+      const stat = await fs.stat(entry.absolutePath, { bigint: true }).catch(() => null)
+      hash.update(stat ? `:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs} ` : ':absent ')
     }
 
     return hash.digest('hex').slice(0, 32)

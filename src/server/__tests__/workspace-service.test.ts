@@ -665,6 +665,62 @@ describe('WorkspaceService', () => {
     })
   })
 
+  it('decodes only complete UTF-8 characters at the readFile preview limit', async () => {
+    const workDir = await makeTempDir('workspace-service-utf8-')
+    const service = new WorkspaceService(async () => workDir)
+    const file = path.join(workDir, 'note.txt')
+    for (const char of ['é', '中', '😀']) {
+      const width = Buffer.byteLength(char)
+      for (let kept = 1; kept <= width; kept++) {
+        // A real replacement character in the source must survive the boundary.
+        const prefix = 'x'.repeat(ONE_MIB - kept - Buffer.byteLength('�')) + '�'
+        const text = prefix + char + ':TAIL'
+        await fs.writeFile(file, text)
+        const result = await service.readFile('session-1', 'note.txt')
+        expect(result).toMatchObject({
+          state: 'ok', size: Buffer.byteLength(text), readBytes: ONE_MIB, truncated: true,
+        })
+        expect(result.content).toBe(kept === width ? prefix + char : prefix)
+      }
+    }
+  })
+
+  it('preserves empty text, BOM and complete UTF-8 through exactly one MiB', async () => {
+    const workDir = await makeTempDir('workspace-service-exact-')
+    const service = new WorkspaceService(async () => workDir)
+    for (const text of ['', '\uFEFF中文\r\n', 'x'.repeat(ONE_MIB - 4) + '😀']) {
+      await fs.writeFile(path.join(workDir, 'note.txt'), text)
+      const result = await service.readFile('session-1', 'note.txt')
+      expect(result).toMatchObject({
+        state: 'ok', size: Buffer.byteLength(text), readBytes: Buffer.byteLength(text), truncated: false,
+      })
+      expect(result.content).toBe(text)
+    }
+  })
+
+  it('keeps readFile bounded if a small file grows after the initial stat', async () => {
+    const workDir = await makeTempDir('workspace-service-growth-')
+    const service = new WorkspaceService(async () => workDir)
+    const file = path.join(workDir, 'growing.txt')
+    await fs.writeFile(file, 'old')
+    const boundary = service as unknown as { safeStat(target: string): Promise<unknown> }
+    const originalStat = boundary.safeStat.bind(service)
+    boundary.safeStat = async (target) => {
+      const before = await originalStat(target)
+      if (target === file) await fs.appendFile(file, 'x'.repeat(ONE_MIB))
+      return before
+    }
+    const readFile = spyOn(fs, 'readFile')
+    try {
+      const result = await service.readFile('session-1', 'growing.txt')
+      expect(readFile).not.toHaveBeenCalledWith(file)
+      expect(result.state).toBe('error')
+      expect(result.content).toBeUndefined()
+    } finally {
+      readFile.mockRestore()
+    }
+  })
+
   it('lists a single directory level with dotfiles included and directories first', async () => {
     const workDir = await makeTempDir('workspace-service-tree-')
     const service = new WorkspaceService(async () => workDir)

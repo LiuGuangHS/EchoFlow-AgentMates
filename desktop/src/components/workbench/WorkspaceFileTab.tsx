@@ -4,6 +4,9 @@ import { Binary, ChevronDown, ChevronRight, CircleAlert, Database, ExternalLink,
 import { MediaPlayer } from '@/components/media/MediaPlayer'
 import { workspaceMediaKind } from '@/lib/fileCapabilities'
 import { workspaceMediaUrl } from '@/lib/mediaPreview'
+import { copyTextToClipboard } from '@/lib/clipboard'
+import { useUIStore } from '@/stores/uiStore'
+import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { TargetIcon } from '@/components/composite/TargetIcon'
 import { useWorkspaceFileOpenTargets } from '@/components/workspace/workspaceFileOpenTargets'
@@ -33,11 +36,36 @@ const MARKDOWN_EXTENSIONS = ['.md', '.markdown', '.mdx']
 export type WorkspaceFileTabProps = {
   sessionId: string
   tab: WorkspaceFileTabModel
+  /** The Android sheet owns navigation and native file actions. */
+  phone?: boolean
 }
 
 function isMarkdown(path: string) {
   const lower = path.toLowerCase()
   return MARKDOWN_EXTENSIONS.some((extension) => lower.endsWith(extension))
+}
+
+function TruncatedPreviewNotice({ text }: { text: string }) {
+  const t = useTranslation()
+  const noticeId = useId()
+  const copyPreview = async () => {
+    const copied = await copyTextToClipboard(text)
+    useUIStore.getState().addToast({
+      type: copied ? 'success' : 'error',
+      message: t(copied ? 'common.copied' : 'common.copyFailed'),
+    })
+  }
+
+  return (
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] px-3 py-1.5">
+      <p id={noticeId} role="status" className="min-w-0 break-words text-xs text-[var(--color-text-secondary)]">
+        {t('trajectory.detail.truncated')}
+      </p>
+      <Button variant="ghost" size="sm" className="shrink-0" aria-describedby={noticeId} onClick={copyPreview}>
+        {t('common.copy')} ({t('workspace.preview')})
+      </Button>
+    </div>
+  )
 }
 
 /**
@@ -48,7 +76,7 @@ function isMarkdown(path: string) {
  * selected row points at. Narrow widths collapse the tree rather than dropping
  * the content, because the content is what was asked for.
  */
-export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
+export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFileTabProps) {
   const t = useTranslation()
   const treeToggleRef = useRef<HTMLButtonElement>(null)
   const treeOpen = useWorkspaceContentStore((state) => state.treeViewBySession[sessionId]?.open ?? true)
@@ -113,12 +141,13 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
   }, [entry?.state, entry?.previewType, path, revealScroll, savedView, sessionId, tab.reveal?.nonce])
 
   useEffect(() => {
+    if (phone) return
     const openSearch = (event: Event) => {
       if ((event as CustomEvent<{ sessionId: string }>).detail.sessionId === sessionId) setTreeOpen(true)
     }
     window.addEventListener('workspace-quick-open', openSearch)
     return () => window.removeEventListener('workspace-quick-open', openSearch)
-  }, [sessionId, setTreeOpen])
+  }, [phone, sessionId, setTreeOpen])
 
   useEffect(() => {
     if (!path) setTreeOpen(true)
@@ -130,8 +159,14 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
 
   useEffect(() => {
     if (!path) return
-    void loadFile(sessionId, path)
-  }, [loadFile, path, sessionId])
+    if (!phone) {
+      void loadFile(sessionId, path)
+      return
+    }
+    const controller = new AbortController()
+    void loadFile(sessionId, path, { force: true, signal: controller.signal })
+    return () => controller.abort()
+  }, [loadFile, path, phone, sessionId])
 
   const addSelectionToChat = useCallback((selection: WorkspaceTextSelection) => {
     useWorkspaceChatContextStore.getState().addReference(sessionId, {
@@ -190,17 +225,17 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
   const projectSegment = repoName && relativePath && !relativePath.startsWith('/') && !/^[A-Za-z]:/.test(relativePath) ? repoName : null
   const breadcrumbSegments = projectSegment ? [projectSegment, ...segments] : segments
   const absolutePath = resolveAbsoluteOpenPath(path, workDir ?? undefined)
-  const fileOpen = useWorkspaceFileOpenTargets(path ? absolutePath : null)
+  const fileOpen = useWorkspaceFileOpenTargets(!phone && path ? absolutePath : null)
   // Every state below that cannot show the file offers the way out that always
   // works. It needs a real absolute path: until the workdir is known a relative
   // one would have the OS open nothing.
-  const canOpenInSystem = !!path && isRootedLocalPath(absolutePath)
-  const media = workspaceMediaKind(path)
+  const canOpenInSystem = !phone && !!path && isRootedLocalPath(absolutePath)
+  const media = phone ? undefined : workspaceMediaKind(path)
   const systemAction = canOpenInSystem ? <OpenInSystemButton absolutePath={absolutePath} /> : undefined
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div
+      {!phone && <div
         data-testid="workspace-file-header"
         className="flex h-10 shrink-0 items-center gap-1 border-b border-[var(--color-border)] pl-3 pr-2"
       >
@@ -299,9 +334,9 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
             </span>
           </>
         ) : null}
-      </div>
+      </div>}
 
-      <div data-testid="workspace-file-body" className="relative flex min-h-0 flex-1">
+      <div data-testid="workspace-file-body" className="relative flex min-h-0 min-w-0 flex-1">
         {path ? <div key={viewKey} ref={fileContentRef} data-testid="workspace-file-preview" hidden={!previewVisible} className={`${previewVisible ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`} onScrollCapture={(event) => {
           const surface = event.target
           if (!(surface instanceof HTMLElement) || !surface.hasAttribute('data-workspace-scroll-surface')) return
@@ -312,6 +347,11 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
             revealNonce: tab.reveal?.nonce,
           })
         }}>
+          {entry?.state === 'ok' && entry.truncated && !media && typeof entry.content === 'string' ? (
+            <TruncatedPreviewNotice text={entry.content} />
+          ) : entry?.state === 'ok' && entry.truncated && !media ? (
+            <PanelMessage compact message={t('market.file.truncated')} />
+          ) : null}
           {!entry || entry.state === 'loading' ? (
             <PanelMessage busy message={t('workspace.previewState.loading')} />
           ) : entry.state === 'missing' ? (
@@ -338,6 +378,8 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
             <PanelMessage icon={Database} message={t('workspace.previewState.tooLarge')} action={systemAction} />
           ) : entry.state === 'binary' ? (
             <PanelMessage icon={Binary} message={t('workspace.previewState.binary')} action={systemAction} />
+          ) : phone && ((entry.previewType && entry.previewType !== 'text') || typeof entry.content !== 'string') ? (
+            <PanelMessage message={t('workspace.document.unsupported')} />
           ) : entry.previewType === 'image' ? (
             <ImagePreview
               sessionId={sessionId}
@@ -368,7 +410,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
               path={path}
               sessionId={sessionId}
               workDir={workDir}
-              onAddSelection={addSelectionToChat}
+              onAddSelection={phone ? undefined : addSelectionToChat}
             />
           ) : (
             <CodeSurface
@@ -376,8 +418,8 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
               language={entry.language ?? 'text'}
               reveal={tab.reveal}
               revealScroll={revealScroll}
-              onAddLineComment={addLineComment}
-              onAddSelection={addSelectionToChat}
+              onAddLineComment={phone ? undefined : addLineComment}
+              onAddSelection={phone ? undefined : addSelectionToChat}
             />
           )}
           {entry?.refreshError ? (
@@ -385,7 +427,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
           ) : null}
         </div> : null}
 
-      <WorkspaceTreeSidebar open={!previewVisible || treeOpen} onOpenChange={setTreeOpen} fullWidth={!previewVisible}>
+      {!phone && <WorkspaceTreeSidebar open={!previewVisible || treeOpen} onOpenChange={setTreeOpen} fullWidth={!previewVisible}>
           <WorkspaceFileTreePane
             sessionId={sessionId}
             selectedPath={path || null}
@@ -398,7 +440,7 @@ export function WorkspaceFileTab({ sessionId, tab }: WorkspaceFileTabProps) {
               workspaceOpen.file(sessionId, nextPath, { replaceBlankPlaceholder: true })
             }}
           />
-      </WorkspaceTreeSidebar>
+      </WorkspaceTreeSidebar>}
       </div>
     </div>
   )

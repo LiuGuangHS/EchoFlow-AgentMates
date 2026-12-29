@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { resolveBackupPath, type FileHistorySnapshot } from '../../utils/fileHistory.js'
@@ -65,6 +65,38 @@ it('previews the index and worktree separately before the first commit, then fol
   const current = await service.getStatus(sessionId, all)
   expect((await service.stage(sessionId, { source: all, snapshot: current.snapshot, paths: ['new file'] })).state).toBe('ok')
   expect(git('show', ':new file')).toBe('newer')
+})
+
+it.each(['untracked', 'tracked'])('invalidates a same-size %s edit with preserved mtime before discard', async kind => {
+  const service = new WorkspaceGitReviewService(async () => cwd)
+  const source = { kind: 'unstaged' } as const
+  const file = join(cwd, 'draft')
+  if (kind === 'tracked') {
+    await writeFile(file, 'base\n')
+    git('add', 'draft')
+  }
+  git('commit', '--allow-empty', '-m', 'base')
+  const time = 1_730_000_000
+  await writeFile(file, 'draft A\n')
+  await utimes(file, time, time)
+  const before = await service.getStatus(sessionId, source)
+
+  // In-place edits retain the inode. Atomic saves can replace it entirely.
+  const next = kind === 'tracked' ? join(cwd, 'replacement') : file
+  await writeFile(next, 'draft B\n')
+  await utimes(next, time, time)
+  if (next !== file) await rename(next, file)
+  const result = await service.revert(sessionId, { source, paths: ['draft'], snapshot: before.snapshot })
+  expect(result).toMatchObject({ state: 'stale', results: [] })
+  expect(result.backupDir).toBeUndefined()
+  expect(await readFile(file, 'utf8')).toBe('draft B\n')
+
+  const revision = await service.getRevision(sessionId, source)
+  expect(revision.snapshot).toBe(result.snapshot)
+  expect(revision.viewRevision).not.toBe(before.viewRevision)
+  const diff = await service.getFileDiff(sessionId, { source, path: 'draft' })
+  expect(diff.viewRevision).toBe(revision.viewRevision)
+  expect(diff.diff).toContain('+draft B')
 })
 
 it('uses a saved baseline for ignored edits, suppresses CRLF churn and never enumerates unrelated ignored files', async () => {

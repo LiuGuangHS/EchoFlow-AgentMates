@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Highlight } from 'prism-react-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { CodeSurface, workspaceCodeTokenStyle } from './CodeSurface'
@@ -16,6 +17,11 @@ vi.mock('../WorkspaceCodeSurface', async (importOriginal) => ({
 vi.mock('../workspaceDiffHighlighter', () => ({
   highlightWorkspaceCode: highlightWorkspaceCodeMock,
 }))
+
+vi.mock('prism-react-renderer', async (importOriginal) => {
+  const prism = await importOriginal<typeof import('prism-react-renderer')>()
+  return { ...prism, Highlight: vi.fn(prism.Highlight) }
+})
 
 const ROW_HEIGHT = 20
 const SURFACE_HEIGHT = 100
@@ -79,6 +85,7 @@ function renderSurface(props: Partial<Parameters<typeof CodeSurface>[0]> = {}) {
 describe('CodeSurface', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
+    vi.mocked(Highlight).mockClear()
     highlightWorkspaceCodeMock.mockReset()
     highlightWorkspaceCodeMock.mockResolvedValue({ engine: 'plain', tokensByLine: [] })
   })
@@ -130,6 +137,39 @@ describe('CodeSurface', () => {
     renderSurface({ value: makeFile(previewLineLimit) })
 
     expect(screen.queryByRole('button', { name: 'Show all loaded lines' })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['a long line', '//'.padEnd(8_196, 'x')],
+    ['a 20k line', '//'.padEnd(20_000, 'x')],
+    ['a 100k line', '//'.padEnd(100_000, 'x')],
+    ['30,001 characters including newlines', Array(5).fill('//'.padEnd(5_999, 'x')).join('\n') + 'xx'],
+  ])('skips both highlighters and keeps the full text for %s', async (_, value) => {
+    renderSurface({ value })
+    await vi.dynamicImportSettled()
+
+    expect(Highlight).toHaveBeenCalledTimes(0)
+    expect(highlightWorkspaceCodeMock).toHaveBeenCalledTimes(0)
+    const rows = screen.getByTestId('workspace-code').querySelectorAll('[data-workspace-line-number] > span')
+    expect(Array.from(rows, row => row.textContent).join('\n')).toBe(value)
+  })
+
+  it('highlights the visible budget boundary even with a long line below the fold', async () => {
+    const visible = ['//'.padEnd(8_192, 'x'), ...Array(3).fill('//'.padEnd(7_263, 'y')), ...Array(16).fill('')].join('\n')
+    expect(visible).toHaveLength(30_000)
+    const longLine = 'z'.repeat(8_193)
+    const onAddLineComment = vi.fn()
+    renderSurface({ value: [visible, longLine, ''].join('\n'), onAddLineComment })
+    expect(screen.getByTestId('workspace-code')).toHaveAttribute('data-highlight-engine', 'prism')
+    await waitFor(() => expect(highlightWorkspaceCodeMock).toHaveBeenCalledWith({ value: visible, language: 'typescript' }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show all loaded lines' }))
+    expect(screen.getByRole('button', { name: 'Comment line 22' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Comment line 21' }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'note' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add comment' }))
+    expect(onAddLineComment).toHaveBeenCalledWith(21, 21, 'note', longLine)
+    expect(highlightWorkspaceCodeMock).toHaveBeenCalledTimes(1)
   })
 
   it('marks the revealed line and scrolls it to the middle of the surface', async () => {

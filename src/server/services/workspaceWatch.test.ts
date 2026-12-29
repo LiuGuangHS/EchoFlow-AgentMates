@@ -41,9 +41,8 @@ function controlledWatchCallbacks(canonicalRoot: string) {
   const nativeWatch = nativeFs.watch
   const nativeSetTimeout = globalThis.setTimeout
   const nativeClearTimeout = globalThis.clearTimeout
-  const pending = new Map<ReturnType<typeof setTimeout>, () => void>()
+  const pending = new Map<Parameters<typeof clearTimeout>[0], () => void>()
   const closeSpies: ReturnType<typeof spyOn<nativeFs.FSWatcher, 'close'>>[] = []
-  let sequence = 0
   const watchSpy = spyOn(nativeFs, 'watch').mockImplementation(((filename, options, listener) => {
     // Only explicitly emitted callbacks belong to this deterministic batch.
     // FSEvents can replay fixture creation after registration on its CF thread.
@@ -52,14 +51,20 @@ function controlledWatchCallbacks(canonicalRoot: string) {
     closeSpies.push(spyOn(watcher, 'close'))
     return watcher
   }) as typeof nativeFs.watch)
-  const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
-    if (delay !== 60) return nativeSetTimeout(callback, delay, ...args)
-    const timer = ++sequence as unknown as ReturnType<typeof setTimeout>
-    pending.set(timer, () => callback(...args))
-    return timer
+  globalThis.setTimeout = new Proxy(nativeSetTimeout, {
+    apply(schedule, _receiver: unknown, [callback, delay, ...args]: Parameters<typeof setTimeout>) {
+      const timer = schedule(callback, delay, ...args)
+      if (delay === 60) {
+        nativeClearTimeout(timer)
+        pending.set(timer, () => callback(...args))
+      }
+      return timer
+    },
   })
-  const clearSpy = spyOn(globalThis, 'clearTimeout').mockImplementation((timer) => {
-    if (!pending.delete(timer as ReturnType<typeof setTimeout>)) nativeClearTimeout(timer)
+  globalThis.clearTimeout = new Proxy(nativeClearTimeout, {
+    apply(clear, _receiver: unknown, [timer]: Parameters<typeof clearTimeout>) {
+      if (!pending.delete(timer)) clear(timer)
+    },
   })
   return {
     pending,
@@ -76,8 +81,8 @@ function controlledWatchCallbacks(canonicalRoot: string) {
     },
     restore() {
       watchSpy.mockRestore()
-      timerSpy.mockRestore()
-      clearSpy.mockRestore()
+      globalThis.setTimeout = nativeSetTimeout
+      globalThis.clearTimeout = nativeClearTimeout
       for (const close of closeSpies) close.mockRestore()
     },
   }

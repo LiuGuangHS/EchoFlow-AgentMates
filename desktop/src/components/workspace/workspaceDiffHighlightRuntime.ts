@@ -106,17 +106,30 @@ function getWorker() {
   try {
     const nextWorker = new Worker(new URL('./workspaceDiffHighlight.worker.ts', import.meta.url), { type: 'module' })
     worker = nextWorker
+    let hasHighlighted = false
     nextWorker.onmessage = (event: MessageEvent<{
       id: number
       result?: WorkspaceDiffHighlightResult
       error?: string
     }>) => {
-      const pending = pendingById.get(event.data.id)
+      if (worker !== nextWorker) return
+      const { id, result, error } = event.data
+      const pending = pendingById.get(id)
       if (!pending) return
-      pendingById.delete(event.data.id)
+      pendingById.delete(id)
       clearTimeout(pending.timeoutId)
-      if (event.data.result) pending.resolve(event.data.result)
-      else pending.reject(new Error(event.data.error || 'Diff highlighting failed'))
+      if (!result) {
+        pending.reject(new Error(error || 'Diff highlighting failed'))
+        return
+      }
+      if (result.engine === 'shiki') {
+        hasHighlighted = true
+      } else if (!hasHighlighted && pendingById.size === 0) {
+        // Oniguruma retains a rejected WASM initialization for the worker's lifetime.
+        worker = null
+        nextWorker.terminate()
+      }
+      pending.resolve(result)
     }
     nextWorker.onerror = () => failHighlightWorker(nextWorker, 'Diff highlighting worker failed')
     nextWorker.onmessageerror = () => failHighlightWorker(nextWorker, 'Diff highlighting worker returned an unreadable result')
@@ -151,7 +164,7 @@ function highlightInWorker(files: WorkspaceDiffFile[], path: string) {
         reject(error instanceof Error ? error : new Error('Diff highlighting worker rejected the request'))
       }
     }
-  }).catch(() => createPlainHighlightResult())
+  })
 }
 
 export function createWorkspaceDiffHighlightCacheKey(path: string, value: string) {
@@ -168,12 +181,15 @@ export function requestWorkspaceDiffHighlight({ cacheKey, files, path }: Highlig
   const existing = pendingByCacheKey.get(cacheKey)
   if (existing) return existing
 
-  const highlight = isPhoneWorkspaceMode() ? highlightPhoneDiff(files) : highlightInWorker(files, path)
+  const phone = isPhoneWorkspaceMode()
+  const highlight = phone ? highlightPhoneDiff(files) : highlightInWorker(files, path)
   const request = highlight
     .then((result) => {
-      setCached(cacheKey, result)
+      // Phone word ranges are complete. Desktop plain text is a transient fallback.
+      if (phone || result.engine === 'shiki') setCached(cacheKey, result)
       return result
     })
+    .catch(() => createPlainHighlightResult())
     .finally(() => pendingByCacheKey.delete(cacheKey))
   pendingByCacheKey.set(cacheKey, request)
   return request

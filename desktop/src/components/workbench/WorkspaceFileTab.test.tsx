@@ -134,6 +134,8 @@ vi.mock('../workspace/WorkspaceFileOpenWith', () => ({
 }))
 
 import { WorkspaceFileTab } from './WorkspaceFileTab'
+import * as clipboard from '../../lib/clipboard'
+import { useUIStore } from '../../stores/uiStore'
 import { openLocalFileWithSystem } from '../../lib/systemFileOpen'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
@@ -201,6 +203,35 @@ afterEach(() => {
 })
 
 describe('content states', () => {
+  it.each(['note.md', 'src/note.ts'])('announces truncation and copies only the loaded preview on request for %s', async path => {
+    const write = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      const content = '原文 **text**\r\n😀'
+      seedEntry(path, { content, truncated: true })
+      renderTab(path)
+      const notice = screen.getByRole('status')
+      expect(notice).toHaveTextContent('only the beginning is shown')
+      const copy = screen.getByRole('button', { name: 'Copy (Preview)' })
+      expect(copy).toHaveAccessibleDescription(notice.textContent!)
+      expect(write).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.click(copy) })
+      expect(write).toHaveBeenCalledTimes(1)
+      expect(write).toHaveBeenCalledWith(content)
+      expect(loadFile).toHaveBeenCalledTimes(1)
+      expect(toast).toHaveBeenCalledWith({ type: 'success', message: 'Copied' })
+      write.mockResolvedValueOnce(false)
+      await act(async () => { fireEvent.click(copy) })
+      expect(toast).toHaveBeenLastCalledWith({ type: 'error', message: 'Copy failed.' })
+      act(() => seedEntry(path, { content: 'complete', truncated: false }))
+      expect(notice).not.toBeInTheDocument()
+      expect(copy).not.toBeInTheDocument()
+    } finally {
+      write.mockRestore()
+      toast.mockRestore()
+    }
+  })
+
   it.each([
     ['demo/声音 #1.mp3', 'binary', 'audio'],
     ['demo/movie.mov', 'too_large', 'video'],

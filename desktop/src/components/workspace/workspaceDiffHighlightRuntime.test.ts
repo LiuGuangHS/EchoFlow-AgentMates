@@ -9,6 +9,7 @@ const highlightWorkspaceDiffSpy = vi.hoisted(() => vi.fn())
 
 vi.mock('./workspaceDiffHighlighter', () => ({
   highlightWorkspaceDiff: highlightWorkspaceDiffSpy,
+  buildWorkspaceDiffWordRanges: () => ({}),
 }))
 
 const files = parseWorkspaceDiff([
@@ -32,6 +33,28 @@ const plain = {
   wordRangesByRowId: {},
 }
 
+function stubWorkers() {
+  const post = vi.fn()
+  const workers: ControlledWorker[] = []
+  class ControlledWorker {
+    onmessage?: (event: MessageEvent) => void
+    onerror?: () => void
+    postMessage = post
+    terminate = vi.fn()
+
+    constructor() {
+      workers.push(this)
+    }
+
+    reply(index: number, result: typeof plain | typeof highlighted) {
+      const { id } = post.mock.calls[index]![0]
+      this.onmessage?.(new MessageEvent('message', { data: { id, result } }))
+    }
+  }
+  vi.stubGlobal('Worker', ControlledWorker)
+  return { post, workers }
+}
+
 describe.sequential('workspaceDiffHighlightRuntime', () => {
   beforeEach(() => {
     highlightWorkspaceDiffSpy.mockReset()
@@ -39,6 +62,8 @@ describe.sequential('workspaceDiffHighlightRuntime', () => {
   })
 
   afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
     vi.useRealTimers()
   })
 
@@ -117,6 +142,85 @@ describe.sequential('workspaceDiffHighlightRuntime', () => {
       files,
       path: 'src/a.ts',
     })).resolves.toBe(highlighted)
+    expect(highlightWorkspaceDiffSpy).not.toHaveBeenCalled()
+  })
+
+  it.each(['crash', 'error reply', 'plain reply', 'timeout'])('retries on reopen after %s and caches the recovery', async (failure) => {
+    vi.useFakeTimers()
+    const { post, workers } = stubWorkers()
+    const request = { cacheKey: `recover-${failure}`, files, path: 'src/a.ts' }
+    try {
+      const first = requestWorkspaceDiffHighlight(request)
+      const original = workers[0]!
+      const { id } = post.mock.calls[0]![0]
+      if (failure === 'crash') original.onerror?.()
+      else if (failure === 'timeout') await vi.advanceTimersByTimeAsync(15_000)
+      else {
+        const data = failure === 'plain reply' ? { id, result: plain } : { id, error: 'grammar failed' }
+        original.onmessage?.(new MessageEvent('message', { data }))
+      }
+      await expect(first).resolves.toEqual(plain)
+      expect(post).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(original.terminate).toHaveBeenCalledTimes(failure === 'error reply' ? 0 : 1)
+
+      const retry = requestWorkspaceDiffHighlight(request)
+      expect(post).toHaveBeenCalledTimes(2)
+      expect(requestWorkspaceDiffHighlight(request)).toBe(retry)
+      original.reply(0, plain)
+      workers.at(-1)!.reply(1, highlighted)
+      await expect(retry).resolves.toBe(highlighted)
+      await expect(requestWorkspaceDiffHighlight(request)).resolves.toBe(highlighted)
+      expect(post).toHaveBeenCalledTimes(2)
+      expect(highlightWorkspaceDiffSpy).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      workers.at(-1)?.onerror?.()
+    }
+  })
+
+  it('keeps other requests in flight and preserves a working engine after a single file fails', async () => {
+    const { workers } = stubWorkers()
+    const request = { cacheKey: 'runtime-first', files, path: 'src/a.ts' }
+    try {
+      const first = requestWorkspaceDiffHighlight(request)
+      const sibling = requestWorkspaceDiffHighlight({ ...request, cacheKey: 'runtime-sibling' })
+      const worker = workers[0]!
+      worker.reply(0, plain)
+      await expect(first).resolves.toEqual(plain)
+      expect(worker.terminate).not.toHaveBeenCalled()
+      worker.reply(1, highlighted)
+      await expect(sibling).resolves.toBe(highlighted)
+
+      const retry = requestWorkspaceDiffHighlight(request)
+      worker.reply(2, plain)
+      await expect(retry).resolves.toEqual(plain)
+      expect(worker.terminate).not.toHaveBeenCalled()
+    } finally {
+      workers.at(-1)?.onerror?.()
+    }
+  })
+
+  it('allows a later request after the main-thread fallback rejects', async () => {
+    vi.stubGlobal('Worker', undefined)
+    highlightWorkspaceDiffSpy.mockRejectedValueOnce(new Error('module unavailable'))
+    const request = { cacheKey: 'runtime-main-retry', files, path: 'src/a.ts' }
+
+    await expect(requestWorkspaceDiffHighlight(request)).resolves.toEqual(plain)
+    await expect(requestWorkspaceDiffHighlight(request)).resolves.toBe(highlighted)
+    expect(highlightWorkspaceDiffSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the intentional phone plain result cached without a Worker or Shiki', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const worker = vi.fn()
+    vi.stubGlobal('Worker', worker)
+    const request = { cacheKey: 'runtime-phone', files, path: 'src/a.ts' }
+
+    const first = await requestWorkspaceDiffHighlight(request)
+    expect(first.engine).toBe('plain')
+    await expect(requestWorkspaceDiffHighlight(request)).resolves.toBe(first)
+    expect(worker).not.toHaveBeenCalled()
     expect(highlightWorkspaceDiffSpy).not.toHaveBeenCalled()
   })
 

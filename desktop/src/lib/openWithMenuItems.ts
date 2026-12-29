@@ -1,14 +1,17 @@
 import {
   buildOpenWithItems,
+  describeFileType,
   type OpenWithContext,
   type OpenWithDeps,
   type OpenWithItem,
 } from './openWithItems'
 import { openWithContextForHref } from './openWithContextForHref'
+import { fileExtension, isEditorOpenableFile, isWorkspaceDocumentFile } from './fileCapabilities'
 import { isAbsoluteLocalPath } from './handlePreviewLink'
 import { getServerBaseUrl } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
 import { copyTextToClipboard } from './clipboard'
+import { connectionSignal } from '../api/connectionLifetime'
 import { sessionsApi } from '../api/sessions'
 import type { OpenTarget } from '../stores/openTargetStore'
 import { workspaceOpen } from './workspace/openTarget'
@@ -20,6 +23,15 @@ import { isPhoneWorkspaceMode } from './phoneWorkspace'
 import type { PreviewLinkTarget } from './previewLinkRouter'
 
 type Translate = (key: string, vars?: Record<string, string>) => string
+
+function canCopyFileContent(path: string) {
+  // The server resolves trailing directory segments before classifying the file.
+  if (/(?:^|[\\/])\.{0,2}$/.test(path)) return false
+  // The preview API returns whole images as data URLs and documents as metadata.
+  // Neither is a bounded text read. APNG is also served as an image by the server.
+  return isEditorOpenableFile(path) && !isWorkspaceDocumentFile(path)
+    && describeFileType(path).categoryKey !== 'openWith.fileType.image' && fileExtension(path) !== 'apng'
+}
 
 /**
  * Bind {@link OpenWithDeps} to the real stores, once.
@@ -49,6 +61,35 @@ export function openWithMenuDeps(
   ctx: OpenWithContext,
   { sessionId, t, omitCopyPath }: OpenWithMenuOptions,
 ): OpenWithDeps {
+  const signal = connectionSignal()
+
+  async function copyFileContent(path: string) {
+    if (signal.aborted) return
+    const fail = () => {
+      if (!signal.aborted) useUIStore.getState().addToast({ type: 'error', message: t('common.copyFailed') })
+    }
+
+    try {
+      // Re-read at click time. A previously complete file may now be truncated.
+      const result = await sessionsApi.getWorkspaceFile(sessionId, path)
+      if (signal.aborted) return
+      if (result.state !== 'ok' || (result.previewType && result.previewType !== 'text')
+        || typeof result.content !== 'string') return fail()
+      const readBytes = result.readBytes ?? new TextEncoder().encode(result.content).byteLength
+      if (result.truncated || readBytes < result.size) {
+        // A partial preview can still be opened. Otherwise the read failed outright.
+        useUIStore.getState().addToast({
+          type: ctx.kind === 'file' && ctx.previewable ? 'warning' : 'error',
+          message: `${t('common.copyFailed')} ${t('market.file.truncated')}`,
+        })
+        return
+      }
+      if (!await copyTextToClipboard(result.content)) fail()
+    } catch {
+      fail()
+    }
+  }
+
   return {
     openInAppBrowser: (url) => { workspaceOpen.browser(sessionId, url) },
     openSystem: (target) => {
@@ -77,13 +118,7 @@ export function openWithMenuDeps(
                   void copyTextToClipboard(absolutePath)
                 },
               }),
-          copyFileContent: (path: string) => {
-            void (async () => {
-              const result = await sessionsApi.getWorkspaceFile(sessionId, path)
-              if (result.state !== 'ok' || typeof result.content !== 'string') return
-              await copyTextToClipboard(result.content)
-            })().catch(() => {})
-          },
+          copyFileContent: canCopyFileContent(ctx.relPath ?? ctx.absolutePath) ? copyFileContent : undefined,
         }
       : {}),
     t,
