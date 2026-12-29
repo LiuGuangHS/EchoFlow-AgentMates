@@ -285,6 +285,7 @@ import { getMcpPrefix } from 'src/services/mcp/mcpStringUtils.js'
 import {
   commandBelongsToServer,
   filterToolsByServer,
+  isStdioConfig,
 } from 'src/services/mcp/utils.js'
 import { setupVscodeSdkMcp } from 'src/services/mcp/vscodeSdkMcp.js'
 import { getAllMcpConfigs } from 'src/services/mcp/config.js'
@@ -2060,10 +2061,7 @@ function runHeadlessStreaming(
           url: connection.config.url,
           id: connection.config.id,
         }
-      } else if (
-        connection.config.type === 'stdio' ||
-        connection.config.type === undefined
-      ) {
+      } else if (isStdioConfig(connection.config)) {
         config = {
           type: 'stdio' as const,
           command: connection.config.command,
@@ -2212,13 +2210,11 @@ function runHeadlessStreaming(
     const supportedConfigs: Record<string, McpServerConfigForProcessTransport> =
       {}
     for (const [name, config] of Object.entries(newConfigs)) {
-      const type = config.type
       if (
-        type === undefined ||
-        type === 'stdio' ||
-        type === 'sse' ||
-        type === 'http' ||
-        type === 'sdk'
+        isStdioConfig(config) ||
+        config.type === 'sse' ||
+        config.type === 'http' ||
+        config.type === 'sdk'
       ) {
         supportedConfigs[name] = config
       }
@@ -4263,8 +4259,12 @@ function runHeadlessStreaming(
               message,
               `Cannot clear auth for server type "${config.type}"`,
             )
+          } else if (!(await revokeServerTokens(serverName, config))) {
+            sendControlResponseError(
+              message,
+              `Could not clear authentication for ${serverName}.`,
+            )
           } else {
-            await revokeServerTokens(serverName, config)
             const result = await reconnectMcpServerImpl(serverName, config)
             const prefix = getMcpPrefix(serverName)
             setAppState(prev => ({

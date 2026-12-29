@@ -16,7 +16,7 @@ import { clearMcpClientConfig, clearServerTokensFromLocalStorage, getMcpClientCo
 import { connectToServer, getMcpServerConnectionBatchSize } from '../../services/mcp/client.js';
 import { addMcpConfig, getAllMcpConfigs, getMcpConfigByName, getMcpConfigsByScope, removeMcpConfig } from '../../services/mcp/config.js';
 import type { ConfigScope, ScopedMcpServerConfig } from '../../services/mcp/types.js';
-import { describeMcpConfigFilePath, ensureConfigScope, getScopeLabel } from '../../services/mcp/utils.js';
+import { describeMcpConfigFilePath, ensureConfigScope, getScopeLabel, isStdioConfig } from '../../services/mcp/utils.js';
 import { AppStateProvider } from '../../state/AppState.js';
 import { getCurrentProjectConfig, getGlobalConfig, saveCurrentProjectConfig } from '../../utils/config.js';
 import { isFsInaccessible } from '../../utils/errors.js';
@@ -178,7 +178,7 @@ export async function mcpListHandler(): Promise<void> {
       } else if (server.type === 'claudeai-proxy') {
         // biome-ignore lint/suspicious/noConsole:: intentional console output
         console.log(`${name}: ${server.url} - ${status}`);
-      } else if (!server.type || server.type === 'stdio') {
+      } else if (isStdioConfig(server)) {
         const args = Array.isArray(server.args) ? server.args : [];
         // biome-ignore lint/suspicious/noConsole:: intentional console output
         console.log(`${name}: ${server.command} ${args.join(' ')} - ${status}`);
@@ -259,7 +259,7 @@ export async function mcpGetHandler(name: string): Promise<void> {
       // biome-ignore lint/suspicious/noConsole:: intentional console output
       console.log(`  OAuth: ${parts.join(', ')}`);
     }
-  } else if (server.type === 'stdio') {
+  } else if (isStdioConfig(server)) {
     // biome-ignore lint/suspicious/noConsole:: intentional console output
     console.log(`  Type: stdio`);
     // biome-ignore lint/suspicious/noConsole:: intentional console output
@@ -267,7 +267,8 @@ export async function mcpGetHandler(name: string): Promise<void> {
     const args = Array.isArray(server.args) ? server.args : [];
     // biome-ignore lint/suspicious/noConsole:: intentional console output
     console.log(`  Args: ${args.join(' ')}`);
-    if (server.env) {
+    // Older entries omitted the transport and never displayed environment values.
+    if (server.type === 'stdio' && server.env) {
       // biome-ignore lint/suspicious/noConsole:: intentional console output
       console.log('  Environment:');
       for (const [key, value] of Object.entries(server.env)) {

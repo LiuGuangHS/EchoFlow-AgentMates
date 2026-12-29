@@ -1,9 +1,27 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import type { ContentBlockParam, TextBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
+import type { MCPToolResult } from '../../utils/mcpValidation.js'
 import * as tokenEstimation from '../tokenEstimation.js'
-import { processMCPResult, transformMCPResult } from './client.js'
+import { persistTextFromImageContent, processMCPResult, transformMCPResult } from './client.js'
 
 const ONE_PX_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+
+function contentBlocks(result: MCPToolResult | null) {
+  if (!Array.isArray(result)) throw new Error('Expected media content blocks')
+  return result
+}
+
+function textValues(result: MCPToolResult | null) {
+  return contentBlocks(result).filter(block => block.type === 'text').map(block => block.text)
+}
+
+function savedTextPath(result: MCPToolResult | null) {
+  const path = textValues(result).map(text => text.match(/saved to (.+)/)?.[1]).find(Boolean)
+  expect(path).toBeDefined()
+  if (!path) throw new Error('Expected a saved MCP text file')
+  return path
+}
 
 describe('transformMCPResult media handling', () => {
   test('does not duplicate structuredContent when content also carries the serialized JSON', async () => {
@@ -59,10 +77,11 @@ describe('transformMCPResult media handling', () => {
 
     expect(transformed.type).toBe('contentArray')
     expect(transformed.content).toHaveLength(2)
-    const imageBlock = transformed.content[0] as { type: string; source?: { type: string } }
-    expect(imageBlock.type).toBe('image')
-    expect(imageBlock.source?.type).toBe('base64')
-    expect(transformed.content[1]).toEqual({
+    const [imageBlock, structured] = contentBlocks(transformed.content)
+    expect(imageBlock?.type).toBe('image')
+    if (imageBlock?.type !== 'image') throw new Error('Expected the first block to be an image')
+    expect(imageBlock.source.type).toBe('base64')
+    expect(structured).toEqual({
       type: 'text',
       text: 'Structured content:\n{"pages":2}',
     })
@@ -146,15 +165,10 @@ describe('persistTextFromImageContent', () => {
       ] }, 'test-tool', 'test-server')
       expect(countTokens).toHaveBeenCalled()
       expect(Array.isArray(result)).toBe(true)
-      if (!Array.isArray(result)) throw new Error('Expected media content blocks')
-      expect(result.some(block => block.type === 'image')).toBe(true)
-      expect(result).toContainEqual({ type: 'text', text: 'Screenshot caption' })
-      const savedPath = result
-        .filter(block => block.type === 'text')
-        .map(block => block.text.match(/saved to (.+)/)?.[1])
-        .find(Boolean)
-      expect(savedPath).toBeDefined()
-      expect(await fs.readFile(savedPath!, 'utf8')).toBe(`${fullText}\nScreenshot caption`)
+      const blocks = contentBlocks(result)
+      expect(blocks.some(block => block.type === 'image')).toBe(true)
+      expect(blocks).toContainEqual({ type: 'text', text: 'Screenshot caption' })
+      expect(await fs.readFile(savedTextPath(blocks), 'utf8')).toBe(`${fullText}\nScreenshot caption`)
     } finally {
       countTokens.mockRestore()
       for (const [key, value] of Object.entries({
@@ -173,7 +187,6 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
@@ -187,12 +200,14 @@ describe('persistTextFromImageContent', () => {
       ], 'test-server', 'test-tool')
 
       expect(result).not.toBeNull()
-      const blocks = result as Array<{ type: string }>
+      const blocks = contentBlocks(result)
       expect(blocks.map(block => block.type)).toEqual(['text', 'image', 'text', 'image', 'text'])
-      expect((blocks[0] as { text: string }).text).toBe('Screenshot A')
-      expect((blocks[2] as { text: string }).text).toBe('Screenshot B')
-      expect((blocks[4] as { text: string }).text).toContain('Binary content (text/plain')
-      expect((blocks[4] as { text: string }).text).toContain('saved to')
+      const [firstCaption, secondCaption, reference] = textValues(blocks)
+      expect(firstCaption).toBe('Screenshot A')
+      expect(secondCaption).toBe('Screenshot B')
+      expect(reference).toContain('Binary content (text/plain')
+      expect(reference).toContain('saved to')
+      expect(await fs.readFile(savedTextPath(blocks), 'utf8')).toBe('Screenshot A\nScreenshot B')
     } finally {
       if (prevConfigDir !== undefined) {
         process.env.CLAUDE_CONFIG_DIR = prevConfigDir
@@ -207,17 +222,16 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-budget-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
 
     try {
       // Many small text blocks that individually stay under any per-block cap.
-      const blocks = [
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'a' } },
-        ...Array.from({ length: 50 }, (_, i) => ({
-          type: 'text' as const,
+      const blocks: ContentBlockParam[] = [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'a' } },
+        ...Array.from({ length: 50 }, (_, i): TextBlockParam => ({
+          type: 'text',
           text: `caption ${i}: ${'x'.repeat(100)}`,
         })),
       ]
@@ -225,8 +239,7 @@ describe('persistTextFromImageContent', () => {
       const result = await persistTextFromImageContent(blocks, 'test-server', 'test-tool')
 
       expect(result).not.toBeNull()
-      const kept = result as Array<{ type: string; text?: string }>
-      const keptText = kept.filter(block => block.type === 'text').map(block => block.text ?? '')
+      const keptText = textValues(result)
       const summaryChars = keptText
         .filter(text => !text.includes('saved to'))
         .join('').length
@@ -250,22 +263,20 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-hardcap-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
 
     try {
-      const blocks = Array.from({ length: 11 }, (_, i) => ({
-        type: 'text' as const,
+      const blocks = Array.from({ length: 11 }, (_, i): TextBlockParam => ({
+        type: 'text',
         text: `block ${i}: ${'x'.repeat(189)}`,
       }))
 
       const result = await persistTextFromImageContent(blocks, 'test-server', 'test-tool')
 
       expect(result).not.toBeNull()
-      const kept = result as Array<{ type: string; text?: string }>
-      const keptText = kept.filter(block => block.type === 'text').map(block => block.text ?? '')
+      const keptText = textValues(result)
       const summaryChars = keptText.filter(text => !text.includes('saved to')).join('').length
       expect(summaryChars).toBeLessThanOrEqual(2000)
       expect(keptText.some(text => text.includes('saved to'))).toBe(true)
@@ -283,26 +294,24 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-caption-priority-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
 
     try {
-      const blocks = [
-        ...Array.from({ length: 11 }, (_, i) => ({
-          type: 'text' as const,
+      const blocks: ContentBlockParam[] = [
+        ...Array.from({ length: 11 }, (_, i): TextBlockParam => ({
+          type: 'text',
           text: `log ${i}: ${'x'.repeat(180)}`,
         })),
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'a' } },
-        { type: 'text' as const, text: '这是上图的说明' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'a' } },
+        { type: 'text', text: '这是上图的说明' },
       ]
 
       const result = await persistTextFromImageContent(blocks, 'test-server', 'test-tool')
 
       expect(result).not.toBeNull()
-      const kept = result as Array<{ type: string; text?: string }>
-      const keptText = kept.filter(block => block.type === 'text').map(block => block.text ?? '')
+      const keptText = textValues(result)
       // The caption after the image survives in full while the log lines are
       // truncated, and the total stays within the hard budget.
       expect(keptText).toContain('这是上图的说明')
@@ -322,27 +331,25 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-multi-caption-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
 
     try {
-      const blocks = [
-        { type: 'text' as const, text: `ordinary log ${'x'.repeat(2000)}` },
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'a' } },
-        { type: 'text' as const, text: `caption one ${'y'.repeat(140)}` },
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'b' } },
-        { type: 'text' as const, text: `caption two ${'z'.repeat(140)}` },
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'c' } },
-        { type: 'text' as const, text: `caption three ${'w'.repeat(140)}` },
+      const blocks: ContentBlockParam[] = [
+        { type: 'text', text: `ordinary log ${'x'.repeat(2000)}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'a' } },
+        { type: 'text', text: `caption one ${'y'.repeat(140)}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'b' } },
+        { type: 'text', text: `caption two ${'z'.repeat(140)}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'c' } },
+        { type: 'text', text: `caption three ${'w'.repeat(140)}` },
       ]
 
       const result = await persistTextFromImageContent(blocks, 'test-server', 'test-tool')
 
       expect(result).not.toBeNull()
-      const kept = result as Array<{ type: string; text?: string }>
-      const keptText = kept.filter(block => block.type === 'text').map(block => block.text ?? '')
+      const keptText = textValues(result)
       // All three captions survive; the ordinary log is truncated to what the
       // captions leave of the shared budget, and the total stays capped.
       expect(keptText).toContain(`caption one ${'y'.repeat(140)}`)
@@ -364,25 +371,23 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-caption-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
 
     try {
-      const blocks = [
-        { type: 'text' as const, text: `log line ${'x'.repeat(3000)}` },
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'a' } },
-        { type: 'text' as const, text: '上图是登录页面' },
-        { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/jpeg' as const, data: 'b' } },
-        { type: 'text' as const, text: '上图是支付失败弹窗' },
+      const blocks: ContentBlockParam[] = [
+        { type: 'text', text: `log line ${'x'.repeat(3000)}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'a' } },
+        { type: 'text', text: '上图是登录页面' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'b' } },
+        { type: 'text', text: '上图是支付失败弹窗' },
       ]
 
       const result = await persistTextFromImageContent(blocks, 'test-server', 'test-tool')
 
       expect(result).not.toBeNull()
-      const kept = result as Array<{ type: string; text?: string }>
-      const keptText = kept.filter(block => block.type === 'text').map(block => block.text ?? '')
+      const keptText = textValues(result)
       // The long log block is truncated to the shared budget, but the short
       // captions after the images survive in full — they are not starved.
       expect(keptText).toContain('上图是登录页面')
@@ -404,7 +409,6 @@ describe('persistTextFromImageContent', () => {
     const fs = await import('fs/promises')
     const os = await import('os')
     const path = await import('path')
-    const { persistTextFromImageContent } = await import('./client.js')
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-persist-collision-test-'))
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
@@ -420,29 +424,25 @@ describe('persistTextFromImageContent', () => {
       // holds the first call's content.
       const [resultA, resultB] = await Promise.all([
         persistTextFromImageContent([
-          { type: 'text' as const, text: 'AAAA'.repeat(500) },
-          { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'a' } },
+          { type: 'text', text: 'AAAA'.repeat(500) },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'a' } },
         ], 'test-server', 'test-tool'),
         persistTextFromImageContent([
-          { type: 'text' as const, text: 'BBBB'.repeat(500) },
-          { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/jpeg' as const, data: 'b' } },
+          { type: 'text', text: 'BBBB'.repeat(500) },
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'b' } },
         ], 'test-server', 'test-tool'),
       ])
 
       expect(resultA).not.toBeNull()
       expect(resultB).not.toBeNull()
-      const savedPathA = (resultA as Array<{ type: string; text: string }>)
-        .find(block => block.type === 'text' && block.text.includes('saved to'))?.text.match(/saved to (.+)/)?.[1]
-      const savedPathB = (resultB as Array<{ type: string; text: string }>)
-        .find(block => block.type === 'text' && block.text.includes('saved to'))?.text.match(/saved to (.+)/)?.[1]
-      expect(savedPathA).toBeDefined()
-      expect(savedPathB).toBeDefined()
+      const savedPathA = savedTextPath(resultA)
+      const savedPathB = savedTextPath(resultB)
       expect(savedPathA).not.toBe(savedPathB)
       // Each file holds its own call's content, not the other call's.
-      expect(await fs.readFile(savedPathA!, 'utf-8')).toContain('AAAA')
-      expect(await fs.readFile(savedPathB!, 'utf-8')).toContain('BBBB')
-      expect(await fs.readFile(savedPathA!, 'utf-8')).not.toContain('BBBB')
-      expect(await fs.readFile(savedPathB!, 'utf-8')).not.toContain('AAAA')
+      expect(await fs.readFile(savedPathA, 'utf-8')).toContain('AAAA')
+      expect(await fs.readFile(savedPathB, 'utf-8')).toContain('BBBB')
+      expect(await fs.readFile(savedPathA, 'utf-8')).not.toContain('BBBB')
+      expect(await fs.readFile(savedPathB, 'utf-8')).not.toContain('AAAA')
     } finally {
       Date.now = originalNow
       if (prevConfigDir !== undefined) {

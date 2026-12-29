@@ -244,6 +244,67 @@ describe('fetchServersForKnownProjects', () => {
     expect(useMcpStore.getState().selectedServer).toEqual(disabled)
   })
 
+  it.each(['/proj/a', '/proj/b'])('keeps a saved edit at %s when the previous reconnect finishes', async target => {
+    const server = record('echo', 'local', { projectPath: '/proj/a' })
+    const saved = { ...server, projectPath: target, config: { ...server.config, command: 'new' } }
+    let finish!: (response: { server: McpServerRecord }) => void
+    vi.mocked(mcpApi.reconnect).mockReturnValue(new Promise(resolve => { finish = resolve }))
+    vi.mocked(mcpApi.update).mockResolvedValue({ server: saved })
+    useMcpStore.setState({ servers: [server], selectedServer: server })
+
+    const store = useMcpStore.getState()
+    const reconnecting = store.reconnectServer(server, server.projectPath)
+    await store.updateServer(server, { scope: 'local', config: saved.config }, target)
+    finish({ server: { ...server, status: 'connected' } })
+    await reconnecting
+
+    expect(useMcpStore.getState().servers).toEqual([saved])
+    expect(useMcpStore.getState().selectedServer).toEqual(saved)
+  })
+
+  it('discards the previous reconnect when the same entry is selected again', async () => {
+    const server = record('echo', 'local', { projectPath: '/proj/a' })
+    let finish!: (response: { server: McpServerRecord }) => void
+    vi.mocked(mcpApi.reconnect).mockReturnValue(new Promise(resolve => { finish = resolve }))
+    useMcpStore.setState({ servers: [server], selectedServer: server })
+    const store = useMcpStore.getState()
+    const reconnecting = store.reconnectServer(server, server.projectPath)
+    store.selectServer(null)
+    store.selectServer(server)
+    finish({ server: { ...server, status: 'failed', statusDetail: 'Old failure' } })
+    await reconnecting
+
+    expect(useMcpStore.getState().selectedServer).toEqual(server)
+    expect(useMcpStore.getState().servers).toEqual([server])
+  })
+
+  it('accepts reconnect when the initial list read finds the same preselected configuration', async () => {
+    const server = record('echo', 'local', { projectPath: '/proj/a' })
+    let finish!: (response: { server: McpServerRecord }) => void
+    vi.mocked(mcpApi.reconnect).mockReturnValue(new Promise(resolve => { finish = resolve }))
+    vi.mocked(mcpApi.list).mockResolvedValue({ servers: [record('echo', 'local', { projectPath: '/proj/a' })] })
+    const store = useMcpStore.getState()
+    store.selectServer(server)
+    const reconnecting = store.reconnectServer(server, server.projectPath)
+    await store.fetchServers(['/proj/a'], '/proj/a')
+    finish({ server: { ...server, status: 'connected' } })
+    await reconnecting
+
+    expect(useMcpStore.getState().selectedServer?.status).toBe('connected')
+    expect(useMcpStore.getState().servers).toMatchObject([{ status: 'connected', activeInCurrentContext: true }])
+  })
+
+  it.each(['status', 'reconnect'] as const)('ignores a %s response for a different same-name project', async action => {
+    const server = record('echo', 'local', { projectPath: '/proj/a' })
+    useMcpStore.setState({ servers: [server], selectedServer: server })
+    vi.mocked(mcpApi[action]).mockResolvedValue({ server: { ...server, projectPath: '/proj/b', status: 'connected' } })
+    const store = useMcpStore.getState()
+    if (action === 'status') await store.refreshServerStatus(server, server.projectPath)
+    else await store.reconnectServer(server, server.projectPath)
+    expect(useMcpStore.getState().selectedServer).toEqual(server)
+    expect(useMcpStore.getState().servers).toEqual([server])
+  })
+
   it('keeps an inherited project server active when a later context finds the same declaration', async () => {
     vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({
       projects: [{ realPath: '/repo/root/packages/desktop' }],

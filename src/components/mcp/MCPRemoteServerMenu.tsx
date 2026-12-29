@@ -304,8 +304,12 @@ export function MCPRemoteServerMenu({
   const handleClearAuth = async () => {
     if (server.config.type === 'claudeai-proxy') return;
     if (server.config) {
-      // First revoke the authentication tokens and clear all auth state
-      await revokeServerTokens(server.name, server.config);
+      setError(null);
+      const cleared = await revokeServerTokens(server.name, server.config);
+      if (!cleared) {
+        setError(`Could not clear authentication for ${server.name}.`);
+        return;
+      }
       logEvent('tengu_mcp_auth_config_clear', {});
 
       // Disconnect the client and clear the cache

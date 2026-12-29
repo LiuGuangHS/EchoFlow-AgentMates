@@ -1,19 +1,13 @@
-import type { Command } from '../commands.js'
-import type { Tool, Tools } from '../Tool.js'
+import type { AppState } from '../state/AppStateStore.js'
+import type { Tools } from '../Tool.js'
 import type {
   MCPServerConnection,
   ScopedMcpServerConfig,
-  ServerResource,
 } from '../services/mcp/types.js'
 import { getMcpPrefix } from '../services/mcp/mcpStringUtils.js'
 import { commandBelongsToServer } from '../services/mcp/utils.js'
 
-interface McpState {
-  clients: MCPServerConnection[]
-  tools: Tool[]
-  commands: Command[]
-  resources: Record<string, ServerResource[]>
-}
+type McpState = AppState['mcp']
 
 export type DynamicMcpState = {
   clients: MCPServerConnection[]
