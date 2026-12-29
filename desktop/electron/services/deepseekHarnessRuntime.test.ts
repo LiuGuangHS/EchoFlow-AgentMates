@@ -4,8 +4,8 @@ import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DeepSeekHarnessRuntime, deepSeekHarnessRoot, type DeepSeekHarnessChild } from './deepseekHarnessRuntime'
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
+import { DeepSeekHarnessRuntime, deepSeekHarnessRoot } from './deepseekHarnessRuntime'
 
 class FakeChild extends EventEmitter {
   readonly stdout = new PassThrough()
@@ -13,21 +13,22 @@ class FakeChild extends EventEmitter {
   readonly kill = vi.fn()
 }
 
+type RuntimeDepsOverrides = NonNullable<ConstructorParameters<typeof DeepSeekHarnessRuntime>[0]['deps']>
+type RuntimeDeps = Required<RuntimeDepsOverrides>
+type FakeSpawn = (...args: Parameters<RuntimeDeps['spawn']>) => FakeChild
+
 let root = ''
 let children: FakeChild[] = []
-let spawn: ReturnType<typeof vi.fn>
-let reservePort: ReturnType<typeof vi.fn>
-let waitForUrl: ReturnType<typeof vi.fn>
-
-type RuntimeDepsOverrides = NonNullable<ConstructorParameters<typeof DeepSeekHarnessRuntime>[0]['deps']>
+let spawn: Mock<FakeSpawn>
+let waitForUrl: Mock<RuntimeDeps['waitForUrl']>
 
 function createRuntime(overrides: RuntimeDepsOverrides = {}) {
   return new DeepSeekHarnessRuntime({
     userDataPath: root,
     deps: {
       mkdir: fs.mkdir,
-      spawn,
-      reservePort,
+      spawn: spawn as unknown as RuntimeDeps['spawn'],
+      reservePort: async () => 31415,
       waitForUrl,
       resolveNode: () => '/usr/local/bin/node',
       resolveManagedNode: async () => null,
@@ -43,13 +44,12 @@ describe('DeepSeekHarnessRuntime', () => {
   beforeEach(() => {
     root = mkdtempSync(path.join(tmpdir(), 'echoflow-deepseek-harness-'))
     children = []
-    spawn = vi.fn(() => {
+    spawn = vi.fn<FakeSpawn>(() => {
       const child = new FakeChild()
       children.push(child)
-      return child as unknown as DeepSeekHarnessChild
+      return child
     })
-    reservePort = vi.fn(async () => 31415)
-    waitForUrl = vi.fn(async () => {
+    waitForUrl = vi.fn<RuntimeDeps['waitForUrl']>(async () => {
       children.at(-1)?.stdout.write('DeepSeek Harness v1.2.3\nOpen http://127.0.0.1:31415/?token=secret-token\n')
     })
   })
@@ -111,8 +111,9 @@ describe('DeepSeekHarnessRuntime', () => {
       'dsh', 'web', '--no-open', '--host', '127.0.0.1', '--port', '31415',
     ])
     expect(options.cwd).toBe(path.join(root, 'deepseek-harness', 'data'))
-    expect(options.env.DSH_HOME).toBe(options.cwd)
-    expect(options.env.CLAUDE_CONFIG_DIR).toBeUndefined()
+    expect(options.stdio).toEqual(['ignore', 'pipe', 'pipe'])
+    expect(options.env).toMatchObject({ DSH_HOME: options.cwd })
+    expect(options.env).not.toHaveProperty('CLAUDE_CONFIG_DIR')
     expect(runtime.getOpenUrl()).toBe('http://127.0.0.1:31415/?token=secret-token')
   })
 
