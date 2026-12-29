@@ -1,17 +1,67 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createFilter } from 'vite'
 import { describe, expect, it } from 'vitest'
+import { configDefaults } from 'vitest/config'
+import vitestConfig from './vitest.config'
 
 const desktopRoot = dirname(fileURLToPath(import.meta.url))
 
 describe('desktop build compatibility', () => {
   it('bounds test worker contention without changing timeouts or narrowing the suite', () => {
-    const config = readFileSync(join(desktopRoot, 'vitest.config.ts'), 'utf8')
+    expect(vitestConfig.test?.maxWorkers).toBe(4)
+    expect(vitestConfig.test).not.toHaveProperty('testTimeout')
+    expect(vitestConfig.test).not.toHaveProperty('hookTimeout')
+    expect(vitestConfig.test).not.toHaveProperty('include')
+  })
 
-    expect(config).toMatch(/maxWorkers:\s*4\b/)
-    expect(config).not.toMatch(/\b(?:testTimeout|hookTimeout):/)
-    expect(config).not.toMatch(/^ {4}include:/m)
+  it('discovers desktop suites while ignoring generated copies and tooling files', () => {
+    const isTest = createFilter(configDefaults.include, vitestConfig.test?.exclude, { resolve: false })
+    const suites = [
+      'vite-config.test.ts',
+      'electron/services/updaterLifecycle.test.ts',
+      'scripts/feature.spec.mjs',
+      'sidecars/launcherRouting.test.ts',
+      'src-tauri/tauri-config.test.ts',
+      'src/components/chat/ToolCallGroup.test.tsx',
+    ]
+    const ignored = [
+      'dist/m/copy.test.js',
+      'electron-dist/copy.test.cjs',
+      'build-artifacts/electron/src/copy.test.ts',
+      'artifacts/copy.test.ts',
+      'coverage/copy.test.js',
+      'src-tauri/binaries/harness/copy.test.js',
+      'src-tauri/gen/copy.test.ts',
+      'src-tauri/target/debug/copy.test.ts',
+      'resources/deepseek-harness/copy.test.js',
+      'src/cypress/example.spec.ts',
+      'src/.cache/copy.test.tsx',
+      '.output/copy.test.ts',
+      'vite.config.test.ts',
+      'sidecars/installerStorageRecovery.test.ts',
+    ]
+
+    expect([...suites, ...ignored].filter(isTest)).toEqual(suites)
+  })
+
+  it('includes unimported renderer sources in coverage and excludes test support', () => {
+    const coverage = vitestConfig.test?.coverage
+    expect(coverage?.include).toContain('src/**/*.{ts,tsx}')
+    const isCovered = createFilter(coverage?.include, coverage?.exclude, { resolve: false })
+    const sources = ['src/main.tsx', 'src/stores/tabStore.ts', 'src/components/chat/ToolCallGroup.tsx']
+    const ignored = ['src/stores/tabStore.test.ts', 'src/test/webStorage.ts', 'src/vite-env.d.ts', 'dist/main.ts']
+
+    expect([...sources, ...ignored].filter(isCovered)).toEqual(sources)
+  })
+
+  it('resolves the renderer alias from both config files', async () => {
+    const { default: viteConfig } = await import('./vite.config')
+    const alias = { '@': join(desktopRoot, 'src') }
+
+    expect(vitestConfig.resolve?.alias).toMatchObject(alias)
+    expect(viteConfig.resolve?.alias).toMatchObject(alias)
   })
 
   it('keeps production bundles loadable in the macOS 12 Safari 15 WebView', () => {
@@ -31,9 +81,9 @@ describe('desktop build compatibility', () => {
     // Not a text search: what matters is that the plugin is in the config that is actually used.
     const { default: config } = await import('./vite.config')
 
-    const names = (config.plugins ?? []).flat(Infinity).map((plugin) => (plugin as { name?: string } | null)?.name)
+    const plugins: unknown[] = config.plugins ?? []
 
-    expect(names).toContain('agentmates:pdfjs-assets')
+    expect(plugins.flat(Infinity)).toContainEqual(expect.objectContaining({ name: 'agentmates:pdfjs-assets' }))
   })
 
   it('does not rely on CSS color-mix for startup-critical shell chrome', () => {

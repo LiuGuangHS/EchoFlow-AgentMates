@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { spawn } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -45,16 +45,19 @@ it.each([false, true])('creates and resizes packaged images from a user project 
 
     // Stage the installed production dependency tree; the ASAR options below
     // decide which files are available to the non-Electron Bun executable.
-    for (const name of ['sharp', 'detect-libc', 'semver']) {
-      const packagePath = desktopRequire.resolve(`${name}/package.json`)
-      await cp(path.dirname(packagePath), path.join(appDirectory, 'node_modules', name), {
+    const sharpEntry = desktopRequire.resolve('sharp')
+    const sharpDirectory = path.resolve(path.dirname(sharpEntry), '..')
+    const dependencies = {
+      sharp: sharpDirectory,
+      '@img': path.join(sharpDirectory, '..', '@img'),
+      'detect-libc': path.dirname(desktopRequire.resolve('detect-libc/package.json')),
+      semver: path.dirname(desktopRequire.resolve('semver/package.json')),
+    }
+    for (const [name, directory] of Object.entries(dependencies)) {
+      await cp(directory, path.join(appDirectory, 'node_modules', name), {
         recursive: true, dereference: true,
       })
     }
-    const sharpPackagePath = desktopRequire.resolve('sharp/package.json')
-    await cp(path.resolve(sharpPackagePath, '../../@img'), path.join(appDirectory, 'node_modules', '@img'), {
-      recursive: true, dereference: true,
-    })
     await writeFile(path.join(appDirectory, 'package.json'), '{"name":"packaged-image-fixture"}')
 
     const marker = path.join(root, 'embedded.txt')
@@ -86,11 +89,15 @@ console.log(JSON.stringify({ width: metadata.width, height: metadata.height, for
     await createPackageWithOptions(appDirectory, archive, {
       unpackDir: `{${packageJson.build.asarUnpack.map(pattern => pattern.replace(/\/\*\*$/, '')).join(',')}}`,
     })
-    expect(JSON.parse(await readFile(path.join(`${archive}.unpacked`, 'node_modules/sharp/package.json'), 'utf8')).name).toBe('sharp')
-    expect((await readFile(path.join(`${archive}.unpacked`, 'node_modules/sharp/lib/index.js'), 'utf8')).length).toBeGreaterThan(0)
     // Remove staging so a missing packaged dependency cannot fall back to it.
     await rm(appDirectory, { recursive: true, force: true })
-    const executable = path.join(`${archive}.unpacked`, relativeBinary)
+    const unpacked = await realpath(`${archive}.unpacked`)
+    const executable = path.join(unpacked, relativeBinary)
+    const unpackedSharp = path.join(unpacked, 'node_modules', 'sharp')
+    const packagedEntry = createRequire(executable).resolve('sharp')
+    expect(packagedEntry).toBe(path.join(unpackedSharp, path.relative(sharpDirectory, sharpEntry)))
+    expect(JSON.parse(await readFile(path.join(unpackedSharp, 'package.json'), 'utf8')).name).toBe('sharp')
+    expect((await readFile(packagedEntry, 'utf8')).length).toBeGreaterThan(0)
     const result = await run(executable, [], project, env)
     expect(JSON.parse(result.trim())).toEqual({ width: 3, height: 2, format: 'jpeg' })
   } finally {

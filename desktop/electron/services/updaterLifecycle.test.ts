@@ -43,7 +43,7 @@ class ExitUpdaterFixture extends BaseUpdater {
     return []
   }
 
-  protected async doDownloadUpdate() { return [] }
+  protected override async doDownloadUpdate() { return { updateFile: 'fixture.exe' } }
   protected doInstall() { return true }
 }
 

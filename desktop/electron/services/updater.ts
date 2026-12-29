@@ -7,7 +7,7 @@ import { readFile, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { NsisUpdater } from 'electron-updater'
 import { CancellationError } from 'builder-util-runtime'
-import type { DownloadExecutorTask } from 'electron-updater/out/AppUpdater'
+import type { DownloadExecutorResult, DownloadExecutorTask } from 'electron-updater/out/AppUpdater'
 import type { InstallOptions } from 'electron-updater/out/BaseUpdater'
 import type { DownloadedUpdateHelper } from 'electron-updater/out/DownloadedUpdateHelper'
 import { clearAppManagedPortableEnv } from './appMode'
@@ -23,9 +23,7 @@ export class DesktopNsisUpdater extends NsisUpdater {
   private readonly installEnvironment = new AsyncLocalStorage<NodeJS.ProcessEnv>()
   private installerInfo?: ElectronUpdateFileInfo
 
-  protected override async executeDownload(task: DownloadExecutorTask): Promise<string[]> {
-    // findFile in 6.8.3 falls back to the first file if the matching build
-    // is absent. Check the actual choice before looking at the cache or network.
+  protected override async executeDownload(task: DownloadExecutorTask): Promise<DownloadExecutorResult> {
     const name = basename(decodeURIComponent(task.fileInfo.url.pathname))
     const version = task.downloadUpdateOptions.updateInfoAndProvider.info.version
     if (!matchesWindowsInstaller(name, version)) {
@@ -41,15 +39,20 @@ export class DesktopNsisUpdater extends NsisUpdater {
     let invalidReceipt = false
     try {
       const receipt = JSON.parse(await readFile(receiptPath, 'utf8'))
-      // 6.8.3 passes a missing fileName to path.join when the digest matches.
       invalidReceipt = !receipt || (receipt.sha512 === task.fileInfo.info.sha512 && receipt.fileName !== name)
     } catch {
       // electron-updater handles missing, unreadable and malformed receipts.
     }
     if (invalidReceipt) await rm(receiptPath, { force: true })
-    const paths = await super.executeDownload(task)
+    const result = await super.executeDownload({
+      ...task,
+      task: async (...args) => {
+        await task.task(...args)
+        if (task.downloadUpdateOptions.cancellationToken.cancelled) throw new CancellationError()
+      },
+    })
     this.installerInfo = task.fileInfo.info
-    return paths
+    return result
   }
 
   async verifyInstaller(signal: AbortSignal): Promise<void> {
@@ -676,9 +679,12 @@ export class ElectronUpdaterService {
     let nextMilestone = 25
     const onProgress = (progress: { transferred?: number, total?: number }) => {
       const transferred = Math.max(0, progress.transferred ?? 0)
-      if (!started || transferred < lastTransferred) {
+      const totalChanged = progress.total != null && progress.total !== activeState.total
+      if (!started || transferred < lastTransferred || totalChanged) {
         lastTransferred = 0
+        nextMilestone = 25
         started = true
+        activeState.transferred = 0
         activeState.total = progress.total ?? null
         activeState.started = true
         broadcast({ event: 'Started', data: { contentLength: activeState.total } })

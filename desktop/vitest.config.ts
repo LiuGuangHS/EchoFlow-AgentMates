@@ -6,13 +6,26 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'src'),
+      '@': path.resolve(import.meta.dirname, 'src'),
     },
   },
   test: {
-    // Packaged source snapshots are generated output, not the active test suite.
-    // Bun-native installer contracts run in check:persistence-upgrade.
-    exclude: [...configDefaults.exclude, '**/build-artifacts/**', '**/artifacts/**', 'sidecars/installerStorageRecovery.test.ts'],
+    exclude: [
+      ...configDefaults.exclude,
+      '**/dist/**',
+      '**/cypress/**',
+      '**/.{idea,cache,output,temp}/**',
+      '**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*',
+      // Packaged source snapshots are generated output, not the active test suite.
+      '**/build-artifacts/**',
+      '**/artifacts/**',
+      'electron-dist/**',
+      'coverage/**',
+      'src-tauri/{binaries,gen,target}/**',
+      'resources/deepseek-harness/**',
+      // Bun-native installer contracts run in check:persistence-upgrade.
+      'sidecars/installerStorageRecovery.test.ts',
+    ],
     maxWorkers: 4,
     environment: 'jsdom',
     globals: true,

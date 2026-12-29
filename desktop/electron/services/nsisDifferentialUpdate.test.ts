@@ -415,6 +415,33 @@ describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', ()
     } finally { await f.close() }
   })
 
+  it('双架构清单中旧包等长损坏时，差分校验失败后按本机完整包重新计进度', async () => {
+    const scenario = await fixture('valid', false, [otherInstaller, nativeInstaller])
+    try {
+      const { updater, cache } = scenario
+      writeFileSync(join(cache, CURRENT_APP_INSTALLER_FILE_NAME), Buffer.alloc(artifact.length, 9))
+      writeFileSync(join(cache, 'current.blockmap'), blockmap(oldChunks))
+      const service = new ElectronUpdaterService(updater)
+      updater.disableDifferentialDownload = false
+      const events: unknown[] = []
+      await service.checkForUpdates()
+      await service.downloadUpdate(event => events.push(event))
+
+      expect(installerRequests(scenario)).toEqual([
+        { path: '/' + nativeInstaller, range: 'bytes=32-63', bytes: 32 },
+        { path: '/' + nativeInstaller, range: undefined, bytes: 96 },
+      ])
+      await verifyArtifact(scenario, [updater.stagedInstaller!])
+      expect(events).toEqual([
+        { event: 'Started', data: { contentLength: 32 } },
+        { event: 'Progress', data: { chunkLength: 32 } },
+        { event: 'Started', data: { contentLength: 96 } },
+        { event: 'Progress', data: { chunkLength: 96 } },
+        { event: 'Finished' },
+      ])
+    } finally { await scenario.close() }
+  })
+
   it.each<Mode>([
     'wrong-range', 'missing-accept-ranges', 'missing-content-range', 'missing-content-length',
     'range-200', 'range-416', 'missing-cache', 'missing-old-blockmap', 'missing-new-blockmap',
@@ -435,21 +462,26 @@ describe('真实 NsisUpdater downloadUpdate / doDownloadUpdate 离线入口', ()
     } finally { await f.close() }
   })
 
-  it('取消中的差分不发布成功、不留下可安装文件，使用新 token 可以重试', async () => {
-    const f = await fixture('cancel-range')
+  it.each(['range-response', 'final-progress'] as const)('%s 取消差分不发布成功、不留下可安装文件，使用新 token 可以重试', async phase => {
+    const scenario = await fixture(phase === 'range-response' ? 'cancel-range' : 'valid')
     try {
-      await f.updater.checkForUpdates()
+      const { updater } = scenario
+      await updater.checkForUpdates()
       const token = new CancellationToken()
-      f.cancelWith(token)
-      await expect(f.updater.downloadUpdate(token)).rejects.toBeInstanceOf(CancellationError)
-      expect(f.downloaded).toBe(0)
-      expect(f.cancelled).toBe(1)
-      expect(f.updater.stagedInstaller).toBeNull()
-      expect(installerRequests(f).filter(r => !r.range)).toHaveLength(0)
-      await verifyArtifact(f, await f.updater.downloadUpdate(new CancellationToken()))
-      expect(installerRequests(f).filter(r => r.range)).toHaveLength(2)
-      expect(installerRequests(f).filter(r => !r.range)).toHaveLength(0)
-    } finally { await f.close() }
+      if (phase === 'range-response') scenario.cancelWith(token)
+      else updater.once('download-progress', progress => {
+        if (progress.percent === 100) token.cancel()
+      })
+      await expect(updater.downloadUpdate(token)).rejects.toBeInstanceOf(CancellationError)
+      expect(scenario.downloaded).toBe(0)
+      expect(scenario.cancelled).toBe(1)
+      expect(token.listenerCount('cancel')).toBe(0)
+      expect(updater.stagedInstaller).toBeNull()
+      expect(existsSync(join(scenario.cache, 'pending', nativeInstaller))).toBe(false)
+      expect(installerRequests(scenario).map(request => request.range)).toEqual(['bytes=32-63'])
+      await verifyArtifact(scenario, await updater.downloadUpdate(new CancellationToken()))
+      expect(installerRequests(scenario).map(request => request.range)).toEqual(['bytes=32-63', 'bytes=32-63'])
+    } finally { await scenario.close() }
   })
 
   it('回退完整包的 SHA512 不符时拒绝成功', async () => {

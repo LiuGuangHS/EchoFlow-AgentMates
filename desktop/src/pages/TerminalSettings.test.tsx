@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 import '@testing-library/jest-dom'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useSettingsStore } from '../stores/settingsStore'
 
@@ -58,13 +58,13 @@ const terminalMocks = vi.hoisted(() => {
 })
 
 vi.mock('@xterm/xterm', () => ({
-  Terminal: vi.fn(() => terminalMocks.terminalInstance),
+  Terminal: vi.fn(function () { return terminalMocks.terminalInstance }),
 }))
 
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: vi.fn() }))
 
 vi.mock('@xterm/addon-fit', () => ({
-  FitAddon: vi.fn(() => terminalMocks.fitInstance),
+  FitAddon: vi.fn(function () { return terminalMocks.fitInstance }),
 }))
 
 vi.mock('../api/terminal', () => ({
@@ -86,8 +86,12 @@ import { TerminalSettings } from './TerminalSettings'
 const realSetDesktopTerminal = useSettingsStore.getState().setDesktopTerminal
 
 describe('TerminalSettings', () => {
-  beforeEach(() => {
+  afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
     useSettingsStore.setState({
       desktopTerminal: {
@@ -109,7 +113,7 @@ describe('TerminalSettings', () => {
     terminalMocks.setBashPath.mockReset()
     terminalMocks.terminalInstance.loadAddon.mockClear()
     terminalMocks.terminalInstance.element = null
-    terminalMocks.terminalInstance.open.mockClear()
+    terminalMocks.terminalInstance.open.mockReset()
     terminalMocks.terminalInstance.dispose.mockClear()
     terminalMocks.terminalInstance.onData.mockClear()
     terminalMocks.terminalInstance.write.mockClear()
