@@ -7,13 +7,78 @@ order: 15
 
 # EchoFlow AgentMates 相对 v0.7.7 的变更治理任务清单
 
-本清单把 10 项审查发现拆为 24 个任务。勾选表示已在下述范围完成，未勾选表示仍缺部分或全部证据。历史反例不代表已发生线上事故，隔离副本通过不代表实际交付候选或原生升级合格。
+前三轮把 10 项审查发现拆为 24 个任务。勾选只对应当时的候选。第四轮沿用原编号记录新增反例、依赖和验收边界。以下故障均在隔离环境复现，线上影响人数未知。
 
 **目标**：升级不漏收、不覆盖用户后续选择；回归要求与实际执行匹配；可暂存的桌面制品也能通过离线验收。
 
 **实现边界**：沿用现有迁移锁与回执、桌面按键迁移、`change-policy.ts` 和桌面升级校验器。不另建写入者、回放循环、审批策略或独立发布清单。技术栈为 Bun 1.4.3、TypeScript、Vitest、Electron 与 GitHub Actions。
 
 **依据**：[根规范](../../AGENTS.md)、[执行边界](../internals/execution-boundaries.md)、[产品数据单根归并](storage-convergence.md)、[贡献指南](../internals/contributing.md)、[安装验收 T28](backlog-delivery.md#t28准备-windows-升级测试)。
+
+## 第四轮复审（2026-12-29 UTC）
+
+本轮以 `288a315ada18d216250b4e3f14cd31e6f895d4e8` 为本地修复起点，沿用 T01～T24 和[质量计划](quality-gate-plan.md)的编号。下文前三轮的失败、重试和勾选属于各自的候选。
+
+| 范围 | 提交 | 文件 | 增 / 删行 | 用途 |
+| --- | ---: | ---: | ---: | --- |
+| v0.7.7 → v0.8.0 | 251 | 2,477 | 163,496 / 37,369 | 已发布标签间差异 |
+| v0.8.0 → 本轮起点 | 609 | 1,900 | 121,241 / 23,245 | 标签后的主线 |
+| v0.7.7 → 本轮起点 | 860 | 3,426 | 279,917 / 55,794 | 累计新增 848、修改 2,507、删除 57、改名 14 |
+| v0.8.0 同版工作台修复 `f54addb51` → 本轮起点 | 599 | 1,892 | 120,030 / 23,325 | 核对用户实际收到的修复 |
+| `7463aee69` → 本轮起点 | 10 | 32 | 739 / 117 | 上次交接后的推送及远端增量覆盖 |
+| 本轮起点 → 接手时主工作树 | 0 | 8 | 167 / 34 | 并行工作流和覆盖报告调整，另行核验 |
+
+优先复核 T04～T09 和 T20 的原件、恢复与重复执行，再对照 T14～T18 的六目标报告、T10～T13 的检查资格和实际运行。每项反例用相同输入记录修复前后结果，T19、T21 复验组合改动。T22、T23 仍需同批制品与实机，T24 按证据分阶段判断。
+
+### T01～T03 · 对账与影响矩阵
+
+历史标签分别指向 `a577f7c04557e9f143b2dccda88710da59e7bc49` 和 `ccbbca5c80c8bcc4c62426b262c62fc94d96ec8a`。治理代码 `f5846f2c7`、归档 `baec7cba6`、综合集成 `4be369934`、上次交接 `7463aee69` 均为本轮起点祖先，分别相距 31、30、15、10 个提交。后 10 个提交涉及录制隔离、远程恢复、微信登录、Android 下载失败缓存、Windows 版本核对、桌面与移动升版、回执校验及维护规范。
+
+按 `git diff --name-status --find-renames` 归入目标路径，每列独立计算，改名只计一次。左两列有重复和相互抵消的改动。
+
+| 路径 | 0.7.7 → 0.8.0 | 0.8.0 → 起点 | 累计 | 入口与核查重点 |
+| --- | ---: | ---: | ---: | --- |
+| src/server | 511 | 256 | 592 | 服务端路由、会话写入者、执行绑定、投递回执、索引、远程主机 |
+| src 其余 | 443 | 418 | 743 | CLI、SDK、工具、上下文、团队邮箱、历史恢复与账号 |
+| desktop/src | 423 | 437 | 660 | 草稿、审批、持久化、工作区、轨迹和手机嵌入页 |
+| desktop/electron | 134 | 52 | 142 | 冷启动、IPC、原生窗口、权限、隧道和更新 |
+| desktop 其余 | 142 | 30 | 150 | sidecar、安装桥、打包与回执 |
+| adapters | 96 | 96 | 132 | 平台配对、分片、断线、附件与消息归属 |
+| mobile | 228 | 287 | 393 | 配对、独立运行、文件路由、审批、切网和通知 |
+| harness | 1 | 6 | 7 | native worker 装配、锁文件、宿主契约 |
+| native | 70 | 0 | 70 | macOS / Windows 原生控制、权限、资源清理 |
+| scripts | 97 | 113 | 151 | 选检、覆盖、升级、交付和测试隔离 |
+| .github | 18 | 8 | 20 | 主线与 PR 检查、分诊、发布、依赖更新 |
+| docs | 194 | 122 | 229 | 双语指南、升级操作和历史计划 |
+| site | 89 | 43 | 92 | 首页、下载、更新与旧链接 |
+| 其余 | 31 | 32 | 45 | 品牌、启动器、依赖、仓库规范与说明 |
+
+删除项逐类追踪。终端图案转入 `LogoV2/AgentMatesMark.tsx`（`006d8b5f4`），旧 npm 提示随安装说明调整（`58c7c212c`）。SDK 从 `agentSdkTypes.ts` 导出 `sdk/coreTypes.ts`（`642598064`），轨迹复用 `trace/detail` 的消息块和区段（`d5c8692b1`）。其余删除包括分散的区域规范、旧锁、旧推送工作流与站点素材。14 次改名覆盖启动器、存储、sidecar、详情和 Android 驻留模块。SDK 编译兼容另见 G45，Android 包名与历史安装身份由 T23 实测。
+
+| 基线 | 证据及边界 |
+| --- | --- |
+| 用户升级 T13 | v0.7.7 正式版 `447165522` 于 2026-11-16 发布，21 件。当前 v0.8.0 正式版 `498136560` 于 2026-12-26 发布，49 件含 21 件桌面、Android 0.1.7 及其记录和 26 件备份。同版先修 Windows（`81e34b849`），再修工作台（`f54addb51`）。按现行附件 ID 和摘要取包，保留修复前样本。[重建](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52078815767) · [放行](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52087509809) |
+| 草稿 | `497422095`、`497424811`、`497431250` 名为 v0.8.1～v0.8.3，目标均为 main，分别有 0、0、2 件，涉及旧 Android 0.1.5 / 0.1.6，无同名标签。另有 `497408177` 指向 `2ee0dfde7`，`444591407` 指向 `6d51d17eb`。保留历史内容，复用前另核归属。桌面 0.8.1、移动 0.1.8 处于源码准备阶段。 |
+| 主线质量 | 推送起点 `7463aee698b4843f076301f4ae35fc7d1756f928`，实际检查 `288a315ad`。首轮 Swift 排队取消，第二轮 19 项成功，跳过 harness、独立技能检查与 PR 审批。15 类选检仅 harness 关闭。桌面两片、服务端三片、索引、策略、原生、移动、IM、provider、聊天、Agent 流程及端到端、持久化、文档和覆盖均成功。五套覆盖报告 `18129448327` 仅计此次已提交变化，12/13 行（92.31%）。[选检](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/job/162373004454) · [重试](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/attempts/2) |
+| 独立检查 | 同一 SHA 的 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481226294) 失败，六语言成功，Swift 等待 macOS ARM64 容量，零步骤。最近 [Full Quality](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52410012741) 在 `7463aee69`，三个 job 成功，其中 agent-browser 缺席的 UI smoke 与回放跳过。该 SHA 的[推送检查](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52409963994)与 [CodeQL](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52409961018) 已通过。 |
+| 本地 | Linux x64，Bun 1.4.3 与 packageManager 一致，Node 26.15.1。隔离树复制已有根、desktop、adapters、mobile、site、harness 依赖，未重新安装，锁文件与起点一致。主工作树的开发包范围、保存期、覆盖输出与发布等待改动独立复核。实际推送前重算 T21。 |
+
+### 第四轮任务与回归
+
+编号由原任务和子项组成。P1 影响数据、执行、授权或交付判断，P2 影响可用性、检查命中或恢复。T04～T09 依赖 T02，T12 依赖 T10、T11，T17 依赖 T13～T16，T20 各项依赖 T01、T02。局部通过后交 T19、T21。回退以撤下该子项的代码及对应测试为单位，保留原始数据、已发送记录和故障样本。恢复旧写入者前隔离冲突数据，已接受或未知的副作用只核对原回执。
+
+| 项目、级别与状态 | 入口、关联提交、触发及影响 | 实施步骤与验收 |
+| --- | --- | --- |
+| T04.1～T06.1 · S1 · P1 缺陷，定向通过 | `src/services/storageMigration.ts` 的 Windows 双目录导入（`dd1103e42`、`f5846f2c7`）。起初没有顶层源、目标已有文件或发布后改变子文件，重试可能漏收或误签。 | 冻结初始存在性和已保留白名单目标摘要，发布后重查，再签 v2。旧 pending 证据不足时停写并保留两边。双目录 6 个失败转绿，60 项通过，启动复核 2 项。回退保留 pending 及新字段供兼容端核对。 |
+| T07.1～T09.1 · S2～S4 · P1 缺陷，定向通过 | `src/shared/brandCompatibility.ts`、`desktop/src/lib/{legacyPreferenceMigration,persistenceMigrations,workspace/persistence,tabBehavior,desktopRuntime}.ts` 和偏好 store（`4d0215d84`、`f39a336db`、`683fb0f4c`、`f5846f2c7`）。两代旧键、空布局、复制失败后编辑、全局未来版本或主动断开导致旧值复活或新值被盖。 | 逐键判定来源并保留明确清空，失败后用可读原值合并本次编辑，每次写回前核对版本与原生同步。品牌兼容 9 项、桌面 19 文件 578 项通过。拒写时保留旧键，跨窗口同时更改同键仍缺原子性。 |
+| T12.1 · S7 · P2 漏检，定向通过 | `scripts/pr/change-policy.ts` 中 persistencePrefixes（`0c3f16dbc`）。工作区保存桥、原生防休眠等单改漏选，部分路径仅靠导入关系命中。 | 将已核实的写入者和报告执行器直接路由到持久化，重放 29 个单点、3 个生产代码与回归组合，保留纯样式对照。验收要求关图仍选中，回退时显式补跑漏选专项。 |
+| T17.1 · R2 · P1 缺陷，定向通过 | `desktop/scripts/verify-desktop-upgrade.ts` 的 verifyDesktopUpgrade（`f5846f2c7`、`7abdc856a`）。残留候选版本或 run ID 被当作旧报告，比较文件可串批。 | 识别四种冻结标识，比较候选、前序和覆盖引用，保留真正旧格式的离线读取。三个失败转绿，安装升级及恢复 34 通过、1 个 Windows 跳过。回退暂停签发回执。 |
+| T19.1 · P1 测试缺口，定向通过 | `scripts/quality-gate/persistence-upgrade.ts` 的 runCheck（`f5846f2c7`）。邻组通过可掩盖全跳过、过滤零命中。索引漏掉 frozen real v1～v3，桌面漏掉两项越版拒写。 | 复用 `scripts/pr/contract-tests.ts` 的 JUnit 校验，核对每文件与点名用例，扩展过滤器和原生偏好路径。真实 Bun 临时文件先复现再断言阻断。四文件 400 通过，临时目录限制另复验 1 通过。 |
+| T20.1 · P1 缺陷，定向通过 | `src/server/services/remoteHostSkillSync.ts` 与 `remoteHostSync.ts`（`3e3345273`、`61879cdc0`）。移动原件后发布和回滚连续失败会丢失恢复标记，预览把暂离原件视为缺失。 | 校验标记及原件归属，预览只读，确认恢复或发布完成才清理。缺件或双标记阻断，清理忙时重启处理。子进程故障、回环和独立 CLI 合计 7 文件 54 项通过。回退保留标记与原件。 |
+| T20.2 · P1 缺陷，定向通过 | `src/server/services/{conversationService,teamPlanRuntime}.ts`、`src/server/ws/handler.ts`（`2981c29b4`、`93a75fdd4`、`fd49d8bf5`、`ed46cc432`、`639c8d2ff`）。写入 0 被误当超时，断开的工人仅内存排队即标已读，跨服务商审批先持久化且自动继续可覆盖新输入。 | 区分拒收与背压，邮箱以在线 SDK 接受为准，串行切换，审批确认后提交权限。Stop、清空、关闭、迁移撤销继续资格，新输入只运行一次。56 项执行回归、14 项团队回归及补充复验 23 项通过，其中 5 个所有权反例先失败。回退保留原投递 ID，人工核对未知消费。 |
+| T20.3 · P1 缺陷，定向通过 | `src/server/services/{scheduledTaskHost,sessionCollaborationHost,sessionCollaborationService,sessionTurnEvents}.ts`（`7c7ce7d6b`、`c32668dff`）。三个名额占满时，第四个工人的一次性任务先领取再失败。 | 领取前探测，在最后一个名额被抢时只等待明确拒绝的同次准入，复用取消信号。手动输入立即反馈，已发送任务禁止重放。2 个失败转绿，6 文件 54 项通过。 |
+| T20.4 · P1 缺陷，定向通过 | `src/server/services/{voice/vocabulary/store,managedSettingsService,connectorsPersistence}.ts`（`c32668dff`、`25d3308d0`、`3276a19da`、`c4a4178f1`、`639c8d2ff`）。启动后更高或非法版本、陈旧连接器和异步更新可能覆盖新内容。 | 拒写未知版本，托管配置与连接器上锁后重读，冲突停止，保留其他记录与扩展，授权链接仅留内存。13 个失败反例转绿，39 项通过，另 6 项 H5 在允许回环的隔离环境复验通过。 |
+| T21.1 · P2 缺陷，定向通过 | `scripts/pr/run-swift-checks.ts`（`6be49c8c5`）。[实际通过的 Swift job](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52481228500/job/162373003885) 尾部出现 plist 标准输入不可寻址与只读挂载清理警告。 | 用真实管道复现漏卸载，先读完整字节再解 plist，仅卸载本沙箱所有的映像。35 项通过，2 项临时目录受限后单独通过。等待 macOS 核对实际挂载清理，回退保留告警并人工核查归属。 |
 
 ## 本地实施与交接
 

@@ -31,7 +31,7 @@
 | [cu-helper 兼容证据与历史集成方案](cu-helper-evidence.md) | 限定版本兼容证据与未实施提案，不作为新授权或完成证明 |
 | [连接器实现与接入证据](connectors-evidence.md) | 连接器说明、固定来源与供应商研究；保留历史数量差异和未联调状态 |
 | [上游学习与后续功能台账](upstream-learning-ledger.md) | 原上游、原生上游与同类项目的固定来源、版本锚点和待验证功能清单 |
-| [未实现功能清单](unimplemented-features-backlog.md) | 原 50 项、后续功能差距及本地实现状态 |
+| [产品功能差距与验收](unimplemented-features-backlog.md) | 按用户操作去重的开发清单、14 个模块的验证范围、参照项目增量与原 50 项 |
 | [未实现功能分析与任务清单](backlog-implementation-plan.md) | 正式版与主线差异、代码入口、设计、任务分工和验收 |
 | [UI 基础整理计划](ui-foundation-plan.zh.md) | 四端组件调用、排版与状态、依赖升级优先级和单场景验证方案 |
 

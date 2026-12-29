@@ -7,7 +7,7 @@ order: 14
 
 # 功能补齐与验收清单
 
-本地候选基于 EchoFlow AgentMates `ccbbca5c8`，需求参照 cc-haha v0.9.6（`34e79af4`）及主线 `849dd388`。编号沿用[实施清单](backlog-implementation-plan.md)，不是版本号。下表说明代码入口和行为，不表示已发布、全量测试通过或两边功能完全相同。
+本文保留 EchoFlow AgentMates `ccbbca5c8` 起各批候选的验收记录，需求参照 cc-haha v0.9.6（`34e79af4`）及主线 `849dd388`。编号沿用[实施清单](backlog-implementation-plan.md)。接手时按[当前产品差距与验收](unimplemented-features-backlog.md)核对主线与待开发项。
 
 ## 第一批补齐（基于本地候选 `701bf1e4c`）
 
