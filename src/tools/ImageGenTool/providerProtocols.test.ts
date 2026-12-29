@@ -192,7 +192,8 @@ describe('image provider protocols', () => {
       const config: ImageGenerationRuntimeConfig = {
         ...nativeConfig, protocol: 'openai_images', model, baseUrl: 'https://api.openai.com/v1',
       }
-      expect(applyOpenAIImageRequestContract({ model, prompt: 'draw a cat', response_format: 'b64_json', output_format: 'webp' }, config)).toEqual({
+      const body = { model, prompt: 'draw a cat', response_format: 'b64_json', output_format: 'webp' }
+      expect(applyOpenAIImageRequestContract(body, config)).toStrictEqual({
         model, prompt: 'draw a cat', output_format: 'webp',
       })
       const form = new FormData()

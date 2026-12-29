@@ -40,8 +40,8 @@ afterEach(() => {
 describe('bundled imagegen skill', () => {
   test('enables the skill and native tools from a custom image provider without exposing its key', async () => {
     const env = buildProviderManagedEnv({
-      id: 'apismart-test', presetId: 'custom', name: 'Custom ApiSmart',
-      baseUrl: 'https://gw.apismart.ai/v1', apiKey: 'fake-apismart-image-key', apiFormat: 'openai',
+      id: 'apismart-test', presetId: 'custom', name: 'Custom ApiSmart', runtimeKind: 'anthropic_compatible',
+      baseUrl: 'https://gw.apismart.ai/v1', apiKey: 'fake-apismart-image-key', apiFormat: 'openai_chat',
       models: { main: 'test-model', haiku: 'test-model', sonnet: 'test-model', opus: 'test-model' },
       imageGeneration: { model: 'doubao-seedream-5-0', protocol: 'openai_images' },
     })
@@ -68,6 +68,7 @@ describe('bundled imagegen skill', () => {
 
     const skill = getBundledSkills().find((command) => command.name === 'imagegen')
     expect(skill).toBeDefined()
+    expect(skill?.description).toContain('Generate or edit raster images')
     expect(skill?.allowedTools).toEqual(['ImageGen', 'ImageEdit'])
     expect(skill?.isEnabled?.()).toBe(true)
 
@@ -81,6 +82,8 @@ describe('bundled imagegen skill', () => {
       .map((block) => block.text)
       .join('\n')
     expect(text).toContain('Create two poster variants')
+    expect(text).not.toContain('allowed-tools:')
+    expect(text).not.toContain('description:')
     expect(text).toContain('ImageGen')
     expect(text).toContain('ImageEdit')
     expect(text).toContain('do not retry the image tool automatically')

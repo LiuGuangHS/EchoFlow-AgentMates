@@ -1,5 +1,6 @@
 import type { ImageGenerationRuntimeConfig } from '../../services/imageGeneration/config.js'
 import type { ImageGenerationInput, PreparedInputImage } from './backend.js'
+import { appendInputImages } from './providerProtocols.js'
 
 export function isApiSmartImageConfig(config: ImageGenerationRuntimeConfig): boolean {
   if (config.kind !== 'openai_images' || !config.baseUrl) return false
@@ -36,9 +37,7 @@ export function buildApiSmartImageBodies(
     if (images.length === 0) return { ...fields }
     const form = new FormData()
     for (const [key, value] of Object.entries(fields)) form.set(key, value)
-    for (const image of images) {
-      form.append('image', new Blob([image.bytes], { type: image.mimeType }), image.fileName)
-    }
+    appendInputImages(form, 'image', images)
     return form
   })
 }

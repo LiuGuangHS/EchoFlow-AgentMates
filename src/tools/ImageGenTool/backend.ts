@@ -28,6 +28,7 @@ import { resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.j
 import { buildApiSmartImageBodies, isApiSmartImageConfig } from './apiSmart.js'
 import { downloadGeneratedImage } from './imageDownload.js'
 import {
+  appendInputImages,
   applyOpenAIImageRequestContract,
   buildImagesProtocolUrl,
   buildProtocolImageRequests,
@@ -376,13 +377,7 @@ function buildCompatibleEditBody(
   for (const [key, value] of Object.entries(values)) {
     form.set(key, String(value))
   }
-  for (const image of inputImages) {
-    form.append(
-      'image[]',
-      new Blob([image.bytes], { type: image.mimeType }),
-      image.fileName,
-    )
-  }
+  appendInputImages(form, 'image[]', inputImages)
   return form
 }
 

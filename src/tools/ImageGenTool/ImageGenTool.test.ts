@@ -64,7 +64,7 @@ describe('ImageGenTool', () => {
         expect(tool.inputSchema.safeParse({ ...input, resolution: '1k' }).success).toBe(true)
         expect(tool.inputSchema.safeParse(input).success).toBe(true)
         expect(tool.inputSchema.safeParse({ ...input, resolution: '2k' }).success).toBe(false)
-        expect(zodToJsonSchema(tool.inputSchema).properties?.resolution?.enum).toEqual(['1k'])
+        expect(zodToJsonSchema(tool.inputSchema)).toHaveProperty('properties.resolution.enum', ['1k'])
 
         process.env[IMAGE_GENERATION_MODEL_ENV_KEY] = 'gemini-3.1-flash-image'
         expect(tool.inputSchema.safeParse({ ...input, resolution: '2k' }).success).toBe(true)
@@ -88,8 +88,8 @@ describe('ImageGenTool', () => {
         expect(tool.inputSchema.safeParse({ ...input, aspect_ratio }).success).toBe(false)
       }
       const schema = zodToJsonSchema(tool.inputSchema)
-      expect(schema.properties?.aspect_ratio?.enum).toContain('4:5')
-      expect(schema.properties?.aspect_ratio?.enum).not.toContain('2:1')
+      expect(schema).toHaveProperty('properties.aspect_ratio.enum', expect.arrayContaining(['4:5']))
+      expect(schema).not.toHaveProperty('properties.aspect_ratio.enum', expect.arrayContaining(['2:1']))
       process.env[IMAGE_GENERATION_PROTOCOL_ENV_KEY] = 'xai_images'
       expect(tool.inputSchema.safeParse({ ...input, aspect_ratio: '2:1' }).success).toBe(true)
       expect(tool.inputSchema.safeParse({ ...input, aspect_ratio: '4:5' }).success).toBe(false)
@@ -118,7 +118,8 @@ describe('ImageGenTool', () => {
     expect(jsonSchema.properties).not.toHaveProperty('model')
     expect(jsonSchema.properties).not.toHaveProperty('input_images')
     expect(jsonSchema.properties).not.toHaveProperty('referenced_image_paths')
-    expect(jsonSchema.properties?.prompt).not.toHaveProperty('maxLength')
+    expect(jsonSchema).toHaveProperty('properties.prompt.type', 'string')
+    expect(jsonSchema).not.toHaveProperty('properties.prompt.maxLength')
     expect(ImageGenTool.inputSchema.parse({ prompt: 'A paper-cut fox' })).toEqual({
       prompt: 'A paper-cut fox',
       count: 1,

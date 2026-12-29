@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import type {
+  BetaContentBlockParam,
+  BetaImageBlockParam,
+  BetaTextBlockParam,
+} from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import sharp from 'sharp'
 import { normalizeImagesForAPI } from './imageValidation.js'
 import * as imageResizer from './imageResizer.js'
 import * as imageProcessor from '../tools/FileReadTool/imageProcessor.js'
+
+type ContentMessage = { message: { content: BetaContentBlockParam[] } }
 
 let processor: ReturnType<typeof spyOn>
 beforeEach(() => {
@@ -15,28 +22,36 @@ afterEach(() => processor.mockRestore())
 async function largeImage() {
   const buffer = await sharp({ create: { width: 3000, height: 60, channels: 3, background: '#339966' } }).png().toBuffer()
   return { type: 'image', source: { type: 'base64', media_type: 'image/png', data: buffer.toString('base64') },
-    cache_control: { type: 'ephemeral' } }
+    cache_control: { type: 'ephemeral' } } satisfies BetaImageBlockParam
 }
 
-async function width(image: Awaited<ReturnType<typeof largeImage>>) {
+async function width(image: BetaImageBlockParam | undefined) {
+  if (image?.source.type !== 'base64') throw new Error('Expected a base64 image')
   return (await sharp(Buffer.from(image.source.data, 'base64')).metadata()).width
+}
+
+function toolResultBlocks(block: BetaContentBlockParam | undefined) {
+  if (block?.type !== 'tool_result' || !Array.isArray(block.content)) {
+    throw new Error('Expected tool result content blocks')
+  }
+  return block.content
 }
 
 test('URL and file images count, but image-shaped tool inputs do not', async () => {
   const image = await largeImage()
-  const remote: Array<{ type: string; source: { type: string; url?: string; file_id?: string } }> =
+  const remote: BetaImageBlockParam[] =
     Array.from({ length: 19 }, () => ({ type: 'image', source: { type: 'url', url: 'https://fixture.invalid/image.png' } }))
-  const messages = [{ message: { content: [image, ...remote,
-    { type: 'tool_use', input: { content: Array.from({ length: 30 }, () => image) } },
+  const messages: ContentMessage[] = [{ message: { content: [image, ...remote,
+    { type: 'tool_use', id: 'call', name: 'fixture', input: { content: Array.from({ length: 30 }, () => image) } },
   ] } }]
   const twenty = await normalizeImagesForAPI(messages)
   expect(twenty[0]).toBe(messages[0])
   messages[0]!.message.content.push({ type: 'image', source: { type: 'file', file_id: 'fixture_file' } })
   const before = JSON.stringify(messages)
   const twentyOne = await normalizeImagesForAPI(messages)
-  const normalized = twentyOne[0]!.message.content.find(block => block.type === 'image') as typeof image
+  const normalized = twentyOne[0]!.message.content.find(block => block.type === 'image')
   expect(await width(normalized)).toBe(2000)
-  expect(normalized.cache_control).toEqual(image.cache_control)
+  expect(normalized?.cache_control).toEqual(image.cache_control)
   expect(twentyOne[0]!.message.content).toContain(remote[0])
   expect(JSON.stringify(messages)).toBe(before)
 })
@@ -56,14 +71,14 @@ test('images inside document content and MCP tool results count and are resized'
 
 test('document blocks contribute to the cloud-provider threshold only', async () => {
   const image = await largeImage()
-  const messages = [{ message: { content: [
+  const messages: ContentMessage[] = [{ message: { content: [
     ...Array.from({ length: 20 }, () => image),
     { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'fixture' } },
   ] } }]
   const firstParty = await normalizeImagesForAPI(messages)
   expect(firstParty[0]).toBe(messages[0])
   const cloud = await normalizeImagesForAPI(messages, { countDocuments: true })
-  expect(await width(cloud[0]!.message.content.find(block => block.type === 'image') as typeof image)).toBe(2000)
+  expect(await width(cloud[0]!.message.content.find(block => block.type === 'image'))).toBe(2000)
   // A later smaller request must use original pixels, not a previous 2000px result.
   const later = await normalizeImagesForAPI([{ message: { content: [image] } }])
   expect(later[0]!.message.content[0]).toBe(image)
@@ -73,43 +88,68 @@ test('an image no request can verify becomes a note instead of failing every lat
   // BMP bytes behind an image extension: tool entry points pass it through,
   // and the request snapshot is rebuilt from that same history every turn.
   const undecodable = { type: 'image', source: { type: 'base64', media_type: 'image/png',
-    data: Buffer.concat([Buffer.from('BM'), Buffer.alloc(64)]).toString('base64') } }
+    data: Buffer.concat([Buffer.from('BM'), Buffer.alloc(64)]).toString('base64') } } satisfies BetaImageBlockParam
   const valid = await largeImage()
-  const cached = { ...undecodable, cache_control: { type: 'ephemeral' } }
-  const messages = [{ message: { content: [
+  const cached: BetaImageBlockParam = { ...undecodable, cache_control: { type: 'ephemeral', ttl: '1h' } }
+  const messages: ContentMessage[] = [{ message: { content: [
     { type: 'tool_result', tool_use_id: 'read', content: [{ type: 'text', text: 'caption' }, undecodable, cached] },
     valid,
   ] } }]
   const before = JSON.stringify(messages)
   const output = await normalizeImagesForAPI(messages)
-  const tool = output[0]!.message.content[0] as { content: Array<{ type: string; text?: string; cache_control?: unknown }> }
-  expect(tool.content[0]).toEqual({ type: 'text', text: 'caption' })
-  for (const note of tool.content.slice(1)) {
-    expect(note.type).toBe('text')
+  const blocks = toolResultBlocks(output[0]?.message.content[0])
+  expect(blocks).toHaveLength(3)
+  expect(blocks[0]).toEqual({ type: 'text', text: 'caption' })
+  for (const note of blocks.slice(1)) {
+    if (note.type !== 'text') throw new Error('Expected an image omission note')
     expect(note.text).toStartWith('[Image omitted from this request: Unable to verify image dimensions')
   }
-  expect(tool.content[1]!.cache_control).toBeUndefined()
-  expect(tool.content[2]!.cache_control).toEqual(cached.cache_control)
+  expect(blocks[1]).not.toHaveProperty('cache_control')
+  expect(blocks[2]).toHaveProperty('cache_control', cached.cache_control)
   expect(output[0]!.message.content[1]).toBe(valid)
+  expect(JSON.stringify(messages)).toBe(before)
+})
+
+test('identical empty images retain their individual cache breakpoints on omission', async () => {
+  const image: BetaImageBlockParam = {
+    type: 'image', source: { type: 'base64', media_type: 'image/png', data: '' },
+  }
+  const messages: ContentMessage[] = [{ message: { content: [
+    { ...image, cache_control: { type: 'ephemeral', ttl: '5m' } },
+    { ...image, cache_control: null },
+    { ...image, cache_control: { type: 'ephemeral', ttl: '1h' } },
+  ] } }]
+  const before = JSON.stringify(messages)
+  const output = await normalizeImagesForAPI(messages)
+  const note: BetaTextBlockParam = {
+    type: 'text', text: '[Image omitted from this request: Image file is empty (0 bytes)]',
+  }
+  expect(output[0]?.message.content).toStrictEqual([
+    { ...note, cache_control: { type: 'ephemeral', ttl: '5m' } },
+    note,
+    { ...note, cache_control: { type: 'ephemeral', ttl: '1h' } },
+  ])
   expect(JSON.stringify(messages)).toBe(before)
 })
 
 test('tool screenshots retain their action units and get an adjacent current pixel grid', async () => {
   const image = await largeImage()
   const caption = '\nImage 1: 3000×60 pixels. Image pixel bounds: top-left (0,0), bottom-right (2999,59). Zoom image for inspection; action coordinates still refer to the full-screen screenshot in the tool\'s documented units.\n'
-  const messages = [{ message: { content: [
+  const messages: ContentMessage[] = [{ message: { content: [
     ...Array.from({ length: 20 }, () => image),
     { type: 'tool_result', tool_use_id: 'zoom', content: [{ type: 'text', text: caption }, image] },
   ] } }]
   const output = await normalizeImagesForAPI(messages)
-  const tool = output[0]!.message.content.find(block => block.type === 'tool_result')!
-  expect(tool.content![0]).toEqual({ type: 'text', text: caption })
-  const currentNote = tool.content![1] as { type: string; text: string }
+  const blocks = toolResultBlocks(output[0]?.message.content.find(block => block.type === 'tool_result'))
+  expect(blocks).toHaveLength(3)
+  expect(blocks[0]).toEqual({ type: 'text', text: caption })
+  const currentNote = blocks[1]
+  if (currentNote?.type !== 'text') throw new Error('Expected a current pixel grid note')
   expect(currentNote.text).toContain('2000x40 pixels')
   expect(currentNote.text).toContain('earlier 3000x60 grid require multiplying x by 1.5000 and y by 1.5000')
   expect(currentNote.text).toContain('Preserve the tool\'s action coordinate units')
-  expect(tool.content![2]!.type).toBe('image')
-  expect(tool.content![2]).not.toBe(image)
+  expect(blocks[2]?.type).toBe('image')
+  expect(blocks[2]).not.toBe(image)
 })
 
 test('separate old metadata notes are matched by their pixel grid without swapping images', async () => {
