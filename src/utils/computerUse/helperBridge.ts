@@ -71,12 +71,12 @@ function daemonRequiredError(command: string, cause?: unknown): Error {
   )
 }
 
-type HelperFn = <R>(command: string, payload: Record<string, unknown>) => Promise<R>
+type HelperFn<T> = (command: string, payload: Record<string, unknown>) => Promise<T>
 
 function overlayTargetPayload(
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (Number.isSafeInteger(payload.pid) && (payload.pid as number) > 0) {
+  if (typeof payload.pid === 'number' && Number.isSafeInteger(payload.pid) && payload.pid > 0) {
     return { pid: payload.pid }
   }
   if (typeof payload.bundleId === 'string' && payload.bundleId.trim()) {
@@ -113,8 +113,8 @@ export async function callHelper<T>(
   deps: {
     platform?: NodeJS.Platform
     cuHelperAvailable?: () => boolean
-    callDaemon?: HelperFn
-    callPy?: HelperFn
+    callDaemon?: HelperFn<T>
+    callPy?: HelperFn<T>
     overlayShow?: (payload: Record<string, unknown>) => void
     isOverlayShown?: () => boolean
     showCursorBadge?: (
@@ -127,8 +127,8 @@ export async function callHelper<T>(
 ): Promise<T> {
   const platform = deps.platform ?? process.platform
   const available = deps.cuHelperAvailable ?? isCuHelperAvailable
-  const viaDaemon = deps.callDaemon ?? (callDaemon as HelperFn)
-  const viaPython = deps.callPy ?? (callPythonHelper as HelperFn)
+  const viaDaemon: HelperFn<T> = deps.callDaemon ?? callDaemon
+  const viaPython: HelperFn<T> = deps.callPy ?? callPythonHelper
   const showOverlay = deps.overlayShow ?? overlayShow
   const overlayIsShown = deps.isOverlayShown ?? isOverlayShown
   const showBadge = deps.showCursorBadge ?? showCursorBadge
@@ -153,7 +153,7 @@ export async function callHelper<T>(
       }
     }
     try {
-      const result = await viaDaemon<T>(command, payload)
+      const result = await viaDaemon(command, payload)
       restartedDaemonForGrant = false
       return result
     } catch (err) {
@@ -175,7 +175,7 @@ export async function callHelper<T>(
     // overlay owns its own 1.5s fail-open timeout and never rejects an action.
     await showBadge(command, payload)
   }
-  return viaPython<T>(command, payload)
+  return viaPython(command, payload)
 }
 
 /** Test hook: reset daemon routing, grant-restart, and overlay target state. */

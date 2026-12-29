@@ -33,7 +33,8 @@ describe('shouldExposeComputerUseMcp', () => {
   })
 
   test('requires the packaged native runtime on Windows and Linux', () => {
-    for (const platform of ['win32', 'linux']) {
+    const platforms: NodeJS.Platform[] = ['win32', 'linux']
+    for (const platform of platforms) {
       expect(shouldExposeComputerUseMcp(platform, false, true)).toBe(true)
       expect(shouldExposeComputerUseMcp(platform, true, false)).toBe(false)
     }

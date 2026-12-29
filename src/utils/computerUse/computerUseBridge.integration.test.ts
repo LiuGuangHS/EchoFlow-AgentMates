@@ -1,48 +1,45 @@
 import { EventEmitter } from 'node:events'
-import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import type { SpawnOptions } from 'node:child_process'
+import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, test } from 'bun:test'
+import type { ScreenshotResult } from '../../vendor/computer-use-mcp/executor.js'
 import {
   __cursorBadgeIsRunning,
   __resetCursorBadgeState,
+  type CursorBadgeDependencies,
   hideCursorBadge,
   showCursorBadge,
 } from './winCursorBadge.js'
 import { callHelper } from './helperBridge.js'
 
-function childHarness() {
-  const stdout = new EventEmitter()
-  const stderr = new EventEmitter()
-  const writes: string[] = []
-  let ended = false
-  let killed = false
-  const child = new EventEmitter() as ChildProcess
-  Object.assign(child, {
-    exitCode: null,
-    stdout,
-    stderr,
-    stdin: {
-      writable: true,
-      write: (value: string) => { writes.push(value) },
-      end: () => { ended = true },
-    },
-    kill: () => {
-      killed = true
-      return true
+class CursorBadgeChild extends EventEmitter {
+  readonly exitCode = null
+  readonly stdout = new PassThrough()
+  readonly stderr = new PassThrough()
+  readonly writes: string[] = []
+  readonly stdin = new Writable({
+    write: (chunk: Buffer, _encoding, done) => {
+      this.writes.push(chunk.toString())
+      done()
     },
   })
-  Object.defineProperty(child, 'killed', { get: () => killed })
-  return { child, stdout, stderr, writes, ended: () => ended }
+  killed = false
+
+  kill() {
+    this.killed = true
+    return true
+  }
 }
 
 function dependencies(
-  spawnChild: (file: string, args: readonly string[], options: SpawnOptions) => ChildProcess,
-) {
+  spawnChild: CursorBadgeDependencies['spawnChild'],
+): CursorBadgeDependencies {
   return {
-    platform: 'win32' as const,
+    platform: 'win32',
     bootstrap: async () => {},
     command: () => ({ python: 'python.exe', script: 'cursor.py' }),
     environment: () => ({ ECHOFLOW_COMPUTER_USE_INPUT_TAG: '1234' }),
-    spawnChild: spawnChild as typeof import('node:child_process').spawn,
+    spawnChild,
   }
 }
 
@@ -60,7 +57,7 @@ afterEach(() => {
 
 describe('Windows virtual cursor process lifecycle', () => {
   test('waits for READY, forwards the action, and reuses the turn process', async () => {
-    const harness = childHarness()
+    const child = new CursorBadgeChild()
     const spawns: Array<{
       file: string
       args: readonly string[]
@@ -68,13 +65,13 @@ describe('Windows virtual cursor process lifecycle', () => {
     }> = []
     const deps = dependencies((file, args, options) => {
       spawns.push({ file, args, options })
-      return harness.child
+      return child
     })
 
     const first = showCursorBadge('click', { x: 40, y: 50, pid: 91 }, deps)
     await waitForSpawn(() => spawns.length === 1)
-    expect(harness.writes).toEqual([])
-    harness.stdout.emit('data', Buffer.from('READY\r\n'))
+    expect(child.writes).toEqual([])
+    child.stdout.emit('data', Buffer.from('READY\r\n'))
     await first
 
     expect(spawns).toHaveLength(1)
@@ -88,16 +85,16 @@ describe('Windows virtual cursor process lifecycle', () => {
         env: { ECHOFLOW_COMPUTER_USE_INPUT_TAG: '1234' },
       },
     })
-    expect(JSON.parse(harness.writes[0])).toEqual({
+    expect(JSON.parse(child.writes[0])).toEqual({
       command: 'click',
       payload: { x: 40, y: 50, pid: 91 },
       targetPid: 91,
     })
-    harness.stderr.emit('data', Buffer.from('diagnostic fixture'))
+    child.stderr.emit('data', Buffer.from('diagnostic fixture'))
 
     await showCursorBadge('move_mouse', { x: 60, y: 70 }, deps)
     expect(spawns).toHaveLength(1)
-    expect(JSON.parse(harness.writes[1])).toEqual({
+    expect(JSON.parse(child.writes[1])).toEqual({
       command: 'move_mouse',
       payload: { x: 60, y: 70 },
     })
@@ -105,18 +102,17 @@ describe('Windows virtual cursor process lifecycle', () => {
   })
 
   test('clears exited children and contains stdin write failures', async () => {
-    const harness = childHarness()
+    const child = new CursorBadgeChild()
     let spawned = false
     const starting = showCursorBadge('move_mouse', { x: 3, y: 4 }, dependencies(() => {
       spawned = true
-      return harness.child
+      return child
     }))
     await waitForSpawn(() => spawned)
-    harness.stdout.emit('data', Buffer.from('READY\n'))
+    child.stdout.emit('data', Buffer.from('READY\n'))
     await starting
 
-    const stdin = harness.child.stdin as unknown as { write: (value: string) => void }
-    stdin.write = () => { throw new Error('closed pipe') }
+    child.stdin.write = () => { throw new Error('closed pipe') }
     await expect(showCursorBadge(
       'move_mouse',
       { x: 5, y: 6 },
@@ -124,39 +120,39 @@ describe('Windows virtual cursor process lifecycle', () => {
     )).resolves.toBeUndefined()
     expect(__cursorBadgeIsRunning()).toBe(true)
 
-    harness.child.emit('exit', 0, null)
+    child.emit('exit', 0, null)
     expect(__cursorBadgeIsRunning()).toBe(false)
   })
 
   test('turn cleanup closes stdin and terminates the tracked child', async () => {
-    const harness = childHarness()
+    const child = new CursorBadgeChild()
     let spawned = false
     const running = showCursorBadge('scroll', { x: 10, y: 20 }, dependencies(() => {
       spawned = true
-      return harness.child
+      return child
     }))
     await waitForSpawn(() => spawned)
-    harness.stdout.emit('data', Buffer.from('READY\n'))
+    child.stdout.emit('data', Buffer.from('READY\n'))
     await running
 
     hideCursorBadge()
 
-    expect(harness.ended()).toBe(true)
-    expect(harness.child.killed).toBe(true)
+    expect(child.stdin.writableEnded).toBe(true)
+    expect(child.killed).toBe(true)
     expect(__cursorBadgeIsRunning()).toBe(false)
   })
 
   test('process errors and spawn failures fail open without dispatching input twice', async () => {
-    const harness = childHarness()
+    const child = new CursorBadgeChild()
     let spawned = false
     const starting = showCursorBadge('click', { x: 1, y: 2 }, dependencies(() => {
       spawned = true
-      return harness.child
+      return child
     }))
     await waitForSpawn(() => spawned)
-    harness.child.emit('error', new Error('overlay unavailable'))
+    child.emit('error', new Error('overlay unavailable'))
     await expect(starting).resolves.toBeUndefined()
-    expect(harness.writes).toEqual([])
+    expect(child.writes).toEqual([])
     expect(__cursorBadgeIsRunning()).toBe(false)
 
     await expect(showCursorBadge('click', {}, dependencies(() => {
@@ -183,28 +179,47 @@ describe('Windows virtual cursor process lifecycle', () => {
 describe('Windows helper and virtual cursor join', () => {
   test('makes the overlay ready before dispatching an injecting command', async () => {
     const order: string[] = []
-    const result = await callHelper<{ ok: boolean }>('click', { x: 8, y: 9 }, {
+    const result = await callHelper<boolean>('click', { x: 8, y: 9 }, {
       platform: 'win32',
       showCursorBadge: async (command, payload) => {
         order.push(`overlay:${command}:${payload.x},${payload.y}`)
       },
-      callPy: async () => {
+      callPy: async (command, payload) => {
+        expect(command).toBe('click')
+        expect(payload).toEqual({ x: 8, y: 9 })
         order.push('input')
-        return { ok: true }
+        return true
       },
     })
 
-    expect(result).toEqual({ ok: true })
+    expect(result).toBe(true)
     expect(order).toEqual(['overlay:click:8,9', 'input'])
   })
 
   test('does not start the overlay for a read-only Windows command', async () => {
     let overlayCalls = 0
-    await callHelper('screenshot', {}, {
+    const screenshot: ScreenshotResult = {
+      base64: '/9j/2Q==',
+      width: 800,
+      height: 600,
+      displayWidth: 1600,
+      displayHeight: 1200,
+      displayId: 2,
+      originX: -1600,
+      originY: 0,
+    }
+    const result = await callHelper<ScreenshotResult>('screenshot', {
+      displayId: 2, targetWidth: 800, targetHeight: 600,
+    }, {
       platform: 'win32',
       showCursorBadge: () => { overlayCalls++ },
-      callPy: async () => ({ image: 'fixture' }),
+      callPy: async (command, payload) => {
+        expect(command).toBe('screenshot')
+        expect(payload).toEqual({ displayId: 2, targetWidth: 800, targetHeight: 600 })
+        return screenshot
+      },
     })
     expect(overlayCalls).toBe(0)
+    expect(result).toEqual(screenshot)
   })
 })

@@ -75,7 +75,7 @@ suite('Computer Use compiled worker entrypoint', () => {
         }
       }
     `)
-    let child: ReturnType<typeof Bun.spawn> | undefined
+    let child: Bun.Subprocess<'ignore', 'pipe', 'pipe'> | undefined
     try {
       const build = await Bun.build({
         entrypoints: [entrypoint],

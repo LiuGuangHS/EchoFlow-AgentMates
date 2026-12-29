@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import type { DisplayGeometry, ScreenshotResult } from '../../vendor/computer-use-mcp/executor.js'
 import { __resetHelperBridgeState, callHelper } from './helperBridge.js'
 import {
   DaemonCommandResultUnknownError,
@@ -8,20 +9,35 @@ import {
 
 afterEach(() => __resetHelperBridgeState())
 
-const ok = async <R>() => 0 as unknown as R
+const ok = async () => true
+const displays: DisplayGeometry[] = [{
+  id: 1, displayId: 1, width: 800, height: 600, scaleFactor: 2,
+  originX: 0, originY: 0, isPrimary: true, label: 'Display 1', name: 'Display 1',
+}]
+const screenshot: ScreenshotResult = {
+  base64: '/9j/2Q==', width: 1600, height: 1200,
+  displayWidth: 800, displayHeight: 600, displayId: 1, originX: 0, originY: 0,
+}
+
+function unexpectedPythonCall(calls: string[]) {
+  return async () => {
+    calls.push('python')
+    throw new Error('unexpected Python call')
+  }
+}
 
 describe('callHelper platform routing', () => {
   test('macOS + available → DAEMON (the animated-overlay engine)', async () => {
     let used = ''
-    const r = await callHelper<string>('list_displays', {}, {
+    const result = await callHelper<DisplayGeometry[]>('list_displays', {}, {
       platform: 'darwin',
       cuHelperAvailable: () => true,
-      callDaemon: async () => { used = 'daemon'; return 'D' as never },
-      callPy: async () => { used = 'py'; return 'P' as never },
+      callDaemon: async () => { used = 'daemon'; return displays },
+      callPy: async () => { used = 'py'; return [] },
       overlayShow: () => {},
     })
     expect(used).toBe('daemon')
-    expect(r).toBe('D')
+    expect(result).toEqual(displays)
   })
 
   test('FIRST injection passes the explicit target to overlay_show', async () => {
@@ -38,10 +54,10 @@ describe('callHelper platform routing', () => {
 
   test('select_text initiates overlay feedback without blocking daemon dispatch', async () => {
     const events: string[] = []
-    await callHelper('select_text', { element_index: 'g1:2', text: 'hello' }, {
+    await callHelper('select_text', { index: 'g1:2', text: 'hello' }, {
       platform: 'darwin',
       cuHelperAvailable: () => true,
-      callDaemon: async () => { events.push('dispatch'); return true as never },
+      callDaemon: async () => { events.push('dispatch'); return { location: 0, length: 5 } },
       isOverlayShown: () => false,
       overlayShow: () => { events.push('overlay') },
     })
@@ -96,28 +112,29 @@ describe('callHelper platform routing', () => {
 
   test('read-only command does NOT show the overlay', async () => {
     let shown = 0
-    await callHelper('screenshot', {}, {
+    const result = await callHelper<ScreenshotResult>('screenshot', {}, {
       platform: 'darwin',
       cuHelperAvailable: () => true,
-      callDaemon: ok,
+      callDaemon: async () => screenshot,
       isOverlayShown: () => false,
       overlayShow: () => { shown++ },
       callFrontmost: async () => ({ bundleId: 'com.apple.Safari' }),
     })
     expect(shown).toBe(0)
+    expect(result).toEqual(screenshot)
   })
 
   test('overlay show never blocks the injection dispatch', async () => {
     let dispatched = false
-    const r = await callHelper<string>('click', {}, {
+    const result = await callHelper<boolean>('click', { x: 1, y: 2 }, {
       platform: 'darwin',
       cuHelperAvailable: () => true,
-      callDaemon: async () => { dispatched = true; return 'D' as never },
+      callDaemon: async () => { dispatched = true; return true },
       isOverlayShown: () => false,
       overlayShow: () => {},
     })
     expect(dispatched).toBe(true)
-    expect(r).toBe('D')
+    expect(result).toBe(true)
   })
 
   test('callers cannot disable the authenticated daemon path', async () => {
@@ -126,7 +143,7 @@ describe('callHelper platform routing', () => {
     await callHelper('type_text', { text: 'x' }, {
       platform: 'darwin',
       cuHelperAvailable: () => true,
-      callDaemon: async () => { calls.push('daemon'); return true as never },
+      callDaemon: async () => { calls.push('daemon'); return true },
       isOverlayShown: () => true,
       overlayShow: () => { shown++ },
     })
@@ -136,13 +153,13 @@ describe('callHelper platform routing', () => {
 
   test('daemon INFRA failure fails closed without a one-shot CLI fallback', async () => {
     const calls: string[] = []
-    await expect(callHelper<string>('type_text', { text: 'hello' }, {
-        platform: 'darwin',
-        cuHelperAvailable: () => true,
-        callDaemon: async () => { calls.push('daemon'); throw new DaemonUnavailableError('no daemon') },
-        callPy: async () => { calls.push('python'); return 'P' as never },
-        overlayShow: () => {},
-      })).rejects.toThrow(/native_daemon_required: type_text/)
+    await expect(callHelper('type_text', { text: 'hello' }, {
+      platform: 'darwin',
+      cuHelperAvailable: () => true,
+      callDaemon: async () => { calls.push('daemon'); throw new DaemonUnavailableError('no daemon') },
+      callPy: unexpectedPythonCall(calls),
+      overlayShow: () => {},
+    })).rejects.toThrow(/native_daemon_required: type_text/)
     expect(calls).toEqual(['daemon'])
   })
 
@@ -153,7 +170,7 @@ describe('callHelper platform routing', () => {
         platform: 'darwin',
         cuHelperAvailable: () => true,
         callDaemon: async () => { calls.push('daemon'); throw new DaemonUnavailableError('no daemon') },
-        callPy: async () => { calls.push('python'); return 0 as never },
+        callPy: unexpectedPythonCall(calls),
         overlayShow: () => {},
         callFrontmost: async () => null,
       }),
@@ -183,7 +200,7 @@ describe('callHelper platform routing', () => {
             calls.push('daemon')
             throw new DaemonUnavailableError('failed before dispatch')
           },
-          callPy: async () => { calls.push('python'); return 0 as never },
+          callPy: unexpectedPythonCall(calls),
           overlayShow: () => {},
           callFrontmost: async () => null,
         }),
@@ -201,7 +218,7 @@ describe('callHelper platform routing', () => {
         calls.push('daemon')
         throw new DaemonUnavailableError('failed before dispatch')
       },
-      callPy: async () => { calls.push('python'); return 'PY' as never },
+      callPy: unexpectedPythonCall(calls),
       overlayShow: () => {},
       callFrontmost: async () => null,
     }
@@ -225,7 +242,7 @@ describe('callHelper platform routing', () => {
             'cu-helper daemon command click timed out; execution result is unknown',
           )
         },
-        callPy: async () => { calls.push('python'); return 0 as never },
+        callPy: unexpectedPythonCall(calls),
         overlayShow: () => {},
         callFrontmost: async () => null,
       }),
@@ -245,7 +262,7 @@ describe('callHelper platform routing', () => {
             'cu-helper daemon socket closed; execution result is unknown',
           )
         },
-        callPy: async () => { calls.push('python'); return 0 as never },
+        callPy: unexpectedPythonCall(calls),
         overlayShow: () => {},
         callFrontmost: async () => null,
       }),
@@ -262,11 +279,11 @@ describe('callHelper platform routing', () => {
     const calls: string[] = []
     let restarts = 0
     await expect(
-      callHelper<string>('click', { x: 1, y: 2 }, {
+      callHelper('click', { x: 1, y: 2 }, {
         platform: 'darwin',
         cuHelperAvailable: () => true,
         callDaemon: async () => { calls.push('daemon'); throw new Error('not_trusted: Accessibility permission is required') },
-        callPy: async () => { calls.push('python'); return 'P' as never },
+        callPy: unexpectedPythonCall(calls),
         overlayShow: () => {},
         callFrontmost: async () => null,
         shutdownDaemon: () => { restarts++ },
@@ -283,7 +300,7 @@ describe('callHelper platform routing', () => {
       cuHelperAvailable: () => true,
       callDaemon: async () => {
         if (fail) throw new Error('not_trusted')
-        return 'OK' as never
+        return true
       },
       overlayShow: () => {},
       callFrontmost: async () => null,
@@ -307,7 +324,7 @@ describe('callHelper platform routing', () => {
       platform: 'darwin' as const,
       cuHelperAvailable: () => true,
       callDaemon: async () => { calls.push('daemon'); throw new DaemonUnavailableError('no daemon') },
-      callPy: async () => { calls.push('python'); return 'P' as never },
+      callPy: unexpectedPythonCall(calls),
       overlayShow: () => {},
       callFrontmost: async () => null,
     }
@@ -325,8 +342,8 @@ describe('callHelper platform routing', () => {
       await callHelper(command, {}, {
         platform: 'darwin',
         cuHelperAvailable: () => true,
-        callDaemon: async () => { calls.push('daemon'); return 0 as never },
-        callPy: async () => { calls.push('python'); return 0 as never },
+        callDaemon: async () => { calls.push('daemon'); return true },
+        callPy: unexpectedPythonCall(calls),
         overlayShow: () => {},
       })
     }
@@ -336,28 +353,29 @@ describe('callHelper platform routing', () => {
   test('macOS without cu-helper fails closed and never calls Python', async () => {
     const calls: string[] = []
     await expect(
-      callHelper('cmd', {}, {
+      callHelper('list_displays', {}, {
         platform: 'darwin',
         cuHelperAvailable: () => false,
-        callDaemon: async () => { calls.push('daemon'); return 0 as never },
-        callPy: async () => { calls.push('python'); return 0 as never },
+        callDaemon: async () => { calls.push('daemon'); return displays },
+        callPy: unexpectedPythonCall(calls),
         overlayShow: () => {},
       }),
     ).rejects.toThrow(/native_helper_unavailable/)
     expect(calls).toEqual([])
   })
 
-  test('Windows always uses the Python helper', async () => {
+  test('the legacy Windows bridge routes to the Python helper', async () => {
     let used = ''
-    await callHelper('cmd', {}, {
+    const result = await callHelper<DisplayGeometry[]>('list_displays', {}, {
       platform: 'win32',
       cuHelperAvailable: () => true,
-      callDaemon: async () => { used = 'daemon'; return 0 as never },
-      callPy: async () => { used = 'py'; return 0 as never },
+      callDaemon: async () => { used = 'daemon'; return [] },
+      callPy: async () => { used = 'py'; return displays },
       overlayShow: () => {},
       showCursorBadge: () => {},
     })
     expect(used).toBe('py')
+    expect(result).toEqual(displays)
   })
 
   test('Windows prepares the virtual cursor before dispatching an injecting command', async () => {
@@ -366,7 +384,7 @@ describe('callHelper platform routing', () => {
     let shownPayload: Record<string, unknown> = {}
     await callHelper('click', { x: 1, y: 2 }, {
       platform: 'win32',
-      callPy: async () => { events.push('action'); return true as never },
+      callPy: async () => { events.push('action'); return true },
       showCursorBadge: async (command, payload) => {
         events.push('overlay:start')
         shownCommand = command
@@ -384,10 +402,14 @@ describe('callHelper platform routing', () => {
     // A badge on `screenshot` would claim the agent is holding the mouse
     // during a turn that never touches it.
     let badges = 0
-    for (const command of ['screenshot', 'list_displays', 'read_clipboard']) {
+    for (const [command, result] of [
+      ['screenshot', screenshot],
+      ['list_displays', displays],
+      ['read_clipboard', 'fixture'],
+    ] as const) {
       await callHelper(command, {}, {
         platform: 'win32',
-        callPy: ok,
+        callPy: async () => result,
         showCursorBadge: () => { badges += 1 },
       })
     }
@@ -425,7 +447,7 @@ describe('callHelper platform routing', () => {
     await callHelper('type', { text: 'hi' }, {
       platform: 'darwin',
       cuHelperAvailable: () => true,
-      callDaemon: async (c, p) => { seen = { c, p }; return 0 as never },
+      callDaemon: async (c, p) => { seen = { c, p }; return true },
       overlayShow: () => {},
       callFrontmost: async () => null,
     })

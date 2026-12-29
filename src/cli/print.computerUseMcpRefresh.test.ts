@@ -3,24 +3,31 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import type { Tool, Tools, ToolPermissionContext } from '../Tool.js'
+import { streamJsonOptions } from './__tests__/headlessFixtures.js'
+import type { Tool, ToolPermissionContext } from '../Tool.js'
 import type { ConnectedMCPServer, ScopedMcpServerConfig } from '../services/mcp/types.js'
 import type { QueryParams } from '../query.js'
 
+const previousPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+if (!previousPlatform) throw new Error('Missing process.platform descriptor')
 const home = mkdtempSync(join(tmpdir(), 'print-computer-use-refresh-'))
 const originalEnv = { ...process.env }
-const buildMacros = globalThis as { MACRO?: unknown }
-const previousMacro = buildMacros.MACRO
-buildMacros.MACRO = { VERSION: 'fixture', BUILD_TIME: 'fixture' }
+const previousMacro = Object.getOwnPropertyDescriptor(globalThis, 'MACRO')
+Object.defineProperty(globalThis, 'MACRO', {
+  configurable: true,
+  writable: true,
+  value: { VERSION: 'fixture', BUILD_TIME: 'fixture' },
+})
 for (const key of Object.keys(process.env)) delete process.env[key]
 Object.assign(process.env, createSandboxedTestEnvironment(home, {
   CLAUDE_CODE_SIMPLE: '1', ANTHROPIC_API_KEY: 'fixture-computer-use-key',
   CLAUDE_COMPUTER_USE_ENABLED: 'true',
 }, originalEnv))
-const previousPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
 Object.defineProperty(process, 'platform', { ...previousPlatform, value: 'darwin' })
 
 const mcpClient = await import('../services/mcp/client.js')
+const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+const { MCPTool } = await import('../tools/MCPTool/MCPTool.js')
 const helperBridge = await import('../utils/computerUse/cuHelperBridge.js')
 const queryModule = await import('../query.js')
 const { __runHeadlessStreamingForTests, canBatchWith } = await import('./print.js')
@@ -60,7 +67,7 @@ afterAll(() => {
   invalidateComputerUseSkillGate()
   if (addedComputerUseSkill) {
     clearBundledSkills()
-    for (const command of previousBundledSkills) registerBundledSkill(command as never)
+    for (const command of previousBundledSkills) registerBundledSkill(command)
   }
   settingsCache.resetSettingsCache()
   if (previousSettings) settingsCache.setSessionSettingsCache(previousSettings)
@@ -74,8 +81,8 @@ afterAll(() => {
   Object.defineProperty(process, 'platform', previousPlatform)
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, originalEnv)
-  if (previousMacro === undefined) delete buildMacros.MACRO
-  else buildMacros.MACRO = previousMacro
+  if (previousMacro) Object.defineProperty(globalThis, 'MACRO', previousMacro)
+  else Reflect.deleteProperty(globalThis, 'MACRO')
   rmSync(home, { recursive: true, force: true })
 })
 
@@ -92,22 +99,28 @@ test('explicit desktop requests do not batch with general prompts', () => {
 })
 
 test('headless refresh honors explicit Computer Use and keeps ordinary turns independent', async () => {
-  const names = ['mcp__computer-use__js', 'mcp__computer-use__js_reset']
-  const nativeTools = names.map(name => ({ name, isReadOnly: () => true })) as Tools
-  const unrelated = { name: 'mcp__business__lookup', isReadOnly: () => true } as Tool
+  const names = ['mcp__computer-use__js', 'mcp__computer-use__js_reset'] as const
+  const readOnlyTool = (name: string): Tool => ({ ...MCPTool, name, isReadOnly: () => true })
+  const nativeTools = names.map(readOnlyTool)
+  const unrelated = readOnlyTool('mcp__business__lookup')
   const config: ScopedMcpServerConfig = { type: 'stdio', command: 'fixture', args: [], scope: 'dynamic' }
   const connected = (connectionConfig: ScopedMcpServerConfig): ConnectedMCPServer => ({
     name: 'computer-use', type: 'connected', config: connectionConfig,
-    client: {} as ConnectedMCPServer['client'], capabilities: {}, cleanup: async () => {},
+    client: new Client({ name: 'computer-use', version: '1' }),
+    capabilities: {}, cleanup: async () => {},
   })
   const helper = spyOn(helperBridge, 'resolveLaunchableCuHelperBinary').mockReturnValue('/fixture/cu-helper')
-  const initialConnect = spyOn(mcpClient, 'connectToServer').mockImplementation(async (name, connectionConfig) => {
-    expect(name).toBe('computer-use')
-    return connected(connectionConfig)
-  })
+  const connect = Object.assign(
+    async (name: string, connectionConfig: ScopedMcpServerConfig) => {
+      expect(name).toBe('computer-use')
+      return connected(connectionConfig)
+    },
+    { cache: mcpClient.connectToServer.cache },
+  )
+  const initialConnect = spyOn(mcpClient, 'connectToServer').mockImplementation(connect)
   const fetchTools = spyOn(mcpClient, 'fetchToolsForClient').mockResolvedValue(nativeTools)
-  const reconnect = spyOn(mcpClient, 'reconnectMcpServerImpl').mockImplementation(async (name, connectionConfig) => ({
-    name, client: connected(connectionConfig), tools: nativeTools, commands: [], resources: [],
+  const reconnect = spyOn(mcpClient, 'reconnectMcpServerImpl').mockImplementation(async (_name, connectionConfig) => ({
+    client: connected(connectionConfig), tools: nativeTools, commands: [], resources: [],
   }))
   const retire = spyOn(mcpClient, 'clearServerCache').mockResolvedValue()
   const snapshots: Array<{
@@ -124,7 +137,7 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
       permissions: params.toolUseContext.getAppState().toolPermissionContext,
     })
     yield createAssistantMessage({ content: 'fixture completed' })
-    return { reason: 'completed' } as never
+    return { reason: 'completed' }
   })
   let state = getDefaultAppState()
   state = {
@@ -132,10 +145,11 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
     toolPermissionContext: {
       ...state.toolPermissionContext,
       alwaysAllowRules: { cliArg: ['Read', ...names] },
-      alwaysDenyRules: { session: [names[1]!] },
+      alwaysDenyRules: { session: [names[1]] },
     },
     mcp: {
       ...state.mcp,
+      pluginReconnectKey: 3,
       clients: [{ name: 'business', type: 'pending', config }],
       tools: [...nativeTools, unrelated],
     },
@@ -149,9 +163,14 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
   const input = new Stream<string>()
   const output = __runHeadlessStreamingForTests(
     new StructuredIO(input), [], commands, [...nativeTools, unrelated], [],
-    (async () => ({ behavior: 'allow', updatedInput: {} })) as never,
+    async () => ({ behavior: 'allow', updatedInput: {} }),
     {}, () => state, update => { state = update(state) }, [],
-    { outputFormat: 'stream-json', computerUse: true, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' } as never,
+    {
+      ...streamJsonOptions,
+      computerUse: true,
+      systemPrompt: 'fixture',
+      userSpecifiedModel: 'claude-sonnet-4-5',
+    },
   )
   const iterator = output[Symbol.asyncIterator]()
   async function submit(text: string) {
@@ -165,8 +184,10 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
     }
   }
   async function turn(text: string) {
+    const index = snapshots.length
     expect((await submit(text)).is_error).toBe(false)
-    return snapshots.at(-1)!
+    expect(snapshots).toHaveLength(index + 1)
+    return snapshots[index]
   }
   try {
     const off = await turn('before enablement')
@@ -184,16 +205,16 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
 
     writeFileSync(getComputerUseConfigPath(), '{"enabled":true}')
     const on = await turn('after enabling Computer Use')
-    expect(on.tools).toContain(names[0]!)
-    expect(on.tools).not.toContain(names[1]!)
-    expect(on.permissions.alwaysDenyRules.session).toEqual([names[1]!])
+    expect(on.tools).toContain(names[0])
+    expect(on.tools).not.toContain(names[1])
+    expect(on.permissions.alwaysDenyRules.session).toEqual([names[1]])
     expect(on.permissions.alwaysAllowRules.cliArg).toEqual(['Read', ...names])
     expect(on.commands).toContain('computer-use')
     expect(initialConnect).toHaveBeenCalledTimes(1)
     expect(fetchTools).toHaveBeenCalledTimes(1)
 
     const native = await turn(explicit)
-    expect(native.tools).toContain(names[0]!)
+    expect(native.tools).toContain(names[0])
     expect(native.tools.every(name => name.startsWith('mcp__computer-use__') || name === 'AskUserQuestion')).toBe(true)
 
     const slash = await turn('/computer-use Open Calculator')
@@ -216,7 +237,7 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
     // its empty inventory rather than remaining permanently tool-less.
     state = { ...state, mcp: { ...state.mcp, tools: [unrelated] } }
     const refreshed = await turn('recover the prewarmed empty tool inventory')
-    expect(refreshed.tools).toContain(names[0]!)
+    expect(refreshed.tools).toContain(names[0])
     expect(reconnect).toHaveBeenCalledTimes(1)
 
     writeFileSync(getComputerUseConfigPath(), '{"enabled":false}')
@@ -225,6 +246,7 @@ test('headless refresh honors explicit Computer Use and keeps ordinary turns ind
     expect(disabled.commands).not.toContain('computer-use')
     expect(disabled.permissions.alwaysAllowRules.cliArg).toEqual(['Read'])
     expect(retire).toHaveBeenCalledTimes(1)
+    expect(state.mcp.pluginReconnectKey).toBe(3)
     for (const snapshot of snapshots.filter(snapshot => snapshot !== native && snapshot !== slash)) expect(snapshot.tools).toContain(unrelated.name)
     expect(state.mcp.clients.map(client => client.name)).toEqual(['business'])
   } finally {

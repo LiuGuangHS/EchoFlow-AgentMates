@@ -116,6 +116,43 @@ describe('resolveStoredComputerUseConfig', () => {
     })
   })
 
+  test('preserves legacy metadata while normalizing app labels and partial flags', () => {
+    const app = {
+      bundleId: '  dev.fixture.Editor ',
+      displayName: ' Editor ',
+      authorizedAt: '2026-01-01',
+      legacyField: 'retained',
+    }
+    const grantFlags = { clipboardRead: false, systemKeyCombos: true, futureFlag: 'keep' }
+    const config = parseStoredComputerUseConfig({
+      enabled: false, authorizedApps: [app], grantFlags, pythonPath: null, future: { value: 1 },
+    })
+    expect(config).toEqual({
+      enabled: false,
+      authorizedApps: [{ ...app, bundleId: 'dev.fixture.Editor', displayName: 'Editor' }],
+      grantFlags,
+      pythonPath: null,
+      future: { value: 1 },
+    })
+    expect(config?.authorizedApps?.[0]).not.toBe(app)
+    expect(config?.grantFlags).not.toBe(grantFlags)
+    expect(parseStoredComputerUseConfig({})).toEqual({})
+  })
+
+  test('rejects malformed known fields even alongside valid legacy data', () => {
+    const app = { bundleId: 'dev.fixture.Editor', displayName: 'Editor' }
+    for (const fields of [
+      { authorizedApps: [app, { ...app, authorizedAt: false }] },
+      { authorizedApps: [app, { ...app, displayName: '  ' }] },
+      { grantFlags: [] },
+      { grantFlags: { clipboardRead: null } },
+      { grantFlags: { systemKeyCombos: 'false' } },
+      { pythonPath: 1 },
+    ]) {
+      expect(parseStoredComputerUseConfig({ enabled: true, ...fields })).toBeNull()
+    }
+  })
+
   test('legacy pre-authorizations no longer restrict app categories after global consent', () => {
     expect(
       buildPreAuthorizedAppGrants([

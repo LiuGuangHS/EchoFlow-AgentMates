@@ -46,6 +46,15 @@ import type {
   TeachStepRequest,
 } from "./types.js";
 
+type LegacyInputAdapter = ComputerUseHostAdapter & {
+  executor: { capabilities: { platform: 'darwin' | 'win32' } }
+}
+
+function supportsLegacyInput(adapter: ComputerUseHostAdapter): adapter is LegacyInputAdapter {
+  const { platform } = adapter.executor.capabilities
+  return platform === 'darwin' || platform === 'win32'
+}
+
 /**
  * Finder is never hidden by the hide loop (hiding Finder kills the Desktop),
  * so it's always a valid frontmost.
@@ -1433,7 +1442,7 @@ type TeachStepOutcome =
  */
 async function executeTeachStep(
   step: ValidatedTeachStep,
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
 ): Promise<TeachStepOutcome> {
@@ -1558,7 +1567,7 @@ async function appendTeachScreenshot(
  * On Next, execute `actions[]` with `computer_batch` semantics.
  */
 async function handleTeachStep(
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   args: Record<string, unknown>,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
@@ -1626,7 +1635,7 @@ async function handleTeachStep(
  *   {stepsCompleted, results: [...]} + screenshot       — all steps ran
  */
 async function handleTeachBatch(
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   args: Record<string, unknown>,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
@@ -1981,7 +1990,7 @@ async function handleZoom(
 
 /** Shared handler for all five click variants. */
 async function handleClickVariant(
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   args: Record<string, unknown>,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
@@ -2175,7 +2184,7 @@ async function handleType(
 }
 
 async function handleKey(
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   args: Record<string, unknown>,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
@@ -2617,7 +2626,7 @@ async function handleCursorPosition(
  * blocklist check as key.
  */
 async function handleHoldKey(
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   args: Record<string, unknown>,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
@@ -2780,7 +2789,7 @@ interface BatchActionResult {
  * based on a new screenshot, it ends the batch and screenshots separately.
  */
 async function handleComputerBatch(
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   args: Record<string, unknown>,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
@@ -2897,7 +2906,7 @@ function firstTextContent(r: CuCallToolResult): string {
 async function dispatchAction(
   name: string,
   a: Record<string, unknown>,
-  adapter: ComputerUseHostAdapter,
+  adapter: LegacyInputAdapter,
   overrides: ComputerUseOverrides,
   subGates: CuSubGates,
 ): Promise<CuCallToolResult> {
@@ -2993,6 +3002,10 @@ export async function handleToolCall(
       "Computer control is disabled in Settings. Enable it and try again.",
       "other",
     );
+  }
+
+  if (!supportsLegacyInput(adapter)) {
+    return errorResult('Use the desktop tool on Linux.', 'feature_unavailable')
   }
 
   // ─── Gate 2: TCC ─────────────────────────────────────────────────────
