@@ -66,14 +66,14 @@ vi.mock('@/components/composite/DirectoryPicker', () => ({
   ),
 }))
 
-import { ProjectEditorModal } from './ProjectEditorModal'
+import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
 
 function CreateHarness({
   onSubmit,
   onSourceFolderChange,
 }: {
-  onSubmit: ReturnType<typeof vi.fn>
-  onSourceFolderChange: ReturnType<typeof vi.fn>
+  onSubmit: (submission: ProjectEditorSubmission) => void | Promise<void>
+  onSourceFolderChange: (path: string) => void
 }) {
   const [sourceFolder, setSourceFolder] = useState('')
 

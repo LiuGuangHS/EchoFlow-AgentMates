@@ -84,9 +84,14 @@ const desktopNativeExactPaths = new Set([
   ...macEntitlements,
   'bun.lock',
   'package.json',
+  // Desktop storage migration transitively imports WhatsApp and its dependencies.
+  'adapters/bun.lock',
+  'adapters/package.json',
   'desktop/bun.lock',
   'desktop/package.json',
   'desktop/package-lock.json',
+  // Electron inherits the renderer's compiler options.
+  'desktop/tsconfig.json',
   'desktop/electron/tsconfig.json',
   'desktop/scripts/build-macos-arm64.sh',
   'desktop/scripts/build-windows-x64.ps1',
@@ -293,8 +298,8 @@ const persistencePrefixes = [
   'scripts/quality-gate/persistence-upgrade',
 ]
 
-const rootTestInputs = new Set(['bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])
-const rootSupportPrefixes = ['runtime/', 'tests/', 'stubs/', 'fixtures/']
+const rootTestInputs = new Set(['package.json', 'bun.lock', 'bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])
+const rootSupportPrefixes = ['runtime/', 'tests/', 'stubs/', 'fixtures/', 'patches/']
 const windowsInstallerInputs = new Set(['desktop/build/build-scope.cmd', 'desktop/build/installer-scope.cpp'])
 
 const policyPrefixes = [
@@ -333,7 +338,6 @@ const policyExactPaths = new Set([
   'CONTRIBUTING.md',
   'docs/en/internals/contributing.md',
   'docs/internals/contributing.md',
-  'package.json',
   'brand/product.json',
   'brand/README.md',
   'scripts/pr/brand-policy-audit.ts',

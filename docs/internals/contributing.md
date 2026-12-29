@@ -84,9 +84,13 @@ PR 和主线在 `local_index_checks` 为真时，由 `policy-enforcement` 单独
 
 ### 可选的根项目类型比较
 
-`check:policy` 测试比较工具本身。nightly 的 `type-diagnostics` 以候选的第一父提交 `HEAD^1` 为基线，结果仅供排查，日志见 `artifacts/type-diagnostics.log`。旧版发布候选缺少比较脚本时，nightly 跳过这项诊断。
+根项目的 `tsconfig.json` 一次检查 CLI、服务端、harness 和实际导入的跨工程源码。`check:policy` 测试比较工具本身。nightly 的 `type-diagnostics` 以候选的第一父提交 `HEAD^1` 为基线，结果仅供排查，日志见 `artifacts/type-diagnostics.log`。旧版发布候选缺少比较脚本时，nightly 跳过这项诊断。
 
-本地复验时，两边使用相同的 Node、TypeScript 和同一次安装的依赖。在两个检出目录中，按各自项目的相对路径放置根目录及所需子项目的 `node_modules`。使用真实目录或逐文件硬链接，避免整目录软链接把解析路径指向另一份检出。
+根工程、IM adapters 和桌面共用根目录的 TypeScript 7.1.2，各自保留独立配置。`check:adapters` 先检查 `adapters/tsconfig.json`。桌面开发先在根目录、`adapters/` 和 `desktop/` 分别运行 `bun install --frozen-lockfile`。进入 `desktop/` 后用 `bun run typecheck` 检查 renderer，用 `bun run typecheck:electron` 检查 Electron。CI 由构建中的 `tsc -b` 检查 renderer。桌面本地 TypeScript 6.0.3 供 ESLint 解析器和使用旧版编译器 API 的测试加载。
+
+移动端与站点按各自锁文件运行 `typecheck`，站点先生成文档清单。编辑器按工程选择语言服务。桌面使用根目录的原生 TypeScript 7 服务可与 CI 对齐。
+
+本地复验时，两边使用相同的 Node、TypeScript 和同一次冻结安装的依赖。在两个检出目录中，按各自项目的相对路径放置根目录及所需子项目的 `node_modules`。使用真实目录或逐文件硬链接，避免整目录软链接把解析路径指向另一份检出。v3 基线记录比较脚本的摘要。编译器版本、比较脚本或基线格式变化时重新生成。
 
 从候选根目录运行下列命令。将 `BASE_DIR` 设为干净基线检出的绝对路径，`BASE_SHA` 设为预期的完整基线提交，`TYPE_BASELINE` 设为尚不存在的临时 JSON 文件的绝对路径。两次都使用候选的比较脚本，旧基线也可参与。
 
@@ -96,13 +100,18 @@ PR 和主线在 `local_index_checks` 为真时，由 `policy-enforcement` 单独
   candidate="$PWD"
   export PR_BASE_REF="$BASE_SHA"
   cd "$BASE_DIR"
-  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" --write-baseline "$TYPE_BASELINE"
+  migration=()
+  if [[ "$(node -p 'require("./package.json").devDependencies.typescript')" != "$(node -p 'require(process.argv[1]).devDependencies.typescript' "$candidate/package.json")" ]]; then
+    migration=(--compiler-options-from "$candidate/tsconfig.json")
+  fi
+  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
+    --write-baseline "$TYPE_BASELINE" "${migration[@]}"
   cd "$candidate"
   bun run check:types --baseline "$TYPE_BASELINE"
 )
 ```
 
-核对输入文件的增删、诊断总数和新增数。出现新增诊断时，本地比较命令以非零状态退出。`0 new` 时总数仍可能包含已有诊断。
+跨本次升级时，`--compiler-options-from` 仅转换旧版根路径、严格模式默认值与 TypeScript 扩展名选项。基线沿用原有文件范围和路径映射。核对入口、传递源码和依赖的增删，排查范围收窄警告。来源、工程、编译选项或已安装依赖不匹配时重新核实环境。出现新增诊断时，本地比较命令以非零状态退出。`0 new` 时总数仍可能包含已有诊断。
 
 ### 本机 Push 前提醒
 

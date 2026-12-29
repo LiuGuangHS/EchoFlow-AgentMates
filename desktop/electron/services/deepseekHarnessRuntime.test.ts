@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { DeepSeekHarnessRuntime, deepSeekHarnessRoot, type DeepSeekHarnessChild } from './deepseekHarnessRuntime'
 
 class FakeChild extends EventEmitter {
@@ -15,9 +15,9 @@ class FakeChild extends EventEmitter {
 
 let root = ''
 let children: FakeChild[] = []
-let spawn: ReturnType<typeof vi.fn>
-let reservePort: ReturnType<typeof vi.fn>
-let waitForUrl: ReturnType<typeof vi.fn>
+let spawn: Mock
+let reservePort: Mock<() => Promise<number>>
+let waitForUrl: Mock<() => Promise<void>>
 
 type RuntimeDepsOverrides = NonNullable<ConstructorParameters<typeof DeepSeekHarnessRuntime>[0]['deps']>
 

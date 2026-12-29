@@ -11,6 +11,12 @@ import { localCheckCommands } from './local-checks'
 // The scope job also runs the base revision of this file against the candidate.
 // Assert only the protections that have previously disappeared during integration.
 test.each([
+  ['desktop/tsconfig.json', { desktop: true, desktopNative: true }],
+  ['package.json', { policy: true, server: true, adapters: true, desktopNative: true }],
+  ['bun.lock', { policy: true, server: true, adapters: true, desktopNative: true }],
+  ['patches/react-reconciler-types-0.33.1.patch', { policy: true, server: true }],
+  ['scripts/pr/type-diagnostics.ts', { policy: true }],
+  ['scripts/pr/type-diagnostics.test.ts', { policy: true }],
   ['desktop/sidecars/launcherRouting.ts', { desktopNative: true }],
   ['desktop/sidecars/voiceWorker.test.ts', { desktop: true, desktopNative: true }],
   ['desktop/build/installer.nsh', { persistence: true }],
@@ -106,6 +112,7 @@ test('keeps regression suites in the policy command', () => {
     './scripts/pr/change-policy.test.ts',
     './scripts/pr/selection-regressions.test.ts',
     './scripts/pr/quality-contract.test.ts',
+    './scripts/pr/type-diagnostics.test.ts',
     './scripts/pr/windows-installer-upgrade.test.ts',
     './scripts/standalone-deploy-policy.test.ts',
     './scripts/quality-gate/package-smoke/upgrade.test.ts',

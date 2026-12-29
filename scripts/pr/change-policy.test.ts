@@ -399,6 +399,14 @@ describe('evaluateChangePolicy', () => {
     expect(result.missingTestSignals).toEqual(['Adapter product files changed without a matching adapter test file in the PR: adapters/telegram'])
   })
 
+  test.each(['adapters/package.json', 'adapters/bun.lock'])(
+    'checks the desktop storage migration dependency when %s changes', file => {
+      expect(evaluateChangePolicy([file]).checks).toMatchObject({
+        adapters: true, desktopNative: true, desktop: false, persistence: true,
+      })
+    },
+  )
+
   test('requires a regression for every changed adapter, including common', () => {
     const files = [
       'adapters/common/chat-runtime.ts',

@@ -358,9 +358,10 @@ describe('feature quality contract', () => {
 
     // Packaging already builds Electron; retain every other standalone host check.
     expect(electronChecks.at(-1)).toBe('bun run build:electron')
+    expect(desktop['typecheck:electron']).toBe('node ../node_modules/typescript/bin/tsc -p electron/tsconfig.json')
     expect(electronChecks.slice(0, -1)).toEqual([
       'bun run test:package:dir',
-      'node ./node_modules/typescript/bin/tsc -p electron/tsconfig.json',
+      'bun run typecheck:electron',
       'bun test ./electron',
     ])
     expect(desktop['electron:build'].split(' && ')).toEqual([
