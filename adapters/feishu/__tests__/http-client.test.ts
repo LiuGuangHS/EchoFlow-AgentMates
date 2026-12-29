@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import sdk from '@larksuiteoapi/node-sdk/package.json'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -83,9 +84,6 @@ describe('Feishu SDK HTTP proxy transport', () => {
       'npm_config_proxy', 'npm_config_http_proxy', 'npm_config_https_proxy', 'npm_config_no_proxy',
       'NPM_CONFIG_PROXY', 'NPM_CONFIG_HTTP_PROXY', 'NPM_CONFIG_HTTPS_PROXY', 'NPM_CONFIG_NO_PROXY',
     ]
-    const saved = new Map(keys.map(key => [key, process.env[key]]))
-    for (const key of keys) process.env[key] = ''
-    process.env.NO_PROXY = process.env.no_proxy = '*'
     const server = Bun.serve({
       hostname: '127.0.0.1', port: 0,
       async fetch(request) {
@@ -96,7 +94,10 @@ describe('Feishu SDK HTTP proxy transport', () => {
         })
       },
     })
+    const saved = new Map(keys.map(key => [key, process.env[key]]))
     try {
+      for (const key of keys) process.env[key] = ''
+      process.env.NO_PROXY = process.env.no_proxy = '*'
       const client = createFeishuHttpClient()
       const url = `http://127.0.0.1:${server.port}/fixture`
       const options = { params: { q: 'query & value' }, headers: { 'x-fixture': 'preserved' } }
@@ -107,10 +108,11 @@ describe('Feishu SDK HTTP proxy transport', () => {
           : await client[method as 'get' | 'delete' | 'options'](url, options)
         expect(result).toEqual({
           method: method.toUpperCase(), body: hasBody ? '{"input":"fixture"}' : '',
-          query: 'query & value', header: 'preserved', userAgent: 'oapi-node-sdk/1.0.0',
+          query: 'query & value', header: 'preserved', userAgent: `oapi-node-sdk/${sdk.version}`,
         })
       }
       expect(await client.head(url)).toBe('')
+      expect(await client.get(url, { headers: { 'User-Agent': 'fixture/2.0' } })).toMatchObject({ userAgent: 'fixture/2.0' })
       expect((await client.request({ url, method: 'GET', ...options })).header).toBe('preserved')
     } finally {
       server.stop(true)
@@ -126,15 +128,19 @@ describe('Feishu SDK HTTP proxy transport', () => {
     expect(result.error).toBeUndefined()
     expect(result.info.bot.open_id).toBe('fixture-bot')
     expect(result.connected).toBe(true)
+    expect(result.wsState).toBe('connected')
     expect(result.download).toBe('fixture-download')
     expect(result.header).toBe('download')
     expect(result.requests).toContainEqual({
       path: '/open-apis/auth/v3/tenant_access_token/internal', authorization: null,
-      body: JSON.stringify({ app_id: 'fixture-app', app_secret: 'fixture-secret' }),
+      body: JSON.stringify({ app_id: 'cli_0000000000000000', app_secret: 'fixture-secret' }),
     })
     expect(result.requests).toContainEqual({ path: '/open-apis/bot/v3/info', authorization: 'Bearer fixture-token', body: '' })
     expect(result.requests).toContainEqual({ path: '/upload', authorization: null, body: 'fixture-upload' })
-    expect(result.requests.some((request: { path: string }) => request.path === '/callback/ws/endpoint')).toBe(true)
+    expect(result.requests).toContainEqual({
+      path: '/callback/ws/endpoint', authorization: null,
+      body: JSON.stringify({ AppID: 'cli_0000000000000000', AppSecret: 'fixture-secret' }),
+    })
     if (mode === 'proxy-authenticated') {
       expect(result.proxyAuthorizations.length).toBeGreaterThan(0)
       expect(result.proxyAuthorizations.every((value: string) => value === `Basic ${Buffer.from('fixture-user:fixture-pass').toString('base64')}`)).toBe(true)

@@ -14,7 +14,7 @@ import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/ec
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 
 const requireAdapter = createRequire(new URL('../../adapters/package.json', import.meta.url))
-const { useMultiFileAuthState } = await import(requireAdapter.resolve('@whiskeysockets/baileys/lib/Utils/use-multi-file-auth-state.js'))
+const { useMultiFileAuthState } = await import(requireAdapter.resolve('@whiskeysockets/baileys'))
 
 const accountJid = '15550100001@s.whatsapp.net'
 const appKey = 'fixture-key'

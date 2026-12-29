@@ -269,7 +269,7 @@ describe('desktop WhatsApp sign-in migration', () => {
       import { pathToFileURL } from 'node:url'
       import { resolve } from 'node:path'
       const requireAdapter = createRequire(resolve('adapters/package.json'))
-      const { useMultiFileAuthState } = await import(pathToFileURL(requireAdapter.resolve('@whiskeysockets/baileys/lib/Utils/use-multi-file-auth-state.js')).href)
+      const { useMultiFileAuthState } = await import(pathToFileURL(requireAdapter.resolve('@whiskeysockets/baileys')).href)
       ${code}
     `], {
       cwd: path.resolve(import.meta.dirname, '../../..'),

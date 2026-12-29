@@ -1,31 +1,29 @@
 import { lstat, readFile, readdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { AuthenticationCreds, SignalDataTypeMap } from '@whiskeysockets/baileys'
-import { jidNormalizedUser } from '@whiskeysockets/baileys/lib/WABinary/jid-utils.js'
 
 const credsFile = 'creds.json'
 const backupFile = `${credsFile}.bak`
-// Baileys 7.0.0-rc.9 SignalDataTypeMap. Match sender-key-memory before sender-key.
+// Match sender-key-memory before sender-key.
 const keyCategories: readonly (keyof SignalDataTypeMap)[] = [
   'pre-key', 'session', 'sender-key-memory', 'sender-key', 'app-state-sync-key',
-  'app-state-sync-version', 'lid-mapping', 'device-list', 'tctoken',
+  'app-state-sync-version', 'lid-mapping', 'device-list', 'tctoken', 'identity-key', 'message-secret',
 ]
 
 function parseKeyFile(name: string) {
-  if (name.length > 255 || !name.endsWith('.json')) return
-  const category = keyCategories.find(category => name.startsWith(`${category}-`))
+  const primary = name.endsWith('.bak') ? name.slice(0, -'.bak'.length) : name
+  if (name.length > 255 || !primary.endsWith('.json')) return
+  const category = keyCategories.find(category => primary.startsWith(`${category}-`))
   if (!category) return
-  const id = name.slice(category.length + 1, -'.json'.length)
-  if (id && id !== '__proto__' && !/[^A-Za-z0-9_.@+=-]/.test(id)) return { category, id }
+  const id = primary.slice(category.length + 1, -'.json'.length)
+  const pattern = category === 'message-secret'
+    ? /^(?:[A-Za-z0-9_.@+=-]|%[0-9a-fA-F]{2})+$/
+    : /^[A-Za-z0-9_.@+=-]+$/
+  if (id !== '__proto__' && pattern.test(id)) return { category, id, primary }
 }
 
 export function isWhatsAppAuthFile(name: string): boolean {
   return name === credsFile || name === backupFile || parseKeyFile(name) !== undefined
-}
-
-function normalizeAccountJid(jid: unknown) {
-  if (typeof jid !== 'string' || !/^[A-Za-z0-9]+(?:_\d+)?(?::\d+)?@(?:s\.whatsapp\.net|c\.us|lid|hosted(?:\.lid)?)$/.test(jid)) return
-  return jidNormalizedUser(jid)
 }
 
 // The caller supplies a stopped, bounded snapshot and verifies its ancestors and byte identities.
@@ -47,6 +45,12 @@ function hasSyncKeyBytes(value: unknown): boolean {
 }
 
 async function validateSnapshot(path: string, expectedAccountJid: string, readOnly: boolean): Promise<boolean> {
+  const { BufferJSON, jidNormalizedUser, proto, useMultiFileAuthState } = await import('@whiskeysockets/baileys')
+  function normalizeAccountJid(jid: unknown) {
+    if (typeof jid !== 'string' || !/^[A-Za-z0-9]+(?:_\d+)?(?::\d+)?@(?:s\.whatsapp\.net|c\.us|lid|hosted(?:\.lid)?)$/.test(jid)) return
+    return jidNormalizedUser(jid)
+  }
+
   const directory = resolve(path)
   const expected = normalizeAccountJid(expectedAccountJid)
   if (!expected || !(await lstat(directory)).isDirectory()) return false
@@ -59,39 +63,46 @@ async function validateSnapshot(path: string, expectedAccountJid: string, readOn
     if (!stat.isFile() || stat.nlink !== 1) return false
   }
 
-  const { BufferJSON } = await import('@whiskeysockets/baileys/lib/Utils/generics.js')
   const readJson = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'), BufferJSON.reviver)
-  // Baileys can create a missing auth directory. Only use its disk reader on copies.
-  const diskReader = readOnly ? undefined : await import('@whiskeysockets/baileys/lib/Utils/use-multi-file-auth-state.js')
-  const state = (await diskReader?.useMultiFileAuthState(directory))?.state
-  const keyFileName = (category: keyof SignalDataTypeMap, id: string) => `${category}-${id.replaceAll('/', '__').replaceAll(':', '-')}.json`
-  const getKey = async (category: keyof SignalDataTypeMap, id: string) => {
-    if (state) return (await state.keys.get(category, [id]))[id]
-    const value = await readJson(keyFileName(category, id))
-    if (category !== 'app-state-sync-key' || !value) return value
-    const { proto } = await import('@whiskeysockets/baileys/WAProto/index.js')
-    return proto.Message.AppStateSyncKeyData.fromObject(value)
-  }
   const matchesAccount = (creds: AuthenticationCreds) => {
-    // Baileys also returns fresh credentials on read failure, but these lack me.id.
     if (normalizeAccountJid(creds?.me?.id) !== expected || !hasKeyPair(creds.noiseKey) ||
       !hasKeyPair(creds.signedIdentityKey) || !hasKeyPair(creds.signedPreKey?.keyPair) ||
       !(creds.signedPreKey.signature instanceof Uint8Array) || creds.signedPreKey.signature.length !== 64 ||
       !Number.isSafeInteger(creds.signedPreKey.keyId) || !Number.isSafeInteger(creds.registrationId) ||
       typeof creds.advSecretKey !== 'string' || Buffer.from(creds.advSecretKey, 'base64').length !== 32) return false
     const id = creds.myAppStateKeyId
-    return id === undefined || (typeof id === 'string' && id.length > 0 && files.has(keyFileName('app-state-sync-key', id)))
+    if (id === undefined) return true
+    if (typeof id !== 'string' || !id) return false
+    const encodedId = id.replaceAll('/', '__').replaceAll('\\', '__').replaceAll(':', '-')
+    return files.has(`app-state-sync-key-${encodedId}.json`)
   }
 
-  if (!matchesAccount(state ? state.creds : await readJson(credsFile))) return false
+  if (!matchesAccount(await readJson(credsFile))) return false
   if (files.has(backupFile) && !matchesAccount(await readJson(backupFile))) return false
+
+  // Baileys can create a missing auth directory. Only use its disk reader on copies.
+  const state = readOnly ? undefined : (await useMultiFileAuthState(directory)).state
+  if (state && !matchesAccount(state.creds)) return false
+  const validKey = (category: keyof SignalDataTypeMap, value: unknown) => {
+    if (value == null) return false
+    if (category === 'app-state-sync-key') {
+      return typeof value === 'object' && hasSyncKeyBytes(proto.Message.AppStateSyncKeyData.fromObject(value).keyData)
+    }
+    if (category === 'identity-key') return value instanceof Uint8Array && value.length > 0
+    if (category === 'message-secret') {
+      return typeof value === 'object' && 'secret' in value && value.secret instanceof Uint8Array && value.secret.length === 32
+    }
+    return true
+  }
 
   for (const name of files) {
     const key = parseKeyFile(name)
     if (!key) continue
-    const value = await getKey(key.category, key.id)
-    if (value == null) return false
-    if (key.category === 'app-state-sync-key' && !hasSyncKeyBytes(value.keyData)) return false
+    if (!files.has(key.primary) || !validKey(key.category, await readJson(name))) return false
+    if (state && name === key.primary) {
+      const records = await state.keys.get(key.category, [key.id])
+      if (!validKey(key.category, records[key.id])) return false
+    }
   }
   return true
 }

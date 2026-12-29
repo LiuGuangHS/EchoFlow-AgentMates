@@ -3,6 +3,7 @@ import { LEGACY_WHATSAPP_BROWSER } from '../../src/shared/brandCompatibility.js'
 import { adapterMigrationLifecycle } from '../common/migration-lifecycle.js'
 import * as path from 'node:path'
 import {
+  type ConnectionState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
@@ -84,10 +85,24 @@ export async function createWhatsAppSocket(options: {
   return sock
 }
 
-export function closeWhatsAppSocket(sock: WhatsAppSocket, reason = 'closed'): void {
+async function endSocket(sock: WhatsAppSocket, reason: string): Promise<void> {
+  if (sock.getStatus?.() !== 'closing') {
+    await sock.end?.(new Error(reason))
+    return
+  }
+  await new Promise<void>(resolve => {
+    const onClose = (update: Partial<ConnectionState>) => {
+      if (update.connection !== 'close') return
+      sock.ev.off('connection.update', onClose)
+      resolve()
+    }
+    sock.ev.on('connection.update', onClose)
+  })
+}
+
+export async function closeWhatsAppSocket(sock: WhatsAppSocket, reason = 'closed'): Promise<void> {
   try {
-    const closable = sock as unknown as { end?: (error?: Error) => void }
-    closable.end?.(new Error(reason))
+    await adapterMigrationLifecycle.track(endSocket(sock, reason))
   } catch {
     // best-effort shutdown
   }

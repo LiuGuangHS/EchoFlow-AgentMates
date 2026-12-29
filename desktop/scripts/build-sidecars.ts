@@ -5,6 +5,7 @@ import { LEGACY_COMPUTER_USE_EXECUTABLE_NAMES } from '../../src/shared/brandComp
 import { PRODUCT_NAME } from '../../src/shared/brandIdentity.generated'
 import { assertWindowsConsoleSubsystem } from './assert-windows-console-subsystem'
 import { buildNativeAgentDesktop } from './native-agent-desktop'
+import { whatsAppRuntimeAssets } from '../../scripts/whatsapp-runtime'
 import {
   getBundledRipgrepName,
   stageRipgrepLicenses,
@@ -214,7 +215,7 @@ async function compileExecutable({
   entrypoint: string
   outfileBase: string
   productName: string
-  bunTarget: string
+  bunTarget: Bun.Build.CompileTarget
 }) {
   const result = await Bun.build({
     entrypoints: [entrypoint],
@@ -253,6 +254,7 @@ async function compileExecutable({
     ],
     compile: {
       target: bunTarget,
+      assets: whatsAppRuntimeAssets(),
       outfile: outfileBase,
       autoloadTsconfig: true,
       autoloadPackageJson: true,

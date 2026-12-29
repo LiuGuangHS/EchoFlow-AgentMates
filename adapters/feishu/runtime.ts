@@ -51,7 +51,7 @@ import { loadSafeOutboundImage } from '../common/attachment/outbound-image.js'
 import { isOutsideWorkDir } from './path-safety.js'
 import { createFeishuHttpClient } from './http-client.js'
 import { createFeishuLogger } from './logger.js'
-import { observeFeishuConnection } from './connection-state.js'
+import { createFeishuConnection } from './connection-state.js'
 
 // ---------- init ----------
 
@@ -1316,19 +1316,18 @@ async function start(): Promise<void> {
     },
   } as any)
 
-  const wsClient = new Lark.WSClient({
+  const connection = createFeishuConnection({
     appId: config.feishu.appId,
     appSecret: config.feishu.appSecret,
     domain: larkDomain,
     httpInstance: sdkHttpClient,
     logger,
     loggerLevel: Lark.LoggerLevel.info,
-  })
-
-  closeConnection = observeFeishuConnection(wsClient, adapterMigrationLifecycle.signal, () => {
+  }, adapterMigrationLifecycle.signal, () => {
     logger.info('[Feishu] Bot is running! (WebSocket connected)')
   })
-  await wsClient.start({ eventDispatcher: dispatcher })
+  closeConnection = connection.close
+  await connection.start(dispatcher)
 }
 
 export function startFeishuAdapter(): void {

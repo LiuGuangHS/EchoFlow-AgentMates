@@ -67,15 +67,20 @@ function loopback(decisions: string[]) {
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 
-for (const toolName of ['Read', 'AskUserQuestion']) {
-  test.each(['dropped', 'before receipt', 'after receipt'])(
+const approvalInputs = {
+  Read: { file_path: 'fixture.txt' },
+  AskUserQuestion: { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] },
+  ExitPlanMode: { plan: 'Summarize the fixture.' },
+}
+
+for (const [toolName, input] of Object.entries(approvalInputs)) {
+  const planApproval = toolName === 'ExitPlanMode'
+  const outcomes = planApproval ? ['after receipt'] : ['dropped', 'before receipt', 'after receipt']
+  test.each(outcomes)(
     `desktop consumes live and cold ${toolName} approvals after a phone write (%s)`, async outcome => {
       const sessionId = crypto.randomUUID()
       const requestId = 'approval'
       const question = toolName === 'AskUserQuestion'
-      const input = question
-        ? { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] }
-        : { file_path: 'fixture.txt' }
       const pending = new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]])
       const received: unknown[] = []
       let attempts = 0
@@ -119,7 +124,11 @@ for (const toolName of ['Read', 'AskUserQuestion']) {
         expect(phone.connection).toBe('ready')
         expect(card()).toMatchObject({ requestId, toolName, input })
         expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input }])
-        const answer = decisionResponse({ requestId, toolName, input, allowed: true, answers: { 'Which?': 'blue' } })
+        const answer = decisionResponse({
+          requestId, toolName, input, allowed: true,
+          answers: question ? { 'Which?': 'blue' } : undefined,
+          plan: planApproval ? { mode: 'default' } : undefined,
+        })
         expect(phone.send(answer)).toBe(true)
         expect(phone.send(answer)).toBe(false)
         await flush()
@@ -151,7 +160,11 @@ for (const toolName of ['Read', 'AskUserQuestion']) {
         } else {
           expect(card()?.approvalError).toBe('permission.outcomeUnknown')
           expect(phone.state.permissions).toMatchObject([{ requestId, submitting: true }])
-          const response = { behavior: 'allow', ...(question && { updatedInput: { answers: { 'Which?': 'blue' } } }) }
+          const response = {
+            behavior: 'allow',
+            ...(question && { updatedInput: { answers: { 'Which?': 'blue' } } }),
+            ...(planApproval && { updatedPermissions: [{ type: 'setMode', mode: 'default', destination: 'session' }] }),
+          }
           expect(received).toMatchObject(outcome === 'before receipt' ? [] : [{ request_id: requestId, response }])
         }
       } finally {

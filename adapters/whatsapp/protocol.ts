@@ -54,18 +54,16 @@ const POST_PAIRING_RESTART_STATUS = 515
 const TIMED_OUT_STATUS = 408
 const MAX_LOGIN_RESTARTS = 5
 const sessions = new Map<string, LoginSession>()
+const closingSockets = new Map<string, Promise<void>>()
 
 export async function startWhatsAppLoginWithQr(options: {
   authDir: string
   force?: boolean
   createSocket?: CreateLoginSocket
 }): Promise<WhatsAppLoginStartResult> {
-  cleanupExpiredSessions()
   const authDir = path.resolve(options.authDir)
-  if (options.force) {
-    closeSessionsForAuthDir(authDir)
-    clearWhatsAppAuth(authDir)
-  }
+  const expired = cleanupExpiredSessions()
+  const previous = options.force ? cancelWhatsAppLogin(authDir) : closingSockets.get(authDir)
 
   const sessionKey = crypto.randomUUID()
   const session: LoginSession = {
@@ -77,6 +75,9 @@ export async function startWhatsAppLoginWithQr(options: {
   }
   sessions.set(sessionKey, session)
   try {
+    await Promise.all([expired, previous])
+    if (sessions.get(sessionKey) !== session) throw new Error('WhatsApp login expired')
+    if (options.force) clearWhatsAppAuth(authDir)
     await connectLoginSocket(sessionKey, session)
   } catch (err) {
     sessions.delete(sessionKey)
@@ -101,11 +102,11 @@ async function connectLoginSocket(sessionKey: string, session: LoginSession): Pr
       session.qr = qr
     },
   })
+  session.sock = sock
   if (sessions.get(sessionKey) !== session) {
-    closeWhatsAppSocket(sock, 'WhatsApp login superseded')
+    await closeLoginSocket(session, 'WhatsApp login superseded')
     return
   }
-  session.sock = sock
 
   sock.ev.on('connection.update', async (update) => {
     if (sessions.get(sessionKey) !== session || session.sock !== sock) return
@@ -131,10 +132,8 @@ async function connectLoginSocket(sessionKey: string, session: LoginSession): Pr
         return
       }
       session.restarts += 1
-      session.sock = undefined
-      closeWhatsAppSocket(sock, 'WhatsApp login restart')
       try {
-        await waitForWhatsAppCredsSave(session.authDir)
+        await closeLoginSocket(session, 'WhatsApp login restart')
         if (sessions.get(sessionKey) !== session) return
         await connectLoginSocket(sessionKey, session)
       } catch (err) {
@@ -149,7 +148,7 @@ async function connectLoginSocket(sessionKey: string, session: LoginSession): Pr
 export async function pollWhatsAppLoginWithQr(options: {
   sessionKey: string
 }): Promise<WhatsAppLoginPollResult> {
-  cleanupExpiredSessions()
+  await cleanupExpiredSessions()
   const session = sessions.get(options.sessionKey)
   if (!session) {
     return {
@@ -160,13 +159,14 @@ export async function pollWhatsAppLoginWithQr(options: {
   }
 
   if (session.connected && session.sock) {
+    const socket = session.sock
     await waitForWhatsAppCredsSave(session.authDir)
+    const accountJid = session.accountJid || socket.user?.id || ''
+    await closeLoginSocket(session, 'WhatsApp login complete')
     if (sessions.get(options.sessionKey) !== session) {
       return { connected: false, status: 'expired', message: 'WhatsApp login session expired. Generate a new QR code.' }
     }
-    const accountJid = session.accountJid || session.sock.user?.id || ''
     sessions.delete(options.sessionKey)
-    closeWhatsAppSocket(session.sock, 'WhatsApp login complete')
     return {
       connected: true,
       accountJid,
@@ -177,7 +177,7 @@ export async function pollWhatsAppLoginWithQr(options: {
 
   if (session.error) {
     sessions.delete(options.sessionKey)
-    if (session.sock) closeWhatsAppSocket(session.sock, 'WhatsApp login error')
+    await closeLoginSocket(session, 'WhatsApp login error')
     return {
       connected: false,
       status: 'error',
@@ -195,13 +195,34 @@ export async function pollWhatsAppLoginWithQr(options: {
   }
 }
 
+function closeLoginSocket(session: LoginSession, reason: string) {
+  const { authDir, sock } = session
+  const pending = closingSockets.get(authDir)
+  if (!sock) return pending
+  session.sock = undefined
+  const closing = Promise.all([pending, closeWhatsAppSocket(sock, reason)])
+    .then(() => waitForWhatsAppCredsSave(authDir))
+    .finally(() => {
+      if (closingSockets.get(authDir) === closing) closingSockets.delete(authDir)
+    })
+  closingSockets.set(authDir, closing)
+  return closing
+}
+
 export async function cancelWhatsAppLogin(authDir: string): Promise<void> {
-  closeSessionsForAuthDir(path.resolve(authDir))
-  await waitForWhatsAppCredsSave(authDir)
+  const directory = path.resolve(authDir)
+  const pending = [closingSockets.get(directory)]
+  for (const [sessionKey, session] of sessions) {
+    if (session.authDir !== directory) continue
+    sessions.delete(sessionKey)
+    pending.push(closeLoginSocket(session, 'WhatsApp login superseded'))
+  }
+  await Promise.all(pending)
+  await waitForWhatsAppCredsSave(directory)
 }
 
 export async function logoutWhatsAppAuth(authDir: string): Promise<void> {
-  closeSessionsForAuthDir(path.resolve(authDir))
+  await cancelWhatsAppLogin(authDir)
   clearWhatsAppAuth(authDir)
 }
 
@@ -217,19 +238,13 @@ function waitForQr(sessionKey: string, session: LoginSession): Promise<void> {
   })
 }
 
-function cleanupExpiredSessions(): void {
+async function cleanupExpiredSessions(): Promise<void> {
   const now = Date.now()
+  const pending = []
   for (const [sessionKey, session] of sessions) {
     if (now - session.createdAt <= LOGIN_TTL_MS) continue
     sessions.delete(sessionKey)
-    if (session.sock) closeWhatsAppSocket(session.sock, 'WhatsApp login expired')
+    pending.push(closeLoginSocket(session, 'WhatsApp login expired'))
   }
-}
-
-function closeSessionsForAuthDir(authDir: string): void {
-  for (const [sessionKey, session] of sessions) {
-    if (path.resolve(session.authDir) !== authDir) continue
-    sessions.delete(sessionKey)
-    if (session.sock) closeWhatsAppSocket(session.sock, 'WhatsApp login superseded')
-  }
+  await Promise.all(pending)
 }

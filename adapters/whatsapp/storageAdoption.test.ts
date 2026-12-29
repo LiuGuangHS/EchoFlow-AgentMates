@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { useMultiFileAuthState } from '@whiskeysockets/baileys/lib/Utils/use-multi-file-auth-state.js'
+import * as baileys from '@whiskeysockets/baileys'
+import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { isWhatsAppAuthFile, validateWhatsAppAuthDirectory } from './storageAdoption.js'
 
 const accountJid = '15550100001@s.whatsapp.net'
@@ -24,44 +25,121 @@ afterEach(async () => {
 })
 
 async function writeLinkedCredentials(id = deviceJid, keyId?: string) {
-  const auth = await useMultiFileAuthState(directory)
+  const auth = await baileys.useMultiFileAuthState(directory)
   auth.state.creds.me = { id }
   auth.state.creds.myAppStateKeyId = keyId
   await auth.saveCreds()
   return auth
 }
 
+async function snapshot() {
+  return Promise.all((await readdir(directory)).sort().map(async name => [
+    name, await readFile(join(directory, name)),
+  ] as const))
+}
+
+async function expectRejectedWithoutChanges() {
+  const before = await snapshot()
+  for (const readOnly of [true, false]) {
+    await expect(validateWhatsAppAuthDirectory(directory, accountJid, { readOnly })).rejects.toEqual(new Error(invalidAuth))
+    expect(await snapshot()).toEqual(before)
+  }
+}
+
 describe('isWhatsAppAuthFile', () => {
   test('recognizes flat files from the locked reader', () => {
     for (const name of [
-      'creds.json', 'creds.json.bak', 'pre-key-17.json', 'session-15550100001.7.json',
+      'creds.json', 'pre-key-17.json', 'session-15550100001.7.json',
       'sender-key-123@g.us--15550100001--7.json', 'sender-key-memory-123@g.us.json',
       appKeyFile, 'app-state-sync-version-critical_block.json', 'lid-mapping-123_reverse.json',
       'device-list-15550100001.json', 'tctoken-15550100001@s.whatsapp.net.json',
-    ]) expect(isWhatsAppAuthFile(name)).toBe(true)
+      'identity-key-15550100001.7.json', 'message-secret-123@g.us_15550100001@s.whatsapp.net_id%5f%2f.json',
+    ]) {
+      expect(isWhatsAppAuthFile(name)).toBe(true)
+      expect(isWhatsAppAuthFile(`${name}.bak`)).toBe(true)
+    }
   })
 
   test('rejects unknown files and unsafe key names', () => {
     for (const name of [
-      'creds.json.tmp', 'CREDS.JSON', 'unknown-17.json', 'identity-key-17.json', 'pre-key-.json',
+      'creds.json.tmp', 'CREDS.JSON', 'unknown-17.json', 'unknown-17.json.bak', 'pre-key-.json',
+      'identity-key-.json', 'message-secret-.json.bak', 'message-secret-bad%zz.json', 'session-x%2f.json',
+      'session-17.json.bak.bak', 'creds.json.bak.bak', 'pre-key-17.json.tmp', 'session-__proto__.json.bak',
       '../creds.json', '/creds.json', 'session-../other.json', 'session-..\\other.json',
       'session-123:7.json', 'session-123\0.json', 'session-123\n.json', 'session-__proto__.json',
-      `pre-key-${'a'.repeat(250)}.json`,
+      `pre-key-${'a'.repeat(250)}.json`, `pre-key-${'a'.repeat(240)}.json.bak`,
     ]) expect(isWhatsAppAuthFile(name)).toBe(false)
   })
 })
 
 describe('validateWhatsAppAuthDirectory', () => {
-  test('reads Baileys-written credentials, backup and keys without changing bytes', async () => {
+  test('validates a 7.0.0-rc.9 binding and backup when Baileys exposes only its package entry', async () => {
+    const bytes = { type: 'Buffer', data: Buffer.alloc(32, 42).toString('base64') }
+    const signature = { type: 'Buffer', data: Buffer.alloc(64, 43).toString('base64') }
+    const keyPair = { public: bytes, private: bytes }
+    const creds = {
+      me: { id: deviceJid }, myAppStateKeyId: appKeyId, registered: true,
+      noiseKey: keyPair, pairingEphemeralKeyPair: keyPair, signedIdentityKey: keyPair,
+      signedPreKey: { keyPair, signature, keyId: 1 }, registrationId: 7, advSecretKey: bytes.data,
+      processedHistoryMessages: [], nextPreKeyId: 1, firstUnuploadedPreKeyId: 1,
+      accountSyncCounter: 0, accountSettings: { unarchiveChats: false },
+    }
+    const files = {
+      'creds.json': JSON.stringify({ ...creds, accountSyncCounter: 1 }),
+      'creds.json.bak': JSON.stringify(creds),
+      [appKeyFile]: JSON.stringify({ keyData: bytes }),
+    }
+    await mkdir(directory)
+    for (const [name, contents] of Object.entries(files)) await writeFile(join(directory, name), contents)
+
+    const script = String.raw`
+      Bun.plugin({
+        name: 'baileys-public-entry',
+        setup(builder) {
+          builder.onResolve({ filter: /^@whiskeysockets\/baileys\// }, ({ path }) => {
+            throw new Error('Unexported Baileys subpath: ' + path)
+          })
+        },
+      })
+      const { validateWhatsAppAuthDirectory } = await import('./storageAdoption.ts')
+      await validateWhatsAppAuthDirectory(process.env.WHATSAPP_AUTH_DIR, process.env.WHATSAPP_ACCOUNT_JID, { readOnly: true })
+      await validateWhatsAppAuthDirectory(process.env.WHATSAPP_AUTH_DIR, process.env.WHATSAPP_ACCOUNT_JID)
+    `
+    const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', '--eval', script], {
+      cwd: import.meta.dir,
+      env: createSandboxedTestEnvironment(root, { WHATSAPP_AUTH_DIR: directory, WHATSAPP_ACCOUNT_JID: accountJid }),
+      stdout: 'ignore', stderr: 'pipe', timeout: 10_000,
+    })
+    const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    expect(exitCode, stderr).toBe(0)
+    expect((await readdir(directory)).sort()).toEqual(Object.keys(files).sort())
+    for (const [name, contents] of Object.entries(files)) {
+      expect(await readFile(join(directory, name), 'utf8')).toBe(contents)
+    }
+  }, 15_000)
+
+  test('validates the source read-only but rejects a copy the public Baileys reader cannot open', async () => {
+    await writeLinkedCredentials()
+    const reader = spyOn(baileys, 'useMultiFileAuthState').mockRejectedValue(new Error('fixture read failure'))
+    try {
+      await expect(validateWhatsAppAuthDirectory(directory, accountJid, { readOnly: true })).resolves.toBeUndefined()
+      expect(reader).not.toHaveBeenCalled()
+      await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toEqual(new Error(invalidAuth))
+    } finally {
+      reader.mockRestore()
+    }
+  })
+
+  test('reads Baileys-written credentials and rotated key backups without changing bytes', async () => {
     const auth = await writeLinkedCredentials(deviceJid, appKeyId)
-    await copyFile(join(directory, 'creds.json'), join(directory, 'creds.json.bak'))
-    Object.assign(auth.state.creds, { futureField: 'preserve me' })
-    await auth.saveCreds()
-    const bytes = Buffer.alloc(32, 42)
-    await auth.state.keys.set({
+    const secretId = baileys.getMessageSecretKeyId({ remoteJid: '123@g.us', participant: deviceJid, id: 'id_:/%\\' }, accountJid)
+    if (!secretId) throw new Error('Missing fixture message secret ID')
+    const writeKeys = (bytes: Buffer) => auth.state.keys.set({
       'app-state-sync-key': { [appKeyId]: { keyData: bytes } },
       'pre-key': { '17': { public: bytes, private: bytes } },
       session: { '15550100001.7': bytes },
+      'identity-key': { '15550100001.7': bytes },
+      'message-secret': { [secretId]: { secret: bytes, timestampS: 100, expiresAtS: 200 } },
       'sender-key': { '123@g.us::15550100001::7': bytes },
       'sender-key-memory': { '123@g.us': { [deviceJid]: true } },
       'app-state-sync-version': { critical_block: { version: 0, hash: bytes, indexValueMap: {} } },
@@ -69,10 +147,17 @@ describe('validateWhatsAppAuthDirectory', () => {
       'device-list': { '15550100001': ['7'] },
       tctoken: { [accountJid]: { token: bytes } },
     })
-    const snapshot = async () => Promise.all((await readdir(directory)).sort().map(async name => [
-      name, await readFile(join(directory, name)),
-    ]))
+    await writeKeys(Buffer.alloc(32, 42))
+    const first = await snapshot()
+    Object.assign(auth.state.creds, { futureField: 'preserve me', futureWrapper: { type: 'FutureBuffer', data: 'Kg==' } })
+    await auth.saveCreds()
+    await writeKeys(Buffer.alloc(32, 43))
+    for (const [name, bytes] of first) {
+      expect(await readFile(join(directory, `${name}.bak`))).toEqual(bytes)
+    }
     const before = await snapshot()
+    await expect(validateWhatsAppAuthDirectory(directory, accountJid, { readOnly: true })).resolves.toBeUndefined()
+    expect(await snapshot()).toEqual(before)
     await expect(validateWhatsAppAuthDirectory(directory, accountJid)).resolves.toBeUndefined()
     expect(await snapshot()).toEqual(before)
   })
@@ -83,20 +168,22 @@ describe('validateWhatsAppAuthDirectory', () => {
   })
 
   test('rejects missing or fallback credentials without creating or restoring files', async () => {
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    for (const readOnly of [true, false]) {
+      await expect(validateWhatsAppAuthDirectory(directory, accountJid, { readOnly })).rejects.toThrow(invalidAuth)
+    }
     expect(await readdir(root)).toEqual([])
     await writeLinkedCredentials()
     await copyFile(join(directory, 'creds.json'), join(directory, 'creds.json.bak'))
     await rm(join(directory, 'creds.json'))
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    await expectRejectedWithoutChanges()
     expect(await readdir(directory)).toEqual(['creds.json.bak'])
     await writeFile(join(directory, 'creds.json'), '{fake secret')
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    await expectRejectedWithoutChanges()
     expect(await readFile(join(directory, 'creds.json'), 'utf8')).toBe('{fake secret')
   })
 
   test('rejects unlinked credentials, a mismatched account and malformed account JIDs', async () => {
-    const auth = await useMultiFileAuthState(directory)
+    const auth = await baileys.useMultiFileAuthState(directory)
     await auth.saveCreds()
     await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
     await writeLinkedCredentials(otherAccount)
@@ -117,17 +204,63 @@ describe('validateWhatsAppAuthDirectory', () => {
     await writeLinkedCredentials(otherAccount)
     await copyFile(join(directory, 'creds.json'), join(directory, 'creds.json.bak'))
     await writeLinkedCredentials()
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    await expectRejectedWithoutChanges()
     await writeFile(join(directory, 'creds.json.bak'), `{fake secret ${accountJid}`)
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toEqual(new Error(invalidAuth))
+    await expectRejectedWithoutChanges()
   })
 
   test('rejects a missing directly referenced key in either credential file', async () => {
     await writeLinkedCredentials(deviceJid, appKeyId)
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    await expectRejectedWithoutChanges()
     await copyFile(join(directory, 'creds.json'), join(directory, 'creds.json.bak'))
     await writeLinkedCredentials()
-    await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    await expectRejectedWithoutChanges()
+  })
+
+  test.each(['missing', 'corrupt'])('rejects a %s primary key even when Baileys reads its backup', async condition => {
+    const auth = await writeLinkedCredentials()
+    const id = '15550100001.7'
+    const primary = join(directory, `session-${id}.json`)
+    const previous = Buffer.alloc(32, 42)
+    await auth.state.keys.set({ session: { [id]: previous } })
+    await auth.state.keys.set({ session: { [id]: Buffer.alloc(32, 43) } })
+    if (condition === 'missing') await rm(primary)
+    else await writeFile(primary, '{fake secret')
+    expect((await auth.state.keys.get('session', [id]))[id]).toEqual(previous)
+    await expectRejectedWithoutChanges()
+  })
+
+  test.each(['{fake secret', 'null', '{}', '{"keyData":[-1]}'])('rejects a damaged sync key backup %s beside a valid primary', async contents => {
+    const auth = await writeLinkedCredentials(deviceJid, appKeyId)
+    await auth.state.keys.set({ 'app-state-sync-key': { [appKeyId]: { keyData: Buffer.alloc(32, 42) } } })
+    await writeFile(join(directory, `${appKeyFile}.bak`), contents)
+    await expectRejectedWithoutChanges()
+  })
+
+  test.each(['identity-key-15550100001.7', 'message-secret-123@g.us_15550100001@s.whatsapp.net_id'])(
+    'rejects unusable %s records in either generation', async key => {
+      const auth = await writeLinkedCredentials()
+      const bytes = Buffer.alloc(32, 42)
+      await auth.state.keys.set({
+        'identity-key': { '15550100001.7': bytes },
+        'message-secret': { '123@g.us_15550100001@s.whatsapp.net_id': { secret: bytes } },
+      })
+      const primary = join(directory, `${key}.json`)
+      const valid = await readFile(primary)
+      const invalid = JSON.stringify({ secret: { type: 'Buffer', data: 'Kg==' } })
+      await writeFile(`${primary}.bak`, invalid)
+      await expectRejectedWithoutChanges()
+      await writeFile(`${primary}.bak`, valid)
+      await writeFile(primary, invalid)
+      await expectRejectedWithoutChanges()
+    },
+  )
+
+  test('rejects a corrupt unreferenced key backup even if the primary parses', async () => {
+    const auth = await writeLinkedCredentials()
+    await auth.state.keys.set({ session: { '15550100001.7': Buffer.alloc(32, 42) } })
+    await writeFile(join(directory, 'session-15550100001.7.json.bak'), '{fake secret')
+    await expectRejectedWithoutChanges()
   })
 
   test('accepts a linked account whose sync key uses a JSON byte array', async () => {
@@ -137,10 +270,14 @@ describe('validateWhatsAppAuthDirectory', () => {
     await expect(validateWhatsAppAuthDirectory(directory, accountJid, { readOnly: true })).resolves.toBeUndefined()
   })
 
-  test.each(['{}', '{"keyData":[]}', '{"keyData":[-1,256]}'])('rejects unusable unreferenced sync key %s', async contents => {
+  test.each([
+    '{}', '{"keyData":[]}', '{"keyData":[-1,256]}', '{"keyData":{"type":"FutureBuffer","data":"Kg=="}}',
+  ])('rejects unusable unreferenced sync key %s', async contents => {
     await writeLinkedCredentials()
     await writeFile(join(directory, appKeyFile), contents)
+    await expect(validateWhatsAppAuthDirectory(directory, accountJid, { readOnly: true })).rejects.toThrow(invalidAuth)
     await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
+    expect(await readFile(join(directory, appKeyFile), 'utf8')).toBe(contents)
   })
 
   test('rejects any companion the reader cannot parse, including unreferenced keys', async () => {

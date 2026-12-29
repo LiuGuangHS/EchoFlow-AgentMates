@@ -1057,9 +1057,13 @@ describe('evaluateChangePolicy dependent-file widening', () => {
       .toMatchObject({ harness: true, desktopNative: false, mobile: false })
   })
 
-  test('checks both compiled CLIs when the shared ZIP install smoke changes', () => {
-    const result = evaluateChangePolicy(['scripts/quality-gate/compiled-cli-zip.ts'])
+  test.each([
+    'scripts/quality-gate/compiled-cli-zip.ts',
+    'scripts/whatsapp-runtime.ts',
+  ])('checks both compiled CLIs when shared packaging changes: %s', file => {
+    const result = evaluateChangePolicy([file])
     expect(result.checks).toMatchObject({ desktopNative: true, mobile: true, policy: true })
+    if (file === 'scripts/whatsapp-runtime.ts') expect(result.checks.adapters).toBe(true)
   })
 
   test('keeps shared mock infrastructure outside the mobile smoke script selection', () => {

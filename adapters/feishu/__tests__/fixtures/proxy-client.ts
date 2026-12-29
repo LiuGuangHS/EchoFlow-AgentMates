@@ -77,15 +77,13 @@ for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'AL
 }
 process.env.NO_PROXY = process.env.no_proxy = mode === 'bypass' || mode.startsWith('redirect') ? '127.0.0.1' : ''
 if (mode === 'bypass') await bridge.stop()
-const transport = process.env.FEISHU_PROXY_BASELINE === '1' ? Lark.defaultHttpInstance : createFeishuHttpClient()
+const httpInstance = process.env.FEISHU_PROXY_BASELINE === '1' ? undefined : createFeishuHttpClient()
 const domain = `https://127.0.0.1:${server.port}`
 const logger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} }
-const client = new Lark.Client({
-  appId: 'fixture-app', appSecret: 'fixture-secret', domain, httpInstance: transport, logger,
-})
-const wsClient = new Lark.WSClient({
-  appId: 'fixture-app', appSecret: 'fixture-secret', domain, httpInstance: transport, logger, autoReconnect: false,
-})
+const clientOptions = { appId: 'cli_0000000000000000', appSecret: 'fixture-secret', domain, httpInstance, logger }
+const client = new Lark.Client(clientOptions)
+const transport = client.httpInstance
+const wsClient = new Lark.WSClient({ ...clientOptions, autoReconnect: false })
 try {
   if (mode === 'proxy-auth-rejected') {
     await transport.get(`${domain}/private`, { headers: { Authorization: 'Bearer fixture-sensitive' } })
@@ -103,8 +101,11 @@ try {
     for await (const chunk of download.data) chunks.push(chunk)
     await wsClient.start({ eventDispatcher: new Lark.EventDispatcher({}) })
     const deadline = Date.now() + 2000
-    while (!connected && Date.now() < deadline) await Bun.sleep(10)
-    console.log(JSON.stringify({ info, requests, connected, download: Buffer.concat(chunks).toString(), header: download.headers['x-fixture'], proxyAuthorizations }))
+    while ((!connected || wsClient.getConnectionStatus().state !== 'connected') && Date.now() < deadline) await Bun.sleep(10)
+    console.log(JSON.stringify({
+      info, requests, connected, wsState: wsClient.getConnectionStatus().state,
+      download: Buffer.concat(chunks).toString(), header: download.headers['x-fixture'], proxyAuthorizations,
+    }))
   }
 } catch (error) {
   console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error), status: (error as { response?: { status?: number } }).response?.status, requests }))

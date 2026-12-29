@@ -63,6 +63,29 @@ describe('DingTalk AI Card streaming', () => {
     expect(calls[1]!.body.cardData.cardParamMap.flowStatus).toBe('3')
   })
 
+  it('preserves long card text and inserts one blank line before an aligned table', async () => {
+    const service = new DingTalkAiCardService(async () => 'token-1', 'robot-1')
+    const card = await service.createForTarget({ type: 'user', userId: 'staff-1' })
+    const summary = '本周进度正常，已完成例行检查。'.repeat(256)
+    const table = '项目 | 数量\n:--- | ---:\n已完成 | 12'
+
+    await service.finish(card!, `${summary}\n${table}`)
+
+    const expected = `${summary}\n\n${table}`
+    expect(calls.at(-2)?.body.content).toBe(expected)
+    expect(calls.at(-1)?.body.cardData.cardParamMap.msgContent).toBe(expected)
+  })
+
+  it('recognizes a single-column table with a one-dash divider', async () => {
+    const service = new DingTalkAiCardService(async () => 'token-1', 'robot-1')
+    const card = await service.createForTarget({ type: 'user', userId: 'staff-1' })
+    const table = '| 状态 |\n| :-: |\n| 已完成 |'
+
+    await service.stream(card!, `进度\n${table}`)
+
+    expect(calls.at(-1)?.body.content).toBe(`进度\n\n${table}`)
+  })
+
   it('times out a hung card streaming request', async () => {
     const previousTimeout = readLegacyProductEnv('IM_CARD_REQUEST_TIMEOUT_MS')
     process.env.ECHOFLOW_IM_CARD_REQUEST_TIMEOUT_MS = '20'

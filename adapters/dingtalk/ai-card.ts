@@ -281,10 +281,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function isTableDivider(line: string): boolean {
+  if (!line.includes('|')) return false
+  let divider = line.trim()
+  if (divider.startsWith('|')) divider = divider.slice(1)
+  if (divider.endsWith('|')) divider = divider.slice(0, -1)
+  return divider.split('|').every((cell) => /^:?-+:?$/.test(cell.trim()))
+}
+
 function ensureTableBlankLines(text: string): string {
   const lines = text.split('\n')
   const result: string[] = []
-  const tableDividerRegex = /^\s*\|?\s*:?-+:?\s*(\|?\s*:?-+:?\s*)+\|?\s*$/
   const tableRowRegex = /^\s*\|?.*\|.*\|?\s*$/
 
   for (let i = 0; i < lines.length; i++) {
@@ -292,8 +299,7 @@ function ensureTableBlankLines(text: string): string {
     const nextLine = lines[i + 1] ?? ''
     if (
       tableRowRegex.test(currentLine) &&
-      nextLine.includes('|') &&
-      tableDividerRegex.test(nextLine) &&
+      isTableDivider(nextLine) &&
       i > 0 &&
       lines[i - 1]?.trim() !== '' &&
       !tableRowRegex.test(lines[i - 1] ?? '')

@@ -599,20 +599,24 @@ async function startSocket(): Promise<void> {
     clearTimeout(reconnectTimer)
     reconnectTimer = null
   }
-  useWhatsAppSocket(await createWhatsAppSocket({ authDir }))
+  const socket = await createWhatsAppSocket({ authDir })
   if (shuttingDown || adapterMigrationLifecycle.isQuiescing) {
-    closeWhatsAppSocket(sock, 'data migration')
+    await closeWhatsAppSocket(socket, 'data migration')
+    await waitForWhatsAppCredsSave(authDir)
     return
   }
+  useWhatsAppSocket(socket)
+  const retired = () => socket !== sock || shuttingDown || adapterMigrationLifecycle.isQuiescing
 
-  sock.ev.on('messages.upsert', ({ type, messages }) => {
-    if (type !== 'notify' || adapterMigrationLifecycle.isQuiescing) return
+  socket.ev.on('messages.upsert', ({ type, messages }) => {
+    if (type !== 'notify' || retired()) return
     for (const message of messages) {
       void adapterMigrationLifecycle.track(handleIncomingMessage(message))
     }
   })
 
-  sock.ev.on('connection.update', (update) => {
+  socket.ev.on('connection.update', (update) => {
+    if (retired()) return
     if (update.connection === 'open') {
       reportChannelState('online')
       reconnectAttempts = 0
@@ -620,13 +624,16 @@ async function startSocket(): Promise<void> {
       console.log(`[WhatsApp] Connected as ${connectedId}`)
       return
     }
-    if (update.connection !== 'close' || shuttingDown) return
+    if (update.connection !== 'close') return
     reportChannelState('reconnecting')
-    if (isWhatsAppLoggedOut(update.lastDisconnect?.error)) {
-      console.error('[WhatsApp] Account logged out. Rebind with QR in Desktop Settings.')
-      process.exit(1)
-    }
-    scheduleReconnect()
+    void adapterMigrationLifecycle.track(waitForWhatsAppCredsSave(authDir).then(() => {
+      if (retired()) return
+      if (isWhatsAppLoggedOut(update.lastDisconnect?.error)) {
+        console.error('[WhatsApp] Account logged out. Rebind with QR in Desktop Settings.')
+        return process.exit(1)
+      }
+      scheduleReconnect()
+    }))
   })
 }
 
@@ -651,16 +658,16 @@ console.log(`[WhatsApp] Auth dir: ${authDir}`)
 console.log(`[WhatsApp] Allowed users: ${config.whatsapp.allowedUsers.length === 0 ? 'paired users only' : config.whatsapp.allowedUsers.join(', ')}`)
 
 export async function startWhatsAppAdapter(): Promise<void> {
-  await adapterMigrationLifecycle.track(startSocket())
   registerAdapterShutdown(async () => {
     console.log('[WhatsApp] Shutting down...')
     shuttingDown = true
     if (reconnectTimer) clearTimeout(reconnectTimer)
-    closeWhatsAppSocket(sock, 'SIGINT')
+    if (sock) await closeWhatsAppSocket(sock, 'SIGINT')
     bridge.destroy()
     dedup.destroy()
     await waitForWhatsAppCredsSave(authDir)
   })
+  await adapterMigrationLifecycle.track(startSocket())
 }
 
 export { bridge, dedup, sessionStore, sessionSelectionController, handleServerMessage, getRuntimeState, clearTransientChatState, createSessionForChat, showProjectPicker, routeUserMessage, handleIncomingMessage, startNewSession }

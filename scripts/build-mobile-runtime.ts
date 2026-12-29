@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { whatsAppRuntimeAssets } from './whatsapp-runtime'
 import {
   androidBunSha256, bunVersion, checkAndroidElf, digest, filename, target,
 } from '../mobile/plugins/localRuntimeArtifact.js'
@@ -42,6 +43,7 @@ export async function buildMobileRuntime(input: string, output: string) {
       compile: {
         // The 1.4.3 compiler accepts Android with an explicit runtime image.
         target: buildTarget as Bun.Build.CompileTarget,
+        assets: whatsAppRuntimeAssets(),
         executablePath,
         outfile,
         autoloadDotenv: false,

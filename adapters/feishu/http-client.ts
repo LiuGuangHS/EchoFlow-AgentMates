@@ -34,9 +34,10 @@ export function createFeishuHttpClient(): HttpInstance {
     signal?.addEventListener('abort', cancel, { once: true })
     cancelToken?.subscribe(cancel)
     if (signal?.aborted || cancelToken?.reason) cancel()
-    return defaultHttpInstance.request<T, R, D>({
+    const response = defaultHttpInstance.request<T, R, D>({
       ...options, proxy: false, httpAgent: agent, httpsAgent: agent,
-    }).catch(error => {
+    }) as Promise<R>
+    return response.catch(error => {
       if (agent.timeoutError) {
         // The underlying socket reports AbortError after its signal is aborted;
         // retain Axios's public timeout code and message for callers/retries.

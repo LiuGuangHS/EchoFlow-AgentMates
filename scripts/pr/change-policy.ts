@@ -553,9 +553,9 @@ export function evaluateChangePolicy(
       file !== 'desktop/sidecars/installerStorageRecovery.test.ts') ||
     /^desktop\/[^/]+\.test\.[cm]?[jt]sx?$/.test(file) || desktopWebExactPaths.has(file)
   ))
-  // Both native smoke suites run the same offline plugin installation.
-  const touchesCompiledCliZip = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts')
-  const touchesDesktopNative = touchesCompiledCliZip || selectionFiles.some((file) => (
+  const touchesSharedRuntime = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts') ||
+    changedSet.has('scripts/whatsapp-runtime.ts')
+  const touchesDesktopNative = touchesSharedRuntime || selectionFiles.some((file) => (
     // The directory package reads the worker and its lockfile by path in directory-harness.mjs.
     nativeWorkerExactPaths.has(file) ||
     (file.startsWith('desktop/build/') && file.endsWith('.bmp')) ||
@@ -621,7 +621,7 @@ export function evaluateChangePolicy(
     checks: {
       desktop: touchesDesktopWeb,
       // The smoke shares its mock server and sandbox with unrelated suites.
-      mobile: touchesCompiledCliZip || changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
+      mobile: touchesSharedRuntime || changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === 'package.json' || file === 'bun.lock' ||
@@ -638,6 +638,7 @@ export function evaluateChangePolicy(
       )),
       adapters: selectionFiles.some((file) => (
         (file.startsWith('adapters/') && !isAgentInstructionPath(file)) ||
+        file === 'scripts/whatsapp-runtime.ts' ||
         file === 'package.json' || file === 'bun.lock' ||
         file === '.github/workflows/pr-quality.yml'
       )),

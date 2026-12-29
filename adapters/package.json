@@ -24,16 +24,16 @@
     "test:slack": "bun test ./slack/"
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.60.0",
+    "@larksuiteoapi/node-sdk": "^1.78.0",
     "@tencent-connect/qqbot-connector": "1.2.0",
     "@tencent-connect/qqbot-nodejs": "1.0.4",
     "@wecom/aibot-node-sdk": "1.0.7",
-    "@whiskeysockets/baileys": "7.0.0-rc.9",
+    "@whiskeysockets/baileys": "7.3.1",
     "abort-controller": "3.0.0",
     "dingtalk-stream": "2.1.4",
     "grammy": "^1.42.0",
     "proxy-agent": "6.5.0",
-    "undici": "^7.24.6",
+    "undici": "^7.30.1",
     "ws": "^8.18.0"
   },
   "overrides": {

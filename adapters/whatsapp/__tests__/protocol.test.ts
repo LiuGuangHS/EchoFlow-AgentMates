@@ -1,8 +1,8 @@
-import { describe, it, expect } from 'bun:test'
+import { afterEach, describe, it, expect, spyOn } from 'bun:test'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
-import { logoutWhatsAppAuth, pollWhatsAppLoginWithQr, startWhatsAppLoginWithQr } from '../protocol.js'
+import { cancelWhatsAppLogin, logoutWhatsAppAuth, pollWhatsAppLoginWithQr, startWhatsAppLoginWithQr } from '../protocol.js'
 import type { WhatsAppSocket } from '../session.js'
 
 type ConnectionUpdate = {
@@ -16,7 +16,7 @@ type FakeSocket = {
   emit: (update: ConnectionUpdate) => Promise<void>
 }
 
-function makeFakeSocket(): FakeSocket {
+function makeFakeSocket(end: () => void | Promise<void> = () => {}): FakeSocket {
   const handlers: Array<(update: ConnectionUpdate) => void | Promise<void>> = []
   const sock = {
     user: { id: '8613800000000:1@s.whatsapp.net' },
@@ -25,7 +25,7 @@ function makeFakeSocket(): FakeSocket {
         if (event === 'connection.update') handlers.push(handler)
       },
     },
-    end: () => {},
+    end,
   }
   return {
     sock: sock as unknown as WhatsAppSocket,
@@ -53,19 +53,137 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   }
 }
 
+const authDirs: string[] = []
+
 function makeTempAuthDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'wa-protocol-test-'))
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-protocol-test-'))
+  authDirs.push(directory)
+  return directory
 }
+
+afterEach(async () => {
+  for (const authDir of authDirs.splice(0)) {
+    await cancelWhatsAppLogin(authDir)
+    fs.rmSync(authDir, { force: true, recursive: true })
+  }
+})
 
 const restartError = (statusCode: number) => ({ output: { statusCode } })
 
 describe('whatsapp login protocol', () => {
+  it('keeps a forced login cancellable while the previous socket finishes closing', async () => {
+    const authDir = makeTempAuthDir()
+    const closing = Promise.withResolvers<void>()
+    const ending = Promise.withResolvers<void>()
+    const first = makeFakeSocket(() => {
+      closing.resolve()
+      return ending.promise
+    })
+    await startWhatsAppLoginWithQr({
+      authDir,
+      createSocket: async ({ onQr }) => {
+        onQr?.('fixture')
+        return first.sock
+      },
+    })
+    let created = false
+    const next = startWhatsAppLoginWithQr({
+      authDir, force: true,
+      createSocket: async ({ onQr }) => {
+        created = true
+        onQr?.('unexpected')
+        return makeFakeSocket().sock
+      },
+    })
+    await closing.promise
+    const logout = logoutWhatsAppAuth(authDir)
+    try {
+      expect(fs.existsSync(authDir)).toBe(true)
+      ending.resolve()
+      await expect(next).rejects.toThrow('WhatsApp login expired')
+      await logout
+      expect(created).toBe(false)
+      expect(fs.existsSync(authDir)).toBe(false)
+    } finally {
+      ending.resolve()
+      await Promise.allSettled([next, logout])
+    }
+  })
+
+  it('waits for the closing socket before restarting and cancels a restart on logout', async () => {
+    const authDir = makeTempAuthDir()
+    const ending = Promise.withResolvers<void>()
+    const first = makeFakeSocket(() => ending.promise)
+    let created = 0
+    const start = await startWhatsAppLoginWithQr({
+      authDir,
+      createSocket: async ({ onQr }) => {
+        onQr?.('fixture')
+        return ++created === 1 ? first.sock : makeFakeSocket().sock
+      },
+    })
+    const restart = first.emit({ connection: 'close', lastDisconnect: { error: restartError(515) } })
+    try {
+      await Bun.sleep(0)
+      expect(created).toBe(1)
+      const logout = logoutWhatsAppAuth(authDir)
+      await Bun.sleep(0)
+      expect(fs.existsSync(authDir)).toBe(true)
+      ending.resolve()
+      await Promise.all([restart, logout])
+      expect(created).toBe(1)
+      expect(fs.existsSync(authDir)).toBe(false)
+      expect(await pollWhatsAppLoginWithQr(start)).toMatchObject({ status: 'expired' })
+    } finally {
+      ending.resolve()
+      await restart
+    }
+  })
+
+  it.each(['complete', 'logged out', 'expired', 'cancelled'])('waits for socket teardown before reporting login %s', async outcome => {
+    const authDir = makeTempAuthDir()
+    const ending = Promise.withResolvers<void>()
+    const socket = makeFakeSocket(() => ending.promise)
+    const start = await startWhatsAppLoginWithQr({
+      authDir, force: true,
+      createSocket: async ({ onQr }) => {
+        onQr?.('fixture')
+        return socket.sock
+      },
+    })
+    if (outcome === 'complete' || outcome === 'cancelled') await socket.emit({ connection: 'open' })
+    if (outcome === 'logged out') await socket.emit({ connection: 'close', lastDisconnect: { error: restartError(401) } })
+    const expired = outcome === 'expired' ? spyOn(Date, 'now').mockReturnValue(Date.now() + 180_000) : undefined
+    let reported = false
+    const poll = pollWhatsAppLoginWithQr(start).then(result => {
+      reported = true
+      return result
+    })
+    try {
+      await Bun.sleep(0)
+      expect(reported).toBe(false)
+      const cancelling = outcome === 'cancelled' ? cancelWhatsAppLogin(authDir) : undefined
+      ending.resolve()
+      await cancelling
+      const result = await poll
+      if (outcome === 'complete') expect(result.connected).toBe(true)
+      else expect(result).toMatchObject({ connected: false, status: outcome === 'logged out' ? 'error' : 'expired' })
+    } finally {
+      expired?.mockRestore()
+      ending.resolve()
+      await poll
+    }
+  })
+
   it('closes a delayed replacement socket after its temporary login is retired', async () => {
     const authDir = makeTempAuthDir()
     const first = makeFakeSocket()
-    const replacement = makeFakeSocket()
     let closed = 0
-    replacement.sock.end = () => { closed += 1 }
+    const ending = Promise.withResolvers<void>()
+    const replacement = makeFakeSocket(() => {
+      closed += 1
+      return ending.promise
+    })
     const connecting = Promise.withResolvers<void>()
     const release = Promise.withResolvers<WhatsAppSocket>()
     let initial = true
@@ -82,16 +200,21 @@ describe('whatsapp login protocol', () => {
           return release.promise
         },
       })
+      let finished = false
       const restart = first.emit({ connection: 'close', lastDisconnect: { error: restartError(515) } })
+        .then(() => { finished = true })
       await connecting.promise
       await logoutWhatsAppAuth(authDir)
       release.resolve(replacement.sock)
+      await Bun.sleep(0)
+      expect(finished).toBe(false)
+      ending.resolve()
       await restart
       expect(closed).toBe(1)
       expect(await pollWhatsAppLoginWithQr(start)).toMatchObject({ connected: false, status: 'expired' })
     } finally {
       release.resolve(replacement.sock)
-      fs.rmSync(authDir, { force: true, recursive: true })
+      ending.resolve()
     }
   })
 

@@ -1425,6 +1425,39 @@ it('never resends different local bytes after a rejected attachment or leaks the
   expect(JSON.stringify(attempts)).not.toContain(home)
 })
 
+it('retries only the selected rejected file after restart without sending another model request', async () => {
+  runtime.sessionStore.set(chat, 'media-session', home)
+  const files = ['confirmed.pdf', 'other.pdf', 'selected.pdf', 'unknown.pdf']
+  for (const name of files) await writeFile(join(home, name), name)
+  const text = files.map(name => `[${name}](${name})`).join('\n')
+  replies.push(Response.json({ ret: 0 }), Response.json({ ret: 42 }), Response.json({ ret: 42 }), new Error('lost'))
+  await runtime.handleServerMessage(chat, { type: 'content_delta', text })
+  await runtime.handleServerMessage(chat, { type: 'message_complete' })
+  await restart()
+
+  const journal = new WechatDeliveryJournal('fixture-account')
+  const batch = journal.list(chat, 'media-session')[0]!
+  expect(batch.items.map(item => item.state)).toEqual(['confirmed', 'rejected', 'rejected', 'unknown'])
+  const ids = batch.items.map(item => item.clientId)
+  const open = spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(false)
+  try {
+    const retry = `/retry ${batch.id} 3`
+    const report = await command(retry)
+    expect(report).toContain('可补发第 2 项')
+    expect(report).toContain('待核对第 4 项')
+    await command(retry)
+    expect(send).not.toHaveBeenCalled()
+    expect(replyTransfers()).toEqual({ tickets: 5, uploads: 5, submissions: [...ids, ids[2]] })
+    expect(uploadRequests[4]!.rawfilemd5).toBe(uploadRequests[2]!.rawfilemd5)
+    expect(journal.list(chat, 'media-session')[0]!.items.map(item => item.state))
+      .toEqual(['confirmed', 'rejected', 'confirmed', 'unknown'])
+  } finally {
+    send.mockRestore()
+    open.mockRestore()
+  }
+})
+
 it('reports a partial reply and retries only rejected chunks across restarts and account changes', async () => {
   runtime.sessionStore.set(chat, 'fixture-session', home)
   replies.push(Response.json({ ret: 0 }), Response.json({ ret: 42 }), new Error('lost'))

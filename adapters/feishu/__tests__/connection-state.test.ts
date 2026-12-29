@@ -1,124 +1,81 @@
-import { expect, mock, test } from 'bun:test'
-import type { WSClient } from '@larksuiteoapi/node-sdk'
-import { EventEmitter } from 'node:events'
+import { expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { EventDispatcher, type HttpInstance, LoggerLevel } from '@larksuiteoapi/node-sdk'
 import { observeChannel } from '../../common/channel-state.js'
-import { AdapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
-import { observeFeishuConnection } from '../connection-state.js'
+import { createFeishuConnection } from '../connection-state.js'
 
-function socket(readyState = 1) {
-  return Object.assign(new EventEmitter(), { OPEN: 1, readyState })
-}
-
-function connection(reconnectCount: number) {
-  const lifecycle = new AdapterMigrationLifecycle()
+test('closing an established Feishu connection twice produces one offline transition and no reconnect', async () => {
   const states: string[] = []
-  const online = mock(() => {})
-  const config = mock(async () => true)
-  const handshake = mock(async () => true)
-  const client = {
-    socket: socket(),
-    autoReconnect: true,
-    pullConnectConfig: config,
-    connect: handshake,
-    wsConfig: {
-      getWSInstance: () => client.socket,
-      getWS: () => reconnectCount,
-      updateWs: ({ autoReconnect }: { autoReconnect: boolean }) => { client.autoReconnect = autoReconnect },
+  const ready = Promise.withResolvers<void>()
+  const stopped = Promise.withResolvers<void>()
+  const controller = new AbortController()
+  const unexpected = async () => { throw new Error('Unexpected HTTP method in Feishu discovery') }
+  let requests = 0
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(request, current) {
+      if (!current.upgrade(request)) return new Response('expected upgrade', { status: 400 })
     },
-    close({ force }: { force: boolean }) {
-      if (force) this.socket.readyState = 3
-    },
-  }
-  const stop = observeFeishuConnection(client as unknown as WSClient, lifecycle.signal, online)
-  lifecycle.registerShutdown(stop)
+    websocket: { message() {}, close() { stopped.resolve() } },
+  })
   const release = observeChannel(status => states.push(status.state))
-  const dispose = () => lifecycle.quiesce().finally(release)
-  return { client, config, handshake, states, online, lifecycle, dispose }
-}
-
-test('Feishu stays reconnecting during an unlimited outage until a live socket opens', async () => {
-  const { client, config, states, online, dispose } = connection(-1)
+  const connection = createFeishuConnection({
+    appId: 'cli_0000000000000000', appSecret: 'fixture-secret', loggerLevel: LoggerLevel.fatal,
+    httpInstance: {
+      get: unexpected, delete: unexpected, head: unexpected, options: unexpected,
+      post: unexpected, put: unexpected, patch: unexpected,
+      request: (async () => {
+        requests++
+        return { code: 0, data: {
+          URL: 'ws://127.0.0.1:' + server.port + '/?service_id=1&device_id=fixture',
+          ClientConfig: { PingInterval: 60, ReconnectCount: 1, ReconnectNonce: 0, ReconnectInterval: 0.01 },
+        } }
+      }) as HttpInstance['request'],
+    },
+  }, controller.signal, ready.resolve)
+  const deadline = Promise.withResolvers<never>()
+  const timer = setTimeout(() => deadline.reject(new Error('Feishu connection did not settle')), 3000)
   try {
-    config.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
-    expect(await client.pullConnectConfig()).toBe(false)
-    expect(await client.pullConnectConfig()).toBe(false)
-    expect(await client.pullConnectConfig()).toBe(true)
-    client.socket = socket(3)
-    expect(await client.connect()).toBe(false)
-    expect(states).toEqual(['reconnecting'])
-    expect(online).not.toHaveBeenCalled()
-    client.socket = socket()
-    expect(await client.connect()).toBe(true)
-    expect(states).toEqual(['reconnecting', 'online'])
-    expect(online).toHaveBeenCalledTimes(1)
-  } finally { await dispose() }
-})
-
-test('Feishu ignores a stale socket error and counts failed retries only for the current outage', async () => {
-  const { client, config, handshake, states, online, lifecycle, dispose } = connection(2)
-  try {
-    const first = client.socket
-    expect(await client.connect()).toBe(true)
-    first.emit('close')
-    config.mockResolvedValueOnce(false)
-    expect(await client.pullConnectConfig()).toBe(false)
-    client.socket = socket()
-    expect(await client.connect()).toBe(true)
-    first.emit('error', new Error('late error'))
-    expect(states).toEqual(['online', 'reconnecting', 'online'])
-
-    client.socket.emit('error', new Error('disconnected'))
-    client.socket.emit('close')
-    handshake.mockResolvedValueOnce(false)
-    expect(await client.connect()).toBe(false)
-    expect(states.at(-1)).toBe('reconnecting')
-    config.mockResolvedValueOnce(false)
-    expect(await client.pullConnectConfig()).toBe(false)
-    expect(states).toEqual(['online', 'reconnecting', 'online', 'reconnecting', 'offline'])
-    await lifecycle.quiesce()
-    expect(states.filter(state => state === 'offline')).toHaveLength(1)
-    expect(online).toHaveBeenCalledTimes(2)
-  } finally { await dispose() }
-})
-
-test('Feishu closes a reconnect that finishes after shutdown without announcing it or retrying', async () => {
-  const { client, config, handshake, states, online, lifecycle, dispose } = connection(2)
-  const upgrade = Promise.withResolvers<boolean>()
-  try {
-    expect(await client.connect()).toBe(true)
-    client.socket.emit('close')
-    expect(await client.pullConnectConfig()).toBe(true)
-    handshake.mockReturnValueOnce(upgrade.promise)
-    const reconnecting = client.connect()
-    await lifecycle.quiesce()
-    expect(client.autoReconnect).toBe(false)
-    client.socket = socket()
-    upgrade.resolve(true)
-    expect(await reconnecting).toBe(false)
-    expect(client.socket.readyState).toBe(3)
-    expect(await client.pullConnectConfig()).toBe(false)
-    expect(await client.connect()).toBe(false)
-    expect(config).toHaveBeenCalledTimes(1)
-    expect(handshake).toHaveBeenCalledTimes(2)
-    expect(states).toEqual(['online', 'reconnecting', 'offline'])
-    expect(online).toHaveBeenCalledTimes(1)
+    await Promise.race([
+      Promise.all([connection.start(new EventDispatcher({ loggerLevel: LoggerLevel.fatal })), ready.promise]),
+      deadline.promise,
+    ])
+    expect(states).toEqual(['online'])
+    controller.abort()
+    connection.close()
+    connection.close()
+    await Promise.race([stopped.promise, deadline.promise])
+    await Bun.sleep(35)
+    expect(states).toEqual(['online', 'offline'])
+    expect(requests).toBe(1)
   } finally {
-    upgrade.resolve(false)
-    await dispose()
+    clearTimeout(timer)
+    controller.abort()
+    connection.close()
+    release()
+    await server.stop(true)
   }
 })
 
-for (const scenario of ['reconnect', 'cancel-online', 'cancel-handshake', 'cancel-config']) {
-  test('Feishu entrypoint reports socket state: ' + scenario, async () => {
+const scenarios = [
+  ['unlimited', 'Feishu stays reconnecting during an unlimited outage until a live socket opens'],
+  ['stale-socket', 'Feishu ignores a stale socket error and counts failed retries only for the current outage'],
+  ['cancel-reconnect', 'Feishu closes a reconnect that finishes after shutdown without announcing it or retrying'],
+  ...['reconnect', 'cancel-online', 'cancel-handshake', 'cancel-config', 'invalid-app-id', 'fatal-config']
+    .map(scenario => [scenario, 'Feishu entrypoint reports socket state: ' + scenario]),
+]
+
+for (const [scenario, name] of scenarios) {
+  test(name, async () => {
     const root = await mkdtemp(join(tmpdir(), 'feishu-state-'))
     try {
       const child = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'fixtures/connection-state.ts'), scenario], {
         env: {
           HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, '.claude'), TMPDIR: root,
-          FEISHU_APP_ID: 'fixture-app', FEISHU_APP_SECRET: 'fixture-secret', NODE_ENV: 'test',
+          FEISHU_APP_ID: scenario === 'invalid-app-id' ? 'fixture-app' : 'cli_0000000000000000',
+          FEISHU_APP_SECRET: 'fixture-secret', NODE_ENV: 'test',
         },
         stdout: 'pipe', stderr: 'pipe', timeout: 8000, killSignal: 'SIGKILL',
       })
@@ -126,7 +83,12 @@ for (const scenario of ['reconnect', 'cancel-online', 'cancel-handshake', 'cance
         new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
       ])
       expect({ code, diagnostics: code === 0 ? '' : stdout + stderr }).toEqual({ code: 0, diagnostics: '' })
-      expect(stdout).toContain('verified ' + scenario)
+      const lines = stdout.split('\n')
+      expect(lines).toContain('verified ' + scenario)
+      const online = lines.filter(line => line === '[Feishu] Bot is running! (WebSocket connected)')
+      if (scenario === 'reconnect' || scenario === 'stale-socket') expect(online).toHaveLength(2)
+      else if (['unlimited', 'cancel-online', 'cancel-reconnect'].includes(scenario)) expect(online).toHaveLength(1)
+      else expect(online).toHaveLength(0)
     } finally {
       await rm(root, { recursive: true, force: true })
     }
