@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { isCompiledImageProcessorUrl } from './imageProcessor'
 
 const originalExecutable = process.execPath
@@ -44,27 +44,31 @@ describe('image processor module loading', () => {
     expect(await requestProcessor(buffer).autoOrient!().metadata()).toMatchObject({ width: 4, height: 3 })
   })
 
-  test('loads both bundled image APIs from the executable installation instead of the project', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'agentmates-image-module-'))
+  test.each([
+    ['lib/index.js', { main: 'lib/index.js' }],
+    ['dist/index.cjs', { type: 'module', exports: { '.': { require: './dist/index.cjs' } } }],
+  ] as const)('loads bundled image APIs from the executable installation via %s', async (entry, manifest) => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'agentmates-image-module-'))
     directories.push(root)
     const moduleDirectory = join(root, 'app.asar.unpacked', 'node_modules', 'sharp')
     const executable = join(root, 'app.asar.unpacked', 'src-tauri', 'binaries', 'agentmates-sidecar')
-    await mkdir(moduleDirectory, { recursive: true })
-    await mkdir(join(root, 'app.asar.unpacked', 'src-tauri', 'binaries'), { recursive: true })
-    await writeFile(join(moduleDirectory, 'package.json'), JSON.stringify({ name: 'sharp', main: 'index.cjs' }))
-    await writeFile(join(moduleDirectory, 'index.cjs'), "module.exports = () => 'packaged-sharp-fixture'\n")
+    const moduleEntry = join(moduleDirectory, entry)
+    await mkdir(dirname(moduleEntry), { recursive: true })
+    await mkdir(dirname(executable), { recursive: true })
+    await writeFile(join(moduleDirectory, 'package.json'), JSON.stringify({ name: 'sharp', ...manifest }))
+    await writeFile(moduleEntry, 'module.exports = () => __filename\n')
     Object.defineProperty(process, 'execPath', { value: executable })
     Bun.embeddedFiles = [new Blob(['compiled fixture'])] as typeof Bun.embeddedFiles
 
-    const bundledModule = './imageProcessor.js?bundled-test'
+    const bundledModule = `./imageProcessor.js?bundled-test=${encodeURIComponent(entry)}`
     const { getImageCreator, getImageProcessor } = await import(bundledModule)
     const processor = await getImageProcessor()
     const creator = await getImageCreator()
-    expect(processor(Buffer.alloc(0))).toBe('packaged-sharp-fixture')
+    expect(processor(Buffer.alloc(0))).toBe(moduleEntry)
     const requestProcessor = await getImageProcessor({ requireAutoOrient: true })
-    expect(requestProcessor(Buffer.alloc(0))).toBe('packaged-sharp-fixture')
+    expect(requestProcessor(Buffer.alloc(0))).toBe(moduleEntry)
     expect(creator({ create: {
       width: 1, height: 1, channels: 3, background: { r: 0, g: 0, b: 0 },
-    } })).toBe('packaged-sharp-fixture')
+    } })).toBe(moduleEntry)
   })
 })
