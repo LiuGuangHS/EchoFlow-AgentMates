@@ -508,6 +508,20 @@ FunctionEnd
     ${AndIf} $agentMatesPerMachineInstallLocation == ""
     ${AndIf} $agentMatesPerUserUninstallString == ""
     ${AndIf} $agentMatesPerMachineUninstallString == ""
+      ; The uninstaller removes the entire installation directory. Silent /D
+      ; skips the page that appends APP_FILENAME in the assisted installer.
+      Push "$INSTDIR"
+      ${IfNot} ${Silent}
+        Call AgentMatesFinalInstallDir
+      ${EndIf}
+      Push ""
+      Call AgentMatesIsAbsentOrEmptyDirectory
+      Pop $R0
+      ${If} $R0 != "1"
+        MessageBox MB_ICONSTOP|MB_OK "安装已暂停。请选择新的文件夹或可访问的空文件夹，以免卸载时删除原有文件。" /SD IDOK
+        SetErrorLevel 20
+        Quit
+      ${EndIf}
       StrCpy $agentMatesRecoveryDone "1"
       DetailPrint "No registered installation needs legacy data recovery"
     ${Else}

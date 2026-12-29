@@ -1707,28 +1707,15 @@ jobs:
             exit 1
           fi
 
-      - name: Verify desktop staging inputs
-        shell: bash
-        env:
-          APP_VERSION: ${{ steps.version.outputs.value }}
-          MACOS_SIGNED: ${{ needs.signing-preflight.outputs.macos_signed }}
-          OFFICIAL_RELEASE: ${{ inputs.official_release }}
-          RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
-          PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
-        run: |
-          printf '%s\n' "$PREVIOUS_RELEASE" > artifacts/evidence/previous.json
-          bun --no-env-file -e '
-            import { stagingAssets } from "./desktop/scripts/verify-desktop-upgrade"
-            console.log(JSON.stringify(await stagingAssets("artifacts", process.env)))
-          ' > "$RUNNER_TEMP/desktop-assets.json"
-
       - name: Report release comparison ranges
         shell: bash
         env:
           RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
+          PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
           COVERAGE_BASE_SHA: ${{ needs.release-verify-gate.outputs.coverage_base_sha }}
         run: |
           set -euo pipefail
+          printf '%s\n' "$PREVIOUS_RELEASE" > artifacts/evidence/previous.json
           previous=$(jq -er 'select(.candidate_sha == env.RELEASE_SHA) | .previous_release_sha' artifacts/evidence/previous.json)
           [[ "$COVERAGE_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$previous" =~ ^[0-9a-f]{40}$ && "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
           {
@@ -1739,6 +1726,22 @@ jobs:
           jq -n --arg coverage_base_sha "$COVERAGE_BASE_SHA" --arg previous_release_sha "$previous" --arg candidate_sha "$RELEASE_SHA" \
             '{coverage_base_sha: $coverage_base_sha, previous_release_sha: $previous_release_sha, candidate_sha: $candidate_sha}' \
             > artifacts/evidence/comparison.json
+          sha256sum artifacts/evidence/previous.json artifacts/evidence/comparison.json >> "$RUNNER_TEMP/desktop-reports.sha256"
+
+      - name: Verify desktop staging inputs
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.version.outputs.value }}
+          MACOS_SIGNED: ${{ needs.signing-preflight.outputs.macos_signed }}
+          OFFICIAL_RELEASE: ${{ inputs.official_release }}
+          RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
+          PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
+          COVERAGE_BASE_SHA: ${{ needs.release-verify-gate.outputs.coverage_base_sha }}
+        run: |
+          bun --no-env-file -e '
+            import { stagingAssets } from "./desktop/scripts/verify-desktop-upgrade"
+            console.log(JSON.stringify(await stagingAssets("artifacts", process.env)))
+          ' > "$RUNNER_TEMP/desktop-assets.json"
 
       - name: Verify paired Android staging inputs
         if: inputs.joint_android == true
@@ -1780,6 +1783,7 @@ jobs:
           OFFICIAL_RELEASE: ${{ inputs.official_release }}
           RELEASE_SHA: ${{ needs.release-contract.outputs.release_sha }}
           PREVIOUS_RELEASE: ${{ needs.release-contract.outputs.previous }}
+          COVERAGE_BASE_SHA: ${{ needs.release-verify-gate.outputs.coverage_base_sha }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_TAG" == "v$APP_VERSION" ]]
@@ -1830,7 +1834,9 @@ jobs:
             [[ "$target" == "$RELEASE_SHA" ]]
           fi
           verify_reports() {
-            sha256sum artifacts/evidence/upgrade-*.json | diff -u "$RUNNER_TEMP/desktop-reports.sha256" -
+            local reports=(artifacts/evidence/upgrade-*.json artifacts/evidence/previous.json artifacts/evidence/comparison.json)
+            for report in "${reports[@]}"; do [[ -f "$report" && ! -L "$report" ]]; done
+            sha256sum "${reports[@]}" | diff -u "$RUNNER_TEMP/desktop-reports.sha256" -
           }
           verify_reports
           verified_metadata() {
@@ -1907,7 +1913,7 @@ jobs:
         run: |
           printf '## Desktop draft staged\n\n- Tag: `%s`\n- Release SHA: `%s`\n- [Checksum receipt](%s) artifact ID: `%s`\n\nReview evidence for these exact bytes before dispatching Release Please from main with this artifact ID.\n' \
             "$RELEASE_TAG" "$RELEASE_SHA" "$RECEIPT_URL" "$RECEIPT_ID" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Use evidence/previous.json and all six evidence/upgrade-*.json reports from the linked receipt archive. Verify them against the staged assets with verify-desktop-upgrade.ts --phase smoke. Do not mix reports from other attempts.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Use evidence/previous.json, evidence/comparison.json and all six evidence/upgrade-*.json reports from the linked receipt archive. Verify them against the staged assets with verify-desktop-upgrade.ts --phase smoke. Do not mix reports from other attempts.' >> "$GITHUB_STEP_SUMMARY"
           if [[ "${JOINT_ANDROID:-false}" == true ]]; then
             echo 'Joint staging: review both child receipts, joint-release-receipt.json, and the paired Android APK. Re-select joint_android when approving this receipt. No separate mobile delivery will run.' >> "$GITHUB_STEP_SUMMARY"
           fi

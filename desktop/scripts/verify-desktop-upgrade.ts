@@ -8,7 +8,7 @@ import { upgradePackages } from '../../scripts/quality-gate/package-smoke/previo
 import { isSupportedPrevious } from '../../scripts/quality-gate/package-smoke/upgrade'
 import { validateWindowsInventory } from '../../src/server/migrationInventoryWindows'
 import { resolveUpdateFeedConfig } from '../electron/services/updateFeed'
-import { PRODUCT_REPO_URL } from '../src/lib/productIdentity.generated'
+import { PRODUCT_IDENTITY, PRODUCT_REPO_URL } from '../src/lib/productIdentity.generated'
 
 const version = z.string().regex(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
 const sha = z.string().regex(/^[0-9a-f]{40}$/)
@@ -22,6 +22,9 @@ const previousRelease = z.object({
 })
 const frozenRelease = previousRelease.extend({
   id: positive, previous_release_sha: sha, candidate_sha: sha, candidate_version: version, run_id: positive,
+})
+const comparison = z.object({
+  coverage_base_sha: sha, previous_release_sha: sha, candidate_sha: sha,
 })
 const options = z.object({
   bundle: z.string().min(1), version, sha, macos: z.enum(['signed', 'unsigned']),
@@ -287,6 +290,15 @@ export function verifySmokeReports(root: string, candidate: { release_sha: strin
   check(reports.length === matrix.length, 'Unexpected upgrade reports in ' + root)
 }
 
+function verifyComparison(root: string, candidateSha: string, previousSha: string, coverageBase?: string) {
+  const ranges = read(root, 'comparison.json', comparison)
+  check(ranges.candidate_sha === candidateSha && ranges.previous_release_sha === previousSha,
+    'comparison.json does not match the candidate and previous.json')
+  if (coverageBase !== undefined) {
+    check(ranges.coverage_base_sha === coverageBase, 'comparison.json does not match the coverage base')
+  }
+}
+
 export async function stagingAssets(bundle: string, env: NodeJS.ProcessEnv) {
   const signed = z.enum(['true', 'false']).parse(env.MACOS_SIGNED) === 'true'
   const appVersion = version.parse(env.APP_VERSION)
@@ -297,6 +309,7 @@ export async function stagingAssets(bundle: string, env: NodeJS.ProcessEnv) {
   const root = join(bundle, 'evidence')
   const frozen = validateFrozenRelease(read(root, 'previous.json', frozenRelease), appVersion, candidate.release_sha, candidate.run_id)
   check(env.PREVIOUS_RELEASE && isDeepStrictEqual(frozen, JSON.parse(env.PREVIOUS_RELEASE)), 'Frozen previous.json changed')
+  verifyComparison(root, candidate.release_sha, frozen.previous_release_sha, sha.parse(env.COVERAGE_BASE_SHA))
   const { payloads, manifests } = await verifyReleaseAssets(bundle, appVersion, signed)
   const verified = new Map([...payloads, ...manifests])
   const entries = [...verified.keys()].sort().map(name => ({
@@ -328,9 +341,14 @@ export async function verifyDesktopUpgrade(input: unknown) {
     'Expected a supported previous version older than the candidate')
   const root = join(bundle, 'evidence')
   const original = read(root, 'previous.json', previousRelease.passthrough())
-  const frozen = 'candidate_sha' in original || 'previous_release_sha' in original
-  if (frozen) {
-    validateFrozenRelease(original, version, sha, candidate.run_id)
+  // Legacy GitHub release records may include an id, but none of the
+  // workflow-specific fields. A partial freeze must never select legacy rules.
+  const frozen = ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id']
+    .some(field => Object.hasOwn(original, field))
+  const validated = frozen ? validateFrozenRelease(original, version, sha, candidate.run_id) : undefined
+  if (lstatSync(join(root, 'comparison.json'), { throwIfNoEntry: false })) {
+    check(validated, 'comparison.json requires a frozen previous.json')
+    verifyComparison(root, sha, validated.previous_release_sha)
   }
   if (phase === 'smoke') {
     verifySmokeReports(root, candidate, version, hashes, previous, original, frozen)
@@ -387,10 +405,16 @@ export async function verifyDesktopUpgrade(input: unknown) {
     }
     if (phase === 'published' && channel) {
       const feed = record.feed
-      const downloadUrls = feeds.downloadFeedUrls.map(url => url + prefix + update)
-      downloadUrls.push(PRODUCT_REPO_URL + '/releases/download/v' + version + '/' + prefix + update)
-      check(feed && [feeds.metadataUrl, ...feeds.metadataFallbackUrls].some(url => feed.metadataUrl === url + channel) &&
-        downloadUrls.includes(feed.downloadUrl) &&
+      const metadataBases = [feeds.metadataUrl, ...feeds.metadataFallbackUrls]
+      const downloadBases = [...feeds.downloadFeedUrls, PRODUCT_REPO_URL + '/releases/download/v' + version + '/']
+      // The pinned 0.7.7 Windows and AppImage clients request these URLs before redirects.
+      if (previous === '0.7.7' && !target.startsWith('macos-')) {
+        const legacy = PRODUCT_IDENTITY.legacyRepoUrls[0] + '/releases/latest/download/'
+        metadataBases.push(PRODUCT_IDENTITY.legacyDocsUrls[0] + '/update/', legacy)
+        downloadBases.push(legacy, 'https://gh-proxy.org/' + legacy)
+      }
+      check(feed && metadataBases.some(url => feed.metadataUrl === url + channel) &&
+        downloadBases.some(url => feed.downloadUrl === url + prefix + update) &&
         feed.metadataSha256 === hashes.get(channel) && feed.downloadedSha256 === hashes.get(prefix + update) &&
         feed.restartedVersion === version, 'Official update evidence mismatch for ' + target)
     } else check(!record.feed, 'Unexpected automatic update evidence for ' + target)
@@ -411,7 +435,7 @@ if (import.meta.main) {
         'DIR contains desktop-release-receipt.json, release-assets/ and update-metadata-standard/.',
         'windows-inputs requires --arch, --previous, evidence/previous.json, windows-<arch>-inputs/ (candidate EXE) and windows-<arch>-previous/ (old EXE).',
         'Use parameters only on an ephemeral native Windows runner after independently confirming both release receipts.',
-        'smoke requires --previous, evidence/previous.json and six evidence/upgrade-<target>.json reports. Use the evidence from the same official receipt archive.',
+        'smoke requires --previous, evidence/previous.json and six evidence/upgrade-<target>.json reports. Include evidence/comparison.json when present in the same official receipt archive.',
         'The checksum receipt identifies the candidate bytes. The six smoke reports attest to the upgrade, relaunch and history read for those bytes.',
         'candidate and published require --previous and evidence/{previous.json,<target>/upgrade.json}.',
         'Windows also needs result.json and inventory.json per architecture. published checks recorded update feeds.',
