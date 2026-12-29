@@ -1301,7 +1301,7 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
   const safetyCheck = checkPathSafetyForAutoEdit(path, pathsToCheck, {
     allowUncPath: allowWorkspaceUncPath,
   })
-  if (!safetyCheck.safe) {
+  if (safetyCheck.safe !== true) {
     // SDK suggestion: if under .claude/skills/{name}/, emit the narrowed
     // session-scoped addRules that step 1.6 will honor on the next call.
     // Everything else (.claude/settings.json, .git/, .vscode/, .idea/) falls

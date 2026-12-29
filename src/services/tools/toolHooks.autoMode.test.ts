@@ -1,31 +1,33 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test'
 import { feature } from 'bun:bundle'
-import type { Tool, ToolUseContext } from '../../Tool.js'
-import { getEmptyToolPermissionContext } from '../../Tool.js'
+import { createToolUseContext, permissionTool } from '../../../tests/fixtures/toolUseContext.js'
+import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { getEmptyToolPermissionContext, type ToolUseContext } from '../../Tool.js'
+import { createAssistantMessage } from '../../utils/messages.js'
 import {
   _resetForTesting,
   setAutoModeActive,
 } from '../../utils/permissions/autoModeState.js'
 import { resolveHookPermissionDecision } from './toolHooks.js'
 
-const fakeTool = {
+const fakeTool = permissionTool({
   name: 'RiskyTool',
-  inputSchema: { parse: (input: unknown) => input },
-  checkPermissions: async () => ({
-    behavior: 'passthrough' as const,
-    message: 'ask',
-  }),
-} as unknown as Tool
+  permissionDecision: { behavior: 'passthrough', message: 'ask' },
+})
+
+function toolRequest(id: string) {
+  return createAssistantMessage({
+    content: [{ type: 'tool_use', id, name: fakeTool.name, input: { command: 'original' } }],
+  })
+}
 
 function context(mode: 'auto' | 'plan' = 'auto'): ToolUseContext {
   const toolPermissionContext = {
     ...getEmptyToolPermissionContext(),
     mode,
   }
-  return {
-    abortController: new AbortController(),
-    getAppState: () => ({ toolPermissionContext }) as never,
-  } as ToolUseContext
+  return createToolUseContext({ ...getDefaultAppState(), toolPermissionContext }, { tools: [fakeTool] })
 }
 
 describe('PreToolUse decisions in auto mode', () => {
@@ -34,7 +36,7 @@ describe('PreToolUse decisions in auto mode', () => {
   })
 
   test('routes hook allow through the normal permission classifier path', async () => {
-    const canUseTool = mock(async () => ({
+    const canUseTool = mock<CanUseToolFn>(async () => ({
       behavior: 'deny' as const,
       message: 'classifier blocked',
       decisionReason: {
@@ -50,7 +52,7 @@ describe('PreToolUse decisions in auto mode', () => {
       { command: 'original' },
       context(),
       canUseTool,
-      {} as never,
+      toolRequest('toolu_hook_allow'),
       'toolu_hook_allow',
     )
 
@@ -63,7 +65,7 @@ describe('PreToolUse decisions in auto mode', () => {
 
   autoModeTest('also classifies hook allow while auto remains active in plan mode', async () => {
     setAutoModeActive(true)
-    const canUseTool = mock(async () => ({
+    const canUseTool = mock<CanUseToolFn>(async () => ({
       behavior: 'deny' as const,
       message: 'classifier blocked',
       decisionReason: {
@@ -79,7 +81,7 @@ describe('PreToolUse decisions in auto mode', () => {
       { command: 'original' },
       context('plan'),
       canUseTool,
-      {} as never,
+      toolRequest('toolu_plan_hook_allow'),
       'toolu_plan_hook_allow',
     )
 
@@ -91,12 +93,12 @@ describe('PreToolUse decisions in auto mode', () => {
     const canUseTool = mock(async () => ({ behavior: 'allow' as const }))
 
     const result = await resolveHookPermissionDecision(
-      { behavior: 'deny', message: 'hook blocked' },
+      { behavior: 'deny', message: 'hook blocked', decisionReason: { type: 'hook', hookName: 'PreToolUse' } },
       fakeTool,
       { command: 'original' },
       context(),
       canUseTool,
-      {} as never,
+      toolRequest('toolu_hook_deny'),
       'toolu_hook_deny',
     )
 

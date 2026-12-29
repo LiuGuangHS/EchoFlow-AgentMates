@@ -121,6 +121,7 @@ export function autoNameSessionFromPlan(plan: string, setAppState: (updater: (pr
 }
 export function ExitPlanModePermissionRequest({
   toolUseConfirm,
+  toolUseContext,
   onDone,
   onReject,
   workerBadge,
@@ -147,7 +148,7 @@ export function ExitPlanModePermissionRequest({
   // feature() must sit directly in an if/ternary (bun:bundle DCE constraint).
   const showUltraplan = feature('ULTRAPLAN') ? !ultraplanSessionUrl && !ultraplanLaunching : false;
   const usage = toolUseConfirm.assistantMessage.message.usage;
-  const messages = useAppState(s => s.messages);
+  const messages = showClearContext ? toolUseContext.messages : null;
   const {
     mode,
     isAutoModeAvailable,
@@ -156,7 +157,7 @@ export function ExitPlanModePermissionRequest({
   const options = useMemo(() => buildPlanApprovalOptions({
     showClearContext,
     showUltraplan,
-    usedPercent: showClearContext ? getContextUsedPercent(usage, mode, tokenCountWithEstimation(messages), hasMediaInput(messages)) : null,
+    usedPercent: messages ? getContextUsedPercent(usage, mode, tokenCountWithEstimation(messages), hasMediaInput(messages)) : null,
     isAutoModeAvailable,
     isBypassPermissionsModeAvailable,
     onFeedbackChange: setPlanFeedback

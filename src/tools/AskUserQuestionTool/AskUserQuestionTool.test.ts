@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { AskUserQuestionTool, type Output } from './AskUserQuestionTool.js'
 
 const question = {
@@ -11,22 +13,33 @@ const question = {
   multiSelect: false,
 }
 
+function createContext() {
+  return createToolUseContext(getDefaultAppState(), { tools: [AskUserQuestionTool] })
+}
+
 describe('AskUserQuestion tool result guidance', () => {
   test('removes model-supplied automatic provenance before permission review', async () => {
     const parsed = AskUserQuestionTool.inputSchema.parse({
       questions: [question],
       metadata: { source: 'remember', autoAnswered: true },
     })
-    const permission = await AskUserQuestionTool.checkPermissions(parsed, {} as never)
+    const permission = await AskUserQuestionTool.checkPermissions(parsed, createContext())
+    if (permission.behavior !== 'ask') throw new Error('Expected a question for permission review')
     expect(permission.updatedInput?.metadata).toEqual({ source: 'remember' })
   })
 
   test('records automatic selection provenance from the permission input', async () => {
-    const result = await AskUserQuestionTool.call({
+    const callTool = await loadToolCaller()
+    const modelInput = AskUserQuestionTool.inputSchema.parse({
       questions: [question],
+      metadata: { source: 'remember' },
+    })
+    const approvedInput = {
+      ...modelInput,
       answers: { [question.question]: 'Continue' },
-      metadata: { source: 'remember', autoAnswered: true },
-    } as never, {} as never)
+      metadata: { ...modelInput.metadata, autoAnswered: true },
+    }
+    const result = await callTool(AskUserQuestionTool, approvedInput, createContext(), { modelInput })
 
     expect(result.data.selectionSource).toBe('automatic')
   })

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import {
   getInstructionFilesModeFromSettings,
   INSTRUCTION_FILE_MODES,
+  type InstructionFilesMode,
   instructionFilesSettingsPatch,
 } from '../../instructionFiles.js'
 import { parseSettingsFile, updateSettingsForSource } from '../settings.js'
@@ -42,7 +43,7 @@ describe('project instruction settings compatibility', () => {
   for (const [legacy, expected] of [
     ['none', 'managed-only'], ['claude', 'claude-md'],
     ['agents-fallback', 'claude-md-or-agents-md'], ['both', 'claude-md-and-agents-md'],
-  ]) {
+  ] satisfies [string, InstructionFilesMode][]) {
     it(`migrates legacy projectInstructions ${legacy}`, async () => {
       const { settings } = await readFixture({ pluginConfigs: { 'agents-md@builtin': { options: { projectInstructions: legacy } } }, customFutureField: true })
       expect(getInstructionFilesModeFromSettings(settings)).toBe(expected)

@@ -25,7 +25,10 @@ import {
   matchingRuleForInput,
   pathInAllowedWorkingPath,
 } from '../../utils/permissions/filesystem.js'
-import type { PermissionResult } from '../../utils/permissions/PermissionResult.js'
+import type {
+  PermissionDenyDecision,
+  PermissionResult,
+} from '../../utils/permissions/PermissionResult.js'
 import { createReadRuleSuggestion } from '../../utils/permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js'
 import {
@@ -846,7 +849,7 @@ export function isDangerousRemovalRawPath(filePath: string): boolean {
   return isDangerousRemovalPath(expanded)
 }
 
-export function dangerousRemovalDeny(path: string): PermissionResult {
+export function dangerousRemovalDeny(path: string): PermissionDenyDecision {
   return {
     behavior: 'deny',
     message: `Remove-Item on system path '${path}' is blocked. This path is protected from removal.`,
@@ -912,7 +915,7 @@ function isPathAllowed(
         allowUncPath: getPlatform() === 'windows' && isInWorkingDir,
       },
     )
-    if (!safetyCheck.safe) {
+    if (safetyCheck.safe !== true) {
       return {
         allowed: false,
         decisionReason: {

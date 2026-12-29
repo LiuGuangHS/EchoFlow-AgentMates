@@ -6,7 +6,11 @@ import {
 } from 'src/utils/fileHistory.js'
 import { z } from 'zod/v4'
 import { buildTool, type ToolDef, type ToolUseContext } from '../../Tool.js'
-import type { NotebookCell, NotebookContent } from '../../types/notebook.js'
+import type {
+  NotebookCell,
+  NotebookCellType,
+  NotebookContent,
+} from '../../types/notebook.js'
 import { getCwd } from '../../utils/cwd.js'
 import { isENOENT } from '../../utils/errors.js'
 import { getFileModificationTime, writeTextContent } from '../../utils/file.js'
@@ -66,7 +70,9 @@ export const outputSchema = lazySchema(() =>
       .string()
       .optional()
       .describe('The ID of the cell that was edited'),
-    cell_type: z.enum(['code', 'markdown']).describe('The type of the cell'),
+    cell_type: z
+      .enum(['code', 'markdown', 'raw'])
+      .describe('The type of the cell'),
     language: z.string().describe('The programming language of the notebook'),
     edit_mode: z.string().describe('The edit mode that was used'),
     error: z
@@ -347,7 +353,7 @@ export const NotebookEditTool = buildTool({
         }
       }
 
-      let cellIndex
+      let cellIndex: number
       if (!cell_id) {
         cellIndex = 0 // Default to inserting at the beginning if no cell_id is provided
       } else {
@@ -377,7 +383,8 @@ export const NotebookEditTool = buildTool({
       }
 
       const language = notebook.metadata.language_info?.name ?? 'python'
-      let new_cell_id = undefined
+      let resultCellType: NotebookCellType = cell_type ?? 'code'
+      let new_cell_id: string | undefined
       if (
         notebook.nbformat > 4 ||
         (notebook.nbformat === 4 && notebook.nbformat_minor >= 5)
@@ -414,16 +421,36 @@ export const NotebookEditTool = buildTool({
         // Insert the new cell
         notebook.cells.splice(cellIndex, 0, new_cell)
       } else {
-        // Find the specified cell
-        const targetCell = notebook.cells[cellIndex]! // validateInput ensures cell_number is in bounds
-        targetCell.source = new_source
-        if (targetCell.cell_type === 'code') {
-          // Reset execution count and clear outputs since cell was modified
-          targetCell.execution_count = null
-          targetCell.outputs = []
+        const targetCell = notebook.cells[cellIndex]
+        if (!targetCell) {
+          throw new Error(`Cell with ID "${cell_id}" not found in notebook.`)
         }
-        if (cell_type && cell_type !== targetCell.cell_type) {
-          targetCell.cell_type = cell_type
+        // Legacy notebooks use a positional ID in tool results only.
+        new_cell_id = cell_id
+        resultCellType = cell_type ?? targetCell.cell_type
+        if (resultCellType === 'code') {
+          notebook.cells[cellIndex] = {
+            ...targetCell,
+            cell_type: 'code',
+            source: new_source,
+            execution_count: null,
+            outputs: [],
+          }
+        } else if (
+          targetCell.cell_type === 'code' ||
+          (targetCell.cell_type === 'markdown' &&
+            targetCell.execution_count === null &&
+            targetCell.outputs?.length === 0)
+        ) {
+          const { execution_count, outputs, ...textCell } = targetCell
+          notebook.cells[cellIndex] = {
+            ...textCell,
+            cell_type: resultCellType,
+            source: new_source,
+          }
+        } else {
+          targetCell.cell_type = resultCellType
+          targetCell.source = new_source
         }
       }
       // Write back to file
@@ -442,7 +469,7 @@ export const NotebookEditTool = buildTool({
       })
       const data = {
         new_source,
-        cell_type: cell_type ?? 'code',
+        cell_type: resultCellType,
         language,
         edit_mode: edit_mode ?? 'replace',
         cell_id: new_cell_id || undefined,
