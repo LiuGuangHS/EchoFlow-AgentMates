@@ -80,11 +80,13 @@ export function getPermissionTitle(
   input: unknown,
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
   displayName?: string,
+  agentId?: string,
 ) {
   const obj = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
   const filePath = typeof obj.file_path === 'string' ? obj.file_path : ''
   const fileName = filePath ? filePath.split('/').pop() || filePath : ''
-  const actor = displayName?.trim() || PRODUCT_NAME
+  const name = displayName?.trim()
+  const actor = agentId && name && name !== agentId ? `${name} · ${agentId}` : agentId || name || PRODUCT_NAME
 
   switch (toolName) {
     case 'Edit':

@@ -19,6 +19,7 @@ import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../lib/sessionListPagination'
 
 const PROJECT_HISTORY_PAGE_SIZE = 50
@@ -306,11 +307,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   hydrateHistoricalSessions: (snapshots, runtimeSelections) => {
     if (snapshots.length === 0) return []
-    const selected = reconcileSessionSnapshots(snapshots, get().sessions)
+    const { sessions, recentSessionIds, historicalSessionIds } = get()
+    const selected = reconcileSessionSnapshots(snapshots, sessions)
     const selectedIds = new Set(selected.map((session) => session.id))
-    // Hydrate before activating the tab: connecting immediately applies its
-    // runtime selection and the composer reads workspace/permission metadata.
-    useSessionRuntimeStore.getState().syncFromSessions(selected, runtimeSelections)
+    // Recent rows and opened history already went through runtime sync. A
+    // cached click cannot confirm or replace a later choice. Project pages
+    // hydrate on first open, and fresh reads carry their own request snapshot.
+    const runtime = useSessionRuntimeStore.getState()
+    const toSync = runtimeSelections ? selected : selected.filter(session => {
+      if (!runtime.selections[session.id]) return true
+      if (!recentSessionIds.has(session.id) && !historicalSessionIds.has(session.id)) return true
+      const current = sessions.find(item => item.id === session.id)
+      return !current || sessionModifiedTime(current) < sessionModifiedTime(session)
+    })
+    runtime.syncFromSessions(toSync, runtimeSelections)
     set((state) => ({
       sessions: mergeSessionList([
         ...selected,
@@ -409,6 +419,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     else await sessionsApi.delete(id)
     owner.throwIfAborted()
     releaseWorkspaceSession(id)
+    getPhoneWorkspace()?.saveSessionDraft(id)
     useTabStore.getState().markSessionsDeleted([id])
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)
@@ -438,6 +449,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     }
     for (const id of result.successes) {
       releaseWorkspaceSession(id)
+      getPhoneWorkspace()?.saveSessionDraft(id)
       pendingCreatedSessionIds.delete(id)
       pendingSessionTitles.delete(id)
       pendingSessionWorkDirs.delete(id)

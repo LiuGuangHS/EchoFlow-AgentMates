@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { WSClient } from '@wecom/aibot-node-sdk'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import * as lifecycle from '../../common/migration-lifecycle.js'
+import { SessionStore } from '../../common/session-store.js'
 
 test('WeCom restores the bound session and delivers its final reply when the inbound stream has expired', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wecom-stream-'))
@@ -52,7 +53,10 @@ test('WeCom restores the bound session and delivers its final reply when the inb
   try {
     Object.assign(process.env, env)
     await writeFile(join(root, 'adapters.json'), JSON.stringify({ wecom: { allowedUsers: [user] } }))
-    await writeFile(join(root, 'adapter-sessions.json'), JSON.stringify({ [user]: { sessionId: 'saved', workDir: root, updatedAt: 1 } }))
+    const file = join(root, 'adapter-sessions.json')
+    const other = new SessionStore(file, { platform: 'wecom', accountId: 'other-bot' })
+    other.set(user, 'other-session', root)
+    new SessionStore(file, { platform: 'wecom', accountId: 'fixture-bot' }).set(user, 'saved', root)
     await import(`../runtime.ts?fixture=${encodeURIComponent(root)}`)
     client.emit('message', {
       headers: { req_id: 'inbound' },
@@ -61,6 +65,7 @@ test('WeCom restores the bound session and delivers its final reply when the inb
     await delivered.promise
     expect(send.mock.calls).toEqual([[user, { msgtype: 'markdown', markdown: { content: text } }]])
     expect(forwarded).toEqual([question])
+    expect(other.get(user)?.sessionId).toBe('other-session')
     expect(stream.mock.calls.at(-1)).toEqual([expect.objectContaining({ headers: { req_id: 'inbound' } }), expect.any(String), text, true])
   } finally {
     clearTimeout(timer)

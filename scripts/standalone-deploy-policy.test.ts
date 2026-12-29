@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { assertStandaloneTemplates, dockerContextFilter, parseDeploymentCopy, read, root } from './standalone-deploy-fixture.js'
 
@@ -9,6 +9,35 @@ test('standalone templates expose only TLS and wait for the gateway before repor
   expect(service).toMatch(/^Description=EchoFlow AgentMates standalone server$/m)
   expect(service).toContain('ExecStart=/bin/sh deploy/standalone/run.sh start')
   expect(service).toContain('ExecStartPost=/bin/sh deploy/standalone/run.sh wait')
+})
+
+function copiedFiles(stage: string) {
+  const filter = dockerContextFilter()
+  const files = new Map<string, string>()
+  for (const line of stage.split(/\r?\n/)) {
+    if (!/^\s*COPY\s/i.test(line)) continue
+    const { sourceStage, paths, dest } = parseDeploymentCopy(line)
+    if (sourceStage) continue
+    for (const source of paths) {
+      const input = join(root, source)
+      expect(filter(input), source).toBe(true)
+      if (!statSync(input).isFile()) continue
+      const target = dest.endsWith('/') ? posix.join(dest, posix.basename(source)) : dest
+      files.set(target, source)
+    }
+  }
+  return files
+}
+
+test('the production install can read all patches pinned in the root manifest', () => {
+  const manifest: { patchedDependencies?: Record<string, string> } =
+    JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  const [setup, runtime] = read('Dockerfile').split('RUN bun install --frozen-lockfile --production')
+  expect(runtime).toBeDefined()
+  const files = copiedFiles(setup)
+  for (const file of ['package.json', 'bun.lock', ...Object.values(manifest.patchedDependencies ?? {})]) {
+    expect(files.get(file), file).toBe(file)
+  }
 })
 
 test('the runtime image ships standalone imports without the optional native worker', () => {
@@ -22,19 +51,7 @@ test('the runtime image ships standalone imports without the optional native wor
 
   const runtime = read('Dockerfile').split(/^FROM \S+ AS runtime\s*$/im)[1]?.split(/^FROM /im)[0]
   expect(runtime).toBeDefined()
-  const files = new Map<string, string>()
-  for (const line of runtime!.split(/\r?\n/)) {
-    if (!/^\s*COPY\s/i.test(line)) continue
-    const { sourceStage, paths, dest } = parseDeploymentCopy(line)
-    if (sourceStage) continue
-    for (const source of paths) {
-      const input = join(root, source)
-      expect(filter(input), source).toBe(true)
-      if (!statSync(input).isFile()) continue
-      const target = dest.endsWith('/') ? posix.join(dest, posix.basename(source)) : dest
-      files.set(target, source)
-    }
-  }
+  const files = copiedFiles(runtime)
   for (const file of [
     'harness/src/nodeFloor.js',
     'mobile/src/core/androidUpdateManifest.ts',

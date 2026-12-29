@@ -14,3 +14,9 @@ const UTF8_BOM = '\uFEFF'
 export function stripBOM(content: string): string {
   return content.startsWith(UTF8_BOM) ? content.slice(1) : content
 }
+
+/** Reject damaged bytes before a read/modify/write can replace them with U+FFFD.
+ * TextDecoder consumes the optional UTF-8 BOM used by PowerShell. */
+export function decodeJsonText(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+}

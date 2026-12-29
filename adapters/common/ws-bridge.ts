@@ -28,9 +28,11 @@ export type ServerMessage = {
   [key: string]: any
 }
 
-/** A refused follow-up leaves the original turn running. */
+/** Refusing a follow-up or an outdated stop does not end the live turn. */
 export function isRuntimeGuideRejection(message: ServerMessage): boolean {
-  return message.type === 'error' && (message.code === 'RUNTIME_BUSY' || message.code === 'RUNTIME_GUIDE_UNSUPPORTED')
+  return message.type === 'error' && (
+    message.code === 'RUNTIME_BUSY' || message.code === 'RUNTIME_GUIDE_UNSUPPORTED' || message.code === 'STOP_TARGET_CHANGED'
+  )
 }
 
 function validServerMessage(message: ServerMessage): boolean {
@@ -72,6 +74,8 @@ function validServerMessage(message: ServerMessage): boolean {
 /** Callback for server messages */
 export type MessageHandler = (msg: ServerMessage) => void
 
+export const LEGACY_STOP = Symbol('legacy stop')
+
 type Session = {
   sessionId: string
   ws: WebSocket
@@ -84,6 +88,8 @@ type Session = {
   closed: AbortController
   /** A user turn the server has not finished yet. */
   turnActive: boolean
+  /** Undefined before the handshake, null without a target, a local symbol on legacy peers. */
+  stopTurnId?: string | null | symbol
   /** Only a send on this socket can outrun its opening snapshot. */
   openingSnapshot: 'pending' | 'sent' | 'done'
   /**
@@ -94,6 +100,19 @@ type Session = {
   /** Approval requests still waiting for the user. */
   pendingRequests: Set<string>
   pendingComputerUseRequests: Set<string>
+}
+
+function readStopTurnId(session: Session, message: ServerMessage): Session['stopTurnId'] {
+  if (session.stopTurnId === undefined && message.type !== 'connected') return undefined
+  const turnId = message.stopTurnId
+  if (turnId === undefined && message.teamStopApproval === undefined) {
+    // Only a legacy handshake allows untargeted stops. Later frames can upgrade it.
+    if (session.stopTurnId === undefined) return LEGACY_STOP
+    if (typeof session.stopTurnId === 'symbol') return session.stopTurnId
+  }
+  if (message.type === 'status' &&
+      !['thinking', 'compacting', 'tool_executing', 'streaming', 'permission_pending'].includes(message.state)) return null
+  return typeof turnId === 'string' && turnId.trim() ? turnId : null
 }
 
 const HEARTBEAT_INTERVAL_MS = 30_000
@@ -209,9 +228,37 @@ export class WsBridge {
     return this.send(chatId, { type: 'sync_state' })
   }
 
-  /** Stop the current generation. */
+  /** Snapshot the turn before a stop command waits in the inbound FIFO. */
+  getStopTurnId(chatId: string) {
+    return this.sessions.get(chatId)?.stopTurnId
+  }
+
+  /** A cold restore can open the socket before its validated connected frame arrives. */
+  waitForStopHandshake(chatId: string, timeoutMs = 250): Promise<void> {
+    const session = this.sessions.get(chatId)
+    if (!session || session.closed.signal.aborted || session.stopTurnId !== undefined) return Promise.resolve()
+    return new Promise(resolve => {
+      const check = () => {
+        if (session.stopTurnId !== undefined) finish()
+      }
+      const finish = () => {
+        clearTimeout(timer)
+        session.ws.removeListener('message', check)
+        session.closed.signal.removeEventListener('abort', finish)
+        resolve()
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      session.closed.signal.addEventListener('abort', finish, { once: true })
+      session.ws.on('message', check)
+    })
+  }
+
   sendStopGeneration(chatId: string): boolean {
-    return this.send(chatId, { type: 'stop_generation' })
+    const session = this.sessions.get(chatId)
+    if (!session?.stopTurnId) return false
+    if (typeof session.stopTurnId === 'symbol') return this.send(chatId, { type: 'stop_generation' })
+    const target = { sessionId: session.sessionId, turnId: session.stopTurnId }
+    return this.send(chatId, { type: 'stop_generation', target })
   }
 
   /** Register (or replace) the handler for server messages on a specific chatId. */
@@ -324,6 +371,8 @@ export class WsBridge {
       }
       if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.type !== 'string' || !validServerMessage(msg)) return
       if (this.sessions.get(chatId) !== session) return
+      if ((msg.type === 'connected' || msg.type === 'session_state' || msg.type === 'status') &&
+          msg.sessionId !== undefined && msg.sessionId !== sessionId) return
       session.lastInboundAt = this.now()
       if (msg.type === 'pong') return
       this.trackInbound(session, msg)
@@ -354,6 +403,7 @@ export class WsBridge {
     ws.on('close', (code, reason) => {
       console.log(`[WsBridge] Disconnected: ${sessionId} (${code}: ${reason})`)
       if (this.sessions.get(chatId) !== session) return
+      session.stopTurnId = undefined
       session.closed.abort()
       this.onDisconnect?.(chatId)
       if (code === 1000) {
@@ -426,6 +476,7 @@ export class WsBridge {
     session.ws.send(JSON.stringify(message))
     session.lastActivityAt = this.now()
     if (message.type === 'user_message') {
+      if (!session.turnActive && typeof session.stopTurnId === 'symbol') session.stopTurnId = Symbol('legacy stop')
       session.turnActive = true
       if (session.openingSnapshot === 'pending') session.openingSnapshot = 'sent'
     }
@@ -434,10 +485,20 @@ export class WsBridge {
 
   private trackInbound(session: Session, msg: ServerMessage): void {
     session.lastActivityAt = this.now()
+    const wasActive = session.turnActive
     switch (msg.type) {
+      case 'connected':
+        session.stopTurnId = readStopTurnId(session, msg)
+        if (typeof session.stopTurnId === 'string') session.turnActive = true
+        break
+      case 'session_state':
+        session.turnActive = msg.turnState === 'running'
+        session.stopTurnId = readStopTurnId(session, msg)
+        break
       case 'status':
         session.openingSnapshot = 'done'
         session.turnActive = msg.state !== 'idle'
+        session.stopTurnId = readStopTurnId(session, msg)
         break
       case 'message_complete':
         session.openingSnapshot = 'done'
@@ -474,6 +535,11 @@ export class WsBridge {
         }
         break
     }
+    // Legacy peers cannot identify turns on the wire. Invalidate queued stops across observed boundaries.
+    if (typeof session.stopTurnId === 'symbol' && (wasActive !== session.turnActive || msg.type === 'message_complete')) {
+      session.stopTurnId = Symbol('legacy stop')
+    }
+    if (!session.turnActive && typeof session.stopTurnId === 'string') session.stopTurnId = null
   }
 
   /**

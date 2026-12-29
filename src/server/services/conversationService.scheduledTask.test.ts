@@ -174,6 +174,24 @@ describe('scheduled turn network refresh', () => {
     expect(f.session.outputCallbacks).toHaveLength(0)
   })
 
+  test('a refused session message remains retryable, while backpressure still waits for its receipt', async () => {
+    const f = fixture()
+    const request = { subtype: 'enqueue_session_message', message_id: 'same-delivery' }
+    const acknowledge = f.session.sdkSocket.send
+    let writes = 0
+    f.session.sdkSocket.send = line => {
+      if (++writes === 1) return 0
+      acknowledge(line)
+      return -1
+    }
+    await expect(f.service.requestControl('scheduled-session', request, 50)).rejects.toThrow('not accepted')
+    expect(f.session.pendingControlRequests.size).toBe(0)
+    expect(f.session.outputCallbacks).toHaveLength(0)
+    expect(await f.service.requestControl('scheduled-session', request, 1000)).toEqual({ status: 'queued' })
+    expect(f.frames.map(frame => frame.request.message_id)).toEqual(['same-delivery'])
+    expect(writes).toBe(2)
+  })
+
   test('a socket throwing after the write still leaves an observable owner', async () => {
     const f = fixture()
     const exit = Promise.withResolvers<number>()

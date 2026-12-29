@@ -45,6 +45,12 @@ class LocalRuntimeModule : Module() {
 
     AsyncFunction("start") Coroutine { -> manager.start(binary, context.noBackupFilesDir) }
     AsyncFunction("stop") Coroutine { instanceId: String -> manager.stop(instanceId) }
+    AsyncFunction("getWorkspaceItem") { key: String ->
+      WorkspaceState.read(context.noBackupFilesDir, key)
+    }
+    AsyncFunction("setWorkspaceItem") { key: String, value: String? ->
+      WorkspaceState.write(context.noBackupFilesDir, key, value)
+    }
 
     OnActivityResult { _, (code, result, data) ->
       fileChooser.receive(code) { selectedDocuments(result, data) }

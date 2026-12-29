@@ -74,6 +74,15 @@ function syncCandidate(connection: Connection, item: RemoteSyncEntry): SyncCandi
 
 const revokedIm = { im: false, imControl: false, imSelection: false, imReconnect: false }
 
+function marketVerification(source: unknown) {
+  if (!source || typeof source !== 'object' || !('id' in source) || typeof source.id !== 'string') return
+  return {
+    action: 'verify', marketId: source.id,
+    version: 'version' in source ? source.version : undefined,
+    owner: source.id.startsWith('clawhub:') && 'owner' in source ? source.owner : undefined,
+  }
+}
+
 function imSnapshot(result: Record<string, unknown>, capabilities: RemoteHostHello['capabilities'], status: boolean): RemoteImStatus {
   const { running, configured, busy } = result
   if (!Array.isArray(running) || !running.every(label => typeof label === 'string' && /^[a-z]{1,20}$/.test(label))) {
@@ -193,7 +202,8 @@ export class RemoteHostManager {
             connection.im?.abort()
             connection.im = undefined
           }
-          if (previous.settings !== next.settings || previous.extensions !== next.extensions || connection.hello.version !== hello.version) {
+          if (previous.settings !== next.settings || previous.extensions !== next.extensions ||
+              previous.mcpAddRollback !== next.mcpAddRollback || connection.hello.version !== hello.version) {
             connection.sync?.abort()
             connection.sync = undefined
             connection.batch = undefined
@@ -328,10 +338,10 @@ export class RemoteHostManager {
     choice.status = 'unknown'
     if (signal.aborted) return
     const source = item.data
-    if (typeof source !== 'string' && (!source || typeof source !== 'object' || !('id' in source))) return
     const data = typeof source === 'string'
       ? { action: 'verify', digest: createHash('sha256').update(source).digest('hex') }
-      : { action: 'verify', marketId: source.id, version: 'version' in source ? source.version : undefined }
+      : marketVerification(source)
+    if (!data) return
     const result = await this.operation(connection, '/sync/preview', { kind: 'skill', name: item.name, data }, signal)
       .catch(() => undefined)
     if (signal.aborted || !result) return
@@ -407,7 +417,9 @@ export class RemoteHostManager {
       const servers: RemoteSyncEntry[] = []
       for (const item of items as RemoteSyncEntry[]) {
         const id = randomUUID()
-        const blocked = !item.data || ((item.kind === 'mcp' || item.kind === 'skill') && !connection.hello.capabilities.extensions)
+        const market = item.kind === 'skill' ? marketVerification(item.data) : undefined
+        const blocked = !item.data || (market?.marketId.startsWith('clawhub:') && !market.owner) ||
+          ((item.kind === 'mcp' || item.kind === 'skill') && !connection.hello.capabilities.extensions)
         if (!blocked && item.kind === 'mcp') {
           servers.push(item)
           continue
@@ -444,7 +456,10 @@ export class RemoteHostManager {
           lifetime, { name, confirmed: true }, undefined, local.token)
       }, (path, input, lifetime) => this.operation(connection, path, input, lifetime), signal)
       const skills = connection.skills.list(names)
-      connection.mcp ??= new RemoteMcpTransfer((path, item) => this.operation(connection, path, item, signal))
+      connection.mcp ??= new RemoteMcpTransfer(
+        (path, item) => this.operation(connection, path, item, signal),
+        connection.hello.capabilities.mcpAddRollback,
+      )
       const mcpChoices = connection.mcp.list(servers)
       connection.selection = entries
       return { choices, skills, mcpChoices }
@@ -477,6 +492,18 @@ export class RemoteHostManager {
         const { key, item } = candidate
         const choice = choices[index]!
         processing = choice
+        // Older hosts silently drop the publisher during apply. Their strict verify command rejects owner.
+        const check = item.kind === 'skill' && marketVerification(item.data)
+        if (check && check.marketId.startsWith('clawhub:')) {
+          const result = typeof check.owner === 'string' && check.owner
+            ? await this.operation(connection, '/sync/preview', { ...item, data: check }, signal)
+            : undefined
+          signal.throwIfAborted()
+          if (result?.status !== 'missing') {
+            choice.status = result?.status === 'matched' || result?.status === 'conflict' ? 'conflict' : 'unsupported'
+            continue
+          }
+        }
         const preview = await this.operation(connection, '/sync/preview', item, signal)
         signal.throwIfAborted()
         if (preview.status !== 'ready') {

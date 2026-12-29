@@ -6,7 +6,7 @@
  * options and the error mapping actually work with the shipped library.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { letterPdf, pdfWithPages } from '@/test/fixtures/pdf'
+import { buildPdf, letterPdf, pdfWithPages } from '@/test/fixtures/pdf'
 import { PdfError, createPdfEngine, type PdfDocumentHandle, type PdfEngine } from './pdfEngine'
 import { PDF_CSS_UNITS } from './pdfLayout'
 
@@ -190,6 +190,61 @@ describe('pdfEngine worker startup', () => {
     expect(stub.pdfjs.getDocument.mock.calls[0]![0]).toMatchObject({ worker: stub.workers[0] })
   })
 
+  it('cancels one open during shared startup without sending its bytes or stopping the worker', async () => {
+    const stub = stubPdfjs()
+    const worker = new FakeWorker()
+    const engine = engineWith(stub, () => worker)
+    const controller = new AbortController()
+    const first = engine.open(new Uint8Array(1), controller.signal).catch((error: unknown) => error)
+    const next = engine.open(new Uint8Array(2))
+    await worker.watched
+    controller.abort()
+    worker.dispatchEvent(new Event('message'))
+    open.push(await next)
+
+    expect(await first).toMatchObject({ name: 'AbortError' })
+    expect(stub.pdfjs.getDocument).toHaveBeenCalledTimes(1)
+    expect(worker.terminate).not.toHaveBeenCalled()
+  })
+
+  it('stops waiting for a cancelled loading task even if both loading and teardown are pending', async () => {
+    const stub = stubPdfjs()
+    const worker = new FakeWorker()
+    const engine = engineWith(stub, () => worker)
+    const controller = new AbortController()
+    let finish!: () => void
+    const delayed = new Promise<void>((resolve) => { finish = resolve })
+    const destroy = vi.fn(() => delayed)
+    stub.pdfjs.getDocument.mockReturnValueOnce({ promise: delayed.then(() => ({ numPages: 1 })), destroy })
+    const settled = vi.fn()
+    const pending = engine.open(new Uint8Array(1), controller.signal).then(settled, settled)
+    await worker.watched
+    worker.dispatchEvent(new Event('message'))
+    await vi.waitFor(() => expect(stub.pdfjs.getDocument).toHaveBeenCalledOnce())
+    controller.abort()
+    try {
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' })))
+      expect(destroy).toHaveBeenCalledOnce()
+      open.push(await engine.open(new Uint8Array(2)))
+      expect(worker.terminate).not.toHaveBeenCalled()
+    } finally {
+      finish()
+      await pending
+    }
+    expect(destroy).toHaveBeenCalledOnce()
+  })
+
+  it('hands ownership to the caller on success and detaches the opening signal', async () => {
+    const stub = stubPdfjs()
+    const controller = new AbortController()
+    const engine = createPdfEngine({ loadPdfjs: async () => stub.pdfjs as unknown as typeof import('pdfjs-dist') })
+    const doc = await engine.open(new Uint8Array(1), controller.signal)
+    controller.abort()
+    expect(stub.task.destroy).not.toHaveBeenCalled()
+    await doc.destroy()
+    expect(stub.task.destroy).toHaveBeenCalledOnce()
+  })
+
   it('reports a worker whose script fails to load as `unavailable`, and stops it', async () => {
     const stub = stubPdfjs()
     const worker = new FakeWorker()
@@ -318,6 +373,44 @@ describe('pdfEngine through a worker port, with the real pdf.js', () => {
 
     expect(handle.numPages).toBe(3)
     expect(await handle.pageSize(1)).toEqual({ width: 612 * PDF_CSS_UNITS, height: 792 * PDF_CSS_UNITS })
+  })
+
+  it('cancels a real loading task after setup and leaves the other document readable', async () => {
+    const engine = await engineOverChannel()
+    const controller = new AbortController()
+    const port = channels[0]!.port2
+    const cancelFirst = ({ action }: { action: string }) => {
+      if (action === 'Ready') {
+        port.off('message', cancelFirst)
+        controller.abort()
+      }
+    }
+    port.on('message', cancelFirst)
+    const first = engine.open(letterPdf(3), controller.signal).catch((error: unknown) => error)
+    const second = await engine.open(letterPdf(2), new AbortController().signal)
+    handles.push(second)
+
+    expect(await first).toMatchObject({ name: 'AbortError' })
+    expect(await second.pageSize(2)).toEqual({ width: 612 * PDF_CSS_UNITS, height: 792 * PDF_CSS_UNITS })
+  })
+
+  it('reports a password request through the port and can immediately open the next file', async () => {
+    const engine = await engineOverChannel()
+    // A password challenge only. The dummy entries never need to unlock any page data.
+    const dummy = '0'.repeat(64)
+    const pdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+      `<< /Filter /Standard /V 1 /R 2 /P -4 /O <${dummy}> /U <${dummy}> >>`,
+    ])
+    const trailer = Buffer.from(pdf).toString('latin1').replace('/Root 1 0 R', '/Root 1 0 R /Encrypt 4 0 R')
+    const locked = Uint8Array.from(Buffer.from(trailer, 'latin1'))
+
+    await expect(engine.open(locked, new AbortController().signal)).rejects.toMatchObject({ kind: 'password' })
+    const next = await engine.open(letterPdf(1))
+    handles.push(next)
+    expect(next.numPages).toBe(1)
   })
 
   it('opens the next document straight after closing one, without waiting for the close', async () => {

@@ -548,6 +548,46 @@ describe('ReviewService write operations', () => {
     expect(result.status?.files.some((file) => file.path === 'tracked.txt')).toBe(false)
   })
 
+  it('skips index-only edits and deletions in a legacy bulk discard without backing them up', async () => {
+    const repoDir = await createMixedRepo()
+    git(repoDir, 'rm', '-f', 'binary.dat')
+    const service = makeService(repoDir, await makeTempDir('review-service-backup-'))
+    const index = git(repoDir, 'ls-files', '--stage')
+    const before = await service.getStatus(SESSION, UNCOMMITTED)
+
+    const result = await service.revert(SESSION, {
+      source: UNCOMMITTED,
+      snapshot: before.snapshot,
+      paths: ['staged-only.txt', 'binary.dat', 'tracked.txt'],
+    })
+    expect(result.state).toBe('ok')
+    expect(result.results).toEqual([
+      { path: 'staged-only.txt', ok: true, action: 'noop' },
+      { path: 'binary.dat', ok: true, action: 'noop' },
+      { path: 'tracked.txt', ok: true, action: 'reverted' },
+    ])
+    expect(result.revertedPaths).toEqual(['tracked.txt'])
+    expect(await fs.readdir(result.backupDir!)).toEqual(['tracked.txt'])
+    expect(git(repoDir, 'ls-files', '--stage')).toBe(index)
+    expect(git(repoDir, 'diff', '--name-only')).toBe('')
+  })
+
+  it('does not report an index-only noop for a staged deletion with an untracked replacement', async () => {
+    const repoDir = await createMixedRepo()
+    git(repoDir, 'rm', '--cached', 'tracked.txt')
+    const service = makeService(repoDir, await makeTempDir('review-service-backup-'))
+    const before = await service.getStatus(SESSION, UNCOMMITTED)
+    expect(before.untracked).toContain('tracked.txt')
+    const draft = await fs.readFile(path.join(repoDir, 'tracked.txt'), 'utf8')
+
+    const result = await service.revert(SESSION, {
+      source: UNCOMMITTED, snapshot: before.snapshot, paths: ['tracked.txt'],
+    })
+    expect(result.state).toBe('error')
+    expect(await fs.readFile(path.join(repoDir, 'tracked.txt'), 'utf8')).toBe(draft)
+    expect(await fs.readFile(path.join(result.backupDir!, 'tracked.txt'), 'utf8')).toBe(draft)
+  })
+
   it('does not sweep untracked files into a bulk revert', async () => {
     const repoDir = await createMixedRepo()
     const backupRoot = await makeTempDir('review-service-backup-')

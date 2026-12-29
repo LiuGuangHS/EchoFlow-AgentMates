@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { request as httpRequest } from 'node:http'
@@ -63,7 +64,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     delete process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN
     calls = []
     accountService = new EchoFlowApiService()
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       if (url === 'http://127.0.0.1:4567/fetch') {
         calls.push({ url, init })
@@ -95,7 +96,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
         return Response.json({ success: true, data: { enabled: true, free_models: ['fixture-model'], remaining_today: 7 } })
       }
       return Response.json({ success: true, data: { items: [] } })
-    }) as typeof fetch
+    }))
   })
 
   afterEach(async () => {
@@ -194,13 +195,13 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     let exchangeStarted: (() => void) | undefined
     const exchangeReady = new Promise<void>(resolve => { exchangeStarted = resolve })
     const exchangeResponse = new Promise<Response>(resolve => { releaseExchange = resolve })
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).endsWith('/api/desktop-auth/exchange')) {
         exchangeStarted?.()
         return exchangeResponse
       }
       return baseFetch(input, init)
-    }) as typeof fetch
+    }))
 
     const started = await service.startDesktopAuth()
     const port = (JSON.parse(String(calls[0]?.init?.body)) as { callback_port: number }).callback_port
@@ -219,12 +220,12 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
   test('fails closed on a 403 exchange refusal and closes the listener', async () => {
     service = new EchoFlowDesktopAuthService(accountService, { main: 'https://api.echoflowai.cc' })
     const baseFetch = globalThis.fetch
-    globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).endsWith('/api/desktop-auth/exchange')) {
         return Response.json({ success: false, message: 'approval code rejected' }, { status: 403 })
       }
       return baseFetch(input, init)
-    }) as typeof fetch
+    }))
     const started = await service.startDesktopAuth()
     const port = (JSON.parse(String(calls[0]?.init?.body)) as { callback_port: number }).callback_port
     await httpGet(`http://127.0.0.1:${port}/desktop-login/callback?request=${REQUEST_ID}&code=Zyxwvutsrqponmlk1234`)

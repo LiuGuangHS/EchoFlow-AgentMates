@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
@@ -9,7 +9,7 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { mcpStatusTone } from '@/lib/mcpStatus'
-import { getMcpServerIdentityKey, mcpProjectPathKey } from '@/lib/mcpIdentity'
+import { getMcpServerIdentityKey, isSameMcpServer, mcpProjectPathKey } from '@/lib/mcpIdentity'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { McpProjectTargets } from './mcp/McpProjectTargets'
 import { McpImportDialog } from './mcp/McpImportDialog'
@@ -533,16 +533,18 @@ function ServerRow({
 }
 
 export function McpSettings() {
-  const { servers, selectedServer, isLoading, error, fetchServersForKnownProjects, createServer, updateServer, saveProjectSharing, deleteServer, toggleServer, reconnectServer, refreshServerStatus, selectServer } = useMcpStore()
+  const { servers, selectedServer, selectionVersion, isLoading, error, fetchServersForKnownProjects, createServer, updateServer, saveProjectSharing, deleteServer, toggleServer, reconnectServer, refreshServerStatus, selectServer } = useMcpStore()
   const addToast = useUIStore((s) => s.addToast)
   const sessions = useSessionStore((s) => s.sessions)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const t = useTranslation()
   const [view, setView] = useState<EditorMode>({ type: 'list' })
+  const activeView = useRef<{ view: EditorMode; selectionVersion: number } | null>(null)
   const [importing, setImporting] = useState(false)
   const [draft, setDraft] = useState<McpDraft>(createEmptyDraft)
   const [isSaving, setIsSaving] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
+  const [isReconnecting, setIsReconnecting] = useState(false)
   const [busyServerKey, setBusyServerKey] = useState<string | null>(null)
   const [pendingDeleteServer, setPendingDeleteServer] = useState<McpServerRecord | null>(null)
   const [isInitialLoading, setIsInitialLoading] = useState(true)
@@ -602,30 +604,47 @@ export function McpSettings() {
   }), [servers])
   const showListLoading = (isInitialLoading || isLoading) && servers.length === 0
 
-  const beginCreate = () => {
-    setDraft(createEmptyDraft())
-    setView({ type: 'create' })
-  }
+  // Keep the source and draft bound to one opening, even if the same row is reopened.
+  const openView = useCallback((next: EditorMode) => {
+    activeView.current = { view: next, selectionVersion: useMcpStore.getState().selectionVersion }
+    setView(next)
+    if (next.type === 'edit') setDraft(draftFromServer(next.server))
+    if (next.type === 'create') setDraft(createEmptyDraft())
+    setIsReconnecting(false)
+    setIsSaving(false)
+    setIsDeleting(false)
+    setPendingDeleteServer(null)
+  }, [])
 
-  const beginEdit = (server: McpServerRecord) => {
+  const isCurrentView = () => (
+    activeView.current?.view === view && useMcpStore.getState().selectionVersion === selectionVersion
+  )
+  const showSelection = useCallback((server: McpServerRecord | null) => {
+    openView(server ? { type: server.canEdit ? 'edit' : 'details', server } : { type: 'list' })
+  }, [openView])
+  const beginCreate = () => openView({ type: 'create' })
+  const navigate = (server: McpServerRecord | null) => {
     selectServer(server)
-    if (!server.canEdit) {
-      setView({ type: 'details', server })
-      return
-    }
-    setDraft(draftFromServer(server))
-    setView({ type: 'edit', server })
+    showSelection(server)
   }
+  const backToList = () => navigate(null)
 
-  useEffect(() => {
-    if (!selectedServer) return
-    if (selectedServer.canEdit) {
-      setDraft(draftFromServer(selectedServer))
-      setView({ type: 'edit', server: selectedServer })
-    } else {
-      setView({ type: 'details', server: selectedServer })
+  // Plugin and slash-command navigation can select a server before or after mount.
+  useLayoutEffect(() => {
+    if (activeView.current?.selectionVersion !== selectionVersion) {
+      showSelection(useMcpStore.getState().selectedServer)
     }
-  }, [selectedServer])
+  }, [selectionVersion, showSelection])
+
+  useLayoutEffect(() => () => {
+    // Preserve the selection across settings tabs, but expire this editor's requests.
+    const current = activeView.current
+    activeView.current = null
+    if (!current || current.view.type === 'list') return
+    useMcpStore.setState(state => state.selectionVersion === current.selectionVersion
+      ? { selectionVersion: state.selectionVersion + 1 }
+      : state)
+  }, [])
 
   useEffect(() => {
     const pendingServers = servers.filter((server) => (
@@ -649,14 +668,7 @@ export function McpSettings() {
         const key = getMcpServerIdentityKey(server)
         refreshInFlightRef.current.add(key)
         try {
-          const updated = await refreshServerStatus(server, resolveOperationCwd(server))
-          if (cancelled) return
-
-          setView((current) => {
-            if (current.type !== 'details' && current.type !== 'edit') return current
-            if (getMcpServerIdentityKey(current.server) !== key) return current
-            return { ...current, server: updated }
-          })
+          await refreshServerStatus(server, resolveOperationCwd(server))
         } catch {
           // Keep passive checks silent. Explicit reconnect remains the action that
           // surfaces failures to the user.
@@ -688,9 +700,11 @@ export function McpSettings() {
   }
 
   const handleToggle = async (server: McpServerRecord) => {
-    setBusyServerKey(getMcpServerIdentityKey(server))
+    const key = getMcpServerIdentityKey(server)
+    setBusyServerKey(key)
     try {
       const { server: updated, sessionSync } = await toggleServer(server, resolveOperationCwd(server), activeSessionId ?? undefined)
+      if (!isCurrentView()) return
       if (!sessionSync?.applied) {
         const detail = describeSessionSync(sessionSync, t('settings.mcp.toast.toggleFailed'))
         addToast({
@@ -708,31 +722,21 @@ export function McpSettings() {
         message: updated.enabled ? t('settings.mcp.toast.enabled', { name: server.name }) : t('settings.mcp.toast.disabled', { name: server.name }),
       })
     } catch (error) {
+      if (!isCurrentView()) return
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('settings.mcp.toast.toggleFailed'),
       })
     } finally {
-      setBusyServerKey(null)
+      setBusyServerKey(current => current === key ? null : current)
     }
   }
 
   const handleReconnect = async (server: McpServerRecord) => {
-    const optimistic = {
-      ...server,
-      status: 'checking' as const,
-      statusLabel: t('status.reconnecting'),
-      statusDetail: undefined,
-    }
-
-    setBusyServerKey(getMcpServerIdentityKey(server))
-    setView((current) => {
-      if (current.type !== 'details' && current.type !== 'edit') return current
-      if (getMcpServerIdentityKey(current.server) !== getMcpServerIdentityKey(server)) return current
-      return { ...current, server: optimistic }
-    })
+    setIsReconnecting(true)
     try {
-      const { server: updated, sessionSync } = await reconnectServer(server, resolveOperationCwd(server), activeSessionId ?? undefined)
+      const { server: updated, sessionSync, stale } = await reconnectServer(server, resolveOperationCwd(server), activeSessionId ?? undefined)
+      if (stale || !isCurrentView() || !isSameMcpServer(updated, server)) return
       if (updated.status !== 'connected') {
         addToast({ type: 'warning', message: updated.statusDetail || updated.statusLabel })
       } else if (!sessionSync?.applied) {
@@ -740,20 +744,14 @@ export function McpSettings() {
       } else {
         addToast({ type: 'success', message: t('settings.mcp.toast.reconnected', { name: server.name }) })
       }
-      if (view.type === 'edit') setView({ type: 'edit', server: updated })
-      if (view.type === 'details') setView({ type: 'details', server: updated })
     } catch (error) {
-      setView((current) => {
-        if (current.type !== 'details' && current.type !== 'edit') return current
-        if (getMcpServerIdentityKey(current.server) !== getMcpServerIdentityKey(server)) return current
-        return { ...current, server }
-      })
+      if (!isCurrentView()) return
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('settings.mcp.toast.reconnectFailed'),
       })
     } finally {
-      setBusyServerKey(null)
+      if (isCurrentView()) setIsReconnecting(false)
     }
   }
 
@@ -763,24 +761,24 @@ export function McpSettings() {
 
   const confirmDelete = async () => {
     const server = pendingDeleteServer
-    if (!server) return
+    if (!server || !isCurrentView()) return
     setIsDeleting(true)
     try {
       await deleteServer(server, resolveOperationCwd(server))
+      if (!isCurrentView()) return
       addToast({
         type: 'success',
         message: t('settings.mcp.toast.deleted', { name: server.name }),
       })
-      setView({ type: 'list' })
-      selectServer(null)
-      setPendingDeleteServer(null)
+      backToList()
     } catch (error) {
+      if (!isCurrentView()) return
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('settings.mcp.toast.deleteFailed'),
       })
     } finally {
-      setIsDeleting(false)
+      if (isCurrentView()) setIsDeleting(false)
     }
   }
 
@@ -802,7 +800,7 @@ export function McpSettings() {
   )
 
   const handleSave = async () => {
-    if (!isDraftValid(draft, usesProjectSharing) || (usesProjectSharing && !projectSharing.canSave)) return
+    if (!isCurrentView() || !isDraftValid(draft, usesProjectSharing) || (usesProjectSharing && !projectSharing.canSave)) return
     setIsSaving(true)
     try {
       const payload = buildPayload(draft)
@@ -813,14 +811,14 @@ export function McpSettings() {
           ...(projectSharing.sourceConfig ? { sourceConfig: projectSharing.sourceConfig } : {}),
           targets: projectSharing.targets,
         }, currentWorkDir)
+        if (!isCurrentView()) return
         projectSharing.applyResults(result)
         if (result.results.some(target => !target.success)) {
           addToast({ type: 'error', message: t('settings.mcp.projects.partialFailure') })
           return
         }
         addToast({ type: 'success', message: t('settings.mcp.toast.saved', { name: draft.name.trim() }) })
-        setView({ type: 'list' })
-        selectServer(null)
+        backToList()
         return
       }
       const operationCwd = scopeRequiresProject(draft.scope) ? draft.projectPath.trim() : undefined
@@ -828,7 +826,9 @@ export function McpSettings() {
         ? await updateServer(view.server, payload, operationCwd)
         : await createServer(draft.name.trim(), payload, operationCwd)
 
+      if (!isCurrentView()) return
       await fetchServersForKnownProjects(currentWorkDir)
+      if (!isCurrentView()) return
 
       addToast({
         type: 'success',
@@ -836,15 +836,15 @@ export function McpSettings() {
           ? t('settings.mcp.toast.saved', { name: saved.name })
           : t('settings.mcp.toast.created', { name: saved.name }),
       })
-      setView({ type: 'list' })
-      selectServer(null)
+      backToList()
     } catch (error) {
+      if (!isCurrentView()) return
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('settings.mcp.toast.saveFailed'),
       })
     } finally {
-      setIsSaving(false)
+      if (isCurrentView()) setIsSaving(false)
     }
   }
 
@@ -883,17 +883,22 @@ export function McpSettings() {
     })
   }
 
+  const connectionStatus = (server: McpServerRecord) => {
+    if (isReconnecting) {
+      return { ...server, status: 'checking' as const, statusLabel: t('status.reconnecting'), statusDetail: undefined }
+    }
+    return selectedServer && isSameMcpServer(selectedServer, server) ? selectedServer : server
+  }
+
   if (view.type === 'details') {
     const server = view.server
+    const status = connectionStatus(server)
     return (
       <>
         <div className={PAGE_CLASS}>
           <BackButton
             label={t('settings.mcp.form.back')}
-            onClick={() => {
-              setView({ type: 'list' })
-              selectServer(null)
-            }}
+            onClick={backToList}
           />
 
           <SettingsPageHeader
@@ -901,7 +906,7 @@ export function McpSettings() {
             description={(
               <>
                 <span className="block break-all font-mono text-xs">{redactSensitiveText(server.summary)}</span>
-                <StatusLine server={server} t={t} />
+                <StatusLine server={status} t={t} />
               </>
             )}
             action={server.canReconnect ? (
@@ -909,7 +914,7 @@ export function McpSettings() {
                 variant="secondary"
                 size="base"
                 onClick={() => handleReconnect(server)}
-                loading={busyServerKey === getMcpServerIdentityKey(server)}
+                loading={isReconnecting}
                 icon={<RefreshCw {...ICON_PROPS} />}
               >
                 {t('settings.mcp.form.reconnect')}
@@ -920,7 +925,7 @@ export function McpSettings() {
           <SettingsGroup className="mt-6">
             <InfoRow label={t('settings.mcp.form.transport')} value={transportLabel(server.transport, t)} />
             <InfoRow label={t('settings.mcp.form.scope')} value={scopeLabel(server, t)} />
-            <InfoRow label={t('settings.mcp.form.status')} value={statusLabel(server, t)} />
+            <InfoRow label={t('settings.mcp.form.status')} value={statusLabel(status, t)} />
             <InfoRow label={t('settings.mcp.form.location')} value={server.configLocation} mono />
           </SettingsGroup>
 
@@ -962,10 +967,7 @@ export function McpSettings() {
         <div className={PAGE_CLASS}>
           <BackButton
             label={t('settings.mcp.form.back')}
-            onClick={() => {
-              setView({ type: 'list' })
-              selectServer(null)
-            }}
+            onClick={backToList}
           />
 
           <SettingsPageHeader
@@ -973,7 +975,7 @@ export function McpSettings() {
             description={(
               <>
                 {editing ? t('settings.mcp.form.editHint') : t('settings.mcp.form.createHint')}
-                {editing && targetServer && <StatusLine server={targetServer} t={t} />}
+                {editing && targetServer && <StatusLine server={connectionStatus(targetServer)} t={t} />}
               </>
             )}
             action={editing && targetServer && (targetServer.canReconnect || targetServer.canRemove) ? (
@@ -983,7 +985,7 @@ export function McpSettings() {
                     variant="secondary"
                     size="base"
                     onClick={() => handleReconnect(targetServer)}
-                    loading={busyServerKey === getMcpServerIdentityKey(targetServer)}
+                    loading={isReconnecting}
                     icon={<RefreshCw {...ICON_PROPS} />}
                   >
                     {t('settings.mcp.form.reconnect')}
@@ -1271,7 +1273,7 @@ export function McpSettings() {
                         key={getMcpServerIdentityKey(server)}
                         server={server}
                         isBusy={busyServerKey === getMcpServerIdentityKey(server)}
-                        onOpen={() => beginEdit(server)}
+                        onOpen={() => navigate(server)}
                         onToggle={() => void handleToggle(server)}
                         t={t}
                       />

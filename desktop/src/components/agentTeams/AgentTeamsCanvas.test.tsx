@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { TeamWorkbenchSnapshot, TeamWorkbenchTask } from '../../types/team'
@@ -141,6 +141,32 @@ describe('AgentTeamsCanvas', () => {
       vi.unstubAllGlobals()
     })
 
+    it('reveals a partially focused card in both axes and preserves a fully visible one', () => {
+      render(<AgentTeamsCanvas {...props()} />)
+      const viewport = getViewport()
+      vi.spyOn(viewport, 'clientWidth', 'get').mockReturnValue(320)
+      vi.spyOn(viewport, 'clientHeight', 'get').mockReturnValue(240)
+      vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 80, 320, 240))
+      viewport.scrollLeft = 500
+      viewport.scrollTop = 320
+      const task = screen.getByTestId('agent-teams-canvas-task-3')
+      vi.spyOn(task, 'getBoundingClientRect').mockReturnValue(new DOMRect(336, 266, 200, 92))
+      act(() => task.focus())
+      expect(viewport.scrollLeft).toBeGreaterThanOrEqual(500 + 196)
+      expect(viewport.scrollTop).toBeGreaterThanOrEqual(320 + 38)
+      const position = [viewport.scrollLeft, viewport.scrollTop]
+      const visible = screen.getByTestId('agent-teams-canvas-task-4')
+      vi.spyOn(visible, 'getBoundingClientRect').mockReturnValue(new DOMRect(36, 96, 200, 92))
+      act(() => visible.focus())
+      expect([viewport.scrollLeft, viewport.scrollTop]).toEqual(position)
+      const member = screen.getByTestId('agent-teams-canvas-member-builder@canvas-team')
+      vi.spyOn(member, 'getBoundingClientRect').mockReturnValue(new DOMRect(-56, 15, 176, 166))
+      act(() => member.focus())
+      expect(viewport.scrollLeft).toBeLessThanOrEqual(position[0]! - 76)
+      expect(viewport.scrollTop).toBeLessThanOrEqual(position[1]! - 65)
+      expect(document.activeElement).toBe(member)
+    })
+
     it.each([334, 544, 712])('shows the lead, worker and task in a %ipx pane without moving focus', width => {
       vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(width)
       const focused = document.activeElement
@@ -178,6 +204,44 @@ describe('AgentTeamsCanvas', () => {
 
       expectVisible('member-team-lead@canvas-team', 176)
       expectVisible('member-builder@canvas-team', 176)
+    })
+
+    it.each([
+      { width: 276, height: 360 },
+      { width: 346, height: 735 },
+      { width: 712, height: 481 },
+      { width: 788, height: 278 },
+    ])('frames the active lane and a teammate after three completed lanes in a $width × $height pane', ({ width, height }) => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(width)
+      vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(height)
+      const current = canvasProps(Array.from({ length: 16 }, (_, index) => task(
+        String(index + 1),
+        index < 9 ? 'completed' : index < 12 ? 'in_progress' : 'pending',
+        index < 3 ? [] : [String(index - 2)],
+        'builder',
+      )))
+      current.snapshot.team.members.push(
+        ...snapshot('current').team.members.slice(2),
+        { agentId: 'api@canvas-team', name: 'api', role: 'Backend', status: 'running' },
+        { agentId: 'ops@canvas-team', name: 'ops', role: 'Operations', status: 'running' },
+      )
+      const { rerender } = render(<AgentTeamsCanvas {...current} />)
+      const viewport = getViewport()
+      expectVisible('task-10', 200)
+      const top = parseFloat(screen.getByTestId('agent-teams-canvas-task-10').style.top) - viewport.scrollTop
+      expect(top).toBeGreaterThanOrEqual(0)
+      expect(top + 92).toBeLessThanOrEqual(height)
+      expect(screen.getAllByTestId(/^agent-teams-canvas-member-[^@]+@/).some(node => {
+        const left = parseFloat(node.style.left) - viewport.scrollLeft
+        return left >= 0 && left + 176 <= width
+      })).toBe(true)
+      if (height >= 534) expectVisible('member-team-lead@canvas-team', 176)
+      viewport.scrollTop = 0
+      viewport.scrollLeft = 0
+      fireEvent.scroll(viewport)
+      rerender(<AgentTeamsCanvas {...current} snapshot={{ ...current.snapshot, version: 'refresh' }} />)
+      expectVisible('task-1', 200)
+      expect(viewport.scrollTop).toBe(0)
     })
 
     it.each([334, 730, 1044])('shows the first task arriving after the roster in a %ipx pane', width => {
@@ -290,6 +354,35 @@ describe('AgentTeamsCanvas', () => {
       width.mockReturnValue(544)
       resize()
       expect(getViewport().scrollLeft).toBe(321)
+    })
+
+    it('keeps the first row visible as the playback header grows until the reader scrolls', () => {
+      vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(788)
+      const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(325)
+      let resize = () => {}
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(listener: () => void) { resize = listener }
+        observe() {}
+        disconnect() {}
+      })
+      render(<AgentTeamsCanvas {...canvasProps()} />)
+      const viewport = getViewport()
+      const first = screen.getByTestId('agent-teams-canvas-task-1')
+      const bottom = () => parseFloat(first.style.top) + 92 - viewport.scrollTop
+      const initial = viewport.scrollTop
+      expect(bottom()).toBeLessThanOrEqual(325)
+      fireEvent.scroll(viewport)
+      height.mockReturnValue(273)
+      resize()
+      expect(bottom()).toBeLessThanOrEqual(273)
+      height.mockReturnValue(325)
+      resize()
+      expect(viewport.scrollTop).toBe(initial)
+      viewport.scrollTop = 0
+      fireEvent.scroll(viewport)
+      height.mockReturnValue(273)
+      resize()
+      expect(viewport.scrollTop).toBe(0)
     })
 
     function mockHiddenPane() {
@@ -491,7 +584,7 @@ describe('AgentTeamsCanvas', () => {
     const onSelectTask = vi.fn()
     render(<AgentTeamsCanvas {...props({ onSelectMember, onSelectTask, selectedMemberId: 'builder' })} />)
 
-    const builder = screen.getByRole('button', { name: 'builder' })
+    const builder = screen.getByRole('button', { name: /^builder Executing #2.*#1.*#2/ })
     expect(builder.getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(builder)
     expect(onSelectMember).toHaveBeenCalledWith(
@@ -499,13 +592,13 @@ describe('AgentTeamsCanvas', () => {
       false,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'team-lead' }))
+    fireEvent.click(screen.getByRole('button', { name: /^team-lead Lead Coordinating/ }))
     expect(onSelectMember).toHaveBeenCalledWith(
       expect.objectContaining({ agentId: 'team-lead@canvas-team' }),
       true,
     )
 
-    const runningTask = screen.getByRole('button', { name: 'Task 2, In progress' })
+    const runningTask = screen.getByRole('button', { name: '#2 In progress Task 2 builder ← #1' })
     fireEvent.focus(runningTask)
     fireEvent.click(runningTask)
     expect(onSelectTask).toHaveBeenCalledWith(expect.objectContaining({ id: '2' }))
@@ -595,7 +688,7 @@ describe('AgentTeamsCanvas', () => {
     expect(tether.getAttribute('data-task-id')).toBe('1')
   })
 
-  it('follows only upstream and downstream paths through cycles, leaving sibling tasks dimmed', () => {
+  it('highlights only upstream and downstream paths through cycles while keeping siblings readable', () => {
     const current = snapshot('current')
     current.tasks = [
       task('2', 'in_progress', [], 'builder'),
@@ -605,13 +698,19 @@ describe('AgentTeamsCanvas', () => {
     ]
     render(<AgentTeamsCanvas {...props({ snapshots: [current], snapshot: current, selectedIndex: 0 })} />)
     const card = (id: string) => screen.getByTestId(`agent-teams-canvas-task-${id}`)
+    const restingBorder = card('5').style.borderColor
     fireEvent.focus(card('3'))
     expect(card('2').getAttribute('data-chain-active')).toBe('true')
     expect(card('5').getAttribute('data-chain-active')).toBe('true')
-    expect(card('4').style.opacity).toBe('0.34')
+    expect(card('5').style.borderColor).not.toBe(restingBorder)
+    expect(card('4').getAttribute('data-chain-active')).toBe('false')
+    expect(card('4').style.borderColor).toBe(restingBorder)
+    expect(Number(card('4').style.opacity || 1)).toBe(1)
+    expect(screen.getByTestId('agent-teams-canvas-edge-2-3').getAttribute('data-edge-active')).toBe('true')
     expect(screen.getByTestId('agent-teams-canvas-edge-2-4').getAttribute('data-edge-active')).toBe('false')
     fireEvent.blur(card('3'))
-    expect(card('4').style.opacity).toBe('0.72')
+    expect(card('5').style.borderColor).toBe(restingBorder)
+    expect(Number(card('4').style.opacity || 1)).toBe(1)
   })
 
   it('shows the first real blocker of the earliest blocked task in the member and task cards', () => {
@@ -646,20 +745,24 @@ describe('AgentTeamsCanvas', () => {
     const externalFocus = screen.getByTestId('agent-teams-canvas-task-3')
     const independentTask = screen.getByTestId('agent-teams-canvas-task-5')
     expect(externalFocus.getAttribute('data-chain-active')).toBe('true')
-    expect(independentTask.style.opacity).toBe('0.34')
+    expect(independentTask.getAttribute('data-chain-active')).toBe('false')
+    expect(Number(independentTask.style.opacity || 1)).toBe(1)
 
     fireEvent.mouseEnter(independentTask)
     expect(independentTask.getAttribute('data-chain-active')).toBe('true')
-    expect(externalFocus.style.opacity).toBe('0.34')
+    expect(externalFocus.getAttribute('data-chain-active')).toBe('false')
+    expect(Number(externalFocus.style.opacity || 1)).toBe(1)
 
     fireEvent.focus(independentTask)
     fireEvent.mouseLeave(independentTask)
     expect(independentTask.getAttribute('data-chain-active')).toBe('true')
-    expect(externalFocus.style.opacity).toBe('0.34')
+    expect(externalFocus.getAttribute('data-chain-active')).toBe('false')
+    expect(Number(externalFocus.style.opacity || 1)).toBe(1)
 
     fireEvent.blur(independentTask)
     expect(externalFocus.getAttribute('data-chain-active')).toBe('true')
-    expect(independentTask.style.opacity).toBe('0.34')
+    expect(independentTask.getAttribute('data-chain-active')).toBe('false')
+    expect(Number(independentTask.style.opacity || 1)).toBe(1)
   })
 
   it('draws every active member tether even when more than five workers are running', () => {
@@ -839,9 +942,11 @@ describe('AgentTeamsCanvas', () => {
     const reviewer = screen.getByTestId('agent-teams-canvas-member-reviewer@canvas-team')
     expect(reviewer.getAttribute('data-member-state')).toBe('stopped')
     expect(reviewer.textContent).toContain('Stopped')
+    expect(screen.getByText(/^Stopped/).parentElement?.style.color).toBe('var(--color-text-secondary)')
 
     const qa = screen.getByTestId('agent-teams-canvas-member-qa@canvas-team')
     expect(qa.getAttribute('data-member-state')).toBe('error')
     expect(screen.getByText('Error').getAttribute('title')).toBe('Credit balance is too low')
+    expect(screen.getByText('Error').parentElement?.style.color).toBe('var(--color-text-primary)')
   })
 })

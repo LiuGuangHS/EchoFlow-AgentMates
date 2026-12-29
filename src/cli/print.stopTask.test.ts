@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { getIsInteractive, setIsInteractive } from '../bootstrap/state.js'
-import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
+import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
+import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import type { AppState } from '../state/AppState.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
 import { Stream } from '../utils/stream.js'
@@ -16,21 +17,21 @@ function startHeadless(input: Stream<string>, tasks: AppState['tasks']) {
     [],
     [],
     [],
-    (() => undefined) as unknown as CanUseToolFn,
+    unexpectedToolCall,
     {},
     () => appState,
     update => {
       appState = update(appState)
     },
     [],
-    { outputFormat: 'stream-json' },
+    streamJsonOptions,
   )
   return { io, output, getState: () => appState }
 }
 
-async function nextControlResponse(output: AsyncIterable<unknown>) {
+async function nextControlResponse(output: AsyncIterable<StdoutMessage>) {
   for await (const message of output) {
-    if ((message as { type?: string }).type === 'control_response') return message
+    if (message.type === 'control_response') return message
   }
   throw new Error('Missing control response')
 }
@@ -80,6 +81,8 @@ describe('stop_task control request', () => {
         type: 'local_bash',
         status: 'completed',
         description: 'Watch the release build',
+        command: 'bun run build',
+        shellCommand: null,
         toolUseId: 'bash-tool-1',
         startTime: 1,
         outputFile: '/tmp/finished-task.output',
@@ -88,7 +91,7 @@ describe('stop_task control request', () => {
         completionStatusSentInAttachment: true,
         lastReportedTotalLines: 0,
         isBackgrounded: true,
-      } as unknown as AppState['tasks'][string],
+      },
     })
     input.enqueue(
       `${JSON.stringify({

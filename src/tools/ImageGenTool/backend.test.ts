@@ -16,9 +16,11 @@ import {
 } from '../../services/imageGeneration/config.js'
 import { buildProviderManagedEnv } from '../../server/services/providerRuntimeEnv.js'
 import type { SavedProvider } from '../../server/types/provider.js'
+import { buildApiSmartImageBodies } from './apiSmart.js'
 import {
   buildChatGPTRequestBody,
   buildChatGPTRequestBodies,
+  buildCompatibleEditBodies,
   buildCompatibleRequestBodies,
   buildGrokEditRequestBody,
   buildGrokRequestBody,
@@ -26,6 +28,8 @@ import {
   buildImagesGenerationUrl,
   generateImages,
   parseChatGPTImageStream,
+  type GeneratedImage,
+  type PreparedInputImage,
 } from './backend.js'
 
 const PNG_BYTES = Buffer.from([
@@ -258,6 +262,31 @@ describe('ImageGen backend', () => {
 
     expect(bodies).toHaveLength(3)
     expect(bodies.every((body) => body.n === undefined)).toBe(true)
+  })
+
+  test.each([false, true])('uploads only the reference image view in both multipart formats, shared=%j', async shared => {
+    const length = PNG_BYTES.length + 2
+    const padded = Buffer.from(shared ? new SharedArrayBuffer(length) : new ArrayBuffer(length))
+    padded.fill(0xff)
+    const bytes = padded.subarray(1, -1)
+    bytes.set(PNG_BYTES)
+    const image: PreparedInputImage = {
+      bytes, fileName: 'source.png', mimeType: 'image/png',
+      dataUrl: `data:image/png;base64,${PNG_BYTES.toString('base64')}`,
+    }
+    const input = { model: 'fixture', prompt: 'Edit', count: 1 }
+    for (const { field, body } of [
+      { field: 'image[]', body: buildCompatibleEditBodies(input, [image])[0] },
+      { field: 'image', body: buildApiSmartImageBodies(input, [image])[0] },
+    ]) {
+      if (!(body instanceof FormData)) throw new Error('Expected multipart image edit')
+      const form = await new Response(body).formData()
+      const file = form.get(field)
+      if (!(file instanceof File)) throw new Error(`Missing file in ${field}`)
+      expect(file.name).toBe(image.fileName)
+      expect(file.type).toBe(image.mimeType)
+      expect(Buffer.from(await file.arrayBuffer())).toEqual(PNG_BYTES)
+    }
   })
 
   test('uses multipart image edits for compatible providers and persists each variation', async () => {
@@ -750,7 +779,7 @@ describe('ImageGen backend', () => {
     })
   }
 
-  test.each([
+  test.each<[GeneratedImage['mimeType'], Buffer<ArrayBuffer>, string]>([
     ['image/jpeg', Buffer.from([0xff, 0xd8, 0xff, 0x00]), '.jpg'],
     ['image/webp', Buffer.from('RIFF0000WEBP'), '.webp'],
   ])('saves supported Data URL bytes as %s using the detected format', async (mime, bytes, extension) => {

@@ -58,7 +58,7 @@ TeamCreate → Agent spawn → SendMessage 回传
     expect(frontmatter.name).toBe('legal-team')
     expect(frontmatter).not.toHaveProperty('model')
     expect(frontmatter).not.toHaveProperty('tools')
-    expect(frontmatter.skills).toEqual(['doc-tools'])
+    expect(frontmatter.skills).toStrictEqual<['doc-tools']>(['doc-tools'])
     expect(String(frontmatter.description)).toContain('法律团队')
     expect(String(frontmatter.description)).not.toContain('\n')
 

@@ -1,3 +1,5 @@
+import { isWindowsPathLike, normalizePathKey } from '../../../src/shared/projectPath'
+import { phoneId } from './localRuntime'
 import type { CreateSessionInput } from './types'
 
 export type RecentProject = {
@@ -59,8 +61,14 @@ export function projectDirectory(path: string) {
 
 export function projectKey(path: string) {
   const dir = projectDirectory(path)
-  if (!/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/i.test(dir)) return dir
-  return dir.replace(/\\/g, '/').toLowerCase()
+  // A bare drive designator is relative to the current directory on that drive.
+  return dir.length > 2 && isWindowsPathLike(dir) ? normalizePathKey(dir) : dir
+}
+
+/** 本机的项目名随稿保存，配对电脑的草稿按项目隔离。 */
+export function newTaskDraftKey(hostId: string, path = '') {
+  const directory = hostId === phoneId ? '' : projectKey(path.trim())
+  return directory ? `${hostId}:new:${directory}` : `${hostId}:new`
 }
 
 /** Recent projects, with a typed directory listed first when it is not one of them. */

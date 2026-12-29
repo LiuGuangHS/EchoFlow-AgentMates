@@ -11,6 +11,7 @@ const HEARTBEAT_INTERVAL_MS = 30_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 const STOP_RECEIPT_TIMEOUT_MS = 15_000
 const DISCONNECT_TIMEOUT_MS = 2_000
+const INITIAL_OPEN_TIMEOUT_MS = 12_000
 
 type PendingClose = {
   signal?: Promise<boolean>
@@ -86,6 +87,32 @@ class WebSocketManager {
   isConnected(sessionId: string): boolean {
     const conn = this.connections.get(sessionId)
     return conn?.ws.readyState === WebSocket.OPEN
+  }
+
+  isSynchronized(sessionId: string): boolean {
+    const conn = this.connections.get(sessionId)
+    return conn?.state === 'connected' && !conn.awaitingReconnectSync && conn.ws.readyState === WebSocket.OPEN
+  }
+
+  // A phone draft belongs to this handshake. Never put it in the queue
+  // inherited by the next socket, even if that socket opens immediately.
+  async waitForInitialOpen(sessionId: string, signal: AbortSignal): Promise<boolean> {
+    const conn = this.connections.get(sessionId)
+    if (!conn || signal.aborted) return false
+    if (conn.state === 'connecting') {
+      await new Promise<void>(resolve => {
+        const finish = () => {
+          clearTimeout(timeout)
+          conn.stateHandlers.delete(finish)
+          signal.removeEventListener('abort', finish)
+          resolve()
+        }
+        const timeout = setTimeout(finish, INITIAL_OPEN_TIMEOUT_MS)
+        conn.stateHandlers.add(finish)
+        signal.addEventListener('abort', finish)
+      })
+    }
+    return !signal.aborted && this.connections.get(sessionId) === conn && this.isSynchronized(sessionId)
   }
 
   getConnectedSessionIds(): string[] {

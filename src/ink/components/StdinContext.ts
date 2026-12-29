@@ -1,12 +1,13 @@
 import { createContext } from 'react'
 import { EventEmitter } from '../events/emitter.js'
+import type { TerminalInput } from '../terminal.js'
 import type { TerminalQuerier } from '../terminal-querier.js'
 
 export type Props = {
   /**
    * Stdin stream passed to `render()` in `options.stdin` or `process.stdin` by default. Useful if your app needs to handle user input.
    */
-  readonly stdin: NodeJS.ReadStream
+  readonly stdin: TerminalInput
 
   /**
    * Ink exposes this function via own `<StdinContext>` to be able to handle Ctrl+C, that's why you should use Ink's `setRawMode` instead of `process.stdin.setRawMode`.

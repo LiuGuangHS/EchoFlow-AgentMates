@@ -157,7 +157,7 @@ export async function handleProvidersApi(
 
     // POST /api/providers/official
     if (id === 'official' && req.method === 'POST') {
-      await providerService.activateOfficial()
+      await providerService.activateOfficial(req.signal)
       return Response.json({ ok: true })
     }
 
@@ -186,7 +186,7 @@ export async function handleProvidersApi(
     // /api/providers/:id/activate
     if (action === 'activate') {
       if (req.method !== 'POST') throw methodNotAllowed(req.method)
-      await providerService.activateProvider(id)
+      await providerService.activateProvider(id, req.signal)
       return Response.json({ ok: true })
     }
 
@@ -211,7 +211,7 @@ export async function handleProvidersApi(
         if (!parsed.success) {
           throw ApiError.badRequest(parsed.error.issues.map((issue) => issue.message).join('; '))
         }
-        const models = await providerService.updateOfficialProviderModels(id, parsed.data.models)
+        const models = await providerService.updateOfficialProviderModels(id, parsed.data.models, req.signal)
         return Response.json({ models })
       }
       throw methodNotAllowed(req.method)
@@ -268,7 +268,7 @@ export async function handleProvidersApi(
       return await handleUpdate(req, id)
     }
     if (req.method === 'DELETE') {
-      await providerService.deleteProvider(id)
+      await providerService.deleteProvider(id, req.signal)
       return Response.json({ ok: true })
     }
 
@@ -282,7 +282,7 @@ async function handleCreate(req: Request): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
     const input = CreateProviderSchema.parse(body)
-    const provider = await providerService.addProvider(input)
+    const provider = await providerService.addProvider(input, req.signal)
     return Response.json({ provider }, { status: 201 })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
@@ -294,7 +294,7 @@ async function handleUpdate(req: Request, id: string): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
     const input = UpdateProviderSchema.parse(body)
-    const provider = await providerService.updateProvider(id, input)
+    const provider = await providerService.updateProvider(id, input, req.signal)
     return Response.json({ provider })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
@@ -316,7 +316,7 @@ async function handleCcSwitchImport(req: Request): Promise<Response> {
     const { providers } = await providerService.listProviders()
     const scan = await readCcSwitchProviders({ existingProviders: providers })
     const { inputs, skipped } = resolveCcSwitchImports(scan, input.sourceIds)
-    const imported = await providerService.importProviders(inputs)
+    const imported = await providerService.importProviders(inputs, req.signal)
     return Response.json({ imported, skipped })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
@@ -348,7 +348,7 @@ async function handleReorder(req: Request): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
     const input = ReorderProvidersSchema.parse(body)
-    const { providers, providerOrder } = await providerService.reorderProviders(input.orderedIds)
+    const { providers, providerOrder } = await providerService.reorderProviders(input.orderedIds, req.signal)
     return Response.json({ providers, providerOrder })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))

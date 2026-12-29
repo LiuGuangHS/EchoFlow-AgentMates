@@ -3,8 +3,8 @@ import { PAIRING_REQUIRED } from '../common/pairing-notice.js'
 import { formatImHelp } from '../common/format.js'
 import { listProjectScope, scopeNotice } from '../common/project-selection-router.js'
 import { listProjectSessionHistory, restoreSelectedSession } from '../common/session-selection.js'
-import { SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
-import type { SessionEntry } from '../common/session-store.js'
+import { SESSION_RECONNECT_NOTICE, sessionRestoreNotice, type SessionRestoreResult } from '../common/session-recovery.js'
+import type { SessionEntry, SessionStore } from '../common/session-store.js'
 import type { ServerMessage } from '../common/ws-bridge.js'
 import type { PermissionDecision } from '../common/permission.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, type ImPermissionSubmissionResult } from '../common/permission-sync.js'
@@ -81,7 +81,7 @@ export type TelegramCommandControllerDeps = {
   clearOtherSelections: (chatId: string) => void
   isBusy: (chatId: string) => boolean
   getStoredSession: (chatId: string) => SessionEntry | null
-  setStoredSession: (chatId: string, sessionId: string, workDir: string) => void
+  setStoredSession: SessionStore['set']
   deleteStoredSession: (chatId: string) => void
   resetBridgeSession: (chatId: string) => void
   connectBridgeSession: (chatId: string, sessionId: string) => boolean
@@ -137,10 +137,10 @@ export function registerAuthorizedTelegramCommand(
   isAllowedUser: (userId: number) => boolean,
   handler: (ctx: TelegramCommandContext) => unknown | Promise<unknown>,
 ): void {
-  bot.command(command, (ctx) => void (async () => {
+  bot.command(command, async (ctx) => {
     if (!await ensureAuthorizedTelegramPrivateChat(ctx, isAllowedUser)) return
     await handler(ctx)
-  })())
+  })
 }
 
 export function resolveTelegramPermissionCallback(params: {
@@ -234,11 +234,7 @@ export type TelegramRuntimeCommandControllerDeps = {
       rule?: string,
     ) => boolean
   }
-  sessionStore: {
-    get: (chatId: string) => SessionEntry | null
-    set: (chatId: string, sessionId: string, workDir: string) => void
-    delete: (chatId: string) => void
-  }
+  sessionStore: Pick<SessionStore, 'get' | 'set' | 'delete'>
   isAllowedUser: (userId: number) => boolean
   ensureExistingSession: (chatId: string) => Promise<SessionRestoreResult>
   clearTransientChatState: (chatId: string) => void
@@ -262,7 +258,7 @@ export function createTelegramRuntimeCommandController(
     clearOtherSelections: deps.clearOtherSelections,
     isBusy: deps.isBusy,
     getStoredSession: (chatId) => deps.sessionStore.get(chatId),
-    setStoredSession: (chatId, sessionId, workDir) => deps.sessionStore.set(chatId, sessionId, workDir),
+    setStoredSession: (...args) => deps.sessionStore.set(...args),
     deleteStoredSession: (chatId) => deps.sessionStore.delete(chatId),
     resetBridgeSession: (chatId) => deps.bridge.resetSession(chatId),
     connectBridgeSession: (chatId, sessionId) => deps.bridge.connectSession(chatId, sessionId),
@@ -542,7 +538,7 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
   const showSkills = async (chatId: string): Promise<void> => {
     const restored = await deps.ensureExistingSession(chatId)
     if (restored.status === 'unavailable') {
-      await deps.api.sendMessage(Number(chatId), SESSION_RECONNECT_NOTICE)
+      await deps.api.sendMessage(Number(chatId), sessionRestoreNotice(restored))
       return
     }
     const cwd = restored.status === 'restored' ? restored.session.workDir : deps.defaultWorkDir
@@ -584,7 +580,7 @@ export function createTelegramCommandController(deps: TelegramCommandControllerD
 
     const restored = await deps.ensureExistingSession(chatId)
     if (restored.status === 'unavailable') {
-      await deps.api.sendMessage(Number(chatId), SESSION_RECONNECT_NOTICE)
+      await deps.api.sendMessage(Number(chatId), sessionRestoreNotice(restored))
       return
     }
     if (restored.status === 'missing') {

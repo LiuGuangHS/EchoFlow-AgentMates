@@ -4,12 +4,14 @@ import { useTerminalSize } from '../../../hooks/useTerminalSize.js'
 import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import TextInput from '../../TextInput.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
-import { useWizard } from '../../wizard/useWizard.js'
-import type { ScheduledTaskWizardData } from '../types.js'
+import type { ScheduledTaskStepProps } from '../types.js'
 
-export function TaskDescriptionStep(): ReactNode {
-  const { goNext, goBack, updateWizardData, wizardData } =
-    useWizard<ScheduledTaskWizardData>()
+export function TaskDescriptionStep({
+  goNext,
+  goBack,
+  updateWizardData,
+  wizardData,
+}: ScheduledTaskStepProps): ReactNode {
   const [value, setValue] = useState(wizardData.description ?? '')
   const [cursorOffset, setCursorOffset] = useState<number>(value.length)
   const { columns } = useTerminalSize()

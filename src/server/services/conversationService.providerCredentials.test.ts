@@ -10,6 +10,7 @@ import { ECHOFLOWSIHUB_OAUTH, echoFlowSiHubOAuthService } from './echoFlowSiHubO
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { StructuredIO } from '../../cli/structuredIO.js'
 import { getAnthropicClient } from '../../services/api/client.js'
+import { withTimeout } from '../../utils/sleep.js'
 import { handleProxyRequest } from '../proxy/handler.js'
 
 const originalEnv = { ...process.env }
@@ -139,6 +140,106 @@ test('OpenCode Go proxy already re-reads a replacement key for the same session 
     fetchMock.mockRestore()
   }
 })
+
+test.each([
+  ['BEDROCK', 'explicit'],
+  ['VERTEX', 'explicit'],
+  ['FOUNDRY', 'explicit'],
+  ['AZURE_OPENAI', 'explicit'],
+  ['BEDROCK', 'env-only'],
+])('inherited cloud selector %s with an %s provider', async (selector, binding) => {
+  const service = new ConversationService()
+  const id = crypto.randomUUID()
+  const originalPort = ProviderService.getServerPort()
+  const reply = Promise.withResolvers<string>()
+  const calls: Array<{ path: string; auth: string | null; body: unknown }> = []
+  const bridge = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(req, server) {
+      const url = new URL(req.url)
+      if (url.pathname.startsWith('/proxy/')) return handleProxyRequest(req, url)
+      if (url.pathname === '/sdk/' + id) {
+        if (!service.authorizeSdkConnection(id, url.searchParams.get('token'))) return new Response(null, { status: 401 })
+        if (server.upgrade(req)) return
+        return new Response(null, { status: 400 })
+      }
+      calls.push({ path: url.pathname, auth: req.headers.get('authorization'), body: await req.json() })
+      return Response.json({ id: 'fixture', choices: [{ message: { content: 'selected' }, finish_reason: 'stop' }] })
+    },
+    websocket: {
+      open(ws) { service.attachSdkConnection(id, ws) },
+      message(_ws, data) { reply.resolve(String(data)) },
+    },
+  })
+  try {
+    const envOnly = binding === 'env-only'
+    ProviderService.setServerPort(bridge.port)
+    const cliPath = join(sandbox, 'provider-cli.ts')
+    Object.assign(process.env, {
+      BUN_OPTIONS: '--no-env-file --no-install',
+      CLAUDE_CLI_PATH: cliPath,
+      CLAUDE_CODE_SIMPLE: '1',
+      CLAUDE_CODE_SKIP_BEDROCK_AUTH: '1',
+      CLAUDE_CODE_SKIP_VERTEX_AUTH: '1',
+      CLAUDE_CODE_SKIP_FOUNDRY_AUTH: '1',
+      ['CLAUDE_CODE_USE_' + selector]: '1',
+      CLAUDE_CODE_USE_NATIVE_FILE_SEARCH: '1',
+      ANTHROPIC_BASE_URL: bridge.url.origin + '/inherited',
+      ANTHROPIC_API_KEY: 'fake-inherited',
+    })
+    // Exercise the CLI's SDK selection before the request reaches the process proxy.
+    await writeFile(cliPath, `
+      import ${JSON.stringify(new URL('../../../preload.ts', import.meta.url).href)}
+      import { applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables } from ${JSON.stringify(new URL('../../utils/managedEnv.ts', import.meta.url).href)}
+      import { getAPIProvider } from ${JSON.stringify(new URL('../../utils/model/providers.ts', import.meta.url).href)}
+      import { getAnthropicClient } from ${JSON.stringify(new URL('../../services/api/client.ts', import.meta.url).href)}
+      applySafeConfigEnvironmentVariables()
+      applyConfigEnvironmentVariables()
+      const ws = new WebSocket(process.argv[process.argv.indexOf('--sdk-url') + 1])
+      ws.onmessage = async event => {
+        const frame = JSON.parse(event.data)
+        if (frame.type !== 'user') return
+        const route = { provider: getAPIProvider(), fileSearch: process.env.CLAUDE_CODE_USE_NATIVE_FILE_SEARCH }
+        if (frame.message.content[0].text === 'inspect') return ws.send(JSON.stringify(route))
+        try {
+          const model = process.env.ANTHROPIC_MODEL
+          const client = await getAnthropicClient({ model, maxRetries: 0, fetchOverride(input, init) {
+            const url = new URL(input instanceof Request ? input.url : input)
+            if (url.origin !== ${JSON.stringify(bridge.url.origin)}) throw new Error('unexpected provider origin')
+            return fetch(input, { ...init, redirect: 'error' })
+          } })
+          const result = await client.messages.create({ model, max_tokens: 16, messages: [frame.message] })
+          ws.send(JSON.stringify({ ...route, text: result.content[0].text }))
+        } catch (error) {
+          ws.send(JSON.stringify({ ...route, error: error.message }))
+        }
+      }
+      ws.onclose = () => process.exit(0)
+    `)
+    const provider = envOnly ? undefined : await new ProviderService().addProvider({
+      presetId: 'custom', name: 'selected', baseUrl: bridge.url.origin, apiFormat: 'openai_chat', apiKey: 'fake-selected',
+      models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
+    })
+    await service.startSession(id, sandbox, 'ws://127.0.0.1:' + bridge.port + '/sdk/' + id + '?token=fixture', {
+      providerId: provider?.id,
+    })
+    expect(await service.sendMessage(id, envOnly ? 'inspect' : 'hello')).toBe(true)
+    const route: unknown = JSON.parse(await withTimeout(reply.promise, 5000, 'Missing SDK route'))
+    if (envOnly) {
+      expect(route).toEqual({ provider: 'bedrock', fileSearch: '1' })
+      expect(calls).toHaveLength(0)
+      return
+    }
+    expect(route).toEqual({ provider: 'firstParty', fileSearch: '1', text: 'selected' })
+    expect(calls).toEqual([{
+      path: '/v1/chat/completions', auth: 'Bearer fake-selected', body: expect.objectContaining({ model: 'fixture' }),
+    }])
+  } finally {
+    await service.stopAllSessionsAndWait(1000)
+    ProviderService.setServerPort(originalPort)
+    bridge.stop(true)
+  }
+}, 15_000)
 
 test('process proxy keeps tool continuations and retries on the original provider until retirement', async () => {
   const providers = new ProviderService()

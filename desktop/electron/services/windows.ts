@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { readUnversionedPreference, writeUnversionedPreference } from './localePreference'
 import { areStorageWritesFrozen } from './storageMaintenance'
 import { resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import type { App, BrowserWindow, BrowserWindowConstructorOptions, Display } from 'electron'
@@ -33,9 +33,16 @@ export function windowStatePath(app: App, env: NodeJS.ProcessEnv = process.env):
   return path.join(resolveStorageBinding({ env, homeDir: app.getPath('home') }).root, WINDOW_STATE_FILE)
 }
 
-export function isPersistableWindowState(state: StoredWindowState): boolean {
+function isStoredWindowState(state: Record<string, unknown>): state is StoredWindowState {
   return Number.isFinite(state.x)
     && Number.isFinite(state.y)
+    && typeof state.width === 'number' && Number.isFinite(state.width) && state.width > 0
+    && typeof state.height === 'number' && Number.isFinite(state.height) && state.height > 0
+    && typeof state.maximized === 'boolean'
+}
+
+export function isPersistableWindowState(state: StoredWindowState): boolean {
+  return isStoredWindowState(state)
     && state.width >= MIN_WINDOW_WIDTH
     && state.height >= MIN_WINDOW_HEIGHT
 }
@@ -96,11 +103,9 @@ export function readWindowState(
   platform = process.platform,
 ): StoredWindowState | null {
   const statePath = windowStatePath(app, env)
-  if (!existsSync(statePath)) return null
-
   try {
-    const parsed = JSON.parse(readFileSync(statePath, 'utf-8')) as StoredWindowState
-    if (!isPersistableWindowState(parsed)) return null
+    const parsed = readUnversionedPreference(statePath, isStoredWindowState)
+    if (!parsed || !isPersistableWindowState(parsed)) return null
     if (!isWindowStateVisibleOnAnyDisplay(parsed, displays)) return null
     return platform === 'darwin'
       ? clampWindowStateToVisibleWorkArea(parsed, displays)
@@ -119,8 +124,8 @@ export function writeWindowState(
   if (areStorageWritesFrozen() || !isPersistableWindowState(state)) return
   const statePath = windowStatePath(app, env)
   try {
-    mkdirSync(path.dirname(statePath), { recursive: true })
-    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`)
+    const { x, y, width, height, maximized } = state
+    writeUnversionedPreference(statePath, isStoredWindowState, { x, y, width, height, maximized })
     failedWindowStateWritePaths.delete(statePath)
   } catch (error) {
     if (!failedWindowStateWritePaths.has(statePath)) {

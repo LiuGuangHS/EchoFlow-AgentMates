@@ -442,6 +442,18 @@
   transform: translateY(0) scale(0.98);
 }
 
+/* Keep nameplates and task links aligned when a short pane crops the avatars. */
+@container (max-height: 324px) {
+  .agent-teams-person:not([data-avatar-key="team-lead"]) {
+    margin-top: 56px;
+  }
+
+  .agent-teams-person:not([data-avatar-key="team-lead"]) .agent-teams-avatar {
+    max-width: 28px;
+    max-height: 28px;
+  }
+}
+
 .agent-teams-drawer {
   animation: agent-teams-drawer-enter 250ms ease-out both;
 }
@@ -802,9 +814,11 @@
   --cc-teal-icon: #EBF1F0;
 
   --cc-diff-add: #EAF5ED;
+  --cc-diff-add-ink: var(--cc-ok-ink);
   --cc-diff-add-gutter: #DCEEE2;
   --cc-diff-add-word: #CFE8D6;
   --cc-diff-del: #FCEFEE;
+  --cc-diff-del-ink: var(--cc-er-ink);
   --cc-diff-del-gutter: #F8E1DE;
   --cc-diff-del-word: #F2CDC8;
   --cc-diff-mark: #F7F0E4;
@@ -886,9 +900,11 @@
   --cc-teal-icon: #E8EBE6;
 
   --cc-diff-add: #E9EFDC;
+  --cc-diff-add-ink: #406C47;
   --cc-diff-add-gutter: #DCE7C9;
   --cc-diff-add-word: #E0E9CF;
   --cc-diff-del: #F6E9E3;
+  --cc-diff-del-ink: #A73D2C;
   --cc-diff-del-gutter: #F2DCD5;
   --cc-diff-del-word: #ECCAC2;
   --cc-diff-mark: #F0E8D8;
@@ -970,9 +986,11 @@
   --cc-teal-icon: #E4E3D3;
 
   --cc-diff-add: #E6ECD3;
+  --cc-diff-add-ink: #366641;
   --cc-diff-add-gutter: #D8E2BF;
   --cc-diff-add-word: #DCE5C5;
   --cc-diff-del: #F2E1D2;
+  --cc-diff-del-ink: #9F3A2C;
   --cc-diff-del-gutter: #EED4C6;
   --cc-diff-del-word: #EAC3B5;
   --cc-diff-mark: #ECE0C8;
@@ -1054,9 +1072,11 @@
   --cc-teal-icon: #E1EAE6;
 
   --cc-diff-add: #E4F0E5;
+  --cc-diff-add-ink: #366C46;
   --cc-diff-add-gutter: #D4E6D7;
   --cc-diff-add-word: #D9E9DB;
   --cc-diff-del: #F1E8E4;
+  --cc-diff-del-ink: #A53C30;
   --cc-diff-del-gutter: #EEDBD6;
   --cc-diff-del-word: #E9C9C3;
   --cc-diff-mark: #EBE7D9;
@@ -1142,9 +1162,11 @@
   --cc-teal-icon: #313E37;
 
   --cc-diff-add: #2B331E;
+  --cc-diff-add-ink: var(--cc-ok-ink);
   --cc-diff-add-gutter: #354026;
   --cc-diff-add-word: #323C24;
   --cc-diff-del: #3B281F;
+  --cc-diff-del-ink: #E48570;
   --cc-diff-del-gutter: #462D23;
   --cc-diff-del-word: #563328;
   --cc-diff-mark: #39301E;
@@ -1228,9 +1250,11 @@
   --cc-teal-icon: #2C3E41;
 
   --cc-diff-add: #233028;
+  --cc-diff-add-ink: var(--cc-ok-ink);
   --cc-diff-add-gutter: #2C3B31;
   --cc-diff-add-word: #29382E;
   --cc-diff-del: #36282C;
+  --cc-diff-del-ink: #E2847D;
   --cc-diff-del-gutter: #422C30;
   --cc-diff-del-word: #513234;
   --cc-diff-mark: #34302A;
@@ -1502,43 +1526,42 @@
   --color-diff-added-bg: var(--cc-diff-add);
   --color-diff-added-word: var(--cc-diff-add-word);
   --color-diff-added-gutter: var(--cc-diff-add-gutter);
-  --color-diff-added-text: var(--cc-ok-ink);
+  --color-diff-added-text: var(--cc-diff-add-ink);
   --color-diff-removed-bg: var(--cc-diff-del);
   --color-diff-removed-word: var(--cc-diff-del-word);
   --color-diff-removed-gutter: var(--cc-diff-del-gutter);
-  --color-diff-removed-text: var(--cc-er-ink);
+  --color-diff-removed-text: var(--cc-diff-del-ink);
   --color-diff-highlight-bg: var(--cc-diff-mark);
   --color-diff-highlight-gutter: var(--cc-diff-mark-gutter);
   --color-diff-title-bg: var(--cc-s0);
   --color-diff-title-color: var(--cc-t3);
   --color-diff-title-border: var(--cc-bd);
 
-  /* Syntax highlighting. One ramp for the four paper themes; the two ink
-     themes override it below. */
-  --color-code-comment: #8F8A82;
-  --color-code-string: #3F7A2A;
-  --color-code-keyword: #A2442B;
-  --color-code-function: #2A5EA8;
-  --color-code-number: #A2602A;
+  /* Syntax must also read on the stronger word-level diff backgrounds. */
+  --color-code-comment: #595448;
+  --color-code-string: #2E5C1F;
+  --color-code-keyword: #91381F;
+  --color-code-function: #1C5095;
+  --color-code-number: #7C4615;
   --color-code-property: #7A3E20;
-  --color-code-type: #7A4FB0;
+  --color-code-type: #6B3999;
   --color-code-parameter: #5C3D2E;
   --color-code-punctuation: #5C504A;
-  --color-code-inserted: var(--cc-ok-ink);
-  --color-code-deleted: var(--cc-er-ink);
+  --color-code-inserted: #295B38;
+  --color-code-deleted: #8E3025;
 
-  --color-diff-syntax-foreground: var(--cc-t1);
-  --color-diff-syntax-comment: #8F8A82;
-  --color-diff-syntax-string: #3F7A2A;
-  --color-diff-syntax-number: #A2602A;
-  --color-diff-syntax-regexp: #2A5EA8;
-  --color-diff-syntax-keyword: #A2442B;
-  --color-diff-syntax-variable: #7A3E20;
-  --color-diff-syntax-parameter: #5C504A;
-  --color-diff-syntax-property: #7A3E20;
-  --color-diff-syntax-function: #2A5EA8;
-  --color-diff-syntax-type: #7A4FB0;
-  --color-diff-syntax-punctuation: #5C504A;
+  --color-diff-syntax-foreground: var(--color-code-fg);
+  --color-diff-syntax-comment: var(--color-code-comment);
+  --color-diff-syntax-string: var(--color-code-string);
+  --color-diff-syntax-number: var(--color-code-number);
+  --color-diff-syntax-regexp: var(--color-code-function);
+  --color-diff-syntax-keyword: var(--color-code-keyword);
+  --color-diff-syntax-variable: var(--color-code-property);
+  --color-diff-syntax-parameter: var(--color-code-punctuation);
+  --color-diff-syntax-property: var(--color-code-property);
+  --color-diff-syntax-function: var(--color-code-function);
+  --color-diff-syntax-type: var(--color-code-type);
+  --color-diff-syntax-punctuation: var(--color-code-punctuation);
 
   /* The terminal belongs to the current workspace theme. */
   --color-terminal-header: var(--cc-bg);
@@ -1622,7 +1645,7 @@
   --color-file-javascript-container: #BFA453;
   --color-on-file-javascript-container: #221C0C;
 
-  --color-code-comment: #8F8683;
+  --color-code-comment: #B2A8A4;
   --color-code-string: #A8CE8C;
   --color-code-keyword: #E9926B;
   --color-code-function: #7FC7E8;
@@ -1630,19 +1653,9 @@
   --color-code-property: #E8BBA1;
   --color-code-type: #D9BE8A;
   --color-code-parameter: var(--cc-t1);
-  --color-code-punctuation: #9B908C;
-
-  --color-diff-syntax-comment: #8F8683;
-  --color-diff-syntax-string: #A8CE8C;
-  --color-diff-syntax-number: #86D0C4;
-  --color-diff-syntax-regexp: #7FC7E8;
-  --color-diff-syntax-keyword: #E9926B;
-  --color-diff-syntax-variable: #E8BBA1;
-  --color-diff-syntax-parameter: #9B908C;
-  --color-diff-syntax-property: #E8BBA1;
-  --color-diff-syntax-function: #7FC7E8;
-  --color-diff-syntax-type: #D9BE8A;
-  --color-diff-syntax-punctuation: #9B908C;
+  --color-code-punctuation: #B7ACA8;
+  --color-code-inserted: #91C191;
+  --color-code-deleted: #F19785;
 
   --color-selection-fg: var(--cc-t1);
   /* Ink themes run the background at the bottom of the ramp, so a lifted
@@ -1864,6 +1877,16 @@ body > [data-base-ui-portal] :is([role="menu"], [role="dialog"]) * {
 }
 
 @media (forced-colors: active) {
+  [data-agent-teams-workbench] :is(button, input):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  [data-agent-teams-workbench] [role="radio"][aria-checked="true"] {
+    text-decoration: underline 2px;
+    text-underline-offset: 3px;
+  }
+
   :is(.tab-chip-active, .sidebar-session-row--active, .sidebar-session-row--selected, .session-heading-actions [aria-selected="true"]):not(:focus-visible) {
     outline: 1px solid Highlight;
     outline-offset: -1px;

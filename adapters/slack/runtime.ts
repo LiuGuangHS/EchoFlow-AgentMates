@@ -48,7 +48,11 @@ if (!config.slack.botToken || !config.slack.appToken) {
 const api = new SlackApiClient(config.slack.botToken)
 const bridge = new WsBridge(config.serverUrl, 'slack')
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+let botAccountId: string | undefined
+const sessionStore = new SessionStore(undefined, {
+  platform: 'slack',
+  get accountId() { return botAccountId },
+})
 const { httpClient, defaultWorkDir } = createAdapterClient(config, config.slack)
 const attachmentStore = new AttachmentStore()
 attachmentStore.gc().catch((err) => {
@@ -61,8 +65,8 @@ let botUserId: string | undefined
 const displayNames = new Map<string, Promise<string>>()
 const DISPLAY_NAME_CACHE_LIMIT = 500
 
-function isRejectedSlackPost(error: unknown): error is SlackApiError {
-  if (!(error instanceof SlackApiError) || error.method !== 'chat.postMessage') return false
+function isRejectedSlackWrite(error: unknown): error is SlackApiError {
+  if (!(error instanceof SlackApiError) || !['chat.postMessage', 'chat.update'].includes(error.method)) return false
   if (error.status === 429) return true
   return error.status === 200 && ['ratelimited', 'rate_limited', 'not_in_channel', 'channel_not_found'].includes(error.code)
 }
@@ -75,7 +79,7 @@ async function sendChunkedText(chatId: string, text: string): Promise<void> {
       await api.postMessage(chatId, chunk, threadTs)
     } catch (error) {
       // A later rejection leaves an already visible prefix. Never replay it.
-      if (index === 0 && isRejectedSlackPost(error)) {
+      if (index === 0 && isRejectedSlackWrite(error)) {
         throw new NoticeNotDeliveredError(error.message, { cause: error })
       }
       throw error
@@ -115,40 +119,38 @@ class SlackResponse implements ResponseStream {
   }
 
   private async render(now: number): Promise<void> {
-    // What the open message currently shows, so a failure can resume from it
-    // instead of re-posting text the user is already looking at.
-    const displayed = this.messageTs ? this.current : ''
-    const next = this.current + this.pending
-    if (!next.trim()) {
-      this.pending = ''
-      return
-    }
+    let remaining = this.current + this.pending
     this.pending = ''
+    if (!remaining.trim()) return
 
-    try {
-      const chunks = splitMessage(next, SLACK_TEXT_LIMIT)
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i]!
-        const isLast = i === chunks.length - 1
-        if (i === 0 && this.messageTs) {
+    const chunks = splitMessage(remaining, SLACK_TEXT_LIMIT)
+    for (const [index, chunk] of chunks.entries()) {
+      try {
+        if (this.messageTs) {
           await api.updateMessage(this.chatId, this.messageTs, chunk)
         } else {
           this.messageTs = await api.postMessage(this.chatId, chunk, this.threadTs)
         }
-        // A chunk that is not the last one is sealed at its length limit; the
-        // remainder continues in a fresh message rather than editing this one.
-        if (!isLast) this.messageTs = null
+      } catch (err) {
+        console.error('[Slack] Failed to render response:', err instanceof Error ? err.message : err)
+        // An edit already has a visible prefix. An uncertain write may have
+        // delivered the whole chunk, so only its unattempted tail can continue.
+        this.pending = isRejectedSlackWrite(err)
+          ? remaining.slice(this.current.length)
+          : remaining.slice(Math.max(this.current.length, chunk.length)).trimStart()
+        this.messageTs = null
+        this.current = ''
+        return
       }
-      this.current = chunks[chunks.length - 1]!
-      this.lastEditAt = now
-    } catch (err) {
-      console.error('[Slack] Failed to render response:', err instanceof Error ? err.message : err)
-      // Drop the edit target — a stale ts would fail every later update too —
-      // and keep only the text that never made it onto the screen, so the
-      // retry continues the answer instead of repeating its visible prefix.
-      this.messageTs = null
-      this.current = ''
-      this.pending = next.slice(displayed.length)
+      if (index === chunks.length - 1) {
+        this.current = chunk
+        this.lastEditAt = now
+      } else {
+        // splitMessage trims whitespace at the boundary between posts.
+        remaining = remaining.slice(chunk.length).trimStart()
+        this.current = ''
+        this.messageTs = null
+      }
     }
   }
 }
@@ -285,6 +287,7 @@ void adapterMigrationLifecycle.track((async () => {
   try {
     const identity = await api.authTest()
     botUserId = identity.userId || undefined
+    if (identity.teamId && botUserId) botAccountId = `${identity.teamId}:${botUserId}`
     console.log(`[Slack] Authenticated as ${botUserId ?? 'unknown bot user'}`)
   } catch (err) {
     console.error('[Slack] auth.test failed:', err instanceof Error ? err.message : err)

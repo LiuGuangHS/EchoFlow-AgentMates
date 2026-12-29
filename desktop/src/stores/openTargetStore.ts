@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { openTargetsApi, type OpenTarget } from '../api/openTargets'
+import { readDesktopPreference } from '../lib/legacyPreferenceMigration'
 
 export type { OpenTarget } from '../api/openTargets'
 
@@ -30,7 +31,8 @@ function parseOpenTargetPreferences(raw: string | null): Record<string, unknown>
 
 export function readOpenTargetPreferences(): OpenTargetPreferences {
   try {
-    const parsed = parseOpenTargetPreferences(localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY))
+    const { current, legacy } = readDesktopPreference(localStorage, OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    const parsed = parseOpenTargetPreferences(current ?? legacy)
     if (parsed?.version !== undefined && parsed.version !== 1) return DEFAULT_PREFERENCES
     return {
       version: 1,
@@ -45,7 +47,10 @@ export function readOpenTargetPreferences(): OpenTargetPreferences {
 
 function writeOpenTargetPreferences(preferences: OpenTargetPreferences): void {
   try {
-    const stored = parseOpenTargetPreferences(localStorage.getItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY))
+    const { current, legacy, writable } = readDesktopPreference(localStorage, OPEN_TARGET_PREFERENCES_STORAGE_KEY)
+    if (!writable) return
+    const stored = parseOpenTargetPreferences(current ?? legacy)
+    if (legacy !== null && !stored) return
     if (stored?.version !== undefined && stored.version !== 1) return
     localStorage.setItem(OPEN_TARGET_PREFERENCES_STORAGE_KEY, JSON.stringify({ ...stored, ...preferences }))
   } catch { /* localStorage unavailable */ }

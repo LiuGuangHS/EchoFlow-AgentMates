@@ -1,13 +1,56 @@
 import type { ChatState } from './chat'
-import { acceptsRuntimeResponse, isRuntimeRequest } from './chatActions'
-import type { ClientMessage, ServerEvent } from './types'
+import { acceptsRuntimeResponse, isRuntimeRequest, runtimeChoices } from './chatActions'
+import type { NotificationTarget } from './notifications'
+import type { ClientMessage, PermissionRequest, ServerEvent } from './types'
+
+// Only the most recent tap can authorize a chat. A restored route has a
+// location and a spent key, never the decision itself.
+type NotificationApproval = Required<NotificationTarget> & { token: string; current(): boolean }
+let pendingTap: NotificationApproval | undefined
+let tapSequence = 0
+
+export function pendingNotificationHost() {
+  return pendingTap?.hostId
+}
+
+export function cancelNotificationApproval() {
+  tapSequence++
+  pendingTap = undefined
+}
+
+export function queueNotificationApproval({ hostId, sessionId, requestId, action }: NotificationTarget) {
+  cancelNotificationApproval()
+  if (!requestId || !action) return
+  const sequence = tapSequence
+  const token = `${Date.now()}-${sequence}`
+  pendingTap = { hostId, sessionId, requestId, action, token, current: () => sequence === tapSequence }
+  return token
+}
+
+/** Claim on mount, before waiting for credentials, history or a permission snapshot. */
+export function takeNotificationApproval(token: string) {
+  if (pendingTap?.token !== token) return
+  const tap = pendingTap
+  pendingTap = undefined
+  return tap
+}
 
 type Kind = 'tool' | 'computer_use'
-export type ApprovalSubmission = { kind: Kind; requestId: string; sender: symbol; cseq?: number }
+export type ApprovalSubmission = {
+  kind: Kind
+  requestId: string
+  sender: symbol
+  cseq?: number
+  /** null 表示旧协议的无编号附件，纯文本没有此字段。 */
+  attachmentAttemptId?: string | null
+}
 type Decision = 'uncertain' | 'submitting' | ApprovalSubmission
-type Attempt = { generation: number; decision?: Decision }
+type Attempt = { generation: number; decision?: Decision; releasedByBroadcast?: boolean }
 const category = () => ({ requests: new Map<string, Attempt>(), settled: new Set<string>() })
-type Session = Record<Kind, ReturnType<typeof category>> & { pages: number }
+type Session = Record<Kind, ReturnType<typeof category>> & {
+  pages: number
+  listeners: Set<() => void>
+}
 
 // Keep only unresolved identities across page lifetimes. Never evict an unknown
 // submission to make room for another one.
@@ -15,6 +58,35 @@ const MAX_UNRESOLVED = 1024
 const MAX_SETTLED = 256
 const unresolved = new Set<Attempt>()
 const sessions = new Map<string, Session>()
+const sessionKey = (hostId: string, sessionId: string) => JSON.stringify([hostId, sessionId])
+
+/** 同会话的其他页面可能先收到回执，或只在本地确认未送达。 */
+export function watchToolApprovals(hostId: string, sessionId: string, listener: () => void) {
+  const listeners = sessions.get(sessionKey(hostId, sessionId))?.listeners
+  listeners?.add(listener)
+  return () => { listeners?.delete(listener) }
+}
+
+/** 按到达顺序选择手机可以处理的请求，全部在等回执时保留最早一张。 */
+export function selectToolApproval(hostId: string, state: ChatState) {
+  const { permissions } = state
+  if (!permissions.length) return
+  const tools = sessions.get(sessionKey(hostId, state.sessionId))?.tool
+  function waiting(request: PermissionRequest) {
+    const decision = tools?.requests.get(request.requestId)?.decision
+    if (decision === 'uncertain') return 'uncertain'
+    if (decision || request.submitting || tools?.settled.has(request.requestId)) return 'submitting'
+  }
+  const index = Math.max(0, permissions.findIndex(request => {
+    if (waiting(request)) return false
+    if (!isRuntimeRequest(request)) return true
+    const choices = runtimeChoices(state, request)
+    return choices?.kind === 'user-input' ? choices.allow && choices.deny
+      : !!(choices?.allow || choices?.deny || choices?.alwaysLabel)
+  }))
+  const request = permissions[index]!
+  return { request, index, waiting: waiting(request) }
+}
 
 export class ApprovalHandoff {
   readonly #key: string
@@ -24,8 +96,10 @@ export class ApprovalHandoff {
   readonly #seen = { tool: new Map<string, number>(), computer_use: new Map<string, number>() }
 
   constructor(hostId: string, sessionId: string) {
-    this.#key = JSON.stringify([hostId, sessionId])
-    this.#session = sessions.get(this.#key) ?? { pages: 0, tool: category(), computer_use: category() }
+    this.#key = sessionKey(hostId, sessionId)
+    this.#session = sessions.get(this.#key) ?? {
+      pages: 0, tool: category(), computer_use: category(), listeners: new Set(),
+    }
     this.#session.pages++
     sessions.set(this.#key, this.#session)
   }
@@ -58,17 +132,30 @@ export class ApprovalHandoff {
     return attempt
   }
 
+  #notify(kind: Kind) {
+    if (kind === 'tool') this.#session.listeners.forEach(listener => listener())
+  }
+
   #record(kind: Kind, id: string, decision: Decision) {
     const attempt = this.#attempt(kind, id)
     attempt.decision = decision
     if (unresolved.size < MAX_UNRESOLVED) unresolved.add(attempt)
+    this.#notify(kind)
+  }
+
+  #release(kind: Kind, attempt: Attempt) {
+    attempt.decision = undefined
+    unresolved.delete(attempt)
+    this.#notify(kind)
   }
 
   /** Keep the decision until the owner resolves it or explicitly rejects submission. */
   submitted(message: ClientMessage, cseq?: number): ApprovalSubmission | undefined {
     if (message.type !== 'permission_response' && message.type !== 'computer_use_permission_response') return
     const kind: Kind = message.type === 'permission_response' ? 'tool' : 'computer_use'
-    const submission = { kind, requestId: message.requestId, sender: this.#sender, cseq }
+    const submission: ApprovalSubmission = { kind, requestId: message.requestId, sender: this.#sender, cseq }
+    if (message.type === 'permission_response' && message.attachments?.length)
+      submission.attachmentAttemptId = message.attachmentAttemptId ?? null
     this.#record(kind, message.requestId, submission)
     return submission
   }
@@ -79,8 +166,7 @@ export class ApprovalHandoff {
     const decision = attempt?.decision
     if (!attempt || typeof decision !== 'object' || decision.sender !== this.#sender ||
         decision.cseq !== cseq || cseq <= cack) return false
-    attempt.decision = undefined
-    unresolved.delete(attempt)
+    this.#release(kind, attempt)
     return true
   }
 
@@ -130,10 +216,12 @@ export class ApprovalHandoff {
       }
       case 'permission_resolved':
         this.#settle(event.permissionType, event.requestId)
+        this.#notify(event.permissionType)
         break
       case 'permission_requests_snapshot':
         this.#reconcile('tool', event.toolRequestIds)
         this.#reconcile('computer_use', event.computerUseRequestIds)
+        if (event.toolRequestIds !== undefined) this.#notify('tool')
         break
       case 'error': {
         if (!event.requestId || !event.permissionType) break
@@ -155,13 +243,18 @@ export class ApprovalHandoff {
           const generation = seen + 1
           this.#seen[kind].set(id, generation)
           if (generation <= attempt.generation) {
-            return !attempt.decision && generation === attempt.generation
+            return !attempt.decision && generation === attempt.generation && !!attempt.releasedByBroadcast
           }
           attempt.generation = generation
+          // 同一问题的图片处理可能晚于另一端的文字作答。各页都计入广播，
+          // 但只把真正释放了本次提交的拒绝转给卡片。
+          const attachment = event.code === 'ATTACHMENT_PROCESSING_FAILED' || event.attachmentAttemptId !== undefined
+          const matches = kind !== 'tool' || !attachment || (typeof attempt.decision === 'object' &&
+            attempt.decision.attachmentAttemptId === (event.attachmentAttemptId ?? null))
+          attempt.releasedByBroadcast = !!attempt.decision && matches
+          if (!attempt.releasedByBroadcast) return false
         }
-        if (!attempt.decision) return false
-        attempt.decision = undefined
-        unresolved.delete(attempt)
+        this.#release(kind, attempt)
         return true
       }
     }

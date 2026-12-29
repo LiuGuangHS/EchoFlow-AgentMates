@@ -1,7 +1,7 @@
 import type { MobileActivity } from './dashboard'
 import type { Preferences } from '../state/preferences'
 import { isQuietTime } from '../state/preferences'
-import { LEGACY_PUSH_CATEGORY_ALIASES } from '../../../src/shared/brandCompatibility'
+import { CURRENT_PUSH_CATEGORIES, LEGACY_PUSH_CATEGORY_ALIASES } from '../../../src/shared/brandCompatibility'
 
 const SIMPLE_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode', 'ComputerUse'])
 const FILE_EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'NotebookEdit'])
@@ -55,20 +55,54 @@ export function normalizeNotificationCategory(category: string): NotificationEve
   return (LEGACY_PUSH_CATEGORY_ALIASES[category] ?? category) as NotificationEvent['category']
 }
 
+function validTime(value?: number): value is number {
+  return value !== undefined && Number.isFinite(value) && value > 0
+}
+
+function enteredFailure(before: MobileActivity | undefined, item: MobileActivity) {
+  if (!before) return false
+  // An entire turn can fit between two polls. Progress updates alone are not a new turn.
+  if (validTime(before.startedAt) && validTime(item.startedAt) && before.startedAt !== item.startedAt)
+    return item.startedAt > before.startedAt
+  return before.activityState !== 'failed'
+}
+
+/** Only a stable identity can authorize another attempt after a refusal. */
+export function notificationIdentity(item: MobileActivity): string | undefined {
+  if (item.activityState === 'waiting' && typeof item.requestId === 'string' && item.requestId.trim()) {
+    const turn = validTime(item.startedAt) ? `:turn:${item.startedAt}` : ''
+    return `${item.id}${turn}:decision:${item.requestId}`
+  }
+  if (item.activityState === 'running' && item.stalled && validTime(item.lastProgressAt))
+    return `${item.id}:stalled:${item.lastProgressAt}`
+  if (item.activityState === 'failed' && validTime(item.startedAt))
+    return `${item.id}:error:${item.startedAt}`
+  if (
+    ['idle', 'review'].includes(item.activityState) &&
+    item.terminalOutcome === 'completed' &&
+    validTime(item.completedAt)
+  )
+    return `${item.id}:completed:${item.completedAt}`
+}
+
 export function notificationEvents(
   previous: MobileActivity[] | null,
   current: MobileActivity[],
   preferences: Preferences,
-  now: Date
+  now: Date,
+  pending?: ReadonlyMap<string, { startedAt?: number }>
 ): NotificationEvent[] {
   if (isQuietTime(preferences, now)) return []
   const prior = new Map((previous ?? []).map((item) => [item.id, item]))
   return current.flatMap<NotificationEvent>((item) => {
     const before = prior.get(item.id)
+    const identity = notificationIdentity(item)
+    const attempt = identity ? pending?.get(identity) : undefined
+    const continuing = attempt && attempt.startedAt === item.startedAt
     if (
       item.activityState === 'waiting' &&
       preferences.notifications.decisions &&
-      (before?.activityState !== 'waiting' ||
+      (continuing || before?.activityState !== 'waiting' ||
         before.requestId !== item.requestId)
     ) {
       return [
@@ -88,14 +122,14 @@ export function notificationEvents(
             item.toolName && !SIMPLE_TOOLS.has(item.toolName)
               ? 'agentmatesTool'
               : 'agentmatesDecision',
-          key: `${item.id}:decision:${item.requestId ?? ''}`,
+          key: identity ?? `${item.id}:decision:${item.requestId ?? ''}`,
         } satisfies NotificationEvent,
       ]
     }
     if (
       item.activityState === 'running' &&
       item.stalled &&
-      !before?.stalled &&
+      (continuing || !before?.stalled) &&
       preferences.notifications.errors
     )
       return [
@@ -104,13 +138,12 @@ export function notificationEvents(
           kind: 'error',
           preview: NOTIFICATION_COPY.stalled,
           category: 'agentmatesResult',
-          key: `${item.id}:stalled:${item.lastProgressAt ?? ''}`,
+          key: identity ?? `${item.id}:stalled:${item.lastProgressAt ?? ''}`,
         } satisfies NotificationEvent,
       ]
     if (
       item.activityState === 'failed' &&
-      before &&
-      before.activityState !== 'failed' &&
+      (continuing || enteredFailure(before, item)) &&
       preferences.notifications.errors
     )
       return [
@@ -119,16 +152,14 @@ export function notificationEvents(
           kind: 'error',
           preview: NOTIFICATION_COPY.failed,
           category: 'agentmatesResult',
-          key: `${item.id}:error`,
+          key: identity ?? `${item.id}:error`,
         } satisfies NotificationEvent,
       ]
     if (
       ['idle', 'review'].includes(item.activityState) &&
-      item.terminalOutcome === 'completed' &&
-      Number.isFinite(item.completedAt) &&
-      (item.completedAt ?? 0) > 0 &&
+      identity &&
       before &&
-      before.completedAt !== item.completedAt &&
+      (continuing || before.completedAt !== item.completedAt) &&
       preferences.notifications.completed
     )
       return [
@@ -137,7 +168,7 @@ export function notificationEvents(
           kind: 'completed',
           preview: NOTIFICATION_COPY.completed,
           category: 'agentmatesResult',
-          key: `${item.id}:completed:${item.completedAt}`,
+          key: identity,
         } satisfies NotificationEvent,
       ]
     return []
@@ -175,6 +206,14 @@ export function notificationData(request: NotificationRequestData) {
   return null
 }
 
+/** Local results use an empty request ID. Decisions can omit it, and must still open natively. */
+export function isResultNotification(data: Record<string, unknown> | null, category: string | null) {
+  if (data?.eventType !== 'completed' && data?.eventType !== 'error') return false
+  if (data.requestId !== undefined && data.requestId !== '') return false
+  const identifier = category || (notificationRecord(data.aps) ? data.aps.category : undefined)
+  return !identifier || (typeof identifier === 'string' && normalizeNotificationCategory(identifier) === CURRENT_PUSH_CATEGORIES.result)
+}
+
 export function notificationRequestTarget(
   request: NotificationRequestData,
   action: string,
@@ -184,31 +223,46 @@ export function notificationRequestTarget(
   return data ? notificationTarget(data, action, hostIds) : null
 }
 
+type NotificationResponse = {
+  notification: { request: NotificationRequestData }
+  actionIdentifier: string
+}
+
+export function notificationResponseKey(response: NotificationResponse) {
+  const { request } = response.notification
+  const data = notificationData(request)
+  return JSON.stringify([request.identifier, response.actionIdentifier, data?.hostId, data?.sessionId, data?.requestId])
+}
+
+/** Returns whether chat opened. The handled set also records discarded decisions. */
 export function routeNotificationResponse(
-  response: {
-    notification: { request: NotificationRequestData }
-    actionIdentifier: string
-  },
+  response: NotificationResponse,
   options: {
     ready: boolean
     hostIds: Set<string>
     handled: Set<string>
-    open: (target: NotificationTarget) => void
+    open: (target: NotificationTarget) => boolean | void
+    keepLocation?: (target: Omit<NotificationTarget, 'action'>) => void
   }
 ): boolean {
   if (!options.ready) return false
-  const key = `${response.notification.request.identifier}:${response.actionIdentifier}`
+  const key = notificationResponseKey(response)
   if (options.handled.has(key)) return false
-  const target = notificationRequestTarget(
-    response.notification.request,
-    response.actionIdentifier,
-    options.hostIds
-  )
+  const data = notificationData(response.notification.request)
+  const target = data && parseNotificationTarget(data, response.actionIdentifier)
   if (!target) return false
-  options.open(target)
+  const available = options.hostIds.has(target.hostId)
+  if (available) {
+    if (options.open(target) === false) return false
+  } else {
+    // A ready registry can invalidate a decision even while the navigator is mounting.
+    if (!target.action) return false
+    const { hostId, sessionId, requestId } = target
+    options.keepLocation?.({ hostId, sessionId, requestId })
+  }
   options.handled.add(key)
   if (options.handled.size > 256) options.handled.delete(options.handled.values().next().value!)
-  return true
+  return available
 }
 
 export function notificationTarget(
@@ -216,10 +270,14 @@ export function notificationTarget(
   action: string,
   hostIds: Set<string>
 ): NotificationTarget | null {
+  const target = parseNotificationTarget(data, action)
+  return target && hostIds.has(target.hostId) ? target : null
+}
+
+function parseNotificationTarget(data: Record<string, unknown>, action: string): NotificationTarget | null {
   if (
     data.eventType === 'host_address' ||
     typeof data.hostId !== 'string' ||
-    !hostIds.has(data.hostId) ||
     typeof data.sessionId !== 'string' ||
     !data.sessionId ||
     data.sessionId.length > 200

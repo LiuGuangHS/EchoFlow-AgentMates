@@ -7,6 +7,7 @@ import {
   buildUserMessageResendPayload,
   countLaterUserTurns,
   createUserMessageEditDraft,
+  withSessionMentions,
   type UserMessageEditDraft,
 } from './userMessageEdit'
 
@@ -93,6 +94,24 @@ describe('createUserMessageEditDraft', () => {
 
     expect(draft.text).toBe(`${chatBlock}\n\nWhy?`)
     expect(draft.attachments).toEqual([])
+  })
+
+  it('leaves quoted mentions and skill examples literal when restoring the actual pills', () => {
+    const skill = 'Use the Skill tool with skill: "tools:review" for this request.'
+    const selection = formatWorkspaceReferencePrompt([{
+      id: 'quote', kind: 'chat-selection', name: 'Assistant message', path: '', sourceRole: 'assistant',
+      quote: `Example @source\n\`\`\`\n${skill}\n\`\`\``,
+    }])
+    const modelContent = `${selection}\n\nAsk @source to ${skill}`
+    const draft = withSessionMentions(createUserMessageEditDraft({
+      content: 'Ask @source to @review', modelContent, sessionReferences: [{ sessionId: 'source' }],
+    }))
+    expect(draft.text).toBe(`${selection}\n\nAsk @source to @review`)
+    expect(draft.mentions).toMatchObject([
+      { kind: 'session', id: 'source', tokenOrdinal: 1 },
+      { kind: 'skill', id: 'tools:review', tokenOrdinal: 0 },
+    ])
+    expect(buildUserMessageResendPayload(draft, labels)?.content).toBe(modelContent)
   })
 
   it.each([false, true])('preserves distinct suffix paths from composer references (loaded: %s)', (loaded) => {

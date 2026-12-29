@@ -130,6 +130,55 @@ it('coalesces a live indexed read, expires the first sample and falls back if a 
   }
 })
 
+it('keeps cache writes with empty duration buckets across rolling reads and SQLite reindexing', async () => {
+  const path = join(project, 'cached.jsonl')
+  const model = 'claude-sonnet-4-6'
+  const reply = (uuid: string, requestId: string) => line(0, requestId, hour, {
+    uuid, message: {
+      role: 'assistant', id: requestId, model, content: [{ type: 'text', text: uuid }],
+      usage: {
+        input_tokens: 100, output_tokens: 20, cache_creation_input_tokens: 300,
+        cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+      },
+    },
+  })
+  await writeFile(path, reply('thinking', 'a') + reply('answer', 'a'))
+  expect(await read()).toMatchObject({ totalTokens: 420, cacheCreationTokens: 300, turnCount: 1 })
+  const indexPath = join(scope, 'index.sqlite')
+  const source = await discoverActivityTranscriptSources(scope, new AbortController().signal)
+  const candidate = source.candidates[0]!
+  const previous = openLocalIndexDatabase({ path: indexPath })
+  try {
+    const projector = createSessionProjector({
+      database: previous, index: createSessionIndex(previous), scope, parserVersion: 17,
+    })
+    await projector.projectSource(candidate)
+  } finally {
+    previous.close()
+  }
+  const database = openLocalIndexDatabase({ path: indexPath })
+  try {
+    const index = createSessionIndex(database)
+    const projector = createSessionProjector({ database, index, scope })
+    expect(await projector.projectSource(candidate)).toMatchObject({ kind: 'indexed', action: 'rebuild' })
+    expect(index.aggregateActivity('all').modelUsage[model]).toMatchObject({
+      inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 300,
+    })
+    await appendFile(path, reply('next', 'b'))
+    expect(await projector.projectSource(candidate)).toMatchObject({ kind: 'indexed', action: 'append' })
+  } finally {
+    database.close()
+  }
+  const reopened = openLocalIndexDatabase({ path: indexPath })
+  try {
+    const aggregate = createSessionIndex(reopened).aggregateActivity('all')
+    expect(aggregate.dailyModelTokens[0]?.tokensByModel[model]).toBe(840)
+    expect(aggregate.modelUsage[model]?.costUSD).toBeCloseTo(0.00345, 10)
+  } finally {
+    reopened.close()
+  }
+})
+
 it('reads past oversized media, discards malformed and partial lines, and includes cache and advisor calls', async () => {
   const reply = line(0, 'bill', hour, { message: {
     id: 'bill', model: 'local', usage: {

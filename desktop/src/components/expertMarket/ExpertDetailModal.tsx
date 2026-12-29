@@ -53,10 +53,10 @@ export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
   const description = isZh ? item.description : item.descriptionEn || item.description
   const tags = isZh ? item.tags : item.tagsEn
 
-  const handleInstall = async (overwrite = false) => {
+  const runAction = async (action: () => Promise<void>) => {
     setError(null)
     try {
-      await installExpert(slug, overwrite)
+      await action()
     } catch (err) {
       const candidate = err as { message?: string; status?: number; body?: { agentNames?: string[]; error?: string } }
       setError({
@@ -86,7 +86,7 @@ export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
           <div className="flex flex-wrap items-center gap-2">
             {item.installed ? (
               <>
-                <Button variant="secondary" size="base" onClick={() => void handleInstall(true)} loading={busy}>
+                <Button variant="secondary" size="base" onClick={() => void runAction(() => installExpert(slug, true))} loading={busy}>
                   {t('expertMarket.reinstallOrUpdate')}
                 </Button>
                 <Button variant="primary" size="base" onClick={() => onUse(item, selectedPrompt || prompts[0] || '')} disabled={busy}>
@@ -94,7 +94,7 @@ export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
                 </Button>
               </>
             ) : (
-              <Button variant="primary" size="base" onClick={() => void handleInstall(false)} loading={busy}>
+              <Button variant="primary" size="base" onClick={() => void runAction(() => installExpert(slug, false))} loading={busy}>
                 {busy ? t('expertMarket.installing') : t('expertMarket.install')}
               </Button>
             )}
@@ -172,10 +172,11 @@ export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
       </div>
       <ConfirmDialog
         open={confirmUninstall}
+        loading={busy}
         onClose={() => setConfirmUninstall(false)}
         onConfirm={async () => {
+          await runAction(() => uninstallExpert(slug))
           setConfirmUninstall(false)
-          await uninstallExpert(slug)
         }}
         title={t('expertMarket.uninstallConfirmTitle')}
         body={t('expertMarket.uninstallConfirmBody')}

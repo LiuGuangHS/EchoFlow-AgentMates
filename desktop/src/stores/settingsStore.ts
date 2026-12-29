@@ -2,6 +2,7 @@ import { PRODUCT_NAME } from '../lib/productIdentity.generated'
 import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { create } from 'zustand'
 import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { settingsApi } from '../api/settings'
 import { modelsApi } from '../api/models'
 import { h5AccessApi } from '../api/h5Access'
@@ -32,7 +33,8 @@ import {
 } from '../types/settings'
 import type { TraceCaptureSettings } from '../types/trace'
 import { getDesktopHost } from '../lib/desktopHost'
-import type { Locale } from '../i18n'
+import { readDesktopPreference } from '../lib/legacyPreferenceMigration'
+import { t, type Locale } from '../i18n'
 import {
   APP_ZOOM_CONTROL_STEP,
   DEFAULT_APP_ZOOM,
@@ -60,7 +62,6 @@ export const UI_ZOOM_MIN = MIN_APP_ZOOM
 export const UI_ZOOM_MAX = MAX_APP_ZOOM
 export const UI_ZOOM_STEP = APP_ZOOM_CONTROL_STEP
 export const UI_ZOOM_DEFAULT = DEFAULT_APP_ZOOM
-let desktopNotificationsSaveQueue: Promise<void> = Promise.resolve()
 
 /** Mirrors DEFAULT_SESSION_RETENTION_DAYS in src/utils/cleanup.ts. */
 export const DEFAULT_CLEANUP_PERIOD_DAYS = 365
@@ -99,9 +100,11 @@ type SettingsStore = {
   outputStyleError: string | null
   skipWebFetchPreflight: boolean
   desktopNotificationsEnabled: boolean
+  desktopNotificationsSaveStatus: 'idle' | 'saving' | 'failed'
   desktopTerminal: DesktopTerminalSettings
   webSearch: WebSearchSettings
   updateProxy: UpdateProxySettings
+  updateProxyPending: boolean
   autoUpdateEnabled: boolean
   network: NetworkSettings
   /** null = never configured; the UI falls back to DEFAULT_CLEANUP_PERIOD_DAYS. */
@@ -185,21 +188,11 @@ const DEFAULT_DESKTOP_TERMINAL_SETTINGS: DesktopTerminalSettings = {
   fontFamily: '',
   fontSize: DEFAULT_TERMINAL_FONT_SIZE,
 }
-let localRedactionSaveQueue: Promise<void> = Promise.resolve()
-let localRedactionSaveVersion = 0
-let lastPersistedLocalRedaction = normalizeLocalRedactionSettings(null)
-let desktopTerminalSaveQueue: Promise<void> = Promise.resolve()
-let desktopTerminalSaveVersion = 0
-let lastPersistedDesktopTerminal = DEFAULT_DESKTOP_TERMINAL_SETTINGS
 
 const DEFAULT_UPDATE_PROXY_SETTINGS: UpdateProxySettings = {
   mode: 'system',
   url: '',
 }
-let autoUpdateSaveQueue: Promise<void> = Promise.resolve()
-let autoUpdateSaveVersion = 0
-let autoUpdatePendingSaves = 0
-let lastPersistedAutoUpdateEnabled = true
 
 // Keep milliseconds within the signed 32-bit timer limit, matching the server.
 export const NETWORK_TIMEOUT_MAX_SECONDS = Math.floor(2_147_483_647 / 1000)
@@ -235,14 +228,109 @@ const DEFAULT_TRACE_CAPTURE_SETTINGS: TraceCaptureSettings = {
 
 const initialLocale = getInitialLocale()
 applyDocumentLocale(initialLocale)
-let leanModeSaveVersion = 0
-let leanModePendingSaves = 0
-let leanModeSaveQueue: Promise<void> = Promise.resolve()
-let compactSaveQueue: Promise<void> = Promise.resolve()
-let compactSaveVersion = 0
-let outputRetrySaveQueue: Promise<void> = Promise.resolve()
-let outputRetrySaveVersion = 0
-let autoQuestionUpdateQueue: Promise<unknown> = Promise.resolve()
+let settingsReadVersion = 0
+let modelSaveVersion = 0
+let pendingModelSave: AbortSignal | undefined
+
+type QueuedPreference =
+  | 'desktopTerminal' | 'localRedaction' | 'autoQuestion' | 'autoUpdateEnabled'
+  | 'desktopNotificationsEnabled' | 'leanModeEnabled' | 'autoCompactPercent' | 'outputLimitRetry'
+
+// Release the old controls immediately. An already dispatched PUT can still
+// settle on its original host, but its result must not reach the new one.
+async function persistPreference(owner: AbortSignal, patch: Partial<UserSettings>) {
+  owner.throwIfAborted()
+  let release!: () => void
+  const disconnected = new Promise<void>(resolve => { release = resolve })
+  owner.addEventListener('abort', release, { once: true })
+  try {
+    const result: { ok?: boolean } | void = await Promise.race([settingsApi.updateUser(patch), disconnected])
+    if (result?.ok === false) throw new Error(t('publicAccess.genericError'))
+  } finally {
+    owner.removeEventListener('abort', release)
+  }
+}
+
+// Serialize each preference independently. A replacement connection gets fresh
+// queues, so it never waits for, or rolls back to, the previous host's writes.
+function preferenceQueue<K extends QueuedPreference>(
+  key: K,
+  mode: 'optimistic' | 'confirmed',
+) {
+  type Value = SettingsStore[K]
+  const owner = connectionSignal()
+  let tail = Promise.resolve()
+  let pending = false
+  let confirmed: Value
+
+  function save(value: Value | ((previous: Value) => Value), patch?: Partial<Value>) {
+    const current = useSettingsStore.getState()[key]
+    if (!pending) confirmed = current
+    const apply = (previous: Value) => typeof value === 'function' ? value(previous) : value
+    const next = apply(current)
+    const request = tail.then(async () => {
+      if (key === 'desktopNotificationsEnabled' && useSettingsStore.getState()[key] !== next) return
+      // Rebase partial terminal edits on successful saves, never on a failed draft.
+      const outgoing = apply(confirmed)
+      try {
+        await persistPreference(owner, { [key]: patch ?? outgoing })
+        owner.throwIfAborted()
+        confirmed = outgoing
+        if (mode === 'confirmed' || (tail === settled && useSettingsStore.getState()[key] !== outgoing)) {
+          useSettingsStore.setState({ [key]: outgoing })
+        }
+      } catch (error) {
+        if (owner.aborted) throw new DOMException(t('workspace.browser.use.cancelled'), 'AbortError')
+        if (mode !== 'confirmed' && tail === settled) useSettingsStore.setState({ [key]: confirmed })
+        throw error
+      }
+    })
+    const finish = () => {
+      if (tail === settled) pending = false
+    }
+    const settled = request.then(finish, finish)
+    tail = settled
+    pending = true
+    if (key === 'desktopNotificationsEnabled') {
+      // A failed re-enable can roll back to true. Keep the non-rejecting
+      // switch contract, but distinguish that rollback from a successful save.
+      useSettingsStore.setState({ [key]: next, desktopNotificationsSaveStatus: 'saving' })
+      const publish = (status: 'idle' | 'failed') => {
+        if (!owner.aborted && tail === settled) useSettingsStore.setState({ desktopNotificationsSaveStatus: status })
+      }
+      return request.then(() => publish('idle'), () => publish('failed'))
+    }
+    if (mode !== 'confirmed') useSettingsStore.setState({ [key]: next })
+    return request
+  }
+
+  // A refresh cannot overwrite a save pending when the read began or started later.
+  function beginRead() {
+    const version = pending ? undefined : tail
+    return (loaded: Value) => version === tail ? loaded : useSettingsStore.getState()[key]
+  }
+
+  return {
+    save,
+    beginRead,
+  }
+}
+
+function createPreferenceQueues() {
+  return {
+    desktopTerminal: preferenceQueue('desktopTerminal', 'optimistic'),
+    localRedaction: preferenceQueue('localRedaction', 'optimistic'),
+    autoUpdateEnabled: preferenceQueue('autoUpdateEnabled', 'optimistic'),
+    autoQuestion: preferenceQueue('autoQuestion', 'optimistic'),
+    desktopNotificationsEnabled: preferenceQueue('desktopNotificationsEnabled', 'optimistic'),
+    leanModeEnabled: preferenceQueue('leanModeEnabled', 'confirmed'),
+    autoCompactPercent: preferenceQueue('autoCompactPercent', 'confirmed'),
+    outputLimitRetry: preferenceQueue('outputLimitRetry', 'confirmed'),
+  }
+}
+
+let preferences = createPreferenceQueues()
+let terminalLoaded = true
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
   permissionMode: 'default',
@@ -272,9 +360,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   outputStyleError: null,
   skipWebFetchPreflight: true,
   desktopNotificationsEnabled: false,
+  desktopNotificationsSaveStatus: 'idle',
   desktopTerminal: DEFAULT_DESKTOP_TERMINAL_SETTINGS,
   webSearch: { mode: 'auto', tavilyApiKey: '', braveApiKey: '', deepseekApiKey: '' },
   updateProxy: DEFAULT_UPDATE_PROXY_SETTINGS,
+  updateProxyPending: false,
   autoUpdateEnabled: true,
   network: DEFAULT_NETWORK_SETTINGS,
   cleanupPeriodDays: null,
@@ -302,12 +392,18 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   fetchAll: async () => {
-    const compactVersionAtStart = compactSaveVersion
-    const outputRetryVersionAtStart = outputRetrySaveVersion
-    const leanModeVersionAtStart = leanModeSaveVersion
-    const leanModePendingAtStart = leanModePendingSaves > 0
-    const autoUpdateVersionAtStart = autoUpdateSaveVersion
-    const autoUpdateSavePendingAtStart = autoUpdatePendingSaves > 0
+    const owner = connectionSignal()
+    const readVersion = ++settingsReadVersion
+    const modelVersion = pendingModelSave === owner ? undefined : modelSaveVersion
+    const { availableModels, activeProviderName, currentModel } = get()
+    const readTerminal = preferences.desktopTerminal.beginRead()
+    const readRedaction = preferences.localRedaction.beginRead()
+    const readAutoUpdate = preferences.autoUpdateEnabled.beginRead()
+    const readAutoQuestion = preferences.autoQuestion.beginRead()
+    const readNotifications = preferences.desktopNotificationsEnabled.beginRead()
+    const readLeanMode = preferences.leanModeEnabled.beginRead()
+    const readCompact = preferences.autoCompactPercent.beginRead()
+    const readRetry = preferences.outputLimitRetry.beginRead()
     set({ isLoading: true, error: null })
     try {
       const previousH5Access = get().h5Access
@@ -328,56 +424,60 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         loadH5AccessSettings(previousH5Access),
         loadTraceCaptureSettings(),
       ])
-      const desktopTerminal = normalizeDesktopTerminalSettings(userSettings.desktopTerminal)
+      if (readVersion !== settingsReadVersion) return
+      if (owner.aborted) {
+        set({ isLoading: false })
+        return
+      }
+      // The provider store replaces the catalog on every switch, even A → B → A.
+      // Other settings can still arrive after the catalog or a picker write.
+      const current = get()
+      const hydrateCatalog = current.availableModels === availableModels && current.activeProviderName === activeProviderName
+      const hydrateModel = hydrateCatalog && modelVersion === modelSaveVersion && current.currentModel === currentModel
+      const loadedTerminal = normalizeDesktopTerminalSettings(userSettings.desktopTerminal)
+      const desktopTerminal = readTerminal(loadedTerminal)
+      if (desktopTerminal === loadedTerminal) terminalLoaded = true
       const outputLimitRetry = userSettings.outputLimitRetry === 'on' || userSettings.outputLimitRetry === 'off'
         ? userSettings.outputLimitRetry
         : 'auto'
-      const localRedaction = normalizeLocalRedactionSettings(userSettings.localRedaction)
-      lastPersistedLocalRedaction = localRedaction
-      lastPersistedDesktopTerminal = desktopTerminal
-      // Read-time upgrade: existing settings keep automatic checks enabled
-      // until the user explicitly saves the new preference.
-      const hydrateAutoUpdate = !autoUpdateSavePendingAtStart && autoUpdatePendingSaves === 0 &&
-        autoUpdateVersionAtStart === autoUpdateSaveVersion
-      if (hydrateAutoUpdate) lastPersistedAutoUpdateEnabled = userSettings.autoUpdateEnabled !== false
       // Nothing to do for the theme here: uiStore already applied it at
       // startup, and re-applying would re-persist and re-report it on every
       // provider switch.
       set({
         permissionMode: mode,
         // 服务端响应异常可能缺 models 字段,兜底为空数组防止下游渲染崩溃
-        availableModels: modelsRes.models ?? [],
-        activeProviderName: modelsRes.provider?.name ?? null,
-        currentModel: model,
+        ...(hydrateCatalog && {
+          availableModels: modelsRes.models ?? [],
+          activeProviderName: modelsRes.provider?.name ?? null,
+        }),
+        ...(hydrateModel && { currentModel: model }),
         effortLevel: level,
         thinkingEnabled: userSettings.alwaysThinkingEnabled !== false,
         workflowKeywordTriggerEnabled: userSettings.workflowKeywordTriggerEnabled !== false,
         // Opt-in: every suggestion is an extra model request.
         nextPromptSuggestionsEnabled: userSettings.nextPromptSuggestionsEnabled === true,
         // Forward read migration: older settings leave the experiment disabled.
-        leanModeEnabled: !leanModePendingAtStart && leanModePendingSaves === 0 && leanModeVersionAtStart === leanModeSaveVersion
-          ? userSettings.leanModeEnabled === true : get().leanModeEnabled,
+        leanModeEnabled: readLeanMode(userSettings.leanModeEnabled === true),
         agentTeamsEnabled: userSettings.agentTeamsEnabled !== false,
-        outputLimitRetry: outputRetryVersionAtStart === outputRetrySaveVersion ? outputLimitRetry : get().outputLimitRetry,
-        autoCompactPercent: compactVersionAtStart !== compactSaveVersion
-          ? get().autoCompactPercent
-          : isAutoCompactPercent(userSettings.autoCompactPercent) ? userSettings.autoCompactPercent : null,
+        outputLimitRetry: readRetry(outputLimitRetry),
+        autoCompactPercent: readCompact(isAutoCompactPercent(userSettings.autoCompactPercent) ? userSettings.autoCompactPercent : null),
         // 读取时升级：旧设置或非法值归一为不限，不改写用户 JSON。
         maxConcurrentSubagents: isMaxConcurrentSubagents(userSettings.maxConcurrentSubagents)
           ? userSettings.maxConcurrentSubagents
           : null,
         autoDreamEnabled: userSettings.autoDreamEnabled === true,
-        autoQuestion: normalizeAutoQuestionSettings(userSettings.autoQuestion),
-        localRedaction,
+        autoQuestion: readAutoQuestion(normalizeAutoQuestionSettings(userSettings.autoQuestion)),
+        localRedaction: readRedaction(normalizeLocalRedactionSettings(userSettings.localRedaction)),
         autoModeOptInAccepted: userSettings.skipAutoPermissionPrompt === true,
         chatSendBehavior: normalizeChatSendBehavior(userSettings.chatSendBehavior),
         outputStyle: normalizeOutputStyle(userSettings.outputStyle),
         skipWebFetchPreflight: userSettings.skipWebFetchPreflight !== false,
-        desktopNotificationsEnabled: userSettings.desktopNotificationsEnabled === true,
+        desktopNotificationsEnabled: readNotifications(userSettings.desktopNotificationsEnabled === true),
         desktopTerminal,
         webSearch: normalizeWebSearchSettings(userSettings.webSearch),
         updateProxy: normalizeUpdateProxySettings(userSettings.updateProxy),
-        autoUpdateEnabled: hydrateAutoUpdate ? lastPersistedAutoUpdateEnabled : get().autoUpdateEnabled,
+        updateProxyPending: false,
+        autoUpdateEnabled: readAutoUpdate(userSettings.autoUpdateEnabled !== false),
         network: normalizeNetworkSettings(userSettings.network),
         cleanupPeriodDays: normalizeCleanupPeriodDays(userSettings.cleanupPeriodDays),
         traceCapture,
@@ -392,7 +492,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Failed to load desktop settings'
-      set({ isLoading: false, error: message })
+      if (readVersion === settingsReadVersion) {
+        set(owner.aborted ? { isLoading: false } : { isLoading: false, error: message })
+      }
       throw error
     }
   },
@@ -417,9 +519,18 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setModel: async (modelId) => {
-    await modelsApi.setCurrent(modelId)
-    const { model } = await modelsApi.getCurrent()
-    set({ currentModel: model })
+    const owner = connectionSignal()
+    const version = ++modelSaveVersion
+    pendingModelSave = owner
+    try {
+      await modelsApi.setCurrent(modelId)
+      owner.throwIfAborted()
+      const { model } = await modelsApi.getCurrent()
+      owner.throwIfAborted()
+      set({ currentModel: model })
+    } finally {
+      if (modelSaveVersion === version) pendingModelSave = undefined
+    }
   },
 
   setEffort: async (level) => {
@@ -464,20 +575,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setLeanModeEnabled: async (enabled) => {
-    leanModeSaveVersion += 1
-    leanModePendingSaves += 1
-    const save = leanModeSaveQueue.then(async () => {
-      await settingsApi.updateUser({ leanModeEnabled: enabled })
-      set({ leanModeEnabled: enabled })
-    })
-    leanModeSaveQueue = save.catch(() => {})
-    try {
-      await save
-    } finally {
-      leanModePendingSaves -= 1
-    }
-  },
+  setLeanModeEnabled: enabled => preferences.leanModeEnabled.save(enabled),
 
   setAgentTeamsEnabled: async (enabled) => {
     const prev = get().agentTeamsEnabled
@@ -490,25 +588,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setOutputLimitRetry: async (value) => {
-    const save = outputRetrySaveQueue.then(async () => {
-      await settingsApi.updateUser({ outputLimitRetry: value })
-      outputRetrySaveVersion += 1
-      set({ outputLimitRetry: value })
-    })
-    outputRetrySaveQueue = save.catch(() => {})
-    await save
-  },
+  setOutputLimitRetry: value => preferences.outputLimitRetry.save(value),
 
-  setAutoCompactPercent: async (value) => {
-    if (!isAutoCompactPercent(value)) throw new RangeError('Invalid autoCompactPercent')
-    const save = compactSaveQueue.then(async () => {
-      await settingsApi.updateUser({ autoCompactPercent: value })
-      compactSaveVersion += 1
-      set({ autoCompactPercent: value })
-    })
-    compactSaveQueue = save.catch(() => {})
-    await save
+  setAutoCompactPercent: value => {
+    if (!isAutoCompactPercent(value)) return Promise.reject(new RangeError('Invalid autoCompactPercent'))
+    return preferences.autoCompactPercent.save(value)
   },
 
   setMaxConcurrentSubagents: async (value) => {
@@ -536,19 +620,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setAutoQuestion: async (settings) => {
-    const previous = get().autoQuestion
-    const next = normalizeAutoQuestionSettings(settings)
-    set({ autoQuestion: next })
-    const save = autoQuestionUpdateQueue.then(() => settingsApi.updateUser({ autoQuestion: next }))
-    autoQuestionUpdateQueue = save.catch(() => {})
-    try {
-      await save
-    } catch (error) {
-      if (get().autoQuestion === next) set({ autoQuestion: previous })
-      throw error
-    }
-  },
+  setAutoQuestion: settings => preferences.autoQuestion.save(normalizeAutoQuestionSettings(settings)),
 
   acceptAutoModeOptIn: async () => {
     const previous = get().autoModeOptInAccepted
@@ -564,6 +636,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   setLocale: (locale) => {
     set({ locale })
     applyDocumentLocale(locale)
+    // Both the renderer and Electron persist this choice. Keep the live
+    // language usable even when the profile must stay read-only.
+    try {
+      if (!readDesktopPreference(localStorage, LOCALE_STORAGE_KEY).writable) return
+    } catch { return }
     try { localStorage.setItem(LOCALE_STORAGE_KEY, locale) } catch { /* noop */ }
     void getDesktopHost().app.setLocalePreference(locale).catch((error) => {
       console.error('[desktop] Failed to persist locale preference', error)
@@ -588,9 +665,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   fetchOutputStyles: async (workDir) => {
+    const owner = connectionSignal()
     set({ outputStylesLoading: true, outputStyleError: null })
     try {
       const response = await settingsApi.getOutputStyles(workDir)
+      if (owner.aborted) return
       set({
         outputStyle: normalizeOutputStyle(response.outputStyle),
         outputStyles: normalizeOutputStyleOptions(response.styles),
@@ -600,6 +679,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         outputStyleError: null,
       })
     } catch (error) {
+      if (owner.aborted) return
       set({
         outputStylesLoading: false,
         outputStyleError: getErrorMessage(error, 'Failed to load output styles.'),
@@ -609,6 +689,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setOutputStyle: async (outputStyle, workDir) => {
+    const owner = connectionSignal()
     const workspace = getPhoneWorkspace()
     if (workspace && !PHONE_OUTPUT_STYLE_OPTIONS.some(style => style.value === outputStyle)) {
       throw new Error('Unsupported phone output style')
@@ -627,10 +708,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     try {
       if (workspace) {
         await settingsApi.updateUser({ outputStyle })
-        set({ outputStyleScope: 'userSettings', outputStyleWorkDir: null })
+        if (!owner.aborted) set({ outputStyleScope: 'userSettings', outputStyleWorkDir: null })
         return
       }
       const result = await settingsApi.setOutputStyle(outputStyle, workDir)
+      if (owner.aborted) return
       set({
         outputStyle: normalizeOutputStyle(result.outputStyle),
         outputStyleScope: result.scope,
@@ -638,6 +720,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         outputStyleError: null,
       })
     } catch (error) {
+      if (owner.aborted) throw error
       set({
         outputStyle: prev.outputStyle,
         outputStyleScope: prev.outputStyleScope,
@@ -646,7 +729,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       })
       throw error
     } finally {
-      if (workspace) set({ outputStylesLoading: false })
+      if (workspace && !owner.aborted) set({ outputStylesLoading: false })
     }
   },
 
@@ -660,47 +743,20 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setDesktopNotificationsEnabled: async (enabled) => {
-    const prev = get().desktopNotificationsEnabled
-    set({ desktopNotificationsEnabled: enabled })
-    const save = desktopNotificationsSaveQueue
-      .catch(() => undefined)
-      .then(async () => {
-        if (get().desktopNotificationsEnabled !== enabled) return
-        await settingsApi.updateUser({ desktopNotificationsEnabled: enabled })
-      })
+  setDesktopNotificationsEnabled: enabled => preferences.desktopNotificationsEnabled.save(enabled),
 
-    desktopNotificationsSaveQueue = save
-
-    try {
-      await save
-    } catch {
-      if (get().desktopNotificationsEnabled === enabled) {
-        set({ desktopNotificationsEnabled: prev })
-      }
+  setDesktopTerminal: settings => {
+    const normalized = normalizeDesktopTerminalSettings(settings)
+    const patch = {
+      ...(settings.startupShell !== undefined && { startupShell: normalized.startupShell }),
+      ...(settings.customShellPath !== undefined && { customShellPath: normalized.customShellPath }),
+      ...(settings.fontFamily !== undefined && { fontFamily: normalized.fontFamily }),
+      ...(settings.fontSize !== undefined && { fontSize: normalized.fontSize }),
     }
-  },
-
-  setDesktopTerminal: async (settings) => {
-    const next = normalizeDesktopTerminalSettings({ ...get().desktopTerminal, ...settings })
-    const saveVersion = ++desktopTerminalSaveVersion
-    set({ desktopTerminal: next })
-    const save = desktopTerminalSaveQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await settingsApi.updateUser({ desktopTerminal: next })
-          lastPersistedDesktopTerminal = next
-        } catch (error) {
-          if (saveVersion === desktopTerminalSaveVersion) {
-            set({ desktopTerminal: lastPersistedDesktopTerminal })
-          }
-          throw error
-        }
-      })
-
-    desktopTerminalSaveQueue = save
-    await save
+    const apply = (previous: DesktopTerminalSettings) => ({ ...previous, ...patch })
+    // The server merges terminal fields. Until this host loads, send only edited
+    // fields so a shell change cannot reset a font (or vice versa).
+    return preferences.desktopTerminal.save(apply, terminalLoaded ? undefined : patch)
   },
 
   setWebSearch: async (webSearch) => {
@@ -715,63 +771,22 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setUpdateProxy: async (settings) => {
-    const prev = get().updateProxy
+    const owner = connectionSignal()
+    const { updateProxy, updateProxyPending } = get()
     const next = normalizeUpdateProxySettings(settings)
-    set({ updateProxy: next })
+    set({ updateProxy: next, updateProxyPending: false })
     try {
+      owner.throwIfAborted()
       await settingsApi.updateUser({ updateProxy: next })
     } catch (error) {
-      set({ updateProxy: prev })
+      if (!owner.aborted) set({ updateProxy, updateProxyPending })
       throw error
     }
   },
 
-  setAutoUpdateEnabled: async (enabled) => {
-    const saveVersion = ++autoUpdateSaveVersion
-    autoUpdatePendingSaves += 1
-    set({ autoUpdateEnabled: enabled })
-    const save = autoUpdateSaveQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await settingsApi.updateUser({ autoUpdateEnabled: enabled })
-          lastPersistedAutoUpdateEnabled = enabled
-        } catch (error) {
-          if (saveVersion === autoUpdateSaveVersion) {
-            set({ autoUpdateEnabled: lastPersistedAutoUpdateEnabled })
-          }
-          throw error
-        }
-      })
-    autoUpdateSaveQueue = save
-    try {
-      await save
-    } finally {
-      autoUpdatePendingSaves -= 1
-    }
-  },
+  setAutoUpdateEnabled: enabled => preferences.autoUpdateEnabled.save(enabled),
 
-  setLocalRedaction: async (settings) => {
-    const next = normalizeLocalRedactionSettings(settings)
-    const saveVersion = ++localRedactionSaveVersion
-    set({ localRedaction: next })
-    const save = localRedactionSaveQueue
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await settingsApi.updateUser({ localRedaction: next })
-          lastPersistedLocalRedaction = next
-        } catch (error) {
-          if (saveVersion === localRedactionSaveVersion) {
-            set({ localRedaction: lastPersistedLocalRedaction })
-          }
-          throw error
-        }
-      })
-
-    localRedactionSaveQueue = save
-    await save
-  },
+  setLocalRedaction: settings => preferences.localRedaction.save(normalizeLocalRedactionSettings(settings)),
 
   setNetwork: async (settings) => {
     const prev = get().network
@@ -875,13 +890,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setResponseLanguage: async (language) => {
+    const owner = connectionSignal()
     const prev = get().responseLanguage
     set({ responseLanguage: language })
     try {
       // The phone bridge drops undefined fields. An empty string resets the host preference.
       await settingsApi.updateUser({ language: getPhoneWorkspace() ? language : language || undefined })
     } catch {
-      set({ responseLanguage: prev })
+      if (!owner.aborted && get().responseLanguage === language) set({ responseLanguage: prev })
     }
   },
 
@@ -919,6 +935,27 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 }))
+
+subscribeConnection(() => {
+  preferences = createPreferenceQueues()
+  terminalLoaded = false
+  // Composite edits reuse the displayed fields. Don't feed the old host's
+  // shell paths, redaction words or question timeout into the next edit.
+  const initial = useSettingsStore.getInitialState()
+  useSettingsStore.setState({
+    desktopTerminal: initial.desktopTerminal,
+    localRedaction: initial.localRedaction,
+    autoQuestion: initial.autoQuestion,
+    desktopNotificationsEnabled: initial.desktopNotificationsEnabled,
+    desktopNotificationsSaveStatus: 'idle',
+    outputStylesLoading: false,
+    outputStyleError: null,
+    // Only this connection's settings or an explicit opt-in can start updates.
+    autoUpdateEnabled: false,
+    updateProxy: initial.updateProxy,
+    updateProxyPending: true,
+  })
+})
 
 export function hasProxyManagedOnlyUserSettings(settings: UserSettings): boolean {
   const keys = Object.keys(settings)

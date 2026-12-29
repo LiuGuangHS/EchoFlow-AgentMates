@@ -15,8 +15,7 @@ import {
   traceCaptureService,
   type TraceCallRecord,
 } from '../services/traceCaptureService.js'
-import { TRACE_WINDOW_RECORD_LIMIT } from '../../services/api/traceCapture.js'
-import type { TraceCallsNear } from '../services/trajectoryTypes.js'
+import { TRACE_WINDOW_RECORD_LIMIT, type TraceCallsNearResult } from '../../services/api/traceCapture.js'
 import { ECHOFLOW_INTERNAL_DIR } from '../../utils/echoFlowConfigRoot.js'
 import { legacyEnvName } from '../../shared/brandCompatibility.js'
 
@@ -43,17 +42,18 @@ afterEach(async () => {
   await fs.rm(tmpDir, { recursive: true, force: true })
 })
 
-type NearBody = TraceCallsNear & { calls: TraceCallRecord[] }
-
 async function get(pathname: string): Promise<Response> {
   const url = new URL(pathname, 'http://localhost:3456')
   return handleApiRequest(new Request(url.toString(), { method: 'GET' }), url)
 }
 
-async function near(sessionId: string, from: string, to: string): Promise<NearBody> {
+async function near(sessionId: string, from: string, to: string): Promise<TraceCallsNearResult> {
   const response = await get(`/api/sessions/${sessionId}/trace/near?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`)
   expect(response.status).toBe(200)
-  return await response.json() as NearBody
+  const result: TraceCallsNearResult = await response.json()
+  expect(result.captured).toBeBoolean()
+  expect(result.calls).toBeArray()
+  return result
 }
 
 const at = (minute: number, second = 0) => new Date(Date.UTC(2026, 9, 4, 1, minute, second)).toISOString()
@@ -70,6 +70,44 @@ async function recordCalls(sessionId: string, minutes: number[]) {
 }
 
 describe('GET /api/sessions/:id/trace/near', () => {
+  test('projects only request and owner identity through the existing locators and the scan', async () => {
+    const sessionId = 'near-identity'
+    for (const [id, owner, second] of [['other', 'b', 8], ['round', 'a', 7]] as const) {
+      await traceCaptureService.recordCall({
+        id, sessionId, source: 'anthropic', querySource: 'agent:custom', model: 'fixture-model',
+        startedAt: at(1), completedAt: at(1, second),
+        metadata: { agentId: 'agent-' + owner, unrelated: 'private-metadata' },
+        request: { headers: { 'x-client-request-id': 'private-client' }, body: { messages: ['private-prompt'] } },
+        response: { status: 200, headers: { 'Request-Id': 'req-' + owner, extra: 'private-header' }, body: 'private-response' },
+      })
+    }
+    await drainTraceCaptureForTests()
+    // The pre-existing scalar SQLite projection has no request or agent columns.
+    const overview = await traceCaptureService.getSessionTraceOverview(sessionId)
+    expect(overview.calls.every(call => !call.metadata && !call.querySource)).toBe(true)
+    clearTraceCaptureStateForTests()
+    const indexed = await near(sessionId, at(1), at(1, 5))
+    expect(indexed.revisionToken).not.toStartWith('file:')
+    process.env.ECHOFLOW_LOCAL_INDEX = 'off'
+    clearTraceCaptureStateForTests()
+    const scanned = await near(sessionId, at(1), at(1, 5))
+    expect(scanned.revisionToken).toStartWith('file:')
+    expect(scanned.calls).toEqual(indexed.calls)
+    expect(scanned.locs).toEqual(indexed.locs)
+    expect(indexed.calls).toMatchObject([
+      { id: 'other', querySource: 'agent:custom', metadata: { agentId: 'agent-b', requestId: 'req-b' } },
+      { id: 'round', querySource: 'agent:custom', metadata: { agentId: 'agent-a', requestId: 'req-a' } },
+    ])
+    expect(JSON.stringify(indexed)).not.toContain('private-')
+    for (const item of indexed.calls) {
+      expect(item.request.headers).toEqual({})
+      expect(item.response?.headers).toEqual({})
+      expect(item.request.semantic).toBeUndefined()
+    }
+    const detail = await get('/api/sessions/near-identity/trace/calls/round?at=' + indexed.locs!.round)
+    expect(await detail.json()).toMatchObject({ call: { id: 'round', response: { headers: { 'Request-Id': 'req-a' } } } })
+  })
+
   test('answers from the trace index oldest first and caps the result', async () => {
     // Recorded out of start order: the index sorts by startedAt.
     await recordCalls('near-indexed', [5, 3, 4, 10, 1])
@@ -142,7 +180,7 @@ describe('GET /api/sessions/:id/trace/near', () => {
     expect((await get(`/api/sessions/${sessionId}/trace/calls/big-${tail}`)).status).not.toBe(200)
     // A locator naming another call's record never hydrates the wrong call.
     expect((await get(`/api/sessions/${sessionId}/trace/calls/big-${tail + 1}?at=${loc}`)).status).not.toBe(200)
-    const [start, end] = loc.split('-').map(Number) as [number, number]
+    const [start, end] = loc.split('-').map(Number)
     expect((await get(`/api/sessions/${sessionId}/trace/calls/big-${tail}?at=${start + 1}-${end}`)).status).not.toBe(200)
 
     // An early window lands in the middle of the file through the binary search.

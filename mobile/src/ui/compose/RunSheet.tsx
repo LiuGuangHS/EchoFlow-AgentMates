@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Pressable, View } from 'react-native'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Alert, Platform, Pressable, View } from 'react-native'
 import { openDeviceSettings } from '../navigation'
 import { Text } from '../Text'
 import { type } from '../palette'
@@ -9,6 +9,7 @@ import { Glyph } from './glyphs'
 import { EffortSlider } from './EffortSlider'
 import type { ApiClient } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
+import { projectKey } from '../../core/newTask'
 import type { ClientMessage, PermissionMode, RuntimeConfig } from '../../core/types'
 import type { AntigravityView } from '../../core/chatRuntime'
 import { currentModelEfforts, effortUnavailableReason } from '../../core/runtimeCatalog'
@@ -242,30 +243,53 @@ export function RunSheet({
     }
   }
   const reasons = runSheetReasons({ lean, teams: 'on', disabled })
+  // 确认仅对打开弹框时的连接、目录和本次可选状态有效，同一目标仍用最新回调。
+  const directory = projectKey(workDir?.trim() ?? '')
+  const selection = useMemo(
+    () => ({ client, directory, visible, mode, blocked: reasons.mode }),
+    [client, directory, visible, mode, reasons.mode]
+  )
+  const latest = useRef<{ selection: typeof selection; onMode: typeof onMode } | null>(null)
+  const pending = useRef<symbol | null>(null)
+  const [webPrompt, setWebPrompt] = useState<{
+    selection: typeof selection
+    copy: ReturnType<typeof modeConfirmation>
+    finish(confirmed: boolean): void
+  }>()
+  useLayoutEffect(() => {
+    if (!selection.visible || selection.blocked) return
+    latest.current = { selection, onMode }
+    return () => { latest.current = null }
+  }, [selection, onMode])
   function close() {
+    pending.current = null
     const next = effortToCommit({ runtime, draft: effortDraft, blocked: reasons.runtime })
     if (next) onRuntime(next)
     onClose()
   }
-  // 确认框开着时这一轮可能已经开始：确认那一刻按最新状态判断，用最新的回调。
-  const latest = useRef({ blocked: reasons.mode, onMode })
-  useEffect(() => {
-    latest.current = { blocked: reasons.mode, onMode }
-  })
   function chooseMode(next: PermissionMode) {
+    if (latest.current?.selection !== selection) return
+    pending.current = null
     const change = modeChange(next, mode)
     if (change === 'apply') onMode(next)
-    if (change !== 'confirm') return
+    if (change !== 'confirm' || !client) return
     const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir, local)
+    const prompt = Symbol(next)
+    pending.current = prompt
+    const finish = (confirmed: boolean) => {
+      if (pending.current !== prompt || latest.current?.selection !== selection) return
+      pending.current = null
+      if (Platform.OS === 'web') setWebPrompt(undefined)
+      if (confirmed) latest.current.onMode(next)
+    }
+    // react-native-web 的 Alert.alert 是空实现。新任务在原底单内完成同一次确认。
+    if (Platform.OS === 'web' && profile) {
+      setWebPrompt({ selection, copy, finish })
+      return
+    }
     Alert.alert(copy.title, copy.message, [
-      { text: '取消', style: 'cancel' },
-      {
-        text: copy.confirm,
-        style: copy.destructive ? 'destructive' : 'default',
-        onPress: () => {
-          if (!latest.current.blocked) latest.current.onMode(next)
-        },
-      },
+      { text: '取消', style: 'cancel', onPress: () => finish(false) },
+      { text: copy.confirm, style: copy.destructive ? 'destructive' : 'default', onPress: () => finish(true) },
     ])
   }
   // 这里只用它查当前供应商和模型的能力；不带强度，改强度时不会重读整个目录、让滑块闪成转圈。
@@ -291,6 +315,18 @@ export function RunSheet({
     source: choice.source?.name,
     model: choice.model?.name ?? runtime?.modelId ?? (local ? '本机默认模型' : undefined),
   })
+
+  if (webPrompt?.selection === selection) {
+    const { copy, finish } = webPrompt
+    const cancel = () => finish(false)
+    return (
+      <DetentSheet visible={visible} onClose={cancel} title={copy.title} initialDetent="full">
+        <Callout>{copy.message}</Callout>
+        <Button title={copy.confirm} size="lg" variant={copy.destructive ? 'destructive' : 'primary'} onPress={() => finish(true)} />
+        <Button title="取消" size="lg" variant="secondary" onPress={cancel} />
+      </DetentSheet>
+    )
+  }
 
   return (
     <DetentSheet

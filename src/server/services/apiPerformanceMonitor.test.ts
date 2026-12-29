@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'bun:test'
 import { ApiPerformanceMonitor } from './apiPerformanceMonitor.js'
 
 const MEMORY = {
@@ -44,26 +44,32 @@ describe('ApiPerformanceMonitor', () => {
     let now = 0
     let sample: (() => void) | undefined
     const recordEvent = vi.fn()
+    const cancelInterval = vi.fn(clearInterval)
     const monitor = new ApiPerformanceMonitor({
       now: () => now,
       cpuUsage: () => ({ user: 0, system: 0 }),
       memoryUsage: () => MEMORY,
       recordEvent,
-      setInterval: ((callback: TimerHandler) => {
-        sample = callback as () => void
-        return 1 as unknown as ReturnType<typeof setInterval>
-      }) as typeof setInterval,
-      clearInterval: vi.fn() as unknown as typeof clearInterval,
+      setInterval(callback, milliseconds) {
+        sample = callback
+        return setInterval(callback, milliseconds)
+      },
+      clearInterval: cancelInterval,
       eventLoopSampleMs: 1_000,
       eventLoopStallMs: 500,
     })
 
     monitor.start()
-    monitor.begin('GET', '/api/sessions/example/subagents/by-tool/tool-1')
-    now = 1_800
-    sample?.()
-    await Promise.resolve()
+    try {
+      monitor.begin('GET', '/api/sessions/example/subagents/by-tool/tool-1')
+      now = 1_800
+      sample?.()
+      await Promise.resolve()
+    } finally {
+      monitor.stop()
+    }
 
+    expect(cancelInterval).toHaveBeenCalledTimes(1)
     expect(recordEvent).toHaveBeenCalledWith(expect.objectContaining({
       type: 'server_event_loop_stall',
       details: expect.objectContaining({

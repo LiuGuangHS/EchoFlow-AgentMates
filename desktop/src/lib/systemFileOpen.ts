@@ -1,10 +1,14 @@
 import { openTargetsApi } from '../api/openTargets'
-import { isPhoneWorkspaceFile } from '../../../src/shared/phoneWorkspace'
+import { isPhoneWorkspaceFile, isPhoneWorkspaceRoute } from '../../../src/shared/phoneWorkspace'
+import { useTabStore } from '../stores/tabStore'
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { isWithinWorkDir } from './assistantOutputTargets'
 import { getDesktopHost } from './desktopHost'
-import { isAbsoluteLocalPath } from './handlePreviewLink'
-import { getPhoneWorkspace, isPhoneWorkspaceMode } from './phoneWorkspace'
+import { isEditorOpenableFile, isWorkspaceDocumentFile } from './fileCapabilities'
+import { isAbsoluteLocalPath, type PreviewLinkReveal } from './handlePreviewLink'
+import { describeFileType } from './openWithItems'
+import { getPhoneWorkspace, isPhoneWorkspaceMode, type PhoneWorkspace } from './phoneWorkspace'
+import { workspaceOpen } from './workspace/openTarget'
 import { t } from '../i18n'
 import { useUIStore } from '../stores/uiStore'
 
@@ -21,12 +25,31 @@ export function reportOpenFailure(path: string): void {
   useUIStore.getState().addToast({ type: 'error', message: t('openWith.openFailed', { name }) })
 }
 
-/** Bind preview and copy to the same file. The phone root may contain several session projects. */
-export function phoneFileTarget(sessionId: string, path: string, workDir?: string) {
+/** Only a foreground conversation owns a visible file surface. */
+function isForegroundSession(sessionId: string) {
+  const { activeTabId, tabs } = useTabStore.getState()
+  return activeTabId === sessionId && tabs.some(tab => tab.sessionId === sessionId && tab.type === 'session')
+}
+
+export function canReadPhoneWorkspace(phone: PhoneWorkspace, sessionId: string, workDir?: string) {
+  return phone.connected && isPhoneWorkspaceRoute('GET', `/api/sessions/${sessionId}/workspace/tree`) &&
+    (!workDir || !phone.projectRoot || isWithinWorkDir(workDir, phone.projectRoot))
+}
+
+/** Older session IDs can still use the native picker even when the bridge cannot read their tree. */
+export function openPhoneWorkspaceFiles(sessionId: string) {
   const phone = getPhoneWorkspace()
-  if (!phone?.connected) return null
+  if (!phone) return
+  if (isForegroundSession(sessionId) && canReadPhoneWorkspace(phone, sessionId) &&
+    workspaceOpen.file(sessionId, '', { preview: true })) return
+  phone.openFiles(sessionId)
+}
+
+/** Bind preview and copy to the same file. The phone root may contain several session projects. */
+export function phoneFileTarget(sessionId: string, path: string, workDir?: string, reveal?: PreviewLinkReveal) {
+  const phone = getPhoneWorkspace()
   const root = useWorkspaceContentStore.getState().statusBySession[sessionId]?.workDir ?? workDir
-  if (root && phone.projectRoot && !isWithinWorkDir(root, phone.projectRoot)) return null
+  if (!phone || !canReadPhoneWorkspace(phone, sessionId, root)) return null
 
   let relative = path.replace(/\\/g, '/')
   if (relative.startsWith('//') || relative.split('/').includes('..')) return null
@@ -39,7 +62,23 @@ export function phoneFileTarget(sessionId: string, path: string, workDir?: strin
   }
   const relPath = relative.split('/').filter(part => part && part !== '.').join('/')
   if (!isPhoneWorkspaceFile(sessionId, relPath)) return null
-  return { relPath, open: () => phone.openFile(sessionId, relPath) }
+  const openNative = () => phone.openFile(sessionId, relPath)
+  const open = () => {
+    if (!phone.connected) return reportOpenFailure(relPath)
+    const textCandidate = isEditorOpenableFile(relPath) && !isWorkspaceDocumentFile(relPath) &&
+      describeFileType(relPath).categoryKey !== 'openWith.fileType.image'
+    if (textCandidate && isForegroundSession(sessionId) &&
+      workspaceOpen.file(sessionId, relPath, { preview: true, ...reveal })) return
+    openNative()
+  }
+  return { relPath, open, openNative }
+}
+
+/** Workspace listings already carry literal paths, just like parsed chat references. */
+export function openPhoneWorkspaceFile(sessionId: string, path: string, reveal?: PreviewLinkReveal): void {
+  const target = phoneFileTarget(sessionId, path, undefined, reveal)
+  if (!target) return reportOpenFailure(path)
+  target.open()
 }
 
 export function resolveAbsoluteOpenPath(path: string, workDir?: string): string {

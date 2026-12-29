@@ -78,9 +78,13 @@ describe('quality CI dependency preparation', () => {
           const expectedCondition = name === 'pr-quality' && jobId === 'policy-enforcement'
             ? "needs.scope-plan.outputs.policy_checks == 'true' || needs.scope-plan.outputs.local_index_checks == 'true'"
             : undefined
-          const installCondition = name === 'pr-quality' && jobId === 'desktop-checks' && install['working-directory'] === 'mobile'
-            ? 'matrix.shard == 2'
-            : expectedCondition
+          let installCondition = expectedCondition
+          if (name === 'pr-quality' && jobId === 'desktop-checks' && install['working-directory'] === 'mobile') {
+            installCondition = 'matrix.shard == 2'
+          }
+          if (name === 'pr-quality' && jobId === 'mobile-checks' && install['working-directory'] === 'adapters') {
+            installCondition = "needs.scope-plan.outputs.mobile_runtime_smoke != 'false'"
+          }
           expect(install.if).toBe(installCondition)
           expect(cache.if).toBe(expectedCondition)
           expect(steps[version].if).toBe(expectedCondition)

@@ -1,3 +1,5 @@
+import type { WizardContextValue } from '../wizard/types.js'
+
 export type ScheduledTaskWizardData = {
   name?: string
   description?: string
@@ -10,3 +12,5 @@ export type ScheduledTaskWizardData = {
   scheduledTime?: string
   cron?: string
 }
+
+export type ScheduledTaskStepProps = WizardContextValue<ScheduledTaskWizardData>

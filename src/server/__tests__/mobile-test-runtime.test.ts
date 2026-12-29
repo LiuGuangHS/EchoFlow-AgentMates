@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { startMockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
+import { sanitizePath } from '../../utils/path.js'
 import { withTimeout } from '../../utils/sleep.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -250,6 +251,29 @@ test('the phone API limits authenticated requests to supported methods and resou
   expect(rejection('DELETE', '/api/providers/reorder')?.status).toBe(404)
 })
 
+test('the phone reads local totals and round-trips a versioned project memory under its own app root', async () => {
+  const usage = await fetch(base + '/api/activity-stats/7d', { headers })
+  expect(usage.status).toBe(200)
+  expect((await usage.json()).range).toBe('7d')
+  const outside = await fetch(base + '/api/memory/projects?cwd=' + encodeURIComponent(sandbox.home), { headers })
+  expect(outside.status).toBe(400)
+  const projectId = sanitizePath(project)
+  const path = 'MEMORY.md'
+  const endpoint = base + '/api/memory/file'
+  const save = (patch: Record<string, unknown>) => fetch(endpoint, {
+    method: 'PUT', headers, body: JSON.stringify({ projectId, path, ...patch }),
+  })
+  expect((await save({ content: 'first', createOnly: true })).status).toBe(200)
+  const projects = await fetch(base + '/api/memory/projects?cwd=' + encodeURIComponent(project), { headers })
+  expect((await projects.json()).projects).toContainEqual(expect.objectContaining({ id: projectId, isCurrent: true }))
+  const read = async () => (await (await fetch(endpoint + '?' + new URLSearchParams({ projectId, path }), { headers })).json()).file
+  const initial = await read()
+  const version = { expectedUpdatedAt: initial.updatedAt, expectedBytes: initial.bytes, expectedRevision: initial.revision }
+  expect((await save({ ...version, content: 'second' })).status).toBe(200)
+  expect((await save({ ...version, content: 'stale' })).status).toBe(409)
+  expect((await read()).content).toBe('second')
+})
+
 test('the phone saves the default permission mode through the dedicated settings route', async () => {
   const url = base + '/api/permissions/mode'
   const put = (mode: string) => fetch(url, { method: 'PUT', headers, body: JSON.stringify({ mode }) })
@@ -387,6 +411,59 @@ test('phone edit and resend previews and trims only the matching conversation, p
   const history = await fetch(session + '/messages', { headers })
   expect(await history.json()).toMatchObject({ messages: [{ id: firstId }] })
   expect(await readFile(join(project, 'note.txt'), 'utf8')).toBe('phone note\n')
+})
+
+test('phone diffs without git distinguish frozen turn evidence from the current workspace', async () => {
+  const { session, sessionId, filePath, targetMessageId } = await createPhoneNote()
+  const bin = join(sandbox.home, 'diff-bin')
+  await mkdir(bin)
+  const originalPath = process.env.PATH
+  try {
+    process.env.PATH = bin
+    const get = async (path: string) => {
+      const response = await fetch(session + path, { headers })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const turn = '/turn-checkpoints/diff?' + new URLSearchParams({
+      targetUserMessageId: targetMessageId, userMessageIndex: '1', path: 'note.txt',
+    })
+    const current = '/workspace/diff?path=note.txt'
+    expect(await get('/workspace/status')).toMatchObject({
+      state: 'ok', isGitRepo: false, changedFiles: [{ path: 'note.txt', status: 'added' }],
+    })
+    expect(await get(current)).toMatchObject({ state: 'ok', diff: expect.stringContaining('+phone note') })
+    expect(await get(turn)).toMatchObject({ state: 'ok', diff: expect.stringContaining('+phone note') })
+    expect(await get(turn + '&frozen=true')).toMatchObject({ state: 'missing', path: 'note.txt' })
+    const note = join(project, 'note.txt')
+    const recorded = { available: true, filesChanged: [note] }
+    const frozenList = '/turn-checkpoints?frozen=true'
+    expect(await get('/turn-checkpoints')).toMatchObject({ checkpoints: [{ code: recorded }] })
+    expect(await get(frozenList)).toMatchObject({ checkpoints: [{ code: { available: false, filesChanged: [] } }] })
+
+    const snapshots = await sessionService.getSessionFileHistorySnapshots(sessionId)
+    const snapshot = snapshots.find(entry => entry.messageId === targetMessageId)
+    expect(snapshot).toBeDefined()
+    const backups = join(sandbox.configDir, 'file-history', sessionId)
+    await mkdir(backups, { recursive: true })
+    await writeFile(join(backups, 'completed-note'), 'phone note\n')
+    await appendFile(filePath, JSON.stringify({
+      type: 'file-history-snapshot', messageId: targetMessageId, isSnapshotUpdate: true,
+      snapshot: {
+        ...snapshot,
+        completedFileBackups: { 'note.txt': { backupFileName: 'completed-note', version: 1, backupTime: new Date() } },
+      },
+    }) + '\n')
+    await writeFile(note, 'later edit\n')
+    expect(await get(frozenList)).toMatchObject({ checkpoints: [{ code: recorded }] })
+    const frozen = await get(turn + '&frozen=true')
+    expect(frozen).toMatchObject({ state: 'ok', diff: expect.stringContaining('+phone note') })
+    expect(frozen).not.toMatchObject({ diff: expect.stringContaining('later edit') })
+    expect(await get(current)).toMatchObject({ state: 'ok', diff: expect.stringContaining('+later edit') })
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+  }
 })
 
 test('phone chat can read recorded changes in a plain project and fork at a saved message', async () => {

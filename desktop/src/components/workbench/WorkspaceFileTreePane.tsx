@@ -16,6 +16,7 @@ import { useDismissable } from '@/hooks/useDismissable'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { WorkspaceFileOpenWith } from '@/components/workspace/WorkspaceFileOpenWith'
 import { resolveAbsoluteOpenPath } from '@/lib/systemFileOpen'
+import { isPhoneWorkspaceFile } from '../../../../src/shared/phoneWorkspace'
 import { useMenuKeyboard } from '@/components/workbench/menuKeyboard'
 
 export type WorkspaceFileTreePaneProps = {
@@ -25,6 +26,7 @@ export type WorkspaceFileTreePaneProps = {
   /** Every activation opens its own tab; repeat opens of one path dedup in the store. */
   onOpen: (path: string) => void
   autoFocus?: boolean
+  phone?: boolean
 }
 
 type TreeRow = {
@@ -48,10 +50,11 @@ export function WorkspaceFileTreePane({
   selectedPath,
   onOpen,
   autoFocus = false,
+  phone = false,
 }: WorkspaceFileTreePaneProps) {
   const t = useTranslation()
   const [contextMenu, setContextMenu] = useState<{ sessionId: string; row: TreeRow; x: number; y: number } | null>(null)
-  const menu = contextMenu?.sessionId === sessionId ? contextMenu : null
+  const menu = !phone && contextMenu?.sessionId === sessionId ? contextMenu : null
   const menuRef = useRef<HTMLDivElement>(null)
   const menuTriggerRef = useRef<HTMLElement | null>(null)
   const closeMenu = useCallback(() => setContextMenu(null), [])
@@ -134,8 +137,23 @@ export function WorkspaceFileTreePane({
   const rootLoading = useWorkspaceContentStore((state) => state.treeLoadingByKey[`${sessionId}::`])
 
   useEffect(() => {
-    void loadTree(sessionId, '')
-  }, [loadTree, sessionId])
+    if (!phone) {
+      void loadTree(sessionId, '')
+      return
+    }
+    // The phone has no file watcher. Revalidate visible directories on entry
+    // and on a manual refresh after importing through the native picker.
+    const controller = new AbortController()
+    const options = { force: true, signal: controller.signal }
+    void loadTree(sessionId, '', options)
+    const expanded = new Set(useWorkspaceContentStore.getState().expandedBySession[sessionId])
+    for (const path of expanded) {
+      if (!isPhoneWorkspaceFile(sessionId, path)) continue
+      const visible = path.split('/').every((_, index, parts) => index === 0 || expanded.has(parts.slice(0, index).join('/')))
+      if (visible) void loadTree(sessionId, path, options)
+    }
+    return () => controller.abort()
+  }, [loadTree, phone, sessionId])
 
   useEffect(() => {
     if (!selectedTreePath || filter.trim()) return
@@ -156,9 +174,10 @@ export function WorkspaceFileTreePane({
   )
 
   const treeFailures = useMemo(() => filter.trim() ? [] : ['', ...expanded].flatMap((path) => {
+    if (phone && path && !isPhoneWorkspaceFile(sessionId, path)) return []
     const entry = treeByKey[`${sessionId}::${path}`]
     return entry && entry.state !== 'ok' ? [{ path, state: entry.state, error: entry.error }] : []
-  }), [expanded, filter, sessionId, treeByKey])
+  }), [expanded, filter, phone, sessionId, treeByKey])
 
   const rows = useMemo(() => {
     const query = filter.trim().toLowerCase()
@@ -170,6 +189,7 @@ export function WorkspaceFileTreePane({
     if (matches) {
       const byPath = new Map<string, TreeRow>()
       for (const file of matches) {
+        if (phone && !isPhoneWorkspaceFile(sessionId, file.path)) continue
         const parts = file.path.split('/').filter(Boolean)
         const prefix = file.path.startsWith('/') ? '/' : ''
         parts.forEach((name, depth) => {
@@ -204,6 +224,7 @@ export function WorkspaceFileTreePane({
       const node = treeByKey[`${sessionId}::${path}`]
       if (!node || node.state !== 'ok') return
       for (const entry of node.entries) {
+        if (phone && !isPhoneWorkspaceFile(sessionId, entry.path)) continue
         const matches = !query || entry.path.toLowerCase().includes(query)
         // A filter must not make a directory's matching children unreachable,
         // so a directory survives when anything under it survives. That is why
@@ -229,7 +250,7 @@ export function WorkspaceFileTreePane({
 
     walk('', 0)
     return out
-  }, [expanded, filter, search, sessionId, treeByKey])
+  }, [expanded, filter, phone, search, sessionId, treeByKey])
 
   useLayoutEffect(() => {
     revealedPath.current = null
@@ -286,7 +307,7 @@ export function WorkspaceFileTreePane({
           }}
           value={filter}
           onChange={setFilter}
-          size="sm"
+          size={phone ? 'xl' : 'sm'}
           label={t('workspace.files.filter')}
           placeholder={t('workspace.files.filter')}
           clearLabel={t('workspace.clearFilter')}
@@ -305,7 +326,7 @@ export function WorkspaceFileTreePane({
               <div key={failure.path} role="alert" className="py-1 text-xs text-[var(--color-error)]">
                 <p className="break-words">{t(failure.state === 'missing' ? 'workspace.files.directoryMissing' : 'workspace.files.directoryError', { path: name })}</p>
                 {failure.error ? <p className="break-words text-[var(--color-text-secondary)]">{failure.error}</p> : null}
-                <Button variant="ghost" size="xs" aria-label={`${t('common.retry')}: ${name}`} loading={treeLoadingByKey[`${sessionId}::${failure.path}`]} onClick={() => { void loadTree(sessionId, failure.path, { force: true }) }}>
+                <Button variant="ghost" size="xs" className={phone ? 'min-h-11 min-w-11' : undefined} aria-label={`${t('common.retry')}: ${name}`} loading={treeLoadingByKey[`${sessionId}::${failure.path}`]} onClick={() => { void loadTree(sessionId, failure.path, { force: true }) }}>
                   {t('common.retry')}
                 </Button>
               </div>
@@ -341,11 +362,12 @@ export function WorkspaceFileTreePane({
                 onFocus={() => setFocusedPath(row.path)}
                 onContextMenu={(event) => {
                   event.preventDefault()
+                  if (phone) return
                   menuTriggerRef.current = event.currentTarget
                   setContextMenu({ sessionId, row, x: event.clientX, y: event.clientY })
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                  if (!phone && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
                     event.preventDefault()
                     const rect = event.currentTarget.getBoundingClientRect()
                     menuTriggerRef.current = event.currentTarget
@@ -356,7 +378,8 @@ export function WorkspaceFileTreePane({
                 }}
                 style={{ paddingLeft: 6 + row.depth * 16 }}
                 className={[
-                  'relative flex h-7 cursor-default items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+                  phone ? 'h-11' : 'h-7',
+                  'relative flex cursor-default items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
                   isSelected
                     ? 'bg-[var(--color-surface-selected)] font-medium text-[var(--color-text-primary)]'
                     : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]',

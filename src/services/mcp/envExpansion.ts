@@ -7,13 +7,20 @@
  * Handles ${VAR} and ${VAR:-default} syntax
  * @returns Object with expanded string and list of missing variables
  */
-export function expandEnvVarsInString(value: string): {
+export function expandEnvVarsInString(
+  value: string,
+  resolvePlaceholder?: (placeholder: string) => string | undefined,
+): {
   expanded: string
   missingVars: string[]
 } {
   const missingVars: string[] = []
 
   const expanded = value.replace(/\$\{([^}]+)\}/g, (match, varContent) => {
+    // Resolve each placeholder once. A replacement can itself contain literal ${...}.
+    const replacement = resolvePlaceholder?.(match)
+    if (replacement !== undefined) return replacement
+
     // Split on :- to support default values (limit to 2 parts to preserve :- in defaults)
     const [varName, defaultValue] = varContent.split(':-', 2)
     const envValue = process.env[varName]

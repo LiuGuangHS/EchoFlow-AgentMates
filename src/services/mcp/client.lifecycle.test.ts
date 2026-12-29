@@ -3,7 +3,13 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as chromeMcp from '@ant/claude-for-chrome-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import { CLAUDE_IN_CHROME_MCP_SERVER_NAME as chromeName } from '../../utils/claudeInChrome/common.js'
+import { runCleanupFunctions } from '../../utils/cleanupRegistry.js'
+import * as linked from './InProcessTransport.js'
 import {
   clearServerCache,
   connectToServer,
@@ -12,8 +18,11 @@ import {
   getMcpClientCacheKey,
   setMcpConnectionClosedHandler,
 } from './client.js'
+import type { ScopedMcpServerConfig } from './types.js'
 
-const config = { type: 'sse' as const, url: 'http://127.0.0.1:1/mcp' }
+const config: ScopedMcpServerConfig = {
+  type: 'sse', url: 'http://127.0.0.1:1/mcp', scope: 'dynamic',
+}
 const name = 'lifecycle-test'
 let root: string
 let previousConfigDir: string | undefined
@@ -23,12 +32,6 @@ beforeEach(async () => {
   previousConfigDir = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = root
 })
-
-function deferred() {
-  let resolve!: () => void
-  const promise = new Promise<void>(resolvePromise => { resolve = resolvePromise })
-  return { promise, resolve }
-}
 
 async function connect() {
   const result = await connectToServer(name, config)
@@ -55,7 +58,7 @@ describe('MCP connection ownership', () => {
   test('an old close preserves a newer connection and its tools', async () => {
     spyOn(Client.prototype, 'connect').mockResolvedValue(undefined)
     const old = await connect()
-    const finishClose = deferred()
+    const finishClose = Promise.withResolvers<void>()
     old.client.close = async () => {
       await finishClose.promise
       old.client.onclose?.()
@@ -77,7 +80,7 @@ describe('MCP connection ownership', () => {
   test('a clear that finishes late does not evict a new connection', async () => {
     spyOn(Client.prototype, 'connect').mockResolvedValue(undefined)
     const old = await connect()
-    const finishClose = deferred()
+    const finishClose = Promise.withResolvers<void>()
     old.client.close = async () => {
       await finishClose.promise
       old.client.onclose?.()
@@ -89,6 +92,7 @@ describe('MCP connection ownership', () => {
     finishClose.resolve()
     await clearing
     expect(newer === old).toBe(false)
+    expect(newer.config).toMatchObject({ type: 'sse', scope: 'dynamic' })
     expect(await connectToServer(name, config) === newer).toBe(true)
   })
 
@@ -111,6 +115,132 @@ describe('MCP connection ownership', () => {
     const closed = mock(() => {})
     setMcpConnectionClosedHandler(closed)
     await clearServerCache(name, config)
+    expect(closed).not.toHaveBeenCalled()
+  })
+})
+
+describe('in-process Chrome MCP connection ownership', () => {
+  const chromeConfig: ScopedMcpServerConfig = {
+    type: 'stdio', command: 'fixture-chrome', args: ['--claude-in-chrome-mcp'], scope: 'dynamic',
+  }
+
+  afterEach(async () => {
+    await clearServerCache(chromeName, chromeConfig)
+  })
+
+  test('the bundled connect-only server reports the real handshake timeout and closes both endpoints', async () => {
+    const pair = linked.createLinkedTransportPair()
+    spyOn(linked, 'createLinkedTransportPair').mockReturnValue(pair)
+    const previousTimeout = process.env.MCP_TIMEOUT
+    process.env.MCP_TIMEOUT = '30'
+    try {
+      const result = await connectToServer(chromeName, chromeConfig)
+      expect(result).toMatchObject({
+        type: 'failed',
+        error: `MCP server "${chromeName}" connection timed out after 30ms`,
+      })
+      for (const endpoint of pair) {
+        await expect(endpoint.send({ jsonrpc: '2.0', method: 'notifications/initialized' }))
+          .rejects.toThrow('Transport is closed')
+      }
+    } finally {
+      if (previousTimeout === undefined) delete process.env.MCP_TIMEOUT
+      else process.env.MCP_TIMEOUT = previousTimeout
+      await pair[0].close()
+    }
+  })
+
+  test('a server that fails after attaching is disconnected before the client starts', async () => {
+    const server = new Server({ name: 'fixture', version: '1' })
+    const open = spyOn(Client.prototype, 'connect')
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue({
+      async connect(transport: Transport) {
+        await server.connect(transport)
+        throw new Error('chrome startup failed')
+      },
+    })
+    try {
+      const result = await connectToServer(chromeName, chromeConfig)
+      expect(result).toMatchObject({ type: 'failed', error: 'chrome startup failed' })
+      expect(open).not.toHaveBeenCalled()
+      expect(server.transport).toBeUndefined()
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('clearing the attempt while Chrome loads prevents a late server start', async () => {
+    const server = new Server({ name: 'fixture', version: '1' })
+    const start = spyOn(server, 'connect')
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue(server)
+
+    const pending = connectToServer(chromeName, chromeConfig)
+    await clearServerCache(chromeName, chromeConfig)
+    expect(await pending).toMatchObject({ type: 'failed', error: 'MCP connection superseded' })
+    expect(start).not.toHaveBeenCalled()
+    expect(server.transport).toBeUndefined()
+  })
+
+  test('handshake failure and cache invalidation close the server only once', async () => {
+    const server = new Server({ name: 'fixture', version: '1' })
+    const close = spyOn(server, 'close')
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue(server)
+    spyOn(Client.prototype, 'connect').mockRejectedValue(new Error('initialize failed'))
+
+    const result = await connectToServer(chromeName, chromeConfig)
+    await clearServerCache(chromeName, chromeConfig)
+    expect(result).toMatchObject({ type: 'failed', error: 'initialize failed' })
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(server.transport).toBeUndefined()
+  })
+
+  test('shutdown releases a connect-only server still starting with implicit stdio', async () => {
+    const config: ScopedMcpServerConfig = {
+      command: 'fixture-chrome', args: ['--claude-in-chrome-mcp'], scope: 'dynamic',
+    }
+    const server = new Server({ name: 'fixture', version: '1' })
+    const attached = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const open = spyOn(Client.prototype, 'connect')
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue({
+      async connect(transport: Transport) {
+        await server.connect(transport)
+        attached.resolve()
+        await resume.promise
+      },
+    })
+    const pending = connectToServer(chromeName, config)
+    try {
+      await attached.promise
+      await runCleanupFunctions()
+      const detached = server.transport === undefined
+      resume.resolve()
+      const result = await pending
+      expect(detached).toBe(true)
+      expect(result).toMatchObject({ type: 'failed', error: 'MCP connection superseded' })
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      resume.resolve()
+      await server.close()
+      await clearServerCache(chromeName, config)
+    }
+  })
+
+  test('shutdown and explicit cleanup share one close even if the server rejects it', async () => {
+    const server = new Server({ name: 'fixture', version: '1' })
+    const close = spyOn(server, 'close').mockRejectedValue(new Error('chrome close failed'))
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue(server)
+    const closed = mock(() => {})
+    setMcpConnectionClosedHandler(closed)
+    const result = await connectToServer(chromeName, chromeConfig)
+    if (result.type !== 'connected') throw new Error(`Fixture failed: ${result.type}`)
+    const closeClient = spyOn(result.client, 'close')
+
+    await Promise.all([runCleanupFunctions(), result.cleanup(), clearServerCache(chromeName, chromeConfig)])
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(closeClient).toHaveBeenCalledTimes(1)
+    expect(server.transport).toBeUndefined()
+    expect(result.client.transport).toBeUndefined()
     expect(closed).not.toHaveBeenCalled()
   })
 })

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useState } from 'react
 import { subscribeConnection } from '../api/connectionLifetime'
 import { ChartNoAxesColumn, CircleAlert, Share2 } from 'lucide-react'
 
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { activityStatsApi, type ActivityStatsResponse, type ActivityStatsSource, type RollingStats } from '../api/activityStats'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
@@ -130,6 +131,7 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
   const t = useTranslation()
   const locale = useSettingsStore((state) => state.locale)
   const profile = useActivityProfile(browserMode)
+  const localPhone = !!getPhoneWorkspace()?.projectRoot
   const [stats, setStats] = useState<ActivityStatsResponse | null>(null)
   const [source, setSource] = useState<ActivityStatsSource>('all')
   const [isLoading, setIsLoading] = useState(true)
@@ -205,7 +207,7 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
     <div className="token-usage-root w-full min-w-0">
       <SettingsPageHeader
         title={t('settings.activity.title')}
-        description={t(profile.readOnly ? 'settings.activity.connectedSubtitle' : 'settings.activity.subtitleLoading')}
+        description={localPhone ? undefined : t(profile.readOnly ? 'settings.activity.connectedSubtitle' : 'settings.activity.subtitleLoading')}
         action={
           <Button
             variant="secondary"
@@ -232,7 +234,7 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
             { value: 'antigravity', label: 'Antigravity' },
           ]}
         />
-        {!browserMode && <RollingUsage key={source} source={source} locale={locale} />}
+        {(!browserMode || localPhone) && <RollingUsage key={source} source={source} locale={locale} />}
       </div>
       {isLoading ? (
         <LoadingSkeleton />

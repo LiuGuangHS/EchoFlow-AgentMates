@@ -90,7 +90,7 @@ function languageLabel(t: (key: TranslationKey) => string, code: string): string
  * downloaded model can be picked; the language and download source rows below
  * apply to whichever is in use.
  */
-export function VoiceModelList({ catalog }: { catalog: VoiceCatalog }) {
+export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCatalog; readOnly?: boolean }) {
   const t = useTranslation()
   const storeError = useVoiceInputStore(state => state.error)
   const updatePreferences = useVoiceInputStore(state => state.updatePreferences)
@@ -165,9 +165,9 @@ export function VoiceModelList({ catalog }: { catalog: VoiceCatalog }) {
     : t(PROXY_MODE_KEYS[networkProxy.mode])
 
   return (
-    <SettingsSection title={t('voice.settings.models.title')} description={t('voice.settings.models.description')}>
+    <SettingsSection title={t('voice.settings.models.title')} description={readOnly ? undefined : t('voice.settings.models.description')}>
       <SettingsGroup>
-        <SettingsSwitchRow
+        {!readOnly && <SettingsSwitchRow
           title={t('voice.settings.enable.label')}
           description={t('voice.settings.enable.description')}
           checked={preferences.enabled}
@@ -186,12 +186,13 @@ export function VoiceModelList({ catalog }: { catalog: VoiceCatalog }) {
               ) : null}
             </div>
           ) : undefined}
-        />
-        <div role="radiogroup" aria-label={t('voice.settings.models.title')} className="divide-y divide-[var(--color-border)]">
+        />}
+        <div role={readOnly ? 'group' : 'radiogroup'} aria-label={t('voice.settings.models.title')} className="divide-y divide-[var(--color-border)]">
           {providers.map(provider => (
             <VoiceModelRow
               key={provider.info.id}
               provider={provider}
+              readOnly={readOnly}
               active={provider.info.id === active?.info.id}
               groupName={groupName}
               pending={pendingId === provider.info.id}
@@ -209,7 +210,7 @@ export function VoiceModelList({ catalog }: { catalog: VoiceCatalog }) {
         ) : null}
       </SettingsGroup>
 
-      {active ? (
+      {active && !readOnly ? (
         <SettingsGroup className="mt-2">
           <VoiceSettingRow
             label={t('voice.settings.language.label')}
@@ -273,6 +274,7 @@ export function VoiceModelList({ catalog }: { catalog: VoiceCatalog }) {
 }
 
 type VoiceModelRowProps = {
+  readOnly: boolean
   provider: VoiceProviderStatus
   active: boolean
   groupName: string
@@ -284,7 +286,7 @@ type VoiceModelRowProps = {
 }
 
 /** One model: what it is on the left, what can be done about it on the right, progress underneath. */
-function VoiceModelRow({ provider, active, groupName, pending, onSelect, onDownload, onPause, onRemove }: VoiceModelRowProps) {
+function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelect, onDownload, onPause, onRemove }: VoiceModelRowProps) {
   const t = useTranslation()
   const nameId = useId()
   const detailId = useId()
@@ -327,7 +329,7 @@ function VoiceModelRow({ provider, active, groupName, pending, onSelect, onDownl
       data-active={active || undefined}
       className="flex items-start gap-3 px-4 py-3.5"
     >
-      <input
+      {!readOnly && <input
         type="radio"
         name={groupName}
         checked={active}
@@ -338,18 +340,19 @@ function VoiceModelRow({ provider, active, groupName, pending, onSelect, onDownl
         aria-labelledby={nameId}
         aria-describedby={detailId}
         className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed"
-      />
+      />}
 
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <span id={nameId} className="min-w-0 text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">{info.name}</span>
           {info.id === DEFAULT_VOICE_PROVIDER_ID ? <Badge tone="neutral" size="xs">{t('voice.settings.model.defaultBadge')}</Badge> : null}
           {active ? <Badge tone="success" size="xs">{t('voice.settings.model.activeBadge')}</Badge> : null}
+          {readOnly && <Badge tone="neutral" size="xs">{t(`voice.settings.phase.${phase}`)}</Badge>}
         </div>
         <div id={detailId} className="space-y-0.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
-          {copy ? <p>{t(copy.description)}</p> : null}
+          {copy && !readOnly ? <p>{t(copy.description)}</p> : null}
           {meta.length > 0 ? <p>{meta.join(' · ')}</p> : null}
-          {phase === 'ready' && !active ? <p>{t('voice.settings.model.switchHint')}</p> : null}
+          {!readOnly && phase === 'ready' && !active ? <p>{t('voice.settings.model.switchHint')}</p> : null}
         </div>
 
         {phase === 'downloading' ? (
@@ -416,7 +419,7 @@ function VoiceModelRow({ provider, active, groupName, pending, onSelect, onDownl
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      {!readOnly && <div className="flex shrink-0 items-center gap-2">
         {phase === 'ready' ? (
           <span className="inline-flex items-center gap-1 text-xs text-[var(--color-success)]">
             <Check size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -451,7 +454,7 @@ function VoiceModelRow({ provider, active, groupName, pending, onSelect, onDownl
           </Button>
         ) : null}
         {phase === 'ready' || hasPartial ? removeButton : null}
-      </div>
+      </div>}
     </div>
   )
 }

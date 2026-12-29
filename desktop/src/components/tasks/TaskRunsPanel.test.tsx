@@ -4,14 +4,405 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import '@testing-library/jest-dom'
 
 import { TaskRunsPanel } from './TaskRunsPanel'
+import { endConnection } from '@/api/connectionLifetime'
+import { tasksApi } from '@/api/tasks'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTaskStore } from '../../stores/taskStore'
 import type { TaskRun } from '../../types/task'
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
+  vi.useRealTimers()
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useTaskStore.setState(useTaskStore.getInitialState(), true)
+})
+
+const summary: TaskRun = {
+  id: 'run-1', taskId: 'task-1', taskName: 'Check', startedAt: '2026-05-08T12:05:37Z',
+  status: 'completed', prompt: 'Check', hasOutput: true,
+}
+
+describe('history reads', () => {
+  it.each(['unknown', 'deferred', 'constructor'])('shows an unfamiliar run status (%s) without reporting failure', async status => {
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({
+      runs: [{ ...summary, status: status as TaskRun['status'], output: 'Stored result' }],
+    })
+
+    render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    await screen.findByRole('button', { name: 'Summary' })
+    expect(screen.getByText('Unknown')).toBeVisible()
+    expect(screen.queryByText('Failed')).toBeNull()
+    expect(screen.queryByText(/tasks\.runStatus\./)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Summary' }))
+    expect(await screen.findByText('Stored result')).toBeVisible()
+  })
+
+  it('offers a read-only retry and shows empty only after a successful first read', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const runTask = vi.spyOn(tasksApi, 'runTask')
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockRejectedValueOnce(new Error('private failure detail'))
+      .mockResolvedValueOnce({ runs: [] })
+    await act(async () => { render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />) })
+    expect(screen.queryByText('No execution logs yet')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load execution logs.')
+    expect(screen.getByRole('alert')).not.toHaveTextContent('private failure detail')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('No execution logs yet')).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenLastCalledWith('task-1', expect.objectContaining({ limit: 100, summaryOnly: true }))
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it('keeps the expanded detail through refresh failure and retry', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const read = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [summary] })
+    const detail = vi.spyOn(tasksApi, 'getRunDetail').mockResolvedValue({ run: { ...summary, output: 'Kept detail' } })
+    const view = render(<TaskRunsPanel taskId="task-1" refreshKey={0} onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    const output = await screen.findByText('Kept detail')
+    read.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.getByRole('alert')).toHaveTextContent('Refresh failed. Showing the last loaded logs.')
+    expect(output).toBeVisible()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
+    expect(output).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(detail).toHaveBeenCalledOnce()
+  })
+
+  it('allows one slow read across StrictMode and poll ticks, then recovers after a failed poll', async () => {
+    vi.useFakeTimers()
+    useSettingsStore.setState({ locale: 'en' })
+    let finish!: (runs: TaskRun[]) => void
+    const fetchTaskRuns = vi.fn()
+      .mockReturnValueOnce(new Promise<TaskRun[]>(resolve => { finish = resolve }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue([])
+    useTaskStore.setState({ fetchTaskRuns })
+    await act(async () => {
+      render(<StrictMode><TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} /></StrictMode>)
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(fetchTaskRuns).toHaveBeenCalledOnce()
+    await act(async () => { finish([]) })
+    expect(screen.getByText('No execution logs yet')).toBeVisible()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.queryByText('No execution logs yet')).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByText('No execution logs yet')).toBeVisible()
+  })
+
+  it('does not start the manual-run polling window when no refresh key was supplied', async () => {
+    vi.useFakeTimers()
+    const read = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [] })
+    await act(async () => { render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    expect(read).toHaveBeenCalledOnce()
+  })
+
+  it.each(['task', 'connection'])('clears loaded data and ignores pending reads on a %s switch', async change => {
+    useSettingsStore.setState({ locale: 'en' })
+    const nextId = change === 'task' ? 'task-2' : 'task-1'
+    let finish!: (value: { runs: TaskRun[] }) => void
+    let signal: AbortSignal | undefined
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [{ ...summary, output: 'Previous task' }] })
+      .mockImplementationOnce((_id, options) => {
+        signal = options?.signal
+        return new Promise(resolve => { finish = resolve })
+      })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ runs: [{ ...summary, taskId: nextId, hasOutput: false }] })
+    const view = render(<TaskRunsPanel taskId="task-1" refreshKey={0} onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    expect(screen.getByText('Previous task')).toBeVisible()
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    await act(async () => {
+      if (change === 'connection') endConnection()
+      else view.rerender(<TaskRunsPanel taskId={nextId} refreshKey={0} onClose={vi.fn()} />)
+    })
+    await act(async () => { finish({ runs: [summary] }) })
+    expect(view.container.querySelector('time')).toBeNull()
+    expect(screen.queryByText('Previous task')).toBeNull()
+    expect(signal?.aborted).toBe(true)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
+    expect(read).toHaveBeenLastCalledWith(nextId, expect.objectContaining({ summaryOnly: true }))
+    expect(screen.queryByRole('button', { name: 'Summary' })).toBeNull()
+    expect(screen.getByText('Completed')).toBeVisible()
+  })
+})
+
+describe('history pagination', () => {
+  const head = { runs: [summary], nextCursor: 'older', revisionToken: 'v1' }
+  const older = { ...summary, id: 'run-2', status: 'failed' as const }
+  const loadMore = () => screen.getByRole('button', { name: /Load more/i })
+
+  it('reads the 101st legacy summary only on demand, deduplicates ties by id and lazily opens detail', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const first = Array.from({ length: 100 }, (_, i) => ({ ...summary, id: String(i), hasOutput: false }))
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: first, nextCursor: 'next /+?=' })
+      .mockResolvedValueOnce({ runs: [first[99]!, older, older] })
+    const detail = vi.spyOn(tasksApi, 'getRunDetail').mockResolvedValue({ run: { ...older, output: 'Tail detail' } })
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    await waitFor(() => expect(view.container.querySelectorAll('time')).toHaveLength(100))
+    expect(read).toHaveBeenCalledOnce()
+    await act(async () => { fireEvent.click(loadMore()) })
+    expect(read).toHaveBeenLastCalledWith('task-1', expect.objectContaining({
+      limit: 100, summaryOnly: true, cursor: 'next /+?=', signal: expect.any(AbortSignal),
+    }))
+    expect(view.container.querySelectorAll('time')).toHaveLength(101)
+    expect(screen.queryByRole('button', { name: /Load more/i })).toBeNull()
+    expect(detail).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Summary' }))
+    expect(await screen.findByText('Tail detail')).toBeVisible()
+    expect(detail).toHaveBeenCalledWith(older.id, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  })
+
+  it('retries a failed page at the same cursor without running the task or losing the expanded summary', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const run = vi.spyOn(tasksApi, 'runTask')
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ ...head, runs: [{ ...summary, output: 'Retained output' }] })
+      .mockRejectedValueOnce(new Error('private failure'))
+      .mockResolvedValueOnce({ runs: [older], revisionToken: 'v1' })
+    render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    await act(async () => { fireEvent.click(loadMore()) })
+    expect(screen.getByRole('alert')).not.toHaveTextContent('private failure')
+    expect(screen.getByRole('button', { name: 'Retry' })).toHaveAccessibleDescription('Could not load older logs.')
+    expect(screen.getByText('Retained output')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Failed')).toBeVisible()
+    expect(screen.getByText('Retained output')).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(read.mock.calls.map(([, options]) => options?.cursor)).toEqual([undefined, 'older', 'older'])
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('keeps a pending page single-flight and preserves its tail through unchanged head polls only', async () => {
+    vi.useFakeTimers()
+    useSettingsStore.setState({ locale: 'en' })
+    let finish!: (value: { runs: TaskRun[], revisionToken: string }) => void
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce(head)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(head)
+      .mockResolvedValueOnce({ ...head, nextCursor: 'replacement', revisionToken: 'v2' })
+    await act(async () => { render(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    const button = loadMore()
+    await act(async () => {
+      fireEvent.click(button)
+      fireEvent.click(button)
+      await vi.advanceTimersByTimeAsync(2100)
+    })
+    expect(button).toBeDisabled()
+    expect(read).toHaveBeenCalledTimes(2)
+    await act(async () => { finish({ runs: [older], revisionToken: 'v1' }) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.getByText('Failed')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Load more/i })).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.queryByText('Failed')).toBeNull()
+    expect(loadMore()).toBeEnabled()
+    expect(read.mock.calls.map(([, options]) => options?.cursor)).toEqual([undefined, 'older', undefined, undefined])
+  })
+
+  it('drops the selected tail when a head refresh invalidates its version', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce(head)
+      .mockResolvedValueOnce({ runs: [older], revisionToken: 'v1' })
+      .mockResolvedValueOnce({ ...head, nextCursor: 'new', revisionToken: 'v2' })
+      .mockResolvedValueOnce({ runs: [older], revisionToken: 'v2' })
+    const detail = vi.spyOn(tasksApi, 'getRunDetail').mockImplementation((_id, options) => new Promise((_, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true })
+    }))
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    await screen.findByText('Completed')
+    await act(async () => { fireEvent.click(loadMore()) })
+    fireEvent.click(screen.getAllByRole('button', { name: 'Summary' })[1]!)
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    expect(detail.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    await act(async () => { fireEvent.click(loadMore()) })
+    expect(screen.queryByRole('button', { name: 'Hide' })).toBeNull()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('replaces all pages on reset, cancels detail and starts over at the returned cursor', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ ...head, runs: [{ ...summary, output: 'Old cached output' }] })
+      .mockResolvedValueOnce({ runs: [older], nextCursor: 'expired', revisionToken: 'v1' })
+      .mockResolvedValueOnce({ runs: [summary, { ...older, status: 'timeout' }], reset: true, nextCursor: 'fresh', revisionToken: 'v2' })
+      .mockResolvedValueOnce({ runs: [{ ...older, id: 'run-3' }], revisionToken: 'v2' })
+    let finish!: (value: { run: TaskRun }) => void
+    const detail = vi.spyOn(tasksApi, 'getRunDetail')
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ run: { ...summary, output: 'New detail' } })
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    expect(screen.getByText('Old cached output')).toBeVisible()
+    await act(async () => { fireEvent.click(loadMore()) })
+    fireEvent.click(screen.getByRole('button', { name: 'Summary' }))
+    await act(async () => { fireEvent.click(loadMore()) })
+    expect(detail.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    await act(async () => { finish({ run: { ...older, output: 'Late detail' } }) })
+    expect(view.container.querySelectorAll('time')).toHaveLength(2)
+    expect(screen.queryByText('Failed')).toBeNull()
+    expect(screen.queryByText('Late detail')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Hide' })).toBeNull()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Summary' })[0]!)
+    expect(await screen.findByText('New detail')).toBeVisible()
+    await act(async () => { fireEvent.click(loadMore()) })
+    expect(view.container.querySelectorAll('time')).toHaveLength(3)
+    expect(read.mock.calls.map(([, options]) => options?.cursor)).toEqual([undefined, 'older', 'expired', 'fresh'])
+  })
+
+  it.each(['task', 'refresh'])('discards a late older page after a %s change', async change => {
+    useSettingsStore.setState({ locale: 'en' })
+    let finish!: (value: { runs: TaskRun[] }) => void
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce(head)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue({ runs: [] })
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    await screen.findByText('Completed')
+    await act(async () => { fireEvent.click(loadMore()) })
+    view.rerender(<TaskRunsPanel taskId={change === 'task' ? 'task-2' : 'task-1'} refreshKey={1} onClose={vi.fn()} />)
+    expect(await screen.findByText('No execution logs yet')).toBeVisible()
+    expect(read.mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+    await act(async () => { finish({ runs: [older] }) })
+    expect(view.container.querySelector('time')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Load more/i })).toBeNull()
+  })
+})
+
+describe('history response ownership', () => {
+  it.each(['task', 'run'])('rejects a mismatched detail %s and retries only the requested row', async mismatch => {
+    useSettingsStore.setState({ locale: 'en' })
+    const sibling = { ...summary, id: 'other-run', hasOutput: false }
+    const wrong = mismatch === 'task' ? { ...summary, taskId: 'other-task' } : sibling
+    const list = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [summary, sibling] })
+    const detail = vi.spyOn(tasksApi, 'getRunDetail')
+      .mockResolvedValueOnce({ run: { ...wrong, status: 'failed', error: 'Foreign error', sessionId: 'other-session' } })
+      .mockResolvedValueOnce({ run: { ...summary, output: 'Requested detail' } })
+    render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    const button = await screen.findByRole('button', { name: 'Summary' })
+    await act(async () => { fireEvent.click(button) })
+    expect(screen.getAllByText('Completed')).toHaveLength(2)
+    expect(screen.queryByText('Foreign error')).toBeNull()
+    expect(screen.queryByText('View conversation')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Requested detail')).toBeVisible()
+    expect(detail.mock.calls.map(([id]) => id)).toEqual([summary.id, summary.id])
+    expect(list).toHaveBeenCalledOnce()
+  })
+
+  it.each(['refresh', 'append'])('keeps the last valid page if %s includes another task', async mode => {
+    useSettingsStore.setState({ locale: 'en' })
+    const current = { ...summary, output: 'Current detail' }
+    const foreign = { ...summary, taskId: 'other-task', error: 'Foreign error' }
+    const list = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [current], nextCursor: 'good' })
+      .mockResolvedValueOnce({ runs: [{ ...summary, id: 'partial' }, foreign], reset: true, nextCursor: 'wrong' })
+      .mockResolvedValueOnce({ runs: [current] })
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    await act(async () => {
+      if (mode === 'refresh') view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />)
+      else fireEvent.click(screen.getByRole('button', { name: /Load more/i }))
+    })
+    expect(screen.getByText('Current detail')).toBeVisible()
+    expect(screen.queryByText('Foreign error')).toBeNull()
+    expect(view.container.querySelectorAll('time')).toHaveLength(1)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(list.mock.calls[2]?.[1]?.cursor).toBe(mode === 'refresh' ? undefined : 'good')
+  })
+
+  it.each(['summary', 'inline error', 'inline error during loading'])('keeps a newer detail when an older %s arrives with the same id', async kind => {
+    useSettingsStore.setState({ locale: 'en' })
+    let finish!: (value: { runs: TaskRun[] }) => void
+    vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [summary] })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    let finishDetail!: (value: { run: TaskRun }) => void
+    const detail = vi.spyOn(tasksApi, 'getRunDetail').mockImplementationOnce(() => new Promise(resolve => { finishDetail = resolve }))
+    const complete = () => finishDetail({ run: { ...summary, durationMs: 19000, sessionId: 'current', output: 'Current detail' } })
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    await screen.findByText('Completed')
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    fireEvent.click(screen.getByRole('button', { name: 'Summary' }))
+    if (kind !== 'inline error during loading') await act(async () => { complete() })
+    const old: TaskRun = kind === 'summary'
+      ? { ...summary, status: 'running', hasOutput: false }
+      : { ...summary, status: 'failed', error: 'Old error' }
+    await act(async () => { finish({ runs: [old, { ...summary, id: 'other', status: 'timeout' }] }) })
+    if (kind === 'inline error during loading') {
+      expect(detail.mock.calls[0]?.[1]?.signal?.aborted).toBe(false)
+      await act(async () => { complete() })
+    }
+    expect(screen.getByText('Timeout')).toBeVisible()
+    expect(screen.getByText('Current detail')).toBeVisible()
+    expect(screen.getByText('Completed')).toBeVisible()
+    expect(screen.getByText('19s')).toBeVisible()
+    expect(screen.getByText('View conversation')).toBeVisible()
+    expect(screen.queryByText('Old error')).toBeNull()
+  })
+
+  it('only fills the requested body when a newer summary arrives before detail', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    let finish!: (value: { run: TaskRun }) => void
+    vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [summary] })
+      .mockResolvedValueOnce({ runs: [{ ...summary, durationMs: 23000, sessionId: 'current', hasError: false }] })
+    vi.spyOn(tasksApi, 'getRunDetail').mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    await act(async () => { finish({ run: { ...summary, durationMs: 1000, output: 'Requested body', error: 'Old error' } }) })
+    expect(screen.getByText('23s')).toBeVisible()
+    expect(screen.getByText('View conversation')).toBeVisible()
+    expect(screen.getByText('Requested body')).toBeVisible()
+    expect(screen.queryByText('Old error')).toBeNull()
+  })
+
+  it('replaces the old inline error when a fresh list includes the current output', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [{ ...summary, status: 'failed', error: 'Old error' }] })
+      .mockResolvedValueOnce({ runs: [{ ...summary, output: 'Updated output' }] })
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    expect(screen.queryByText('Old error')).toBeNull()
+    expect(screen.getByText('Updated output')).toBeVisible()
+  })
+
+  it('ignores a late transport failure after a newer list supplied the selected output', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    let fail!: (reason: Error) => void
+    vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [summary] })
+      .mockResolvedValueOnce({ runs: [{ ...summary, output: 'Confirmed result' }] })
+    vi.spyOn(tasksApi, 'getRunDetail').mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    const view = render(<TaskRunsPanel taskId="task-1" onClose={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Summary' }))
+    await act(async () => { view.rerender(<TaskRunsPanel taskId="task-1" refreshKey={1} onClose={vi.fn()} />) })
+    await act(async () => { fail(new Error('Synthetic transport error')) })
+    expect(screen.getByText('Confirmed result')).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+  })
 })
 
 describe('TaskRunsPanel', () => {

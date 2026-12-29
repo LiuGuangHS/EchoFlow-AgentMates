@@ -14,7 +14,6 @@ export function LlmCallDetail({
     <RawRequestDetail
       sessionId={sessionId}
       call={span.call ?? null}
-      pending={span.status === 'pending'}
       revisionKey={revisionKey}
     />
   )

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { getEmptyToolPermissionContext, type Tool } from './Tool.js'
+import { getEmptyToolPermissionContext } from './Tool.js'
 import { assembleToolPool, getMergedTools, getTools } from './tools.js'
+import { MCPTool } from './tools/MCPTool/MCPTool.js'
 import { AGENT_PROFILES, setAgentProfile } from './utils/agentProfile.js'
 
 afterEach(() => setAgentProfile('standard'))
@@ -20,9 +21,11 @@ describe('profile tool assembly', () => {
 
   test('MCP additions cannot reintroduce tools and blanket denies remain effective', () => {
     setAgentProfile('lean')
-    const permissions = getEmptyToolPermissionContext()
-    permissions.alwaysDenyRules = { cliArg: ['Read', 'Bash', 'PowerShell'] }
-    const mcp = { name: 'mcp__fixture__search', isMcp: true } as Tool
+    const permissions = {
+      ...getEmptyToolPermissionContext(),
+      alwaysDenyRules: { cliArg: ['Read', 'Bash', 'PowerShell'] },
+    }
+    const mcp = { ...MCPTool, name: 'mcp__fixture__search' }
     const assembled = assembleToolPool(permissions, [mcp]).map(tool => tool.name)
     expect(assembled).toContain('Edit')
     expect(assembled).not.toContain('Read')

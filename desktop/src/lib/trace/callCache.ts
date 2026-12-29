@@ -1,8 +1,11 @@
 import { sessionsApi } from '../../api/sessions'
 import { getBaseUrl } from '../../api/client'
+import { connectionSignal } from '../../api/connectionLifetime'
+import { getCallStatus } from '../traceViewModel'
 import type { TraceCallRecord } from '../../types/trace'
 
 const callCache = new Map<string, { call: TraceCallRecord; bytes: number }>()
+const pendingReads = new Map<string, { owner: AbortSignal; promise: Promise<TraceCallRecord | null> }>()
 let cachedBytes = 0
 const TRACE_CALL_CACHE_MAX_BYTES = 16 * 1024 * 1024
 const TRACE_CALL_CACHE_MAX_ENTRIES = 32
@@ -17,22 +20,36 @@ export async function fetchTraceCallDetail(
   // revisionKey is the call's own content, not the session revision. Callers pass
   // the same key for an unchanged call, so a sibling span does not bust this cache.
   const prefix = `${getBaseUrl()}\0${sessionId}\0${callId}\0`
-  const key = `${prefix}${revisionKey ?? 'legacy'}`
+  const key = `${prefix}${JSON.stringify([revisionKey, at])}`
   const cached = callCache.get(key)
   if (cached) {
     callCache.delete(key)
     callCache.set(key, cached)
     return cached.call
   }
+  const owner = connectionSignal()
+  const pending = pendingReads.get(key)
+  if (pending?.owner === owner) return pending.promise
   for (const existingKey of callCache.keys()) {
     if (existingKey.startsWith(prefix)) removeCachedCall(existingKey)
   }
+
+  const promise = read().catch(() => null)
+  pendingReads.set(key, { owner, promise })
   try {
+    return await promise
+  } finally {
+    if (pendingReads.get(key)?.promise === promise) pendingReads.delete(key)
+  }
+
+  async function read(): Promise<TraceCallRecord | null> {
     const result = await sessionsApi.getTraceCall(sessionId, callId, at)
+    if (owner.aborted || pendingReads.get(key)?.promise !== promise) return null
     const call = result?.call
     if (!call) return null
+    if (call.id !== callId || call.sessionId !== sessionId || getCallStatus(call) === 'pending') return call
     const bytes = estimateRetainedBytes(call)
-    if (isTerminalCall(call) && bytes <= TRACE_CALL_CACHE_MAX_BYTES) {
+    if (bytes <= TRACE_CALL_CACHE_MAX_BYTES) {
       removeCachedCall(key)
       callCache.set(key, { call, bytes })
       cachedBytes += bytes
@@ -43,22 +60,14 @@ export async function fetchTraceCallDetail(
       }
     }
     return call
-  } catch {
-    return null
   }
 }
 
 export function clearTraceCallCache(): void {
+  pendingReads.clear()
   callCache.clear()
   cachedBytes = 0
 }
-
-function isTerminalCall(call: TraceCallRecord): boolean {
-  if (call.status === 'ok' || call.status === 'error') return true
-  if (call.status === 'pending') return false
-  return Boolean(call.response || call.error)
-}
-
 
 function removeCachedCall(key: string): void {
   const entry = callCache.get(key)

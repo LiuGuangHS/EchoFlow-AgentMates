@@ -238,6 +238,30 @@ it.each([true, false])('shares the composer with the Android workspace and uses 
   }
 })
 
+it('opens paired connector summaries with view actions, keeping installation and authentication on the computer', async () => {
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const api = vi.mocked(connectorsApi.list)
+  api.mockResolvedValueOnce({ items: [{
+    id: 'github', pluginId: 'github', packageName: 'github', version: '1', homepage: '',
+    credentialMode: 'shared', platforms: [], supported: true, installed: true, enabled: true,
+    connection: 'needs-auth', runtime: 'missing', status: 'needs-auth',
+  }] })
+  try {
+    const { result, composer } = renderMenu()
+    await act(async () => {})
+    const items = result.current.sections.flatMap(group => group.items)
+    const connector = items.find(item => item.key === 'connectors')?.children?.find(item => item.key === 'connector:github')
+    expect(connector?.button?.label).toBe('View')
+    act(() => result.current.onAction(connector!.action!))
+    expect(useUIStore.getState().pendingMarketTarget).toEqual({ section: 'connectors', connectorId: 'github' })
+    expect(useTabStore.getState().activeTabId).toBe(MARKET_TAB_ID)
+    expect(composer.onClose).toHaveBeenCalledOnce()
+    expect(mocks.marketInstall).not.toHaveBeenCalled()
+  } finally {
+    current.mockRestore()
+  }
+})
+
 it('lean exposes only file attachment and local commands, including after a standard menu', async () => {
   const composer = handlers()
   const { result, rerender } = renderHook(({ lean }) => useCapabilityMenu({ open: true, lean, cwd: '/repo', references: [], handlers: composer }), { initialProps: { lean: false } })

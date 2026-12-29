@@ -96,6 +96,8 @@ export type InitBridgeOptions = {
   // server (duplicate UUIDs across sessions cause the WS to be killed).
   // Mutated in place — newly flushed UUIDs are added after each flush.
   previouslyFlushedUUIDs?: Set<string>
+  /** Verified session state. SDK sessions use the label without a persistent REPL pointer. */
+  kairosEnabled?: boolean
   /** See BridgeCoreParams.perpetual. */
   perpetual?: boolean
   /**
@@ -122,6 +124,7 @@ export async function initReplBridge(
     getMessages,
     previouslyFlushedUUIDs,
     initialName,
+    kairosEnabled,
     perpetual,
     outboundOnly,
     tags,
@@ -397,8 +400,8 @@ export async function initReplBridge(
   // ── GrowthBook gate: env-less bridge ──────────────────────────────────
   // When enabled, skips the Environments API layer entirely (no register/
   // poll/ack/heartbeat) and connects directly via POST /bridge → worker_jwt.
-  // See server PR #292605 (renamed in #293280). REPL-only — daemon/print stay
-  // on env-based.
+  // See server PR #292605 (renamed in #293280). The daemon uses its own
+  // env-based entry point.
   //
   // NAMING: "env-less" is distinct from "CCR v2" (the /worker/* transport).
   // The env-based path below can ALSO use CCR v2 via CLAUDE_CODE_USE_CCR_V2.
@@ -407,7 +410,7 @@ export async function initReplBridge(
   // perpetual (assistant-mode session continuity via bridge-pointer.json) is
   // env-coupled and not yet implemented here — fall back to env-based when set
   // so KAIROS users don't silently lose cross-restart continuity.
-  if (isEnvLessBridgeEnabled() && !perpetual) {
+  if (!perpetual && isEnvLessBridgeEnabled()) {
     const versionError = await checkEnvLessBridgeMinVersion()
     if (versionError) {
       logBridgeSkip(
@@ -470,19 +473,9 @@ export async function initReplBridge(
       ? process.env.CLAUDE_BRIDGE_SESSION_INGRESS_URL
       : baseUrl
 
-  // Assistant-mode sessions advertise a distinct worker_type so the web UI
-  // can filter them into a dedicated picker. KAIROS guard keeps the
-  // assistant module out of external builds entirely.
-  let workerType: BridgeWorkerType = 'claude_code'
-  if (feature('KAIROS')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { isAssistantMode } =
-      require('../assistant/index.js') as typeof import('../assistant/index.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    if (isAssistantMode()) {
-      workerType = 'claude_code_assistant'
-    }
-  }
+  const workerType: BridgeWorkerType = feature('KAIROS') && kairosEnabled
+    ? 'claude_code_assistant'
+    : 'claude_code'
 
   // 6. Delegate. BridgeCoreHandle is a structural superset of
   // ReplBridgeHandle (adds writeSdkMessages which REPL callers don't use),

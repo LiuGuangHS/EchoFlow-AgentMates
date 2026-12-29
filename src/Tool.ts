@@ -290,6 +290,7 @@ export type ToolUseContext = {
     sourceName: string,
     toolInputSummary?: string | null,
   ) => (request: PromptRequest) => Promise<PromptResponse>
+  /** ID of this invocation, even when the assistant message contains multiple tool uses. */
   toolUseId?: string
   criticalSystemReminder_EXPERIMENTAL?: string
   /** When true, preserve toolUseResult on messages even for subagents.

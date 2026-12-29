@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { logForDebugging } from '../debug.js'
 import {
   ensureBootstrapped,
@@ -16,15 +16,23 @@ import {
  * and never prevent the underlying action.
  */
 
-let badgeProcess: ChildProcess | undefined
+type CursorBadgeProcess = Pick<
+  ChildProcess,
+  'exitCode' | 'killed' | 'kill' | 'stdin' | 'stdout' | 'stderr'
+> & {
+  on(event: 'error', listener: (error: Error) => void): void
+  on(event: 'exit', listener: () => void): void
+}
+
+let badgeProcess: CursorBadgeProcess | undefined
 let badgeReady: Promise<void> | undefined
 
-type CursorBadgeDependencies = {
+export type CursorBadgeDependencies = {
   platform: NodeJS.Platform
   bootstrap: () => Promise<void>
   command: () => { python: string; script: string }
   environment: () => NodeJS.ProcessEnv | undefined
-  spawnChild: typeof spawn
+  spawnChild: (file: string, args: readonly string[], options: SpawnOptions) => CursorBadgeProcess
 }
 
 const defaultDependencies: CursorBadgeDependencies = {
@@ -40,13 +48,13 @@ function isRunning(): boolean {
 }
 
 function sendActivity(
-  child: ChildProcess,
+  child: CursorBadgeProcess,
   command: string,
   payload: Record<string, unknown>,
 ): void {
   try {
     if (!child.stdin?.writable) return
-    const targetPid = Number.isSafeInteger(payload.pid) && (payload.pid as number) > 0
+    const targetPid = typeof payload.pid === 'number' && Number.isSafeInteger(payload.pid) && payload.pid > 0
       ? payload.pid
       : undefined
     child.stdin.write(`${JSON.stringify({ command, payload, targetPid })}\n`)

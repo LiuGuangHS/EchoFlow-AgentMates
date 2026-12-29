@@ -6,6 +6,8 @@ import { dirname, isAbsolute, join, resolve } from 'path'
 import { getClaudeConfigHomeDir, isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
+import { ManagedSettingsService } from '../../server/services/managedSettingsService.js'
+import { normalizeJsonObject } from '../../server/services/recoverableJsonFile.js'
 import {
   openTraceIndexDatabase,
   type TraceIndexDatabase,
@@ -33,7 +35,8 @@ const TRACE_PREVIEW_CHARS = 240_000
 export const TRACE_STREAM_CAPTURE_BYTES = 1024 * 1024
 export const TRACE_LIST_PREVIEW_CHARS = 2048
 const TRACE_SETTINGS_KEY = 'traceCapture'
-const TRACE_INDEX_PARSER_VERSION = 2
+// Older projections stored "ok" for every call without an explicit status.
+const TRACE_INDEX_PARSER_VERSION = 3
 const TRACE_FINGERPRINT_WINDOW_BYTES = 64 * 1024
 export const TRACE_RECORD_BYTES_LIMIT = 2 * 1024 * 1024
 export const TRACE_WINDOW_RECORD_LIMIT = 10_000
@@ -398,22 +401,18 @@ export async function readTraceCaptureSettings(): Promise<TraceCaptureSettings> 
 }
 
 export async function updateTraceCaptureSettings(input: Partial<Pick<TraceCaptureSettings, 'enabled'>>): Promise<TraceCaptureSettings> {
-  const { scope, storageDir } = currentTraceScopeContext()
-  const current = await readManagedSettings(scope)
-  const traceCapture = current[TRACE_SETTINGS_KEY]
-  const previous = traceCapture && typeof traceCapture === 'object' && !Array.isArray(traceCapture)
-    ? traceCapture as Record<string, unknown>
-    : {}
-  const nextTraceCapture = {
-    ...previous,
-    ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
-  }
-  const nextSettings = {
-    ...current,
-    [TRACE_SETTINGS_KEY]: nextTraceCapture,
-  }
-  await writeManagedSettings(nextSettings, scope)
-  return normalizeTraceCaptureSettings(nextSettings, storageDir)
+  const { storageDir } = currentTraceScopeContext()
+  const { enabled } = input
+  return new ManagedSettingsService().updateSettings(current => {
+    const settings = {
+      ...current,
+      [TRACE_SETTINGS_KEY]: {
+        ...normalizeJsonObject(current[TRACE_SETTINGS_KEY]),
+        ...(typeof enabled === 'boolean' ? { enabled } : {}),
+      },
+    }
+    return { settings, result: normalizeTraceCaptureSettings(settings, storageDir) }
+  })
 }
 
 export const TRACE_CAPTURE_NODE_LIMIT = 4096
@@ -466,15 +465,16 @@ function boundedTraceValue(input: unknown, requestImages?: RequestImageMode): Bo
     bytes += 16
     if (depth > TRACE_CAPTURE_DEPTH_LIMIT) throw new Error('depth-budget')
     if (typeof value === 'string') {
+      let text = value
       if (imageSource === 'url') {
         // The prefix is bounded even when the encoded data is very large.
         const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(value.slice(0, 80))
         if (header && (requestImages === 'semantic' || !reserveImageChars(value.length))) {
-          value = `[${header[1]} data omitted (${value.length - header[0].length} encoded characters)]`
+          text = `[${header[1]} data omitted (${value.length - header[0].length} encoded characters)]`
         }
       }
-      countText(value)
-      return value
+      countText(text)
+      return text
     }
     if (typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint') throw new Error('unsupported-value')
     if (value === null || typeof value !== 'object') return value
@@ -773,7 +773,7 @@ class TraceCaptureService {
       ...(input.querySource ? { querySource: input.querySource } : {}),
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.model ? { model: input.model } : {}),
-      status: input.status ?? inferCallStatus(input),
+      status: inferCallStatus(input),
       startedAt,
       ...(completedAt ? { completedAt } : {}),
       ...(typeof input.durationMs === 'number' ? { durationMs: input.durationMs } : {}),
@@ -1465,11 +1465,11 @@ function sanitizeMetadata(metadata: Record<string, unknown>): Record<string, unk
 }
 
 function inferCallStatus(input: RecordTraceCallInput): TraceCallStatus {
-  if (input.status) return input.status
-  if (input.error) return 'error'
-  if (!input.response && !input.completedAt) return 'pending'
-  if ((input.response?.status ?? 200) >= 400) return 'error'
-  return 'ok'
+  if (input.status === 'pending' || input.status === 'ok' || input.status === 'error') return input.status
+  if (input.error || (input.response?.status ?? 200) >= 400) return 'error'
+  if (input.response) return 'ok'
+  const end = typeof input.completedAt === 'string' ? Date.parse(input.completedAt) : NaN
+  return Number.isFinite(end) && (input.startedAt === undefined || end >= Date.parse(input.startedAt)) ? 'ok' : 'pending'
 }
 
 function normalizeTraceError(error: unknown): TraceCallRecord['error'] {
@@ -1697,6 +1697,7 @@ function toTraceCallLocator(
   firstOrdinal = ordinal,
 ): TraceCallLocator {
   const hydrated = attachCallUsage(call)
+  const status = inferCallStatus(hydrated)
   return {
     id: hydrated.id,
     ordinal,
@@ -1705,13 +1706,11 @@ function toTraceCallLocator(
     byteLength,
     startedAt: hydrated.startedAt,
     completedAt: hydrated.completedAt ?? null,
-    status: hydrated.status ?? 'ok',
+    status,
     source: hydrated.source,
     model: hydrated.model ?? null,
     durationMs: hydrated.durationMs ?? null,
-    failed: hydrated.status === 'error'
-      || Boolean(hydrated.error)
-      || (hydrated.response?.status ?? 200) >= 400,
+    failed: status === 'error',
     inputTokens: hydrated.usage?.inputTokens ?? 0,
     outputTokens: hydrated.usage?.outputTokens ?? 0,
     requestBytes: hydrated.request.body.bytes,
@@ -1797,6 +1796,10 @@ function parseTraceBuffer(
         } else {
           const call = 'type' in entry && entry.type === 'call' ? entry.record : entry
           if (isTraceCallRecordLike(call)) {
+            // Legacy entries may only contain HTTP metadata. Fill the in-memory
+            // snapshots without creating a response for an unfinished call.
+            call.request.body ??= emptyTraceBodySnapshot(0)
+            if (call.response) call.response.body ??= emptyTraceBodySnapshot(0)
             callsById.set(call.id, attachCallUsage(call))
             if (complete) {
               const firstOrdinal = callLocatorsById.get(call.id)?.firstOrdinal ?? ordinal
@@ -1998,7 +2001,7 @@ async function readTraceRange(
   start: number,
   end: number,
   metric: 'incremental' | 'fingerprint' = 'incremental',
-): Promise<Buffer> {
+): Promise<Buffer<ArrayBuffer>> {
   const length = end - start
   if (!Number.isSafeInteger(length) || length < 0) {
     throw new Error('Invalid trace append range')
@@ -2266,15 +2269,49 @@ function traceNearRevisionToken(stat: Stats): string {
   return `file:${createHash('sha256').update(`${traceFileIdentity(stat) ?? ''}:${stat.size}:${stat.mtimeMs}`).digest('hex')}`
 }
 
+// Only the near response needs these fields. Keep the persisted index and the
+// overview scalar-only, and never pass through a header map or arbitrary metadata.
+type TraceNearLocator = TraceCallLocator & {
+  identity: Pick<TraceCallRecord, 'metadata' | 'querySource'>
+}
+
+function traceNearLocator(sessionId: string, locator: TraceCallLocator, call: TraceCallRecord): TraceNearLocator | null {
+  if (sanitizeTraceFileName(call.sessionId) !== sessionId) return null
+  const legacy = call as TraceCallRecord & { requestId?: string; agentId?: string }
+  const ids = [legacy.requestId, call.metadata?.requestId]
+  for (const [key, value] of Object.entries(call.response?.headers ?? {})) {
+    if (/^(x-)?request-id$/i.test(key)) ids.push(value)
+  }
+  const owners = [legacy.agentId, call.metadata?.agentId]
+  const { querySource } = call
+  for (const value of [...ids, ...owners, querySource]) {
+    if (value == null || value === '') continue
+    if (typeof value !== 'string' || !/^[a-zA-Z0-9_@.:-]{1,256}$/.test(value) ||
+      /redacted/i.test(value) || redactSecretsInText(value) !== value) return null
+  }
+  const requestId = ids.find(Boolean)
+  const agentId = owners.find(Boolean)
+  if (ids.some(id => id && id !== requestId)) return null
+  if (owners.some(owner => owner && String(owner).replace(/^agent-/, '') !== String(agentId).replace(/^agent-/, ''))) return null
+  if (querySource && !/^(?:sdk|compact|workflow_agent|repl_main_thread(?::outputStyle:[\w.-]+)?|agent:(?:[\w.-]+|builtin:[\w.-]+))$/.test(querySource)) return null
+  return {
+    ...locator,
+    identity: {
+      ...(querySource ? { querySource } : {}),
+      ...(requestId || agentId ? { metadata: { requestId, agentId } } : {}),
+    },
+  }
+}
+
 function traceNearResult(
   sessionId: string,
-  locators: TraceCallLocator[],
+  locators: TraceNearLocator[],
   revisionToken: string,
   limited: boolean,
 ): TraceCallsNearResult {
   const calls = locators.slice(0, TRACE_NEAR_LIMIT)
   return {
-    calls: calls.map(locator => shellTraceCallFromLocator(sessionId, locator)),
+    calls: calls.map(locator => ({ ...shellTraceCallFromLocator(sessionId, locator), ...locator.identity })),
     revisionToken,
     captured: true,
     locs: Object.fromEntries(calls.map(locator => [locator.id, `${locator.byteStart}-${locator.byteStart + locator.byteLength}`])),
@@ -2303,7 +2340,31 @@ async function readIndexedTraceCallsNear(
       source.windowStartByte !== 0 || source.scanTruncated) return null
     if ((await detectTraceSourceChange(filePath, fingerprint)).kind !== 'unchanged') return null
     const revisionToken = createHash('sha256').update(`0:${serializeSourceFingerprint(fingerprint)}`).digest('hex')
-    return traceNearResult(sessionId, hit.calls, revisionToken, false)
+    // Old and current SQLite rows both point at the final JSONL record for
+    // this call. Read only the returned ranges within the same scan budget.
+    return await withTraceScanSlot(signal, async () => {
+      const matches: TraceNearLocator[] = []
+      let limited = hit.calls.length > TRACE_NEAR_LIMIT || source.oversizedRecords > 0
+      let remaining = TRACE_NEAR_SCAN_BYTES
+      for (const locator of hit.calls.slice(0, TRACE_NEAR_LIMIT)) {
+        signal?.throwIfAborted()
+        if (locator.byteLength > remaining || locator.byteLength > TRACE_RECORD_BYTES_LIMIT) {
+          limited = true
+          break
+        }
+        remaining -= locator.byteLength
+        const raw = await readTraceRange(filePath, locator.byteStart, locator.byteStart + locator.byteLength)
+        signal?.throwIfAborted()
+        const record = parseTraceBuffer(raw).calls[0]
+        if (!record || !traceCallMatchesLocator(record, locator)) return null
+        const match = traceNearLocator(sessionId, locator, record)
+        if (match) matches.push(match)
+        else limited = true
+      }
+      if ((await detectTraceSourceChange(filePath, fingerprint)).kind !== 'unchanged') return null
+      signal?.throwIfAborted()
+      return traceNearResult(sessionId, matches, revisionToken, limited)
+    })
   } catch (error) {
     if (signal?.aborted) throw error
     if (isTraceIndexSqliteFailure(error)) quarantineTraceIndexFailure(target, error)
@@ -2378,7 +2439,7 @@ async function scanTraceCallsNear(
         await new Promise<void>(resolve => setImmediate(resolve))
       }
 
-      const matches = new Map<string, TraceCallLocator>()
+      const matches = new Map<string, TraceNearLocator>()
       let position = low > 0 ? low - 1 : 0
       // `low` sits inside a line that is before the window; discard its rest.
       let skipping = low > 0
@@ -2393,21 +2454,36 @@ async function scanTraceCallsNear(
           limited = true
           break
         }
-        const bytes = await readAt(position, 256 * 1024)
+        const bytes = await readAt(position, Math.min(256 * 1024, TRACE_NEAR_SCAN_BYTES - (scanned - scanStart)))
         if (!bytes.length) break
         let start = 0
         let newline = bytes.indexOf(0x0a)
         while (newline !== -1) {
+          if (records >= TRACE_NEAR_SCAN_RECORDS) {
+            limited = true
+            break scan
+          }
           const part = bytes.subarray(start, newline + 1)
           if (!skipping && fragmentBytes + part.length <= TRACE_RECORD_BYTES_LIMIT) {
             const line = fragments.length ? Buffer.concat([...fragments, part], fragmentBytes + part.length) : part
             records += 1
             const key = traceLineTimeKey(line.subarray(0, TRACE_NEAR_HEAD_BYTES).toString('utf8'))
             if (key !== null && key > window.toMs + TRACE_NEAR_LATE_SLACK_MS) break scan
-            for (const call of parseTraceBuffer(line, { byteStart: lineStart }).callLocators) {
-              const started = Date.parse(call.startedAt)
-              if (started >= window.fromMs && started <= window.toMs && traceLocatorStringsFit(call)) matches.set(call.id, call)
+            const { calls, callLocators } = parseTraceBuffer(line, { byteStart: lineStart })
+            const locator = callLocators[0]
+            if (locator && calls[0]) {
+              const started = Date.parse(locator.startedAt)
+              if (started >= window.fromMs && started <= window.toMs) {
+                const match = traceLocatorStringsFit(locator) && traceNearLocator(sessionId, locator, calls[0])
+                if (match) matches.set(locator.id, match)
+                else {
+                  matches.delete(locator.id)
+                  limited = true
+                }
+              }
             }
+          } else if (!skipping) {
+            limited = true
           }
           skipping = false
           fragments = []
@@ -2420,6 +2496,7 @@ async function scanTraceCallsNear(
           fragmentBytes += bytes.length - start
           if (fragmentBytes > TRACE_RECORD_BYTES_LIMIT) {
             skipping = true
+            limited = true
             fragments = []
           } else if (!skipping) {
             fragments.push(Buffer.from(bytes.subarray(start)))
@@ -2428,6 +2505,7 @@ async function scanTraceCallsNear(
         position += bytes.length
         await new Promise<void>(resolve => setImmediate(resolve))
       }
+      signal?.throwIfAborted()
       const calls = [...matches.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.byteStart - b.byteStart)
       return traceNearResult(sessionId, calls, traceNearRevisionToken(stat), limited)
     } finally {
@@ -2636,6 +2714,8 @@ async function readStableTraceProjectionNow(
         recordsScanned += 1
         if (recordsScanned >= recordBudget || indexedBytes - windowStartByte >= TRACE_WINDOW_BYTES_LIMIT) {
           scanTruncated = indexedBytes < before.size
+          // At EOF this boundary is the tail. The break skips the chunk's window update.
+          if (!scanTruncated) lastWindow = boundaryWindow
           break scanChunks
         }
         end = bytes.indexOf(0x0a, start)
@@ -3271,7 +3351,8 @@ function isTraceCallRecordLike(value: unknown): value is TraceCallRecord {
     && typeof record.sessionId === 'string'
     && typeof record.source === 'string'
     && typeof record.startedAt === 'string'
-    && Boolean(record.request)
+    && record.request != null && typeof record.request === 'object'
+    && (record.response == null || typeof record.response === 'object')
 }
 
 function isTraceEventRecordLike(value: unknown): value is TraceEventRecord {
@@ -3293,7 +3374,7 @@ function summarizeCalls(calls: TraceCallRecord[]): TraceSessionSummary {
   let updatedAt: string | null = null
 
   for (const call of calls) {
-    if (call.status === 'error' || call.error || (call.response?.status ?? 200) >= 400) failedCalls += 1
+    if (inferCallStatus(call) === 'error') failedCalls += 1
     if (typeof call.durationMs === 'number') totalDurationMs += call.durationMs
     if (call.model) modelCounts.set(call.model, (modelCounts.get(call.model) ?? 0) + 1)
     totalInputTokens += call.usage?.inputTokens ?? 0
@@ -3519,17 +3600,6 @@ async function readManagedSettings(
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
     return {}
   }
-}
-
-async function writeManagedSettings(
-  settings: Record<string, unknown>,
-  scope = getClaudeConfigHomeDir(),
-): Promise<void> {
-  const filePath = getManagedSettingsPath(scope)
-  const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomUUID()}`
-  await fs.mkdir(dirname(filePath), { recursive: true })
-  await fs.writeFile(tmpFile, `${JSON.stringify(settings, null, 2)}\n`, 'utf-8')
-  await fs.rename(tmpFile, filePath)
 }
 
 function clampListLimit(limit: number): number {

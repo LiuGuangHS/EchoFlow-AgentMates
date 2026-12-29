@@ -91,6 +91,32 @@ test('the first real change is noticed even though this listener never gets an i
   expect(f.changes()).toBe(1)
 })
 
+test('a failed read before the first report still invalidates first send and probes once', async () => {
+  const f = fixture(async () => { throw Error('unavailable') })
+  await f.stop.baselineReady
+  expect(f.immediate()).toBe(0)
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.immediate()).toBe(1)
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.changes()).toBe(0)
+  f.settle()
+  expect(f.changes()).toBe(1)
+  f.stop()
+  f.emit({ type: 'WIFI', isConnected: true })
+  expect(f.immediate()).toBe(1)
+  expect(f.pending()).toBe(0)
+})
+
+test('a failed read treats an early online report like a late one', async () => {
+  const f = fixture(async () => { throw Error('unavailable') })
+  f.emit({ type: 'WIFI', isConnected: true })
+  await f.stop.baselineReady
+  expect(f.immediate()).toBe(1)
+  f.settle()
+  expect(f.changes()).toBe(1)
+  f.stop()
+})
+
 test('an initial report that only repeats the current state is not a change', async () => {
   let read!: (state: NetworkSnapshot) => void
   const f = fixture(() => new Promise((resolve) => { read = resolve }))

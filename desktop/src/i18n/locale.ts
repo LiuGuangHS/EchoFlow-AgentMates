@@ -1,4 +1,4 @@
-import { copyLegacyPreference } from '../lib/legacyPreferenceMigration'
+import { canWriteDesktopPreferences, copyLegacyPreference } from '../lib/legacyPreferenceMigration'
 import { getLegacyDesktopStorageKeys } from '../../../src/shared/brandCompatibility'
 
 export type Locale = 'en' | 'zh' | 'zh-TW' | 'jp' | 'kr'
@@ -127,7 +127,7 @@ export async function initializeLocale(
   const storedLocale = readStoredLocale()
   if (storedLocale) {
     try {
-      await runtime.setLocalePreference(storedLocale)
+      if (canWriteDesktopPreferences(localStorage)) await runtime.setLocalePreference(storedLocale)
     } catch {
       // localStorage remains the main-window compatibility source.
     }

@@ -51,6 +51,7 @@ vi.mock('../../i18n', () => ({
 }))
 
 import { createRef } from 'react'
+import * as phone from '@/lib/phoneWorkspace'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from './PermissionModeSelector'
 import { useChatStore, type PerSessionState } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -121,6 +122,17 @@ describe('PermissionModeSelector', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
     expect(screen.queryByRole('menuitem', { name: /Plan mode/ })).not.toBeInTheDocument()
     expect(screen.getByRole('menuitem', { name: /Auto accept edits/ })).toBeInTheDocument()
+  })
+
+  it('keeps the new-session default independent of the active lean session', () => {
+    useTabStore.setState({ activeTabId: 'lean' })
+    useSessionStore.setState({ sessions: [{
+      id: 'lean', agentProfile: 'lean', title: 'Lean', createdAt: '', modifiedAt: '', messageCount: 0,
+      projectPath: '/repo', projectRoot: '/repo', workDir: '/repo', workDirExists: true,
+    }] })
+    render(<PermissionModeSelector value="default" onChange={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    expect(screen.getByRole('menuitem', { name: /Plan mode/ })).toBeVisible()
   })
 
   it('explicit child scope ignores a busy selected parent and updates only the child', () => {
@@ -566,6 +578,28 @@ describe('PermissionModeSelector', () => {
 
     expect(onChange).not.toHaveBeenCalled()
     expect(screen.queryByRole('dialog', { name: 'Enable Auto mode?' })).not.toBeInTheDocument()
+  })
+
+  it('confirms Auto for a phone session without writing the global opt-in or default', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.remote = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const acceptAutoModeOptIn = vi.fn().mockResolvedValue(undefined)
+    const setSessionPermissionMode = vi.fn()
+    useSettingsStore.setState({ acceptAutoModeOptIn })
+    useChatStore.setState({ setSessionPermissionMode, sessions: { current: makeChatSession('idle') } })
+    try {
+      render(<PermissionModeSelector sessionId="current" />)
+      fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: /Auto mode/ }))
+      expect(setSessionPermissionMode).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Enable Auto mode' })) })
+      expect(setSessionPermissionMode).toHaveBeenCalledExactlyOnceWith('current', 'auto')
+      expect(acceptAutoModeOptIn).not.toHaveBeenCalled()
+      expect(useSettingsStore.getState().permissionMode).toBe('default')
+    } finally {
+      host.mockRestore()
+    }
   })
 
   it('persists first-use consent before selecting Auto', async () => {

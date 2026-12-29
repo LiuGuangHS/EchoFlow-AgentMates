@@ -51,7 +51,7 @@ describe('FindInPageModal', () => {
 
     fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'searchable' } })
 
-    await waitFor(() => expect(screen.getByText('1 / 1')).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('1 / 1'))
     expect(highlights.get('cc-find-active')?.ranges).toHaveLength(1)
     expect(highlights.get('cc-find-active')?.ranges[0]?.startContainer.parentElement?.tagName).toBe('MAIN')
   })

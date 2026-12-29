@@ -7,6 +7,7 @@ import {
 } from '@/components/settings/SettingsSection'
 import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation } from '@/i18n'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { SESSION_TAB_LIMIT_OPTIONS, type SessionTabLimit } from '@/lib/tabBehavior'
 import { useTabBehaviorStore } from '@/stores/tabBehaviorStore'
 
@@ -15,19 +16,21 @@ const UNLIMITED = 'unlimited'
 export function TabBehaviorSettings() {
   const t = useTranslation()
   const errorId = useId()
+  const limitId = useId()
   const behavior = useTabBehaviorStore((s) => s.behavior)
   const saveFailed = useTabBehaviorStore((s) => s.saveFailed)
   const setBehavior = useTabBehaviorStore((s) => s.setBehavior)
 
   return (
-    <SettingsSection title={t('settings.tabs.title')} description={t('settings.tabs.description')}>
+    <SettingsSection title={t('settings.tabs.title')} description={getPhoneWorkspace() ? undefined : t('settings.tabs.description')}>
       <SettingsGroup role="group" aria-label={t('settings.tabs.title')} aria-describedby={saveFailed ? errorId : undefined}>
         <SettingsRow
           title={t('settings.tabs.limit')}
           description={t('settings.tabs.limitHint')}
-          layout="inline"
+          htmlFor={limitId}
         >
           <SelectField
+            id={limitId}
             label={t('settings.tabs.limit')}
             labelHidden
             size="md"

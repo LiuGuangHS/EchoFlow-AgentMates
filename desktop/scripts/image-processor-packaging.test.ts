@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -42,6 +43,14 @@ it.each([false, true])('creates and resizes packaged images from a user project 
       mkdir(resources, { recursive: true }),
       mkdir(project, { recursive: true }),
     ])
+    // Even a failed optional import must not execute a project dependency.
+    const projectMarker = path.join(root, 'project-module-loaded')
+    for (const name of ['sharp', 'image-processor-napi']) {
+      const local = path.join(project, 'node_modules', name)
+      await mkdir(local, { recursive: true })
+      await writeFile(path.join(local, 'index.js'),
+        `require('node:fs').writeFileSync(${JSON.stringify(projectMarker)}, __filename)`)
+    }
 
     // Stage the installed production dependency tree; the ASAR options below
     // decide which files are available to the non-Electron Bun executable.
@@ -75,7 +84,7 @@ const resized = await processImage(original).resize(3, 2).jpeg({ quality: 80 }).
 const metadata = await processImage(resized).metadata()
 console.log(JSON.stringify({ width: metadata.width, height: metadata.height, format: metadata.format }))
 `)
-    await run('bun', ['build', '--compile', '--compile-autoload-package-json', '--compile-autoload-tsconfig', '--external', 'sharp', '--external', 'image-processor-napi', entry, '--outfile', buildBinary], root, env)
+    await run('bun', ['build', '--compile', '--compile-autoload-package-json', '--compile-autoload-tsconfig', '--external', 'sharp', entry, '--outfile', buildBinary], root, env)
     if (process.platform === 'darwin') {
       // Match build-sidecars.ts: remove Bun's incomplete signature before signing.
       await run('codesign', ['--remove-signature', buildBinary], root, env)
@@ -100,6 +109,22 @@ console.log(JSON.stringify({ width: metadata.width, height: metadata.height, for
     expect((await readFile(packagedEntry, 'utf8')).length).toBeGreaterThan(0)
     const result = await run(executable, [], project, env)
     expect(JSON.parse(result.trim())).toEqual({ width: 3, height: 2, format: 'jpeg' })
+    expect(existsSync(projectMarker)).toBe(false)
+
+    // An installation can supply the optional processor beside the shipped sharp.
+    const plugin = path.join(`${archive}.unpacked`, 'node_modules', 'image-processor-napi')
+    const installedMarker = path.join(root, 'installed-processor-used')
+    await mkdir(plugin)
+    await writeFile(path.join(plugin, 'index.js'), `
+      exports.sharp = input => {
+        require('node:fs').writeFileSync(${JSON.stringify(installedMarker)}, 'used')
+        return require('sharp')(input)
+      }
+    `)
+    const withPlugin = await run(executable, [], project, env)
+    expect(JSON.parse(withPlugin.trim())).toEqual({ width: 3, height: 2, format: 'jpeg' })
+    expect(existsSync(installedMarker)).toBe(true)
+    expect(existsSync(projectMarker)).toBe(false)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

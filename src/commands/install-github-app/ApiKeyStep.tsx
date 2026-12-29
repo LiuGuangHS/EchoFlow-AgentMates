@@ -4,6 +4,7 @@ import TextInput from '../../components/TextInput.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import { Box, color, Text, useTheme } from '../../ink.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
+import type { ApiKeyOption } from './types.js';
 interface ApiKeyStepProps {
   existingApiKey: string | null;
   useExistingKey: boolean;
@@ -12,10 +13,10 @@ interface ApiKeyStepProps {
   onToggleUseExistingKey: (useExisting: boolean) => void;
   onSubmit: () => void;
   onCreateOAuthToken?: () => void;
-  selectedOption?: 'existing' | 'new' | 'oauth';
-  onSelectOption?: (option: 'existing' | 'new' | 'oauth') => void;
+  selectedOption?: ApiKeyOption;
+  onSelectOption?: (option: ApiKeyOption) => void;
 }
-export function ApiKeyStep(t0) {
+export function ApiKeyStep(t0: ApiKeyStepProps) {
   const $ = _c(55);
   const {
     existingApiKey,

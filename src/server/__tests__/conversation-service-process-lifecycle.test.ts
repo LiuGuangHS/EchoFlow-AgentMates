@@ -320,6 +320,36 @@ describe('ConversationService process lifecycle', () => {
       expect(service.hasSession(sessionId)).toBe(false)
     }, 10_000)
 
+    test.each(['before spawn', 'before SDK attach', 'after replacement'])('a cancelled plan restart releases only its own process: %s', async phase => {
+      const service = track(new ConversationService({ platform: 'darwin' }) as any)
+      const sessionId = crypto.randomUUID()
+      const spawned = stubSpawn()
+      const controller = new AbortController()
+      service.buildChildEnv = async () => {
+        if (phase === 'before spawn') controller.abort()
+        return {}
+      }
+      const startup = service.startSession(sessionId, tmpDir, SDK_URL, { startupSignal: controller.signal })
+      if (phase === 'before spawn') {
+        await expect(startup).rejects.toMatchObject({ name: 'AbortError' })
+        expect(spawned).toHaveLength(0)
+        return
+      }
+      await waitUntil(() => spawned.length === 1 && service.sessions.has(sessionId))
+      const original = service.sessions.get(sessionId)
+      const successor = createFakeProc(8000)
+      if (phase === 'after replacement') {
+        service.stopSession(sessionId)
+        service.sessions.set(sessionId, createSession(successor, tmpDir))
+      }
+      controller.abort()
+      original.resolveSdkAttached()
+      await expect(startup).rejects.toMatchObject({ name: 'AbortError' })
+      expect(spawned[0]!.signals).toEqual(['default'])
+      expect(service.hasSession(sessionId)).toBe(phase === 'after replacement')
+      expect(successor.signals).toEqual([])
+    }, 10_000)
+
     test('a newer start retires the CLI another start registered meanwhile instead of orphaning it (F6)', async () => {
       const service = track(new ConversationService({ platform: 'darwin' }) as any)
       const sessionId = `f6-${crypto.randomUUID()}`

@@ -10,7 +10,7 @@ import {
   clearServerCache,
   connectToServer,
 } from './client.js'
-import type { McpServerConfig } from './types.js'
+import type { McpStdioServerConfig, ScopedMcpServerConfig } from './types.js'
 import type { WindowsTaskkillSpawn } from '../../utils/windowsProcessTree.js'
 import { runCleanupFunctions } from '../../utils/cleanupRegistry.js'
 import * as stdioEnvironment from '../../utils/mcpStdioEnvironment.js'
@@ -22,7 +22,7 @@ const SERVER_PID = 99_999_999
 let root: string
 let previousConfigDir: string | undefined
 let restorePid: (() => void) | undefined
-const connected: Array<{ name: string; config: McpServerConfig }> = []
+const connected: Array<{ name: string; config: ScopedMcpServerConfig }> = []
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'mcp-stdio-cleanup-'))
@@ -37,7 +37,8 @@ beforeEach(async () => {
     closedTransports.add(this)
     return originalClose.call(this)
   })
-  const original = Object.getOwnPropertyDescriptor(StdioClientTransport.prototype, 'pid')!
+  const original = Object.getOwnPropertyDescriptor(StdioClientTransport.prototype, 'pid')
+  if (!original) throw new Error('Missing StdioClientTransport.pid descriptor')
   Object.defineProperty(StdioClientTransport.prototype, 'pid', {
     configurable: true,
     get(this: object) {
@@ -61,25 +62,29 @@ afterEach(async () => {
 
 /** Records signals; the server is gone as soon as anything checks for it. */
 function recordProcessKills() {
-  const calls: Array<[number, NodeJS.Signals | number | undefined]> = []
-  spyOn(process, 'kill').mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
-    calls.push([pid, signal])
+  const kill = spyOn(process, 'kill').mockImplementation((_pid, signal) => {
     if (signal === 0) {
       throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' })
     }
     return true
-  }) as typeof process.kill)
+  })
   return {
-    calls,
     signalsTo(pid: number) {
-      return calls.filter(([target, signal]) => target === pid && signal !== 0).map(([, signal]) => signal)
+      return kill.mock.calls
+        .filter(([target, signal]) => target === pid && signal !== 0)
+        .map(([, signal]) => signal)
     },
   }
 }
 
-async function connectStdio(name: string, config: McpServerConfig) {
-  const result = await connectToServer(name, config)
+function startStdio(name: string, server: McpStdioServerConfig) {
+  const config: ScopedMcpServerConfig = { ...server, scope: 'project' }
   connected.push({ name, config })
+  return connectToServer(name, config)
+}
+
+async function connectStdio(name: string, config: McpStdioServerConfig) {
+  const result = await startStdio(name, config)
   if (result.type !== 'connected') throw new Error(`Fixture failed: ${result.type}`)
   return result
 }
@@ -92,9 +97,29 @@ describe('stdio MCP server cleanup', () => {
       args: ['server.js'],
     })
 
+    const close = spyOn(result.client, 'close')
+    await Promise.all([result.cleanup(), clearServerCache(result.name, result.config)])
     await result.cleanup()
 
+    expect(result.config).not.toHaveProperty('type')
+    expect(result.config.scope).toBe('project')
     expect(kills.signalsTo(SERVER_PID)).toEqual(['SIGINT'])
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  test('a process that exited before SIGINT still releases the SDK client', async () => {
+    __setStdioProcessTreeKillForTests({ platform: 'linux' })
+    const result = await connectStdio('exited-stdio-cleanup', {
+      command: 'node', args: ['server.js'],
+    })
+    const close = spyOn(result.client, 'close')
+    const kill = spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' })
+    })
+    await result.cleanup()
+
+    expect(kill).toHaveBeenCalledWith(SERVER_PID, 'SIGINT')
+    expect(close).toHaveBeenCalledTimes(1)
   })
 
   test('an explicit stdio server is signalled on cleanup', async () => {
@@ -107,6 +132,7 @@ describe('stdio MCP server cleanup', () => {
 
     await result.cleanup()
 
+    expect(result.config).toMatchObject({ type: 'stdio', scope: 'project' })
     expect(kills.signalsTo(SERVER_PID)).toEqual(['SIGINT'])
   })
 })
@@ -115,16 +141,14 @@ describe('stdio MCP server still connecting when the CLI shuts down', () => {
   // The connected cleanup is registered only after the handshake. A runtime
   // stopped while it starts (or one the server stopped recognising, #1485)
   // used to exit without touching the servers it had just spawned.
-  async function startHandshakeThatNeverFinishes(name: string, config: McpServerConfig) {
-    let handshakeStarted!: () => void
-    const started = new Promise<void>((resolve) => { handshakeStarted = resolve })
+  async function startHandshakeThatNeverFinishes(name: string, config: McpStdioServerConfig) {
+    const started = Promise.withResolvers<void>()
     spyOn(Client.prototype, 'connect').mockImplementation(() => {
-      handshakeStarted()
+      started.resolve()
       return new Promise<void>(() => {})
     })
-    void connectToServer(name, config)
-    connected.push({ name, config })
-    await started
+    void startStdio(name, config)
+    await started.promise
   }
 
   test('graceful shutdown stops the server process, once', async () => {
@@ -141,23 +165,19 @@ describe('stdio MCP server still connecting when the CLI shuts down', () => {
   })
 
   test('a shutdown before the server is spawned keeps it from being spawned', async () => {
-    let environmentReady!: () => void
-    const heldEnvironment = new Promise<void>((resolve) => { environmentReady = resolve })
-    const environmentRequested = new Promise<void>((resolve) => {
-      spyOn(stdioEnvironment, 'getMcpStdioEnvironment').mockImplementation(async () => {
-        resolve()
-        await heldEnvironment
-        return {}
-      })
+    const environmentReady = Promise.withResolvers<void>()
+    const environmentRequested = Promise.withResolvers<void>()
+    spyOn(stdioEnvironment, 'getMcpStdioEnvironment').mockImplementation(async () => {
+      environmentRequested.resolve()
+      await environmentReady.promise
+      return {}
     })
     const handshake = spyOn(Client.prototype, 'connect').mockResolvedValue(undefined)
-    const config: McpServerConfig = { command: 'node', args: ['server.js'] }
-    const connecting = connectToServer('shutdown-before-spawn', config)
-    connected.push({ name: 'shutdown-before-spawn', config })
-    await environmentRequested
+    const connecting = startStdio('shutdown-before-spawn', { command: 'node', args: ['server.js'] })
+    await environmentRequested.promise
 
     await runCleanupFunctions()
-    environmentReady()
+    environmentReady.resolve()
     const result = await connecting
 
     expect(result.type).toBe('failed')
@@ -220,10 +240,9 @@ describe('stdio MCP server that fails to connect on Windows', () => {
     const commands = windowsTaskkill()
     process.env.MCP_TIMEOUT = '30'
     spyOn(Client.prototype, 'connect').mockImplementation(() => new Promise<void>(() => {}))
-    const config: McpServerConfig = { command: 'npx', args: ['-y', 'example-mcp'] }
-
-    const result = await connectToServer('windows-connect-timeout', config)
-    connected.push({ name: 'windows-connect-timeout', config })
+    const result = await startStdio('windows-connect-timeout', {
+      command: 'npx', args: ['-y', 'example-mcp'],
+    })
     await Bun.sleep(0)
 
     expect(result.type).toBe('failed')
@@ -233,14 +252,17 @@ describe('stdio MCP server that fails to connect on Windows', () => {
   test('a connection that fails stops the whole server tree', async () => {
     recordProcessKills()
     const commands = windowsTaskkill()
-    spyOn(Client.prototype, 'connect').mockRejectedValue(new Error('server exited during initialize'))
-    const config: McpServerConfig = { command: 'npx', args: ['-y', 'example-mcp'] }
-
-    const result = await connectToServer('windows-connect-failure', config)
-    connected.push({ name: 'windows-connect-failure', config })
+    const open = spyOn(Client.prototype, 'connect').mockRejectedValue(new Error('server exited during initialize'))
+    const result = await startStdio('windows-connect-failure', {
+      command: 'npx', args: ['-y', 'example-mcp'],
+    })
     await Bun.sleep(0)
 
     expect(result.type).toBe('failed')
+    expect(result).toMatchObject({ error: 'server exited during initialize' })
+    const transport = open.mock.calls[0]?.[0]
+    if (!(transport instanceof StdioClientTransport)) throw new Error('Expected a stdio transport')
+    expect(transport.stderr?.listenerCount('data')).toBe(0)
     expect(commands).toEqual([TASKKILL_COMMAND])
   })
 })

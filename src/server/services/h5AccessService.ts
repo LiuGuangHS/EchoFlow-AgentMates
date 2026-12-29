@@ -747,7 +747,7 @@ export class H5AccessService {
         nextPublicBaseUrl = normalizePublicBaseUrl(input.publicBaseUrl)
         if (nextPublicBaseUrl !== null) {
           const validation = validateH5PublicBaseUrl(nextPublicBaseUrl)
-          if (!validation.ok) {
+          if (validation.ok === false) {
             throw ApiError.badRequest(validation.reason)
           }
         }

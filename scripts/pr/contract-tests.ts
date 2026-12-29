@@ -70,7 +70,7 @@ const providerTests: Record<string, string[]> = {
 }
 
 const chatTests: Record<string, string[]> = {
-  'scripts/pr/approval-handoff.test.ts': ['Read', 'AskUserQuestion'].flatMap(tool =>
+  'scripts/pr/approval-handoff.test.ts': ['Read', 'AskUserQuestion', 'ExitPlanMode'].flatMap(tool =>
     ['dropped', 'before receipt', 'after receipt'].map(outcome =>
       `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`)),
   'src/server/__tests__/websocket-handler.test.ts': [],
@@ -150,12 +150,12 @@ function testCases(suite: Bun.XML.Node, startedAt: number, prefix = ''): Contrac
   return cases
 }
 
-function verifyReport(path: string, files: string[], startedAt: number) {
+function verifyReport(path: string, files: string[], startedAt: number, required: Record<string, string[]>) {
   if (!existsSync(path)) throw new Error(`Missing contract report for ${files.join(', ')}`)
   if (statSync(path).mtimeMs < startedAt) throw new Error(`Stale contract report for ${files.join(', ')}`)
   const report = Bun.XML.parse(readFileSync(path), { compact: false })
   const suites = elements(report).filter(node => node.name === 'testsuite')
-  if (report.name !== 'testsuites' || suites.length !== files.length || !files.length) {
+  if (report.name !== 'testsuites' || suites.length !== files.length || !files.length || new Set(files).size !== files.length) {
     throw new Error(`Expected a contract report for exactly ${files.join(', ')}`)
   }
   const allCases = files.flatMap(file => {
@@ -163,7 +163,7 @@ function verifyReport(path: string, files: string[], startedAt: number) {
     if (!suite) throw new Error(`Missing contract results for ${file}`)
     const cases = testCases(suite, startedAt)
     if (!cases.some(test => !test.skipped)) throw new Error(`No passing tests for ${file}`)
-    for (const name of providerTests[file] ?? chatTests[file] ?? []) {
+    for (const name of required[file] ?? []) {
       const matches = cases.filter(test => test.name === name)
       if (matches.length !== 1 || matches[0].skipped) {
         throw new Error(`Expected one passing contract test in ${file}: ${name}`)
@@ -172,26 +172,46 @@ function verifyReport(path: string, files: string[], startedAt: number) {
     return cases
   })
   verifySummary(report, allCases, startedAt)
+  return { passed: allCases.filter(test => !test.skipped).length, total: allCases.length }
 }
 
 export async function runContractTests(cwd: string, files: string[], runner: 'bun' | 'vitest') {
+  const args = runner === 'bun'
+    ? ['test', ...files.map(rootBunTestFilter)]
+    : ['run', 'test', '--', '--run', ...files]
+  const required = Object.fromEntries(files.map(file => [file, providerTests[file] ?? chatTests[file] ?? []]))
+  return runReportedTests(cwd, ['bun', '--no-env-file', ...args], files, runner, required)
+}
+
+export async function runReportedTests(
+  cwd: string,
+  command: string[],
+  files: string[],
+  runner: 'bun' | 'vitest',
+  required: Record<string, string[]> = {},
+  environment: Record<string, string> = {},
+) {
+  for (const file of Object.keys(required)) {
+    if (!files.includes(file)) throw new Error(`Missing required contract suite: ${file}`)
+  }
   const home = mkdtempSync(join(tmpdir(), 'agentmates-contract-'))
   try {
     const report = join(home, 'results.xml')
     // Compare file times on the same filesystem, including coarse timestamp resolutions.
     const startedAt = statSync(home).mtimeMs
-    const args = runner === 'bun'
-      ? ['test', ...files.map(rootBunTestFilter), '--reporter=junit', `--reporter-outfile=${report}`]
-      : ['run', 'test', '--', '--run', ...files, '--reporter=default', '--reporter=junit', `--outputFile.junit=${report}`]
-    const proc = Bun.spawn(['bun', '--no-env-file', ...args], {
+    const reporter = runner === 'bun'
+      ? ['--reporter=junit', `--reporter-outfile=${report}`]
+      : ['--reporter=default', '--reporter=junit', `--outputFile.junit=${report}`]
+    const proc = Bun.spawn([...command, ...reporter], {
       cwd,
-      env: createSandboxedTestEnvironment(home),
+      env: createSandboxedTestEnvironment(home, environment),
       stdout: 'inherit',
       stderr: 'inherit',
     })
     const exitCode = await proc.exited
     if (exitCode !== 0) return exitCode
-    verifyReport(report, files, startedAt)
+    const { passed, total } = verifyReport(report, files, startedAt, required)
+    console.log(`[contract] ${files.length} files, ${passed} passed, ${total - passed} skipped`)
     return 0
   } finally {
     removeTestSandbox(home, 'contract tests')

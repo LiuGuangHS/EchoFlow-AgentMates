@@ -401,7 +401,7 @@ describe('CronScheduler', () => {
       )
       const runningDatabase = new Database(scopeADatabasePath, { readonly: true })
       try {
-        expect(runningDatabase.query<{ status: string }, []>(
+        expect(runningDatabase.query<{ status: TaskRun['status'] }, [taskId: string]>(
           'SELECT status FROM scheduled_runs WHERE task_id = ?',
         ).get(task.id)?.status).toBe('running')
       } finally {
@@ -443,7 +443,7 @@ describe('CronScheduler', () => {
     )
     const completedDatabase = new Database(scopeADatabasePath, { readonly: true })
     try {
-      expect(completedDatabase.query<{ status: string }, []>(
+      expect(completedDatabase.query<{ status: TaskRun['status'] }, [taskId: string]>(
         'SELECT status FROM scheduled_runs WHERE task_id = ?',
       ).get(task.id)?.status).toBe('completed')
     } finally {

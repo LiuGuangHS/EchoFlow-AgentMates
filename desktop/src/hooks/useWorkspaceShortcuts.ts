@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { isImeComposing } from '../lib/ime'
 import {
   detectPlatform,
   matchWorkspaceShortcut,
@@ -6,7 +7,8 @@ import {
   type WorkspaceShortcutAction,
 } from '../lib/workspace/shortcuts'
 import { workspaceOpen } from '../lib/workspace/openTarget'
-import { useWorkspaceStore } from '../stores/workspaceStore'
+import { useTabStore } from '../stores/tabStore'
+import { isWorkspaceVisible, useWorkspaceStore } from '../stores/workspaceStore'
 
 /**
  * Decide what the keystroke belongs to from where it happened.
@@ -42,13 +44,18 @@ export function useWorkspaceShortcuts({ sessionId, cwd, enabled }: WorkspaceShor
 
     const execute = (action: WorkspaceShortcutAction, sourceTabId?: string): boolean => {
       const { sessionId: session, cwd: workDir, enabled: active } = contextRef.current
-      if (!active || !session) return false
+      if (!active || !session || useTabStore.getState().activeTabId !== session) return false
+      if (document.querySelector('[aria-modal="true"]')) return false
 
       const store = useWorkspaceStore.getState()
+      const workspace = store.getSession(session)
+      // Only a visible side dock owns tab commands. Explicit open and restore
+      // actions still work from chat, but a hidden guest cannot send them.
+      const targetsSideTab = action === 'close-tab' || action === 'next-tab' || action === 'previous-tab'
+      if ((sourceTabId || targetsSideTab) && !isWorkspaceVisible(workspace)) return false
       if (sourceTabId) {
         const owner = store.findBrowserTabOwner(sourceTabId)
-        const workspace = store.getSession(session)
-        if (!owner || owner.sessionId !== session || workspace.layout === 'hidden' || workspace.activeSideTabId !== owner.tabId) return false
+        if (!owner || owner.sessionId !== session || workspace.activeSideTabId !== owner.tabId) return false
       }
       switch (action) {
         case 'quick-open-file':
@@ -79,7 +86,7 @@ export function useWorkspaceShortcuts({ sessionId, cwd, enabled }: WorkspaceShor
           store.reopenClosedTab(session)
           break
         case 'close-tab': {
-          const activeSideTabId = store.getSession(session).activeSideTabId
+          const { activeSideTabId } = workspace
           // Empty workspace is a no-op; it must never hide the main window.
           if (!activeSideTabId) return false
           if (store.getTab(session, activeSideTabId)?.kind === 'side-chat') {
@@ -91,7 +98,7 @@ export function useWorkspaceShortcuts({ sessionId, cwd, enabled }: WorkspaceShor
         case 'previous-tab': {
           const tabs = store.getTabs(session, 'side')
           if (tabs.length < 2) return false
-          const current = tabs.findIndex((tab) => tab.id === store.getSession(session).activeSideTabId)
+          const current = tabs.findIndex((tab) => tab.id === workspace.activeSideTabId)
           const step = action === 'next-tab' ? 1 : -1
           const next = tabs[(current + step + tabs.length) % tabs.length]
           if (next) store.activateTab(session, next.id)
@@ -103,8 +110,10 @@ export function useWorkspaceShortcuts({ sessionId, cwd, enabled }: WorkspaceShor
     }
 
     const handler = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event)) return
       const action = matchWorkspaceShortcut(event, { platform, context: focusContext() })
-      if (action && execute(action)) event.preventDefault()
+      if (!action || (event.repeat && action === 'close-tab')) return
+      if (execute(action)) event.preventDefault()
     }
     const nativeHandler = (event: Event) => {
       const { action, tabId } = (event as CustomEvent<{ action: WorkspaceShortcutAction, tabId: string }>).detail

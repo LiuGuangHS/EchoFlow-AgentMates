@@ -16,7 +16,7 @@ Limits: private (C2C) chats only, no groups or guilds; permission approval is a 
 1. Open **Settings → IM Adapters** and switch to the **QQ** tab.
 2. Select **Scan to Bind**. A QR code appears.
 3. Scan it with the QQ mobile app and confirm the authorization.
-4. On success the AppID and AppSecret are written to `~/.claude/adapters.json` and the adapter restarts.
+4. On success the AppID and AppSecret are written to `adapters.json` in the host's active data directory and the adapter restarts.
 
 The code rotates on its own when it expires, and the image on screen refreshes with it. Once bound, the button becomes **Scan Again** and an **Unbind bot account** button appears next to it.
 
@@ -46,7 +46,7 @@ A code is valid for 60 minutes, works once, and is invalidated the moment a new 
 
 Replies use QQ stream messages (`stream_messages`): one message refreshes as the answer is generated, then settles. That API is private-chat only; if a turn has no usable reply anchor, the adapter falls back to ordinary chunked messages instead of dropping content.
 
-A typing indicator is sent while the agent is thinking or running tools. Inbound images and files are downloaded into `~/.claude/im-downloads/qq/` and forwarded as attachments; voice notes use QQ's own transcript rather than downloading the audio. Local images referenced in the Agent's output (restricted to the current session's working directory) are uploaded and sent as separate image messages.
+A typing indicator is sent while the agent is thinking or running tools. Inbound images and files are downloaded into the host's data directory under `im-downloads/qq/` and forwarded as attachments; voice notes use QQ's own transcript rather than downloading the audio. Local images referenced in the Agent's output (restricted to the current session's working directory) are uploaded and sent as separate image messages.
 
 ## Agent capability and boundaries
 

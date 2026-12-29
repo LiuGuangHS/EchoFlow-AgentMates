@@ -687,6 +687,74 @@ $cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $
     expect(recoveryHelper).toContain('SUBST alias did not fail closed')
   })
 
+  function freshInstallBranch(installer: string) {
+    const recovery = installer.match(/!macro AgentMatesRunLegacyRecovery\b[\s\S]*?!macroend/)![0]
+    return recovery.match(/\$\{AndIf\} \$agentMatesPerMachineUninstallString == ""([\s\S]*?)\$\{Else\}/)![1]!
+  }
+
+  test('an unregistered install checks its final directory before accepting the fresh install', () => {
+    const installer = readFileSync('desktop/build/installer.nsh', 'utf8')
+    const fresh = freshInstallBranch(installer)
+    // Silent /D uses the exact path. The elevated directory page runs before
+    // electron-builder can append its product subdirectory in instFilesPre.
+    expect(fresh).toMatch(/Push "\$INSTDIR"\s+\$\{IfNot\} \$\{Silent\}\s+Call AgentMatesFinalInstallDir\s+\$\{EndIf\}\s+Push ""\s+Call AgentMatesIsAbsentOrEmptyDirectory/)
+    expect(fresh).toMatch(/Pop \$R0\s+\$\{If\} \$R0 != "1"[\s\S]*SetErrorLevel 20\s+Quit\s+\$\{EndIf\}\s+StrCpy \$agentMatesRecoveryDone "1"/)
+    expect(installer).toMatch(/!macro customCheckAppRunning\b[\s\S]*?!ifndef BUILD_UNINSTALLER\s+!insertmacro AgentMatesRunLegacyRecovery/)
+    expect(installer).toMatch(/Function AgentMatesRecoveryBeforeInstall\s+\$\{If\} \$\{UAC_IsInnerInstance\}\s+!insertmacro AgentMatesRunLegacyRecovery/)
+    expect(installer).toMatch(/\$\{If\} \$\{UAC_IsInnerInstance\}\s+\$\{AndIf\} \$\{Silent\}\s+!insertmacro AgentMatesRunLegacyRecovery/)
+  })
+
+  test.skipIf(process.platform !== 'win32')('native fresh install refuses occupied paths and junctions without touching their contents', () => {
+    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
+      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
+      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
+    )
+    const installer = readFileSync('desktop/build/installer.nsh', 'utf8')
+    const functions = ['AgentMatesFinalInstallDir', 'AgentMatesIsAbsentOrEmptyDirectory']
+      .map(name => installer.match(new RegExp(`Function ${name}\\r?\\n[\\s\\S]*?FunctionEnd`))![0])
+    const root = mkdtempSync(path.join(tmpdir(), 'nsis-fresh-'))
+    try {
+      const executable = path.join(root, 'probe.exe')
+      const source = path.join(root, 'probe.nsi')
+      const env = createSandboxedTestEnvironment(path.join(root, 'home'))
+      const product = JSON.parse(readFileSync('desktop/package.json', 'utf8')).build.productName
+      writeFileSync(source, String.raw`
+Unicode true
+RequestExecutionLevel user
+SilentInstall silent
+Name "Isolated fresh directory probe"
+OutFile "${executable}"
+!include LogicLib.nsh
+!define APP_FILENAME "${product}"
+Var agentMatesRecoveryDone
+${functions.join('\n')}
+Section
+  ReadEnvStr $INSTDIR PROBE_TARGET
+  ${freshInstallBranch(installer)}
+  StrCmp $agentMatesRecoveryDone "1" +2
+    SetErrorLevel 99
+SectionEnd
+`)
+      const compiled = spawnSync(compiler, ['/V2', '/INPUTCHARSET', 'UTF8', source], { env, encoding: 'utf8', timeout: 15_000 })
+      expect(compiled.status, compiled.stderr || compiled.stdout).toBe(0)
+      const occupied = path.join(root, product + ' 资料')
+      const empty = path.join(root, 'empty')
+      const junction = path.join(root, 'junction')
+      mkdirSync(occupied)
+      mkdirSync(empty)
+      writeFileSync(path.join(occupied, 'keep.txt'), 'original')
+      symlinkSync(empty, junction, 'junction')
+      for (const [target, status] of [[occupied, 20], [junction, 20], [empty, 0], [path.join(root, 'new'), 0]] as const) {
+        const run = spawnSync(executable, ['/S'], { env: { ...env, PROBE_TARGET: target }, timeout: 10_000, windowsHide: true })
+        expect(run.status, target).toBe(status)
+      }
+      expect(readFileSync(path.join(occupied, 'keep.txt'), 'utf8')).toBe('original')
+      expect(existsSync(path.join(root, 'new'))).toBe(false)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 60_000)
+
   test('skips PowerShell only for a proven default per-user installation', () => {
     const installerHook = readFileSync('desktop/build/installer.nsh', 'utf8')
     const fastPathStart = installerHook.indexOf(

@@ -29,7 +29,6 @@ const TAILWIND_BUILTIN = new Set([
 const RUNTIME_INJECTED = new Set([
   '--app-zoom',
   '--workspace-diff-gutter-width',
-  '--trace-tree-width',
   '--touch-h5-viewport-height',
   '--line-start',
   // The zoom of a Word document, set on its wrapper inside the sandboxed frame (docxFrame.ts).

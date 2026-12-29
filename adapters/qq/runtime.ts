@@ -57,7 +57,7 @@ const bot = new QQBot({
 
 const bridge = new WsBridge(config.serverUrl, 'qq')
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+const sessionStore = new SessionStore(undefined, { platform: 'qq', accountId: config.qq.appId })
 const { httpClient, defaultWorkDir } = createAdapterClient(config, config.qq)
 const attachmentStore = new AttachmentStore()
 const media = new QqMediaService(attachmentStore)

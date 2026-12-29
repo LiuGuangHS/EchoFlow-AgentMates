@@ -131,6 +131,18 @@ it.each([401, 403, 404])('keeps unavailable remote settings hidden on read (%i)'
   expect(screen.queryByRole('alert')).toBeNull()
 })
 
+it.each([
+  { enabled: true, driver: 'builtin' },
+  { ...status, driver: 'other' },
+  { ...status, revision: -1 },
+  { ...status, revision: 1.5 },
+])('hides an incompatible remote browser projection %o', async value => {
+  vi.mocked(api.get).mockResolvedValueOnce(value)
+  await act(async () => { render(<RemoteBrowserSettings />) })
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(api.put).not.toHaveBeenCalled()
+})
+
 it('retries a failed remote read only when requested', async () => {
   vi.mocked(api.get).mockRejectedValueOnce(new TypeError('Offline'))
   render(<RemoteBrowserSettings />)
@@ -161,6 +173,20 @@ it('reads the latest revision after a remote conflict and requires fresh confirm
   await waitFor(() => expect(screen.getByRole('switch')).toBeChecked())
   expect(api.put).toHaveBeenCalledTimes(2)
   expect(api.put).toHaveBeenLastCalledWith('/api/browser-use', { enabled: true, confirmed: true, revision: 6 })
+})
+
+it.each([
+  { ...status, driver: 'system', revision: 5 },
+  { ...status, enabled: true, revision: 5 },
+  status,
+])('requires a fresh read after a mismatched remote browser receipt %o', async receipt => {
+  vi.mocked(api.get).mockResolvedValueOnce({ ...status, enabled: true })
+  vi.mocked(api.put).mockResolvedValueOnce(receipt)
+  await act(async () => { render(<RemoteBrowserSettings />) })
+  await act(async () => { fireEvent.click(screen.getByRole('switch')) })
+  expect(screen.getByRole('alert')).toBeVisible()
+  expect(screen.queryByRole('switch')).toBeNull()
+  expect(api.put).toHaveBeenCalledTimes(1)
 })
 
 it.each(['lost', 'empty'])('checks the host after a %s response without repeating a remote write', async response => {

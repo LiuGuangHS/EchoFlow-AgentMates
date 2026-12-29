@@ -21,7 +21,7 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
     mock.module('./src/ui/activity/TeamMembers', () => ({ memberTone() {}, TaskLines: 'TaskLines' }))
     const { ApiClient } = require('./src/core/client')
     const paths = []
-    let missing = false, incarnationId = 'original'
+    let missing = false, incarnationId = 'original', live = false, duplicate = false
     const client = new ApiClient({ id: '@phone', name: '此手机', auth: 'lan', url: 'http://127.0.0.1:3457' }, 'fixture', {
       localInstanceId: 'fixture',
       fetch: async (url, init) => {
@@ -29,11 +29,12 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
         assert.equal(init.method, 'GET')
         paths.push(pathname + search)
         const team = { name: 'board', leadSessionId: 'lead', incarnationId, members: [
-          { name: 'qa', agentId: 'qa@board', activity: 'active', status: 'running' },
+          { name: 'qa', agentId: 'qa@board', sessionId: 'child', activity: 'active', status: 'running' },
+          ...(duplicate ? [{ name: 'qa', agentId: 'other@board', sessionId: 'child', activity: 'active', status: 'running' }] : []),
         ] }
         const status = missing && pathname.endsWith('/transcript') ? 404 : 200
         const body = pathname.endsWith('/summary') ? { workDir: '/fixture' }
-          : pathname.endsWith('/workbench') ? { sessionId: 'lead', teamName: 'board', incarnationId, source: 'archive',
+          : pathname.endsWith('/workbench') ? { sessionId: 'lead', teamName: 'board', incarnationId, source: live ? 'live' : 'archive',
             snapshots: [{ team, tasks: [], messages: [] }] }
           : missing ? { error: 'NOT_FOUND' } : { messages: [
             { id: 'output', type: 'assistant', content: '验证通过', timestamp: '2026-01-01' },
@@ -70,6 +71,19 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
     incarnationId = 'replacement'
     assert.ok(find(await refresh(), 'EmptyState'))
     assert.equal(paths.filter(path => path.includes('/transcript')).length, 3)
+    incarnationId = 'original'
+    const { registerSessionSender } = require('./src/core/sessionSender')
+    const lead = registerSessionSender('@phone', 'lead', () => assert.fail('read-only member'), undefined, client)
+    lead.publish({ incarnationId, members: [{ sessionId: 'child', state: 'waiting_approval', requestIds: ['ask'] }],
+      requests: [{ toolName: 'AskUserQuestion', requestId: 'ask', displayName: 'qa' }], ready: true })
+    assert.ok(find(await refresh(), 'ReadOnlyBar'), 'archive')
+    live = true
+    assert.ok(find(await refresh(), 'Approval'), 'unique legacy session')
+    duplicate = true
+    const ambiguous = await refresh()
+    assert.ok(find(ambiguous, 'ReadOnlyBar'), 'two live agent IDs share one session')
+    assert.equal(find(ambiguous, 'NavBar').props.title, 'qa@board', 'duplicate names need a distinct member title')
+    lead()
     app.phoneInstance = 'b'
     assert.notEqual(entry.render().key, first.key)
     app.phoneBusy = true
@@ -130,6 +144,27 @@ test.each(['desk', '@phone'])('member questions use the leader socket across sep
     const props = { hostId: id, sessionId: 'lead', agentId: 'worker' }
     const decision = () => find(page.render(props), Approval)
     assert.equal(decision(), undefined)
+    const sameName = { ...request, displayName: member.name }
+    const matching = { ...sameName, agentId: member.id, autoAnswerDeadline: Date.now() + 60_000 }
+    lead.publish({ ...decisions, requests: [matching] })
+    const live = decision().props
+    assert.equal(live.request, matching)
+    for (const agentId of ['other', ' ', 7, null]) {
+      lead.publish({ ...decisions, requests: [{ ...sameName, agentId }] })
+      assert.equal(decision(), undefined, 'a matching display name cannot override a conflicting source')
+      assert.equal(live.send({ type: 'ask_user_question_activity', requestId: 'ask' }), false)
+    }
+    const owner = decisions.members[0]
+    for (const members of [[], [{ ...owner, sessionId: 'other' }], [owner, { ...owner, sessionId: 'other' }]]) {
+      lead.publish({ ...decisions, members, requests: [sameName] })
+      assert.equal(decision(), undefined, 'legacy questions still require one verified owner')
+    }
+    lead.publish({ ...decisions, members: [{ ...owner, requestIds: ['ask', 'next'] }],
+      requests: [{ ...sameName, agentId: 'other' }, { ...matching, requestId: 'next' }] })
+    assert.equal(decision().props.request.requestId, 'next', 'another valid question stays reachable')
+    lead.reconnect()
+    assert.equal(decision(), undefined)
+    assert.deepEqual(calls, [])
     lead.publish(decisions)
     assert.ok(decision(), 'the member page and the leader restore separate clients for one pairing')
     const approval = screen(Approval)

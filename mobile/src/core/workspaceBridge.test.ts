@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import type { WorkspaceEvent } from '../../../src/shared/phoneWorkspace'
-import { Drafts } from '../state/storage'
+import { Drafts, type Storage } from '../state/storage'
 import { bytesToBase64 } from './base64'
 import { ApiClient, type FetchAdapter } from './client'
 import { phoneId } from './localRuntime'
@@ -16,14 +16,14 @@ const lan: Host = { ...paired, url: 'http://192.168.1.2:3456', auth: 'lan' }
 const credential = 'fixture-credential'
 const tick = () => Bun.sleep(0)
 
-function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({})) {
+function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({}), drafts = new Drafts()) {
   const events: WorkspaceEvent[] = []
   const actions: unknown[] = []
   const sent: string[] = []
   const connections: Parameters<SocketFactory>[0][] = []
   const sockets: SocketLike[] = []
   const bridge = createWorkspaceBridge({
-    drafts: new Drafts(),
+    drafts,
     client: new ApiClient(host, credential, { fetch }),
     credential,
     projectRoot: '/private/project',
@@ -53,6 +53,252 @@ function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({
   return { ...bridge, events, actions, sent, connections, sockets, send }
 }
 
+function privateStorage() {
+  const records = new Map<string, string>()
+  const writes: string[] = []
+  const storage: Storage = {
+    async getItem(key) { return records.get(key) ?? null },
+    async setItem(key, value) { writes.push(key); records.set(key, value) },
+    async removeItem(key) { records.delete(key) },
+  }
+  return { records, writes, storage }
+}
+
+test('restores desktop preferences, project and session drafts on cold start without leaking host data', async () => {
+  const { records, writes, storage } = privateStorage()
+  const a = workspace(local, undefined, new Drafts(storage))
+  a.send({ type: 'hello' })
+  a.send({ type: 'hello' })
+  await tick()
+  expect(a.events).toHaveLength(1)
+  const tabs = '{"openTabs":[{"sessionId":"private","title":"Private"}],"extension":true}'
+  for (const [key, value] of Object.entries({
+    'agentmates-locale': 'zh-TW', 'agentmates-open-tabs': tabs, 'agentmates-theme': 'dark',
+    'agentmates-h5-token': 'fake-secret', 'unknown': 'nonsync',
+  })) a.send({ type: 'preference', key, value })
+  const attachments = JSON.stringify([{ name: 'long.png', data: 'x'.repeat(2100000) }])
+  a.send({ type: 'draft', origin: 'A', composer: 'first', attachments })
+  a.send({ type: 'draft', origin: 'B', composer: 'second', attachments: '[]' })
+  a.send({ type: 'sessionDraft', sessionId, composer: 'follow-up' })
+  await tick()
+  const fileWrites = writes.filter(key => key.includes('.')).length
+  a.send({ type: 'draft', origin: 'A', composer: 'first edited' })
+  a.dispose()
+  a.send({ type: 'draft', origin: 'A', composer: null })
+  await tick()
+  expect(writes.filter(key => key.includes('.'))).toHaveLength(fileWrites)
+  expect([...records.values()].join('')).not.toMatch(/fake-secret|nonsync|fixture-credential/)
+  const afterRestart = new Drafts(storage)
+  const b = workspace(paired, undefined, afterRestart)
+  b.send({ type: 'hello' })
+  await tick()
+  const desk = b.events[0]
+  if (desk?.type !== 'welcome') throw Error('Missing desk welcome')
+  expect(desk.preferences).toEqual({ 'agentmates-locale': 'zh-TW', 'agentmates-theme': 'dark' })
+  expect(desk.drafts).toBeUndefined()
+  expect(desk.sessionDrafts).toBeUndefined()
+  b.send({ type: 'preference', key: 'agentmates-theme', value: null })
+  b.send({ type: 'draft', origin: 'A', composer: 'desk only' })
+  b.dispose()
+  const restored = workspace(local, undefined, afterRestart)
+  restored.send({ type: 'hello' })
+  await tick()
+  const welcome = restored.events[0]
+  if (welcome?.type !== 'welcome') throw Error('Missing phone welcome')
+  expect(welcome.preferences).toEqual({ 'agentmates-locale': 'zh-TW', 'agentmates-open-tabs': tabs })
+  expect(welcome.drafts?.A).toEqual({ composer: 'first edited', attachments })
+  expect(welcome.drafts?.B?.composer).toBe('second')
+  expect(welcome.activeDraft).toBe('A')
+  expect(welcome.sessionDrafts?.[sessionId]?.composer).toBe('follow-up')
+  restored.send({ type: 'draft', origin: 'B', composer: null })
+  restored.send({ type: 'sessionDraft', sessionId, composer: null })
+  restored.dispose()
+  await afterRestart.removeHost(paired.id)
+  const final = workspace(local, undefined, new Drafts(storage))
+  final.send({ type: 'hello' })
+  await tick()
+  expect(final.events[0]).toMatchObject({ activeDraft: 'A', drafts: { A: { composer: 'first edited' } } })
+  expect([...records.values()].join('')).not.toMatch(/desk only|follow-up|second/)
+  final.dispose()
+})
+
+test.each(['', '/project'])('moves the original project %s to the new session in one commit without copying the attachment', async origin => {
+  const { records, writes, storage } = privateStorage()
+  const page = workspace(local, undefined, new Drafts(storage))
+  page.send({ type: 'hello' })
+  await tick()
+  const attachments = '[{"name":"notes.md"}]'
+  page.send({ type: 'draft', origin, composer: 'submit', attachments })
+  page.send({ type: 'draft', origin: '/other', composer: 'keep', attachments: '["other"]' })
+  await tick()
+  const pending = JSON.stringify({ input: 'submit', pendingFirstSend: true })
+  writes.length = 0
+  page.send({ type: 'sessionDraft', sessionId, fromProject: origin, composer: pending })
+  await tick()
+  expect(writes).toEqual([phoneId])
+  expect(records.size).toBe(3)
+  const next = workspace(local, undefined, new Drafts(storage))
+  next.send({ type: 'hello' })
+  await tick()
+  const welcome = next.events[0]
+  if (welcome?.type !== 'welcome') throw Error('Missing welcome')
+  expect(welcome.drafts).toEqual({ '/other': { composer: 'keep', attachments: '["other"]' } })
+  expect(welcome.activeDraft).toBe('/other')
+  expect(welcome.sessionDrafts).toEqual({ [sessionId]: { composer: pending, attachments } })
+  next.send({ type: 'sessionDraft', sessionId, composer: null })
+  await tick()
+  expect(records.size).toBe(2)
+  expect([...records.values()]).toContain('["other"]')
+})
+
+test('retains the project on a failed transfer and commits its attachment with the recovered editor on retry', async () => {
+  const { records, storage } = privateStorage()
+  const setItem = storage.setItem
+  const warnings: string[] = []
+  const page = workspace(local, undefined, new Drafts(storage, issue => warnings.push(issue)))
+  page.send({ type: 'hello' })
+  await tick()
+  page.send({ type: 'draft', origin: '/my-project', composer: 'original', attachments: '["photo"]' })
+  await tick()
+  const committed = new Map(records)
+  storage.setItem = async () => { throw new Error('disk full') }
+  page.send({ type: 'sessionDraft', sessionId, fromProject: '/my-project', composer: 'pending' })
+  await tick()
+  expect(warnings).toEqual(['save'])
+  expect(records).toEqual(committed)
+  storage.setItem = setItem
+  page.send({ type: 'sessionDraft', sessionId, composer: 'restored' })
+  await tick()
+  const next = workspace(local, undefined, new Drafts(storage))
+  next.send({ type: 'hello' })
+  await tick()
+  expect(next.events[0]).toEqual({
+    type: 'welcome', name: local.name, projectRoot: '/private/project',
+    sessionDrafts: { [sessionId]: { composer: 'restored', attachments: '["photo"]' } },
+  })
+})
+
+test('retries a failed save without losing the last committed draft or orphaning superseded attachments', async () => {
+  const { records, storage } = privateStorage()
+  const write = storage.setItem
+  let full = false
+  let warnings = 0
+  storage.setItem = async (key, value) => {
+    if (full && key === local.id) throw new Error('storage full')
+    await write(key, value)
+  }
+  const a = workspace(local, undefined, new Drafts(storage, () => { warnings++ }))
+  a.send({ type: 'hello' })
+  await tick()
+  const draft = { type: 'draft', origin: 'project' }
+  a.send({ ...draft, composer: 'original', attachments: '["one"]' })
+  await tick()
+  full = true
+  a.send({ ...draft, composer: 'changed', attachments: '["two"]' })
+  await tick()
+  a.send({ ...draft, composer: 'another edit' })
+  await tick()
+  const b = workspace(local, undefined, new Drafts(storage))
+  b.send({ type: 'hello' })
+  await tick()
+  expect(b.events[0]).toMatchObject({ drafts: { project: { composer: 'original', attachments: '["one"]' } } })
+  b.dispose()
+  full = false
+  a.send({ ...draft, composer: 'latest', attachments: '["three"]' })
+  await tick()
+  expect([...records.values()].join('')).not.toMatch(/one|two/)
+  expect(warnings).toBe(1)
+  a.dispose()
+  const c = workspace(local, undefined, new Drafts(storage))
+  c.send({ type: 'hello' })
+  await tick()
+  expect(c.events[0]).toMatchObject({ drafts: { project: { composer: 'latest', attachments: '["three"]' } } })
+  c.dispose()
+})
+
+test('a missing attachment preserves its draft text and the unrelated sessions, with an explicit warning', async () => {
+  const { records, storage } = privateStorage()
+  const a = workspace(local, undefined, new Drafts(storage))
+  a.send({ type: 'hello' })
+  await tick()
+  a.send({ type: 'draft', origin: 'project', composer: 'keep', attachments: '["image"]' })
+  a.send({ type: 'sessionDraft', sessionId, composer: 'other', attachments: '["notes"]' })
+  await tick()
+  a.dispose()
+  records.delete(local.id + '.1')
+  const warnings: string[] = []
+  const b = workspace(local, undefined, new Drafts(storage, reason => warnings.push(reason)))
+  b.send({ type: 'hello' })
+  await tick()
+  expect(b.events[0]).toMatchObject({
+    drafts: { project: { composer: 'keep' } },
+    sessionDrafts: { [sessionId]: { composer: 'other', attachments: '["notes"]' } },
+  })
+  expect(warnings).toEqual(['attachment'])
+  b.dispose()
+})
+
+test('prevents writes on future workspace versions, retries failed reads and preserves unknown fields', async () => {
+  const { records, writes, storage } = privateStorage()
+  const drafts = new Drafts(storage)
+  const document = { version: 2, preferences: { custom: 'value' }, sequence: 0, extension: true,
+    drafts: { project: { composer: 'saved', extra: 1 } }, sessionDrafts: {} }
+  const future = JSON.stringify(document)
+  records.set(paired.id, future)
+  const a = workspace(paired, undefined, drafts)
+  a.send({ type: 'hello' })
+  await tick()
+  a.send({ type: 'draft', origin: 'project', composer: 'ignored' })
+  expect(a.actions).toEqual([false])
+  expect(a.events).toEqual([])
+  expect(records.get(paired.id)).toBe(future)
+  expect(writes).toEqual([])
+  a.dispose()
+  records.set(paired.id, JSON.stringify({ ...document, version: 1 }))
+  const b = workspace(paired, undefined, drafts)
+  b.send({ type: 'hello' })
+  await tick()
+  expect(b.events[0]).toMatchObject({ drafts: { project: { composer: 'saved' } } })
+  b.send({ type: 'draft', origin: 'project', composer: 'updated' })
+  await tick()
+  expect(JSON.parse(records.get(paired.id)!)).toMatchObject({
+    extension: true, preferences: { custom: 'value' }, drafts: { project: { composer: 'updated', extra: 1 } },
+  })
+  b.dispose()
+})
+
+test('a superseded view and a removed device cannot restore or persist a late change', async () => {
+  const drafts = new Drafts()
+  const first = workspace(paired, undefined, drafts)
+  first.send({ type: 'hello' })
+  const second = workspace(paired, undefined, drafts)
+  second.send({ type: 'hello' })
+  second.send({ type: 'draft', origin: '/repo', composer: 'new' })
+  first.send({ type: 'draft', origin: '/repo', composer: 'late' })
+  const active = workspace(paired, undefined, drafts)
+  active.send({ type: 'hello' })
+  expect(active.events[0]).toMatchObject({ drafts: { '/repo': { composer: 'new' } } })
+  await drafts.removeHost(paired.id)
+  active.send({ type: 'draft', origin: '/repo', composer: 'late' })
+  const next = workspace(paired, undefined, drafts)
+  next.send({ type: 'hello' })
+  expect(JSON.stringify(next.events)).not.toContain('late')
+  for (const page of [first, second, active, next]) page.dispose()
+})
+
+test('an old view disposed during storage recovery cannot deliver its welcome', async () => {
+  const { storage } = privateStorage()
+  let resume!: () => void
+  const pending = new Promise<void>(resolve => { resume = resolve })
+  storage.getItem = async () => { await pending; return null }
+  const page = workspace(local, undefined, new Drafts(storage))
+  page.send({ type: 'hello' })
+  page.dispose()
+  resume()
+  await tick()
+  expect(page.events).toEqual([])
+})
+
 test('only the connected workspace can navigate the native device, file and settings screens', () => {
   const page = workspace(local)
   page.receive('{')
@@ -71,6 +317,26 @@ test('only the connected workspace can navigate the native device, file and sett
   page.dispose()
   page.send({ type: 'navigate', page: 'phone' })
   expect(page.actions).toEqual([true, false, 'hosts', 'settings', 'dashboard', 'phone', sessionId, false])
+})
+
+test('phone memory stays on this device while usage belongs to the selected host', async () => {
+  for (const host of [local, lan, paired]) {
+    const calls: string[] = []
+    const page = workspace(host, async url => {
+      calls.push(url)
+      return Response.json({})
+    })
+    page.send({ type: 'hello' })
+    page.send({ type: 'request', id: 1, method: 'GET', path: '/api/activity-stats/7d' })
+    page.send({ type: 'request', id: 2, method: 'GET', path: '/api/memory/projects?cwd=%2Fprivate%2Fproject' })
+    page.send({ type: 'request', id: 3, method: 'PUT', path: '/api/memory/file', body: { projectId: 'demo' } })
+    page.send({ type: 'request', id: 4, method: 'DELETE', path: '/api/memory/file' })
+    await tick()
+    const allowed = ['/api/activity-stats/7d']
+    if (host === local) allowed.push('/api/memory/projects?cwd=%2Fprivate%2Fproject', '/api/memory/file')
+    expect(calls).toEqual(allowed.map(path => host.url + path))
+    page.dispose()
+  }
 })
 
 test('only a workspace session and a literal relative file can reach the native reader', async () => {
@@ -125,6 +391,39 @@ test('a request is authenticated only by the selected host and never replayed', 
   expect(page.events.filter(e => e.type === 'response' && e.status === 404)).toHaveLength(11)
   expect(JSON.stringify(page.events)).not.toContain(credential)
   page.dispose()
+})
+
+test('team recovery forwards the original request once to the phone or LAN host and returns the paused roster', async () => {
+  const path = '/api/teams/review%20team/plan/recover'
+  const body = { sessionId, planId: 'plan', incarnationId: 'run', expectedRevision: 3, requestId: 'recover-once' }
+  const result = {
+    plan: { sessionId, planId: 'plan', incarnationId: 'run', revision: 4, state: 'running' },
+    control: { revision: 1, state: 'paused', members: [{ id: 'worker', sessionId: 'worker-cli', selectable: true }] },
+  }
+  for (const host of [local, lan]) {
+    const calls: Parameters<FetchAdapter>[] = []
+    const page = workspace(host, async (...args) => {
+      calls.push(args)
+      return Response.json(result)
+    })
+    try {
+      page.send({ type: 'hello' })
+      const request = { type: 'request', id: 1, method: 'POST', path, body }
+      page.send(request)
+      page.send(request)
+      page.send({ ...request, id: 2, method: 'PATCH' })
+      page.send({ ...request, id: 3, path: path + '/extra' })
+      await tick()
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatchObject([host.url + path, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + credential }, body: JSON.stringify(body),
+      }])
+      expect(page.events).toContainEqual({ type: 'response', id: 1, status: 200, body: result })
+      expect(page.events.filter(event => event.type === 'response' && event.status === 404)).toHaveLength(2)
+    } finally {
+      page.dispose()
+    }
+  }
 })
 
 test('restores public workflow history through the paired session without a global history request', async () => {
@@ -500,6 +799,32 @@ test('a delayed native close and a synchronous tunnel close each acknowledge onc
   finish({ code: 1000 })
   expect(page.events.slice(1)).toEqual([{ type: 'closed', id: 2 }, { type: 'closed', id: 1 }])
   page.dispose()
+})
+
+test('a 900 KiB question image exceeds the remote frame budget before the native write', () => {
+  const data = JSON.stringify({
+    type: 'permission_response', requestId: 'q', allowed: true,
+    updatedInput: { answers: { Which: '蓝色' } },
+    attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,' + btoa('x'.repeat(900 * 1024)) }],
+  })
+  for (const host of [paired, lan, local]) {
+    const page = workspace(host)
+    try {
+      page.send({ type: 'hello' })
+      page.send({ type: 'connect', id: 1, sessionId })
+      page.sockets[0]!.onopen?.()
+      page.send({ type: 'send', id: 1, data })
+      if (host.auth === 'remote') {
+        expect(page.sent).toHaveLength(0)
+        expect(page.events.slice(1)).toEqual([{ type: 'open', id: 1 }, { type: 'closed', id: 1 }])
+      } else {
+        expect(page.sent).toEqual([data])
+        expect(page.sockets[0]!.readyState).toBe(1)
+      }
+    } finally {
+      page.dispose()
+    }
+  }
 })
 
 test('the public link rejects a 1 MiB UTF-8 frame while local delivery allows it once', () => {

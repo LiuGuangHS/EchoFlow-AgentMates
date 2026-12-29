@@ -12,7 +12,7 @@ import {
 import { openBrowser } from '../../utils/browser.js'
 import { execFileNoThrow } from '../../utils/execFileNoThrow.js'
 import { logError } from '../../utils/log.js'
-import type { Workflow } from './types.js'
+import type { AuthType, Workflow } from './types.js'
 
 async function createWorkflowFile(
   repoName: string,
@@ -116,7 +116,7 @@ export async function setupGitHubActions(
   updateProgress: () => void,
   skipWorkflow = false,
   selectedWorkflows: Workflow[],
-  authType: 'api_key' | 'oauth_token',
+  authType: AuthType,
   context?: {
     useCurrentRepo?: boolean
     workflowExists?: boolean

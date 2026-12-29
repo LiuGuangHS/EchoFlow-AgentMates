@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const sessionsApiMock = vi.hoisted(() => ({
   delete: vi.fn(() => Promise.resolve()),
@@ -15,8 +15,9 @@ import { wsManager } from '../api/websocket'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
-import { closeTabsWithPolicy, reopenClosedSessionTab } from './tabClose'
+import { captureTabStopTargets, closeTabsWithPolicy, getRunningSessionIds, reopenClosedSessionTab } from './tabClose'
 import { useTabStore } from './tabStore'
+import { useTeamPlanStore, type TeamPlanEntry } from './teamPlanStore'
 import { useUIStore } from './uiStore'
 
 const initialSessionState = useSessionStore.getState()
@@ -67,6 +68,110 @@ beforeEach(() => {
 })
 
 describe('Stop & Close', () => {
+  describe('team and turn ownership', () => {
+    const runtime = { providerId: 'fixture', modelId: 'model' }
+    function showTeam(incarnationId = 'run', revision = 1, requestId = 'approve') {
+      const entry: TeamPlanEntry = {
+        plan: {
+          schemaVersion: 1, planId: 'plan', sessionId: 'lead', teamName: 'team', incarnationId,
+          revision: 3, state: 'running', workDir: '/fixture', createdAt: 1, updatedAt: 3,
+          leaderRuntime: runtime, members: [], tasks: [],
+          approvedSnapshot: { requestId, revision: 1, approvedAt: 2, leaderRuntime: runtime, members: [], tasks: [] },
+        },
+        control: { revision, state: 'running', members: [
+          { id: 'a', name: 'Worker', sessionId: 'a1', state: 'running', runtime, selectable: false, requestIds: [] },
+        ] },
+        loading: false, busy: false, error: null, conflict: false,
+      }
+      useTeamPlanStore.setState({ bySession: { lead: entry } })
+    }
+
+    beforeEach(() => {
+      openPlaceholder('lead', { connectionState: 'connected' })
+      showTeam()
+      vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      useTeamPlanStore.setState({ bySession: {} })
+    })
+
+    it.each(['replacement', 'resume', 'completed pause'])('retires an old confirmation after a %s', change => {
+      const targets = captureTabStopTargets(['lead'])
+      if (change === 'replacement') showTeam('other')
+      if (change === 'resume') showTeam('run', 3)
+      if (change === 'completed pause') {
+        const entry = useTeamPlanStore.getState().bySession.lead!
+        useTeamPlanStore.setState({ bySession: { lead: {
+          ...entry, control: { revision: 1, state: 'partial', members: [
+            { ...entry.control!.members[0]!, state: 'paused', selectable: true },
+          ] },
+        } } })
+      }
+      closeTabsWithPolicy(useTabStore.getState().tabs, ['lead'], true, targets)
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(useUIStore.getState().addToast).toHaveBeenCalledTimes(1)
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe('lead')
+    })
+
+    it.each(['replacement', 'approval', 'resume', 'turn', 'preparing', 'permission', 'refresh'])('checks the accepted target before closing after %s', async change => {
+      const targets = captureTabStopTargets(['lead'])
+      closeTabsWithPolicy(useTabStore.getState().tabs, ['lead'], true, targets)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith('lead', {
+        type: 'stop_generation', target: { sessionId: 'lead', turnId: null, team: {
+          planId: 'plan', incarnationId: 'run', approval: { requestId: 'approve', revision: 1 },
+        } },
+      })
+      if (change === 'replacement') showTeam('other')
+      if (change === 'approval') showTeam('run', 1, 'retry')
+      if (change === 'resume') showTeam('run', 3)
+      if (change === 'refresh') showTeam()
+      useChatStore.getState().handleServerMessage('lead', { type: 'stop_accepted' })
+      if (change === 'preparing') useChatStore.getState().setPreparingTurn('lead', true)
+      if (change === 'permission') {
+        useChatStore.getState().handleServerMessage('lead', {
+          type: 'permission_request', requestId: 'fresh', toolName: 'Read', input: { path: 'fixture' },
+        })
+      }
+      if (change === 'turn') {
+        useChatStore.setState({ sessions: { lead: {
+          ...createDefaultSessionState(), connectionState: 'connected', chatState: 'thinking', stopTurnId: 'next',
+        } } })
+      }
+      await Promise.resolve()
+      expect(wsManager.send).toHaveBeenCalledTimes(1)
+      expect(disconnectSession).toHaveBeenCalledTimes(change === 'refresh' ? 1 : 0)
+      expect(useTabStore.getState().tabs).toHaveLength(change === 'refresh' ? 0 : 1)
+      if (change === 'turn') expect(useChatStore.getState().sessions.lead?.stopTurnId).toBe('next')
+      if (change === 'permission') expect(useChatStore.getState().sessions.lead?.pendingPermission?.requestId).toBe('fresh')
+    })
+
+    it.each([true, false])('protects a sibling that started during confirmation (stop=%s)', async stop => {
+      useTabStore.getState().openTab('other', 'Other')
+      const tabs = useTabStore.getState().tabs
+      const ids = getRunningSessionIds(tabs)
+      const targets = captureTabStopTargets(ids)
+      useChatStore.setState({ sessions: { ...useChatStore.getState().sessions, other: {
+        ...createDefaultSessionState(), connectionState: 'connected', chatState: 'thinking', stopTurnId: 'new',
+      } } })
+      closeTabsWithPolicy(tabs, ids, stop, stop ? targets : undefined)
+      if (!stop) {
+        expect(wsManager.send).not.toHaveBeenCalled()
+        expect(disconnectSession).not.toHaveBeenCalled()
+        expect(useTabStore.getState().tabs).toHaveLength(0)
+        return
+      }
+      useChatStore.getState().handleServerMessage('lead', { type: 'stop_accepted' })
+      await Promise.resolve()
+      expect(wsManager.send).toHaveBeenCalledTimes(1)
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('lead')
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['other'])
+    })
+  })
+
   it.each(['accepted', 'refused'] as const)('waits for a targeted Stop to be %s before closing the tab', async outcome => {
     const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
     const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})

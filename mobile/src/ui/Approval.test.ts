@@ -50,7 +50,28 @@ test('Approval unlocks only its definite rejection, not unrelated errors or unce
     props.request = { ...props.request, requestId: 'next' }
     render()
     assert.equal(render().sent, false, 'a new owner request starts actionable')
+    props.request = { ...props.request, toolName: 'AskUserQuestion', agentId: 'sam@alpha' }
+    for (const fields of [{ submitting: true }, { agentId: '' }, { agentId: null }, { requestId: ' ' }]) {
+      const request = props.request
+      props.request = { ...request, ...fields }
+      const locked = render()
+      assert.equal(locked.ready, false)
+      assert.equal(locked.signalActivity(), false)
+      assert.equal(locked.submit({ answer: 'stale' }), false)
+      assert.equal(locked.discuss('stale'), false)
+      props.request = request
+    }
+    props.ready = false
+    assert.equal(render().signalActivity(), false)
+    assert.equal(render().submit({ answer: 'offline' }), false)
     assert.equal(sends, 2)
+    props.ready = true
+    assert.equal(render().submit({ answer: 'yes' }), true)
+    props.request = { ...props.request, agentId: 'sam@beta' }
+    assert.equal(render().sent, true, 'changing the visible source cannot release a pending handoff')
+    assert.equal(render().signalActivity(), false)
+    assert.equal(render().submit({ answer: 'no' }), false)
+    assert.equal(sends, 3)
   `
   const file = join(dir, 'render.ts')
   writeFileSync(file, script)

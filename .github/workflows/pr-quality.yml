@@ -27,6 +27,7 @@ jobs:
       required_approval_labels: ${{ steps.policy.outputs.required_approval_labels || steps.metadata.outputs.required_approval_labels }}
       desktop_checks: ${{ steps.policy.outputs.desktop_checks }}
       mobile_checks: ${{ steps.policy.outputs.mobile_checks }}
+      mobile_runtime_smoke: ${{ steps.policy.outputs.mobile_runtime_smoke }}
       server_checks: ${{ steps.policy.outputs.server_checks }}
       skill_tests: ${{ steps.policy.outputs.skill_tests }}
       swift_checks: ${{ steps.policy.outputs.swift_checks }}
@@ -273,6 +274,13 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Run offline mobile checks
         run: bun run check:mobile
+      - name: Install adapter dependencies for the compiled server
+        if: needs.scope-plan.outputs.mobile_runtime_smoke != 'false'
+        working-directory: adapters
+        run: bun install --frozen-lockfile
+      - name: Exercise the compiled Linux mobile runtime
+        if: needs.scope-plan.outputs.mobile_runtime_smoke != 'false'
+        run: bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts
 
   # Sharded for wall time, not selection: every root test file runs in exactly one
   # shard. One runner took ~9 minutes for ~770 per-file test processes.

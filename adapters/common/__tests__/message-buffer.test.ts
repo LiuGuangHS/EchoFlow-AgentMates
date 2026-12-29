@@ -65,6 +65,39 @@ describe('MessageBuffer', () => {
     expect(flushed.length).toBe(0)
   })
 
+  it('finishes a streaming parser after an in-flight flush consumed the final delta', async () => {
+    const held = Promise.withResolvers<void>()
+    const calls: Array<[string, boolean]> = []
+    const buf = new MessageBuffer(async (text, complete) => {
+      calls.push([text, complete])
+      if (!complete) await held.promise
+    }, 10000, 1, { flushEmptyOnComplete: true })
+    buf.append('last')
+    await Promise.resolve()
+    const completing = buf.complete()
+    held.resolve()
+    await completing
+    expect(calls).toEqual([['last', false], ['', true]])
+  })
+
+  it('detaches unflushed text without reclaiming a submitted chunk', async () => {
+    const held = Promise.withResolvers<void>()
+    const sent: string[] = []
+    const buf = new MessageBuffer(async text => {
+      sent.push(text)
+      await held.promise
+    }, 10000, 5)
+    buf.append('submitted')
+    await Promise.resolve()
+    buf.append('tail')
+    const remaining = buf.takePending()
+    held.resolve()
+    await buf.complete()
+    expect(remaining).toBe('tail')
+    expect(sent).toEqual(['submitted'])
+    expect(buf.takePending()).toBe('')
+  })
+
   it('waits for an in-flight flush before complete resolves', async () => {
     let releaseFlush!: () => void
     let flushStarted = false

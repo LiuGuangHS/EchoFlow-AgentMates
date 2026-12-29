@@ -7,7 +7,9 @@ import {
   __persistCliTaskNotificationForTests,
   __resetWebSocketHandlerStateForTests,
 } from '../ws/handler.js'
-import { SessionService, sessionService } from '../services/sessionService.js'
+import { createLocalIndexCoordinator } from '../services/localIndex/coordinator.js'
+import { readSessionEntriesByLocator } from '../services/localIndex/sessionEntries.js'
+import { SessionService, sessionService, type SessionTaskNotification } from '../services/sessionService.js'
 
 describe('background task notification persistence', () => {
   let configDir = ''
@@ -42,7 +44,7 @@ describe('background task notification persistence', () => {
     const original = entries.map(entry => JSON.stringify(entry)).join('\n') + '\n'
     await fs.writeFile(transcriptPath, original)
     const service = new SessionService()
-    const expected = [
+    const expected: SessionTaskNotification[] = [
       { taskId: 'first', toolUseId: 'tool-1', status: 'failed' },
       { taskId: 'second', toolUseId: 'tool-2', status: 'completed' },
       { taskId: 'third', toolUseId: 'tool-3', status: 'completed' },
@@ -50,27 +52,32 @@ describe('background task notification persistence', () => {
     expect(await service.getSessionTaskNotifications(sessionId)).toEqual(expected)
     expect((await service.getSessionHistory(sessionId)).taskNotifications).toEqual(expected)
     expect((await service.getSessionHistoryPage(sessionId, { full: true })).taskNotifications).toEqual(expected)
-    let requestedTypes: string[] = []
-    const indexed = new SessionService({
-      getMode: () => 'on',
-      getPublicStatus: () => ({ state: 'ready' }),
-      isSessionScopeReady: () => true,
-      getSessionEntryLocators: (_file: string, types: string[]) => {
-        requestedTypes = types
-        return { entries: entries.map((entry, ordinal) => ({ ordinal, entryType: entry.type })) }
-      },
-    } as never, {
-      targetedEntryReader: async ({ page }) => ({
-        entries: page.entries.filter(locator => requestedTypes.includes(locator.entryType)).map(locator => entries[locator.ordinal]!),
-        bytesRead: 0,
-        rangesRead: 1,
-      }),
+    const index = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
     })
-    spyOn(indexed, 'findSessionFile').mockResolvedValue({ filePath: transcriptPath, projectDir: '-tmp-legacy-notifications' })
-    expect(await indexed.getSessionTaskNotifications(sessionId)).toEqual(expected)
-    expect(requestedTypes).toContain('echoflow-code-task-notification')
-    expect(requestedTypes).toContain('cc-haha-task-notification')
-    expect(requestedTypes).toContain('agentmates-task-notification')
+    try {
+      await index.start()
+      const deadline = Date.now() + 3000
+      while (index.getPublicStatus().state === 'building' && Date.now() < deadline) await Bun.sleep(10)
+      expect(index.getPublicStatus().state).toBe('ready')
+      const locators = spyOn(index, 'getSessionEntryLocators')
+      let indexedEntries = 0
+      const indexed = new SessionService(index, {
+        targetedEntryReader: async options => {
+          const result = await readSessionEntriesByLocator(options)
+          indexedEntries = result?.entries.length ?? 0
+          return result
+        },
+      })
+      expect(await indexed.getSessionTaskNotifications(sessionId)).toEqual(expected)
+      expect(indexedEntries).toBe(entries.length)
+      const requestedTypes = locators.mock.calls[0]?.[1] ?? []
+      expect(requestedTypes).toContain('echoflow-code-task-notification')
+      expect(requestedTypes).toContain('cc-haha-task-notification')
+      expect(requestedTypes).toContain('agentmates-task-notification')
+    } finally {
+      await index.stop()
+    }
     expect(await fs.readFile(transcriptPath, 'utf8')).toBe(original)
   })
 

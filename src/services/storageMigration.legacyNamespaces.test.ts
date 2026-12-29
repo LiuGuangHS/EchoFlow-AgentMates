@@ -7,6 +7,7 @@ import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/ec
 import { openLocalIndexDatabase } from '../server/services/localIndex/database'
 import { getLocalIndexDatabasePath } from '../server/services/localIndex/config'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
+import type { ArchiveState } from '../utils/sessionArchiveData'
 import { readSessionArchiveRetentionIds, readSessionArchiveSnapshot, resolveSessionArchive } from '../utils/sessionArchiveStore'
 import { completeStorageMigration, executeStorageMigration, prepareStorageMigration, recoverStorageMigration, type StorageMigrationHooks } from './storageMigration'
 
@@ -127,7 +128,11 @@ test('merges disjoint archive records and preserves both legacy completion recei
   const f = await fixture()
   await archiveTarget(f)
   const from = { schemaVersion: 0, sessions: { restored: { archived: false, extension: 'source' } }, sourceField: 1 }
-  const into = { schemaVersion: 1, sessions: { archived: { archived: true, extension: 'target' } }, targetField: 2 }
+  const into = {
+    schemaVersion: 1,
+    sessions: { archived: { archived: true, extension: 'target' } },
+    targetField: 2,
+  } satisfies ArchiveState
   const marker = { schemaVersion: 1, archiveStateRequired: true }
   const sourceState = path.join(f.legacy, archiveName)
   const targetState = path.join(f.binding.internalDir, archiveName)

@@ -1,6 +1,6 @@
-import { beforeEach, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePreviewSelectionStore, MAX_PREVIEW_SELECTIONS } from '../../stores/previewSelectionStore'
-import { discardNavigatedBrowserSelections, handleBrowserSelectionEvent } from './browserSelections'
+import { discardBrowserSelections, discardNavigatedBrowserSelections, handleBrowserSelectionEvent } from './browserSelections'
 
 const { sendMessage, message, addToast } = vi.hoisted(() => ({ sendMessage: vi.fn(), message: vi.fn(async () => ({ ok: true })), addToast: vi.fn() }))
 vi.mock('../../stores/chatStore', () => ({ useChatStore: { getState: () => ({ sendMessage }) } }))
@@ -10,8 +10,56 @@ vi.mock('./browserHost', () => ({ workspaceBrowserHost: { message } }))
 beforeEach(() => {
   usePreviewSelectionStore.setState({ bySession: {} })
   sendMessage.mockClear()
-  message.mockClear()
+  message.mockReset()
   addToast.mockClear()
+})
+
+describe('discarding a selection draft', () => {
+  function queue(id: string) {
+    handleBrowserSelectionEvent('task', 'page', {
+      type: 'selection', persistent: true, payload: {
+        pageUrl: 'https://example.test/', delivery: 'queue', draftItemId: id,
+        element: { selector: '#' + id, tag: 'p', classes: [] },
+      },
+    })
+  }
+
+  it.each(['exit-picker', 'clear-selection-draft'])('retains the batch and allows retry after a failed %s', async step => {
+    queue('one')
+    const draft = usePreviewSelectionStore.getState().bySession.page
+    if (step === 'clear-selection-draft') message.mockResolvedValueOnce({ ok: true })
+    message.mockRejectedValueOnce(new Error('host denied cleanup'))
+    await discardBrowserSelections('page')
+    expect(usePreviewSelectionStore.getState().bySession.page).toBe(draft)
+    expect(message).toHaveBeenLastCalledWith('page', { v: 1, type: step })
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', message: expect.stringContaining('host denied cleanup') }))
+    await discardBrowserSelections('page')
+    expect(usePreviewSelectionStore.getState().bySession.page).toBeUndefined()
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('does not clear a replacement with the same item id while waiting for the host', async () => {
+    queue('one')
+    const original = usePreviewSelectionStore.getState().bySession.page
+    const discard = discardBrowserSelections('page')
+    usePreviewSelectionStore.getState().clear('page')
+    queue('one')
+    const replacement = usePreviewSelectionStore.getState().bySession.page
+    expect(replacement).not.toBe(original)
+    await discard
+    expect(message).toHaveBeenCalledTimes(1)
+    expect(usePreviewSelectionStore.getState().bySession.page).toBe(replacement)
+  })
+
+  it('rejects reentrant clears for the same page', async () => {
+    queue('one')
+    await Promise.all([discardBrowserSelections('page'), discardBrowserSelections('page')])
+    expect(message.mock.calls).toEqual([
+      ['page', { v: 1, type: 'exit-picker' }],
+      ['page', { v: 1, type: 'clear-selection-draft' }],
+    ])
+    expect(usePreviewSelectionStore.getState().bySession.page).toBeUndefined()
+  })
 })
 
 it('preserves direct send with its annotated screenshot', () => {

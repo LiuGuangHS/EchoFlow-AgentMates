@@ -88,6 +88,9 @@ test('worker parent and direct responses share the same uncertain owner', () => 
   ;(service as any).sessions.set('worker', child)
   expect(() => service.respondToPermission('session-1', 'req-1', true)).toThrow('worker send failed')
   expect(service.getPendingPermissionRequests('session-1')).toHaveLength(1)
+  expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(true)
+  expect(service.isPermissionResponsePending('worker', 'req-1')).toBe(true)
+  expect(service.isPermissionResponsePending('session-1', 'other')).toBe(false)
   expect(() => service.respondToPermission('worker', 'req-1', true)).toThrow('outcome is uncertain')
   expect(() => service.respondToPermission('session-1', 'req-1', false)).toThrow('outcome is uncertain')
   expect(sends).toBe(1)
@@ -121,6 +124,93 @@ test('successful responses clear pending and cannot be replayed or submitted aga
   expect(service.getPendingPermissionRequests('session-1')).toEqual([])
   expect(service.respondToPermission('session-1', 'req-1', false)).toBe(false)
   expect(sent).toHaveLength(1)
+})
+
+test('a successful SDK send only retires the request it claimed', () => {
+  const replacement = { toolName: 'Read', input: { file_path: '/replacement' } }
+  let sends = 0
+  const { service, session } = createPendingService(() => {
+    sends++
+    service.handleSdkPayload('session-1', permissionPayload)
+    expect(session.pendingPermissionRequests.get('req-1')?.input.file_path).toBe('/fixture')
+    session.pendingPermissionRequests.set('req-1', replacement)
+    return -1
+  })
+  service.respondToPermission('session-1', 'req-1', true)
+  expect(session.pendingPermissionRequests.get('req-1')).toBe(replacement)
+  expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(true)
+  expect(() => service.respondToPermission('session-1', 'req-1', true)).toThrow('outcome is uncertain')
+  expect(sends).toBe(1)
+})
+
+test.each(['worker', 'lead'])('a shared ID cannot redirect a decision or activity to the first worker (%s)', async second => {
+  const sent: string[] = []
+  const { service, session } = createPendingService(() => { sent.push('lead') })
+  session.pendingPermissionRequests.clear()
+  const sessions = (service as any).sessions
+  const settings = spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+  const payload = JSON.stringify({
+    type: 'control_request', request_id: 'req-1',
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: {} },
+  })
+  const otherId = second === 'worker' ? 'beta' : 'session-1'
+  try {
+    for (const id of ['alpha', otherId]) {
+      if (id !== 'session-1') sessions.set(id, {
+        ...session, pendingPermissionRequests: new Map(), sdkSocket: { send() { sent.push(id) } },
+        teamWorker: { parentSessionId: 'session-1', teamName: id, name: 'sam' },
+      })
+      service.handleSdkPayload(id, payload)
+    }
+    await Promise.resolve()
+    service.cancelAutoQuestionAnswer('session-1', 'req-1')
+    expect(service.getPendingPermissionRequests('session-1').map(row => row.autoAnswerDeadline))
+      .toEqual([expect.any(Number), expect.any(Number)])
+    expect(service.getPendingPermissionToolName('session-1', 'req-1')).toBeUndefined()
+    expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(true)
+    expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
+    expect(sent).toEqual([])
+    expect(service.respondToPermission('alpha', 'req-1', false)).toBe(true)
+    sessions.delete('alpha')
+    expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
+    expect(service.getPendingPermissionRequests('session-1')).toHaveLength(1)
+    expect(sent).toEqual(['alpha'])
+  } finally {
+    settings.mockRestore()
+    for (const holder of sessions.values()) (service as any).clearSessionAutoAnswerWaits(holder)
+  }
+})
+
+test('a stop refusal belongs to the sending SDK even when a worker is waiting on the same ID', () => {
+  const sent: string[] = []
+  const { service, session } = createPendingService(() => { sent.push('lead') })
+  ;(service as any).sessions.set('worker', {
+    ...session, teamWorker: { parentSessionId: 'session-1', teamName: 'fixture', name: 'reader' },
+    sdkSocket: { send() { sent.push('worker') } },
+  })
+  session.pendingPermissionRequests = new Map()
+  service.handleSdkPayload('session-1', permissionPayload, { canAcceptPermissionRequest: () => false })
+  expect(service.getPendingPermissionRequests('worker')).toHaveLength(1)
+  expect(sent).toEqual(['lead'])
+})
+
+test('a surviving worker keeps only the unambiguous lead decisions after the lead exits', () => {
+  const sent: string[] = []
+  const { service, session } = createPendingService()
+  const sessions = (service as any).sessions
+  sessions.set('worker', {
+    ...session, pendingPermissionRequests: new Map(),
+    teamWorker: { parentSessionId: 'session-1', teamName: 'fixture', name: 'reader' },
+    sdkSocket: { send(line: string) { sent.push(JSON.parse(line).response.request_id) } },
+  })
+  service.handleSdkPayload('worker', permissionPayload)
+  service.handleSdkPayload('worker', permissionPayload.replace('req-1', 'unique'))
+  sessions.delete('session-1')
+  service.handleSdkPayload('worker', permissionPayload)
+  expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
+  expect(service.respondToPermission('session-1', 'unique', true)).toBe(true)
+  expect(service.respondToPermission('worker', 'req-1', false)).toBe(true)
+  expect(sent).toEqual(['unique', 'req-1'])
 })
 
 test('a dropped approval can be answered again but backpressure consumes exactly one response', () => {
@@ -226,7 +316,7 @@ test('missing sessions still return false', () => {
   expect(new ConversationService().respondToPermission('missing', 'req-1', true)).toBe(false)
 })
 
-test('uncertain automatic answers retain pending without repeating model decisions or losing their marker', async () => {
+test.each(['uncertain', 'dropped'])('%s automatic answers retain pending without repeating model decisions or losing their marker', async outcome => {
   const settings = spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
   const history = spyOn(sessionService, 'getSessionHistoryPage').mockResolvedValue({ messages: [{ type: 'user', content: 'Choose local scope.' }] } as never)
   const launch = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
@@ -235,15 +325,24 @@ test('uncertain automatic answers retain pending without repeating model decisio
   const sent: any[] = []
   const { service, session, request } = createPendingService(line => {
     sent.push(JSON.parse(line))
+    if (outcome === 'dropped') return sent.length === 1 ? 0 : -1
     throw new Error('fixture send failed after receipt')
   })
+  const observed: unknown[] = []
+  service.onOutput('session-1', event => observed.push(event))
   Object.assign(request, {
     toolName: 'AskUserQuestion',
+    autoAnswerDeadline: Date.now() - 1,
     input: { questions: [{ question: 'Scope', options: [{ label: 'Local', description: 'Local scope' }, { label: 'Global', description: 'Global scope' }] }], metadata: { source: 'fixture' } },
   })
   try {
     await (service as any).autoAnswerQuestion('session-1', session, 'req-1', request)
-    expect(service.getPendingPermissionRequests('session-1')).toHaveLength(1)
+    expect(service.getPendingPermissionRequests('session-1')).toMatchObject([{ requestId: 'req-1', autoAnswerDeadline: null }])
+    expect(observed).toEqual([expect.objectContaining({
+      type: 'control_request', request_id: 'req-1',
+      request: expect.objectContaining({ auto_answer_deadline: null, input: request.input }),
+    })])
+    expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(outcome === 'uncertain')
     expect(sent[0].response.response.updatedInput.metadata).toEqual({ source: 'fixture', autoAnswered: true })
     service.refreshAutoQuestionSettings()
     await (service as any).scheduleAutoQuestionAnswer('session-1', session, 'req-1', request)
@@ -251,13 +350,105 @@ test('uncertain automatic answers retain pending without repeating model decisio
     expect((request as any).autoAnswerTimer).toBeUndefined()
     expect(decision).toHaveBeenCalledTimes(1)
     expect(sent).toHaveLength(1)
+    if (outcome === 'dropped') {
+      service.handleSdkPayload('session-1', JSON.stringify({
+        type: 'control_request', request_id: 'req-1',
+        request: { subtype: 'can_use_tool', tool_name: request.toolName, input: request.input },
+      }))
+      await Promise.resolve()
+      expect(service.getPendingPermissionRequests('session-1')[0]?.autoAnswerDeadline).toBeNull()
+      expect(service.respondToPermission('session-1', 'req-1', false)).toBe(true)
+      expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
+      expect(sent.map(frame => frame.response.response.behavior)).toEqual(['allow', 'deny'])
+    }
   } finally {
     ;(service as any).clearAutoAnswerWait(request)
+    ;(service as any).clearAutoAnswerWait(session.pendingPermissionRequests.get('req-1'))
     settings.mockRestore()
     history.mockRestore()
     launch.mockRestore()
     decision.mockRestore()
     warning.mockRestore()
+  }
+})
+
+test.each(['throw', 'drop'])('an SDK terminal received inside a failed send cannot resurrect the question (%s)', outcome => {
+  const cancel = { type: 'control_cancel_request', request_id: 'req-1' }
+  const { service, request } = createPendingService(() => {
+    service.handleSdkPayload('session-1', JSON.stringify(cancel))
+    if (outcome === 'drop') return 0
+    throw new Error('late failure')
+  })
+  Object.assign(request, { toolName: 'AskUserQuestion', autoAnswerDeadline: Date.now() })
+  const observed: unknown[] = []
+  service.onOutput('session-1', event => observed.push(event))
+  const respond = () => service.respondToPermission('session-1', 'req-1', true)
+  if (outcome === 'throw') expect(respond).toThrow('late failure')
+  else expect(respond()).toBe(false)
+  service.handleSdkPayload('session-1', permissionPayload)
+  expect(observed).toEqual([cancel])
+  expect(service.getPendingPermissionRequests('session-1')).toEqual([])
+  expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(false)
+})
+
+test('a refreshed question preserves manual control and replaces the input used to check late attachments', () => {
+  const { service, session, request } = createPendingService(() => 0)
+  Object.assign(request, { toolName: 'AskUserQuestion', input: { version: 1 } })
+  expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
+  service.handleSdkPayload('session-1', JSON.stringify({
+    type: 'control_request', request_id: 'req-1',
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { version: 2 } },
+  }))
+  expect(session.pendingPermissionRequests.get('req-1')?.input).not.toBe(request.input)
+  expect(service.getPendingPermissionRequests('session-1')).toMatchObject([{
+    requestId: 'req-1', input: { version: 2 }, autoAnswerDeadline: null,
+  }])
+})
+
+test.each(['timeout', 'replacement'])('an automatic decision leaves the live question actionable after %s', async outcome => {
+  const checked = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const enabled = { autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never
+  const settings = spyOn(SettingsService.prototype, 'getUserSettings')
+    .mockResolvedValueOnce(enabled)
+    .mockImplementationOnce(async () => {
+      checked.resolve()
+      await resume.promise
+      return enabled
+    })
+  const history = spyOn(sessionService, 'getSessionHistoryPage').mockResolvedValue({ messages: [{ type: 'user', content: 'Choose local.' }] } as never)
+  const launch = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+  // The decision service returns null on model timeout, before SDK delivery.
+  const decision = spyOn(questionDecision, 'decideAutoQuestionAnswers')
+    .mockResolvedValue(outcome === 'timeout' ? null : { Scope: 'Local' })
+  const sent: string[] = []
+  const { service, session, request } = createPendingService(line => sent.push(line))
+  Object.assign(request, {
+    toolName: 'AskUserQuestion',
+    input: { questions: [{ question: 'Scope', options: [{ label: 'Local' }, { label: 'Global' }] }] },
+  })
+  const deciding = (service as any).autoAnswerQuestion('session-1', session, 'req-1', request)
+  try {
+    if (outcome === 'replacement') {
+      await checked.promise
+      const replacement = { ...session, pendingPermissionRequests: new Map([['req-1', { ...request, input: {} }]]) }
+      ;(service as any).sessions.set('session-1', replacement)
+    }
+    resume.resolve()
+    await deciding
+    expect(sent).toEqual([])
+    expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(false)
+    expect(service.getPendingPermissionRequests('session-1')).toMatchObject([{ requestId: 'req-1', toolName: 'AskUserQuestion' }])
+    expect(service.respondToPermission('session-1', 'req-1', false)).toBe(true)
+    expect(sent).toHaveLength(1)
+    expect(JSON.parse(sent[0]!).response.response.behavior).toBe('deny')
+  } finally {
+    resume.resolve()
+    await deciding
+    settings.mockRestore()
+    history.mockRestore()
+    launch.mockRestore()
+    decision.mockRestore()
   }
 })
 
@@ -312,6 +503,7 @@ test('the lead sees only the matching worker resolution, including after uncerta
   service.handleSdkPayload('worker', JSON.stringify(response))
   service.handleSdkPayload('worker', JSON.stringify(response))
   expect(service.getPendingPermissionRequests('session-1').map(entry => entry.requestId)).toEqual(['other'])
+  expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(false)
   const cancel = { type: 'control_cancel_request', request_id: 'other' }
   service.handleSdkPayload('worker', JSON.stringify(cancel))
   expect(observed).toEqual([

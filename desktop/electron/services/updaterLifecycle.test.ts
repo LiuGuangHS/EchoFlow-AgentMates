@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AppImageUpdater } from 'electron-updater/out/AppImageUpdater'
 import { BaseUpdater } from 'electron-updater/out/BaseUpdater'
+import { DebUpdater, RpmUpdater } from 'electron-updater'
 import { MacUpdater } from 'electron-updater/out/MacUpdater'
 import type { AppAdapter } from 'electron-updater/out/AppAdapter'
 import { ElectronUpdaterService, type ElectronUpdaterLike } from './updater'
@@ -47,7 +50,158 @@ class ExitUpdaterFixture extends BaseUpdater {
   protected doInstall() { return true }
 }
 
+describe('AppImage cache identity', () => {
+  let root: string
+  let previousImage: string | undefined
+  beforeEach(() => {
+    previousImage = process.env.APPIMAGE
+    root = mkdtempSync(join(tmpdir(), 'updater-appimage-'))
+    process.env.APPIMAGE = join(root, 'current.AppImage')
+    writeFileSync(process.env.APPIMAGE, 'installed')
+  })
+  afterEach(() => {
+    if (previousImage === undefined) delete process.env.APPIMAGE
+    else process.env.APPIMAGE = previousImage
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  function appImage(mirrors = false) {
+    const app = fixtureApp(root, new EventEmitter())
+    writeFileSync(app.appUpdateConfigPath, 'updaterCacheDirName: fixture-cache\n')
+    const updater = new AppImageUpdater(null, app)
+    const name = 'EchoFlow-AgentMates-1.2.4-linux-x86_64.AppImage'
+    const feed = 'https://fixture.invalid/'
+    const release = { bytes: 'package A' }
+    const download = vi.fn(async (_url: URL, destination: string) => {
+      writeFileSync(destination, release.bytes)
+      return destination
+    })
+    // Exercise the dependency's real selection and disk cache without HTTP or installation.
+    Object.assign(updater, {
+      getUpdateInfoAndProvider: async () => {
+        const file = { url: name, size: release.bytes.length, sha512: createHash('sha512').update(release.bytes).digest('base64') }
+        return {
+          info: { version: '1.2.4', files: [file] },
+          provider: { resolveFiles: () => [{ url: new URL(name, feed), info: file }] },
+        }
+      },
+      quitAndInstall: vi.fn(),
+    })
+    const service = new ElectronUpdaterService(updater, undefined, mirrors ? { downloadFeedUrls: [feed] } : {})
+    Object.assign(updater, { httpExecutor: { download } })
+    return { service, release, download, updater, pending: join(root, 'fixture-cache', 'pending', name) }
+  }
+
+  it.each([false, true])('redownloads the same version only when the checksum changes (mirrors: %s)', async mirrors => {
+    const { service, release, download, pending } = appImage(mirrors)
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(readFileSync(pending, 'utf8')).toBe('package A')
+
+    release.bytes = 'package B'
+    await service.checkForUpdates()
+    expect(service.hasDownloadedUpdate()).toBe(false)
+    expect(() => service.stageDownloadedUpdate()).toThrow('has not finished downloading')
+    await service.downloadUpdate(() => {})
+    expect(download).toHaveBeenCalledTimes(2)
+    expect(readFileSync(pending, 'utf8')).toBe('package B')
+    await service.stageDownloadedUpdate()
+    expect(service.hasStagedUpdate()).toBe(true)
+  })
+
+  it('does not report a cached download when the pending file was removed before recheck', async () => {
+    const { service, pending, download } = appImage()
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    rmSync(pending)
+    await service.checkForUpdates()
+    expect(service.hasDownloadedUpdate()).toBe(false)
+    await service.downloadUpdate(() => {})
+    expect(download).toHaveBeenCalledTimes(2)
+    expect(readFileSync(pending, 'utf8')).toBe('package A')
+  })
+
+  it.each(['missing', 'replaced'])('refuses a %s pending file and recovers on an explicit download', async change => {
+    const { service, updater, download, pending } = appImage()
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    if (change === 'missing') rmSync(pending)
+    else writeFileSync(pending, 'package X')
+
+    await expect(Promise.resolve().then(() => service.stageDownloadedUpdate())).rejects.toThrow('[UPDATE_CACHE_INVALID]')
+    expect(service.hasDownloadedUpdate()).toBe(false)
+    expect(service.hasStagedUpdate()).toBe(false)
+    expect(updater.quitAndInstall).not.toHaveBeenCalled()
+    expect(download).toHaveBeenCalledTimes(1)
+    await service.downloadUpdate(() => {})
+    await service.stageDownloadedUpdate()
+    expect(download).toHaveBeenCalledTimes(2)
+    expect(readFileSync(pending, 'utf8')).toBe('package A')
+    expect(service.hasStagedUpdate()).toBe(true)
+    service.quitAndInstallDownloadedUpdate({})
+    expect(updater.quitAndInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['missing', 'replaced'])('stops if the staged AppImage is %s at handoff', async change => {
+    const { service, updater, pending } = appImage()
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    await service.stageDownloadedUpdate()
+    if (change === 'missing') rmSync(pending)
+    else {
+      renameSync(pending, pending + '.original')
+      writeFileSync(pending, 'package X')
+    }
+    expect(() => service.quitAndInstallDownloadedUpdate({})).toThrow('[UPDATE_CACHE_INVALID]')
+    expect(updater.quitAndInstall).not.toHaveBeenCalled()
+    expect(service.hasStagedUpdate()).toBe(false)
+    expect(readFileSync(process.env.APPIMAGE!, 'utf8')).toBe('installed')
+  })
+
+  it('keeps the pending AppImage on cancellation and verifies again on explicit retry', async () => {
+    const { service, download } = appImage()
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    const staging = service.stageDownloadedUpdate()
+    service.cancelInstall()
+    await expect(staging).rejects.toThrow()
+    expect(service.hasStagedUpdate()).toBe(false)
+    expect(service.hasDownloadedUpdate()).toBe(true)
+    await service.stageDownloadedUpdate()
+    expect(service.hasStagedUpdate()).toBe(true)
+    expect(download).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('locked electron-updater lifecycle', () => {
+  it.each(['deb', 'rpm'] as const)('offers only a downloadable %s package and handles AppImage-only metadata', async format => {
+    const root = mkdtempSync(join(tmpdir(), 'updater-linux-package-'))
+    try {
+      const app = fixtureApp(root, new EventEmitter())
+      const updater = format === 'deb' ? new DebUpdater(null, app) : new RpmUpdater(null, app)
+      const file = (url: string) => ({ url, sha512: Buffer.alloc(64).toString('base64'), size: 1 })
+      const files = [file('fixture.AppImage')]
+      const getUpdateInfoAndProvider = vi.fn(async () => ({
+        info: { version: '1.2.4', files: [...files] }, provider: {},
+      }))
+      Object.assign(updater, { getUpdateInfoAndProvider, downloadUpdate: vi.fn() })
+      const service = new ElectronUpdaterService(updater, undefined, { downloadFeedUrls: ['https://fixture.invalid/'] })
+      await expect(service.checkForUpdates()).rejects.toThrow('system package manager')
+      await expect(service.downloadUpdate(() => {})).rejects.toThrow('No Electron update')
+      expect(updater.downloadUpdate).not.toHaveBeenCalled()
+
+      files.push(file('fixture.' + format))
+      await expect(service.checkForUpdates()).resolves.toMatchObject({ version: '1.2.4' })
+      await service.downloadUpdate(() => {})
+      expect(updater.downloadUpdate).toHaveBeenCalledTimes(1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('reproduces the upstream Windows/Linux default install on normal exit', async () => {
     const root = mkdtempSync(join(tmpdir(), 'updater-exit-default-'))
     try {
@@ -79,6 +233,28 @@ describe('locked electron-updater lifecycle', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('hands a staged macOS update to Squirrel only once while native completion is pending', async () => {
+    const nativeUpdater = Object.assign(new EventEmitter(), { checkForUpdates: vi.fn(), quitAndInstall: vi.fn() })
+    const updater = Object.assign(Object.create(MacUpdater.prototype), {
+      autoRunAppAfterInstall: true,
+      nativeUpdater,
+      checkForUpdates: async () => ({ updateInfo: { version: '1.2.4' } }),
+      downloadUpdate: async () => [],
+    })
+    const service = new ElectronUpdaterService(updater)
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    await service.stageDownloadedUpdate()
+    service.quitAndInstallDownloadedUpdate({})
+    // The relaunch IPC falls back to an ordinary restart if no update is staged.
+    expect(service.hasStagedUpdate()).toBe(true)
+    await service.stageDownloadedUpdate()
+    service.quitAndInstallDownloadedUpdate({})
+    nativeUpdater.emit('update-downloaded')
+    expect(nativeUpdater.quitAndInstall).toHaveBeenCalledTimes(1)
+    expect(nativeUpdater.checkForUpdates).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the macOS ZIP out of Squirrel until explicit installation', async () => {

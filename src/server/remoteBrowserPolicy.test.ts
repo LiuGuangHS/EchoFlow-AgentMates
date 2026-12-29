@@ -77,15 +77,21 @@ test('remote auto-question settings reject malformed input and project only norm
 
 
 test('remote composers can read the desktop team capability without changing it', () => {
-  expect(projectRemoteSettings({ agentTeamsEnabled: false, env: { TOKEN: 'hidden' } })).toEqual({ agentTeamsEnabled: false })
-  expect(projectRemoteSettings({ agentTeamsEnabled: true })).toEqual({ agentTeamsEnabled: true })
+  type TeamCapability = { agentTeamsEnabled: boolean }
+  expect(projectRemoteSettings({ agentTeamsEnabled: false, env: { TOKEN: 'hidden' } }))
+    .toStrictEqual<TeamCapability>({ agentTeamsEnabled: false })
+  expect(projectRemoteSettings({ agentTeamsEnabled: true }))
+    .toStrictEqual<TeamCapability>({ agentTeamsEnabled: true })
   expect(validateRemoteSettingsPatch({ agentTeamsEnabled: true })).toBe(false)
 })
 
 test('remote projections drop nested and unknown fields and tolerate malformed bodies', () => {
+  const ready = { items: [{ id: 'x', status: 'ready', operation: { kind: 'check' } }] }
+  const withoutOperation = { items: [{ id: 'y' }] }
   expect(projectRemoteConnectors({ items: [{ id: 'x', status: 'ready', operation: { kind: 'check', authUrl: 'https://secret.test' }, error: 'boom', setupFields: [{}] }, 'junk', null] }))
-    .toEqual({ items: [{ id: 'x', status: 'ready', operation: { kind: 'check' } }] })
-  expect(projectRemoteConnectors({ items: [{ id: 'y', operation: 'oops' }] })).toEqual({ items: [{ id: 'y' }] })
+    .toStrictEqual<typeof ready>(ready)
+  expect(projectRemoteConnectors({ items: [{ id: 'y', operation: 'oops' }] }))
+    .toStrictEqual<typeof withoutOperation>(withoutOperation)
   expect(projectRemoteConnectors({})).toEqual({ items: [] })
   expect(projectRemoteWorkflows({ workflows: [{ name: 'w', filePath: '/p', script: 'code' }] })).toEqual({ workflows: [{ name: 'w' }] })
   expect(projectRemoteWorkflows({ workflows: 'nope' })).toEqual({ workflows: [] })

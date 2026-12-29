@@ -9,7 +9,7 @@ import type {
 import { Card, Mono, useColors } from './kit'
 import { type } from './palette'
 import { Text } from './Text'
-import { decisionResponse } from './approvalData'
+import { decisionResponse, validApprovalIdentity } from './approvalData'
 import { PlanDecision } from './decision/PlanDecision'
 import { PlanDocument } from './decision/PlanDocument'
 import { MISSING_PLAN_TEXT, planFilePath, planSource } from './decision/planText'
@@ -49,6 +49,7 @@ export function PlanPreview({ request }: { request: PermissionRequest }) {
  */
 export function Approval({
   request,
+  ownerKey,
   send,
   ready,
   serverError,
@@ -59,6 +60,8 @@ export function Approval({
   workDir,
 }: {
   request: PermissionRequest
+  /** Local draft scope only. Replies continue to identify the request by requestId. */
+  ownerKey?: string
   send(message: ClientMessage): boolean
   ready: boolean
   serverError?: ChatState['error']
@@ -84,10 +87,14 @@ export function Approval({
     (rejection !== undefined && submission.rejection !== rejection)
   const sent = !reset && submission.sent
   if (reset) setSubmission({ requestId: request.requestId, rejection, sent: false })
+  const enabled = ready && !sent && !request.submitting && validApprovalIdentity(request)
+  // Reset local drafts on a source change without releasing the request's submission lock.
+  const draftKey = JSON.stringify([request.requestId, request.agentId, ownerKey])
 
   function respond(
     options: Omit<Parameters<typeof decisionResponse>[0], 'requestId' | 'toolName' | 'input'>
   ) {
+    if (!enabled) return false
     const accepted = send(
       decisionResponse({
         requestId: request.requestId,
@@ -103,12 +110,13 @@ export function Approval({
   if (request.toolName === 'AskUserQuestion')
     return (
       <QuestionDecision
+        key={draftKey}
         request={request}
         input={input}
-        ready={ready}
+        ready={enabled}
         sent={sent}
         signalActivity={() =>
-          send({ type: 'ask_user_question_activity', requestId: request.requestId })
+          enabled && send({ type: 'ask_user_question_activity', requestId: request.requestId })
         }
         submit={(answers) => respond({ allowed: true, answers })}
         discuss={(note) => respond({ allowed: false, note })}
@@ -119,7 +127,7 @@ export function Approval({
     return (
       <PlanDecision
         input={input}
-        ready={ready}
+        ready={enabled}
         sent={sent}
         serverError={serverError}
         client={client}
@@ -133,9 +141,10 @@ export function Approval({
   const toolRespond: ToolRespond = (options) => respond(options)
   return (
     <ToolDecision
+      key={draftKey}
       request={request}
       input={input}
-      ready={ready}
+      ready={enabled}
       sent={sent}
       respond={toolRespond}
       position={position}

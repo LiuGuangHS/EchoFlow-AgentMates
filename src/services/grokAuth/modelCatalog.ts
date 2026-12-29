@@ -6,6 +6,7 @@ import {
 } from './fetch.js'
 import { createModelCatalogCache } from '../modelCatalogCache.js'
 import { ensureFreshGrokTokens } from './refresh.js'
+import type { GrokFetch } from './types.js'
 import {
   GROK_MODEL_CATALOG,
   setGrokRuntimeModelCatalog,
@@ -22,7 +23,7 @@ const catalogCache = createModelCatalogCache<GrokModelCatalogEntry[]>({
 })
 
 export async function fetchGrokModelCatalog(
-  fetchOverride: typeof fetch = globalThis.fetch,
+  fetchOverride: GrokFetch = globalThis.fetch,
   accessToken?: string | null,
   proxyUrl?: string | null,
 ): Promise<GrokModelCatalogEntry[]> {
@@ -56,7 +57,7 @@ export async function fetchGrokModelCatalog(
 }
 
 export async function getGrokModelCatalog(options?: {
-  fetchOverride?: typeof fetch
+  fetchOverride?: GrokFetch
   forceRefresh?: boolean
   throwOnError?: boolean
   resolveProxyUrl?: () => Promise<string | null | undefined>

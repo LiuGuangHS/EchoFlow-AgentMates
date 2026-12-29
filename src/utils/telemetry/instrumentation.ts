@@ -60,7 +60,10 @@ import { profileCheckpoint } from '../startupProfiler.js'
 import { isBetaTracingEnabled } from './betaSessionTracing.js'
 import { BigQueryMetricsExporter } from './bigqueryExporter.js'
 import { ClaudeCodeDiagLogger } from './logger.js'
-import { initializePerfettoTracing } from './perfettoTracing.js'
+import {
+  initializePerfettoTracing,
+  isPerfettoTracingEnabled,
+} from './perfettoTracing.js'
 import {
   endInteractionSpan,
   isEnhancedTelemetryEnabled,
@@ -446,11 +449,11 @@ export async function initializeTelemetry() {
     }
   }
 
-  diag.setLogger(new ClaudeCodeDiagLogger(), DiagLogLevel.ERROR)
-
-  // Initialize Perfetto tracing (independent of OTEL)
+  // Perfetto starts independently and can already be running on an OTel retry.
   // Enable via CLAUDE_CODE_PERFETTO_TRACE=1 or CLAUDE_CODE_PERFETTO_TRACE=<path>
-  initializePerfettoTracing()
+  if (!isPerfettoTracingEnabled()) {
+    initializePerfettoTracing()
+  }
 
   const readers = []
 
@@ -509,9 +512,19 @@ export async function initializeTelemetry() {
     .merge(hostArchResource)
     .merge(envResource)
 
-  // Check if beta tracing is enabled - this is a separate code path
-  // Available to all users who set ENABLE_BETA_TRACING_DETAILED=1 and BETA_TRACING_ENDPOINT
-  if (isBetaTracingEnabled()) {
+  // Resolve regular exporters before starting reader timers or registering
+  // OTel globals. Beta tracing loads its own exporters independently.
+  const betaTracing = isBetaTracingEnabled()
+  const regularTelemetry = telemetryEnabled && !betaTracing
+  const logExporters = regularTelemetry ? await getOtlpLogExporters() : []
+  const traceExporters =
+    regularTelemetry && isEnhancedTelemetryEnabled()
+      ? await getOtlpTraceExporters()
+      : []
+
+  diag.setLogger(new ClaudeCodeDiagLogger(), DiagLogLevel.ERROR)
+
+  if (betaTracing) {
     void initializeBetaTracing(resource).catch(e =>
       logForDebugging(`Beta tracing init failed: ${e}`, { level: 'error' }),
     )
@@ -574,7 +587,6 @@ export async function initializeTelemetry() {
 
   // Initialize logs if telemetry is enabled
   if (telemetryEnabled) {
-    const logExporters = await getOtlpLogExporters()
     logForDebugging(
       `[3P telemetry] Created ${logExporters.length} log exporter(s)`,
     )
@@ -622,11 +634,7 @@ export async function initializeTelemetry() {
         void getTracerProvider()?.forceFlush()
       })
     }
-  }
 
-  // Initialize tracing if enhanced telemetry is enabled (BETA)
-  if (telemetryEnabled && isEnhancedTelemetryEnabled()) {
-    const traceExporters = await getOtlpTraceExporters()
     if (traceExporters.length > 0) {
       // Create span processors for each exporter
       const spanProcessors = traceExporters.map(

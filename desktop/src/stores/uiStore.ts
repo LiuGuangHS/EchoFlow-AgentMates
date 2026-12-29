@@ -1,5 +1,8 @@
 import { create } from 'zustand'
+import { normalizePathKey } from '../../../src/shared/projectPath'
 import { migrateLegacySidebarWidth } from '../lib/persistenceMigrations'
+import { canWriteDesktopPreferences, readDesktopPreference } from '../lib/legacyPreferenceMigration'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import {
   isDarkTheme,
   isDarkThemeMode,
@@ -36,9 +39,10 @@ export function clampSidebarWidth(width: number): number {
 }
 
 function getStoredSidebarWidth(): number {
+  try { migrateLegacySidebarWidth(localStorage) } catch { /* The width can still be previewed after a failed copy. */ }
   try {
-    migrateLegacySidebarWidth(localStorage)
-    const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY))
+    const { current, legacy } = readDesktopPreference(localStorage, SIDEBAR_WIDTH_STORAGE_KEY)
+    const stored = Number(current ?? legacy)
     if (Number.isFinite(stored) && stored > 0) return clampSidebarWidth(stored)
   } catch { /* localStorage unavailable */ }
   return SIDEBAR_DEFAULT_WIDTH
@@ -71,7 +75,7 @@ const SETTINGS_TABS = [
 
 function persist(key: string, value: string): void {
   try {
-    localStorage.setItem(key, value)
+    if (readDesktopPreference(localStorage, key).writable) localStorage.setItem(key, value)
   } catch { /* localStorage unavailable */ }
 }
 
@@ -87,9 +91,11 @@ function themeState(snapshot = readThemeSnapshot(), appearance = getSystemAppear
 }
 
 function refreshTheme(appearance = getSystemAppearance(), result?: ThemePersistenceResult) {
-  const state = themeState(readThemeSnapshot(), appearance)
+  const snapshot = readThemeSnapshot()
+  const state = themeState(snapshot, appearance)
   useUIStore.setState({ ...state, themePersistence: result ?? state.themePersistence })
-  applyTheme(state.theme, state.followSystemTheme, state.lightTheme)
+  const syncHost = snapshot.writable && state.themePersistence?.status !== 'blocked' && result?.status !== 'blocked'
+  applyTheme(state.theme, state.followSystemTheme, state.lightTheme, syncHost)
 }
 
 function changeTheme(update: (current: ThemePreferences) => ThemePreferences, appearance: SystemAppearance = getSystemAppearance()) {
@@ -107,7 +113,8 @@ function isSettingsTab(value: unknown): value is SettingsTab {
 
 function getStoredSettingsTab(): SettingsTab {
   try {
-    const stored = localStorage.getItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY)
+    const { current, legacy } = readDesktopPreference(localStorage, ACTIVE_SETTINGS_TAB_STORAGE_KEY)
+    const stored = current ?? legacy
     if (isSettingsTab(stored)) return stored
   } catch { /* localStorage unavailable */ }
   return 'providers'
@@ -133,10 +140,11 @@ export function applyTheme(
   theme: ThemeMode,
   followSystem = readStoredFollowSystemTheme(),
   lightTheme = readStoredLightTheme(),
+  syncHost = true,
 ) {
   if (typeof document === 'undefined') return
   paintDocumentTheme(theme)
-  notifyHostAppearance(theme, followSystem, lightTheme)
+  if (syncHost) notifyHostAppearance(theme, followSystem, lightTheme)
 }
 
 /**
@@ -149,12 +157,16 @@ export function applyTheme(
  */
 function notifyHostAppearance(theme: ThemeMode, followSystem: boolean, lightTheme: LightThemeMode) {
   void import('../lib/desktopHost')
-    .then(({ desktopHost }) => desktopHost.appearance.setApplied({
-      isDark: isDarkTheme(theme),
-      background: THEME_BACKGROUNDS[theme],
-      lightBackground: THEME_BACKGROUNDS[lightTheme],
-      followSystem,
-    }))
+    .then(({ desktopHost }) => {
+      // The host also persists the next window's background.
+      if (!canWriteDesktopPreferences(localStorage)) return
+      return desktopHost.appearance.setApplied({
+        isDark: isDarkTheme(theme),
+        background: THEME_BACKGROUNDS[theme],
+        lightBackground: THEME_BACKGROUNDS[lightTheme],
+        followSystem,
+      })
+    })
     .catch(() => { /* host channel unavailable */ })
 }
 
@@ -222,15 +234,16 @@ export type SettingsTab =
 
 type ActiveView = 'code' | 'scheduled' | 'terminal' | 'history' | 'settings'
 
-/** The desktop's retained new-session composer. Memory only, never persisted. */
+/** The retained composer mount. PhoneWorkspace owns the saved contents. */
 export type NewSessionDraft = {
+  /** Android project that owns the draft, even after picking a different send directory. */
+  origin?: string
   workDir: string
   /** Identifies one composer mount; a new draft gets a new one. */
   revision: number
   /**
-   * Unsent text or attachments, as reported by the composer. Only an empty
-   * draft may be moved to the project a "New session" entry asks for; picking
-   * a project, model or mode alone is not content.
+   * Unsent content reported by the composer, including a phone's armed team.
+   * On desktop only an empty draft may be moved to another project.
    */
   hasContent: boolean
 }
@@ -298,8 +311,8 @@ type UIStore = {
   clearExpertLaunch: () => void
   requestNewSession: () => void
   /**
-   * Opens the retained draft for `workDir`. An empty draft moves there; one
-   * with unsent content keeps its project. No `workDir` keeps the draft as is.
+   * Returns to the composer when no project is specified. An explicit project
+   * opens its own draft on Android or moves the desktop's empty draft in place.
    */
   startNewSessionDraft: (workDir?: string) => void
   /** The composer of draft `revision` reports whether it holds unsent content. */
@@ -380,19 +393,18 @@ export const useUIStore = create<UIStore>((set, get) => ({
   },
   setActiveView: (view) => set({ activeView: view }),
   setActiveSettingsTab: (tab) => {
-    try { localStorage.setItem(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab) } catch { /* noop */ }
+    persist(ACTIVE_SETTINGS_TAB_STORAGE_KEY, tab)
     set({ activeSettingsTab: tab })
   },
   setPendingSettingsTab: (tab) => set({ pendingSettingsTab: tab }),
   setPendingMemoryPath: (path) => set({ pendingMemoryPath: path }),
   setPendingMarketTarget: (target) => set({ pendingMarketTarget: target }),
   requestExpertLaunch: (launch) => {
-    const state = get()
-    const workDir = state.newSessionDraft?.workDir ?? ''
+    const draft = get().newSessionDraft
     set({
       activeView: 'code',
       pendingExpertLaunch: { ...launch, nonce: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}` },
-      newSessionDraft: { workDir, revision: ++newSessionDraftRevision, hasContent: true },
+      newSessionDraft: { ...draft, workDir: draft?.workDir ?? '', revision: ++newSessionDraftRevision, hasContent: true },
       draftWorkspaceRequest: null,
     })
     void Promise.all([import('./tabStore'), import('./sessionStore')]).then(([{ useTabStore }, { useSessionStore }]) => {
@@ -403,6 +415,30 @@ export const useUIStore = create<UIStore>((set, get) => ({
   clearExpertLaunch: () => set(state => state.pendingExpertLaunch ? { pendingExpertLaunch: null } : state),
   startNewSessionDraft: (workDir) => set(state => {
     const draft = state.newSessionDraft
+    if (draft && workDir === undefined) return { activeView: 'code' }
+    const workspace = getPhoneWorkspace()
+    if (workspace) {
+      const candidate = workDir === undefined ? workspace.newDraft : workspace.getProjectDraft(workDir)
+      const saved = workspace.draftSessionId && candidate === workspace.newDraft ? undefined : candidate
+      // An unselected directory has its own key, even when the local device
+      // will run the task in its default project root.
+      const origin = saved?.origin ?? workDir ?? saved?.workDir ?? ''
+      if (saved && saved !== workspace.newDraft) {
+        workspace.saveNewDraft(saved, origin)
+      } else if (draft && normalizePathKey(draft.origin ?? draft.workDir) === normalizePathKey(origin)) {
+        return { activeView: 'code' }
+      }
+      return {
+        activeView: 'code',
+        newSessionDraft: {
+          origin,
+          workDir: saved?.workDir ?? (origin || workspace.projectRoot || ''),
+          revision: ++newSessionDraftRevision,
+          hasContent: !!saved,
+        },
+        draftWorkspaceRequest: null,
+      }
+    }
     if (!draft) {
       return {
         activeView: 'code',

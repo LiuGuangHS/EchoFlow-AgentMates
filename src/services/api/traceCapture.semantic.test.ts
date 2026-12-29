@@ -2,6 +2,26 @@ import { describe, expect, test } from 'bun:test'
 import { createTraceRequestSemantic, createTraceBodySnapshot, TRACE_CAPTURE_NODE_LIMIT, TRACE_CAPTURE_CHAR_LIMIT, TRACE_CAPTURE_DEPTH_LIMIT } from './traceCapture.js'
 
 describe('createTraceRequestSemantic', () => {
+  test('omits inline image URLs in semantic data while keeping remote URLs and redacting tokens', () => {
+    const body = {
+      token: 'fixture-token',
+      input: [{ role: 'user', content: [
+        { type: 'input_image', image_url: 'data:image/png;base64,AQID' },
+        { type: 'input_image', image_url: 'https://example.test/fixture.png' },
+      ] }],
+    }
+    const original = structuredClone(body)
+    const semantic = createTraceRequestSemantic(body, 'anthropic')
+    expect(semantic?.request).toEqual({
+      token: '[redacted]',
+      input: [{ role: 'user', content: [
+        { type: 'input_image', image_url: '[image/png data omitted (4 encoded characters)]' },
+        { type: 'input_image', image_url: 'https://example.test/fixture.png' },
+      ] }],
+    })
+    expect(body).toEqual(original)
+  })
+
   test('keeps proxy request structure while replacing Computer Use image data with metadata', () => {
     const imageData = 'AQID'.repeat(4)
     const semantic = createTraceRequestSemantic({

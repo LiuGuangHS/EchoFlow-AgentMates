@@ -21,6 +21,11 @@ const products = { chrome: 'Google Chrome', edge: 'Microsoft Edge', chromium: 'C
 type Device = PublicAccessDevice & { browserSettings?: boolean }
 type RemoteStatus = Pick<BrowserStatus, 'enabled' | 'revision' | 'driver'>
 
+function isRemoteStatus(value: RemoteStatus | undefined): value is RemoteStatus {
+  return typeof value?.enabled === 'boolean' && (value.driver === 'builtin' || value.driver === 'system') &&
+    Number.isSafeInteger(value.revision) && value.revision >= 0
+}
+
 export function RemoteBrowserSettings() {
   const t = useTranslation()
   const [status, setStatus] = useState<RemoteStatus | 'loading' | 'hidden' | 'failed'>('loading')
@@ -35,7 +40,7 @@ export function RemoteBrowserSettings() {
     const controller = new AbortController()
     const { signal } = controller
     void api.get<RemoteStatus>(path, { signal }).then(value => {
-      if (!signal.aborted) setStatus(typeof value?.enabled === 'boolean' ? value : 'hidden')
+      if (!signal.aborted) setStatus(isRemoteStatus(value) ? value : 'hidden')
     }).catch(error => {
       if (!signal.aborted) fail(error)
     })
@@ -54,7 +59,9 @@ export function RemoteBrowserSettings() {
     setBusy(true)
     try {
       const saved = await api.put<RemoteStatus>(path, { enabled, revision: status.revision, confirmed: enabled })
-      setStatus(typeof saved?.enabled === 'boolean' ? saved : 'failed')
+      const acknowledged = isRemoteStatus(saved) && saved.enabled === enabled &&
+        saved.driver === status.driver && saved.revision === status.revision + 1
+      setStatus(acknowledged ? saved : 'failed')
     } catch (error) {
       fail(error)
     } finally {

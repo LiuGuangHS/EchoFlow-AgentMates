@@ -101,6 +101,83 @@ describe('CronService', () => {
     ).rejects.toThrow('Task not found')
   })
 
+  it('accepts an old form echo without rewriting the structured schedule or its mirrors', async () => {
+    const schedule = { kind: 'cron' as const, expression: '00 09 * * 5,1', timeZone: 'UTC' }
+    const task = await service.createTask({ prompt: 'Review', schedule, sourceSessionId: 'fixture' })
+    const renamed = await service.updateTask(task.id, { name: 'Renamed', cron: '0 9 * * 1,5', recurring: true })
+    expect(renamed).toEqual({ ...task, name: 'Renamed', revision: 2 })
+
+    const once = await service.createTask({
+      prompt: 'Once', cron: '0 9 * * *', recurring: false, sourceSessionId: 'fixture',
+      schedule: { kind: 'once', runAt: '2099-01-01T11:00:00Z', timeZone: 'UTC' },
+    })
+    const echoed = await service.updateTask(once.id, { cron: '0 9 * * *', recurring: false })
+    expect(echoed).toEqual({ ...once, revision: 2 })
+  })
+
+  it('preserves pre-existing mirror discrepancies on rename until an explicit schedule edit', async () => {
+    const file = path.join(tmpDir, 'scheduled_tasks.json')
+    const old = {
+      id: 'old', createdAt: 1, cron: '0 18 * * *', recurring: false, prompt: 'Check',
+      schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC', extra: 'keep' },
+      execution: { kind: 'session', targetSessionId: 'fixture' }, scheduleAnchorAt: 123, extra: true,
+    }
+    await fs.writeFile(file, JSON.stringify({ tasks: [old] }))
+    await service.updateTask(old.id, { name: 'Renamed' })
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).tasks).toEqual([{ ...old, name: 'Renamed', revision: 2 }])
+    await expect(service.updateTask(old.id, { recurring: true })).rejects.toMatchObject({ statusCode: 400 })
+
+    const schedule = { kind: 'cron' as const, expression: '30 10 * * *', timeZone: 'Asia/Tokyo' }
+    const moved = await service.updateTask(old.id, { schedule, cron: old.cron, recurring: false }, { expectedRevision: 2 })
+    expect(moved).toMatchObject({ schedule, cron: schedule.expression, recurring: true, revision: 3 })
+    expect(moved.scheduleAnchorAt).toBeGreaterThan(old.scheduleAnchorAt)
+  })
+
+  it('keeps standalone cron and recurring edits for tasks without a structured schedule', async () => {
+    const task = await service.createTask({ prompt: 'Local', cron: '0 9 * * *' })
+    const moved = await service.updateTask(task.id, { cron: '0 18 * * *' })
+    expect(moved.cron).toBe('0 18 * * *')
+    expect(moved.recurring).toBeUndefined()
+    expect(moved.scheduleAnchorAt).toBeGreaterThanOrEqual(task.createdAt)
+    const repeating = await service.updateTask(task.id, { recurring: true })
+    expect(repeating).toMatchObject({ cron: moved.cron, recurring: true })
+    expect(repeating.schedule).toBeUndefined()
+    await expect(service.updateTask(task.id, { cron: 'invalid' })).rejects.toMatchObject({ statusCode: 400 })
+  })
+
+  it('keeps completed one-shot metadata on rename and same-instant edits, including past times', async () => {
+    const schedule = { kind: 'once' as const, runAt: '2001-01-01T01:00:00Z', timeZone: 'UTC' }
+    const completedAt = '2001-01-01T00:30:00Z'
+    const old = { id: 'done', prompt: 'Old', cron: '', createdAt: 1, schedule, enabled: false, completedAt }
+    await fs.writeFile(path.join(tmpDir, 'scheduled_tasks.json'), JSON.stringify({ tasks: [old] }))
+    const renamed = await service.updateTask(old.id, { name: 'Renamed' }, { expectedRevision: 1 })
+    expect(renamed).toMatchObject({ scheduleState: 'completed', completedAt, revision: 2 })
+    const edited = await service.updateTask(old.id, { schedule, prompt: 'Edited' })
+    expect(edited).toMatchObject({ name: 'Renamed', prompt: 'Edited', scheduleState: 'completed', completedAt })
+    expect(edited.scheduleAnchorAt).toBeUndefined()
+    await expect(service.updateTask(old.id, { enabled: true })).rejects.toMatchObject({ statusCode: 400 })
+    await expect(service.updateTask(old.id, { schedule: { ...schedule, runAt: '2002-01-01T01:00:00Z' } }))
+      .rejects.toMatchObject({ statusCode: 400 })
+    expect(await service.getTask(old.id)).toEqual(edited)
+  })
+
+  it('keeps legacy one-shots and ordinary pauses resumable without inferring completion from history', async () => {
+    const lastFiredAt = '2020-01-01T00:00:00Z'
+    const legacy = { id: 'legacy', cron: '0 9 * * *', createdAt: 1, prompt: 'Old', enabled: false, lastFiredAt }
+    const paused = {
+      ...legacy, id: 'paused', scheduleAnchorAt: Date.parse(lastFiredAt) + 1,
+      schedule: { kind: 'once', runAt: '2099-01-01T01:00:00Z', timeZone: 'UTC' },
+    }
+    await fs.writeFile(path.join(tmpDir, 'scheduled_tasks.json'), JSON.stringify({ tasks: [legacy, paused] }))
+    const resumed = await service.updateTask(legacy.id, { enabled: true })
+    expect(resumed).toMatchObject({ scheduleState: 'active', cron: legacy.cron, lastFiredAt })
+    expect(resumed.schedule).toBeUndefined()
+    const active = await service.updateTask(paused.id, { enabled: true })
+    expect(active.nextRunAt).toBe(Date.parse(paused.schedule.runAt))
+    await service.updateTask(paused.id, { enabled: false })
+    expect((await service.updateTask(paused.id, { enabled: true })).nextRunAt).toBe(active.nextRunAt)
+  })
+
   it('should delete a task', async () => {
     const created = await service.createTask({
       cron: '0 9 * * *',
@@ -318,6 +395,21 @@ describe('CronService', () => {
       expect(JSON.parse(await fs.readFile(tasksPath(), 'utf-8')).tasks).toHaveLength(2)
     })
 
+    for (const schemaVersion of [undefined, 0, 1]) {
+      it(`preserves legacy tasks and extensions on create with schemaVersion=${schemaVersion}`, async () => {
+        const task = { id: 'abc12345', cron: '00 09 * * 7', prompt: 'kept', createdAt: 1, recurring: false, extra: { keep: true } }
+        const creations = { ':old': { input: '{}', taskId: task.id } }
+        const original = { schemaVersion, tasks: [task], creations, extra: ['keep'] }
+        await fs.writeFile(tasksPath(), JSON.stringify(original))
+
+        const added = await service.createTask({ cron: '* * * * *', prompt: 'new' })
+
+        const saved = JSON.parse(await fs.readFile(tasksPath(), 'utf8'))
+        expect(saved).toMatchObject({ schemaVersion: 1, creations, extra: original.extra })
+        expect(saved.tasks).toEqual([{ ...task, revision: 1 }, expect.objectContaining({ id: added.id })])
+      })
+    }
+
     const blankFiles: Array<[string, Buffer]> = [
       ['a zero-filled file', Buffer.alloc(713, 0)],
       ['an empty file', Buffer.alloc(0)],
@@ -478,6 +570,109 @@ describe('Scheduled Tasks API', () => {
     expect(body.tasks).toEqual([])
   })
 
+  for (const [kind, change] of [
+    ['cron', { cron: '0 18 * * *' }],
+    ['cron', { cron: 'invalid' }],
+    ['cron', { recurring: false }],
+    ['cron', { cron: '0 18 * * *', recurring: false }],
+    ['once', { cron: '0 18 * * *' }],
+    ['once', { recurring: true }],
+  ] as const) {
+    it(`rejects an independent mirror change on ${kind}: ${JSON.stringify(change)}`, async () => {
+      const service = new CronService()
+      const schedule = kind === 'cron'
+        ? { kind, expression: '0 9 * * *', timeZone: 'UTC' }
+        : { kind, runAt: '2099-01-01T11:00:00Z', timeZone: 'UTC' }
+      const task = await service.createTask({ prompt: 'Check', cron: '0 9 * * *', schedule, sourceSessionId: 'fixture' })
+      const file = path.join(tmpDir, 'scheduled_tasks.json')
+      const original = await fs.readFile(file)
+      const url = new URL('http://localhost/api/scheduled-tasks/' + task.id)
+      const put = (expectedRevision: number) => handleScheduledTasksApi(new Request(url, {
+        method: 'PUT', body: JSON.stringify({ ...change, name: 'Rejected', expectedRevision }),
+      }), url, ['api', 'scheduled-tasks', task.id])
+
+      expect((await put(2)).status).toBe(409)
+      const response = await put(1)
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({ error: 'BAD_REQUEST', message: expect.stringContaining('schedule') })
+      expect((await fs.readFile(file)).equals(original)).toBe(true)
+      expect(await service.getTask(task.id)).toEqual(task)
+    })
+  }
+
+  it('rejects restoring the completed one-shot via REST and tool updates until its instant changes', async () => {
+    const { handleScheduledTaskToolsApi } = await import('../api/scheduledTaskTools.js')
+    const schedule = { kind: 'once', runAt: '2099-11-01T01:30:00-04:00', timeZone: 'America/New_York' }
+    const same = { kind: 'once', runAt: '2099-11-01T05:30:00.000Z', timeZone: 'UTC' }
+    const completedAt = '2020-01-01T00:00:00Z'
+    const task = {
+      id: 'done', prompt: 'Old', cron: '', createdAt: 1, schedule, enabled: false, completedAt,
+      execution: { kind: 'session', targetSessionId: 'fixture' }, permissionMode: 'ask',
+    }
+    const file = path.join(tmpDir, 'scheduled_tasks.json')
+    const original = Buffer.from(JSON.stringify({ tasks: [task] }) + '\r\n')
+    await fs.writeFile(file, original)
+    const url = new URL('http://localhost/api/scheduled-tasks/done')
+    const put = (body: object) => handleScheduledTasksApi(new Request(url, {
+      method: 'PUT', body: JSON.stringify(body),
+    }), url, ['api', 'scheduled-tasks', task.id])
+    const tool = (changes: object, expectedRevision: number) => handleScheduledTaskToolsApi(new Request('http://localhost', {
+      method: 'POST', body: JSON.stringify({ action: 'update', id: task.id, changes, expectedRevision }),
+    }), 'fixture')
+
+    expect((await put({ enabled: true, expectedRevision: 2 })).status).toBe(409)
+    for (const response of [
+      await put({ enabled: true }),
+      await put({ enabled: true, schedule, expectedRevision: 1 }),
+      await put({ enabled: true, recurring: true, cron: '0 9 * * *' }),
+      await tool({ enabled: true, schedule: same }, 1),
+    ]) {
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({ error: 'BAD_REQUEST' })
+    }
+    expect((await fs.readFile(file)).equals(original)).toBe(true)
+    const edited = await put({ schedule: same, expectedRevision: 1 })
+    expect(await edited.json()).toMatchObject({ task: { schedule: same, completedAt, scheduleState: 'completed', revision: 2 } })
+    expect((await tool({ enabled: true }, 2)).status).toBe(400)
+
+    // The other occurrence of 01:30 in a DST overlap is a different instant.
+    const later = { ...schedule, runAt: '2099-11-01T01:30:00-05:00' }
+    const moved = await put({ schedule: later, recurring: false, expectedRevision: 2 })
+    expect(await moved.json()).toMatchObject({ task: { schedule: later, scheduleState: 'paused', revision: 3 } })
+    expect((await put({ enabled: true, expectedRevision: 2 })).status).toBe(409)
+    const resumed = await put({ enabled: true, expectedRevision: 3 })
+    expect(await resumed.json()).toMatchObject({ task: {
+      scheduleState: 'active', nextRunAt: Date.parse(later.runAt), revision: 4,
+      execution: task.execution, permissionMode: 'ask',
+    } })
+  })
+
+  for (const [name, document] of [
+    ['future array', { schemaVersion: 2, tasks: [] }],
+    ['future map', { schemaVersion: 2, tasks: { future: { name: 'keep' } } }],
+    ['future null list', { schemaVersion: 2, tasks: null }],
+    ['future missing list', { schemaVersion: 2, byId: { future: 'keep' } }],
+    ['invalid root', []],
+    ['missing legacy list', { extra: 'keep' }],
+    ['invalid v1 list', { schemaVersion: 1, tasks: {} }],
+    ['invalid v1 record', { schemaVersion: 1, tasks: [null] }],
+  ] as const) {
+    it(`rejects ${name} task storage on GET and POST without changing the file`, async () => {
+      const file = path.join(tmpDir, 'scheduled_tasks.json')
+      const original = Buffer.from('\uFEFF' + JSON.stringify(document, null, 2) + '\r\n')
+      await fs.writeFile(file, original)
+      const url = new URL('http://localhost/api/scheduled-tasks')
+      const segments = ['api', 'scheduled-tasks']
+      const read = await handleScheduledTasksApi(new Request(url), url, segments)
+      const create = await handleScheduledTasksApi(new Request(url, {
+        method: 'POST', body: JSON.stringify({ cron: '0 9 * * *', prompt: 'Review' }),
+      }), url, segments)
+
+      expect((await fs.readFile(file)).equals(original)).toBe(true)
+      expect([read.status, create.status]).toEqual([500, 500])
+    })
+  }
+
   it('exposes notification readiness without exposing or mutating adapter configuration', async () => {
     const config = { telegram: { botToken: 'fake-secret', allowedUsers: [7] }, feishu: { appId: 'private-app', appSecret: 'private-secret', pairedUsers: [{ userId: 'private-user' }] }, futureField: { keep: true } }
     const file = path.join(tmpDir, 'adapters.json')
@@ -493,6 +688,71 @@ describe('Scheduled Tasks API', () => {
       expect(denied.status).toBe(405)
     }
     expect(await fs.readFile(file, 'utf8')).toBe(original)
+  })
+
+  const submitCreation = (query: string, body: object = { prompt: 'Review', cron: '0 9 * * *' }) => {
+    const url = new URL('http://localhost/api/scheduled-tasks' + query)
+    return handleScheduledTasksApi(new Request(url, {
+      method: 'POST', body: JSON.stringify(body),
+    }), url, ['api', 'scheduled-tasks'])
+  }
+
+  it('serializes creation retries, returns the current revision and never restores a deleted task', async () => {
+    const query = '?requestId=' + crypto.randomUUID()
+    const results = await Promise.all([submitCreation(query), submitCreation(query)])
+    expect(results.map(result => result.status)).toEqual([201, 201])
+    const [first, retry] = await Promise.all(results.map(async result => (await result.json()).task))
+    expect(retry).toEqual(first)
+    expect(first).not.toHaveProperty('requestId')
+    const service = new CronService()
+    expect(await service.listTasks()).toHaveLength(1)
+    const edited = await service.updateTask(first.id, { name: 'Kept edit', enabled: false })
+    const file = path.join(tmpDir, 'scheduled_tasks.json')
+    const saved = await fs.readFile(file)
+    const replay = await submitCreation(query, { cron: '0 9 * * *', prompt: ' Review ' })
+    expect((await replay.json()).task).toEqual(edited)
+    expect((await submitCreation(query, { prompt: 'Other', cron: '0 9 * * *' })).status).toBe(409)
+    expect(await fs.readFile(file)).toEqual(saved)
+    await service.deleteTask(first.id)
+    const removed = await fs.readFile(file)
+    expect((await submitCreation(query)).status).toBe(409)
+    expect(await fs.readFile(file)).toEqual(removed)
+    expect(await service.listTasks()).toEqual([])
+  })
+
+  it('keeps independent creation requests and unkeyed legacy clients separate on a legacy file', async () => {
+    const file = path.join(tmpDir, 'scheduled_tasks.json')
+    const old = { id: '12345678', prompt: 'Old', cron: '00 09 * * 7', recurring: false, createdAt: 1 }
+    const creations = { 'session:old': { input: '{}', taskId: old.id } }
+    await fs.writeFile(file, JSON.stringify({ tasks: [old], creations, extension: { keep: true } }))
+    for (const query of ['', '', '?requestId=' + crypto.randomUUID(), '?requestId=' + crypto.randomUUID()]) {
+      expect((await submitCreation(query)).status).toBe(201)
+    }
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(saved).toMatchObject({ schemaVersion: 1, extension: { keep: true }, creations })
+    expect(saved.tasks[0]).toEqual({ ...old, revision: 1 })
+    expect(new Set(saved.tasks.map((task: { id: string }) => task.id)).size).toBe(5)
+    expect(Object.keys(saved.creations)).toHaveLength(3)
+  })
+
+  it('rejects invalid or duplicate creation IDs without silently creating an unkeyed task', async () => {
+    const id = crypto.randomUUID()
+    for (const query of ['?requestId=', '?requestId=bad', '?requestId=' + id + '&requestId=' + id]) {
+      expect((await submitCreation(query)).status).toBe(400)
+    }
+    expect((await submitCreation('', { prompt: 'Review', cron: '0 9 * * *', requestId: id })).status).toBe(400)
+    expect(await new CronService().listTasks()).toEqual([])
+  })
+
+  it('refuses a keyed creation if its receipt storage cannot be trusted', async () => {
+    const id = crypto.randomUUID()
+    const file = path.join(tmpDir, 'scheduled_tasks.json')
+    for (const creations of [[], null, { [':' + id]: null }]) {
+      const bytes = Buffer.from(JSON.stringify({ tasks: [], creations }))
+      await fs.writeFile(file, bytes)
+      expect((await submitCreation('?requestId=' + id)).status).toBe(500)
+      expect(await fs.readFile(file)).toEqual(bytes)
+    }
   })
 
   it('should create a task via POST', async () => {

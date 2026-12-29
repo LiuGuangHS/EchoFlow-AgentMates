@@ -6,12 +6,14 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { LoadingState } from '@/components/ui/LoadingState'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { useElementWidth } from '@/hooks/useElementWidth'
 import { isTouchH5Document } from '@/lib/touchH5'
+import { connectionSignal } from '../../api/connectionLifetime'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { teamIdentityKey, useTeamStore } from '../../stores/teamStore'
-import { useTabStore } from '../../stores/tabStore'
+import { useTabStore, type TabLifetime } from '../../stores/tabStore'
 import type {
   TeamMember,
   TeamWorkbenchSnapshot,
@@ -37,7 +39,15 @@ import {
 
 type TranslationFn = ReturnType<typeof useTranslation>
 
-const REPLAY_SPEEDS = [0.5, 1, 2, 4] as const
+// Each open tab owns one run's reading position. Closing the tab drops the key.
+const tabReaders = new WeakMap<TabLifetime, {
+  owner: AbortSignal
+  run: string
+  open: boolean
+  position: { current: FeedPosition | null }
+}>()
+
+const REPLAY_SPEEDS = (['0.5', '1', '2', '4'] as const).map(value => ({ value, label: `${value}×` }))
 const REPLAY_FALLBACK_FRAME_MS = 720
 const MESSAGE_FLIGHT_MS = 1500
 const SPLIT_WIDTH = 400 + 360 + 2 * 16 // Communication, task details and gutters.
@@ -135,9 +145,9 @@ function SummaryRow({ label, children }: { label: string; children: ReactNode })
 
 function TimelineStat({ label, value, icon: Icon }: { label: string; value: string; icon: LucideIcon }) {
   return (
-    <span className="flex items-center justify-between gap-1 whitespace-nowrap text-xs @min-[520px]:gap-2" title={label}>
-      <Icon aria-hidden="true" size={13} strokeWidth={1.75} className="text-[var(--color-text-secondary)] @min-[520px]:hidden" />
-      <span className="text-[var(--color-text-secondary)] @max-[520px]:sr-only">{label}</span>
+    <span className="flex items-center justify-between gap-1 whitespace-nowrap text-xs @min-[960px]:gap-2" title={label}>
+      <Icon aria-hidden="true" size={13} strokeWidth={1.75} className="text-[var(--color-text-secondary)] @min-[960px]:hidden" />
+      <span className="text-[var(--color-text-secondary)] @max-[960px]:sr-only">{label}</span>
       <span className="font-medium tabular-nums">{value}</span>
     </span>
   )
@@ -149,18 +159,20 @@ function TimelineStat({ label, value, icon: Icon }: { label: string; value: stri
  * that same stream, so the canvas, counters, member history and communication
  * feed cannot drift into different stories.
  */
-export function AgentTeamsWorkbench({ sessionId }: { sessionId: string }) {
+export function AgentTeamsWorkbench({ sessionId, tabView }: { sessionId: string; tabView?: TabLifetime }) {
   const timeline = useTeamStore((state) => state.workbenchesBySession[sessionId])
   // Seeking can reach frames without a run ID. Scope local state to the latest
   // team, falling back to the lead session and name for unidentified teams.
   const team = timeline?.snapshots.at(-1)?.team
   const runKey = JSON.stringify([sessionId, team?.name, team && teamIdentityKey(team)])
-  return <WorkbenchRun key={runKey} sessionId={sessionId} timeline={timeline} />
+  return <WorkbenchRun key={runKey} sessionId={sessionId} timeline={timeline} run={runKey} tabView={tabView} />
 }
 
-function WorkbenchRun({ sessionId, timeline }: {
+function WorkbenchRun({ sessionId, timeline, run, tabView }: {
   sessionId: string
   timeline: TeamWorkbenchTimeline | undefined
+  run: string
+  tabView?: TabLifetime
 }) {
   const t = useTranslation()
   const historyIndex = useTeamStore(
@@ -173,7 +185,12 @@ function WorkbenchRun({ sessionId, timeline }: {
   const leadIsStreaming = useChatStore(
     (state) => (state.sessions[sessionId]?.chatState ?? 'idle') !== 'idle',
   )
-  const [communicationOpen, setCommunicationOpen] = useState(false)
+  const [initialReader] = useState(() => {
+    const saved = tabView && tabReaders.get(tabView)
+    return saved && !saved.owner.aborted && saved.run === run ? saved : undefined
+  })
+  const feedPosition = useRef<FeedPosition | null>(initialReader?.position.current ?? null)
+  const [communicationOpen, setCommunicationOpen] = useState(initialReader?.open ?? false)
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [measureWorkbench, width] = useElementWidth<HTMLElement>()
@@ -184,9 +201,10 @@ function WorkbenchRun({ sessionId, timeline }: {
   const rail = useRef<HTMLButtonElement>(null)
   const pane = useRef<HTMLElement>(null)
   const feedClose = useRef<HTMLButtonElement>(null)
-  const feedPosition = useRef<FeedPosition | null>(null)
   const paneWasOpen = useRef(false)
-  const [replaySpeed, setReplaySpeed] = useState<(typeof REPLAY_SPEEDS)[number]>(1)
+  const historyAction = useRef<HTMLButtonElement>(null)
+  const focusHistoryAction = useRef(false)
+  const [replaySpeed, setReplaySpeed] = useState<(typeof REPLAY_SPEEDS)[number]['value']>('1')
   const [playing, setPlaying] = useState(false)
   const [messageFlightQueue, setMessageFlightQueue] = useState<string[]>([])
   const [feedFocusedTaskId, setFeedFocusedTaskId] = useState<string | null>(null)
@@ -215,6 +233,22 @@ function WorkbenchRun({ sessionId, timeline }: {
     ? snapshot?.team.members.find(member => member.agentId === selectedMemberId)
     : undefined
   const inspectingMember = Boolean(selectedMember)
+  useLayoutEffect(() => {
+    if (!tabView) return
+    tabReaders.set(tabView, {
+      owner: connectionSignal(),
+      run,
+      open: communicationOpen && !inspectingMember,
+      position: feedPosition,
+    })
+  }, [communicationOpen, inspectingMember, run, tabView])
+
+  // Only an explicit mode change replaces the button that held focus.
+  useLayoutEffect(() => {
+    if (!focusHistoryAction.current) return
+    focusHistoryAction.current = false
+    historyAction.current?.focus({ preventScroll: true })
+  }, [historyIndex])
 
   // Seeking past task creation can remount the detail while the slider has focus.
   useLayoutEffect(() => {
@@ -279,7 +313,7 @@ function WorkbenchRun({ sessionId, timeline }: {
     }
     const timer = window.setTimeout(() => {
       setHistoryIndex(sessionId, selectedIndex + 1)
-    }, replayFrameDelay(snapshots, selectedIndex, replaySpeed))
+    }, replayFrameDelay(snapshots, selectedIndex, Number(replaySpeed)))
     return () => window.clearTimeout(timer)
   }, [latestIndex, playing, replaySpeed, selectedIndex, sessionId, setHistoryIndex, snapshots, timeline?.historyEvicted])
 
@@ -342,10 +376,12 @@ function WorkbenchRun({ sessionId, timeline }: {
     : Math.max(0, Math.min(100, (timelineValue / timelineExtent) * 100))
 
   const enterReplay = () => {
+    focusHistoryAction.current = true
     setPlaying(false)
     setHistoryIndex(sessionId, Math.max(0, selectedIndex))
   }
   const returnToLatest = () => {
+    focusHistoryAction.current = true
     setPlaying(false)
     setHistoryIndex(sessionId, null)
   }
@@ -437,7 +473,7 @@ function WorkbenchRun({ sessionId, timeline }: {
             </div>
           </div>
 
-          <div className="order-last flex w-full min-w-0 flex-wrap gap-y-1 text-xs tabular-nums @min-[600px]:text-[13px] @min-[960px]:order-none @min-[960px]:flex-[1_1_400px] @min-[960px]:border-l @min-[960px]:border-[var(--color-border)] @min-[960px]:pl-4">
+          <div className="order-last flex w-full min-w-0 flex-wrap gap-y-1 text-xs tabular-nums @min-[720px]:order-none @min-[720px]:flex-[1_1_320px] @min-[720px]:border-l @min-[720px]:border-[var(--color-border)] @min-[720px]:pl-4 @min-[960px]:basis-[400px] @min-[960px]:text-[13px]">
             <SummaryRow label={t('agentTeams.stats.tasks')}>
               <span>{t('agentTeams.stats.completed')} {counts.completed}/{snapshot.tasks.length}</span>
               <span>{t('agentTeams.stats.running')} {counts.running}</span>
@@ -479,16 +515,17 @@ function WorkbenchRun({ sessionId, timeline }: {
                   {checkAgain}
                 </>
               )}
-              <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap [[data-touch-h5]_&]:min-h-11" onClick={enterReplay}>
+              <Button ref={historyAction} variant="secondary" size="base" className="shrink-0 whitespace-nowrap [[data-touch-h5]_&]:min-h-11" onClick={enterReplay}>
                 {t('agentTeams.reviewHistory')}
               </Button>
             </div>
           ) : (
             <div data-testid="agent-teams-replay-controls" className="flex min-w-0 flex-[1_1_560px] flex-wrap items-center gap-x-3.5 gap-y-2">
               <Button
+                ref={latestIndex > 0 ? historyAction : undefined}
                 variant="primary"
                 size="base"
-                className="w-[86px] shrink-0 whitespace-nowrap"
+                className="w-[86px] shrink-0 whitespace-nowrap [[data-touch-h5]_&]:min-h-11"
                 icon={playing ? <Pause size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
                 disabled={latestIndex <= 0}
                 onClick={togglePlayback}
@@ -499,31 +536,14 @@ function WorkbenchRun({ sessionId, timeline }: {
                     ? t('agentTeams.replay.replay')
                     : t('agentTeams.replay.play')}
               </Button>
-              <div
-                role="group"
-                aria-label={t('agentTeams.replay.speed')}
-                className="flex shrink-0 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]"
-              >
-                {REPLAY_SPEEDS.map((speed) => {
-                  const selected = replaySpeed === speed
-                  return (
-                    <button
-                      key={speed}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => setReplaySpeed(speed)}
-                      className={[
-                        'h-7 border-r border-[var(--color-border)] px-2.5 font-mono text-[11px] font-medium outline-none transition-colors last:border-r-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
-                        selected
-                          ? 'bg-[var(--color-surface-selected)] text-[var(--color-text-primary)]'
-                          : 'bg-[var(--color-surface-container-lowest)] text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]',
-                      ].join(' ')}
-                    >
-                      {speed}×
-                    </button>
-                  )
-                })}
-              </div>
+              <SegmentedControl
+                label={t('agentTeams.replay.speed')}
+                items={REPLAY_SPEEDS}
+                value={replaySpeed}
+                onChange={setReplaySpeed}
+                size="sm"
+                className="shrink-0 tabular-nums [[data-touch-h5]_&>button]:min-h-11 [[data-touch-h5]_&>button]:min-w-11"
+              />
               <div className="min-w-[180px] flex-1">
                 <div className="mb-1 flex justify-between gap-2 text-[11px] font-semibold text-[var(--color-text-tertiary)]">
                   <span className="min-w-0 truncate">{t('agentTeams.replay.timeline')}</span>
@@ -576,6 +596,7 @@ function WorkbenchRun({ sessionId, timeline }: {
               </div>
               {!latestSnapshot?.deletedAt && (
                 <Button
+                  ref={latestIndex <= 0 ? historyAction : undefined}
                   variant="secondary"
                   size="sm"
                   className="shrink-0 whitespace-nowrap [[data-touch-h5]_&]:min-h-11"
@@ -610,7 +631,7 @@ function WorkbenchRun({ sessionId, timeline }: {
         <div
           data-testid="agent-teams-office-viewport"
           aria-hidden={singlePanel || undefined}
-          className={`relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-surface)] ${singlePanel ? 'invisible mr-14' : ''}`}
+          className={`relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--color-surface)] ${singlePanel ? 'invisible mr-14 [[data-touch-h5]_&]:mr-11' : ''}`}
           onClickCapture={event => {
             const button = (event.target as Element).closest('button')
             if (button?.matches('.agent-teams-task')) taskTrigger.current = button
@@ -689,9 +710,9 @@ function WorkbenchRun({ sessionId, timeline }: {
             ref={rail}
             type="button"
             data-testid="agent-teams-communication-rail"
-            aria-label={t('agentTeams.communication.open')}
+            title={t('agentTeams.communication.open')}
             onClick={() => setCommunicationOpen(true)}
-            className="flex h-full w-14 shrink-0 flex-col items-center gap-3 border-l border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-3 outline-none transition-colors hover:bg-[var(--color-surface-container-low)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+            className="flex h-full w-14 shrink-0 flex-col items-center gap-3 border-l border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] py-3 outline-none transition-colors hover:bg-[var(--color-surface-container-low)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] [[data-touch-h5]_&]:w-11"
           >
             <span className="flex h-[30px] w-[30px] items-center justify-center rounded-[var(--radius-md)] border border-[var(--color-outline)] text-[var(--color-text-secondary)]">
               <ChevronLeft size={14} strokeWidth={2.4} aria-hidden="true" />

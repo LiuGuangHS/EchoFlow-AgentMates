@@ -9,7 +9,9 @@ import { onExit } from 'signal-exit';
 import { flushInteractionTime } from 'src/bootstrap/state.js';
 import { getYogaCounters } from 'src/native-ts/yoga-layout/index.js';
 import { logForDebugging } from 'src/utils/debug.js';
+import { toError } from 'src/utils/errors.js';
 import { logError } from 'src/utils/log.js';
+import { ReadStream as TTYReadStream } from 'tty';
 import { format } from 'util';
 import { colorize } from './colorize.js';
 import App from './components/App.js';
@@ -17,6 +19,7 @@ import type { CursorDeclaration, CursorDeclarationSetter } from './components/Cu
 import { FRAME_INTERVAL_MS } from './constants.js';
 import * as dom from './dom.js';
 import { KeyboardEvent } from './events/keyboard-event.js';
+import { TerminalEvent } from './events/terminal-event.js';
 import { FocusManager } from './focus.js';
 import { emptyFrame, type Frame, type FrameEvent } from './frame.js';
 import { dispatchClick, dispatchHover } from './hit-test.js';
@@ -33,11 +36,14 @@ import createRenderer, { type Renderer } from './renderer.js';
 import { CellWidth, CharPool, cellAt, createScreen, HyperlinkPool, isEmptyCellAt, migrateScreenPools, StylePool } from './screen.js';
 import { applySearchHighlight } from './searchHighlight.js';
 import { applySelectionOverlay, captureScrolledRows, clearSelection, createSelectionState, extendSelection, type FocusMove, findPlainTextUrlAt, getSelectedText, hasSelection, moveFocus, type SelectionState, selectLineAt, selectWordAt, shiftAnchor, shiftSelection, shiftSelectionForFollow, startSelection, updateSelection } from './selection.js';
-import { SYNC_OUTPUT_SUPPORTED, supportsExtendedKeys, type Terminal, writeDiffToTerminal } from './terminal.js';
+import { SYNC_OUTPUT_SUPPORTED, supportsExtendedKeys, type Terminal, type TerminalInput, type TerminalOutput, writeDiffToTerminal } from './terminal.js';
 import { CURSOR_HOME, cursorMove, cursorPosition, DISABLE_KITTY_KEYBOARD, DISABLE_MODIFY_OTHER_KEYS, ENABLE_KITTY_KEYBOARD, ENABLE_MODIFY_OTHER_KEYS, ERASE_SCROLLBACK, ERASE_SCREEN } from './termio/csi.js';
 import { DBP, DFE, DISABLE_MOUSE_TRACKING, ENABLE_MOUSE_TRACKING, ENTER_ALT_SCREEN, EXIT_ALT_SCREEN, SHOW_CURSOR } from './termio/dec.js';
 import { CLEAR_ITERM2_PROGRESS, CLEAR_TAB_STATUS, setClipboard, supportsTabStatus, wrapForMultiplexer } from './termio/osc.js';
 import { TerminalWriteProvider } from './useTerminalNotification.js';
+
+// App also sends these when releasing raw input, before it calls onExit.
+const RAW_MODE_RESET = [DISABLE_MODIFY_OTHER_KEYS, DISABLE_KITTY_KEYBOARD, DFE, DBP];
 
 // Alt-screen: renderer.ts sets cursor.visible = !isTTY || screen.height===0,
 // which is always false in alt-screen (TTY + content fills screen).
@@ -64,10 +70,27 @@ function makeAltScreenParkPatch(terminalRows: number) {
     content: cursorPosition(terminalRows, 1)
   });
 }
+
+// The viewport belongs to the whole tree. Bubbling a child's resize
+// would notify its subscribed ancestors twice.
+function dispatchResize(node: dom.DOMElement): void {
+  if (node._eventHandlers?.onResize) {
+    dispatcher.dispatchContinuous(node, new TerminalEvent('resize', {
+      bubbles: false,
+      cancelable: false
+    }));
+  }
+  for (const child of node.childNodes) {
+    if (child.nodeName === 'ink-box' && !child.isHidden && child.yogaNode) {
+      dispatchResize(child);
+    }
+  }
+}
+
 export type Options = {
-  stdout: NodeJS.WriteStream;
-  stdin: NodeJS.ReadStream;
-  stderr: NodeJS.WriteStream;
+  stdout: TerminalOutput;
+  stdin: TerminalInput;
+  stderr: TerminalOutput;
   exitOnCtrlC: boolean;
   patchConsole: boolean;
   waitUntilExit?: () => Promise<void>;
@@ -76,6 +99,7 @@ export type Options = {
 export default class Ink {
   private readonly log: LogUpdate;
   private readonly terminal: Terminal;
+  private readonly appOutput: TerminalOutput;
   private scheduleRender: (() => void) & {
     cancel?: () => void;
   };
@@ -89,7 +113,10 @@ export default class Ink {
   private readonly stylePool: StylePool;
   private charPool: CharPool;
   private hyperlinkPool: HyperlinkPool;
-  private exitPromise?: Promise<void>;
+  // A synchronous exit can happen before the first observer attaches.
+  // Store the outcome without creating an unobserved rejected promise.
+  private readonly exit = Promise.withResolvers<Error | undefined>();
+  private uncaughtError?: Error;
   private restoreConsole?: () => void;
   private restoreStderr?: () => void;
   private readonly unsubscribeTTYHandlers?: () => void;
@@ -187,6 +214,11 @@ export default class Ink {
       stdout: options.stdout,
       stderr: options.stderr
     };
+    // Keep App's control writes synchronous and local to this root. A failed
+    // reset must let App finish releasing stdin and pass on its exit error.
+    this.appOutput = new Proxy(options.stdout, {
+      get: (stream, key): unknown => key === 'write' ? this.writeRaw : Reflect.get(stream, key)
+    });
     this.terminalColumns = options.stdout.columns || 80;
     this.terminalRows = options.stdout.rows || 24;
     this.altScreenParkPatch = makeAltScreenParkPatch(this.terminalRows);
@@ -196,7 +228,7 @@ export default class Ink {
     this.frontFrame = emptyFrame(this.terminalRows, this.terminalColumns, this.stylePool, this.charPool, this.hyperlinkPool);
     this.backFrame = emptyFrame(this.terminalRows, this.terminalColumns, this.stylePool, this.charPool, this.hyperlinkPool);
     this.log = new LogUpdate({
-      isTTY: options.stdout.isTTY as boolean | undefined || false,
+      isTTY: options.stdout.isTTY === true,
       stylePool: this.stylePool
     });
 
@@ -226,8 +258,8 @@ export default class Ink {
       options.stdout.on('resize', this.handleResize);
       process.on('SIGCONT', this.handleResume);
       this.unsubscribeTTYHandlers = () => {
-        options.stdout.off('resize', this.handleResize);
         process.off('SIGCONT', this.handleResume);
+        options.stdout.off('resize', this.handleResize);
       };
     }
     this.rootNode = dom.createNode('ink-root');
@@ -257,25 +289,16 @@ export default class Ink {
       }
     };
 
-    // @ts-expect-error @types/react-reconciler@0.32.3 declares 11 args with transitionCallbacks,
-    // but react-reconciler 0.33.0 source only accepts 10 args (no transitionCallbacks)
-    this.container = reconciler.createContainer(this.rootNode, ConcurrentRoot, null, false, null, 'id', noop,
-    // onUncaughtError
-    noop,
-    // onCaughtError
-    noop,
-    // onRecoverableError
-    noop // onDefaultTransitionIndicator
+    this.container = reconciler.createContainer(this.rootNode, ConcurrentRoot, null, false, null, 'id',
+      // During root teardown App's error boundary is being removed too.
+      error => {
+        this.uncaughtError ??= error;
+      },
+      noop, // onCaughtError
+      noop, // onRecoverableError
+      noop, // onDefaultTransitionIndicator
+      null
     );
-    if ("production" === 'development') {
-      reconciler.injectIntoDevTools({
-        bundleType: 0,
-        // Reporting React DOM's version, not Ink's
-        // See https://github.com/facebook/react/issues/16666#issuecomment-532639905
-        version: '16.13.1',
-        rendererPackageName: 'ink'
-      });
-    }
   }
   private handleResume = () => {
     if (!this.options.stdout.isTTY) {
@@ -347,10 +370,12 @@ export default class Ink {
     // layout is updated, causing a mismatch between viewport and content dimensions.
     if (this.currentNode !== null) {
       this.render(this.currentNode);
+      // Read handlers after the size context and layout have committed.
+      if (this.options.stdout.isTTY && !this.isPaused && !this.isUnmounted) {
+        dispatchResize(this.rootNode);
+      }
     }
   };
-  resolveExitPromise: () => void = () => {};
-  rejectExitPromise: (reason?: Error) => void = () => {};
   unsubscribeExit: () => void = () => {};
 
   /**
@@ -794,7 +819,6 @@ export default class Ink {
   }
   pause(): void {
     // Flush pending React updates and render before pausing.
-    // @ts-expect-error flushSyncFromReconciler exists in react-reconciler 0.31 but not in @types/react-reconciler
     reconciler.flushSyncFromReconciler();
     this.onRender();
     this.isPaused = true;
@@ -944,10 +968,7 @@ export default class Ink {
     // short-circuiting that path. Must use this.options.stdin — NOT
     // process.stdin — because getStdinOverride() may have opened /dev/tty
     // when stdin is piped.
-    const stdin = this.options.stdin as NodeJS.ReadStream & {
-      isRaw?: boolean;
-      setRawMode?: (m: boolean) => void;
-    };
+    const stdin = this.options.stdin;
     this.drainStdin();
     if (stdin.isTTY && stdin.isRaw && stdin.setRawMode) {
       stdin.setRawMode(false);
@@ -956,7 +977,9 @@ export default class Ink {
 
   /** @see drainStdin */
   drainStdin(): void {
-    drainStdin(this.options.stdin);
+    const { stdin, stdout } = this.options;
+    if (stdout !== process.stdout && stdin === process.stdin) return;
+    drainStdin(stdin);
   }
 
   /**
@@ -1276,6 +1299,17 @@ export default class Ink {
     const event = new KeyboardEvent(parsedKey);
     dispatcher.dispatchDiscrete(target, event);
 
+    // Keep the legacy input and keydown deliveries, including for empty
+    // pastes. A keydown handler may have moved focus or removed the target.
+    if (
+      parsedKey.isPasted &&
+      this.focusManager.activeElement === target &&
+      !this.isPaused &&
+      !this.isUnmounted
+    ) {
+      dispatcher.dispatchDiscrete(target, new TerminalEvent('paste'));
+    }
+
     // Tab cycling is the default action — only fires if no handler
     // called preventDefault(). Mirrors browser behavior.
     if (!event.defaultPrevented && parsedKey.name === 'tab' && !parsedKey.ctrl && !parsedKey.meta) {
@@ -1377,9 +1411,7 @@ export default class Ink {
     // Store and remove all 'readable' event listeners temporarily
     // This prevents Ink from consuming stdin while the editor is active
     const readableListeners = stdin.listeners('readable');
-    logForDebugging(`[stdin] suspendStdin: removing ${readableListeners.length} readable listener(s), wasRawMode=${(stdin as NodeJS.ReadStream & {
-      isRaw?: boolean;
-    }).isRaw ?? false}`);
+    logForDebugging(`[stdin] suspendStdin: removing ${readableListeners.length} readable listener(s), wasRawMode=${stdin.isRaw ?? false}`);
     readableListeners.forEach(listener => {
       this.stdinListeners.push({
         event: 'readable',
@@ -1389,12 +1421,8 @@ export default class Ink {
     });
 
     // If raw mode is enabled, disable it temporarily
-    const stdinWithRaw = stdin as NodeJS.ReadStream & {
-      isRaw?: boolean;
-      setRawMode?: (mode: boolean) => void;
-    };
-    if (stdinWithRaw.isRaw && stdinWithRaw.setRawMode) {
-      stdinWithRaw.setRawMode(false);
+    if (stdin.isRaw && stdin.setRawMode) {
+      stdin.setRawMode(false);
       this.wasRawMode = true;
     }
   }
@@ -1421,12 +1449,7 @@ export default class Ink {
 
     // Re-enable raw mode if it was enabled before
     if (this.wasRawMode) {
-      const stdinWithRaw = stdin as NodeJS.ReadStream & {
-        setRawMode?: (mode: boolean) => void;
-      };
-      if (stdinWithRaw.setRawMode) {
-        stdinWithRaw.setRawMode(true);
-      }
+      stdin.setRawMode?.(true);
       this.wasRawMode = false;
     }
   }
@@ -1435,8 +1458,11 @@ export default class Ink {
   // change on every render() call (initial mount + each resize), which
   // cascades through useContext → <AlternateScreen>'s useLayoutEffect dep
   // array → spurious exit+re-enter of the alt screen on every SIGWINCH.
-  private writeRaw(data: string): void {
-    this.options.stdout.write(data);
+  private writeRaw(data: string): boolean {
+    if (this.isUnmounted || RAW_MODE_RESET.includes(data)) {
+      return this.tryCleanup(() => this.options.stdout.write(data)) ?? false;
+    }
+    return this.options.stdout.write(data);
   }
   private setCursorDeclaration: CursorDeclarationSetter = (decl, clearIfNode) => {
     if (decl === null && clearIfNode !== undefined && this.cursorDeclaration?.node !== clearIfNode) {
@@ -1446,71 +1472,78 @@ export default class Ink {
   };
   render(node: ReactNode): void {
     this.currentNode = node;
-    const tree = <App stdin={this.options.stdin} stdout={this.options.stdout} stderr={this.options.stderr} exitOnCtrlC={this.options.exitOnCtrlC} onExit={this.unmount} terminalColumns={this.terminalColumns} terminalRows={this.terminalRows} selection={this.selection} onSelectionChange={this.notifySelectionChange} onClickAt={this.dispatchClick} onHoverAt={this.dispatchHover} getHyperlinkAt={this.getHyperlinkAt} onOpenHyperlink={this.openHyperlink} onMultiClick={this.handleMultiClick} onSelectionDrag={this.handleSelectionDrag} onStdinResume={this.reassertTerminalModes} onCursorDeclaration={this.setCursorDeclaration} dispatchKeyboardEvent={this.dispatchKeyboardEvent}>
+    const tree = <App stdin={this.options.stdin} stdout={this.appOutput} stderr={this.options.stderr} exitOnCtrlC={this.options.exitOnCtrlC} onExit={this.unmount} terminalColumns={this.terminalColumns} terminalRows={this.terminalRows} selection={this.selection} onSelectionChange={this.notifySelectionChange} onClickAt={this.dispatchClick} onHoverAt={this.dispatchHover} getHyperlinkAt={this.getHyperlinkAt} onOpenHyperlink={this.openHyperlink} onMultiClick={this.handleMultiClick} onSelectionDrag={this.handleSelectionDrag} onStdinResume={this.reassertTerminalModes} onCursorDeclaration={this.setCursorDeclaration} dispatchKeyboardEvent={this.dispatchKeyboardEvent}>
         <TerminalWriteProvider value={this.writeRaw}>
           {node}
         </TerminalWriteProvider>
       </App>;
 
-    // @ts-expect-error updateContainerSync exists in react-reconciler but not in @types/react-reconciler
     reconciler.updateContainerSync(tree, this.container, null, noop);
-    // @ts-expect-error flushSyncWork exists in react-reconciler but not in @types/react-reconciler
     reconciler.flushSyncWork();
+  }
+  // Keep the first failure for waitUntilExit while independent releases run.
+  private tryCleanup<T>(action: () => T): T | undefined {
+    try {
+      return action();
+    } catch (error) {
+      this.uncaughtError ??= toError(error);
+      return undefined;
+    }
   }
   unmount(error?: Error | number | null): void {
     if (this.isUnmounted) {
       return;
     }
-    this.onRender();
-    this.unsubscribeExit();
-    if (typeof this.restoreConsole === 'function') {
-      this.restoreConsole();
-    }
-    this.restoreStderr?.();
-    this.unsubscribeTTYHandlers?.();
+    this.tryCleanup(this.onRender);
+    this.isUnmounted = true;
+    this.tryCleanup(this.unsubscribeExit);
+    this.tryCleanup(() => this.restoreConsole?.());
+    this.tryCleanup(() => this.restoreStderr?.());
+    this.tryCleanup(() => this.unsubscribeTTYHandlers?.());
 
     // Non-TTY environments don't handle erasing ansi escapes well, so it's better to
     // only render last frame of non-static output
-    const diff = this.log.renderPreviousOutput_DEPRECATED(this.frontFrame);
-    writeDiffToTerminal(this.terminal, optimize(diff));
+    this.tryCleanup(() => {
+      const diff = this.log.renderPreviousOutput_DEPRECATED(this.frontFrame);
+      writeDiffToTerminal(this.terminal, optimize(diff));
+    });
 
     // Clean up terminal modes synchronously before process exit.
     // React's componentWillUnmount won't run in time when process.exit() is called,
     // so we must reset terminal modes here to prevent escape sequence leakage.
-    // Use writeSync to stdout (fd 1) to ensure writes complete before exit.
+    // Only the process terminal owns fd 1. An injected TTY owns its own output.
     // We unconditionally send all disable sequences because terminal detection
     // may not work correctly (e.g., in tmux, screen) and these are no-ops on
     // terminals that don't support them.
     /* eslint-disable custom-rules/no-sync-fs -- process exiting; async writes would be dropped */
-    if (this.options.stdout.isTTY) {
+    const { stdout } = this.options;
+    if (stdout.isTTY) {
+      const write = (sequence: string): void => {
+        this.tryCleanup(() => {
+          if (stdout === process.stdout) writeSync(1, sequence);
+          else stdout.write(sequence);
+        });
+      };
       if (this.altScreenActive) {
         // <AlternateScreen>'s unmount effect won't run during signal-exit.
         // Exit alt screen FIRST so other cleanup sequences go to the main screen.
-        writeSync(1, EXIT_ALT_SCREEN);
+        write(EXIT_ALT_SCREEN);
       }
       // Disable mouse tracking — unconditional because altScreenActive can be
       // stale if AlternateScreen's unmount (which flips the flag) raced a
       // blocked event loop + SIGINT. No-op if tracking was never enabled.
-      writeSync(1, DISABLE_MOUSE_TRACKING);
+      write(DISABLE_MOUSE_TRACKING);
       // Drain stdin so in-flight mouse events don't leak to the shell
-      this.drainStdin();
-      // Disable extended key reporting (both kitty and modifyOtherKeys)
-      writeSync(1, DISABLE_MODIFY_OTHER_KEYS);
-      writeSync(1, DISABLE_KITTY_KEYBOARD);
-      // Disable focus events (DECSET 1004)
-      writeSync(1, DFE);
-      // Disable bracketed paste mode
-      writeSync(1, DBP);
+      this.tryCleanup(this.drainStdin);
+      for (const sequence of RAW_MODE_RESET) write(sequence);
       // Show cursor
-      writeSync(1, SHOW_CURSOR);
+      write(SHOW_CURSOR);
       // Clear iTerm2 progress bar
-      writeSync(1, CLEAR_ITERM2_PROGRESS);
+      write(CLEAR_ITERM2_PROGRESS);
       // Clear tab status (OSC 21337) so a stale dot doesn't linger
-      if (supportsTabStatus()) writeSync(1, wrapForMultiplexer(CLEAR_TAB_STATUS));
+      if (supportsTabStatus()) write(wrapForMultiplexer(CLEAR_TAB_STATUS));
     }
     /* eslint-enable custom-rules/no-sync-fs */
-
-    this.isUnmounted = true;
 
     // Cancel any pending throttled renders to prevent accessing freed Yoga nodes
     this.scheduleRender.cancel?.();
@@ -1519,29 +1552,20 @@ export default class Ink {
       this.drainTimer = null;
     }
 
-    // @ts-expect-error updateContainerSync exists in react-reconciler but not in @types/react-reconciler
-    reconciler.updateContainerSync(null, this.container, null, noop);
-    // @ts-expect-error flushSyncWork exists in react-reconciler but not in @types/react-reconciler
-    reconciler.flushSyncWork();
+    this.tryCleanup(() => reconciler.updateContainerSync(null, this.container, null, noop));
+    this.tryCleanup(() => reconciler.flushSyncWork());
     instances.delete(this.options.stdout);
 
     // Free the root yoga node, then clear its reference. Children are already
     // freed by the reconciler's removeChildFromContainer; using .free() (not
     // .freeRecursive()) avoids double-freeing them.
-    this.rootNode.yogaNode?.free();
+    this.tryCleanup(() => this.rootNode.yogaNode?.free());
     this.rootNode.yogaNode = undefined;
-    if (error instanceof Error) {
-      this.rejectExitPromise(error);
-    } else {
-      this.resolveExitPromise();
-    }
+    this.exit.resolve(error instanceof Error ? error : this.uncaughtError);
   }
   async waitUntilExit(): Promise<void> {
-    this.exitPromise ||= new Promise((resolve, reject) => {
-      this.resolveExitPromise = resolve;
-      this.rejectExitPromise = reject;
-    });
-    return this.exitPromise;
+    const error = await this.exit.promise;
+    if (error) throw error;
   }
   resetLineCount(): void {
     if (this.options.stdout.isTTY) {
@@ -1666,7 +1690,7 @@ export default class Ink {
  * arrive for a few ms after it's written.
  */
 /* eslint-disable custom-rules/no-sync-fs -- must be sync; called from signal handler / unmount */
-export function drainStdin(stdin: NodeJS.ReadStream = process.stdin): void {
+export function drainStdin(stdin: TerminalInput = process.stdin): void {
   if (!stdin.isTTY) return;
   // Drain Node's stream buffer (bytes libuv already pulled in). read()
   // returns null when empty — never blocks.
@@ -1677,17 +1701,16 @@ export function drainStdin(stdin: NodeJS.ReadStream = process.stdin): void {
   } catch {
     /* stream may be destroyed */
   }
+  // A stream can emulate raw mode without owning the controlling terminal.
+  // getStdinOverride() uses a native TTYReadStream when stdin is piped.
+  if (stdin !== process.stdin && !(stdin instanceof TTYReadStream)) return;
   // No /dev/tty on Windows; CONIN$ doesn't support O_NONBLOCK semantics.
   // Windows Terminal also doesn't buffer mouse reports the same way.
   if (process.platform === 'win32') return;
   // termios is per-device: flip stdin to raw so canonical-mode line
   // buffering doesn't hide partial input from the non-blocking read.
   // Restored in the finally block.
-  const tty = stdin as NodeJS.ReadStream & {
-    isRaw?: boolean;
-    setRawMode?: (raw: boolean) => void;
-  };
-  const wasRaw = tty.isRaw === true;
+  const wasRaw = stdin.isRaw === true;
   // Drain the kernel TTY buffer via a fresh O_NONBLOCK fd. Bounded at 64
   // reads (64KB) — a real mouse burst is a few hundred bytes; the cap
   // guards against a terminal that ignores O_NONBLOCK.
@@ -1695,7 +1718,7 @@ export function drainStdin(stdin: NodeJS.ReadStream = process.stdin): void {
   try {
     // setRawMode inside try: on revoked TTY (SIGHUP/SSH disconnect) the
     // ioctl throws EBADF — same recovery path as openSync/readSync below.
-    if (!wasRaw) tty.setRawMode?.(true);
+    if (!wasRaw) stdin.setRawMode?.(true);
     fd = openSync('/dev/tty', fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
     const buf = Buffer.alloc(1024);
     for (let i = 0; i < 64; i++) {
@@ -1714,7 +1737,7 @@ export function drainStdin(stdin: NodeJS.ReadStream = process.stdin): void {
     }
     if (!wasRaw) {
       try {
-        tty.setRawMode?.(false);
+        stdin.setRawMode?.(false);
       } catch {
         /* TTY may be gone */
       }

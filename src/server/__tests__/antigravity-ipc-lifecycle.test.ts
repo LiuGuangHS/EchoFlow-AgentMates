@@ -4,11 +4,21 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { AntigravityRuntimeSnapshot } from '../../../desktop/electron/services/antigravityCli.js'
+import type { AntigravityIdentityChange, AntigravityRuntimeSnapshot } from '../../../desktop/electron/services/antigravityCli.js'
 
 const roots: string[] = []
 const children: ChildProcess[] = []
 const disposes: Array<() => void> = []
+
+function startChild(script: string): ChildProcess {
+  const child = fork(script, [], {
+    env: { ...process.env, ECHOFLOW_AGY_IPC: '1' },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    serialization: 'json',
+  })
+  children.push(child)
+  return child
+}
 
 afterEach(async () => {
   for (const dispose of disposes.splice(0)) dispose()
@@ -36,11 +46,7 @@ test('real Electron-to-server IPC channel applies installs, rejects stale epochs
   ].join('\n'))
 
   const channel = await import('../../../desktop/electron/services/antigravityRuntimeChannel.js')
-  const child = fork(childScript, [], {
-    env: { ...process.env, ECHOFLOW_AGY_IPC: '1' },
-    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-  })
-  children.push(child)
+  const child = startChild(childScript)
   const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
   let current: AntigravityRuntimeSnapshot = {
     epoch: 0, executablePath: null, acpFlag: '--stdio', accountState: 'unknown',
@@ -80,8 +86,9 @@ test('real Electron-to-server IPC channel applies installs, rejects stale epochs
   expect((await queryInstallation()).executablePath).toBe(exe)
 
   // Logout disconnects sessions on the server side and notifies retired IDs.
-  current = { epoch: 2, executablePath: null, acpFlag: '--stdio', accountState: 'signed-out', reason: 'logout' }
-  await channel.publishAntigravityRuntime(current)
+  current = { epoch: 2, executablePath: null, acpFlag: '--stdio', accountState: 'signed-out' }
+  const logout: AntigravityIdentityChange = { ...current, reason: 'logout' }
+  await channel.publishAntigravityRuntime(logout)
   expect(await queryInstallation()).toMatchObject({ accountState: 'unknown', executablePath: null })
   const { readFile } = await import('node:fs/promises')
   const retired = (await readFile(retiredFile, 'utf8')).trim().split('\n')
@@ -103,8 +110,7 @@ test('real Electron-to-server IPC channel applies installs, rejects stale epochs
     `  if (msg && msg.type === 'test:installation') process.send({ type: 'test:installation:reply', requestId: msg.requestId, value: antigravityInstallation(host) })`,
     `})`,
   ].join('\n'))
-  const next = fork(nextScript, [], { env: { ...process.env, ECHOFLOW_AGY_IPC: '1' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
-  children.push(next)
+  const next = startChild(nextScript)
   channel.attachAntigravityServer(next)
   const synced = await (async () => {
     for (let attempt = 0; attempt < 50; attempt++) {

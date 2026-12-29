@@ -102,10 +102,15 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack }:
       } else {
         const offset = restart ? 0 : previous.offset
         const response = await sessionsApi.list({ archived: true, limit: PAGE_SIZE, offset }, { signal: controller.signal })
-        const nextOffset = offset + response.sessions.length
+        // The server pages before dropping stale or unreadable transcripts.
+        const nextOffset = offset + PAGE_SIZE
         next = { sessions: response.sessions, nextCursor: null, offset: nextOffset, hasMore: nextOffset < response.total, total: response.total }
       }
       if (!current()) return
+      // Older hosts can ignore the archive filter. Never offer restore on an ordinary row.
+      if (next.sessions.some(session => session.archived !== true)) {
+        throw new Error('Expected archived sessions')
+      }
       const items = new Map((restart ? [] : previous.sessions).map((session) => [session.id, session]))
       for (const session of next.sessions) items.set(session.id, session)
       next.sessions = [...items.values()]
@@ -201,7 +206,7 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack }:
           <span className="min-w-0 flex-1">{t(loadError ? 'sidebar.archiveLoadFailed' : 'sidebar.archiveRestoreFailed')}</span>
           {loadError && (
             <Button
-              variant="ghost" size="sm" className="shrink-0"
+              variant="ghost" size="sm" className={touch ? 'min-h-11 min-w-11 shrink-0' : 'shrink-0'}
               disabled={loading}
               onClick={() => void loadPage(retryResetRef.current)}
             >
@@ -278,14 +283,14 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack }:
       {showInitialLoading && (
         <LoadingState variant="inline" size="sm" className="w-full justify-center px-2 py-4" label={t('common.loading')} />
       )}
-      {!loading && !loadError && page.sessions.length === 0 && (
+      {!loading && !loadError && !page.hasMore && page.sessions.length === 0 && (
         <div className="px-2 py-2">
           <EmptyState variant="inline" title={t('sidebar.archiveEmpty')} />
         </div>
       )}
       {page.hasMore && !loadError && (
         <Button
-          variant="ghost" size="sm" className="ml-6"
+          variant="ghost" size="sm" className={touch ? 'ml-6 min-h-11 min-w-11' : 'ml-6'}
           disabled={loading || restoringId !== null}
           onClick={() => void loadPage(false)}
         >

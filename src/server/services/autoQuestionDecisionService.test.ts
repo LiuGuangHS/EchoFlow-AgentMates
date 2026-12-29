@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -445,10 +446,10 @@ describe('autoQuestionDecisionService', () => {
 
   test('leaves the question with the user while the DeepSeek account is signed out', async () => {
     let called = false
-    globalThis.fetch = (async () => {
+    globalThis.fetch = offlineFetch(async () => {
       called = true
       return Response.json({})
-    }) as typeof fetch
+    })
     expect(await decideAutoQuestionAnswers({
       questions: [undecided], conversationText: '', providerId: 'deepseek-account',
       signal: new AbortController().signal,

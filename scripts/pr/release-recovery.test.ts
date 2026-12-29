@@ -18,6 +18,7 @@ test('the staged release reports the actual coverage base independently of the f
   expect(jobs['release-verify-gate'].outputs.coverage_base_sha).toBe('${{ needs.verify-full-quality.outputs.coverage_base_sha }}')
   const report = jobs['publish-release'].steps.find((step: { name?: string }) => step.name === 'Report release comparison ranges')
   expect(report.env.COVERAGE_BASE_SHA).toBe('${{ needs.release-verify-gate.outputs.coverage_base_sha }}')
+  expect(report.env.PREVIOUS_RELEASE).toBe('${{ needs.release-contract.outputs.previous }}')
   const root = mkdtempSync(join(tmpdir(), 'release-comparison-'))
   const summary = join(root, 'summary')
   const coverageBase = 'a'.repeat(40)
@@ -26,10 +27,10 @@ test('the staged release reports the actual coverage base independently of the f
   try {
     mkdirSync(join(root, 'artifacts/evidence'), { recursive: true })
     const run = (sha: string) => {
-      writeFileSync(join(root, 'artifacts/evidence/previous.json'), JSON.stringify({ previous_release_sha: previous, candidate_sha: sha }))
       return Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', report.run], {
         cwd: root, env: {
           PATH: process.env.PATH, HOME: root, COVERAGE_BASE_SHA: coverageBase, RELEASE_SHA: candidate,
+          RUNNER_TEMP: root, PREVIOUS_RELEASE: JSON.stringify({ previous_release_sha: previous, candidate_sha: sha }),
           GITHUB_REPOSITORY: 'fixture/repo', GITHUB_STEP_SUMMARY: summary,
         },
       })

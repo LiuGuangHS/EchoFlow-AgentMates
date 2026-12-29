@@ -1,15 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { McpSettings } from '../pages/McpSettings'
+import { api } from '../api/client'
 import { sessionsApi } from '../api/sessions'
 import { mcpApi } from '../api/mcp'
 import { useUIStore } from '../stores/uiStore'
 import { useMcpStore } from '../stores/mcpStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
-import type { McpReconnectResult, McpSessionSync } from '../types/mcp'
+import type { McpReconnectResult, McpServerRecord, McpSessionSync, McpToggleResult } from '../types/mcp'
 
 vi.mock('../api/sessions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/sessions')>()
@@ -35,6 +36,26 @@ vi.mock('../api/mcp', async (importOriginal) => {
 })
 
 const originalAddToast = useUIStore.getState().addToast
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+function localServer(name: string, project: string): McpServerRecord {
+  const url = `https://${project}.invalid/mcp`
+  return {
+    name, scope: 'local', projectPath: `/workspace/${project}`, transport: 'http',
+    enabled: true, status: 'connected', statusLabel: 'Connected', summary: url,
+    configLocation: '/fixture/config', canEdit: true, canRemove: true, canReconnect: true, canToggle: true,
+    config: { type: 'http', url, headers: { Authorization: `fake-${project}` }, oauth: { clientId: project } },
+  }
+}
 
 async function renderLoadedMcpSettings() {
   const result = render(<McpSettings />)
@@ -905,6 +926,213 @@ describe('McpSettings', () => {
       },
       '/workspace/moved-project',
     )
+  })
+
+  describe('MCP editor ownership', () => {
+    const alpha = localServer('alpha', 'a')
+    const beta = localServer('beta', 'b')
+    const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+
+    beforeEach(() => {
+      useUIStore.setState({ addToast: vi.fn() })
+      useMcpStore.setState({
+        ...useMcpStore.getInitialState(),
+        servers: [alpha, beta],
+        fetchServers: vi.fn().mockResolvedValue(undefined),
+      })
+    })
+
+    afterEach(() => {
+      cleanup()
+      vi.restoreAllMocks()
+      useMcpStore.setState(useMcpStore.getInitialState())
+      useUIStore.setState({ addToast: originalAddToast })
+    })
+
+    it.each(['beta', 'alpha'])('keeps the save bound to %s in project B after a late reconnect in A', async name => {
+      const target = localServer(name, 'b')
+      useMcpStore.setState({ servers: [alpha, target] })
+      const request = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, 'reconnect').mockReturnValue(request.promise)
+      const put = vi.spyOn(api, 'put').mockResolvedValue({ server: target })
+      await renderLoadedMcpSettings()
+      fireEvent.click(screen.getAllByRole('button', { name: 'Open alpha' })[0]!)
+      click('Reconnect')
+      click('Back to servers')
+      fireEvent.click(screen.getAllByRole('button', { name: /^Open / })[1]!)
+      const url = 'https://edited-b.invalid/mcp'
+      fireEvent.change(screen.getByDisplayValue(beta.summary), { target: { value: url } })
+      await act(async () => request.resolve({ server: alpha, sessionSync: { applied: true } }))
+
+      expect.soft(useUIStore.getState().addToast).not.toHaveBeenCalled()
+      expect(screen.getByDisplayValue(url)).toBeVisible()
+      expect(screen.getByDisplayValue('[redacted]')).toBeVisible()
+      expect(screen.queryByDisplayValue('fake-b')).not.toBeInTheDocument()
+      await act(async () => { click('Save') })
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(put).toHaveBeenCalledWith(`/api/mcp/${name}`, {
+        previousCwd: '/workspace/b', cwd: '/workspace/b', scope: 'local',
+        config: { type: 'http', url, headers: { Authorization: 'fake-b' }, oauth: { clientId: 'b' } },
+      })
+    })
+
+    it.each(['back', 'unmount'])('ignores reconnect completion after leaving via %s', async exit => {
+      const request = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, 'reconnect').mockReturnValue(request.promise)
+      const page = await renderLoadedMcpSettings()
+      click('Open alpha')
+      click('Reconnect')
+      if (exit === 'back') click('Back to servers')
+      else page.unmount()
+      await act(async () => request.resolve({ server: alpha, sessionSync: { applied: true } }))
+
+      expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+      if (exit === 'back') expect(screen.getByRole('button', { name: 'Open alpha' })).toBeVisible()
+    })
+
+    it.each(['resolved', 'rejected'])('ignores a %s reconnect after reopening the same server', async outcome => {
+      const first = deferred<McpReconnectResult>()
+      const second = deferred<McpReconnectResult>()
+      const reconnect = vi.spyOn(mcpApi, 'reconnect').mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      await renderLoadedMcpSettings()
+      click('Open alpha')
+      click('Reconnect')
+      click('Back to servers')
+      if (outcome === 'resolved') {
+        click('Open beta')
+        click('Back to servers')
+      }
+      click('Open alpha')
+      const url = 'https://new-draft.invalid/mcp'
+      fireEvent.change(screen.getByDisplayValue(alpha.summary), { target: { value: url } })
+      click('Reconnect')
+      await act(async () => {
+        if (outcome === 'resolved') first.resolve({ server: { ...alpha, status: 'failed', statusDetail: 'Old failure' } })
+        else first.reject(new Error('Old failure'))
+      })
+      expect(reconnect).toHaveBeenCalledTimes(2)
+      expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+      expect(screen.getByText('Reconnecting...')).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Reconnect' })).toBeDisabled()
+      await act(async () => second.resolve({ server: alpha, sessionSync: { applied: true } }))
+      expect(screen.getByDisplayValue(url)).toBeVisible()
+      expect(screen.getByText('Connected')).toBeVisible()
+      expect(useUIStore.getState().addToast).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps the new editor open when a save finishes after switching servers', async () => {
+      const request = deferred<{ server: McpServerRecord }>()
+      vi.spyOn(mcpApi, 'update').mockReturnValue(request.promise)
+      await renderLoadedMcpSettings()
+      click('Open alpha')
+      click('Save')
+      click('Back to servers')
+      click('Open beta')
+      await act(async () => request.resolve({ server: alpha }))
+      expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+      expect(screen.getByDisplayValue(beta.summary)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+    })
+
+    it('keeps a new reconnect busy and silent when a previous list toggle finishes', async () => {
+      const toggle = deferred<McpToggleResult>()
+      const reconnect = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, 'toggle').mockReturnValue(toggle.promise)
+      vi.spyOn(mcpApi, 'reconnect').mockReturnValue(reconnect.promise)
+      await renderLoadedMcpSettings()
+      fireEvent.click(screen.getByRole('switch', { name: 'alpha' }))
+      click('Open beta')
+      click('Reconnect')
+      await act(async () => toggle.resolve({ server: { ...alpha, enabled: false, status: 'disabled' }, sessionSync: { applied: true } }))
+      expect(screen.getByRole('button', { name: 'Reconnect' })).toBeDisabled()
+      expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+      await act(async () => reconnect.resolve({ server: beta, sessionSync: { applied: true } }))
+      expect(useUIStore.getState().addToast).toHaveBeenCalledTimes(1)
+    })
+
+    it('preserves an external selection while an accepted deletion completes', async () => {
+      const removal = deferred<{ ok: true }>()
+      vi.spyOn(mcpApi, 'remove').mockReturnValue(removal.promise)
+      await renderLoadedMcpSettings()
+      click('Open alpha')
+      click('Uninstall')
+      click('Delete')
+      act(() => useMcpStore.getState().selectServer(beta))
+      await act(async () => removal.resolve({ ok: true }))
+      expect(useMcpStore.getState().servers).toEqual([beta])
+      expect(useMcpStore.getState().selectedServer).toEqual(beta)
+      expect(screen.getByDisplayValue(beta.summary)).toBeVisible()
+      expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+    })
+
+    it('keeps the current connection when settings remount during a reconnect', async () => {
+      const request = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, 'reconnect').mockReturnValue(request.promise)
+      useMcpStore.getState().selectServer(alpha)
+      const page = await renderLoadedMcpSettings()
+      click('Reconnect')
+      page.unmount()
+      await renderLoadedMcpSettings()
+      await act(async () => request.resolve({ server: { ...alpha, status: 'failed', statusDetail: 'Old failure' } }))
+      expect(screen.queryByText('Old failure')).not.toBeInTheDocument()
+      expect(screen.getByDisplayValue(alpha.summary)).toBeVisible()
+      expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+    })
+
+    it('shows the explicit reconnect result when an earlier passive check finishes first', async () => {
+      const probe = deferred<McpReconnectResult>()
+      const request = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, 'status').mockReturnValue(probe.promise)
+      vi.spyOn(mcpApi, 'reconnect').mockReturnValue(request.promise)
+      useMcpStore.setState({ servers: [{ ...alpha, status: 'checking', statusLabel: 'Checking' }] })
+      await renderLoadedMcpSettings()
+      click('Open alpha')
+      click('Reconnect')
+      await act(async () => probe.resolve({ server: { ...alpha, status: 'failed', statusDetail: 'Old failure' } }))
+      expect(screen.getByText('Reconnecting...')).toBeVisible()
+      await act(async () => request.resolve({ server: alpha, sessionSync: { applied: true } }))
+      expect(screen.queryByText('Old failure')).not.toBeInTheDocument()
+      expect(screen.getByText('Connected')).toBeVisible()
+      expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'success', message: expect.stringContaining('alpha') })
+    })
+
+    it('restores the status and retains the command when reconnect is rejected', async () => {
+      const server = {
+        ...alpha, transport: 'stdio', config: { type: 'stdio', command: 'original', args: [], env: {} },
+      }
+      useMcpStore.setState({ servers: [server] })
+      const request = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, 'reconnect').mockReturnValue(request.promise)
+      await renderLoadedMcpSettings()
+      click('Open alpha')
+      click('Reconnect')
+      fireEvent.change(screen.getByDisplayValue('original'), { target: { value: 'edited' } })
+      await act(async () => request.reject(new Error('Offline')))
+      expect(screen.getByText('Connected')).toBeVisible()
+      expect(screen.getByDisplayValue('edited')).toBeVisible()
+      expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'error', message: 'Offline' })
+    })
+
+    it.each(['reconnect', 'status'] as const)('retains unsaved edits when %s updates the connection', async action => {
+      const request = deferred<McpReconnectResult>()
+      vi.spyOn(mcpApi, action).mockReturnValue(request.promise)
+      const server = { ...alpha, status: 'checking' as const, statusLabel: 'Checking' }
+      if (action === 'status') useMcpStore.setState({ servers: [server] })
+      await renderLoadedMcpSettings()
+      click('Open alpha')
+      if (action === 'reconnect') click('Reconnect')
+      const url = 'https://edited-a.invalid/mcp'
+      fireEvent.change(screen.getByDisplayValue(alpha.summary), { target: { value: url } })
+      await act(async () => request.resolve({
+        server: { ...alpha, status: 'failed', statusLabel: 'Unavailable', statusDetail: 'Probe failed' },
+      }))
+
+      expect(screen.getByText('Probe failed')).toBeVisible()
+      expect(screen.getByDisplayValue(url)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Reconnect' })).toBeEnabled()
+      if (action === 'status') expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+      else expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'warning', message: 'Probe failed' })
+    })
   })
 
   it('shows reconnecting status immediately in the detail view', async () => {

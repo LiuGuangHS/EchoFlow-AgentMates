@@ -2,7 +2,7 @@
  * Unit tests for ProviderService and Providers REST API
  */
 
-import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { describe, test, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import * as os from 'os'
@@ -10,6 +10,8 @@ import { ProviderService } from '../services/providerService.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { readActiveProviderManagedEnv } from '../services/providerRuntimeEnv.js'
 import { handleProvidersApi } from '../api/providers.js'
+import { applyRemoteSync } from '../services/remoteHostSync.js'
+import { withLease } from '../../utils/lockfile.js'
 import { handleProxyRequest } from '../proxy/handler.js'
 import { resetOpenAIChatImageSupportForTests } from '../proxy/openaiChatImageSupport.js'
 import { resetOpenAIChatReasoningFieldSupportForTests } from '../proxy/openaiChatReasoningFieldSupport.js'
@@ -233,6 +235,213 @@ async function captureOpenAIChatRequest(options: {
 describe('ProviderService', () => {
   beforeEach(setup)
   afterEach(teardown)
+
+  describe('concurrent provider changes', () => {
+    const request = (method: string, id: string, body?: Record<string, unknown>) => {
+      const { req, url, segments } = makeRequest(method, `/api/providers/${id}`, body)
+      return handleProvidersApi(req, url, segments)
+    }
+
+    test('keeps remote additions and successful local edits, deletions and imports after reopening', async () => {
+      const service = new ProviderService()
+      const active = await service.addProvider(sampleInput({ name: 'Active' }))
+      const removed = await service.addProvider(sampleInput({ name: 'Obsolete' }))
+      await service.activateProvider(active.id)
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+      const saved = await readProvidersConfig()
+      await fs.writeFile(file, JSON.stringify({ ...saved, future: { keep: true } }))
+
+      const data = sampleInput({ name: 'From remote' })
+      const remote = { kind: 'provider', name: data.name, data }
+      const signal = new AbortController().signal
+      expect(await applyRemoteSync(false, remote, signal)).toEqual({ status: 'ready' })
+      const [sync, edit, deletion, imported, mapping] = await Promise.all([
+        applyRemoteSync(true, remote, signal),
+        request('PUT', active.id, { name: 'Edited' }),
+        request('DELETE', removed.id),
+        new ProviderService().importProviders([sampleInput({ name: 'Imported' })]),
+        request('PUT', 'openai-official/models', { models: { ...data.models, main: 'new-default' } }),
+      ])
+      expect(sync).toEqual({ status: 'added' })
+      expect([edit.status, deletion.status, mapping.status]).toEqual([200, 200, 200])
+      const reopened = new ProviderService()
+      const { providers, activeId, providerOrder } = await reopened.listProviders()
+      expect(providers.map(provider => provider.name).sort()).toEqual(['Edited', 'From remote', 'Imported'])
+      expect(activeId).toBe(active.id)
+      expect(providerOrder).not.toContain(removed.id)
+      expect(providerOrder).toContain(imported[0]!.id)
+      expect((await reopened.getOfficialProviderModels('openai-official')).main).toBe('new-default')
+      expect((await readProvidersConfig()).future).toEqual({ keep: true })
+      expect(await applyRemoteSync(true, remote, signal)).toEqual({ status: 'conflict' })
+    })
+
+    test('a queued change loses its own write lease without publishing or blocking later saves', async () => {
+      const save = (name: string, revoke: boolean) => {
+        let compromise: (error: Error) => void
+        return withLease(async notify => {
+          compromise = notify
+          return async () => {}
+        }, async () => {
+          const pending = new ProviderService().addProvider(sampleInput({ name }))
+          if (revoke) compromise(new Error('Destination was revoked'))
+          return pending
+        })
+      }
+      const results = await Promise.allSettled([
+        save('First', false), save('Cancelled', true), save('Last', false),
+      ])
+      expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected', 'fulfilled'])
+      const { providers } = await new ProviderService().listProviders()
+      expect(providers.map(provider => provider.name).sort()).toEqual(['First', 'Last'])
+    })
+
+    test('never acknowledges both deletion and activation of the same provider', async () => {
+      const service = new ProviderService()
+      const { id } = await service.addProvider(sampleInput())
+      const [activation, deletion] = await Promise.all([
+        request('POST', `${id}/activate`),
+        request('DELETE', id),
+      ])
+      const { providers, activeId } = await new ProviderService().listProviders()
+      if (activation.ok) {
+        expect(deletion.status).toBe(409)
+        expect(activeId).toBe(id)
+        expect(providers.map(provider => provider.id)).toEqual([id])
+      } else {
+        expect(activation.status).toBe(404)
+        expect(deletion.status).toBe(200)
+        expect(activeId).toBeNull()
+        expect(providers).toEqual([])
+      }
+    })
+
+    test('rejects a concurrent external replacement and can retry against the new index', async () => {
+      const service = new ProviderService()
+      const { id } = await service.addProvider(sampleInput({ name: 'Before' }))
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+      const saved = await readProvidersConfig()
+      const external = JSON.stringify({ ...saved, external: 'keep' })
+      const writeFile = fs.writeFile
+      const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await writeFile(...args)
+        if (String(args[0]).startsWith(file + '.tmp.')) await writeFile(file, external)
+      })
+      try {
+        expect((await request('PUT', id, { name: 'After' })).status).toBe(409)
+        expect(await fs.readFile(file, 'utf8')).toBe(external)
+      } finally {
+        write.mockRestore()
+      }
+      expect((await request('PUT', id, { name: 'After' })).status).toBe(200)
+      expect((await service.getProvider(id)).name).toBe('After')
+      expect((await readProvidersConfig()).external).toBe('keep')
+      expect((await fs.readdir(path.dirname(file))).filter(name => name.startsWith('providers.json.'))).toEqual([])
+    })
+
+    test('preserves the previous default and its settings if activating another provider fails', async () => {
+      const service = new ProviderService()
+      const [first, second] = await service.importProviders([
+        sampleInput({ name: 'First' }), sampleInput({ name: 'Second', baseUrl: 'https://two.example.org' }),
+      ])
+      await service.activateProvider(first!.id)
+      const previous = await service.getManagedSettings()
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'settings.json')
+      const renameFile = fs.rename
+      const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === file) throw new Error('fixture settings failure')
+        await renameFile(from, to)
+      })
+      try {
+        expect((await request('POST', `${second!.id}/activate`)).status).toBe(500)
+      } finally {
+        rename.mockRestore()
+      }
+      const reopened = new ProviderService()
+      expect((await reopened.listProviders()).activeId).toBe(first!.id)
+      expect(await reopened.getManagedSettings()).toEqual(previous)
+      await reopened.activateProvider(second!.id)
+      expect((await service.listProviders()).activeId).toBe(second!.id)
+    })
+
+    test('a failed switch to official restores only the managed environment and keeps independent edits', async () => {
+      const service = new ProviderService()
+      const { id } = await service.addProvider(sampleInput())
+      await service.activateProvider(id)
+      const before = await service.getManagedSettings()
+      let independent: Promise<void> | undefined
+      const renameFile = fs.rename
+      const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === path.join(tmpDir, 'settings.json')) {
+          independent = new ProviderService().updateManagedSettings({ theme: 'new' })
+          throw new Error('fixture user setting failure')
+        }
+        await renameFile(from, to)
+      })
+      try {
+        await expect(service.activateOfficial()).rejects.toThrow('fixture user setting failure')
+      } finally {
+        rename.mockRestore()
+        await independent
+      }
+      const reopened = new ProviderService()
+      expect((await reopened.listProviders()).activeId).toBe(id)
+      expect(await reopened.getManagedSettings()).toEqual({ ...before, theme: 'new' })
+    })
+
+    test('leaves a newer format installed after startup untouched, even if it lacks the old providers field', async () => {
+      const service = new ProviderService()
+      await service.addProvider(sampleInput())
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+      const future = JSON.stringify({ schemaVersion: 9999, accounts: [{ name: 'Keep' }] })
+      await fs.writeFile(file, future)
+      await expect(service.addProvider(sampleInput())).rejects.toThrow('Unsupported')
+      expect(await fs.readFile(file, 'utf8')).toBe(future)
+    })
+
+    test('a cancelled or failed writer releases the next change without publishing a partial batch', async () => {
+      const service = new ProviderService()
+      const { id } = await service.addProvider(sampleInput({ name: 'Keep' }))
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+      const renameFile = fs.rename
+      const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === file) throw new Error('fixture disk error')
+        await renameFile(from, to)
+      })
+      try {
+        await expect(service.importProviders([sampleInput(), sampleInput()])).rejects.toThrow('fixture disk error')
+      } finally {
+        rename.mockRestore()
+      }
+      const controller = new AbortController()
+      const pending = service.deleteProviders([id], controller.signal)
+      controller.abort()
+      await expect(pending).rejects.toThrow()
+      await new ProviderService().addProvider(sampleInput({ name: 'Retry' }))
+      expect((await service.listProviders()).providers.map(provider => provider.name)).toEqual(['Keep', 'Retry'])
+    })
+
+    test('does not apply a disconnected settings request that is still waiting to publish', async () => {
+      const service = new ProviderService()
+      const { id } = await service.addProvider(sampleInput({ name: 'Keep' }))
+      const { req, url, segments } = makeRequest('PUT', `/api/providers/${id}`, { name: 'Cancelled' })
+      const controller = new AbortController()
+      const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+      const writeFile = fs.writeFile
+      const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await writeFile(...args)
+        if (String(args[0]).startsWith(file + '.tmp.')) controller.abort()
+      })
+      try {
+        const response = await handleProvidersApi(new Request(req, { signal: controller.signal }), url, segments)
+        expect(response.status).toBe(499)
+      } finally {
+        write.mockRestore()
+      }
+      expect((await new ProviderService().getProvider(id)).name).toBe('Keep')
+      expect((await request('PUT', id, { name: 'Retry' })).status).toBe(200)
+      expect((await service.getProvider(id)).name).toBe('Retry')
+    })
+  })
 
   // ─── listProviders ───────────────────────────────────────────────────────
 

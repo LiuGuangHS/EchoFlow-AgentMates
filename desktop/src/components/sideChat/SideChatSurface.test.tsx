@@ -1,5 +1,9 @@
-import { render, screen } from '@testing-library/react'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { wsManager } from '@/api/websocket'
+import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
+import { useTabStore } from '@/stores/tabStore'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { SideChatSurface } from './SideChatSurface'
 import { useSideChatStore } from '@/stores/sideChatStore'
 vi.mock('@/components/chat/ChatInput', () => ({ ChatInput: ({ sessionId, visible }: { sessionId: string; visible: boolean }) => <div data-testid="composer" data-session={sessionId} data-visible={String(visible)} /> }))
@@ -41,4 +45,84 @@ it('explains the temporary lifetime in the empty conversation', () => {
   render(<SideChatSurface parentSessionId="parent" sideChatId="child" />)
   expect(screen.getByRole('heading')).toBeTruthy()
   expect(screen.getByText(/temporary conversation|临时对话/)).toBeTruthy()
+})
+
+describe('side chat runtime configuration', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    useTabStore.setState({ activeTabId: null })
+    useWorkspaceStore.setState({ bySession: {} })
+    useChatStore.setState({ sessions: {} })
+  })
+
+  const snapshot = (runId: string, revision: string) => ({
+    runId, seq: 1, configuration: { revision, permissionModes: [], model: {
+      current: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }],
+    } },
+  })
+
+  it.each(['child', 'hidden', 'return', 'run', 'revision', 'switching', 'updating', 'closing', 'leaving', 'collapsing'])(
+    'rejects a late model change after a change of context (%s)', mode => {
+      const entry = useSideChatStore.getState().entries.child!
+      useSideChatStore.setState({ entries: { child: entry, next: { ...entry, sessionId: 'next' } } })
+      vi.spyOn(useSideChatStore.getState(), 'check').mockResolvedValue()
+      const session = {
+        ...createDefaultSessionState(), connectionState: 'connected' as const,
+        antigravity: { state: 'active' as const, canConfigure: true }, runtimeSnapshot: snapshot('first', 'v1'),
+      }
+      useChatStore.setState({ sessions: { child: session, next: { ...session } } })
+      const workspace = useWorkspaceStore.getState()
+      useTabStore.setState({ activeTabId: 'parent' })
+      const tab = workspace.openTarget('parent', { kind: 'side-chat', sideChatId: 'child' })!
+      const change = vi.spyOn(useChatStore.getState(), 'setAntigravityConfig')
+      vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+      const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      const panel = (id: string, visible = true) => <SideChatSurface parentSessionId="parent" sideChatId={id} visible={visible} />
+      const view = render(panel('child'))
+      const field = screen.getByRole('combobox')
+      act(() => field.focus())
+      const choose = (target: HTMLElement) => fireEvent.change(target, { target: { value: 'large' } })
+      const switchChild = mode === 'child' || mode === 'switching'
+      const revision = mode === 'revision' || mode === 'updating' ? 'v2' : 'v1'
+      if (mode === 'closing' || mode === 'leaving' || mode === 'collapsing') {
+        vi.spyOn(useSideChatStore.getState(), 'close').mockResolvedValue()
+        act(() => {
+          if (mode === 'closing') workspace.closeTab('parent', tab)
+          else if (mode === 'collapsing') workspace.setLayout('parent', 'hidden')
+          else useTabStore.getState().setActiveTab(null)
+          choose(field)
+          view.unmount()
+        })
+      } else if (mode === 'hidden' || mode === 'return') {
+        view.rerender(panel('child', false))
+        if (mode === 'return') view.rerender(panel('child'))
+      } else {
+        act(() => {
+          if (switchChild) {
+            workspace.openTarget('parent', { kind: 'side-chat', sideChatId: 'next' })
+            view.rerender(panel('next'))
+          } else {
+            useChatStore.getState().handleServerMessage('child', {
+              type: 'antigravity_session', state: 'active', canConfigure: true,
+              snapshot: { ...snapshot(mode === 'run' ? 'second' : 'first', revision), seq: 2 },
+            })
+          }
+          if (mode === 'switching' || mode === 'updating') choose(field)
+        })
+      }
+      choose(field)
+      expect(change).not.toHaveBeenCalled()
+      expect(send).not.toHaveBeenCalled()
+      expect(document.activeElement).not.toBe(field)
+      if (['hidden', 'closing', 'leaving', 'collapsing'].includes(mode)) {
+        expect(screen.queryByRole('combobox')).toBeNull()
+        return
+      }
+      choose(screen.getByRole('combobox'))
+      expect(send).toHaveBeenCalledExactlyOnceWith(switchChild ? 'next' : 'child', {
+        type: 'set_antigravity_config', key: 'model', value: 'large', revision,
+      })
+    },
+  )
 })

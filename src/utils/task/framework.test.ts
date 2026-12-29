@@ -1,21 +1,34 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, expectTypeOf, test } from 'bun:test'
 import {
+  getSessionId,
   resetStateForTests,
   setIsInteractive,
   switchSession,
 } from '../../bootstrap/state.js'
-import type { AppState } from '../../state/AppState.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { createStore } from '../../state/store.js'
+import { createTaskStateBase, type TaskType } from '../../Task.js'
+import type { InProcessTeammateTaskState } from '../../tasks/InProcessTeammateTask/types.js'
+import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
+import type { LocalShellTaskState } from '../../tasks/LocalShellTask/guards.js'
+import { registerWorkflowTask } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import type { RemoteAgentTaskState } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js'
-import type { TaskState } from '../../tasks/types.js'
-import type { SessionId } from '../../types/ids.js'
+import {
+  type BackgroundTaskState,
+  isBackgroundTask,
+  type MonitorMcpTaskState,
+  type TaskState,
+} from '../../tasks/types.js'
+import { asSessionId, type AgentId } from '../../types/ids.js'
 import { drainSdkEvents, emitTaskTerminatedSdk } from '../sdkEventQueue.js'
-import { registerTask } from './framework.js'
+import { createAgentId } from '../uuid.js'
+import { registerTask, updateTaskState } from './framework.js'
 import { emitTaskProgress } from './sdkProgress.js'
 
 beforeEach(() => {
   resetStateForTests()
   setIsInteractive(false)
-  switchSession('remote-agent-task-started' as SessionId)
+  switchSession(asSessionId('remote-agent-task-started'))
   drainSdkEvents()
 })
 
@@ -25,19 +38,21 @@ afterEach(() => {
 })
 
 test('includes the remote session id in remote Agent start events', () => {
-  let state = { tasks: {} } as AppState
-  const task = {
-    id: 'remote-task-1',
+  const store = createStore(getDefaultAppState())
+  const task: RemoteAgentTaskState = {
+    ...createTaskStateBase('remote-task-1', 'remote_agent', 'Review provider failures', 'remote-tool-1'),
     type: 'remote_agent',
     status: 'running',
-    description: 'Review provider failures',
+    remoteTaskType: 'remote-agent',
     sessionId: 'remote-session-1',
-    toolUseId: 'remote-tool-1',
-  } as RemoteAgentTaskState
+    command: 'Review provider failures',
+    title: 'Provider review',
+    todoList: [],
+    log: [],
+    pollStartedAt: Date.now(),
+  }
 
-  registerTask(task, (updater) => {
-    state = updater(state)
-  })
+  registerTask(task, store.setState)
 
   expect(drainSdkEvents()).toContainEqual(expect.objectContaining({
     type: 'system',
@@ -48,43 +63,74 @@ test('includes the remote session id in remote Agent start events', () => {
   }))
 })
 
-function makeTask(
-  overrides: Partial<TaskState> & Pick<TaskState, 'id' | 'type'>,
-): TaskState {
+function makeShellTask(id: string, toolUseId: string, agentId?: AgentId): LocalShellTaskState {
   return {
+    ...createTaskStateBase(id, 'local_bash', 'Background work', toolUseId),
+    type: 'local_bash',
     status: 'running',
-    description: 'Background work',
-    startTime: 1,
-    outputFile: '/tmp/task.output',
-    outputOffset: 0,
-    notified: false,
-    ...overrides,
-  } as unknown as TaskState
-}
-
-function makeHarness() {
-  let state = { tasks: {} } as unknown as AppState
-  return {
-    get state() {
-      return state
-    },
-    setAppState(updater: (prev: AppState) => AppState) {
-      state = updater(state)
-    },
+    command: 'echo ready',
+    shellCommand: null,
+    completionStatusSentInAttachment: false,
+    lastReportedTotalLines: 0,
+    isBackgrounded: true,
+    agentId,
   }
 }
 
+function makeAgentTask(
+  id: string,
+  { toolUseId, ownerAgentId, retain = false }: {
+    toolUseId?: string
+    ownerAgentId?: string
+    retain?: boolean
+  },
+): LocalAgentTaskState {
+  return {
+    ...createTaskStateBase(id, 'local_agent', 'Background work', toolUseId),
+    type: 'local_agent',
+    status: 'running',
+    agentId: id,
+    ownerAgentId,
+    prompt: 'Review provider failures',
+    agentType: 'general-purpose',
+    retrieved: false,
+    lastReportedToolCount: 0,
+    lastReportedTokenCount: 0,
+    isBackgrounded: true,
+    pendingMessages: [],
+    retain,
+    diskLoaded: false,
+  }
+}
+
+test('the task union keeps monitor state distinct and filters by status and foreground', () => {
+  expectTypeOf<TaskState['type']>().toEqualTypeOf<TaskType>()
+  expectTypeOf<BackgroundTaskState>().toEqualTypeOf<TaskState>()
+  expectTypeOf<Extract<TaskState, { type: 'monitor_mcp' }>>().toEqualTypeOf<MonitorMcpTaskState>()
+  const store = createStore(getDefaultAppState())
+  const task: MonitorMcpTaskState = {
+    ...createTaskStateBase('monitor-1', 'monitor_mcp', 'Watch review events'),
+    type: 'monitor_mcp',
+  }
+  registerTask(task, store.setState)
+  registerTask({ ...makeShellTask('shell-1', 'tool-1'), isBackgrounded: false }, store.setState)
+  expect(Object.values(store.getState().tasks).filter(isBackgroundTask)).toEqual([task])
+  updateTaskState(task.id, store.setState, current => ({ ...current, status: 'completed' }))
+  expect(Object.values(store.getState().tasks).filter(isBackgroundTask)).toEqual([])
+  expect(drainSdkEvents()).toContainEqual(expect.objectContaining({
+    subtype: 'task_started',
+    task_id: task.id,
+    task_type: task.type,
+  }))
+})
+
 test('emits a task_started event for a main-thread shell task', () => {
-  const harness = makeHarness()
-  const task = makeTask({
-    id: 'main-shell-task',
-    type: 'local_bash',
-    toolUseId: 'main-shell-tool',
-  })
+  const store = createStore(getDefaultAppState())
+  const task = makeShellTask('main-shell-task', 'main-shell-tool')
 
-  registerTask(task, harness.setAppState)
+  registerTask(task, store.setState)
 
-  expect(harness.state.tasks['main-shell-task']).toBe(task)
+  expect(store.getState().tasks['main-shell-task']).toBe(task)
   expect(drainSdkEvents()).toContainEqual(expect.objectContaining({
     type: 'system',
     subtype: 'task_started',
@@ -95,30 +141,20 @@ test('emits a task_started event for a main-thread shell task', () => {
 })
 
 test('does not expose a subagent-owned shell task as a session background task', () => {
-  const harness = makeHarness()
-  const task = makeTask({
-    id: 'subagent-shell-task',
-    type: 'local_bash',
-    toolUseId: 'subagent-shell-tool',
-    agentId: 'subagent-1',
-  })
+  const store = createStore(getDefaultAppState())
+  const task = makeShellTask('subagent-shell-task', 'subagent-shell-tool', createAgentId())
 
-  registerTask(task, harness.setAppState)
+  registerTask(task, store.setState)
 
-  expect(harness.state.tasks['subagent-shell-task']).toBe(task)
+  expect(store.getState().tasks['subagent-shell-task']).toBe(task)
   expect(drainSdkEvents()).toEqual([])
 })
 
 test('still exposes a local agent task in the session activity stream', () => {
-  const harness = makeHarness()
-  const task = makeTask({
-    id: 'subagent-task',
-    type: 'local_agent',
-    toolUseId: 'agent-tool',
-    agentId: 'subagent-task',
-  })
+  const store = createStore(getDefaultAppState())
+  const task = makeAgentTask('subagent-task', { toolUseId: 'agent-tool' })
 
-  registerTask(task, harness.setAppState)
+  registerTask(task, store.setState)
 
   const [event] = drainSdkEvents()
   expect(event).toEqual(expect.objectContaining({
@@ -132,16 +168,13 @@ test('still exposes a local agent task in the session activity stream', () => {
 })
 
 test('tags a nested local agent start and progress with its owning agent', () => {
-  const harness = makeHarness()
-  const task = makeTask({
-    id: 'nested-agent-task',
-    type: 'local_agent',
+  const store = createStore(getDefaultAppState())
+  const task = makeAgentTask('nested-agent-task', {
     toolUseId: 'nested-agent-tool',
-    agentId: 'nested-agent-task',
     ownerAgentId: 'parent-agent',
   })
 
-  registerTask(task, harness.setAppState)
+  registerTask(task, store.setState)
   emitTaskProgress({
     taskId: task.id,
     toolUseId: task.toolUseId,
@@ -167,21 +200,35 @@ test('tags a nested local agent start and progress with its owning agent', () =>
 })
 
 test('scopes an in-process teammate container lifecycle to the member run', () => {
-  const harness = makeHarness()
-  const task = makeTask({
-    id: 'team-member-container',
+  const store = createStore(getDefaultAppState())
+  const task: InProcessTeammateTaskState = {
+    ...createTaskStateBase('team-member-container', 'in_process_teammate', 'Review', 'team-member-tool'),
     type: 'in_process_teammate',
-    toolUseId: 'team-member-tool',
-    identity: { agentId: 'reviewer@audit-team' },
-  } as Partial<TaskState> & Pick<TaskState, 'id' | 'type'>)
+    status: 'running',
+    identity: {
+      agentId: 'reviewer@audit-team',
+      agentName: 'reviewer',
+      teamName: 'audit-team',
+      planModeRequired: false,
+      parentSessionId: getSessionId(),
+    },
+    prompt: 'Review provider failures',
+    awaitingPlanApproval: false,
+    permissionMode: 'default',
+    pendingUserMessages: [],
+    isIdle: false,
+    shutdownRequested: false,
+    lastReportedToolCount: 0,
+    lastReportedTokenCount: 0,
+  }
 
-  registerTask(task, harness.setAppState)
+  registerTask(task, store.setState)
   emitTaskTerminatedSdk(task.id, 'completed', {
     toolUseId: task.toolUseId,
     ownerAgentId: 'reviewer@audit-team',
   })
 
-  expect(harness.state.tasks[task.id]).toBe(task)
+  expect(store.getState().tasks[task.id]).toBe(task)
   expect(drainSdkEvents()).toEqual([
     expect.objectContaining({
       subtype: 'task_started',
@@ -198,15 +245,15 @@ test('scopes an in-process teammate container lifecycle to the member run', () =
 })
 
 test('includes the stable run id in workflow start events', () => {
-  const harness = makeHarness()
-  const task = makeTask({
-    id: 'workflow-task-1',
-    type: 'local_workflow',
+  const store = createStore(getDefaultAppState())
+  const task = registerWorkflowTask({
+    taskId: 'workflow-task-1',
+    script: "export const meta = { name: 'review-codebase' }",
     workflowName: 'review-codebase',
     workflowRunId: 'wf_shared-run-1',
-  } as Partial<TaskState> & Pick<TaskState, 'id' | 'type'>)
+  })
 
-  registerTask(task, harness.setAppState)
+  registerTask(task, store.setState)
 
   expect(drainSdkEvents()).toContainEqual(expect.objectContaining({
     type: 'system',
@@ -239,58 +286,44 @@ test('includes the stable run id in workflow progress events', () => {
 })
 
 test('keeps the original Agent tool_use id but routes a warm resume to its current owner', () => {
-  const harness = makeHarness()
-  const spawned = makeTask({
-    id: 'resumable-agent',
-    type: 'local_agent',
+  const store = createStore(getDefaultAppState())
+  const spawned = makeAgentTask('resumable-agent', {
     toolUseId: 'toolu_agent',
-    agentId: 'resumable-agent',
     retain: true,
     ownerAgentId: 'parent-agent',
   })
-  registerTask(spawned, harness.setAppState)
+  registerTask(spawned, store.setState)
   drainSdkEvents()
 
   // SendMessage resumes a stopped agent and re-registers it with its own id.
-  const resumed = makeTask({
-    id: 'resumable-agent',
-    type: 'local_agent',
+  const resumed = makeAgentTask('resumable-agent', {
     toolUseId: 'toolu_sendmessage',
-    agentId: 'resumable-agent',
     retain: false,
     ownerAgentId: 'current-parent-agent',
   })
-  registerTask(resumed, harness.setAppState)
+  registerTask(resumed, store.setState)
 
-  expect(harness.state.tasks['resumable-agent']?.toolUseId).toBe('toolu_agent')
-  expect(
-    (harness.state.tasks['resumable-agent'] as { ownerAgentId?: string })
-      .ownerAgentId,
-  ).toBe('current-parent-agent')
+  expect(store.getState().tasks['resumable-agent']).toMatchObject({
+    type: 'local_agent',
+    toolUseId: 'toolu_agent',
+    ownerAgentId: 'current-parent-agent',
+  })
   expect(drainSdkEvents()).toEqual([])
 })
 
 test('keeps the existing owner when a resume has no current owner', () => {
-  const harness = makeHarness()
-  registerTask(makeTask({
-    id: 'resumable-agent',
-    type: 'local_agent',
-    agentId: 'resumable-agent',
+  const store = createStore(getDefaultAppState())
+  registerTask(makeAgentTask('resumable-agent', {
     retain: true,
     ownerAgentId: 'parent-agent',
-  }), harness.setAppState)
+  }), store.setState)
   drainSdkEvents()
 
-  registerTask(makeTask({
-    id: 'resumable-agent',
-    type: 'local_agent',
-    agentId: 'resumable-agent',
-    retain: false,
-  }), harness.setAppState)
+  registerTask(makeAgentTask('resumable-agent', { retain: false }), store.setState)
 
-  expect(
-    (harness.state.tasks['resumable-agent'] as { ownerAgentId?: string })
-      .ownerAgentId,
-  ).toBe('parent-agent')
+  expect(store.getState().tasks['resumable-agent']).toMatchObject({
+    type: 'local_agent',
+    ownerAgentId: 'parent-agent',
+  })
   expect(drainSdkEvents()).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { ArrowRight, Megaphone, MessageSquare, Settings2 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
@@ -9,7 +9,7 @@ import type { TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapshot } from '..
 import { AgentTeamsRevealMore } from './AgentTeamsRevealMore'
 import { MEMBER_AVATARS, memberAccentColor } from './agentTeamsAvatars'
 import { useProgressiveReveal } from './useProgressiveReveal'
-import { useTranscriptFind } from './useTranscriptFind'
+import { useTranscriptFind, type TranscriptFindPosition } from './useTranscriptFind'
 import {
   formatWorkbenchMessageTime,
   getMemberAvatarKey,
@@ -21,7 +21,23 @@ import {
 type TranslationFn = ReturnType<typeof useTranslation>
 type FeedCategory = 'assignment' | 'peer' | 'report' | 'system'
 type FeedFilter = 'all' | FeedCategory
-export type FeedPosition = { filter: FeedFilter; limit: number; scrollTop: number }
+export type FeedPosition = {
+  filter: FeedFilter
+  limit: number
+  scrollTop: number
+  anchor?: { id: string; offset: number }
+  expanded: ReadonlySet<string>
+  find: TranscriptFindPosition | null
+}
+
+function readingAnchor(list: HTMLElement): FeedPosition['anchor'] {
+  if (list.scrollTop <= 0) return
+  const { left, top, width } = list.getBoundingClientRect()
+  const row = document.elementFromPoint?.(left + width / 2, top + 1)?.closest<HTMLElement>('[data-find-row]')
+  if (row?.dataset.findRow && list.contains(row)) {
+    return { id: row.dataset.findRow, offset: row.getBoundingClientRect().top - top }
+  }
+}
 
 /** Beyond this the body collapses behind a "show more" toggle. */
 const COLLAPSED_BODY_CHARS = 260
@@ -228,6 +244,16 @@ export function AgentTeamsCommunicationFeed({
   const [initial] = useState(() => position?.current)
   const [filter, setFilter] = useState<FeedFilter>(initial?.filter ?? 'all')
 
+  const [expanded, setExpanded] = useState(() => initial?.expanded ?? new Set<string>())
+  const toggleExpanded = useCallback((id: string) => {
+    setExpanded(current => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
   const { rows, categoryCounts } = useMemo(() => {
     const rows: VisibleFeedRow[] = []
     const categoryCounts = { assignment: 0, peer: 0, report: 0, system: 0 }
@@ -260,27 +286,59 @@ export function AgentTeamsCommunicationFeed({
   )
 
   const reveal = useProgressiveReveal(visibleRows.length, filter, active, initial?.limit)
+  const { limit, revealThrough, scrollRootRef } = reveal
+  const anchor = useRef(initial?.anchor)
   const restoreTop = useRef(initial?.scrollTop)
   useLayoutEffect(() => {
-    const list = reveal.scrollRootRef.current
-    if (!position || !active || !list) return
+    const list = scrollRootRef.current
+    if (!active || !list) return
+    // Newest-first inserts can push the first visible message onto the next page.
+    const saved = anchor.current
+    if (saved) {
+      const index = visibleRows.findIndex(row => row.message.id === saved.id)
+      if (index >= limit) {
+        revealThrough(index)
+        return
+      }
+      const row = index >= 0 ? list.querySelector('[data-find-transcript]')?.children[index] : null
+      if (row) {
+        list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - saved.offset
+        restoreTop.current = undefined
+        return
+      }
+      anchor.current = undefined
+    }
     if (restoreTop.current !== undefined) {
       list.scrollTop = restoreTop.current
       restoreTop.current = undefined
     }
-    return () => {
-      position.current = { filter, limit: reveal.limit, scrollTop: list.scrollTop }
-    }
-  }, [active, filter, position, reveal.limit, reveal.scrollRootRef])
-  const mountedRows = visibleRows.slice(0, reveal.limit)
-  useTranscriptFind({
+  }, [active, limit, revealThrough, scrollRootRef, visibleRows])
+
+  const mountedRows = visibleRows.slice(0, limit)
+  const findPosition = useTranscriptFind({
     enabled: active,
+    initialPosition: initial?.find,
     rows: visibleRows,
     rowKey: (row) => row.message.id,
     rowText: (row) => feedRowFindText(row, t),
-    revealThrough: reveal.revealThrough,
-    anchorRef: reveal.scrollRootRef,
+    revealThrough,
+    anchorRef: scrollRootRef,
   })
+
+  useLayoutEffect(() => {
+    const list = scrollRootRef.current
+    if (!position || !active || !list) return
+    return () => {
+      position.current = {
+        filter,
+        limit,
+        scrollTop: list.scrollTop,
+        anchor: anchor.current,
+        expanded,
+        find: findPosition.current,
+      }
+    }
+  }, [active, expanded, filter, findPosition, limit, position, scrollRootRef])
 
   return (
     <section
@@ -316,13 +374,20 @@ export function AgentTeamsCommunicationFeed({
           value={filter}
           onChange={next => {
             if (next === filter) return
-            if (reveal.scrollRootRef.current) reveal.scrollRootRef.current.scrollTop = 0
+            anchor.current = undefined
+            if (scrollRootRef.current) scrollRootRef.current.scrollTop = 0
             setFilter(next)
           }}
         />
       </div>
 
-      <div ref={reveal.scrollRootRef} className="min-h-0 flex-1 overflow-y-auto">
+      <div
+        ref={scrollRootRef}
+        className="min-h-0 flex-1 overflow-y-auto"
+        onScroll={event => {
+          if (active) anchor.current = readingAnchor(event.currentTarget)
+        }}
+      >
         {visibleRows.length === 0 ? (
           <div className="flex min-h-28 items-center justify-center px-6 text-center text-[11px] leading-5 text-[var(--color-text-tertiary)]">
             {rows.length === 0 ? t('agentTeams.communication.empty') : t('search.global.noResults')}
@@ -334,6 +399,8 @@ export function AgentTeamsCommunicationFeed({
                 key={row.message.id}
                 {...row}
                 isLatest={index === 0}
+                expanded={expanded.has(row.message.id)}
+                onToggleExpanded={toggleExpanded}
                 snapshot={snapshot}
                 onFocusTask={onFocusTask}
                 t={t}
@@ -357,16 +424,19 @@ const FeedRow = memo(function FeedRow({
   category,
   repeats,
   isLatest,
+  expanded,
+  onToggleExpanded,
   snapshot,
   onFocusTask,
   t,
 }: VisibleFeedRow & {
   isLatest: boolean
+  expanded: boolean
+  onToggleExpanded: (id: string) => void
   snapshot: TeamWorkbenchSnapshot
   onFocusTask?: (taskId: string | null) => void
   t: TranslationFn
 }) {
-  const [expanded, setExpanded] = useState(false)
   const focusedTaskId = (body.kind === 'assignment' ? body.taskId : undefined) ?? message.taskId
   const time = formatWorkbenchMessageTime(message.timestamp)
   const text = rowDisplayText(message, body, category, t)
@@ -533,7 +603,7 @@ const FeedRow = memo(function FeedRow({
           variant="link"
           size="xs"
           aria-expanded={expanded}
-          onClick={() => setExpanded((current) => !current)}
+          onClick={() => onToggleExpanded(message.id)}
           className="relative mt-2 [[data-touch-h5]_&]:min-h-11 [[data-touch-h5]_&]:min-w-11"
         >
           {t(expanded ? 'agentTeams.communication.collapse' : 'agentTeams.communication.expand')}

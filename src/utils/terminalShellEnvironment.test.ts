@@ -62,14 +62,21 @@ describe('terminal shell environment', () => {
       ].join('\n'),
     )
 
-    const env = await getTerminalShellEnvironment({
+    const base = {
       HOME: tmpDir,
       SHELL: shellPath,
       PATH: '/usr/bin:/bin',
-    })
+      BASH_ENV: path.join(tmpDir, 'bash-env'),
+      ENV: path.join(tmpDir, 'sh-env'),
+    }
+    const env = await getTerminalShellEnvironment(base)
 
     expect(env?.NVM_DIR).toBe(nvmDir)
     expect(env?.PATH?.split(path.delimiter)[0]).toBe(nodeBin)
+    expect(env?.BASH_ENV).toBeUndefined()
+    expect(env?.ENV).toBeUndefined()
+    expect(base.BASH_ENV).toBe(path.join(tmpDir, 'bash-env'))
+    expect(base.ENV).toBe(path.join(tmpDir, 'sh-env'))
   })
 
   it('merges shell PATH before base PATH while preserving app env overrides', () => {

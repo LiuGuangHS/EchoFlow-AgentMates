@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import type { NonSharedBuffer } from 'node:buffer'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,7 +14,7 @@ const directories: string[] = []
 afterEach(async () => {
   for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true })
 })
-type Snapshot = Record<string, Buffer>
+type Snapshot = Record<string, NonSharedBuffer>
 async function fixture() {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'storage-sqlite-cohorts-'))
   directories.push(home)
@@ -256,7 +257,7 @@ test('an orphan rollback journal from a real SQLite transaction is retained', as
   const { source, database } = await f.source('legacy-internal')
   const live = path.join(f.home, 'rollback.sqlite')
   const db = new Database(live)
-  let bytes: Buffer
+  let bytes: NonSharedBuffer
   try {
     db.exec("CREATE TABLE evidence(value TEXT); BEGIN IMMEDIATE; INSERT INTO evidence VALUES ('uncommitted')")
     bytes = await fs.readFile(live + '-journal')

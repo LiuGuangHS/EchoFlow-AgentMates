@@ -213,7 +213,11 @@ export function ContextSheet({
     stats?.cacheHitRate !== null && stats?.cacheHitRate !== undefined
       ? { key: 'cache', label: '缓存命中', value: formatCacheHit(stats.cacheHitRate) }
       : null,
-    stats?.cost ? { key: 'cost', label: '会话费用', value: stats.cost } : null,
+    stats?.costKind ? {
+      key: 'cost',
+      label: stats.costKind === 'estimate' ? '估算费用' : '会话费用',
+      value: stats.cost ?? (stats.costKind === 'includes-unknown' ? '含未知报价' : '报价未知'),
+    } : null,
   ].filter((row): row is { key: string; label: string; value: string } => row !== null)
   const color = toneColor(summary.tone, colors)
   const hasData = summary.source !== null

@@ -4,6 +4,7 @@ import { handleMobilePushApi } from './api/mobilePush.js'
 import { MobilePushService } from './services/mobilePushService.js'
 import { addressNotice, recoverHostAddress } from '../../mobile/src/state/hostAddressRecovery'
 import { HostRepository } from '../../mobile/src/state/storage'
+import * as fs from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -349,6 +350,183 @@ test('remote desktop grants belong to the paired native device and end with its 
   expect(await (await local()).json()).toEqual({ devices: [] })
   expect((await get('/im')).status).toBe(401)
 }, 20_000)
+
+describe('device store writes', () => {
+  const phone = { id: 'phone', name: 'Fixture', createdAt: 1, expiresAt: 5000, tokenHash: 'a'.repeat(64) }
+  const other = { ...phone, id: 'other', tokenHash: 'b'.repeat(64) }
+  const saved = { version: 1, devices: [phone, other], extra: true }
+  const future = JSON.stringify({ ...saved, version: 8 }, null, 2)
+
+  function storeFixture(original = JSON.stringify(saved), terminateDeviceStreams?: (id: string) => void) {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'device-store-'))
+    const previous = process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
+    process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-device-store'
+    cleanups.push(() => {
+      if (previous === undefined) delete process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
+      else process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = previous
+      rmSync(directory, { recursive: true, force: true })
+    })
+    const file = path.join(directory, 'devices.json')
+    writeFileSync(file, original)
+    const service = new PublicAccessServer({
+      storePath: file, now: () => 1000, serverPort: () => 3456, terminateDeviceStreams,
+      handleApiRequest: async () => new Response(), handleStatic: async () => null, websocket: { message() {} },
+    })
+    cleanups.push(() => { service.disable() })
+    const control = (route: 'status' | 'revoke' | 'pairing' | 'approve', id = phone.id) => service.control(new Request(`http://localhost/api/public-access/${route}`, {
+      headers: { Authorization: 'Bearer fixture-device-store' },
+      ...(route === 'status' ? {} : { method: 'POST', body: JSON.stringify({ id }) }),
+    }))
+    return { directory, file, service, control }
+  }
+
+  test('keeps device-store bytes intact when an extension contains invalid UTF-8', async () => {
+    const f = storeFixture()
+    const raw = Buffer.concat([Buffer.from('{"version":1,"devices":[],"extra":"'), Buffer.from([0xff]), Buffer.from('"}')])
+    writeFileSync(f.file, raw)
+    expect(f.service.isDevicePaired('unknown')).toBe(true)
+    expect((await f.control('status')).ok).toBe(false)
+    expect(readFileSync(f.file)).toEqual(raw)
+  })
+
+  test.each([8, '8', null, false, -1, 0.5])('refuse an unsupported version %j before migration', async version => {
+    const raw = JSON.stringify({ version, devices: [], future: true }, null, 2)
+    const f = storeFixture(raw)
+    expect((await f.control('status')).status).toBe(400)
+    expect(readFileSync(f.file, 'utf8')).toBe(raw)
+    expect(f.service.isDevicePaired('unknown')).toBe(true)
+  })
+
+  test.each(['[]', 'null', '{"version":1,"devices":{}}', '{"schemaVersion":8,"devices":[]}', '{"version":1,"devices":[{"id":"unknown"}]}'])(
+    'keep an unreadable device collection intact: %s', async raw => {
+      const f = storeFixture(raw)
+      expect((await f.control('status')).status).toBe(400)
+      expect(readFileSync(f.file, 'utf8')).toBe(raw)
+    },
+  )
+
+  test.each([future, '{"version":"8"}', '{broken', null])('keep revoked access closed and retryable after replacement: %s', async replacement => {
+    const f = storeFixture()
+    expect((await f.control('status')).ok).toBe(true)
+    const original = readFileSync(f.file, 'utf8')
+    if (replacement === null) rmSync(f.file)
+    else writeFileSync(f.file, replacement)
+    expect((await f.control('revoke')).status).toBe(503)
+    expect(f.service.isDevicePaired(phone.id)).toBe(false)
+    expect(f.service.status().devices).toContainEqual(expect.objectContaining({ id: phone.id, revocationPending: true }))
+    if (replacement === null) expect(existsSync(f.file)).toBe(false)
+    else expect(readFileSync(f.file, 'utf8')).toBe(replacement)
+    writeFileSync(f.file, original)
+    expect((await f.control('revoke')).ok).toBe(true)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toEqual({ ...saved, devices: [other] })
+    expect(readdirSync(f.directory)).toEqual(['devices.json'])
+  })
+
+  test('apply a revocation to the latest devices without restoring a cleared entry', async () => {
+    const f = storeFixture()
+    expect((await f.control('status')).ok).toBe(true)
+    const latest = { ...other, id: 'new', tokenHash: 'c'.repeat(64), extra: { keep: true } }
+    writeFileSync(f.file, JSON.stringify({ version: 1, devices: [phone, latest], extension: [1] }))
+    expect((await f.control('revoke')).ok).toBe(true)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toEqual({ version: 1, devices: [latest], extension: [1] })
+    expect(f.service.isDevicePaired(other.id)).toBe(false)
+  })
+
+  test('revoke a device written by a second host after the first read', async () => {
+    const f = storeFixture(JSON.stringify({ ...saved, devices: [other] }))
+    expect((await f.control('status')).ok).toBe(true)
+    writeFileSync(f.file, JSON.stringify(saved))
+    expect((await f.control('revoke')).ok).toBe(true)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toEqual({ ...saved, devices: [other] })
+    expect(f.service.isDevicePaired(phone.id)).toBe(false)
+  })
+
+  test('keep a pending revocation on read failure and release the writer for retry', async () => {
+    const f = storeFixture()
+    expect((await f.control('status')).ok).toBe(true)
+    const original = readFileSync(f.file, 'utf8')
+    let failNextRead = true
+    const read = new Proxy(fs.readFileSync, {
+      apply(target, receiver, args) {
+        if (failNextRead && args[0] === f.file) {
+          failNextRead = false
+          throw Object.assign(new Error('fixture read failed'), { code: 'EIO' })
+        }
+        return Reflect.apply(target, receiver, args)
+      },
+    })
+    const failure = spyOn(fs, 'readFileSync').mockImplementation(read)
+    try {
+      expect((await f.control('revoke')).status).toBe(503)
+    } finally { failure.mockRestore() }
+    expect(readFileSync(f.file, 'utf8')).toBe(original)
+    expect(f.service.isDevicePaired(phone.id)).toBe(false)
+    expect(readdirSync(f.directory)).toEqual(['devices.json'])
+    expect((await f.control('revoke')).ok).toBe(true)
+    expect(JSON.parse(readFileSync(f.file, 'utf8')).devices).toEqual([other])
+  })
+
+  test('stop if the destination changes during publication', async () => {
+    const f = storeFixture()
+    expect((await f.control('status')).ok).toBe(true)
+    const write = fs.writeFileSync
+    const staged = spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data, options) => {
+      write(target, data, options)
+      write(f.file, future)
+    })
+    try {
+      expect((await f.control('revoke')).status).toBe(503)
+    } finally { staged.mockRestore() }
+    expect(readFileSync(f.file, 'utf8')).toBe(future)
+    expect(readdirSync(f.directory)).toEqual(['devices.json'])
+  })
+
+  async function approvePairing(f: ReturnType<typeof storeFixture>) {
+    const origin = 'https://fixture.example.test'
+    const listener = spyOn(Bun, 'serve').mockReturnValue({ stop() {}, port: 3456 } as never)
+    try { f.service.enable(origin) } finally { listener.mockRestore() }
+    const remote = (route: string, body: unknown) => f.service.fetch(new Request(`${origin}/api/public-access/${route}`, {
+      method: 'POST', headers: { Origin: origin }, body: JSON.stringify(body),
+    }), {} as never)
+    const pairing = await (await f.control('pairing')).json() as { secret: string }
+    const pending = await (await remote('pair', { secret: pairing.secret, name: 'Fixture' }))!.json() as { id: string, claimSecret: string }
+    expect((await f.control('approve', pending.id)).ok).toBe(true)
+    return { id: pending.id, claim: () => remote('claim', pending) }
+  }
+
+  test('publish a new pairing only once after the device store becomes writable again', async () => {
+    const f = storeFixture()
+    const { id, claim } = await approvePairing(f)
+    const original = readFileSync(f.file, 'utf8')
+    writeFileSync(f.file, future)
+    expect((await claim())?.ok).toBe(false)
+    expect(f.service.isDevicePaired(id)).toBe(false)
+    expect(readFileSync(f.file, 'utf8')).toBe(future)
+    writeFileSync(f.file, original)
+    expect((await claim())?.ok).toBe(true)
+    expect((await claim())?.ok).toBe(false)
+    expect(f.service.status().devices.map(device => device.id)).toEqual([phone.id, other.id, id])
+  })
+
+  test('a published pairing stays consumed if stream cleanup fails after rename', async () => {
+    const f = storeFixture(JSON.stringify(saved), deviceId => {
+      if (deviceId === other.id) throw new Error('fixture: stream cleanup failed')
+    })
+    const { id, claim } = await approvePairing(f)
+    writeFileSync(f.file, JSON.stringify({ ...saved, devices: [phone] }))
+    await claim()
+    expect(JSON.parse(readFileSync(f.file, 'utf8')).devices).toContainEqual(expect.objectContaining({ id }))
+    expect((await f.control('revoke', id)).ok).toBe(true)
+    expect((await claim())?.status).toBe(401)
+    expect(JSON.parse(readFileSync(f.file, 'utf8')).devices).toEqual([phone])
+  })
+
+  test('preserve legacy settings on disk through the first control request', async () => {
+    const f = storeFixture('{"version":0,"extra":true}')
+    expect((await f.control('status')).ok).toBe(true)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toEqual({ version: 1, devices: [], extra: true })
+  })
+})
 
 describe('pairing outlives the listener', () => {
   test('a stopped listener makes a device inactive but still paired; revoking or expiry ends the pairing', async () => {

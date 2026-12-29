@@ -1,8 +1,10 @@
 import { mkdir, writeFile } from 'fs/promises'
+import { LRUCache } from 'lru-cache'
 import { dirname } from 'path'
 import type vm from 'vm'
 import {
   getCurrentTurnTokenBudget,
+  getSessionId,
   getTurnOutputTokens,
 } from '../../bootstrap/state.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
@@ -17,7 +19,14 @@ import {
   updateWorkflowProgressBatch,
   type LocalWorkflowTaskState,
 } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
+import { toAgentId } from '../../types/ids.js'
+import type { Message } from '../../types/message.js'
 import { logForDebugging } from '../../utils/debug.js'
+import {
+  getTranscriptPath,
+  loadTranscriptFile,
+  readAgentMetadata,
+} from '../../utils/sessionStorage.js'
 import { registerTask, updateTaskState } from '../../utils/task/framework.js'
 import { emitTaskProgress } from '../../utils/task/sdkProgress.js'
 import {
@@ -31,7 +40,9 @@ import {
   getWorkflowScriptPath,
 } from '../../utils/workflows/paths.js'
 import { executeWorkflowScript } from '../../utils/workflows/runtime.js'
+import { WORKFLOW_TOOL_NAME } from './constants.js'
 import { createNestedWorkflowRunner } from './runNestedWorkflow.js'
+import type { Output } from './WorkflowTool.js'
 import {
   isDurableWorkflowEvent,
   type WorkflowMeta,
@@ -59,13 +70,99 @@ export type LaunchedWorkflow = {
   scriptPath: string
 }
 
+// Task eviction discards progress, not ownership. Keep only identities, keyed
+// by the full project/session/run path. A cache miss requires durable proof.
+const recentRuns = new LRUCache<string, {
+  ownerAgentId?: string
+  agentIds: ReadonlySet<string>
+  indices: Map<string, number>
+  workflowNames: Map<string, string>
+}>({ max: 128 })
+
+type ReceiptMessage = Message & { sessionId?: string; isSidechain?: boolean; agentId?: string }
+
+function hasRootLaunch(messages: Iterable<ReceiptMessage>, runId: string, dir: string): boolean {
+  const sessionId = getSessionId()
+  const launches = new Map<string, string>()
+  for (const row of messages) {
+    if (row.sessionId !== sessionId || row.isSidechain || row.agentId !== undefined) continue
+    if (row.type === 'assistant' && Array.isArray(row.message?.content)) {
+      for (const block of row.message.content) {
+        if (
+          block?.type !== 'tool_use' || block.name !== WORKFLOW_TOOL_NAME ||
+          typeof block.id !== 'string' || !block.id
+        ) continue
+        const input = block.input
+        // A resume receipt can be the result of the very bug being repaired.
+        if (
+          input && typeof input === 'object' && !('resumeFromRunId' in input) &&
+          ('script' in input || 'scriptPath' in input || 'name' in input)
+        ) {
+          launches.set(block.id, row.uuid)
+        }
+      }
+    }
+    if (row.type !== 'user' || !row.sourceToolAssistantUUID || !Array.isArray(row.message?.content)) continue
+    const output = row.toolUseResult as Partial<Output> | undefined
+    if (
+      output?.status !== 'async_launched' || output.taskType !== 'local_workflow' ||
+      typeof output.taskId !== 'string' || !output.taskId ||
+      output.runId !== runId || output.transcriptDir !== dir
+    ) continue
+    if (row.message.content.some(block =>
+      block?.type === 'tool_result' && !block.is_error &&
+      launches.get(block.tool_use_id) === row.sourceToolAssistantUUID,
+    )) return true
+  }
+  return false
+}
+
+async function verifyRecordedOwner(
+  { workflowRunId, toolUseContext }: LaunchWorkflowParams,
+  dir: string,
+  agentIds: ReadonlySet<string>,
+  indices: Map<string, number>,
+  workflowNames: Map<string, string>,
+): Promise<void> {
+  const owner = toolUseContext.agentId
+  if (!agentIds.size) throw new Error('Cannot verify workflow owner without journal evidence')
+  const transcriptPath = getTranscriptPath()
+  for (const id of agentIds) {
+    toolUseContext.abortController?.signal.throwIfAborted()
+    if (getWorkflowTranscriptDir(workflowRunId) !== dir) throw new Error('Workflow session changed')
+    const agentId = toAgentId(id)
+    const saved = agentId && !/[/\\]/.test(agentId) ? await readAgentMetadata(agentId) : null
+    if (saved?.ownerAgentId !== owner || (owner !== undefined && !saved?.workflow)) {
+      throw new Error('Cannot verify workflow owner for every journal agent')
+    }
+    if (saved?.workflow) {
+      if (saved.workflow.runId !== workflowRunId) {
+        throw new Error('Cannot resume workflow: the journal refers to another run.')
+      }
+      if (!Number.isSafeInteger(saved.workflow.agentIndex) || saved.workflow.agentIndex < 1) {
+        throw new Error('Cannot verify workflow owner: invalid journal agent position')
+      }
+      indices.set(id, saved.workflow.agentIndex)
+      if (saved.workflow.name) workflowNames.set(id, saved.workflow.name)
+    }
+  }
+  // Missing ownerAgentId also occurs in old child metadata. A paired original
+  // launch proves a root run and rules out a competing claim from a child.
+  toolUseContext.abortController?.signal.throwIfAborted()
+  const rootLaunch = hasRootLaunch(toolUseContext.messages ?? [], workflowRunId, dir) ||
+    hasRootLaunch((await loadTranscriptFile(transcriptPath)).messages.values(), workflowRunId, dir)
+  if (rootLaunch !== (owner === undefined)) {
+    throw new Error('Cannot verify workflow owner from the original session launch')
+  }
+}
+
 /**
  * Register the background task for a run and start executing its script.
  *
- * Returns as soon as the task exists so the tool call can hand the model a run
- * id immediately; everything after that happens on the detached promise below.
+ * Verify a cold resume before publishing any task or receipt. Execution still
+ * runs on the detached promise below.
  */
-export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
+export async function launchWorkflow(params: LaunchWorkflowParams): Promise<LaunchedWorkflow> {
   const {
     taskId,
     workflowRunId,
@@ -89,6 +186,29 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
     params.scriptPath ?? getWorkflowScriptPath(workflowRunId, meta.name)
 
   toolUseContext.abortController?.signal.throwIfAborted()
+  const ownerAgentId = toolUseContext.agentId
+  const knownRun = recentRuns.get(transcriptDir)
+  if (knownRun && (!isResume || knownRun.ownerAgentId !== ownerAgentId)) {
+    throw new Error('Workflow owner or run does not match')
+  }
+  const previousIndices = knownRun?.indices ?? new Map<string, number>()
+  const workflowNames = knownRun?.workflowNames ?? new Map<string, string>()
+  const journal = createRunJournal(workflowRunId)
+  const coldSnapshot = isResume && !knownRun ? await journal.load() : undefined
+  function checkBinding(): void {
+    if (getWorkflowTranscriptDir(workflowRunId) !== transcriptDir || toolUseContext.agentId !== ownerAgentId) {
+      throw new Error('Workflow session or owner changed during resume')
+    }
+  }
+  if (coldSnapshot) {
+    checkBinding()
+    toolUseContext.abortController?.signal.throwIfAborted()
+    await verifyRecordedOwner(params, transcriptDir, journal.agentIds, previousIndices, workflowNames)
+    checkBinding()
+    toolUseContext.abortController?.signal.throwIfAborted()
+    // Another resume may have launched and even been evicted during I/O.
+    if (recentRuns.has(transcriptDir)) throw new Error('Workflow changed during resume')
+  }
   const task = registerWorkflowTask({
     taskId,
     script,
@@ -100,7 +220,7 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
     phases: meta.phases,
     defaultModel: toolUseContext.options.mainLoopModel,
     workflowRunId,
-    ownerAgentId: toolUseContext.agentId,
+    ownerAgentId,
     toolUseId,
   })
   // The registration and replacement must see the same task store, including
@@ -115,12 +235,16 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
       if (previous.status === 'running' || previous.status === 'pending' || !previous.notified) {
         throw new Error('Workflow is already running or completing')
       }
+      for (const row of previous.workflowProgress) {
+        if (row.type === 'workflow_agent' && row.agentId) previousIndices.set(row.agentId, row.index)
+      }
       delete tasks[id]
     }
     return register({ ...prev, tasks })
   }))
-
-  if (!callerSuppliedPath) void persistScript(scriptPath, script)
+  recentRuns.set(transcriptDir, knownRun ?? {
+    ownerAgentId, agentIds: journal.agentIds, indices: previousIndices, workflowNames,
+  })
 
   const budgetTotal = getCurrentTurnTokenBudget()
   const spentBeforeRun = getTurnOutputTokens()
@@ -150,10 +274,53 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
   const signal = task.abortController!.signal
   signal.addEventListener('abort', batcher.cancel, { once: true })
   void (async () => {
-    const journal = createRunJournal(workflowRunId)
-    const journalSnapshot = isResume ? await journal.load() : undefined
+    const journalSnapshot = coldSnapshot ?? (isResume ? await journal.load() : undefined)
     if (signal.aborted) return
+    if (knownRun) {
+      checkBinding()
+      if (
+        knownRun.agentIds.size !== journal.agentIds.size ||
+        [...knownRun.agentIds].some(id => !journal.agentIds.has(id))
+      ) {
+        throw new Error('Cannot resume workflow: the journal no longer matches the dispatched agents.')
+      }
+      knownRun.agentIds = journal.agentIds
+    }
     const shared = createWorkflowSharedCounters()
+    shared.cache.workflowNames = workflowNames
+    const calls = journalSnapshot?.callsInStartOrder
+    // Two starts with the same key could be retries. Only independent
+    // workflow names and a complete sequence of sidecar positions prove
+    // the old per-VM ordering. Otherwise retain the reducer's retry rules.
+    const splitWorkflows = calls !== undefined && new Set(workflowNames.values()).size > 1
+    if (
+      splitWorkflows && calls.every(({ agentId }, index) =>
+        previousIndices.get(agentId) === index + 1 && workflowNames.has(agentId))
+    ) {
+      shared.cache.legacyCalls = calls
+    } else if (journalSnapshot?.chain?.some((key, offset) => {
+      const cached = journalSnapshot.results.get(key)
+      // After an edit, the reducer can still identify a complete current chain.
+      // A surviving result with no scope could instead be a displaced child.
+      if (splitWorkflows && cached && !workflowNames.has(cached.agentId)) return true
+      const index = cached && previousIndices.get(cached.agentId)
+      return index !== undefined && index !== offset + 1
+    })) {
+      throw new Error('Cannot resume workflow: journal results do not match the previous agent positions. Check the agent transcripts.')
+    }
+    // Preserve the saved script until replay authorizes live work or finishes
+    // without a conflict. A pause during a live edit still needs the new copy.
+    let needsScript = !callerSuppliedPath
+    function saveScriptOnce(): void {
+      if (!needsScript) return
+      needsScript = false
+      void persistScript(scriptPath, script)
+    }
+    if (!isResume) saveScriptOnce()
+    const onProgress = (event: WorkflowProgressEvent) => {
+      if (event.type === 'workflow_agent' && event.agentId) previousIndices.set(event.agentId, event.index)
+      batcher.push(event)
+    }
     const nestedContext = {
       ...toolUseContext,
       abortController: task.abortController ?? toolUseContext.abortController,
@@ -162,6 +329,7 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
       agentKey: string,
       controller: AbortController | undefined,
     ) => {
+      if (controller) saveScriptOnce()
       updateTaskState<LocalWorkflowTaskState>(taskId, setAppState, current => {
         if (current.abortController !== task.abortController || !current.agentControllers) return current
         if (controller) current.agentControllers.set(agentKey, controller)
@@ -182,7 +350,7 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
       journal,
       journalSnapshot,
       shared,
-      onProgress: event => batcher.push(event),
+      onProgress,
       onAgentController,
       runNestedWorkflow:
         params.runNestedWorkflow ??
@@ -192,20 +360,22 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
           runId: workflowRunId,
           tokenBudget,
           journal,
+          journalSnapshot,
           shared,
-          onProgress: event => batcher.push(event),
+          onProgress,
           onAgentController,
         }),
     })
 
     if (signal.aborted) return
+    if (!shared.resumeError) saveScriptOnce()
     batcher.flush()
     const settled = getTask()
     if (!settled || settled.status !== 'running') return
     const { totalTokens, totalToolCalls } = settled
-    const status = outcome.error ? 'failed' : 'completed'
+    const status = outcome.error !== undefined ? 'failed' : 'completed'
 
-    if (outcome.error) {
+    if (outcome.error !== undefined) {
       await failWorkflowTask(
         taskId,
         outcome.error,
@@ -227,7 +397,7 @@ export function launchWorkflow(params: LaunchWorkflowParams): LaunchedWorkflow {
       taskId,
       summary: meta.description,
       status,
-      result: outcome.error ? undefined : outcome.result,
+      result: status === 'completed' ? outcome.result : undefined,
       error: outcome.error,
       failures: outcome.failures,
       agentCount: outcome.agentCount,

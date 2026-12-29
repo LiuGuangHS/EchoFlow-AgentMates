@@ -23,7 +23,8 @@ afterEach(async () => {
 function runtimeConfig() {
   const env = buildProviderManagedEnv({
     id: 'saved-apismart', presetId: 'custom', name: 'Custom ApiSmart',
-    baseUrl: 'https://gw.apismart.ai/v1', apiKey: 'fake-apismart-key', apiFormat: 'openai',
+    baseUrl: 'https://gw.apismart.ai/v1', apiKey: 'fake-apismart-key',
+    apiFormat: 'openai_chat', runtimeKind: 'anthropic_compatible',
     models: { main: 'test-model', haiku: 'test-model', sonnet: 'test-model', opus: 'test-model' },
     imageGeneration: { model: 'doubao-seedream-5-0', protocol: 'openai_images' },
   })

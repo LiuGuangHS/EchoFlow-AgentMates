@@ -20,7 +20,9 @@ function writePatchFile(name: string, text: string): string {
   return path
 }
 
-function findEntry(entries: Array<{ id: string }>, id: string) {
+type ProfileEntries = ReturnType<typeof composeEffectiveProfile>['entries']
+
+function findEntry(entries: ProfileEntries, id: string) {
   return entries.find(entry => entry.id === id)
 }
 
@@ -28,7 +30,7 @@ function findEntry(entries: Array<{ id: string }>, id: string) {
  * Only enabled rows can reach the network. A disabled row keeps its config for
  * diagnostics, so an outbound host may still appear in the raw composition.
  */
-function activeEntries<T extends { disabled?: unknown }>(entries: T[]): T[] {
+function activeEntries(entries: ProfileEntries) {
   return entries.filter(entry => entry.disabled !== true)
 }
 
@@ -98,18 +100,16 @@ describe('the echoflow profile blocks every outbound path', () => {
   test('no active row selects a blocked provider route', () => {
     const { entries } = composeEffectiveProfile()
     const active = activeEntries(entries)
-    const configStrings = active.flatMap(entry =>
-      collectStrings((entry as { config?: unknown }).config ?? {}),
-    )
+    const configStrings = active.flatMap(entry => collectStrings(entry.config ?? {}))
     for (const route of blocklist.routes) {
       expect(
         configStrings.some(value => value.includes(route)),
         `active configuration must not select or declare ${route}`,
       ).toBe(false)
     }
-    expect((findEntry(entries, 'agent-default-model') as { config?: unknown })?.config)
+    expect(findEntry(entries, 'agent-default-model')?.config)
       .toMatchObject({ provider: 'echoflow' })
-    expect((findEntry(entries, 'acp') as { config?: unknown })?.config)
+    expect(findEntry(entries, 'acp')?.config)
       .toMatchObject({ provider: 'echoflow' })
   })
 
@@ -131,7 +131,7 @@ describe('the echoflow profile blocks every outbound path', () => {
     ['session-stats', '@deepseek-ai/dsh-session-stats'],
   ])('the echoflow profile mounts %s', (id, name) => {
     const { entries } = composeEffectiveProfile()
-    const entry = findEntry(entries, id) as { name?: string; disabled?: unknown } | undefined
+    const entry = findEntry(entries, id)
     expect(entry, `${id} must be mounted by the profile patch`).toBeDefined()
     expect(entry?.name).toBe(name)
     expect(entry?.disabled).not.toBe(true)
@@ -145,7 +145,7 @@ describe('the echoflow profile blocks every outbound path', () => {
     ['tool-schedule', '@deepseek-ai/dsh-tool-schedule'],
   ])('keeps %s off until the session-controller path exists', (id, name) => {
     const { entries } = composeEffectiveProfile()
-    const entry = findEntry(entries, id) as { name?: string; disabled?: unknown } | undefined
+    const entry = findEntry(entries, id)
     expect(entry, `${id} must stay in the profile for the later enable`).toBeDefined()
     expect(entry?.name).toBe(name)
     expect(entry?.disabled).toBe(true)

@@ -140,6 +140,25 @@ describe('MarkdownRenderer file references', () => {
     expect(container.textContent?.trim()).toBe('打开文件')
   })
 
+  it('preserves only explicit local menu destinations on opted-in surfaces, including cache hits', () => {
+    const content = '[local](file:///work/report.parquet) [win](C:/work/output.exe) [web](https://example.com/out.exe) plain.parquet `logs/sample.exe`'
+    const onLinkClick = vi.fn()
+    const view = render(<MarkdownRenderer content={content} onLinkClick={onLinkClick} />)
+    const menus = () => [...view.container.querySelectorAll<HTMLAnchorElement>('a[aria-haspopup="menu"]')]
+    expect(menus()).toHaveLength(0)
+    view.rerender(<MarkdownRenderer content={content} onLinkClick={onLinkClick} fileActions />)
+    expect(menus().map(link => link.textContent)).toEqual(['local', 'win'])
+    for (const link of menus()) {
+      expect(link.tabIndex).toBe(0)
+      expect(link.hasAttribute('href')).toBe(false)
+      link.click()
+    }
+    expect(onLinkClick).not.toHaveBeenCalled()
+    expect(view.container.querySelector('a[href]')?.getAttribute('href')).toBe('https://example.com/out.exe')
+    view.rerender(<MarkdownRenderer content={content} onLinkClick={onLinkClick} />)
+    expect(menus()).toHaveLength(0)
+  })
+
   it('keeps unsafe schemes out of the file click route', () => {
     const onLinkClick = vi.fn().mockReturnValue(true)
     const container = renderMarkdown('[unsafe](javascript:alert%281%29)', { onLinkClick })

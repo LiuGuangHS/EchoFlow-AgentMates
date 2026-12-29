@@ -710,16 +710,16 @@ describe('openaiResponsesStreamToAnthropicResponse', () => {
   })
 
   test('rejects OAuth EOF before a terminal response event', async () => {
-    const error = await openaiResponsesStreamToAnthropicResponse(
+    await expect(openaiResponsesStreamToAnthropicResponse(
       makeStream([
         'event: response.created\ndata: {"response":{"id":"resp_eof","status":"in_progress"}}\n\n',
       ]),
       'gpt-5.6-terra',
       { openAICodexOAuth: true },
-    ).catch(value => value as Error & { code?: string })
-
-    expect(error.message).toContain('before response.completed')
-    expect(error.code).toBe('ERR_STREAM_PREMATURE_CLOSE')
+    )).rejects.toMatchObject({
+      message: expect.stringContaining('before response.completed'),
+      code: 'ERR_STREAM_PREMATURE_CLOSE',
+    })
   })
 })
 

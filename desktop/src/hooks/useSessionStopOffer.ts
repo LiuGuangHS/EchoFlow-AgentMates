@@ -1,10 +1,11 @@
-import { teamStopTarget } from '../../../src/shared/stopTarget'
+import { t } from '../i18n'
 import { hasRunningSubagentTasks } from '../lib/backgroundTasks'
-import { areTeamMembersAllStopped, isTeamPlanActive } from '../lib/teamRunning'
+import { captureTeamStop, isSessionTeamRunning, matchesTeamControl } from '../lib/teamRunning'
 import { useChatStore } from '../stores/chatStore'
 import { useTabStore } from '../stores/tabStore'
 import { useTeamPlanStore } from '../stores/teamPlanStore'
 import { useTeamStore } from '../stores/teamStore'
+import { useUIStore } from '../stores/uiStore'
 
 /**
  * What Stop would stop in this session, if anything: the running turn, or —
@@ -29,16 +30,23 @@ export function useSessionStopOffer(sessionId: string | null | undefined): Sessi
   )
   // Approved team processes are tracked by their plan, not background-agent
   // notifications. Keep Stop available after the review card is dismissed.
-  const plan = useTeamPlanStore(state => sessionId ? state.bySession[sessionId]?.plan : undefined)
-  // Stop pauses a running team without ending its plan, so the plan alone
-  // would keep offering Stop after every member is already stopped.
-  const teamMembersAllStopped = useTeamStore((state) =>
-    areTeamMembersAllStopped(sessionId ? state.workbenchesBySession[sessionId]?.snapshots.at(-1)?.team : undefined))
+  const entry = useTeamPlanStore(state => sessionId ? state.bySession[sessionId] : undefined)
+  const teamRunning = useTeamStore(state => sessionId
+    ? isSessionTeamRunning(sessionId, entry, state.workbenchesBySession[sessionId]) : false)
   if (!sessionId || isMemberSession || isSubagentTab) return null
-  if (!turnRunning && !hasRunningSubagents && (!isTeamPlanActive(plan) || teamMembersAllStopped)) return null
-  const team = teamStopTarget(plan)
+  const teamOnly = !turnRunning && !hasRunningSubagents
+  if (teamOnly && !teamRunning) return null
+  const target = captureTeamStop(entry)
   return {
     kind: turnRunning ? 'turn' : 'background',
-    stop: () => stopGeneration(sessionId, { turnId, team }),
+    stop: () => {
+      const current = useTeamPlanStore.getState().bySession[sessionId]
+      if (!matchesTeamControl(sessionId, target, current) ||
+          (teamOnly && !isSessionTeamRunning(sessionId, current, useTeamStore.getState().workbenchesBySession[sessionId]))) {
+        useUIStore.getState().addToast({ type: 'error', message: t('chat.stopTargetChanged') })
+        return false
+      }
+      return stopGeneration(sessionId, { turnId, team: target.team })
+    },
   }
 }

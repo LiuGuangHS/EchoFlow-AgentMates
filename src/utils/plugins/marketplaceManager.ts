@@ -166,6 +166,7 @@ export type DeclaredMarketplace = {
  * when any enabled plugin references it.
  */
 export function getDeclaredMarketplaces(): Record<string, DeclaredMarketplace> {
+  const settings = getInitialSettings()
   const implicit: Record<string, DeclaredMarketplace> = {}
 
   // Only the official marketplace can be implicitly declared — it's the one
@@ -173,7 +174,7 @@ export function getDeclaredMarketplaces(): Record<string, DeclaredMarketplace> {
   // Explicitly-disabled entries (value: false) don't count.
   const enabledPlugins = {
     ...getAddDirEnabledPlugins(),
-    ...(getInitialSettings().enabledPlugins ?? {}),
+    ...(settings.enabledPlugins ?? {}),
   }
   for (const [pluginId, value] of Object.entries(enabledPlugins)) {
     if (
@@ -191,11 +192,17 @@ export function getDeclaredMarketplaces(): Record<string, DeclaredMarketplace> {
   // Lowest precedence: implicit < --add-dir < merged settings.
   // An explicit extraKnownMarketplaces entry for claude-plugins-official
   // in --add-dir or settings wins.
-  return {
+  const merged = {
     ...implicit,
     ...getAddDirExtraMarketplaces(),
-    ...(getInitialSettings().extraKnownMarketplaces ?? {}),
+    ...settings.extraKnownMarketplaces,
   }
+  // Check the winning entry so a missing source cannot revive a lower-priority one.
+  return Object.fromEntries(
+    Object.entries(merged).filter(
+      (entry): entry is [string, DeclaredMarketplace] => !!entry[1]?.source,
+    ),
+  )
 }
 
 /**

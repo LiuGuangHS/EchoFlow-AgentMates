@@ -45,7 +45,7 @@ const BUILT_IN_COMMAND_NAMES = new Set(Object.keys(SLASH_CMD_DESCRIPTION_KEYS))
 
 export const PANEL_SLASH_COMMANDS = [
   { name: 'mcp', phone: 'none' },
-  { name: 'skills', phone: 'none' },
+  { name: 'skills', phone: 'settings' },
   { name: 'save-workflow', phone: 'none' },
   { name: 'help', phone: 'all' },
   { name: 'status', phone: 'session' },
@@ -296,6 +296,9 @@ export function resolveSlashUiAction(
   }
 
   if (panelCommand) {
+    if (workspace && panelCommand.phone === 'settings') {
+      return { type: 'settings', tab: panelCommand.name }
+    }
     if (workspace && source === 'draft' && panelCommand.phone === 'session') {
       return { type: 'unavailable', message: 'slash.inspector.error.noActiveSession' }
     }

@@ -147,9 +147,9 @@ async function openSession(action: Action, name?: string) {
         </AppStoreContext.Provider>
       </TerminalWriteProvider>,
       {
-        stdin: stdin as unknown as NodeJS.ReadStream,
-        stdout: stdout as unknown as NodeJS.WriteStream,
-        stderr: stderr as unknown as NodeJS.WriteStream,
+        stdin,
+        stdout,
+        stderr,
         exitOnCtrlC: false, patchConsole: false,
       },
     )

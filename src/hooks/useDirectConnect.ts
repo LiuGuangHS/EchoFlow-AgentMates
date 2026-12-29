@@ -12,6 +12,7 @@ import {
 import {
   type DirectConnectConfig,
   DirectConnectSessionManager,
+  isClassifierModeMessage,
 } from '../server/directConnectManager.js'
 import type { Tool } from '../Tool.js'
 import { findToolByName } from '../Tool.js'
@@ -19,7 +20,9 @@ import type { Message as MessageType } from '../types/message.js'
 import type { PermissionAskDecision } from '../types/permissions.js'
 import { logForDebugging } from '../utils/debug.js'
 import { gracefulShutdown } from '../utils/gracefulShutdown.js'
+import { createSystemMessage } from '../utils/messages.js'
 import type { RemoteMessageContent } from '../utils/teleport/api.js'
+import { validateUuid } from '../utils/uuid.js'
 
 type UseDirectConnectResult = {
   isRemoteMode: boolean
@@ -65,16 +68,28 @@ export function useDirectConnect({
 
     const manager = new DirectConnectSessionManager(config, {
       onMessage: sdkMessage => {
-        if (isSessionEndMessage(sdkMessage)) {
-          setIsLoading(false)
-        }
-
         // Skip duplicate init messages (server sends one per turn)
         if (sdkMessage.type === 'system' && sdkMessage.subtype === 'init') {
           if (hasReceivedInitRef.current) {
             return
           }
           hasReceivedInitRef.current = true
+        }
+
+        // The public SDK adapter cannot represent the CLI's classifier mode.
+        if (isClassifierModeMessage(sdkMessage)) {
+          if (sdkMessage.subtype === 'status' && !sdkMessage.status) return
+          const content = sdkMessage.subtype === 'init'
+            ? `Remote session initialized (model: ${sdkMessage.model})`
+            : 'Compacting conversation…'
+          const message = createSystemMessage(content, 'info')
+          message.uuid = validateUuid(sdkMessage.uuid) ?? message.uuid
+          setMessages(prev => [...prev, message])
+          return
+        }
+
+        if (isSessionEndMessage(sdkMessage)) {
+          setIsLoading(false)
         }
 
         const converted = convertSDKMessage(sdkMessage, {

@@ -282,25 +282,37 @@ describe('subagentRunService helpers', () => {
     })
   })
 
+  function transcriptMessage(index: number): MessageEntry {
+    return {
+      id: String(index),
+      type: 'assistant',
+      content: `Reply ${index}`,
+      timestamp: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+    }
+  }
+
   it('does not truncate transcripts with at most 1000 messages', () => {
-    const messages = Array.from({ length: 1000 }, (_, index) => ({ id: String(index) }))
+    const messages = Array.from({ length: 1000 }, (_, index) => transcriptMessage(index))
 
     const result = truncateSubagentMessages(messages)
 
     expect(result).toEqual({ messages, truncated: false })
   })
 
-  it('truncates long transcripts to first 50 and latest 950 entries', () => {
-    const messages = Array.from({ length: 1200 }, (_, index) => ({ id: String(index) }))
+  it.each([
+    { length: 1001, tailStart: 51, last: 1000 },
+    { length: 1200, tailStart: 250, last: 1199 },
+  ])('truncates $length messages to first 50 and latest 950 entries', ({ length, tailStart, last }) => {
+    const messages = Array.from({ length }, (_, index) => transcriptMessage(index))
 
     const result = truncateSubagentMessages(messages)
 
     expect(result.truncated).toBe(true)
     expect(result.messages).toHaveLength(1000)
-    expect(result.messages[0]).toEqual({ id: '0' })
-    expect(result.messages[49]).toEqual({ id: '49' })
-    expect(result.messages[50]).toEqual({ id: '250' })
-    expect(result.messages[999]).toEqual({ id: '1199' })
+    expect(result.messages[0]).toEqual(transcriptMessage(0))
+    expect(result.messages[49]).toEqual(transcriptMessage(49))
+    expect(result.messages[50]).toEqual(transcriptMessage(tailStart))
+    expect(result.messages[999]).toEqual(transcriptMessage(last))
   })
 })
 

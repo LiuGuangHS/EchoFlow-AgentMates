@@ -109,6 +109,23 @@ describe('clawhubProvider', () => {
     expect(page.items[0]!.author.handle.length).toBeGreaterThan(0)
   })
 
+  it('preserves publisher and release in both ClawHub feeds without guessing a missing owner', async () => {
+    const items = [
+      { slug: 'demo', ownerHandle: 'alice', version: '1.0' },
+      { slug: 'demo', owner: { handle: 'bob' }, latestVersion: { version: '2.0' } },
+      { slug: 'demo', version: null },
+      { slug: 'demo', ownerHandle: 'alice', owner: { handle: 'bob' }, version: '1.0', latestVersion: { version: '2.0' } },
+    ]
+    stubFetch(() => ({ body: JSON.stringify({ items, results: items }) }))
+    const list = await clawhubProvider.list({ limit: 10 })
+    const search = await clawhubProvider.search({ q: 'demo', limit: 10 })
+    for (const page of [list, search]) {
+      expect(page.items.map(item => [item.author.handle, item.version])).toEqual([
+        ['alice', '1.0'], ['bob', '2.0'], ['', undefined], ['', undefined],
+      ])
+    }
+  })
+
   it('filters aggregated external search results before applying the limit', async () => {
     stubFetch(() => ({ body: JSON.stringify({ results: [
       { slug: 'typesafe-ai', source: 'skills-sh', install: { kind: 'skills-sh' } },
@@ -214,6 +231,41 @@ describe('clawhubProvider', () => {
 })
 
 describe('clawhubProvider owner pinning', () => {
+  it('rejects a different publisher or slug before looking up its scan', async () => {
+    for (const [slug, handle] of [['demo', 'bob'], ['other', 'alice']]) {
+      stubFetch(() => ({ body: JSON.stringify({ skill: { slug }, owner: { handle }, latestVersion: { version: '1.0' } }) }))
+      await expect(withClawhubOwner('demo', 'alice', () => clawhubProvider.detail('demo'))).rejects.toBeInstanceOf(MarketUpstreamError)
+    }
+    expect(requestedUrls.some(url => url.includes('/versions/'))).toBe(false)
+  })
+
+  it.each([
+    { skill: { slug: 'other' } },
+    { owner: { handle: 'bob' } },
+    { owner: { handle: 'alice' }, skill: { slug: 'demo', ownerHandle: 'bob' } },
+    { version: { version: '2.0' } },
+  ])('pins a discovered owner and rejects a conflicting release %j', async conflict => {
+    stubFetch(url => url.includes('/versions/')
+      ? { body: JSON.stringify({
+        ...conflict,
+        version: { version: '1.0', ...conflict.version, security: { status: 'clean' }, files: [{ path: 'SKILL.md', size: 1 }] },
+      }) }
+      : { body: JSON.stringify({ skill: { slug: 'demo' }, owner: { handle: 'alice' }, latestVersion: { version: '1.0' } }) })
+    const detail = await clawhubProvider.detail('demo')
+    expect(new URL(requestedUrls[1]!).searchParams.get('owner')).toBe('alice')
+    expect(detail.securityStatus).toBe('unknown')
+    expect(detail.files).toEqual([])
+    await expect(withClawhubOwner('demo', 'alice', () => clawhubProvider.listFiles('demo', '1.0'))).rejects.toBeInstanceOf(MarketUpstreamError)
+  })
+
+  it('pins the release lookup when listFiles discovers the author from the detail', async () => {
+    stubFetch(url => url.includes('/versions/')
+      ? { body: JSON.stringify({ version: { files: [{ path: 'SKILL.md', size: 1 }] } }) }
+      : { body: JSON.stringify({ skill: { slug: 'demo', ownerHandle: 'bob', version: '1.0' } }) })
+    expect(await clawhubProvider.listFiles('demo')).toHaveLength(1)
+    expect(new URL(requestedUrls[1]!).searchParams.get('owner')).toBe('bob')
+  })
+
   const ambiguous = JSON.stringify({
     code: 'AMBIGUOUS_SKILL_SLUG',
     slug: 'git',
@@ -335,16 +387,24 @@ describe('clawhubProvider detail extras', () => {
     expect(meaningfulChangelog(' Fixed the pipeline docs ')).toBe('Fixed the pipeline docs')
   })
 
-  it('omits pageUrl when the detail has no owner', async () => {
+  it('omits pageUrl and scan attribution when the detail has no owner', async () => {
     const detail = await detailWith((raw) => {
       raw.owner = null
     })
 
     expect(detail.pageUrl).toBeUndefined()
+    expect(detail.securityStatus).toBe('unknown')
+    expect(detail.securityReports).toBeUndefined()
   })
 })
 
 describe('skillhubProvider', () => {
+  it('rejects a SkillHub scan for a different slug', async () => {
+    stubFetch(() => ({ body: JSON.stringify({ skill: { slug: 'other', verified: true } }) }))
+    await expect(skillhubProvider.detail('demo')).rejects.toBeInstanceOf(MarketUpstreamError)
+    expect(requestedUrls).toHaveLength(1)
+  })
+
   it('uses pageSize (not limit) and keyword (not q) — upstream silently ignores the wrong names', async () => {
     const body = await fixture('skillhub-search.json')
     stubFetch(() => ({ body }))
@@ -416,7 +476,21 @@ describe('skillhubProvider', () => {
 
     const page = await skillhubProvider.list({ limit: 24 })
 
-    expect(page.items[0]!.upstream).toEqual({ source: 'clawhub', slug: 'baoyu-skills-wrapper' })
+    expect(page.items[0]!.upstream).toEqual({ source: 'clawhub', owner: 'dongjie-oss', slug: 'baoyu-skills-wrapper' })
+  })
+
+  it('does not infer mirror identity from an untrusted origin or ambiguous route', async () => {
+    const urls = [
+      'https://clawhub.ai.example/alice/demo', 'https://clawhub.ai@other.invalid/alice/demo',
+      'https://alice@clawhub.ai/alice/demo', 'http://clawhub.ai/alice/demo', 'https://clawhub.ai:8080/alice/demo',
+      'https://clawhub.ai/demo', 'https://clawhub.ai/org/alice/demo', 'https://clawhub.ai/a%2Fb/demo',
+      'https://clawhub.ai/org/../alice/demo', 'https://clawhub.ai/alice/demo?owner=bob',
+    ]
+    const skills = urls.map((upstream_url, index) => ({ slug: 'copy-' + index, source: 'clawhub', upstream_url }))
+    stubFetch(() => ({ body: JSON.stringify({ code: 0, data: { skills, total: skills.length } }) }))
+    const page = await skillhubProvider.list({ limit: 24 })
+    expect(page.items).toHaveLength(urls.length)
+    expect(page.items.every(item => !item.upstream)).toBe(true)
   })
 
   it('maps securityReports to benign and preserves report links in detail', async () => {
@@ -471,16 +545,39 @@ describe('skillhubProvider', () => {
     expect(result.changelog).toBeUndefined()
   })
 
-  it('marks list items verified only via the verified field', async () => {
+  it('keeps publisher verification separate from list scans', async () => {
     const envelope = {
       code: 0,
-      data: { skills: [{ slug: 'a', name: 'A', verified: true }, { slug: 'b', name: 'B' }], total: 2 },
+      data: { skills: [
+        { slug: 'a', name: 'A', verified: true },
+        { slug: 'b', name: 'B' },
+        { slug: 'c', verified: true, securityReports: { scan: { status: 'pending' } } },
+        { slug: 'd', verified: true, securityReports: { scan: { status: 'clean' } } },
+        { slug: 'e', verified: true, securityReports: { scan: { status: 'clean' }, other: { status: 'flagged' } } },
+      ], total: 5 },
     }
     stubFetch(() => ({ body: JSON.stringify(envelope) }))
 
     const page = await skillhubProvider.list({ limit: 24 })
 
-    expect(page.items[0]!.securityStatus).toBe('verified')
-    expect(page.items[1]!.securityStatus).toBe('unknown')
+    expect(page.items[0]!.verified).toBe(true)
+    expect(page.items.map(item => item.securityStatus)).toEqual(['unknown', 'unknown', 'unknown', 'verified', 'flagged'])
+  })
+
+  it.each([
+    { ownerName: 'bob', version: '1.0' },
+    { ownerName: 'alice', version: '2.0' },
+  ])('rejects conflicting SkillHub release metadata %j', async fields => {
+    stubFetch(() => ({ body: JSON.stringify({
+      skill: { slug: 'demo', ...fields, verified: true },
+      owner: { handle: 'alice' }, latestVersion: { version: '1.0' },
+      securityReports: { scan: { status: 'clean' } },
+    }) }))
+    await expect(skillhubProvider.detail('demo')).rejects.toBeInstanceOf(MarketUpstreamError)
+  })
+
+  it('refuses a file list for another SkillHub release', async () => {
+    stubFetch(() => ({ body: JSON.stringify({ version: '2.0', files: [{ path: 'SKILL.md', size: 10 }] }) }))
+    await expect(skillhubProvider.listFiles('demo', '1.0')).rejects.toBeInstanceOf(MarketUpstreamError)
   })
 })

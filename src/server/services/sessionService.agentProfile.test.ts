@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
+import type { AgentProfile } from '../../utils/agentProfile.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 
@@ -87,12 +88,17 @@ test('each CLI launch and resume receives its own persisted profile', async () =
 
 test('HTTP creates only supported profiles and rejects invalid profile before writing', async () => {
   const { handleSessionsApi } = await import('../api/sessions.js')
-  for (const profile of ['standard', 'lean', 'invalid']) {
+  const profiles: (AgentProfile | 'invalid')[] = ['standard', 'lean', 'invalid']
+  for (const profile of profiles) {
     const url = new URL('http://localhost/api/sessions')
     const response = await handleSessionsApi(new Request(url, { method: 'POST', body: JSON.stringify({ workDir: directory, agentProfile: profile }), headers: { 'Content-Type': 'application/json' } }), url, ['api', 'sessions'])
     expect(response.status).toBe(profile === 'invalid' ? 400 : 201)
     if (profile !== 'invalid') {
-      const created = await response.json() as { sessionId: string; agentProfile: string }
+      const created: unknown = await response.json()
+      if (!created || typeof created !== 'object' || !('agentProfile' in created)
+        || !('sessionId' in created) || typeof created.sessionId !== 'string') {
+        throw new Error('Expected a session ID and agent profile in the creation response')
+      }
       expect(created.agentProfile).toBe(profile)
       expect((await new SessionService().getSessionLaunchInfo(created.sessionId))?.agentProfile).toBe(profile)
     }

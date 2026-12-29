@@ -19,7 +19,7 @@
  * `desktop/electron/services/nativeAppearance.ts` for why.
  */
 
-import { getLegacyDesktopStorageKeys } from '../../../src/shared/brandCompatibility'
+import { readDesktopPreference } from '../lib/legacyPreferenceMigration'
 import {
   isDarkThemeMode,
   isLightThemeMode,
@@ -181,6 +181,7 @@ export type ThemePersistenceResult =
   | { status: 'blocked'; reason: 'unsupported-record' | 'malformed-record' | 'unreadable-record' | 'incomplete-mirrors' | 'invalid-sync' | 'invalid-pending-preferences' | 'conflicting-mirrors' | 'authority-changed' }
 
 type ThemeSnapshot = {
+  writable: boolean
   recordStatus: 'missing' | 'supported' | 'unsupported' | 'malformed' | 'unreadable'
   rawRecord: string | null
   record: ThemeRecord | null
@@ -224,37 +225,29 @@ function reachablePrefix(actual: MirrorTuple, baseline: MirrorTuple, target: Mir
 export function readThemeSnapshot(storage: StorageLike | null = getStorage()): ThemeSnapshot {
   let rawRecord: string | null = null
   let recordReadable = false
+  let writable = false
   try {
     if (storage) {
-      rawRecord = storage.getItem(THEME_PREFERENCES_STORAGE_KEY)
-      if (rawRecord === null) {
-        for (const legacyKey of getLegacyDesktopStorageKeys(THEME_PREFERENCES_STORAGE_KEY)) {
-          const legacy = storage.getItem(legacyKey)
-          if (legacy !== null) { rawRecord = legacy; break }
-        }
-      }
+      const record = readDesktopPreference(storage, THEME_PREFERENCES_STORAGE_KEY)
+      rawRecord = record.current ?? record.legacy
+      writable = record.writable
       recordReadable = true
     }
   } catch { /* A failed read is not a missing record. */ }
   let mirrorsReadable = !!storage
-  const mirrors = THEME_MIRROR_KEYS.map(key => {
-    try {
-      return storage ? storage.getItem(key) : null
-    } catch { mirrorsReadable = false; return null }
-  }) as MirrorTuple
-  const displayMirrors = THEME_MIRROR_KEYS.map((key, index) => {
-    if (mirrors[index] !== null) return mirrors[index]
+  const sources = THEME_MIRROR_KEYS.map(key => {
     try {
       if (!storage) return null
-      for (const legacyKey of getLegacyDesktopStorageKeys(key)) {
-        const legacy = storage.getItem(legacyKey)
-        if (legacy !== null) return legacy
-      }
-      return null
+      const source = readDesktopPreference(storage, key)
+      if (!source.writable) writable = false
+      return source
     } catch { mirrorsReadable = false; return null }
-  }) as MirrorTuple
+  })
+  // Only current mirrors participate in sync. Eligible old values are display fallbacks.
+  const mirrors = sources.map(source => source?.current ?? null) as MirrorTuple
+  const displayMirrors = sources.map(source => source?.current ?? source?.legacy ?? null) as MirrorTuple
   const snapshot: ThemeSnapshot = {
-    rawRecord, recordStatus: 'missing', record: null, mirrors,
+    writable, rawRecord, recordStatus: 'missing', record: null, mirrors,
     preferences: scalarPreferences(displayMirrors), persistence: null,
   }
   const blocked = (reason: Extract<ThemePersistenceResult, { status: 'blocked' }>['reason']) => {
@@ -303,6 +296,7 @@ function finishMirrorSync(storage: StorageLike, snapshot: ThemeSnapshot): ThemeP
   }
   const confirmed = readThemeSnapshot(storage)
   if (confirmed.persistence?.status === 'blocked') return confirmed.persistence
+  if (!confirmed.writable) return { status: 'blocked', reason: 'unsupported-record' }
   if (confirmed.rawRecord !== snapshot.rawRecord) return { status: 'blocked', reason: 'authority-changed' }
   if (!equalTuple(confirmed.mirrors, target)) return { status: 'blocked', reason: 'conflicting-mirrors' }
   try {
@@ -319,11 +313,13 @@ export function updateThemePreferences(
   let snapshot = readThemeSnapshot(storage)
   if (snapshot.persistence?.status === 'blocked') return snapshot.persistence
   if (!storage) return { status: 'blocked', reason: 'unreadable-record' }
+  if (!snapshot.writable) return { status: 'blocked', reason: 'unsupported-record' }
   if (snapshot.record?.mirrorSync.pending) {
     const recovered = finishMirrorSync(storage, snapshot)
     if (recovered.status !== 'saved') return recovered
     snapshot = readThemeSnapshot(storage)
     if (snapshot.persistence?.status === 'blocked') return snapshot.persistence
+    if (!snapshot.writable) return { status: 'blocked', reason: 'unsupported-record' }
   }
   const desired = update({ ...snapshot.preferences })
   const target = mirrorTarget(desired)

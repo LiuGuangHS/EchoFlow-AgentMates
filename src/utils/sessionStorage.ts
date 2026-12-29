@@ -81,7 +81,6 @@ import { parseJSONL } from './json.js'
 import { logError } from './log.js'
 import { extractTag, isCompactBoundaryMessage } from './messages.js'
 import type { EffortLevel } from './effort.js'
-import type { ModelAlias } from './model/aliases.js'
 import { sanitizePath } from './path.js'
 import type { PermissionMode } from './permissions/PermissionMode.js'
 import {
@@ -97,6 +96,8 @@ import { jsonParse, jsonStringify } from './slowOperations.js'
 import type { ContentReplacementRecord } from './toolResultStorage.js'
 import { validateUuid } from './uuid.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
+import { parseSessionCollaborationEnvelope } from './sessionCollaborationEnvelope.js'
+import { isPendingSessionMessage, sessionMessageUuid } from './sessionMessageInbox.js'
 
 // Cache MACRO.VERSION at module level to work around bun --define bug in async contexts
 // See: https://github.com/oven-sh/bun/issues/26168
@@ -281,8 +282,9 @@ export type AgentMetadata = {
   /** Agent whose transcript owns this run's lifecycle. Absent for root runs
    * and for metadata written before lifecycle ownership was persisted. */
   ownerAgentId?: string
-  /** Per-invocation Agent tool model override. Retained across follow-ups. */
-  model?: ModelAlias
+  /** Original launch override, either an alias or a concrete model ID.
+   * Ordinary Agent follow-ups only reuse recognized aliases. */
+  model?: string
   /**
    * Effort level the run launched with: the Agent's pinned effort, otherwise
    * the parent session's. `null` means neither set one, so the model's own
@@ -688,7 +690,7 @@ class Project {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return
     }
-    this.excludeMessageUuids(messageSet, sessionId)
+    this.excludeMessageUuids(messageSet, asSessionId(sessionId))
     messageSet.clear()
     const queue = this.writeQueues.get(filePath)
     if (queue) this.discardQueuedEntries(queue.splice(0))
@@ -705,7 +707,7 @@ class Project {
   // the caller. Actual disk writes are awaited by flush(), not enqueueWrite.
   private writeQueues = new Map<
     string,
-    Array<{ entry: Entry; identity: { dev: number; ino: number } }>
+    Array<{ entry: Entry; identity: { dev: number; ino: number }; onWritten?: () => void }>
   >()
   private transcriptFileIdentities = new Map<string, { dev: number; ino: number }>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
@@ -753,7 +755,7 @@ class Project {
     }
   }
 
-  private enqueueWrite(filePath: string, entry: Entry): Promise<void> {
+  private enqueueWrite(filePath: string, entry: Entry, onWritten?: () => void): Promise<void> {
     return this.trackWrite(async () => {
       let identity = this.transcriptFileIdentities.get(filePath)
       if (!identity) {
@@ -780,7 +782,7 @@ class Project {
         queue = []
         this.writeQueues.set(filePath, queue)
       }
-      queue.push({ entry, identity })
+      queue.push({ entry, identity, onWritten })
       this.scheduleDrain()
     })
   }
@@ -848,6 +850,7 @@ class Project {
         this.discardQueuedEntries(batch)
         continue
       }
+      const confirmations: Array<() => void> = []
       try {
         const identity = await file.stat()
         if (!identity.isFile()) throw new Error(`Refusing non-regular transcript target: ${filePath}`)
@@ -864,6 +867,7 @@ class Project {
             content = ''
           }
           content += line
+          if (item.onWritten) confirmations.push(item.onWritten)
         }
         if (content.length > 0) {
           await file.appendFile(content)
@@ -871,6 +875,7 @@ class Project {
       } finally {
         await file.close()
       }
+      for (const confirm of confirmations) confirm()
     }
 
     // Clean up empty queues
@@ -1394,6 +1399,20 @@ class Project {
     })
   }
 
+  async flushSessionMessage(sourceUuid: string): Promise<void> {
+    if (this.shouldSkipPersistence()) return this.flush()
+    if (!this.sessionFile) throw new Error('Missing transcript for session message receipt')
+    // A normal flush can discard a deleted or replaced file's entire batch.
+    // Only the original writer can confirm this particular metadata entry.
+    let written = false
+    await this.enqueueWrite(this.sessionFile, {
+      type: 'queue-operation', operation: 'consumed', source_uuid: sourceUuid,
+      sessionId: getSessionId(), timestamp: new Date().toISOString(),
+    }, () => { written = true })
+    await this.flush()
+    if (!written) throw new Error('Session message consumption could not be confirmed')
+  }
+
   async insertAttributionSnapshot(snapshot: AttributionSnapshotMessage) {
     return this.trackWrite(async () => {
       await this.appendEntry(snapshot)
@@ -1784,6 +1803,15 @@ export async function recordSidechainTranscript(
 }
 
 export async function recordQueueOperation(queueOp: QueueOperationMessage) {
+  if (queueOp.operation === 'enqueue') {
+    const peer = parseSessionCollaborationEnvelope(queueOp.content)
+    if (peer) {
+      const uuid = sessionMessageUuid(peer.messageId)
+      if (isPendingSessionMessage(uuid)) {
+        queueOp = { ...queueOp, content: undefined, source_uuid: uuid }
+      }
+    }
+  }
   await getProject().insertQueueOperation(queueOp)
 }
 
@@ -1902,7 +1930,8 @@ export async function recordContextCollapseSnapshot(snapshot: {
   })
 }
 
-export async function flushSessionStorage(): Promise<void> {
+export async function flushSessionStorage(deliveryUuid?: string): Promise<void> {
+  if (deliveryUuid) return getProject().flushSessionMessage(deliveryUuid)
   await getProject().flush()
 }
 
@@ -3977,7 +4006,7 @@ export async function loadTranscriptFile(
       }
     }
 
-    const entries = parseJSONL<Entry>(buf)
+    const entries = parseJSONL<Entry | LegacyProgressEntry>(buf)
 
     // Bridge map for legacy progress entries: progress_uuid → progress_parent_uuid.
     // PR #24099 removed progress from isTranscriptMessage, so old transcripts with
@@ -3989,9 +4018,7 @@ export async function loadTranscriptFile(
     const progressBridge = new Map<UUID, UUID | null>()
 
     for (const entry of entries) {
-      // Legacy progress check runs before the Entry-typed else-if chain —
-      // progress is not in the Entry union, so checking it after TypeScript
-      // has narrowed `entry` intersects to `never`.
+      // Only the read path accepts progress records from older transcripts.
       if (isLegacyProgressEntry(entry)) {
         // Chain-resolve through consecutive progress entries so a later
         // message pointing at the tail of a progress run bridges to the
@@ -4232,6 +4259,21 @@ export async function doesMessageExistInSession(
 ): Promise<boolean> {
   const messageSet = await getSessionMessages(sessionId)
   return messageSet.has(messageUuid)
+}
+
+// The transcript chain and its UUID cache deliberately forget compacted
+// messages. Restore inbox receipts from the original metadata, without
+// making them parents or retaining their text in the conversation.
+export async function restoreSessionMessageHistory(filePath: string, restore: (entry: unknown) => void): Promise<void> {
+  const { streamSessionMetadata } = await import('../server/services/sessionMetadataReader.js')
+  const sessionId = getSessionId()
+  const scan = await streamSessionMetadata(filePath, entry => {
+    if (entry.isSidechain || (entry.sessionId && entry.sessionId !== sessionId)) return
+    restore(entry)
+  })
+  if (scan.omittedRecords || scan.scannedBytes !== scan.nextOffset) {
+    throw new Error('Session message consumption is unknown because the transcript is incomplete')
+  }
 }
 
 export async function getLastSessionLog(

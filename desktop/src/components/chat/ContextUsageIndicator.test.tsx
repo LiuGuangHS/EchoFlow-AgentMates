@@ -1167,8 +1167,76 @@ describe('ContextUsageIndicator session usage', () => {
     // 2400 output / 42s API time, including prefill — not the 12s decode span (200 tok/s).
     expect(screen.getByTestId('session-speed')).toHaveTextContent('57')
     expect(screen.getByTestId('session-speed')).toHaveTextContent('tok/s')
+    expect(screen.getByText('Estimated cost')).toBeVisible()
     expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
     expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.anything())
+  })
+
+  it.each([
+    { source: 'current_process', compact: false, models: [{ model: 'unpriced' }] },
+    { source: 'transcript', compact: true, models: [{ model: 'unpriced' }, { model: 'other' }] },
+  ])('withholds fallback charges when $source reports unknown pricing', async ({ source, compact, models }) => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage, source, models, hasUnknownModelCost: true,
+    }))
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} compact={compact} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    const cost = await screen.findByTestId('session-cost')
+    expect(cost).toHaveTextContent('Unknown')
+    expect(cost).not.toHaveAttribute('title', '$1.23')
+    expect(screen.queryByText(/\$1\.23/)).not.toBeInTheDocument()
+    expect(screen.getByTestId('session-cache-hit')).toHaveTextContent('90.0%')
+    if (models.length > 1) expect(screen.getByText(/unknown pricing/)).toBeVisible()
+  })
+
+  it('shows a reported zero in the original currency without an estimate label', async () => {
+    render(<ContextUsageIndicator sessionId="acp" chatState="idle" messageCount={1}
+      runtimeUsage={{ contextUsed: 1, contextSize: 100, cost: { amount: 0, currency: 'CAD' } }} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('0 CAD')
+    expect(screen.getByText('Session cost')).toBeVisible()
+    expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+    expect(sessionsApiMock.getSessionUsage).not.toHaveBeenCalled()
+  })
+
+  it('keeps a reported cost from the usage-only response when context inspection fails', async () => {
+    sessionsApiMock.getInspection.mockRejectedValue(new Error('Context unavailable'))
+    const response = {
+      active: true, status: baseInspection.status,
+      runtimeUsage: { cost: { amount: 0, currency: 'JPY' } },
+    }
+    sessionsApiMock.getSessionUsage.mockResolvedValue(response)
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('0 JPY')
+    expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+  })
+
+  it('keeps the reported cost when a later ACP context snapshot only has window usage', async () => {
+    const context = deferred<typeof baseInspection & { runtimeUsage: { contextUsed: number; contextSize: number } }>()
+    sessionsApiMock.getInspection.mockReturnValue(context.promise)
+    const response = { active: true, status: baseInspection.status, runtimeUsage: { cost: { amount: 0, currency: 'JPY' } } }
+    sessionsApiMock.getSessionUsage.mockResolvedValue(response)
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('0 JPY')
+    await act(async () => context.resolve({
+      ...baseInspection, runtimeUsage: { contextUsed: 42_000, contextSize: 200_000 },
+    }))
+    expect(screen.getByTestId('session-cost')).toHaveTextContent('0 JPY')
+  })
+
+  it.each([
+    { amount: 1, currency: '' },
+    { amount: -1, currency: 'USD' },
+    { amount: Number.NaN, currency: 'USD' },
+  ])('withholds an invalid runtime amount or currency ($amount $currency)', async cost => {
+    render(<ContextUsageIndicator sessionId="acp" chatState="idle" messageCount={1}
+      runtimeUsage={{ contextUsed: 1, contextSize: 100, cost, sessionUsage: { inputTokens: 1, outputTokens: 2 } }} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('Unknown')
+    expect(sessionsApiMock.getSessionUsage).not.toHaveBeenCalled()
   })
 
   it.each([

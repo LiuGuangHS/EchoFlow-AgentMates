@@ -1759,9 +1759,9 @@ export function createLocalIndexCoordinator(
       }
     },
 
-    getSessionSummaryCandidate(transcriptPath, projectDir, sessionId) {
+    getSessionSummaryCandidate(transcriptPath, projectDir, sessionId, field) {
       if (!indexReadAllowed()) return null
-      return index?.getSessionSummaryCandidate?.(transcriptPath, projectDir, sessionId) ?? null
+      return index?.getSessionSummaryCandidate?.(transcriptPath, projectDir, sessionId, field) ?? null
     },
 
     getSession(sessionId: string): IndexedSessionRow | null {

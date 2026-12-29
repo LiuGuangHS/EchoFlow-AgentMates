@@ -5,6 +5,7 @@ import {
   type WorkspaceSessionState,
 } from '../../stores/workspaceStore'
 import { WORKSPACE_STORAGE_KEY, WORKSPACE_STORAGE_VERSION } from './storageKey'
+import { readDesktopPreference } from '../legacyPreferenceMigration'
 import {
   WORKSPACE_LAYOUTS,
   type WorkspaceLayout,
@@ -381,25 +382,23 @@ type WorkspaceStorageRead =
 
 function readWorkspaceRecord(storage: StorageLike | null): WorkspaceStorageRead {
   if (!storage) return { status: 'unavailable', value: null }
-  let raw: string | null
+  let source
   try {
-    raw = storage.getItem(WORKSPACE_STORAGE_KEY)
+    source = readDesktopPreference(storage, WORKSPACE_STORAGE_KEY)
   } catch {
     return { status: 'unavailable', value: null }
   }
-  if (raw === null) return { status: 'missing', value: null }
+  // Only the migration owner can normalize old tab descriptors. Do not
+  // publish the empty fallback over an incomplete copy or upgrade.
+  if (source.current === null) {
+    return { status: source.writable && source.legacy === null ? 'missing' : 'unavailable', value: null }
+  }
   try {
-    const value: unknown = JSON.parse(raw)
+    const value: unknown = JSON.parse(source.current)
     if (!isRecord(value)) return { status: 'corrupt', value }
     // Version precedes current-schema validation: future records may have no sessions.
-    if (typeof value.version === 'number' && Number.isFinite(value.version) &&
-        value.version !== 1 && value.version !== WORKSPACE_STORAGE_VERSION) {
-      return { status: 'unsupported', value }
-    }
-    if ((value.version === 1 || value.version === WORKSPACE_STORAGE_VERSION) && isRecord(value.sessions)) {
-      return { status: 'supported', value }
-    }
-    return { status: 'corrupt', value }
+    if (!source.writable || value.version !== WORKSPACE_STORAGE_VERSION) return { status: 'unsupported', value }
+    return isRecord(value.sessions) ? { status: 'supported', value } : { status: 'corrupt', value }
   } catch {
     return { status: 'corrupt', value: null }
   }

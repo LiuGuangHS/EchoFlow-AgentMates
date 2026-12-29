@@ -251,6 +251,29 @@ describe('desktop OpenAI sign-in migration', () => {
 })
 
 describe('desktop WhatsApp sign-in migration', () => {
+  it('ships the adapter’s WebAssembly variants outside each migration bundle', async () => {
+    const desktop = path.resolve(import.meta.dirname, '../..')
+    const manifest = JSON.parse(await fs.readFile(path.join(desktop, 'package.json'), 'utf8'))
+    const commands = manifest.scripts['build:electron'].split(' && ') as string[]
+    for (const entry of ['storageBootstrapWorker', 'storageValidation', 'main']) {
+      const command = commands.find(part => part.includes(`./electron/${entry}.ts`))
+      expect(command).toMatch(/--external baileys-core(?: |$)/)
+    }
+    const { createRequire } = await import('node:module')
+    const adapter = createRequire(path.resolve(desktop, '../adapters/package.json'))
+    const upstream = createRequire(adapter.resolve('@whiskeysockets/baileys'))
+    const bundled = createRequire(path.join(desktop, 'package.json'))
+    const dist = path.dirname(bundled.resolve('baileys-core'))
+    const core = JSON.parse(await fs.readFile(path.join(dist, '../package.json'), 'utf8'))
+    expect(manifest.dependencies['baileys-core']).toBe(core.version)
+    for (const variant of ['simd', 'nosimd']) {
+      const file = path.join('wasm', variant + '.wasm')
+      const actual = await fs.readFile(path.join(dist, file))
+      const original = await fs.readFile(path.join(path.dirname(upstream.resolve('baileys-core')), file))
+      expect(actual.equals(original)).toBe(true)
+    }
+  })
+
   it.each(['active', 'saved'] as const)('uses the %s binding and reopens the linked fixture in a fresh process', async configSource => {
     const f = await fixture(true)
     const active = configSource === 'active'

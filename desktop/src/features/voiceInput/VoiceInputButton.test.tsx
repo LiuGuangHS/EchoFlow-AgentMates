@@ -661,6 +661,55 @@ describe('send from the recording bar', () => {
     expect(onSubmit).toHaveBeenCalledWith('hello dictated')
   })
 
+  it('sends an identical selection replacement once, before any later edit', async () => {
+    const onSubmit = vi.fn()
+    render(<Harness initial="hello" onSubmit={onSubmit} />)
+    focusComposerAt(0, 5)
+    await beginRecording()
+    await act(async () => { fireEvent.click(sendButton()) })
+    await deliver('hello')
+
+    expect(onSubmit.mock.calls).toEqual([['hello']])
+    typeText('!', 5)
+    expect(draft()).toBe('hello!')
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not send the matching draft if the editor failed to write the transcript', async () => {
+    const onSubmit = vi.fn()
+    render(<Harness initial="hello" onSubmit={onSubmit} />)
+    focusComposerAt(0, 5)
+    await beginRecording()
+    await act(async () => { fireEvent.click(sendButton()) })
+    vi.spyOn(handle!, 'insertTextAtOffsets').mockImplementationOnce(() => {
+      throw new Error('Editor unavailable')
+    })
+    await deliver('hello')
+
+    expect(draft()).toBe('hello')
+    typeText('!', 5)
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('drops the send if another edit replaces the dictated draft before React commits it', async () => {
+    const onSubmit = vi.fn()
+    render(<Harness onSubmit={onSubmit} />)
+    await beginRecording()
+    await act(async () => { fireEvent.click(sendButton()) })
+    const { view } = editorView()
+    await act(async () => {
+      finishTranscription('dictated')
+      await Promise.resolve()
+      expect(view.state.doc.textContent).toBe('dictated')
+      view.dispatch(view.state.tr.insertText('restored', 0, view.state.doc.content.size))
+    })
+
+    expect(draft()).toBe('restored')
+    expect(onSubmit).not.toHaveBeenCalled()
+    typeText('!', 8)
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
   it('can still be chosen while the text is being recognised', async () => {
     const onSubmit = vi.fn()
     render(<Harness onSubmit={onSubmit} />)

@@ -53,6 +53,8 @@ describe('isWhatsAppAuthFile', () => {
       'sender-key-123@g.us--15550100001--7.json', 'sender-key-memory-123@g.us.json',
       appKeyFile, 'app-state-sync-version-critical_block.json', 'lid-mapping-123_reverse.json',
       'device-list-15550100001.json', 'tctoken-15550100001@s.whatsapp.net.json',
+      'identity-key-15550100001_1.7.json', 'identity-key-15550100001.0.json',
+      'message-secret-123@g.us_15550100001@s.whatsapp.net_a%5fb.json', 'session-101.7.json',
       'identity-key-15550100001.7.json', 'message-secret-123@g.us_15550100001@s.whatsapp.net_id%5f%2f.json',
     ]) {
       expect(isWhatsAppAuthFile(name)).toBe(true)
@@ -65,6 +67,9 @@ describe('isWhatsAppAuthFile', () => {
       'creds.json.tmp', 'CREDS.JSON', 'unknown-17.json', 'unknown-17.json.bak', 'pre-key-.json',
       'identity-key-.json', 'message-secret-.json.bak', 'message-secret-bad%zz.json', 'session-x%2f.json',
       'session-17.json.bak.bak', 'creds.json.bak.bak', 'pre-key-17.json.tmp', 'session-__proto__.json.bak',
+      'identity-key-17.json',
+      'unknown.json.bak', 'session-101.json.bak.bak', 'session-101.json.tmp', 'message-secret-a%zz.json',
+      'identity-key-.7.json', 'session-123%41.json', 'message-secret-../file.json.bak',
       '../creds.json', '/creds.json', 'session-../other.json', 'session-..\\other.json',
       'session-123:7.json', 'session-123\0.json', 'session-123\n.json', 'session-__proto__.json',
       `pre-key-${'a'.repeat(250)}.json`, `pre-key-${'a'.repeat(240)}.json.bak`,
@@ -165,6 +170,43 @@ describe('validateWhatsAppAuthDirectory', () => {
   test('accepts a linked account with neither an optional backup nor an app-state reference', async () => {
     await writeLinkedCredentials()
     await expect(validateWhatsAppAuthDirectory(directory, accountJid)).resolves.toBeUndefined()
+  })
+
+  test.each([true, false])('checks rotated keys independently of the reader fallback (readOnly: %s)', async readOnly => {
+    const auth = await writeLinkedCredentials()
+    const id = '15550100001.7'
+    const secretId = `${accountJid}_${accountJid}_test%5fid`
+    for (const byte of [1, 2]) {
+      await auth.state.keys.set({
+        'identity-key': { [id]: Buffer.alloc(33, byte) },
+        'message-secret': { [secretId]: { secret: Buffer.alloc(32, byte), timestampS: 1 } },
+        session: { [id]: Buffer.alloc(32, byte) },
+      })
+    }
+    const original = await snapshot()
+    const validate = () => validateWhatsAppAuthDirectory(directory, accountJid, { readOnly })
+    await expect(validate()).resolves.toBeUndefined()
+    expect(await snapshot()).toEqual(original)
+    for (const length of [1, 31, 32, 33, 34]) {
+      const path = join(directory, `identity-key-${id}.json.bak`)
+      const bytes = await readFile(path)
+      await writeFile(path, JSON.stringify(Buffer.alloc(length), baileys.BufferJSON.replacer))
+      if (length === 32 || length === 33) await expect(validate()).resolves.toBeUndefined()
+      else await expect(validate()).rejects.toThrow(invalidAuth)
+      await writeFile(path, bytes)
+    }
+    for (const file of [`session-${id}.json`, `identity-key-${id}.json.bak`, `message-secret-${secretId}.json.bak`]) {
+      const path = join(directory, file)
+      const bytes = await readFile(path)
+      await writeFile(path, '{broken')
+      await expect(validate()).rejects.toThrow(invalidAuth)
+      expect(await readFile(path, 'utf8')).toBe('{broken')
+      await writeFile(path, bytes)
+    }
+    await rm(join(directory, `session-${id}.json`))
+    const orphaned = await snapshot()
+    await expect(validate()).rejects.toThrow(invalidAuth)
+    expect(await snapshot()).toEqual(orphaned)
   })
 
   test('rejects missing or fallback credentials without creating or restoring files', async () => {

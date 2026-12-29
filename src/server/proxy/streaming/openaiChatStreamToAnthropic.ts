@@ -21,8 +21,8 @@
  */
 
 import { getOpenAIPolicyError } from '../../../services/openaiAuth/policyError.js'
-import { isUpstreamRequestFailure } from '../transform/openaiResponsesTerminal.js'
-import type { OpenAIChatStreamChunk } from '../transform/types.js'
+import { isUpstreamRequestFailure, responsesRecord } from '../transform/openaiResponsesTerminal.js'
+import type { OpenAIChatStreamChunk, OpenAIChatStreamFrame } from '../transform/types.js'
 import { stringifyOpenAIToolArguments } from '../transform/toolArguments.js'
 import { getChatResponseError, parseCompleteChatToolArguments } from '../transform/openaiChatToAnthropic.js'
 import { openaiUsageToAnthropic } from '../transform/usage.js'
@@ -125,7 +125,7 @@ export function openaiChatStreamToAnthropic(
           ended = true
           return
         }
-        let chunk: OpenAIChatStreamChunk
+        let chunk: OpenAIChatStreamFrame | null
         try {
           chunk = JSON.parse(data)
         } catch {
@@ -133,13 +133,14 @@ export function openaiChatStreamToAnthropic(
         }
         const policyError = getOpenAIPolicyError(chunk)
         const upstreamError = getChatResponseError(chunk)
-        if (policyError || upstreamError || eventName === 'error') {
+        if (chunk === null || policyError || upstreamError || eventName === 'error') {
+          const error = responsesRecord(chunk?.error)
           enqueue(state, 'error', {
             type: 'error',
             error: policyError
               ? { type: 'permission_error', ...policyError }
               : {
-                  type: isUpstreamRequestFailure(chunk.error?.code) ? 'invalid_request_error' : 'api_error',
+                  type: isUpstreamRequestFailure(error?.code) ? 'invalid_request_error' : 'api_error',
                   message: upstreamError || 'OpenAI Chat upstream reported an error',
                 },
           })
@@ -365,17 +366,13 @@ function extractReasoning(delta: DeltaEx): { thinking: string; signature: string
 
 // ─── Main chunk processing ─────────────────────────────────
 
-function processChunk(chunk: OpenAIChatStreamChunk, state: StreamState): void {
-  const choice = chunk.choices?.[0]
-
-  // Handle chunks with empty/missing choices (some providers send these)
-  if (!choice) {
-    // Check if this is a usage-only chunk (no choices but has usage)
-    if (chunk.usage && state.heldMessageDelta) {
-      mergeUsageIntoHeldDelta(state, chunk.usage)
-    }
+function processChunk(chunk: OpenAIChatStreamFrame, state: StreamState): void {
+  // Usage tails can omit choices or send an empty array.
+  if (!('choices' in chunk) || !chunk.choices?.[0]) {
+    if ('usage' in chunk && chunk.usage) mergeUsageIntoHeldDelta(state, chunk.usage)
     return
   }
+  const choice = chunk.choices[0]
 
   // Update model from first chunk
   state.model = chunk.model || state.model

@@ -20,12 +20,24 @@ describe('SegmentedControl', () => {
       const active = screen.getByRole(role, { name: 'Active' })
       active.focus()
       for (const modifier of ['ctrlKey', 'metaKey', 'altKey']) {
-        for (const key of ['Home', 'End', 'ArrowLeft', 'ArrowRight']) {
+        for (const key of ['Home', 'End', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']) {
           expect(fireEvent.keyDown(active, { key, [modifier]: true })).toBe(true)
           expect(active).toHaveFocus()
         }
       }
       expect(onChange).not.toHaveBeenCalled()
+    })
+
+    it('uses vertical arrows for radio options and leaves page scrolling to horizontal tabs', () => {
+      const onChange = vi.fn()
+      render(<SegmentedControl as={as} items={ITEMS} value="all" onChange={onChange} label="Filter" />)
+      const first = screen.getByRole(role, { name: 'All' })
+      first.focus()
+      expect(fireEvent.keyDown(first, { key: 'ArrowUp' })).toBe(as === 'tablist')
+      if (as === 'radiogroup') expect(screen.getByRole('radio', { name: 'Done' })).toHaveFocus()
+      expect(fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' })).toBe(as === 'tablist')
+      expect(first).toHaveFocus()
+      expect(onChange.mock.calls).toEqual(as === 'radiogroup' ? [['done'], ['all']] : [])
     })
 
     it('handles unmodified navigation and skips disabled segments', () => {

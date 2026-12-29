@@ -2,8 +2,7 @@
  * Pure TypeScript port of vendor/color-diff-src.
  *
  * The Rust version uses syntect+bat for syntax highlighting and the similar
- * crate for word diffing. This port uses highlight.js (already a dep via
- * cli-highlight) and the diff npm package's diffArrays.
+ * crate for word diffing. This port uses highlight.js and diffArrays.
  *
  * API matches vendor/color-diff-src/index.d.ts exactly so callers don't change.
  *
@@ -18,7 +17,7 @@
  */
 
 import { diffArrays } from 'diff'
-import type * as hljsNamespace from 'highlight.js'
+import type { HighlightResult, HLJSApi } from 'highlight.js'
 import { basename, extname } from 'path'
 
 // Lazy: defers loading highlight.js until first render. The full bundle
@@ -30,16 +29,13 @@ import { basename, extname } from 'path'
 // pushed later tests in the same shard into GC-pause territory and a
 // beforeEach/afterEach hook timeout (officialRegistry.test.ts, PR #24150).
 // Same lazy pattern the NAPI wrapper used for dlopen.
-type HLJSApi = typeof hljsNamespace
 let cachedHljs: HLJSApi | null = null
 function hljs(): HLJSApi {
   if (cachedHljs) return cachedHljs
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const mod = require('highlight.js')
-  // highlight.js uses `export =` (CJS). Under bun/ESM the interop wraps it
-  // in .default; under node CJS the module IS the API. Check at runtime.
-  cachedHljs = 'default' in mod && mod.default ? mod.default : mod
-  return cachedHljs!
+  const mod: typeof import('highlight.js') = require('highlight.js')
+  cachedHljs = mod.default
+  return cachedHljs
 }
 
 import { stringWidth } from '../../ink/stringWidth.js'
@@ -483,11 +479,8 @@ function flattenHljs(
   }
 }
 
-// result.emitter is in the public HighlightResult type, but rootNode is
-// internal to TokenTreeEmitter. Type guard validates the shape once so we
-// fail loudly (via logError) instead of a silent try/catch swallow — the
-// prior `as unknown as` cast hid a version mismatch (_emitter vs emitter,
-// scope vs kind) behind a silent gray fallback.
+// HighlightResult exposes _emitter. Only the token tree implementation has
+// rootNode, so keep a plain-text fallback if the installed emitter changes.
 function hasRootNode(emitter: unknown): emitter is { rootNode: HljsNode } {
   return (
     typeof emitter === 'object' &&
@@ -495,46 +488,57 @@ function hasRootNode(emitter: unknown): emitter is { rootNode: HljsNode } {
     'rootNode' in emitter &&
     typeof emitter.rootNode === 'object' &&
     emitter.rootNode !== null &&
-    'children' in emitter.rootNode
+    'children' in emitter.rootNode &&
+    Array.isArray(emitter.rootNode.children)
   )
 }
 
 let loggedEmitterShapeError = false
 
-function highlightLine(
-  state: { lang: string | null; stack: unknown },
-  line: string,
-  theme: Theme,
-): Block[] {
-  // syntect-parity: feed a trailing \n so line comments terminate, then strip
-  const code = line + '\n'
-  if (!state.lang) {
+function highlightSource(lang: string | null, code: string, theme: Theme): Block[] {
+  if (!lang) {
     return [[defaultStyle(theme), code]]
   }
-  let result
+  let result: HighlightResult
   try {
     result = hljs().highlight(code, {
-      language: state.lang,
+      language: lang,
       ignoreIllegals: true,
     })
   } catch {
     // hljs throws on unknown language despite ignoreIllegals
     return [[defaultStyle(theme), code]]
   }
-  if (!hasRootNode(result.emitter)) {
+  if (!hasRootNode(result._emitter)) {
     if (!loggedEmitterShapeError) {
       loggedEmitterShapeError = true
       logError(
         new Error(
-          `color-diff: hljs emitter shape mismatch (keys: ${Object.keys(result.emitter).join(',')}). Syntax highlighting disabled.`,
+          'color-diff: highlight.js did not return a token tree. Using plain text.',
         ),
       )
     }
     return [[defaultStyle(theme), code]]
   }
   const blocks: Block[] = []
-  flattenHljs(result.emitter.rootNode, theme, undefined, blocks)
+  flattenHljs(result._emitter.rootNode, theme, undefined, blocks)
   return blocks
+}
+
+// Markdown fences use the same grammar and color tables without line numbers.
+export const cliHighlight = {
+  getLanguageName(extension: string): string {
+    return hljs().getLanguage(extension)?.name ?? 'unknown'
+  },
+  supportsLanguage(language: string): boolean {
+    return !!hljs().getLanguage(language)
+  },
+  highlight(code: string, { language, theme = 'ansi' }: { language: string; theme?: string }): string {
+    if (!code || language === 'plaintext' || !hljs().getLanguage(language)) return code
+    const mode = detectColorMode(theme)
+    const blocks = highlightSource(language, code, buildTheme(theme, mode))
+    return asTerminalEscaped(blocks, mode, true, false)
+  },
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +865,6 @@ export class ColorDiff {
     const mode = detectColorMode(themeName)
     const theme = buildTheme(themeName, mode)
     const lang = detectLanguage(this.filePath, this.firstLine)
-    const hlState = { lang, stack: null }
 
     // Warm highlighter with prefix lines (highlight.js is stateless per call,
     // so this is a no-op for now — preserved for API parity)
@@ -915,7 +918,7 @@ export class ColorDiff {
       const tokens: Block[] =
         marker === '-'
           ? [[defaultStyle(theme), code]]
-          : highlightLine(hlState, code, theme)
+          : highlightSource(lang, code + '\n', theme)
 
       const h: Highlight = { marker, lineNumber, lines: [tokens] }
       removeNewlines(h)
@@ -949,14 +952,13 @@ export class ColorFile {
     if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
     const firstLine = lines[0] ?? null
     const lang = detectLanguage(this.filePath, firstLine)
-    const hlState = { lang, stack: null }
 
     const maxDigits = String(lines.length).length
     const effectiveWidth = Math.max(1, width - maxDigits - 2)
 
     const out: string[] = []
     for (let i = 0; i < lines.length; i++) {
-      const tokens = highlightLine(hlState, lines[i]!, theme)
+      const tokens = highlightSource(lang, lines[i]! + '\n', theme)
       const h: Highlight = { marker: null, lineNumber: i + 1, lines: [tokens] }
       removeNewlines(h)
       wrapText(h, effectiveWidth, theme)

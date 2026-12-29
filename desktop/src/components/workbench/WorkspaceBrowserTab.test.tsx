@@ -43,6 +43,8 @@ vi.mock('../../lib/workspace/browserHost', () => ({
   subscribeWorkspaceBrowserEvents: vi.fn(async () => () => {}),
 }))
 
+vi.mock('@/lib/workspace/useWorkspaceFileWatch', () => ({ useWorkspaceFileWatch: () => null }))
+
 vi.mock('../../lib/desktopHost', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/desktopHost')>()
   return {
@@ -55,8 +57,13 @@ vi.mock('../../lib/desktopHost', async (importOriginal) => {
 })
 
 import { WorkspaceBrowserTab } from './WorkspaceBrowserTab'
+import { WorkspaceSurface } from './WorkspaceSurface'
+import { getDesktopHost } from '@/lib/desktopHost'
+import { ensureWorkspaceBrowserGuest, forgetLostWorkspaceBrowserGuest, registeredBrowserGuestId } from '@/lib/workspace/browserGuests'
 import { installFakeBrowserGuests, isBrowserPageShown } from '../../test/fakeBrowserGuests'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useTabStore } from '@/stores/tabStore'
+import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useChatStore } from '@/stores/chatStore'
@@ -314,18 +321,64 @@ describe('lifecycle readiness', () => {
     expect(host.close).not.toHaveBeenCalled()
   })
 
-  it('parks the previous page and draws the next one when the surface switches tabs', async () => {
+  it('parks the previous page and restores host visibility when the surface switches back', async () => {
     const first = openBrowserTab()
     const second = openBrowserTab('https://second.test/')
-    const view = await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={first} active />)
+    const workspace = useWorkspaceStore.getState()
+    workspace.activateTab(SESSION, first.id)
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const firstGuest = registeredBrowserGuestId(first.browserTabId)
     expect(pageShown(first)).toBe(true)
-    view.rerender(<WorkspaceBrowserTab sessionId={SESSION} tab={second} active />)
+    act(() => workspace.activateTab(SESSION, second.id))
     await flushGuests()
     expect(pageShown(first)).toBe(false)
     expect(pageShown(second)).toBe(true)
+    act(() => workspace.activateTab(SESSION, first.id))
+    await flushGuests()
+    expect(pageShown(first)).toBe(true)
+    expect(pageShown(second)).toBe(false)
+    expect(host.setVisible.mock.calls).toEqual([
+      [first.browserTabId, true], [first.browserTabId, false],
+      [second.browserTabId, true], [second.browserTabId, false],
+      [first.browserTabId, true],
+    ])
+    expect(registeredBrowserGuestId(first.browserTabId)).toBe(firstGuest)
+    expect(host.create).toHaveBeenCalledTimes(2)
+    expect(host.navigate).not.toHaveBeenCalled()
     // Parking is not closing: both pages are still alive.
     expect(document.querySelectorAll('webview')).toHaveLength(2)
     expect(host.close).not.toHaveBeenCalled()
+    expect(releaseTab).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late visibility failure after switching away and back to the same guest', async () => {
+    const second = openBrowserTab('https://second.test/')
+    const first = openBrowserTab()
+    const reply = deferredCreate()
+    host.setVisible.mockReturnValueOnce(reply.promise)
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    act(() => useWorkspaceStore.getState().activateTab(SESSION, second.id))
+    await flushGuests()
+    act(() => useWorkspaceStore.getState().activateTab(SESSION, first.id))
+    await flushGuests()
+    await act(async () => reply.reject(new Error('old presentation failed')))
+    expect(currentTab(first.id).loadError).toBeNull()
+    expect(pageShown(first)).toBe(true)
+    expect(host.setVisible).toHaveBeenLastCalledWith(first.browserTabId, true)
+  })
+
+  it('reports a current visibility failure and parks the page until retry', async () => {
+    const tab = openBrowserTab()
+    host.setVisible.mockRejectedValueOnce(new Error('could not present page'))
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    expect(screen.getByRole('alert')).toHaveTextContent('could not present page')
+    expect(pageShown(tab)).toBe(false)
+    expect(host.setVisible).toHaveBeenLastCalledWith(tab.browserTabId, false)
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await flushGuests()
+    expect(pageShown(tab)).toBe(true)
+    expect(host.setVisible).toHaveBeenLastCalledWith(tab.browserTabId, true)
+    expect(host.create).toHaveBeenCalledTimes(1)
   })
 
   it('keeps an initial navigation failure retryable after registration', async () => {
@@ -557,7 +610,7 @@ describe('native toolbar menu', () => {
 })
 
 describe('page lifetime', () => {
-  it('hides the page when the component unmounts', async () => {
+  it('hides the page on unmount and reports the same guest visible on remount', async () => {
     const tab = openBrowserTab()
     const { unmount } = await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
     host.setVisible.mockClear()
@@ -567,7 +620,35 @@ describe('page lifetime', () => {
     // The surface renders only the active tab, so unmount is how a browser tab
     // normally goes off screen. Leaving it attached floats a live page over the
     // file viewer, the launcher, or the conversation.
-    expect(host.setVisible).toHaveBeenCalledWith(expect.any(String), false)
+    expect(host.setVisible).toHaveBeenCalledWith(tab.browserTabId, false)
+    expect(pageShown(tab)).toBe(false)
+    const guest = registeredBrowserGuestId(tab.browserTabId)
+    render(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    expect(pageShown(tab)).toBe(true)
+    expect(host.setVisible).toHaveBeenLastCalledWith(tab.browserTabId, true)
+    await flushGuests()
+    expect(registeredBrowserGuestId(tab.browserTabId)).toBe(guest)
+    expect(host.create).toHaveBeenCalledTimes(1)
+    expect(host.setVisible).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['before', 'after'])('restores a registration that resolves %s a hidden remount', async timing => {
+    const registration = deferredCreate()
+    host.create.mockReturnValueOnce(registration.promise)
+    const tab = openBrowserTab()
+    const view = await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    view.unmount()
+    if (timing === 'before') await act(async () => registration.resolve({ ok: true }))
+    const next = render(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active={false} />)
+    if (timing === 'after') await act(async () => registration.resolve({ ok: true }))
+    await flushGuests()
+    expect(pageShown(tab)).toBe(false)
+    expect(host.setVisible.mock.calls).toEqual([[tab.browserTabId, false]])
+    next.rerender(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    expect(pageShown(tab)).toBe(true)
+    expect(host.setVisible).toHaveBeenLastCalledWith(tab.browserTabId, true)
+    expect(host.create).toHaveBeenCalledTimes(1)
+    expect(releaseTab).not.toHaveBeenCalled()
   })
 
   it('keeps the live page visible while its native menu is open and dismissed', async () => {
@@ -616,6 +697,7 @@ describe('page lifetime', () => {
     useWorkspaceStore.getState().closeTab(SESSION, tab.id)
 
     expect(releaseTab).toHaveBeenCalledWith(tab.browserTabId)
+    expect(releaseTab).toHaveBeenCalledTimes(1)
   })
 
   it('creates the page once, carrying the storage identity a restart reopens', async () => {
@@ -711,11 +793,335 @@ describe('visibility', () => {
     expect(host.setVisible).toHaveBeenLastCalledWith(tab.browserTabId, true)
   })
 
+  it.each(['downloads', 'history'] as const)('keeps the %s sheet scoped to the tab that opened it', async panel => {
+    const second = openBrowserTab('https://second.test/')
+    const first = openBrowserTab()
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    await openMenuItem(panel)
+    expect(screen.getByTestId(`workspace-browser-panel-${panel}`)).toBeVisible()
+    expect(pageShown(first)).toBe(false)
+    expect(host.setVisible).toHaveBeenLastCalledWith(first.browserTabId, false)
+    act(() => useWorkspaceStore.getState().activateTab(SESSION, second.id))
+    await flushGuests()
+    expect(screen.queryByTestId(`workspace-browser-panel-${panel}`)).toBeNull()
+    expect(pageShown(second)).toBe(true)
+    expect(host.setVisible).toHaveBeenLastCalledWith(second.browserTabId, true)
+    expect(pageShown(first)).toBe(false)
+  })
+
   it('shows the empty state, not a blank page, for a tab without an address', async () => {
     const tab = openBrowserTab(null)
     await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
     expect(pageShown(tab)).toBe(false)
     expect(document.querySelectorAll('webview')).toHaveLength(1)
+  })
+})
+
+describe('selection navigation confirmation', () => {
+  const workspace = useWorkspaceStore.getState()
+  const destination = 'https://destination.test/'
+
+  beforeEach(() => {
+    const previous = useTabStore.getState()
+    useTabStore.setState({ tabs: [], activeTabId: SESSION })
+    return () => useTabStore.setState(previous)
+  })
+
+  function queue(tab: WorkspaceBrowserTabModel, id: string) {
+    handleBrowserSelectionEvent(SESSION, tab.browserTabId, {
+      type: 'selection', persistent: true, payload: {
+        draftItemId: id, pageUrl: tab.url, delivery: 'queue',
+        element: { selector: '#' + id, tag: 'p', classes: [] },
+        screenshot: { dataUrl: 'data:image/png;base64,AAAA' },
+      },
+    })
+  }
+
+  function draft(tab: WorkspaceBrowserTabModel) {
+    return usePreviewSelectionStore.getState().bySession[tab.browserTabId]
+  }
+
+  function replaceHost() {
+    const desktop = getDesktopHost()
+    vi.stubGlobal('desktopHost', { ...desktop, browser: { ...desktop.browser } })
+  }
+
+  function requestNavigation(url = destination) {
+    const address = screen.getByTestId('workspace-browser-address')
+    fireEvent.change(address, { target: { value: url } })
+    fireEvent.submit(address.closest('form')!)
+    return within(screen.getByRole('dialog')).getByRole('button', { name: 'Discard and continue' })
+  }
+
+  function cleanupMessages() {
+    return host.message.mock.calls
+      .filter(([, message]) => message.type === 'exit-picker' || message.type === 'clear-selection-draft')
+      .map(([id, message]) => [id, message.type])
+  }
+
+  async function expectExpired(confirm: HTMLElement) {
+    const before = usePreviewSelectionStore.getState().bySession
+    await act(async () => { fireEvent.click(confirm) })
+    expect(cleanupMessages()).toEqual([])
+    expect(usePreviewSelectionStore.getState().bySession).toBe(before)
+    expect(host.navigate).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  }
+
+  it('drops the old address confirmation on a workspace tab switch and allows a fresh one on the new page', async () => {
+    const first = openBrowserTab()
+    const second = openBrowserTab('https://second.test/')
+    queue(first, 'first')
+    queue(second, 'second')
+    workspace.activateTab(SESSION, first.id)
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const confirm = requestNavigation()
+    act(() => workspace.activateTab(SESSION, second.id))
+    await flushGuests()
+    expect(pageShown(second)).toBe(true)
+    await expectExpired(confirm)
+
+    const fresh = requestNavigation('https://fresh.test/')
+    await act(async () => { fireEvent.click(fresh) })
+    expect(cleanupMessages()).toEqual([[second.browserTabId, 'exit-picker'], [second.browserTabId, 'clear-selection-draft']])
+    expect(host.navigate.mock.calls).toEqual([[second.browserTabId, 'https://fresh.test/']])
+    expect(draft(first)?.items[0]?.id).toBe('first')
+    expect(draft(second)).toBeUndefined()
+  })
+
+  it.each(['hidden', 'session', 'reopened', 'document', 'guest', 'host'] as const)(
+    'invalidates the dialog when its page changes (%s)', async change => {
+      const tab = openBrowserTab()
+      queue(tab, 'original')
+      const view = await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+      const confirm = requestNavigation()
+      if (change === 'hidden') {
+        view.rerender(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active={false} />)
+        view.rerender(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+      } else if (change === 'session') {
+        const id = workspace.openTarget('other', { kind: 'browser', url: tab.url! })!
+        const other = workspace.getTab('other', id) as WorkspaceBrowserTabModel
+        act(() => {
+          useTabStore.setState({ activeTabId: 'other' })
+          queue(other, 'other')
+        })
+        view.rerender(<WorkspaceBrowserTab sessionId="other" tab={other} active />)
+      } else if (change === 'reopened') {
+        act(() => {
+          workspace.closeTab(SESSION, tab.id)
+          workspace.reopenClosedTab(SESSION)
+        })
+        const restored = currentTab(tab.id)
+        expect(restored.browserTabId).not.toBe(tab.browserTabId)
+        act(() => queue(restored, 'restored'))
+        view.rerender(<WorkspaceBrowserTab sessionId={SESSION} tab={restored} active />)
+      } else if (change === 'document') {
+        emit({ ...pageState(tab.browserTabId), navigationId: 2, navigationOutcome: 'succeeded' } as WorkspaceBrowserEvent)
+      } else if (change === 'guest') {
+        const original = registeredBrowserGuestId(tab.browserTabId)
+        forgetLostWorkspaceBrowserGuest(tab.browserTabId)
+        await ensureWorkspaceBrowserGuest(tab.browserTabId, async () => {})
+        expect(registeredBrowserGuestId(tab.browserTabId)).not.toBe(original)
+      } else {
+        replaceHost()
+      }
+      await flushGuests()
+      await expectExpired(confirm)
+    },
+  )
+
+  it.each(['add', 'remove', 'replace'] as const)('invalidates the original selection batch on %s', async change => {
+    const tab = openBrowserTab()
+    queue(tab, 'one')
+    queue(tab, 'two')
+    await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    const confirm = requestNavigation()
+    act(() => {
+      if (change !== 'add') usePreviewSelectionStore.getState().undoLast(tab.browserTabId)
+      if (change !== 'remove') queue(tab, 'new')
+    })
+    await expectExpired(confirm)
+  })
+
+  it('checks the active tab synchronously before the first cleanup message', async () => {
+    const other = openBrowserTab()
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const confirm = requestNavigation()
+    await act(async () => {
+      workspace.activateTab(SESSION, other.id)
+      fireEvent.click(confirm)
+    })
+    expect(cleanupMessages()).toEqual([])
+    expect(draft(tab)?.items).toHaveLength(1)
+    expect(host.navigate).not.toHaveBeenCalled()
+  })
+
+  it.each(['tab', 'session'] as const)('does not revive a dialog after switching %s and back in one render', async change => {
+    const other = openBrowserTab()
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const confirm = requestNavigation()
+    act(() => {
+      if (change === 'tab') {
+        workspace.activateTab(SESSION, other.id)
+        workspace.activateTab(SESSION, tab.id)
+      } else {
+        useTabStore.setState({ activeTabId: 'other' })
+        useTabStore.setState({ activeTabId: SESSION })
+      }
+    })
+    await expectExpired(confirm)
+  })
+
+  it('allows the picker exit state update on the same document before reloading', async () => {
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Discard and continue' })
+    const reply = deferredCreate()
+    host.message.mockReturnValueOnce(reply.promise)
+    fireEvent.click(confirm)
+    emit({ ...pageState(tab.browserTabId, { title: 'Updated' }), navigationId: 0, annotationActive: false } as WorkspaceBrowserEvent)
+    await act(async () => reply.resolve({ ok: true }))
+    expect(host.reload.mock.calls).toEqual([[tab.browserTabId]])
+    expect(draft(tab)).toBeUndefined()
+  })
+
+  it.each([
+    ['exit-picker', 'add'],
+    ['clear-selection-draft', 'add'],
+    ['exit-picker', 'remove'],
+    ['clear-selection-draft', 'remove'],
+    ['exit-picker', 'host'],
+    ['clear-selection-draft', 'host'],
+    ['exit-picker', 'unmount'],
+  ] as const)(
+    'stops after a pending %s when the selection or page changes (%s)', async (step, change) => {
+      const tab = openBrowserTab()
+      queue(tab, 'original')
+      const view = await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+      const confirm = requestNavigation()
+      const reply = deferredCreate()
+      if (step === 'clear-selection-draft') host.message.mockResolvedValueOnce({ ok: true })
+      host.message.mockReturnValueOnce(reply.promise)
+      await act(async () => { fireEvent.click(confirm) })
+      const messages = cleanupMessages()
+      act(() => {
+        if (change === 'add') queue(tab, 'new')
+        if (change === 'remove') usePreviewSelectionStore.getState().undoLast(tab.browserTabId)
+        if (change === 'host') replaceHost()
+        if (change === 'unmount') view.unmount()
+      })
+      const updated = draft(tab)
+      await act(async () => reply.resolve({ ok: true }))
+      expect(messages.at(-1)).toEqual([tab.browserTabId, step])
+      expect(cleanupMessages()).toEqual(messages)
+      expect(draft(tab)).toBe(updated)
+      expect(host.navigate).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+    },
+  )
+
+  it('invalidates a running discard on a tab round trip before the busy state renders', async () => {
+    const other = openBrowserTab()
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const confirm = requestNavigation()
+    await act(async () => {
+      fireEvent.click(confirm)
+      workspace.activateTab(SESSION, other.id)
+      workspace.activateTab(SESSION, tab.id)
+    })
+    expect(cleanupMessages()).toEqual([[tab.browserTabId, 'exit-picker']])
+    expect(draft(tab)?.items).toHaveLength(1)
+    expect(host.navigate).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late exit after switching pages, including a switch back to the original guest', async () => {
+    const other = openBrowserTab()
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    queue(other, 'other')
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const confirm = requestNavigation()
+    const reply = deferredCreate()
+    host.message.mockReturnValueOnce(reply.promise)
+    fireEvent.click(confirm)
+    act(() => workspace.activateTab(SESSION, other.id))
+    await flushGuests()
+    act(() => workspace.activateTab(SESSION, tab.id))
+    await flushGuests()
+    await act(async () => reply.resolve({ ok: true }))
+    expect(cleanupMessages()).toEqual([[tab.browserTabId, 'exit-picker']])
+    expect(draft(tab)?.items).toHaveLength(1)
+    expect(draft(other)?.items).toHaveLength(1)
+    expect(host.navigate).not.toHaveBeenCalled()
+  })
+
+  it('keeps a new page confirmation usable after the previous page rejects a late clear', async () => {
+    const other = openBrowserTab()
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    queue(other, 'other')
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+    const confirm = requestNavigation()
+    const reply = deferredCreate()
+    host.message.mockResolvedValueOnce({ ok: true }).mockReturnValueOnce(reply.promise)
+    await act(async () => { fireEvent.click(confirm) })
+    act(() => workspace.activateTab(SESSION, other.id))
+    await flushGuests()
+    const fresh = requestNavigation('https://fresh.test/')
+    await act(async () => reply.reject(new Error('old page failed')))
+    expect(toast).not.toHaveBeenCalled()
+    expect(draft(tab)?.items).toHaveLength(1)
+    expect(fresh).toBeEnabled()
+    await act(async () => { fireEvent.click(fresh) })
+    expect(host.navigate.mock.calls).toEqual([[other.browserTabId, 'https://fresh.test/']])
+  })
+
+  it('consumes one confirmation once even with another submit and a double click', async () => {
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    const confirm = requestNavigation()
+    const reply = deferredCreate()
+    host.message.mockReturnValueOnce(reply.promise)
+    act(() => {
+      fireEvent.click(confirm)
+      fireEvent.click(confirm)
+    })
+    const address = screen.getByTestId('workspace-browser-address')
+    fireEvent.change(address, { target: { value: 'https://second.test/' } })
+    fireEvent.submit(address.closest('form')!)
+    await act(async () => reply.resolve({ ok: true }))
+    expect(cleanupMessages()).toEqual([[tab.browserTabId, 'exit-picker'], [tab.browserTabId, 'clear-selection-draft']])
+    expect(host.navigate.mock.calls).toEqual([[tab.browserTabId, destination]])
+    expect(draft(tab)).toBeUndefined()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('keeps selections on an unsupported cleanup, reports the failure and allows a fresh retry', async () => {
+    const tab = openBrowserTab()
+    queue(tab, 'original')
+    const original = draft(tab)
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    const confirm = requestNavigation()
+    host.message.mockResolvedValueOnce({ ok: false, reason: 'unsupported' })
+    await act(async () => { fireEvent.click(confirm) })
+    expect(draft(tab)).toBe(original)
+    expect(host.navigate).not.toHaveBeenCalled()
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    const retry = requestNavigation()
+    await act(async () => { fireEvent.click(retry) })
+    expect(host.navigate.mock.calls).toEqual([[tab.browserTabId, destination]])
   })
 })
 

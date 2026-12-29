@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 
 import {
   DARK_THEME_STORAGE_KEY,
@@ -61,6 +62,15 @@ describe('uiStore legacy sidebar width startup', () => {
     localStorage.clear()
   })
 
+  it.each(['pending', 'unknown'])('leaves sidebar and settings copies untouched while %s', async marker => {
+    const keys = ['agentmates-active-settings-tab', 'agentmates-sidebar-width']
+    for (const key of keys) localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key, marker)
+    const { useUIStore } = await import('./uiStore')
+    useUIStore.getState().setActiveSettingsTab('general')
+    useUIStore.getState().setSidebarWidth(360)
+    expect(keys.map(key => localStorage.getItem(key))).toEqual([null, null])
+  })
+
   it('hydrates the legacy width through the eager workspace import before startup migrations', async () => {
     localStorage.setItem('agentmates.persistence.schemaVersion', '8')
     localStorage.setItem('echoflow-code-sidebar-width', '368')
@@ -72,6 +82,26 @@ describe('uiStore legacy sidebar width startup', () => {
     expect(useUIStore.getState().sidebarWidth).toBe(368)
     expect(localStorage.getItem('agentmates-sidebar-width')).toBe('368')
     expect(localStorage.getItem('echoflow-code-sidebar-width')).toBe('368')
+  })
+
+  it('previews a sidebar width when only the eager copy fails and startup retries it', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.sidebarWidth, '368')
+    const write = Storage.prototype.setItem
+    const failed = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === 'agentmates-sidebar-width') throw new Error('quota')
+      write.call(this, key, value)
+    })
+    try {
+      await import('../lib/workspace/persistenceBridge')
+      expect(localStorage.getItem('agentmates-sidebar-width')).toBeNull()
+    } finally {
+      failed.mockRestore()
+    }
+    const { useUIStore } = await import('./uiStore')
+    const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+    runDesktopPersistenceMigrations()
+    expect(localStorage.getItem('agentmates-sidebar-width')).toBe('368')
+    expect(useUIStore.getState().sidebarWidth).toBe(368)
   })
 
   it('does not revive an eagerly imported width on reimport while the global schema remains old', async () => {
@@ -499,6 +529,63 @@ describe('uiStore versioned theme lifecycle', () => {
     return ui
   }
 
+  it.each(['profile', 'theme'])('paints a future %s without replacing the native startup appearance cache', async scope => {
+    stubMatchMedia(false)
+    if (scope === 'profile') localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.versionKey, '10')
+    else localStorage.setItem(recordKey, '{"version":2}')
+    localStorage.setItem(THEME_STORAGE_KEY, 'paper')
+    const { desktopHost } = await import('../lib/desktopHost')
+    const notify = vi.spyOn(desktopHost.appearance, 'setApplied').mockResolvedValue(undefined)
+    const ui = await owner()
+    ui.initializeTheme()
+    await vi.dynamicImportSettled()
+    expect(document.documentElement.getAttribute('data-theme')).toBe('paper')
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('does not reapply a cleared scalar theme from a completed copy during initialization', async () => {
+    stubMatchMedia(false)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.theme, 'dark')
+    const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+    runDesktopPersistenceMigrations()
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+    localStorage.removeItem(THEME_STORAGE_KEY)
+    runDesktopPersistenceMigrations()
+    const ui = await owner()
+    ui.initializeTheme()
+    expect(ui.useUIStore.getState().theme).toBe('white')
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('white')
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.theme)).toBe('dark')
+  })
+
+  it.each([THEME_STORAGE_KEY, THEME_PREFERENCES_STORAGE_KEY])('leaves a pending %s copy untouched on startup', async key => {
+    stubMatchMedia(false)
+    localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key, 'pending')
+    const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+    expect(runDesktopPersistenceMigrations().status).toBe('blocked')
+    const ui = await owner()
+    ui.initializeTheme()
+    expect(keys.map(name => localStorage.getItem(name))).toEqual([null, null, null, null, null])
+  })
+
+  it.each(['agentmates.persistence.schemaVersion', LEGACY_STORAGE_KEY_MAP.persistenceVersion])(
+    'keeps theme and layout read-only at startup and on edits under future %s', async key => {
+      const media = stubMatchMedia(false)
+      localStorage.setItem(key, '10')
+      const write = vi.spyOn(Storage.prototype, 'setItem')
+      const ui = await owner()
+      const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+      expect(runDesktopPersistenceMigrations().status).toBe('unsupported')
+      ui.initializeTheme()
+      media.emit(true)
+      ui.useUIStore.getState().setTheme('celadon')
+      ui.useUIStore.getState().setSidebarWidth(320)
+      ui.useUIStore.getState().setActiveSettingsTab('general')
+      expect(write).not.toHaveBeenCalled()
+      expect(ui.useUIStore.getState().themePersistence?.status).toBe('blocked')
+    },
+  )
+
   it.each([false, true])('preserves future bytes throughout the lifecycle (inserted after eager hydration=%s)', async (afterEager) => {
     const media = stubMatchMedia(false)
     seed()
@@ -675,6 +762,20 @@ describe('uiStore settings tab persistence', () => {
     window.localStorage.clear()
   })
 
+  it('hydrates the previous Settings tab during eager workspace import and honors a later clear', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.activeSettingsTab, 'general')
+    await import('../lib/workspace/persistenceBridge')
+    const { useUIStore } = await import('./uiStore')
+    const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+    runDesktopPersistenceMigrations()
+    expect(useUIStore.getState().activeSettingsTab).toBe('general')
+    expect(localStorage.getItem('agentmates-active-settings-tab')).toBe('general')
+    localStorage.removeItem('agentmates-active-settings-tab')
+    vi.resetModules()
+    const restarted = await import('./uiStore')
+    expect(restarted.useUIStore.getState().activeSettingsTab).toBe('providers')
+  })
+
   it('hydrates the last selected Settings tab after the renderer store is recreated', async () => {
     const first = await import('./uiStore')
 
@@ -724,6 +825,41 @@ describe('uiStore settings tab persistence', () => {
 })
 
 describe('uiStore new-session draft navigation', () => {
+  it.each([
+    ['C:\\Dev\\Notes', 'c:/DEV//notes/', 'D:/Dev/Notes'],
+    ['\\\\Server\\Share\\Notes', '//server/share/NOTES/', '//other/share/Notes'],
+    ['/Code', '/Code/', '/code'],
+    ['/', '///', ''],
+    ['', '', '/'],
+  ])('keeps the Android composer for aliases of "%s" and detaches it for another project', async (origin, alias, other) => {
+    vi.resetModules()
+    const phone = await import('../lib/phoneWorkspace')
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      const { useUIStore } = await import('./uiStore')
+      const { startNewSessionDraft, setNewSessionDraftContent, requestDraftWorkspace } = useUIStore.getState()
+      startNewSessionDraft(origin)
+      const first = useUIStore.getState().newSessionDraft!
+      setNewSessionDraftContent(first.revision, true)
+      requestDraftWorkspace('toggle-side')
+      startNewSessionDraft(alias)
+      startNewSessionDraft()
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ revision: first.revision, workDir: origin })
+      expect(useUIStore.getState().draftWorkspaceRequest?.revision).toBe(first.revision)
+
+      startNewSessionDraft(other)
+      setNewSessionDraftContent(first.revision, true)
+      const next = useUIStore.getState().newSessionDraft!
+      expect(next.workDir).toBe(other)
+      expect(next.revision).not.toBe(first.revision)
+      expect(next.hasContent).toBe(false)
+      expect(useUIStore.getState().draftWorkspaceRequest).toBeNull()
+    } finally {
+      mock.mockRestore()
+    }
+  })
+
   // An empty draft is only a seed: "New session" in another project has to
   // land there. It used to keep the first project, which was usually the
   // project-less draft made at launch before the tabs were restored.

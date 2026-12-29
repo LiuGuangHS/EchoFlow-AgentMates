@@ -1,12 +1,23 @@
 /* eslint-disable eslint-plugin-n/no-unsupported-features/node-builtins */
 
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod/v4'
+import { makeResultMessage } from '../bridge/bridgeMessaging.js'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
-import type {
-  SDKControlPermissionRequest,
-  StdoutMessage,
+import {
+  isFutureControlRequest,
+  isSDKControlRequest,
+  isSDKMessage,
+  isStdoutMessage,
+  normalizeSDKInput,
+  type SDKControlPermissionRequest,
+  type StdoutMessage,
 } from '../entrypoints/sdk/controlTypes.js'
+import { SDKInputUsageSchema } from '../entrypoints/sdk/coreSchemas.js'
 import type { RemotePermissionResponse } from '../remote/RemoteSessionManager.js'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
 import { logForDebugging } from '../utils/debug.js'
+import { lazySchema } from '../utils/lazySchema.js'
 import { jsonParse, jsonStringify } from '../utils/slowOperations.js'
 import type { RemoteMessageContent } from '../utils/teleport/api.js'
 
@@ -17,8 +28,19 @@ export type DirectConnectConfig = {
   authToken?: string
 }
 
+type ClassifierModeMessage = Extract<StdoutMessage, {
+  type: 'system'
+  subtype: 'init' | 'status'
+}> & { permissionMode: 'auto' }
+
+export function isClassifierModeMessage(message: StdoutMessage | SDKMessage): message is ClassifierModeMessage {
+  return message.type === 'system' &&
+    (message.subtype === 'init' || message.subtype === 'status') &&
+    message.permissionMode === 'auto'
+}
+
 export type DirectConnectCallbacks = {
-  onMessage: (message: SDKMessage) => void
+  onMessage: (message: SDKMessage | ClassifierModeMessage) => void
   onPermissionRequest: (
     request: SDKControlPermissionRequest,
     requestId: string,
@@ -28,13 +50,65 @@ export type DirectConnectCallbacks = {
   onError?: (error: Error) => void
 }
 
-function isStdoutMessage(value: unknown): value is StdoutMessage {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'type' in value &&
-    typeof value.type === 'string'
-  )
+// Older CLIs omit timing, stop reason and model limits. Restore only missing
+// telemetry here so the SDK can still validate the actual success or error.
+const remoteResult = lazySchema(() => z.looseObject({
+  subtype: z.string(),
+  usage: z.union([
+    SDKInputUsageSchema(),
+    // Older CLI results use {} for absent telemetry. Nonempty usage must validate.
+    z.strictObject({}).transform(() => undefined),
+  ]).optional(),
+  modelUsage: z.record(z.string(), z.looseObject({
+    contextWindow: z.number().default(0),
+    maxOutputTokens: z.number().default(0),
+  })).optional(),
+}))
+
+function normalizeRemoteResult(value: unknown, sessionId: string) {
+  const parsed = remoteResult().safeParse(value)
+  if (!parsed.success) return undefined
+  const frame = parsed.data
+  const { result: _emptyResult, ...defaults } = makeResultMessage(sessionId)
+  const usage = frame.usage ? normalizeUsage(frame.usage) : defaults.usage
+  // normalizeUsage rebuilds these nested counters. Retain provider additions.
+  if (typeof frame.usage?.server_tool_use === 'object') {
+    usage.server_tool_use = { ...frame.usage.server_tool_use, ...usage.server_tool_use }
+  }
+  if (typeof frame.usage?.cache_creation === 'object') {
+    usage.cache_creation = { ...frame.usage.cache_creation, ...usage.cache_creation }
+  }
+  const result = {
+    ...defaults,
+    is_error: frame.subtype !== 'success',
+    ...frame,
+    usage: { ...frame.usage, ...usage },
+  }
+  if (frame.subtype === 'error' && frame.is_error === true) {
+    return {
+      ...result,
+      subtype: 'error_during_execution',
+      errors: frame.errors === undefined ? [frame.result] : frame.errors,
+    }
+  }
+  return result
+}
+
+// DirectConnect publishes normalized counters to SDK consumers. Wire
+// validation alone only establishes the input and output totals.
+const resultCounters = lazySchema(() => z.object({
+  cache_creation_input_tokens: z.number(),
+  cache_read_input_tokens: z.number(),
+  server_tool_use: z.object({ web_search_requests: z.number(), web_fetch_requests: z.number() }),
+  cache_creation: z.object({
+    ephemeral_1h_input_tokens: z.number(),
+    ephemeral_5m_input_tokens: z.number(),
+  }),
+}))
+
+function isRemoteMessage(value: unknown): value is SDKMessage {
+  return isSDKMessage(value) &&
+    (value.type !== 'result' || resultCounters().safeParse(value.usage).success)
 }
 
 export class DirectConnectSessionManager {
@@ -73,14 +147,16 @@ export class DirectConnectSessionManager {
           continue
         }
 
-        if (!isStdoutMessage(raw)) {
-          continue
-        }
-        const parsed = raw
+        const parsed = normalizeSDKInput(raw)
+        if (!parsed) continue
 
         // Handle control requests (permission requests)
         if (parsed.type === 'control_request') {
-          if (parsed.request.subtype === 'can_use_tool') {
+          if (!isSDKControlRequest(parsed)) {
+            if ('request_id' in parsed && typeof parsed.request_id === 'string' && parsed.request_id.trim()) {
+              this.sendErrorResponse(parsed.request_id, 'Invalid control request')
+            }
+          } else if (!isFutureControlRequest(parsed) && parsed.request.subtype === 'can_use_tool') {
             this.callbacks.onPermissionRequest(
               parsed.request,
               parsed.request_id,
@@ -100,15 +176,17 @@ export class DirectConnectSessionManager {
         }
 
         // Forward SDK messages (assistant, result, system, etc.)
+        let message: unknown = parsed
+        if (parsed.type === 'result') {
+          message = normalizeRemoteResult(parsed, this.config.sessionId)
+        } else if (parsed.type === 'assistant' && !('uuid' in parsed)) {
+          message = { ...parsed, uuid: randomUUID() }
+        }
         if (
-          parsed.type !== 'control_response' &&
-          parsed.type !== 'keep_alive' &&
-          parsed.type !== 'control_cancel_request' &&
-          parsed.type !== 'streamlined_text' &&
-          parsed.type !== 'streamlined_tool_use_summary' &&
-          !(parsed.type === 'system' && parsed.subtype === 'post_turn_summary')
+          isRemoteMessage(message) ||
+          (parsed.type === 'system' && isStdoutMessage(message) && isClassifierModeMessage(message))
         ) {
-          this.callbacks.onMessage(parsed)
+          this.callbacks.onMessage(message)
         }
       }
     })

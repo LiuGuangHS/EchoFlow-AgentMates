@@ -1,6 +1,12 @@
 ﻿import { expect, spyOn, test } from "bun:test"
+import type { BetaToolUnion } from "@anthropic-ai/sdk/resources/beta/messages/messages.mjs"
 import { getEmptyToolPermissionContext } from "../../Tool.js"
+import { createSyntheticOutputTool, SyntheticOutputTool } from "../../tools/SyntheticOutputTool/SyntheticOutputTool.js"
+import { ToolSearchTool } from "../../tools/ToolSearchTool/ToolSearchTool.js"
+import * as api from "../../utils/api.js"
 import { createSystemMessage, createUserMessage } from "../../utils/messages.js"
+import * as toolSchemaCache from "../../utils/toolSchemaCache.js"
+import { EMPTY_USAGE } from "./emptyUsage.js"
 import {
   buildAzureOpenAIInput,
   parseAzureOpenAIResponse,
@@ -9,36 +15,103 @@ import {
   resolveAzureOpenAIDeployment,
 } from "./azureOpenAI.js"
 
-test("requestAzureOpenAI sends only conversational input from a mixed transcript", async () => {
+function mockAzureEndpoint() {
   const previous = {
     AZURE_OPENAI_BASE_URL: process.env.AZURE_OPENAI_BASE_URL,
     AZURE_OPENAI_API_KEY: process.env.AZURE_OPENAI_API_KEY,
   }
   const request = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ output_text: "accepted" }))
+  process.env.AZURE_OPENAI_BASE_URL = "https://azure.example.invalid"
+  process.env.AZURE_OPENAI_API_KEY = "offline-fixture-key"
+  return {
+    request,
+    restore() {
+      request.mockRestore()
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    },
+  }
+}
+
+function azureOptions() {
+  return {
+    model: "fixture",
+    systemPrompt: "instructions",
+    messages: [createSystemMessage("local notice", "info"), createUserMessage({ content: "hello" })],
+    maxOutputTokens: 32,
+    getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+    agents: [],
+    signal: new AbortController().signal,
+  }
+}
+
+test("requestAzureOpenAI sends only conversational input from a mixed transcript", async () => {
+  const { request, restore } = mockAzureEndpoint()
   try {
-    process.env.AZURE_OPENAI_BASE_URL = "https://azure.example.invalid"
-    process.env.AZURE_OPENAI_API_KEY = "offline-fixture-key"
-    const response = await requestAzureOpenAI({
-      model: "fixture",
-      systemPrompt: "instructions",
-      messages: [createSystemMessage("local notice", "info"), createUserMessage({ content: "hello" })],
-      tools: [],
-      maxOutputTokens: 32,
-      getToolPermissionContext: async () => getEmptyToolPermissionContext(),
-      agents: [],
-      signal: new AbortController().signal,
+    const response = await requestAzureOpenAI({ ...azureOptions(), tools: [] })
+    expect(request).toHaveBeenCalledTimes(1)
+    const body: unknown = JSON.parse(String(request.mock.calls[0]?.[1]?.body))
+    expect(body).toHaveProperty("instructions", "instructions")
+    expect(body).toHaveProperty("input", [{ type: "message", role: "user", content: "hello" }])
+    expect(body).not.toHaveProperty("tools")
+    expect(response.content).toEqual([{ type: "text", text: "accepted", citations: null }])
+    expect(response.usage).toEqual(EMPTY_USAGE)
+  } finally {
+    restore()
+  }
+})
+
+test("requestAzureOpenAI sends the custom function schema and choice without ToolSearch", async () => {
+  const schema = {
+    type: "object",
+    properties: { answer: { type: "string" } },
+    required: ["answer"],
+    additionalProperties: false,
+  }
+  const result = createSyntheticOutputTool(schema)
+  if ("error" in result) throw new Error(result.error)
+  const { request, restore } = mockAzureEndpoint()
+  const cache = spyOn(toolSchemaCache, "getToolSchemaCache").mockReturnValue(new Map())
+  try {
+    await requestAzureOpenAI({
+      ...azureOptions(),
+      tools: [ToolSearchTool, result.tool],
+      toolChoice: { type: "tool", name: result.tool.name },
     })
     expect(request).toHaveBeenCalledTimes(1)
-    const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body))
-    expect(body.instructions).toBe("instructions")
-    expect(body.input).toEqual([{ type: "message", role: "user", content: "hello" }])
-    expect(response.content).toMatchObject([{ type: "text", text: "accepted" }])
+    const body: unknown = JSON.parse(String(request.mock.calls[0]?.[1]?.body))
+    expect(body).toHaveProperty("tools", [{
+      type: "function",
+      name: result.tool.name,
+      description: await SyntheticOutputTool.prompt(),
+      parameters: schema,
+    }])
+    expect(body).toHaveProperty("tool_choice", { type: "function", name: result.tool.name })
   } finally {
-    request.mockRestore()
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
+    cache.mockRestore()
+    restore()
+  }
+})
+
+const sdkTools = [
+  { type: "bash_20250124", name: "bash" },
+  { type: "browser_toolset_20260801" },
+] satisfies BetaToolUnion[]
+
+test.each(sdkTools)("requestAzureOpenAI rejects an SDK built-in before sending a malformed function: %j", async schema => {
+  const { request, restore } = mockAzureEndpoint()
+  const convert = spyOn(api, "toolToAPISchema").mockResolvedValue(schema)
+  try {
+    await expect(requestAzureOpenAI({
+      ...azureOptions(),
+      tools: [SyntheticOutputTool],
+    })).rejects.toThrow(schema.type)
+    expect(request).not.toHaveBeenCalled()
+  } finally {
+    convert.mockRestore()
+    restore()
   }
 })
 
@@ -586,13 +659,22 @@ test("parseAzureOpenAIResponse maps text variants and empty responses", () => {
     ],
     usage: { prompt_tokens: 3, completion_tokens: 4 },
   })).toEqual({
-    content: [{ type: "text", text: "first" }, { type: "text", text: "second" }],
-    usage: { input_tokens: 3, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    content: [{ type: "text", text: "first", citations: null }, { type: "text", text: "second", citations: null }],
+    usage: { ...EMPTY_USAGE, input_tokens: 3, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
     responseId: "resp_text",
     stopReason: "max_tokens",
   })
 
   expect(parseAzureOpenAIResponse({ output_text: "fallback" }).content).toEqual([
-    { type: "text", text: "fallback" },
+    { type: "text", text: "fallback", citations: null },
   ])
+})
+
+test("parseAzureOpenAIResponse prefers reported zero counts over legacy counts", () => {
+  const result = parseAzureOpenAIResponse({
+    usage: { input_tokens: 0, output_tokens: 7, prompt_tokens: 22, completion_tokens: 33 },
+  })
+  expect(result.usage).toEqual({ ...EMPTY_USAGE, input_tokens: 0, output_tokens: 7 })
+  expect(result.content).toEqual([])
+  expect(result.stopReason).toBe("end_turn")
 })

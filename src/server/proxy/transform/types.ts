@@ -105,6 +105,7 @@ export type OpenAIChatStreamChunk = {
   object: string
   created: number
   model: string
+  error?: OpenAIChatStreamError | null
   choices: Array<{
     index: number
     delta: {
@@ -124,6 +125,19 @@ export type OpenAIChatStreamChunk = {
   }>
   usage?: OpenAIChatResponse['usage']
 }
+
+type OpenAIChatStreamError = string | {
+  code?: string | number | null
+  type?: string
+  message?: string
+  param?: string | null
+}
+
+// Some relays send a standalone error or usage tail without any choices.
+export type OpenAIChatStreamFrame =
+  | OpenAIChatStreamChunk
+  | { error: OpenAIChatStreamError }
+  | { usage: OpenAICompatibleUsage; error?: null }
 
 // ─── OpenAI Responses API ───────────────────────────────────
 

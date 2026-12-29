@@ -6,6 +6,7 @@ import { phoneId } from '../../core/localRuntime'
 import { useConnection } from '../../state/AppContext'
 import { memberQuestion, sessionDecisions, watchSessionDecisions } from '../../core/sessionSender'
 import { Approval } from '../Approval'
+import { validApprovalIdentity } from '../approvalData'
 import { teamModel, useAppActive, type TeamRow } from '../../core/sessionActivity'
 import type { HistoryEntry } from '../../core/types'
 import { useFocusedResource } from '../../core/useFocusedResource'
@@ -34,6 +35,8 @@ type Loaded = {
   incarnationId?: string
   messages: HistoryEntry[]
   ended: boolean
+  ambiguous?: boolean
+  title?: string
 }
 
 const toggle = (set: ReadonlySet<string>, key: string) => {
@@ -75,7 +78,12 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
         pinned.current = team.incarnationId
         try {
           const messages = await loadMemberHistory(client, team, agentId, signal)
-          return { ...source, member, incarnationId: team.incarnationId, messages, ended: !liveTeam(timeline) }
+          const live = liveTeam(timeline)
+          const ambiguous = live?.team.members.filter(row =>
+            row.agentId === agentId || row.sessionId === member.sessionId).length !== 1
+          const sameName = team.members.some(row => row.id !== agentId && row.name === member.name)
+          return { ...source, member, incarnationId: team.incarnationId, messages, ended: !live, ambiguous,
+            title: sameName ? member.id : member.name }
         } catch (error) {
           if (error instanceof ApiError && (error.status === 404 || error.status === 409))
             throw new Error('成员执行记录已失效，请刷新后重试。')
@@ -90,13 +98,18 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
   const member = loaded?.member ?? null
   const images = useRunImages(member ? client : null, sessionId, member)
   const isFocused = useIsFocused()
-  const eligible = !loaded?.ended && member && member.state !== '已退出' ? member.sessionId : undefined
+  const eligible = !loaded?.ended && !loaded?.ambiguous && member?.id === agentId &&
+    member.state !== '已退出' ? member.sessionId : undefined
   const question = useMemo(() => {
-    if (!client || !decisions?.owns(client)) return
-    const current = memberQuestion(decisions, loaded?.incarnationId, eligible)
+    if (!client || !eligible || !decisions?.owns(client)) return
+    // A source on the wire must agree with the live member. Legacy frames still need
+    // the unique session, incarnation and request match checked by memberQuestion.
+    const requests = decisions.requests.filter(request => validApprovalIdentity(request) &&
+      (request.agentId === undefined || request.agentId === agentId))
+    const current = memberQuestion({ ...decisions, requests }, loaded?.incarnationId, eligible)
     // 失焦时保留答题草稿，回来后只接受当前页面的回调。
     return current && { ...current, ready: isFocused && current.ready }
-  }, [client, decisions, loaded?.incarnationId, eligible, isFocused])
+  }, [client, decisions, loaded?.incarnationId, eligible, agentId, isFocused])
   const focused = useRef<typeof question>(undefined)
   useFocusEffect(useCallback(() => {
     focused.current = question
@@ -129,7 +142,7 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
     <ToolImageLoaderContext.Provider value={images}>
     <ScreenView>
       <NavBar
-        title={member?.name ?? '团队成员'}
+        title={loaded?.title ?? member?.name ?? '团队成员'}
         right={retry}
         subtitle={
           member ? (
@@ -206,7 +219,7 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
         />
       )}
       {question ? (
-        <Approval key={question.request.requestId} {...question} client={client}
+        <Approval key={question.request.requestId} {...question} client={client} ownerKey={eligible}
           send={message => focused.current === question && question.send(message)} />
       ) : <ReadOnlyBar />}
     </ScreenView>

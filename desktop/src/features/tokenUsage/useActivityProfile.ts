@@ -9,6 +9,7 @@ import { useTranslation } from '../../i18n'
 import { publicAssetPath } from '../../lib/publicAsset'
 import { PRODUCT_NAME, PRODUCT_REPO_URL } from '../../lib/productIdentity.generated'
 import { isPublicAccessRuntime } from '../../lib/publicAccessRuntime'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 
 type DisplayProfile = DesktopProfilePreferences & { avatarDataUrl?: string | null }
 
@@ -67,6 +68,10 @@ export function useActivityProfile(browserMode = false) {
   }, [])
 
   useEffect(() => {
+    if (getPhoneWorkspace()?.projectRoot) {
+      setIsLoading(false)
+      return
+    }
     let cancelled = false
     setIsLoading(true)
     setError(null)

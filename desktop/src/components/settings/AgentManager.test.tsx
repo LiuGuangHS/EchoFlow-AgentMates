@@ -48,6 +48,7 @@ import { useProviderStore } from '../../stores/providerStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { AgentManager } from './AgentManager'
+import * as phone from '../../lib/phoneWorkspace'
 
 const EMPTY_RESPONSE = { activeAgents: [], allAgents: [] }
 
@@ -171,6 +172,26 @@ const SAVED_PROVIDERS = [
 ]
 
 describe('AgentManager', () => {
+  it('uses the phone project and keeps the desktop agent list and detail read-only', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/private/project'
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      setProjectSession()
+      const agents = [makeAgent(), makeBuiltInAgent()]
+      await renderManager({ activeAgents: agents, allAgents: agents })
+      expect(apiListMock).toHaveBeenCalledWith('/private/project')
+      expect(await screen.findByText('code_reviewer')).toBeVisible()
+      expect(screen.queryByRole('button', { name: /create|edit|delete|override/i })).toBeNull()
+      fireEvent.click(screen.getByText('code_reviewer'))
+      expect(screen.getByText('Review carefully.')).toBeVisible()
+      expect(screen.queryByRole('button', { name: /edit|delete/i })).toBeNull()
+      expect(apiReloadMock).not.toHaveBeenCalled()
+    } finally {
+      host.mockRestore()
+    }
+  })
+
   beforeEach(() => {
     vi.resetAllMocks()
     apiReloadMock.mockResolvedValue({

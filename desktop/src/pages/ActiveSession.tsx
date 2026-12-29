@@ -35,6 +35,7 @@ import {
   useWorkspaceStore,
 } from '../stores/workspaceStore'
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
+import { PhoneWorkspaceFiles } from '../components/workbench/PhoneWorkspaceFiles'
 import { useTranslation } from '../i18n'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Tooltip } from '@/components/ui/Tooltip'
@@ -432,26 +433,22 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     sessionId: string
     info: SessionGitInfo
   } | null>(null)
-  const activeWorkspaceIsSideChat = useWorkspaceStore(state => {
-    const workspace = activeTabId ? state.bySession[activeTabId] : undefined
-    return Boolean(workspace?.tabs.some(tab => tab.id === workspace.activeSideTabId && tab.kind === 'side-chat'))
-  })
-  const workspaceEnabled = Boolean(activeTabId) &&
+  const activeResource = useWorkspaceStore(state => activeTabId ? state.getActiveTab(activeTabId, 'side') : null)
+  const workspaceEnabled = !workspace && Boolean(activeTabId) &&
     isSessionTabState(activeTabId, activeTabType) &&
-    (!isMobileLayout || activeWorkspaceIsSideChat)
+    (!isMobileLayout || activeResource?.kind === 'side-chat')
   const workspaceLayout = useWorkspaceStore((state) =>
-    workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.layout ?? 'hidden' : 'hidden',
+    activeTabId ? state.bySession[activeTabId]?.layout ?? 'hidden' : 'hidden',
   )
-  const showWorkbench = workspaceLayout !== 'hidden'
-  const sideChatOpen = useWorkspaceStore(state => {
-    const workspace = activeTabId ? state.bySession[activeTabId] : undefined
-    return Boolean(showWorkbench && workspace?.tabs.some(tab => tab.id === workspace.activeSideTabId && tab.kind === 'side-chat'))
-  })
+  const showWorkbench = workspaceEnabled && workspaceLayout !== 'hidden'
+  const phoneFile = workspace && active && activeTabId === selectedTabId && activeTabType === 'session' &&
+    workspaceLayout !== 'hidden' && activeResource?.kind === 'file' ? activeResource : null
+  const sideChatOpen = showWorkbench && activeResource?.kind === 'side-chat'
   const showRightPanel = showWorkbench
   // `full` still renders the same panel; the chat column is what gives way, so
   // no tab is recreated and no page or PTY restarts on the way in or out.
   const compactWorkspace = useWorkspaceAdaptiveLayout(workbenchPanelRef, showWorkbench)
-  const isWorkspaceFull = workspaceLayout === 'full' || compactWorkspace || (showWorkbench && isMobileLayout)
+  const isWorkspaceFull = showWorkbench && (workspaceLayout === 'full' || compactWorkspace || isMobileLayout)
   const rightPanelWidth = useWorkspaceStore((state) => state.sideWidth)
   const showTerminalPanel = useWorkspaceStore((state) =>
     workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.bottomOpen ?? false : false,
@@ -490,7 +487,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
 
   // Subscribed once for the app, not per task: the owner of each event is
   // resolved from the page id, so a background task's pages keep reporting.
-  useWorkspaceBrowserEventBridge(active && !isMobileLayout)
+  useWorkspaceBrowserEventBridge(active && !isMobileLayout && !workspace)
   useWorkspaceFocusReturn(active && workspaceEnabled ? activeTabId : null)
   useWorkspaceShortcuts({
     sessionId: activeTabId,
@@ -789,9 +786,16 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     ((engine?.state === 'available' || engine?.state === 'failed') &&
       (sessionState?.isSwitchingProject || isPreparingTurn ||
         (!engine.repositoryLaunch && hasRepositoryLaunchChoice(sessionState?.repositoryLaunchDraft))))
+  const snapshot = sessionState?.runtimeSnapshot
+  // The tab or the confirmed runtime can change before React replaces the open control.
+  const ownsRuntime = () => {
+    const current = useChatStore.getState().sessions[activeTabId]?.runtimeSnapshot
+    return active && useTabStore.getState().activeTabId === activeTabId &&
+      current?.runId === snapshot?.runId && current?.configuration?.revision === snapshot?.configuration?.revision
+  }
   const runtimeSelector = (
     <CliRuntimeSelector
-      key={activeTabId}
+      key={JSON.stringify([activeTabId, snapshot?.runId, snapshot?.configuration?.revision])}
       effectiveRuntime={cliRuntimeEffective}
       requestedRuntime={cliRuntimeRequested}
       status={cliRuntimeStatus}
@@ -800,11 +804,15 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
       nativeProviderName={providers.find(provider => provider.id === native?.providerId)?.name}
       onOpenNativeAgent={canOpenNative ? () => openNativeAgent(activeTabId) : undefined}
       antigravity={hideEngineLaunch ? undefined : engine}
-      configuration={sessionState?.runtimeSnapshot?.configuration}
-      onConfig={(key, value) => setAntigravityConfig(activeTabId, key, value)}
+      configuration={active ? snapshot?.configuration : undefined}
+      onConfig={(key, value) => {
+        if (ownsRuntime()) setAntigravityConfig(activeTabId, key, value)
+      }}
       onOpenAntigravity={modelId => openAntigravity(activeTabId, modelId)}
-      disabled={sessionState?.connectionState !== 'connected'}
-      onChange={(runtimeId) => setSessionCliRuntime(activeTabId, runtimeId)}
+      disabled={!active || sessionState?.connectionState !== 'connected'}
+      onChange={(runtimeId) => {
+        if (ownsRuntime()) setSessionCliRuntime(activeTabId, runtimeId)
+      }}
     />
   )
 
@@ -952,6 +960,10 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
         />
       ) : null}
       chatColumnHidden={isWorkspaceFull}
+      overlay={workspace && phoneFile ? (
+        <PhoneWorkspaceFiles key={activeTabId} sessionId={activeTabId} tab={phoneFile} phone={workspace}
+          sessionRoot={getSessionBrowsablePath(session)} />
+      ) : null}
       sidePanel={<>
         {showWorkbench ? (
         <>
@@ -1140,7 +1152,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
             )}
             <ChatInput
               sessionId={activeTabId ?? undefined}
-              visible={active && !showTrajectory}
+              visible={active && !showTrajectory && !phoneFile}
               variant={isEmpty && !showRightPanel ? 'hero' : 'default'}
               compact={showRightPanel}
             />

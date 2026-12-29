@@ -84,6 +84,10 @@ export function getGrokRuntimeModelCatalog(): readonly GrokModelCatalogEntry[] {
   return runtimeCatalog
 }
 
+function isCatalogRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 // A server's in-memory discovery does not survive the CLI process boundary.
 // Read its launch snapshot only until this process accepts its own live catalog.
 function parseRuntimeModelCatalog(raw: string | undefined): GrokModelCatalogEntry[] | undefined {
@@ -92,32 +96,37 @@ function parseRuntimeModelCatalog(raw: string | undefined): GrokModelCatalogEntr
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed) || !parsed.length) return undefined
     const models: GrokModelCatalogEntry[] = []
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined
-      const record = entry as Record<string, unknown>
+    for (const record of parsed) {
+      if (!isCatalogRecord(record)) return undefined
       if (typeof record.value !== 'string' || !record.value.trim()) return undefined
-      if (record.label !== undefined && typeof record.label !== 'string') return undefined
-      if (record.description !== undefined && typeof record.description !== 'string') return undefined
-      if (record.supportsReasoningEffort !== undefined && typeof record.supportsReasoningEffort !== 'boolean') return undefined
-      if (record.reasoningEffort !== undefined && (typeof record.reasoningEffort !== 'string' || !record.reasoningEffort.trim())) return undefined
-      if (record.reasoningEfforts !== undefined && (
-        !Array.isArray(record.reasoningEfforts) ||
-        !record.reasoningEfforts.every((effort) => typeof effort === 'string' && !!effort.trim())
-      )) return undefined
-      if (record.contextWindow !== undefined && (
-        typeof record.contextWindow !== 'number' || !Number.isFinite(record.contextWindow) || record.contextWindow <= 0
-      )) return undefined
-      if (record.source !== undefined && record.source !== 'official' && record.source !== 'cli') return undefined
-      models.push({
-        value: record.value,
-        label: record.label ?? record.value,
-        description: record.description ?? '',
-        ...(record.contextWindow !== undefined && { contextWindow: record.contextWindow }),
-        ...(record.source !== undefined && { source: record.source }),
-        ...(record.supportsReasoningEffort !== undefined && { supportsReasoningEffort: record.supportsReasoningEffort }),
-        ...(record.reasoningEffort !== undefined && { reasoningEffort: record.reasoningEffort }),
-        ...(record.reasoningEfforts !== undefined && { reasoningEfforts: record.reasoningEfforts }),
-      })
+      const { label = record.value, description = '' } = record
+      if (typeof label !== 'string' || typeof description !== 'string') return undefined
+      const model: GrokModelCatalogEntry = { value: record.value, label, description }
+      const { contextWindow, source, supportsReasoningEffort, reasoningEffort, reasoningEfforts } = record
+      if (contextWindow !== undefined) {
+        if (typeof contextWindow !== 'number' || !Number.isFinite(contextWindow) || contextWindow <= 0) return undefined
+        model.contextWindow = contextWindow
+      }
+      if (source !== undefined) {
+        if (source !== 'official' && source !== 'cli') return undefined
+        model.source = source
+      }
+      if (supportsReasoningEffort !== undefined) {
+        if (typeof supportsReasoningEffort !== 'boolean') return undefined
+        model.supportsReasoningEffort = supportsReasoningEffort
+      }
+      if (reasoningEffort !== undefined) {
+        if (typeof reasoningEffort !== 'string' || !reasoningEffort.trim()) return undefined
+        model.reasoningEffort = reasoningEffort
+      }
+      if (reasoningEfforts !== undefined) {
+        if (
+          !Array.isArray(reasoningEfforts) ||
+          !reasoningEfforts.every(effort => typeof effort === 'string' && !!effort.trim())
+        ) return undefined
+        model.reasoningEfforts = reasoningEfforts
+      }
+      models.push(model)
     }
     return models
   } catch {

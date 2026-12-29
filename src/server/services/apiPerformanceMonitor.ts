@@ -17,13 +17,15 @@ type ActiveRequest = {
   concurrentAtStart: number
 }
 
+type SampleTimer = ReturnType<typeof globalThis.setInterval>
+
 type MonitorDependencies = {
   now?: () => number
   cpuUsage?: (previousValue?: NodeJS.CpuUsage) => NodeJS.CpuUsage
   memoryUsage?: () => NodeJS.MemoryUsage
   recordEvent?: (event: DiagnosticEventInput) => unknown
-  setInterval?: typeof globalThis.setInterval
-  clearInterval?: typeof globalThis.clearInterval
+  setInterval?: (callback: () => void, milliseconds: number) => SampleTimer
+  clearInterval?: (timer: SampleTimer) => void
   slowRequestMs?: number
   eventLoopSampleMs?: number
   eventLoopStallMs?: number
@@ -48,15 +50,15 @@ export class ApiPerformanceMonitor {
   private readonly cpuUsage: (previousValue?: NodeJS.CpuUsage) => NodeJS.CpuUsage
   private readonly memoryUsage: () => NodeJS.MemoryUsage
   private readonly recordEvent: (event: DiagnosticEventInput) => unknown
-  private readonly scheduleInterval: typeof globalThis.setInterval
-  private readonly cancelInterval: typeof globalThis.clearInterval
+  private readonly scheduleInterval: NonNullable<MonitorDependencies['setInterval']>
+  private readonly cancelInterval: NonNullable<MonitorDependencies['clearInterval']>
   private readonly slowRequestMs: number
   private readonly eventLoopSampleMs: number
   private readonly eventLoopStallMs: number
   private readonly stallReportCooldownMs: number
   private readonly active = new Map<string, ActiveRequest>()
   private sequence = 0
-  private timer: ReturnType<typeof globalThis.setInterval> | undefined
+  private timer: SampleTimer | undefined
   private nextEventLoopSampleAt = 0
   private lastStallReportAt = Number.NEGATIVE_INFINITY
 
@@ -77,8 +79,7 @@ export class ApiPerformanceMonitor {
     if (this.timer) return
     this.nextEventLoopSampleAt = this.now() + this.eventLoopSampleMs
     this.timer = this.scheduleInterval(() => this.sampleEventLoop(), this.eventLoopSampleMs)
-    const unref = (this.timer as unknown as { unref?: () => void }).unref
-    unref?.call(this.timer)
+    this.timer.unref?.()
   }
 
   stop(): void {

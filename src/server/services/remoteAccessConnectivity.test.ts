@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { resolveRemoteAccessProxy, verifyRemoteAccessGateway } from './remoteAccessConnectivity.js'
 import type { NetworkSettings } from './networkSettings.js'
 
@@ -26,10 +27,14 @@ describe('remote access connectivity', () => {
       new Response(null, { status: 302, headers: { Location: 'https://other.example.test' } }),
       Response.json({ status: 'ok', gatewayId: 'fixture', padding: 'x'.repeat(5000) }),
     ]) {
-      expect(await verifyRemoteAccessGateway('https://phone.example.test', 'fixture', { settings: direct, fetch: (async () => response) as typeof fetch })).toBe(false)
+      expect(await verifyRemoteAccessGateway('https://phone.example.test', 'fixture', { settings: direct, fetch: offlineFetch(async () => response) })).toBe(false)
     }
     let called = false
-    expect(await verifyRemoteAccessGateway('http://phone.example.test', 'fixture', { settings: direct, fetch: (async () => { called = true; return Response.json({}) }) as typeof fetch })).toBe(false)
+    const fetch = offlineFetch(async () => {
+      called = true
+      return Response.json({})
+    })
+    expect(await verifyRemoteAccessGateway('http://phone.example.test', 'fixture', { settings: direct, fetch })).toBe(false)
     expect(called).toBe(false)
   })
 })

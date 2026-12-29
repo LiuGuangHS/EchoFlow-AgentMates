@@ -1,4 +1,6 @@
+import { diffLines } from 'diff'
 import type { TranslationKey } from '../../i18n'
+import { MAX_PREVIEW_CHARS } from './toolTextPreview'
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
 
@@ -43,18 +45,54 @@ export function hasToolVerb(toolName: string): boolean {
 
 export type DiffLineCounts = { additions: number; deletions: number }
 
-/**
- * Line-level change counts for an Edit/Write preview. Deliberately the same
- * positional comparison the diff header has always used, so the `+N −N` on the
- * row and the one on the diff block it opens can never disagree.
- */
-export function countDiffLines(oldString: string, newString: string): DiffLineCounts {
-  const oldLines = oldString.length === 0 ? [] : oldString.split('\n')
-  const newLines = newString.split('\n')
-  return {
-    additions: newLines.filter((line, index) => line !== (oldLines[index] ?? null)).length,
-    deletions: oldLines.filter((line, index) => line !== (newLines[index] ?? null)).length,
+export function toolDiffInput(toolName: string, input: Record<string, unknown>) {
+  const filePath = typeof input.file_path === 'string' ? input.file_path : 'file'
+  if (toolName === 'Edit' && typeof input.old_string === 'string' && typeof input.new_string === 'string') {
+    return { filePath, oldString: input.old_string, newString: input.new_string }
   }
+  if (toolName === 'Write' && typeof input.content === 'string') {
+    return { filePath, oldString: '', newString: input.content }
+  }
+  return null
+}
+
+/** Line count without allocating an array of every line. */
+export function countLines(source: string): number {
+  if (!source) return 0
+  let count = 1
+  for (let index = source.indexOf('\n'); index !== -1; index = source.indexOf('\n', index + 1)) {
+    count += 1
+  }
+  return count
+}
+
+// A terminator belongs to the preceding line. New files and full deletions
+// need only a linear scan, even when they exceed the edit-distance budget.
+function fileLines(text: string): number {
+  return countLines(text) - (text.endsWith('\n') ? 1 : 0)
+}
+
+/** Count content changes only. The viewer still receives the original strings. */
+export function countDiffLines(oldString: string, newString: string): DiffLineCounts | null {
+  if (oldString === newString) return { additions: 0, deletions: 0 }
+  if (!oldString) return { additions: fileLines(newString), deletions: 0 }
+  if (!newString) return { additions: 0, deletions: fileLines(oldString) }
+  // The timeline computes this synchronously, including for collapsed rows.
+  if (oldString.length + newString.length > 2 * MAX_PREVIEW_CHARS) return null
+  const changes = diffLines(oldString, newString, {
+    stripTrailingCr: true,
+    ignoreNewlineAtEof: true,
+    maxEditLength: 256,
+  })
+  if (!changes) return null
+
+  let additions = 0
+  let deletions = 0
+  for (const change of changes) {
+    if (change.added) additions += change.count
+    if (change.removed) deletions += change.count
+  }
+  return { additions, deletions }
 }
 
 export type GrepRow = { file: string; line?: number; code?: string }

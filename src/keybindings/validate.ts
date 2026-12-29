@@ -1,13 +1,24 @@
+import { parseSlashCommand } from '../utils/slashCommandParsing.js'
 import { plural } from '../utils/stringUtils.js'
-import { chordToString, parseChord, parseKeystroke } from './parser.js'
+import {
+  chordToComparisonKey,
+  chordToString,
+  isInvalidAction,
+  parseBindings,
+  parseChord,
+  parseKeystroke,
+  splitChord,
+} from './parser.js'
 import {
   getReservedShortcuts,
   normalizeKeyForComparison,
 } from './reservedShortcuts.js'
+import { KEYBINDING_CONTEXTS, KeybindingValueSchema } from './schema.js'
 import type {
-  KeybindingBlock,
+  KeybindingAction,
   KeybindingContextName,
   ParsedBinding,
+  ValidatedKeybindingBlock,
 } from './types.js'
 
 /**
@@ -33,67 +44,15 @@ export type KeybindingWarning = {
   suggestion?: string
 }
 
-/**
- * Type guard to check if an object is a valid KeybindingBlock.
- */
-function isKeybindingBlock(obj: unknown): obj is KeybindingBlock {
-  if (typeof obj !== 'object' || obj === null) return false
-  const b = obj as Record<string, unknown>
-  return (
-    typeof b.context === 'string' &&
-    typeof b.bindings === 'object' &&
-    b.bindings !== null
-  )
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/**
- * Type guard to check if an array contains only valid KeybindingBlocks.
- */
-function isKeybindingBlockArray(arr: unknown): arr is KeybindingBlock[] {
-  return Array.isArray(arr) && arr.every(isKeybindingBlock)
-}
-
-/**
- * Valid context names for keybindings.
- * Must match KeybindingContextName in types.ts
- */
-const VALID_CONTEXTS: KeybindingContextName[] = [
-  'Global',
-  'Chat',
-  'Autocomplete',
-  'Confirmation',
-  'Help',
-  'Transcript',
-  'HistorySearch',
-  'Task',
-  'ThemePicker',
-  'Settings',
-  'Tabs',
-  'Attachments',
-  'Footer',
-  'MessageSelector',
-  'DiffDialog',
-  'ModelPicker',
-  'Select',
-  'Plugin',
-]
-
-/**
- * Type guard to check if a string is a valid context name.
- */
-function isValidContext(value: string): value is KeybindingContextName {
-  return (VALID_CONTEXTS as readonly string[]).includes(value)
-}
-
-/**
- * Validate a single keystroke string and return any parse errors.
- */
+/** Each step needs exactly one main key in addition to any modifiers. */
 function validateKeystroke(keystroke: string): KeybindingWarning | null {
-  const parts = keystroke.toLowerCase().split('+')
-
-  for (const part of parts) {
-    const trimmed = part.trim()
-    if (!trimmed) {
+  for (const step of splitChord(keystroke)) {
+    const parts = step.split('+')
+    if (parts.includes('')) {
       return {
         type: 'parse_error',
         severity: 'error',
@@ -102,125 +61,132 @@ function validateKeystroke(keystroke: string): KeybindingWarning | null {
         suggestion: 'Remove extra "+" characters',
       }
     }
-  }
-
-  // Try to parse and see if it fails
-  const parsed = parseKeystroke(keystroke)
-  if (
-    !parsed.key &&
-    !parsed.ctrl &&
-    !parsed.alt &&
-    !parsed.shift &&
-    !parsed.meta
-  ) {
-    return {
-      type: 'parse_error',
-      severity: 'error',
-      message: `Could not parse keystroke "${keystroke}"`,
-      key: keystroke,
+    // Parsing the whole step would silently overwrite an earlier main key.
+    const keys = parts.filter(part => parseKeystroke(part).key)
+    if (keys.length !== 1) {
+      return {
+        type: 'parse_error',
+        severity: 'error',
+        message: `Could not parse keystroke "${keystroke}"`,
+        key: keystroke,
+      }
     }
   }
 
   return null
 }
 
-/**
- * Validate a keybinding block from user config.
- */
+function invalidActionWarning(
+  key: string,
+  action: unknown,
+  context: KeybindingContextName | undefined,
+): KeybindingWarning {
+  if (typeof action !== 'string') {
+    return {
+      type: 'invalid_action',
+      severity: 'error',
+      message: `Invalid action for "${key}": must be a string or null`,
+      key,
+      context,
+    }
+  }
+
+  const isCommand = action.startsWith('command:')
+  return {
+    type: 'invalid_action',
+    severity: isCommand ? 'warning' : 'error',
+    message: isCommand
+      ? `Invalid command binding "${action}" for "${key}": command name may only contain alphanumeric characters, colons, hyphens, and underscores`
+      : `Unknown action "${action}" for "${key}"`,
+    key,
+    context,
+    action,
+  }
+}
+
+// Older configs can invoke custom skill names and pass arguments. Keep the
+// schema warning and use the same slash input as CommandKeybindingHandlers.
+function parseLegacyCommand(value: unknown): KeybindingAction | undefined {
+  if (typeof value !== 'string' || !value.startsWith('command:')) return
+  const command = value.slice('command:'.length)
+  if (parseSlashCommand(`/${command}`)) return `command:${command}`
+}
+
+/** Keep valid overrides even when another entry in the block is invalid. */
 function validateBlock(
   block: unknown,
   blockIndex: number,
-): KeybindingWarning[] {
-  const warnings: KeybindingWarning[] = []
-
-  if (typeof block !== 'object' || block === null) {
+  warnings: KeybindingWarning[],
+): ValidatedKeybindingBlock | undefined {
+  if (!isRecord(block)) {
     warnings.push({
       type: 'parse_error',
       severity: 'error',
       message: `Keybinding block ${blockIndex + 1} is not an object`,
     })
-    return warnings
+    return
   }
 
-  const b = block as Record<string, unknown>
-
-  // Validate context - extract to narrowed variable for type safety
-  const rawContext = b.context
-  let contextName: string | undefined
-  if (typeof rawContext !== 'string') {
+  const context = KEYBINDING_CONTEXTS.find(name => name === block.context)
+  if (typeof block.context !== 'string') {
     warnings.push({
       type: 'parse_error',
       severity: 'error',
       message: `Keybinding block ${blockIndex + 1} missing "context" field`,
     })
-  } else if (!isValidContext(rawContext)) {
+  } else if (!context) {
     warnings.push({
       type: 'invalid_context',
       severity: 'error',
-      message: `Unknown context "${rawContext}"`,
-      context: rawContext,
-      suggestion: `Valid contexts: ${VALID_CONTEXTS.join(', ')}`,
+      message: `Unknown context "${block.context}"`,
+      context: block.context,
+      suggestion: `Valid contexts: ${KEYBINDING_CONTEXTS.join(', ')}`,
     })
-  } else {
-    contextName = rawContext
   }
 
-  // Validate bindings
-  if (typeof b.bindings !== 'object' || b.bindings === null) {
+  if (!isRecord(block.bindings)) {
     warnings.push({
       type: 'parse_error',
       severity: 'error',
-      message: `Keybinding block ${blockIndex + 1} missing "bindings" field`,
+      message: `Keybinding block ${blockIndex + 1} requires a "bindings" object`,
+      context,
     })
-    return warnings
+    return
   }
 
-  const bindings = b.bindings as Record<string, unknown>
-  for (const [key, action] of Object.entries(bindings)) {
-    // Validate key syntax
+  const bindings: ValidatedKeybindingBlock['bindings'] = {}
+  for (const [key, rawAction] of Object.entries(block.bindings)) {
     const keyError = validateKeystroke(key)
-    if (keyError) {
-      keyError.context = contextName
-      warnings.push(keyError)
+    if (keyError) warnings.push({ ...keyError, context })
+
+    const value = KeybindingValueSchema().safeParse(rawAction)
+    if (!value.success) {
+      warnings.push(invalidActionWarning(key, rawAction, context))
     }
 
-    // Validate action
-    if (action !== null && typeof action !== 'string') {
+    const action = value.success ? value.data : parseLegacyCommand(rawAction)
+    // Chat handlers also resolve Global and active contexts, so this is advisory.
+    if (action?.startsWith('command:') && context && context !== 'Chat') {
       warnings.push({
         type: 'invalid_action',
-        severity: 'error',
-        message: `Invalid action for "${key}": must be a string or null`,
+        severity: 'warning',
+        message: `Command binding "${action}" must be in "Chat" context, not "${context}"`,
         key,
-        context: contextName,
+        context,
+        action,
+        suggestion: 'Move this binding to a block with "context": "Chat"',
       })
-    } else if (typeof action === 'string' && action.startsWith('command:')) {
-      // Validate command binding format
-      if (!/^command:[a-zA-Z0-9:\-_]+$/.test(action)) {
-        warnings.push({
-          type: 'invalid_action',
-          severity: 'warning',
-          message: `Invalid command binding "${action}" for "${key}": command name may only contain alphanumeric characters, colons, hyphens, and underscores`,
-          key,
-          context: contextName,
-          action,
-        })
-      }
-      // Command bindings must be in Chat context
-      if (contextName && contextName !== 'Chat') {
-        warnings.push({
-          type: 'invalid_action',
-          severity: 'warning',
-          message: `Command binding "${action}" must be in "Chat" context, not "${contextName}"`,
-          key,
-          context: contextName,
-          action,
-          suggestion: 'Move this binding to a block with "context": "Chat"',
-        })
-      }
-    } else if (action === 'voice:pushToTalk') {
+    }
+    if (keyError || !context) continue
+    // Keep the key even when the action is invalid. Dropping the override
+    // could restore a default such as Enter accepting a permission request.
+    bindings[key] = action === undefined
+      ? { invalidAction: typeof rawAction === 'string' ? rawAction : undefined }
+      : action
+
+    if (action === 'voice:pushToTalk') {
       // Hold detection needs OS auto-repeat. Bare letters print into the
-      // input during warmup and the activation strip is best-effort —
-      // space (default) or a modifier combo like meta+k avoid that.
+      // input during warmup and the activation strip is best-effort.
       const ks = parseChord(key)[0]
       if (
         ks &&
@@ -236,14 +202,14 @@ function validateBlock(
           severity: 'warning',
           message: `Binding "${key}" to voice:pushToTalk prints into the input during warmup; use space or a modifier combo like meta+k`,
           key,
-          context: contextName,
+          context,
           action,
         })
       }
     }
   }
 
-  return warnings
+  if (context) return { context, bindings }
 }
 
 /**
@@ -306,12 +272,9 @@ export function checkDuplicateKeysInJson(
   return warnings
 }
 
-/**
- * Validate user keybinding config and return all warnings.
- */
-export function validateUserConfig(userBlocks: unknown): KeybindingWarning[] {
+function readUserBlocks(userBlocks: unknown) {
+  const blocks: ValidatedKeybindingBlock[] = []
   const warnings: KeybindingWarning[] = []
-
   if (!Array.isArray(userBlocks)) {
     warnings.push({
       type: 'parse_error',
@@ -319,14 +282,19 @@ export function validateUserConfig(userBlocks: unknown): KeybindingWarning[] {
       message: 'keybindings.json must contain an array',
       suggestion: 'Wrap your bindings in [ ]',
     })
-    return warnings
+    return { blocks, warnings }
   }
 
-  for (let i = 0; i < userBlocks.length; i++) {
-    warnings.push(...validateBlock(userBlocks[i], i))
+  for (const [index, raw] of userBlocks.entries()) {
+    const block = validateBlock(raw, index, warnings)
+    if (block) blocks.push(block)
   }
 
-  return warnings
+  return { blocks, warnings }
+}
+
+export function validateUserConfig(userBlocks: unknown): KeybindingWarning[] {
+  return readUserBlocks(userBlocks).warnings
 }
 
 /**
@@ -334,21 +302,24 @@ export function validateUserConfig(userBlocks: unknown): KeybindingWarning[] {
  * Only checks user bindings (not default + user merged).
  */
 export function checkDuplicates(
-  blocks: KeybindingBlock[],
+  blocks: ValidatedKeybindingBlock[],
 ): KeybindingWarning[] {
   const warnings: KeybindingWarning[] = []
-  const seenByContext = new Map<string, Map<string, string>>()
+  const seenByContext = new Map<KeybindingContextName, Map<string, string | null>>()
 
   for (const block of blocks) {
     const contextMap =
-      seenByContext.get(block.context) ?? new Map<string, string>()
+      seenByContext.get(block.context) ?? new Map<string, string | null>()
     seenByContext.set(block.context, contextMap)
 
-    for (const [key, action] of Object.entries(block.bindings)) {
+    for (const [key, value] of Object.entries(block.bindings)) {
+      const action = isInvalidAction(value)
+        ? value.invalidAction ?? 'invalid action'
+        : value
       const normalizedKey = normalizeKeyForComparison(key)
       const existingAction = contextMap.get(normalizedKey)
 
-      if (existingAction && existingAction !== action) {
+      if (existingAction !== undefined && existingAction !== action) {
         warnings.push({
           type: 'duplicate',
           severity: 'warning',
@@ -360,7 +331,7 @@ export function checkDuplicates(
         })
       }
 
-      contextMap.set(normalizedKey, action ?? 'null')
+      contextMap.set(normalizedKey, action)
     }
   }
 
@@ -378,7 +349,7 @@ export function checkReservedShortcuts(
 
   for (const binding of bindings) {
     const keyDisplay = chordToString(binding.chord)
-    const normalizedKey = normalizeKeyForComparison(keyDisplay)
+    const normalizedKey = chordToComparisonKey(binding.chord)
 
     // Check against reserved shortcuts
     for (const res of reserved) {
@@ -398,56 +369,27 @@ export function checkReservedShortcuts(
   return warnings
 }
 
-/**
- * Parse user blocks into bindings for validation.
- * This is separate from the main parser to avoid importing it.
- */
-function getUserBindingsForValidation(
-  userBlocks: KeybindingBlock[],
-): ParsedBinding[] {
-  const bindings: ParsedBinding[] = []
-  for (const block of userBlocks) {
-    for (const [key, action] of Object.entries(block.bindings)) {
-      const chord = key.split(' ').map(k => parseKeystroke(k))
-      bindings.push({
-        chord,
-        action,
-        context: block.context,
-      })
-    }
-  }
-  return bindings
-}
+/** Check user overrides before merging them with the defaults. */
+export function parseAndValidateBindings(userBlocks: unknown) {
+  const { blocks, warnings } = readUserBlocks(userBlocks)
+  const bindings = parseBindings(blocks)
+  warnings.push(...checkDuplicates(blocks), ...checkReservedShortcuts(bindings))
 
-/**
- * Run all validations and return combined warnings.
- */
-export function validateBindings(
-  userBlocks: unknown,
-  _parsedBindings: ParsedBinding[],
-): KeybindingWarning[] {
-  const warnings: KeybindingWarning[] = []
-
-  // Validate user config structure
-  warnings.push(...validateUserConfig(userBlocks))
-
-  // Check for duplicates in user config
-  if (isKeybindingBlockArray(userBlocks)) {
-    warnings.push(...checkDuplicates(userBlocks))
-
-    // Check for reserved/conflicting shortcuts - only check USER bindings
-    const userBindings = getUserBindingsForValidation(userBlocks)
-    warnings.push(...checkReservedShortcuts(userBindings))
-  }
-
-  // Deduplicate warnings (same key+context+type)
   const seen = new Set<string>()
-  return warnings.filter(w => {
+  const uniqueWarnings = warnings.filter(w => {
     const key = `${w.type}:${w.key}:${w.context}`
     if (seen.has(key)) return false
     seen.add(key)
     return true
   })
+  return { bindings, warnings: uniqueWarnings }
+}
+
+export function validateBindings(
+  userBlocks: unknown,
+  _parsedBindings: ParsedBinding[],
+): KeybindingWarning[] {
+  return parseAndValidateBindings(userBlocks).warnings
 }
 
 /**

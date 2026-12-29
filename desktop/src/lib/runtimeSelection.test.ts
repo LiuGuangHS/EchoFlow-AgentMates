@@ -166,6 +166,62 @@ describe('provider 1M runtime selection', () => {
       .toEqual({ providerId: relay.id, modelId })
   })
 
+  it('preserves exact projected and older LAN account IDs across slot changes and restores', () => {
+    const projected = { ...provider, hasModelCatalog: true }
+    const legacy = {
+      ...provider,
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth' as const, subject: 'fixture', bindingId: 'fixture',
+        models: [
+          { id: 'main-model', protocol: 'anthropic_messages' as const },
+          { id: 'unmapped', protocol: 'openai_responses' as const },
+        ],
+      },
+    }
+    for (const account of [projected, legacy]) {
+      for (const modelId of ['main-model', 'unmapped']) {
+        const runtime = { providerId: account.id, modelId, effortLevel: 'xhigh' as const }
+        const context = { providers: [account], activeId: account.id, hasLoadedProviders: true }
+        expect(resolveDefaultRuntimeSelection(account.id, null, [account], modelId)).toEqual({ providerId: account.id, modelId })
+        expect(reconcileRuntimeSelection(runtime, context)).toBe(runtime)
+      }
+    }
+  })
+
+  it('clears a suppressed effort from restored sessions and keeps supported GPT levels', () => {
+    const saved = { ...provider, disableExperimentalBetas: true }
+    const context = { providers: [saved], activeId: saved.id, hasLoadedProviders: true }
+    const selection = { providerId: saved.id, modelId: 'unmapped', effortLevel: 'high' as const }
+    expect(reconcileRuntimeSelection(selection, context)).toEqual({ providerId: saved.id, modelId: 'unmapped' })
+    const gpt = { ...selection, modelId: 'gpt-5.5' }
+    expect(reconcileRuntimeSelection(gpt, context)).toBe(gpt)
+  })
+
+  it('uses matching default metadata only for its own projected provider and model', () => {
+    const projected = { ...provider, hasModelCatalog: true }
+    const other = { ...projected, id: 'other' }
+    const selection = { providerId: provider.id, modelId: 'extra', effortLevel: 'high' as const }
+    const context = {
+      providers: [projected, other], hasLoadedProviders: true, activeId: provider.id, currentModelId: 'extra',
+      currentModel: { id: 'extra', name: 'Extra', description: '', context: '', supportedReasoningEfforts: [] },
+      defaultEffortLevel: 'high' as const,
+    }
+    const expected = { providerId: provider.id, modelId: 'extra' }
+    expect(reconcileRuntimeSelection(selection, context)).toEqual(expected)
+    expect(reconcileRuntimeSelection({ providerId: 'deleted', modelId: 'old' }, context)).toEqual(expected)
+    for (const choice of [{ ...selection, providerId: other.id }, { ...selection, modelId: 'other' }]) {
+      expect(reconcileRuntimeSelection(choice, context)).toBe(choice)
+    }
+  })
+
+  it('does not carry the previous provider model into a newly activated projected account', () => {
+    const account = { ...provider, hasModelCatalog: true }
+    expect(resolveDefaultRuntimeSelection(account.id, 'Previous provider', [account], 'previous-only'))
+      .toEqual({ providerId: account.id, modelId: 'main-model[1m]' })
+    expect(resolveDefaultRuntimeSelection(account.id, account.name, [account], 'extra'))
+      .toEqual({ providerId: account.id, modelId: 'extra' })
+  })
+
   it('waits for provider hydration before recovering a removed provider and preserves valid session choices', () => {
     const selection = { providerId: 'deleted-provider', modelId: 'old-model', effortLevel: 'max' as const }
     const context = { activeId: provider.id, providers: [provider], hasLoadedProviders: false }

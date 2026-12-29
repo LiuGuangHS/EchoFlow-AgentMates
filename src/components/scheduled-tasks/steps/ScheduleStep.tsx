@@ -5,34 +5,30 @@ import { useKeybinding } from '../../../keybindings/useKeybinding.js'
 import { Select } from '../../CustomSelect/select.js'
 import TextInput from '../../TextInput.js'
 import { WizardDialogLayout } from '../../wizard/index.js'
-import { useWizard } from '../../wizard/useWizard.js'
 import {
   FREQUENCY_OPTIONS,
   frequencyToCron,
   type Frequency,
 } from '../../../utils/cronFrequency.js'
-import type { ScheduledTaskWizardData } from '../types.js'
+import type { ScheduledTaskStepProps } from '../types.js'
 
-export function ScheduleStep(): ReactNode {
-  const { goNext, goBack, updateWizardData, wizardData } =
-    useWizard<ScheduledTaskWizardData>()
-
-  const [frequency, setFrequency] = useState<Frequency>(
-    (wizardData.frequency as Frequency) ?? 'daily',
-  )
-  const [showTimePicker, setShowTimePicker] = useState(false)
+export function ScheduleStep({
+  goNext,
+  goBack,
+  updateWizardData,
+  wizardData,
+}: ScheduledTaskStepProps): ReactNode {
+  // Older tasks can carry a frequency the picker doesn't offer.
+  const savedFrequency = FREQUENCY_OPTIONS.find(option => option.value === wizardData.frequency)?.value
+  const [frequency, setFrequency] = useState<Exclude<Frequency, 'manual' | 'hourly'>>()
   const [time, setTime] = useState(wizardData.scheduledTime ?? '09:00')
+  const [invalidTime, setInvalidTime] = useState(false)
   const [cursorOffset, setCursorOffset] = useState<number>(time.length)
   const { columns } = useTerminalSize()
 
   useKeybinding('confirm:no', goBack, { context: 'Settings' })
 
-  const needsTime = frequency === 'daily' || frequency === 'weekdays' || frequency === 'weekly'
-
-  const handleFrequencySelect = (value: string) => {
-    const freq = value as Frequency
-    setFrequency(freq)
-
+  const handleFrequencySelect = (freq: Frequency) => {
     if (freq === 'manual' || freq === 'hourly') {
       // No time needed
       const cron = frequencyToCron(freq)
@@ -43,24 +39,21 @@ export function ScheduleStep(): ReactNode {
       })
       goNext()
     } else {
-      // Show time picker for daily/weekdays/weekly
-      setShowTimePicker(true)
+      setFrequency(freq)
     }
   }
 
-  const handleTimeSubmit = (input: string) => {
-    // Validate time format HH:MM
-    if (!/^\d{1,2}:\d{2}$/.test(input)) return
-    const cron = frequencyToCron(frequency, input)
-    updateWizardData({
-      frequency,
-      scheduledTime: input,
-      cron: cron || undefined,
-    })
-    goNext()
-  }
+  if (frequency) {
+    const handleTimeSubmit = (input: string) => {
+      const cron = /^\d{1,2}:\d{2}$/.test(input) && frequencyToCron(frequency, input)
+      if (!cron) {
+        setInvalidTime(true)
+        return
+      }
+      updateWizardData({ frequency, scheduledTime: input, cron })
+      goNext()
+    }
 
-  if (showTimePicker && needsTime) {
     return (
       <WizardDialogLayout subtitle="Schedule time">
         <Box flexDirection="column">
@@ -76,10 +69,14 @@ export function ScheduleStep(): ReactNode {
             onChangeCursorOffset={setCursorOffset}
             focus
             showCursor
-            onChange={setTime}
+            onChange={value => {
+              setTime(value)
+              setInvalidTime(false)
+            }}
             onSubmit={handleTimeSubmit}
             placeholder="09:00"
           />
+          {invalidTime && <Text color="red">Enter a valid time from 00:00 to 23:59.</Text>}
           <Box marginTop={1}>
             <Text dimColor>
               Scheduled tasks use a randomized delay of several minutes for
@@ -97,10 +94,10 @@ export function ScheduleStep(): ReactNode {
         <Box marginBottom={1}>
           <Text dimColor>How often should this task run?</Text>
         </Box>
-        <Select
+        <Select<Frequency>
           options={FREQUENCY_OPTIONS}
-          defaultValue={frequency}
-          defaultFocusValue={wizardData.frequency}
+          defaultValue={wizardData.frequency == null ? 'daily' : savedFrequency}
+          defaultFocusValue={savedFrequency}
           onChange={handleFrequencySelect}
           onCancel={goBack}
         />

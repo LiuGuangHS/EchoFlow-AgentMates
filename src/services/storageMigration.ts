@@ -18,6 +18,7 @@ import { relocateManagedStoragePath } from '../utils/managedStoragePath'
 import { readStorageRelocations } from '../utils/storageRelocations'
 
 import { resolveWhatsAppAuthPath, validateStoredAdapterConfig } from '../../adapters/common/config'
+import { validateStoredSessionMap } from '../../adapters/common/session-store'
 
 import { listLegacyArchiveTranscripts, migrateArchiveState, parseSessionArchiveMarker, readLegacyArchiveTranscript, sessionArchiveMarkerName, sessionArchiveStateName } from '../utils/sessionArchiveData'
 
@@ -522,10 +523,8 @@ async function inspectImFile(binding: StorageBinding, file: string, name: string
   if (name === 'adapters.json') {
     const config = validateStoredAdapterConfig(value)
     await assertImAuthDependency(binding, sourceDirectory, config)
-  } else if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.values(value).every(entry =>
-    entry && typeof entry === 'object' && typeof entry.sessionId === 'string' && entry.sessionId.length && !entry.sessionId.includes('\0') &&
-    typeof entry.workDir === 'string' && entry.workDir.length && !entry.workDir.includes('\0') && Number.isFinite(entry.updatedAt))) {
-    throw new Error('Invalid IM session map')
+  } else {
+    validateStoredSessionMap(value)
   }
   return { dev: String(before.dev), ino: String(before.ino), size: bytes.length, mode: Number(before.mode), digest: createHash('sha256').update(bytes).digest('hex') }
 }
@@ -2279,7 +2278,7 @@ async function windowsSplitSources(input: StorageMigrationInput): Promise<boolea
 
 type SplitFile = { relative: string; identity: FileIdentity }
 type SplitReceipt = { digest: string; provider: string } & (
-  { version: 1 } | { version: 2; transcripts: string[]; sessions: string }
+  { version: 1 } | { version: 2; transcripts: string[]; sessions: string; preservedDesktopState?: Record<string, string> }
 )
 
 function orderSplitFiles(files: SplitFile[]) {
@@ -2407,8 +2406,35 @@ async function readSplitReceipt(file: string, digest?: string): Promise<{ receip
   if (receipt.version === 2) {
     assertSplitTranscripts(receipt.transcripts)
     if (typeof receipt.sessions !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.sessions)) throw new Error('Invalid Windows snapshot receipt')
+    const preserved = receipt.preservedDesktopState
+    if (preserved !== undefined && (!preserved || typeof preserved !== 'object' || Array.isArray(preserved) ||
+      Object.entries(preserved).some(([name, hash]) => !legacyDesktopStateNames.some(file => file === name) ||
+        typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)))) {
+      throw new Error('Invalid Windows desktop state receipt')
+    }
   }
   return { receipt, identity }
+}
+
+// Only destinations known to predate the intent may differ from the source.
+// Old pending receipts cannot prove ownership of a conflicting local file.
+async function preservedSplitDesktopState(root: string, history: string, files: SplitFile[], previous?: SplitReceipt) {
+  const recorded = previous?.version === 2 ? previous.preservedDesktopState : undefined
+  const preserved: Record<string, string> = {}
+  for (const file of files) {
+    if (file.relative.includes(path.sep)) continue
+    const target = path.join(root, file.relative)
+    const expected = recorded?.[file.relative]
+    if (!await present(target)) continue
+    if (previous && !expected && (await inspectStorageCopyLink(history, target, file.identity.digest)).linked) continue
+    const { digest } = await regularIdentity(target)
+    if (previous && digest !== (expected ?? file.identity.digest)) throw new Error('Windows desktop state destination changed')
+    if (!previous || expected) preserved[file.relative] = digest
+  }
+  if (recorded && Object.keys(recorded).length !== Object.keys(preserved).length) {
+    throw new Error('Windows desktop state destination changed')
+  }
+  return preserved
 }
 
 async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<StorageMigrationResult> {
@@ -2480,10 +2506,14 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     await fs.mkdir(history, { recursive: true, mode: 0o700 })
     await assertUnlinkedDirectoryPath(history)
     await hooks.permissions.restrictStaging(history, signal)
+    const preserved = await preservedSplitDesktopState(binding.root, history, files, previous)
     if (pending) await checkFile(intent, pending.identity)
     else if (await splitReceiptState(history)) throw new Error('Windows snapshot receipt changed during import')
     if (await present(accepted)) throw new Error('Conflicting Windows snapshot receipts')
-    const receipt = { ...previous, version: 2, digest, provider: previous?.provider ?? before.digest, transcripts, sessions: sessionDigest }
+    const receipt = {
+      ...previous, version: 2, digest, provider: previous?.provider ?? before.digest, transcripts, sessions: sessionDigest,
+      ...(Object.keys(preserved).length ? { preservedDesktopState: preserved } : {}),
+    }
     if (!previous || previous.version === 1) await durableJson(intent, receipt)
     const intentIdentity = pending?.receipt.version === 2 ? pending.identity : await regularIdentity(intent)
     const verifyIntent = async () => {
@@ -2550,12 +2580,12 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
       else if (scheduledOwners.length && sqliteSidecarBase(file.relative) === scheduledOwners[0]!.relative) destination = path.join(INTERNAL_DIR, ...parts.slice(1))
       else continue
       const target = path.join(binding.root, destination)
+      if (Object.hasOwn(preserved, destination)) continue
       let ancestor = path.dirname(target)
       while (!await present(ancestor)) ancestor = path.dirname(ancestor)
       await assertUnlinkedDirectoryPath(ancestor)
       if (await present(target) && !(pending && (await inspectStorageCopyLink(history, target, file.identity.digest)).linked)) {
         const existing = await regularIdentity(target)
-        if (parts.length === 1) continue
         if (existing.digest !== file.identity.digest) throw new Error('Conflicting saved Windows session or task history')
       }
       if (copies.has(target) && copies.get(target)!.identity.digest !== file.identity.digest) throw new Error('Conflicting saved Windows session or task history')
@@ -2585,6 +2615,9 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     await runMigrationBatches(publications, async ([target, file]) => {
       if ((await regularIdentity(target)).digest !== file.identity.digest) throw new Error('Windows snapshot destination changed')
     })
+    for (const [name, digest] of Object.entries(preserved)) {
+      if ((await regularIdentity(path.join(binding.root, name))).digest !== digest) throw new Error('Windows desktop state destination changed')
+    }
     if ((await regularIdentity(providers)).digest !== next.digest) throw new Error('Provider publication changed')
     await verifySource()
     await checkTaskSidecars()

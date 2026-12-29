@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { GrokFetch } from './types.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -55,14 +56,19 @@ describe('Grok model catalog', () => {
   })
 
   test('a late background listing cannot replace refreshed runtime metadata', async () => {
-    let complete!: (response: Response) => void
-    await getGrokModelCatalog({ accessToken: 'desktop',
-      fetchOverride: (() => new Promise<Response>(resolve => { complete = resolve })) as typeof fetch })
-    // Let the background request enter fetch before the user explicitly refreshes.
-    for (let tick = 0; tick < 5; tick += 1) await Promise.resolve()
+    const started = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<Response>()
+    await getGrokModelCatalog({
+      accessToken: 'desktop',
+      fetchOverride: () => {
+        started.resolve()
+        return pending.promise
+      },
+    })
+    await started.promise
     await getGrokModelCatalog({ accessToken: 'desktop', forceRefresh: true,
       fetchOverride: async () => Response.json({ models: [{ model: 'grok-fresh', context_window: 1000000 }] }) })
-    complete(Response.json({ models: [{ model: 'grok-old', context_window: 500000 }] }))
+    pending.resolve(Response.json({ models: [{ model: 'grok-old', context_window: 500000 }] }))
     await new Promise(resolve => setTimeout(resolve, 5))
     expect(getGrokRuntimeModelCatalog().map(model => [model.value, model.contextWindow])).toEqual([['grok-fresh', 1000000]])
   })
@@ -76,13 +82,13 @@ describe('Grok model catalog', () => {
 
   test('forces a fresh account listing through the configured proxy and reports failures', async () => {
     let calls = 0
-    const fetchOverride = (async (_url, init) => {
+    const fetchOverride: GrokFetch = async (_url, init) => {
       calls += 1
       expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer desktop-token')
-      expect((init as RequestInit & { proxy?: string }).proxy).toBe('http://127.0.0.1:7890')
+      expect(init).toHaveProperty('proxy', 'http://127.0.0.1:7890')
       expect(init?.redirect).toBe('error')
       return calls === 3 ? new Response(null, { status: 401 }) : Response.json({ models: [{ model: `grok-new-${calls}` }] })
-    }) as typeof fetch
+    }
     const options = { accessToken: 'desktop-token', fetchOverride, forceRefresh: true, throwOnError: true,
       resolveProxyUrl: async () => 'http://127.0.0.1:7890' }
     expect((await getGrokModelCatalog(options))[0]?.value).toBe('grok-new-1')

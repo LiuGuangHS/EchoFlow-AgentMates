@@ -110,9 +110,18 @@ fi
 if ! cp -a "$base/state" "$backup/state"; then
   fail 'Backup failed'
 fi
+# The candidate must not consume tasks from a snapshot we can still restore.
+exec 8>"$release/.installing"
+flock -n 8
 activate "$release" next
 systemctl --user enable "$unit"
 started=true
 systemctl --user start "$unit"
+# ExecStartPost has passed. Removal commits the release even if the unlink
+# process then exits abnormally: a task may already have consumed its turn.
+trap '' HUP INT TERM
+if ! unlink "$release/.installing" && [[ -e $release/.installing ]]; then
+  fail 'Cannot activate the standalone scheduler'
+fi
 trap - EXIT HUP INT TERM
 echo "Service started. Backup: $backup"

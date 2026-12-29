@@ -18,6 +18,166 @@ function open() {
 }
 
 describe('Dropdown', () => {
+  describe('live options', () => {
+    const next = { value: 'next', label: 'Next' }
+    const items = [ITEMS[0]!, ITEMS[1]!, next]
+
+    function setup(portal = false) {
+      const change = vi.fn()
+      const view = (options: typeof ITEMS) => (
+        <Dropdown items={options} value="sonnet" onChange={change} portal={portal} trigger={<Button>Model</Button>} />
+      )
+      const { rerender } = render(view(items))
+      open()
+      const list = screen.getByRole('listbox')
+      const key = (key: string) => fireEvent.keyDown(list, { key })
+      key('ArrowDown')
+      expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Opus' }).id)
+      return { change, list, key, update: (options: typeof ITEMS) => rerender(view(options)) }
+    }
+
+    it.each([false, true])('follows the highlighted value across reordering and relabeling (portal=%s)', portal => {
+      const { change, list, key, update } = setup(portal)
+      update([items[0]!, next, { value: 'opus', label: 'Updated' }])
+      expect(list).toHaveFocus()
+      expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Updated' }).id)
+      expect(screen.getByRole('option', { name: 'Sonnet' })).toHaveAttribute('aria-selected', 'true')
+      key('Enter')
+      expect(change).toHaveBeenCalledExactlyOnceWith('opus')
+    })
+
+    it.each(['withdrawal', 'disabled option', 'empty list'])('requires fresh navigation after %s, even if the value returns', reason => {
+      const { change, list, key, update } = setup()
+      if (reason === 'withdrawal') update([items[0]!, next])
+      if (reason === 'disabled option') update([items[0]!, { ...items[1]!, disabled: true }, next])
+      if (reason === 'empty list') update([])
+      key('Enter')
+      expect(change).not.toHaveBeenCalled()
+      expect(list).not.toHaveAttribute('aria-activedescendant')
+      update(items)
+      key(' ')
+      expect(change).not.toHaveBeenCalled()
+      expect(list).toHaveFocus()
+      key('ArrowUp')
+      key('Enter')
+      expect(change).toHaveBeenCalledExactlyOnceWith('next')
+    })
+
+    it.each(['mouse', 'touch'])('accepts a new primary %s press after withdrawal, committing only on click', pointerType => {
+      const { change, list, update } = setup(true)
+      update([items[0]!, next])
+      const option = screen.getByRole('option', { name: 'Next' })
+      const press = (button: number, isPrimary: boolean) => fireEvent(option, Object.assign(
+        new MouseEvent('pointerdown', { bubbles: true, button }), { pointerType, isPrimary },
+      ))
+      press(2, true)
+      press(0, false)
+      expect(list).not.toHaveAttribute('aria-activedescendant')
+      press(0, true)
+      expect(list).toHaveAttribute('aria-activedescendant', option.id)
+      expect(change).not.toHaveBeenCalled()
+      fireEvent.click(option)
+      expect(change).toHaveBeenCalledExactlyOnceWith('next')
+    })
+  })
+
+  it.each(['disabled', 'loading', 'aria-disabled'])('retires an open portal when its trigger becomes %s', state => {
+    const change = vi.fn()
+    const view = (blocked: boolean) => (
+      <Dropdown portal items={ITEMS} value="sonnet" onChange={change} trigger={
+        <Button disabled={blocked && state === 'disabled'} loading={blocked && state === 'loading'}
+          aria-disabled={blocked && state === 'aria-disabled'}>Model</Button>
+      } />
+    )
+    const { rerender } = render(view(false))
+    open()
+    const trigger = screen.getByRole('button', { name: 'Model' })
+    const list = screen.getByRole('listbox')
+    const option = screen.getByRole('option', { name: 'Opus' })
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    rerender(view(true))
+    if (state !== 'aria-disabled') expect(trigger).toBeDisabled()
+    fireEvent.keyDown(list, { key: 'Enter' })
+    fireEvent.click(option)
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    expect(change).not.toHaveBeenCalled()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('listbox')).toBeNull()
+    rerender(view(false))
+    expect(screen.queryByRole('listbox')).toBeNull()
+    open()
+    fireEvent.click(screen.getByRole('option', { name: 'Opus' }))
+    expect(change).toHaveBeenCalledExactlyOnceWith('opus')
+  })
+
+  it('retires the list when a fieldset disables the same trigger', () => {
+    const change = vi.fn()
+    const trigger = <Button>Model</Button>
+    const view = (disabled: boolean) => (
+      <fieldset disabled={disabled}>
+        <Dropdown portal items={ITEMS} value="sonnet" onChange={change} trigger={trigger} />
+      </fieldset>
+    )
+    const { rerender } = render(view(false))
+    open()
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'ArrowDown' })
+    rerender(view(true))
+    expect(screen.queryByRole('listbox')).toBeNull()
+    rerender(view(false))
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
+  it.each(['Enter', 'click'])('checks the actual trigger at confirmation time for %s', action => {
+    const change = vi.fn()
+    render(<Dropdown items={ITEMS} value="sonnet" onChange={change} trigger={<Button>Model</Button>} />)
+    open()
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    screen.getByRole('button', { name: 'Model' }).setAttribute('disabled', '')
+    if (action === 'click') fireEvent.click(screen.getByRole('option', { name: 'Opus' }))
+    else fireEvent.keyDown(list, { key: action })
+    expect(change).not.toHaveBeenCalled()
+    expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it.each([{ isComposing: true }, { keyCode: 229 }])('leaves the trigger, list and dialog alone during IME input (%o)', ime => {
+    const change = vi.fn()
+    const dismiss = vi.fn()
+    render(<Modal open title="Settings" onClose={dismiss}>
+      <Dropdown portal items={ITEMS} value="sonnet" onChange={change} trigger={<Button>Model</Button>} />
+    </Modal>)
+    const trigger = screen.getByRole('button', { name: 'Model' })
+    fireEvent.keyDown(trigger, { key: 'Enter', ...ime })
+    expect(screen.queryByRole('listbox')).toBeNull()
+    open()
+    const list = screen.getByRole('listbox')
+    for (const key of ['ArrowDown', 'Enter', ' ', 'Escape']) {
+      expect(fireEvent.keyDown(list, { key, ...ime })).toBe(true)
+    }
+    expect(list).toHaveFocus()
+    expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Sonnet' }).id)
+    expect(change).not.toHaveBeenCalled()
+    expect(dismiss).not.toHaveBeenCalled()
+    fireEvent.keyDown(list, { key: 'Escape' })
+    expect(trigger).toHaveFocus()
+    expect(dismiss).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('keeps closed typing inert and dismisses an inline list on Tab (shift=%s)', shiftKey => {
+    const change = vi.fn()
+    render(<Dropdown items={ITEMS} value="sonnet" onChange={change} trigger={<Button>Model</Button>} />)
+    const trigger = screen.getByRole('button', { name: 'Model' })
+    fireEvent.keyDown(trigger, { key: 'o' })
+    expect(screen.queryByRole('listbox')).toBeNull()
+    open()
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    expect(fireEvent.keyDown(list, { key: 'Tab', shiftKey })).toBe(true)
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(change).not.toHaveBeenCalled()
+  })
+
   it('shares the component trigger with its owner and composes its keyboard and click handlers', () => {
     const ref = createRef<HTMLButtonElement>()
     const onKeyDown = vi.fn()

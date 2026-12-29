@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto'
 import { generateCodeChallenge } from '../oauth/crypto.js'
 import type {
+  GrokFetch,
   GrokJwtClaims,
   GrokOAuthTokenResponse,
   GrokOAuthTokens,
@@ -20,7 +21,7 @@ const TOKEN_EXPIRY_SKEW_MS = 5 * 60_000
 const TOKEN_ERROR_BODY_LIMIT = 500
 
 export type GrokTokenFetchOptions = {
-  fetchOverride?: typeof fetch
+  fetchOverride?: GrokFetch
   proxyUrl?: string | null
   timeoutMs?: number
   clientId?: string

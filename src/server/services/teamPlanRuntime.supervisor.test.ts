@@ -967,6 +967,41 @@ test('an in-flight direct model change excludes another edit and pause and clear
   } finally { await h.cleanup() }
 }, 30_000)
 
+test('detached workers keep unread mail until a live SDK write, then deliver exactly once', async () => {
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    const id = h.memberIds.reader!
+    const session = h.service['sessions'].get(id)
+    if (!session?.sdkSocket) throw new Error('Missing worker SDK connection')
+    const socket = session.sdkSocket
+    h.service.detachSdkConnection(id, socket)
+    const send = h.service.sendMessage.bind(h.service)
+    let detachedWrite: boolean | undefined
+    const sender = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      const sent = await send(...args)
+      if (args[0] === id) detachedWrite = sent
+      return sent
+    })
+    try {
+      await messageMember(h, 'reader', 'user', 'Read after reconnect')
+      await h.waitFor(() => detachedWrite !== undefined, 'disconnected admission')
+      expect(detachedWrite).toBe(false)
+      expect(session.pendingOutbound.some(pending =>
+        (typeof pending === 'string' ? pending : pending.line).includes('Read after reconnect'),
+      )).toBe(false)
+      expect(await readUnreadMessages('reader', h.teamName)).toHaveLength(1)
+    } finally {
+      sender.mockRestore()
+      h.service.attachSdkConnection(id, socket)
+    }
+    await h.waitFor(async () => (await h.leadNotifications()).length === 2, 'reconnected worker result')
+    expect(h.requests.filter(req => req.prompt.includes('Read after reconnect'))).toHaveLength(1)
+    expect(await readUnreadMessages('reader', h.teamName)).toHaveLength(0)
+  } finally { await h.cleanup() }
+}, 30_000)
+
 test('an older inbox acknowledgement cannot clear a different admission with the same message keys', async () => {
   const mailbox = await import('../../utils/teammateMailbox.js')
   const { mutateTeamFileAsync } = await import('../../utils/swarm/teamHelpers.js')

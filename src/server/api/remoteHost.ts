@@ -29,12 +29,15 @@ export function isRemoteHostRoute(url: URL, method: string) {
 
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
 const denied = () => json({ error: 'Host capability unavailable' }, 403)
+const hostVersion = () => process.env.APP_VERSION || '999.0.0-local'
+const hostChanged = () => json({ error: 'Host changed' }, 409)
 
 type Device = {
   signal: AbortSignal
   lifetime: AbortController
   expiresAt: number
   grants: Map<RemoteHostGrant, AbortController>
+  mcp?: { signal: AbortSignal; check: () => boolean }
 }
 
 async function body(request: Request, limit = 16 * 1024): Promise<unknown> {
@@ -62,8 +65,10 @@ export function createRemoteHostApi(deps: {
   diagnostics?: typeof remoteHostDiagnostics
   im?: typeof remoteImRequest
   standaloneIm?: StandaloneIm
+  skillRecovery?: () => Promise<void> | undefined
 } = {}) {
   const devices = new Map<string, Device>()
+  const identity = deps.identity ?? remoteHostIdentity
   let handleLogin: ReturnType<typeof import('../services/remoteHostLogin.js').createRemoteLogin> | undefined
   let diagnostics: { expires: number; result: ReturnType<typeof remoteHostDiagnostics> } | undefined
 
@@ -89,12 +94,14 @@ export function createRemoteHostApi(deps: {
   async function local(request: Request, path: string) {
     if (!isLocalAccessAuthorized(request)) return denied()
     if (path === '/sync/export' && request.method === 'GET') {
+      await deps.skillRecovery?.()
       const { exportRemoteSync } = await import('../services/remoteHostSync.js')
       return json({ items: await exportRemoteSync() })
     }
     if (path === '/sync/skill-export' && request.method === 'POST') {
       const selection = z.strictObject({ name: z.string().min(1).max(100), confirmed: z.literal(true) })
       const { name, confirmed } = selection.parse(await body(request))
+      await deps.skillRecovery?.()
       const { exportSkillBundle } = await import('../services/remoteHostSkillSync.js')
       return json({ items: await exportSkillBundle(name, confirmed, request.signal) })
     }
@@ -126,9 +133,10 @@ export function createRemoteHostApi(deps: {
       if (request.headers.get(REMOTE_PROTOCOL_HEADER) !== String(REMOTE_HOST_PROTOCOL)) {
         return json({ error: 'Unsupported host protocol', protocol: REMOTE_HOST_PROTOCOL }, 426)
       }
-      const hostId = (deps.identity ?? remoteHostIdentity)()
+      const hostId = identity()
+      const version = hostVersion()
       const requested = request.headers.get(REMOTE_HOST_HEADER)
-      if (requested !== hostId && (path || requested !== null)) return json({ error: 'Host changed' }, 409)
+      if (requested !== hostId && (path || requested !== null)) return hostChanged()
       if (!path) {
         const device = remember(id, expiresAt, access.signal)
         if (!diagnostics || diagnostics.expires < Date.now()) {
@@ -136,12 +144,15 @@ export function createRemoteHostApi(deps: {
         }
         const status = await diagnostics.result
         if (devices.get(id) !== device || expiresAt <= Date.now() || request.signal.aborted) return denied()
+        device.mcp?.check()
+        const extensions = device.grants.has('extensions')
         return json({
           protocol: REMOTE_HOST_PROTOCOL, hostId, deviceId: id, expiresAt,
-          version: process.env.APP_VERSION || '999.0.0-local', platform: process.platform, directory: homedir(),
+          version, platform: process.platform, directory: homedir(),
           capabilities: {
             projects: true, git: true, browser: true, settings: true, localRuntimeControl: false,
-            login: device.grants.has('login'), extensions: device.grants.has('extensions'),
+            login: device.grants.has('login'), extensions,
+            ...(extensions && { mcpAddRollback: true }),
             im: device.grants.has('im') && Boolean(deps.standaloneIm || deps.im || process.connected && process.send),
             ...(device.grants.has('im') && deps.standaloneIm && { imControl: true, imSelection: true, imReconnect: true }),
           },
@@ -159,16 +170,29 @@ export function createRemoteHostApi(deps: {
       if (path.startsWith('/sync/')) {
         const extensions = device.grants.get('extensions')?.signal
         const input = await body(request, 2 * 1024 * 1024)
+        // Capture the grant before waiting. Re-approval cannot authorize a stale request.
+        if (input && typeof input === 'object' && 'kind' in input && input.kind === 'skill') {
+          await deps.skillRecovery?.()
+        }
         const mcp = input && typeof input === 'object' && 'kind' in input && input.kind === 'mcp'
+        let grant = extensions
         if (mcp) {
           if (!extensions || extensions.aborted || 'scope' in input) return denied()
           const data = 'data' in input ? input.data : undefined
           if (data && typeof data === 'object' && ('action' in data || 'scope' in data) &&
               (!('scope' in data) || data.scope !== 'user')) return denied()
+          if (data && typeof data === 'object' && 'action' in data) {
+            const { createMcpSyncGrant } = await import('../services/remoteHostMcpSync.js')
+            if (extensions.aborted || active.aborted || expiresAt <= Date.now()) return denied()
+            const sameTarget = () => hostId === identity() && version === hostVersion() && expiresAt > Date.now()
+            if (!sameTarget()) return hostChanged()
+            if (!device.mcp?.check()) device.mcp = createMcpSyncGrant(extensions, sameTarget)
+            grant = device.mcp.signal
+          }
         }
         const { applyRemoteSync } = await import('../services/remoteHostSync.js')
-        const result = await applyRemoteSync(path === '/sync/apply', input, active, extensions)
-        return mcp && extensions?.aborted ? denied() : json(result)
+        const result = await applyRemoteSync(path === '/sync/apply', input, active, grant)
+        return mcp && grant?.aborted ? denied() : json(result)
       }
       const login = path.startsWith('/login/')
       const grant = device.grants.get(login ? 'login' : 'im')

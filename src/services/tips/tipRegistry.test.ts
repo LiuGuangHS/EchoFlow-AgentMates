@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, expectTypeOf, mock, spyOn, test } from 'bun:test'
 import passes from '../../commands/passes/index.js'
 import * as auth from '../../utils/auth.js'
 import * as config from '../../utils/config.js'
 import * as sessions from '../../utils/concurrentSessions.js'
 import * as effort from '../../utils/effort.js'
+import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import * as git from '../../utils/git.js'
 import * as ide from '../../utils/ide.js'
 import * as model from '../../utils/model/model.js'
@@ -15,6 +16,8 @@ import * as flags from '../analytics/growthbook.js'
 import * as referral from '../api/referral.js'
 import * as history from './tipHistory.js'
 import { getRelevantTips } from './tipRegistry.js'
+import { getTipToShowOnSpinner } from './tipScheduler.js'
+import type { Tip, TipContext } from './types.js'
 
 beforeEach(() => {
   spyOn(config, 'getGlobalConfig').mockReturnValue({ ...config.DEFAULT_GLOBAL_CONFIG, numStartups: 1 })
@@ -131,4 +134,26 @@ test('exclusive custom tips bypass built-ins while an empty override falls back 
   expect(await tips[0]!.content({ theme: 'dark' })).toBe('Keep changes small')
   initial.mockReturnValue({ spinnerTipsOverride: { excludeDefault: true, tips: [] } })
   expect((await visibleTips()).get('memory-command')).toBe('Use /memory to view and manage EchoFlow AgentMates memory')
+})
+
+test('the spinner picks the least recently shown tip and renders it with just a theme', async () => {
+  spyOn(settings, 'getInitialSettings').mockReturnValue({
+    spinnerTipsOverride: { excludeDefault: true, tips: ['First', 'Second'] },
+  })
+  spyOn(history, 'getSessionsSinceLastShown').mockImplementation(id =>
+    id === 'custom-tip-1' ? 5 : 1,
+  )
+  const context: TipContext = {
+    theme: 'dark-ansi',
+    readFileState: createFileStateCacheWithSizeLimit(),
+    bashTools: new Set(['vercel']),
+  }
+  const tip = await getTipToShowOnSpinner(context)
+  if (!tip) throw new Error('Expected a custom spinner tip')
+  expect(tip.id).toBe('custom-tip-1')
+  expect(await tip.isRelevant()).toBe(true)
+  expect(await tip.content({ theme: context.theme })).toBe('Second')
+  expectTypeOf<{ theme: 'auto' }>().not.toExtend<TipContext>()
+  expectTypeOf<Tip['content']>().returns.toEqualTypeOf<Promise<string>>()
+  expectTypeOf<Tip['isRelevant']>().returns.toEqualTypeOf<Promise<boolean>>()
 })

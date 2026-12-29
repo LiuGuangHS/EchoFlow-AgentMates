@@ -1,9 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { MouseEvent as ReactMouseEvent } from 'react'
+import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { CircleAlert } from 'lucide-react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
 import { buildOpenWithMenuItemsForHref } from '../../lib/openWithMenuItems'
+import { assistantFileMenu } from './assistantFileMenu'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { fileRefFromElement } from '../../lib/markdownAutolink'
 import type { OpenWithItem } from '../../lib/openWithItems'
 import { MessageActionBar, type MessageBranchAction } from './MessageActionBar'
@@ -67,6 +70,14 @@ export const AssistantMessage = memo(function AssistantMessage({
   const [openWith, setOpenWith] = useState<{ items: OpenWithItem[]; anchor: DOMRect; link: HTMLAnchorElement } | null>(null)
   const pendingMenu = useRef<AbortController | null>(null)
   useEffect(() => () => pendingMenu.current?.abort(), [sessionId, workDir])
+  useEffect(() => {
+    if (!openWith) return
+    if (!openWith.link.isConnected) {
+      setOpenWith(null)
+      return
+    }
+    return subscribeConnection(() => setOpenWith(null))
+  }, [openWith, sessionId, workDir, content])
 
   const [viewer, setViewer] = useState<{ images: Array<{ src: string; name: string; path?: string }>; index: number } | null>(null)
 
@@ -90,16 +101,27 @@ export const AssistantMessage = memo(function AssistantMessage({
     [content, isStreaming, sessionId],
   )
 
-  // Right-clicking a reference in the prose opens the same menu the output cards
-  // and the file tree use, so "open in VS Code" / "reveal in Finder" / "copy
-  // path" are reachable from the place the model actually names the file.
+  const showTurnCompletion = !isStreaming && Boolean(turnCompletion)
+  // On a phone any finished reply can be held for copy and select; branching
+  // stays with the reply that closes a turn, as on the desktop bar.
+  const actionMenu = useMessageActionMenu({
+    copyText: isStreaming ? undefined : turnCompletion?.replyText ?? content,
+    branchAction: showTurnCompletion ? branchAction : undefined,
+  })
+  const fileActions = !!sessionId && !isStreaming && !actionMenu.enabled && !isPhoneWorkspaceMode()
+
   const handleContextMenu = useCallback(
-    (event: ReactMouseEvent<HTMLDivElement>) => {
+    (event: ReactMouseEvent<HTMLDivElement> | KeyboardEvent<HTMLDivElement>) => {
       if (!sessionId) return
+      if ('key' in event && event.key !== 'ContextMenu' && event.key !== 'Enter'
+        && !(event.shiftKey && event.key === 'F10')) return
       const target = event.target as HTMLElement | null
       const link = target?.closest<HTMLAnchorElement>('a[data-file-path], a[href]')
       if (!link) return
-      const href = fileRefFromElement(link) ?? link.getAttribute('href')
+      const restricted = link.hasAttribute('data-file-actions')
+      if (restricted && !fileActions) return
+      if ('key' in event && !restricted) return
+      const href = fileRefFromElement(link) ?? (restricted ? null : link.getAttribute('href'))
       if (!href) return
 
       event.preventDefault()
@@ -115,16 +137,17 @@ export const AssistantMessage = memo(function AssistantMessage({
         window.addEventListener(type, cancel, { capture: true, signal: request.signal })
       }
       window.addEventListener('blur', cancel, { signal: request.signal })
+      connectionSignal().addEventListener('abort', cancel, { signal: request.signal })
 
       void (async () => {
         try {
-          const items = await buildOpenWithMenuItemsForHref(resolveAssistantFileHref(href, content), {
-            sessionId,
-            workDir,
-            // Cast t: useTranslation takes TranslationKey, the builder takes string.
-            // Every key it looks up is a valid TranslationKey, so this is safe.
-            t: (key, vars) => t(key as TranslationKey, vars),
-          })
+          const resolved = resolveAssistantFileHref(href, content)
+          const items = restricted && typeof resolved !== 'string'
+            ? await assistantFileMenu(resolved.path, { sessionId, workDir, link, signal: request.signal, t })
+            : await buildOpenWithMenuItemsForHref(resolved, {
+                sessionId, workDir,
+                t: (key, vars) => t(key as TranslationKey, vars),
+              })
           if (!request.signal.aborted && items.length > 0 && link.isConnected) {
             setOpenWith({ items, anchor, link })
           }
@@ -134,7 +157,7 @@ export const AssistantMessage = memo(function AssistantMessage({
         }
       })()
     },
-    [content, sessionId, t, workDir],
+    [content, fileActions, sessionId, t, workDir],
   )
 
   const extractedTargets = useMemo(
@@ -195,14 +218,6 @@ export const AssistantMessage = memo(function AssistantMessage({
     [t, workDir],
   )
 
-  const showTurnCompletion = !isStreaming && Boolean(turnCompletion)
-  // On a phone any finished reply can be held for copy and select; branching
-  // stays with the reply that closes a turn, as on the desktop bar.
-  const actionMenu = useMessageActionMenu({
-    copyText: isStreaming ? undefined : turnCompletion?.replyText ?? content,
-    branchAction: showTurnCompletion ? branchAction : undefined,
-  })
-
   if (!content.trim()) return null
 
   const documentLayout = shouldUseDocumentLayout(content)
@@ -223,6 +238,7 @@ export const AssistantMessage = memo(function AssistantMessage({
       >
         <div
           onContextMenu={sessionId && !actionMenu.enabled ? handleContextMenu : undefined}
+          onKeyDown={fileActions ? handleContextMenu : undefined}
           role={apiError ? 'alert' : undefined}
           className={apiError
             ? 'relative w-full rounded-[var(--radius-lg)] bg-[var(--color-error-container)] py-2.5 pl-10 pr-4 text-[var(--color-on-error-container)] [--color-text-primary:var(--color-on-error-container)]'
@@ -236,6 +252,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             variant={documentLayout ? 'document' : 'default'}
             streaming={isStreaming}
             onLinkClick={sessionId ? handleLinkClick : undefined}
+            fileActions={fileActions}
             resolveImageSrc={resolveAssistantImageSrc}
             resolveAudioSrc={resolveAssistantImageSrc}
             onImageClick={resolveAssistantImageSrc ? handleImageClick : undefined}

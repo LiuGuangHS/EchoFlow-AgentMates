@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { View } from 'react-native'
-import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
+import { router, useFocusEffect } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
 import { Text } from '../ui/Text'
 import { useConnection } from '../state/AppContext'
@@ -35,6 +35,7 @@ import {
 import { ReaderScreen, SubtitleLine } from '../ui/results/parts'
 import { checkpointDiffKey } from '../ui/results/hooks'
 import { checkpointPath } from '../ui/workspace/checkpointFiles'
+import { useFileRouteParams } from '../ui/files/useFileRouteParams'
 import {
   checkpointDiffs,
   checkpointLists,
@@ -51,13 +52,7 @@ type Loaded = { path: string; diff?: string; problem?: string; error?: string }
  * source=workspace 时比较项目当前的改动。左右切换只改 path 参数。
  */
 export default function Diff() {
-  const params = useLocalSearchParams<{
-    id: string
-    host: string
-    source?: string
-    target?: string
-    path: string
-  }>()
+  const params = useFileRouteParams()
   const source: Source = params.source === 'workspace' ? 'workspace' : 'turn'
   return (
     <DiffPage
@@ -66,7 +61,7 @@ export default function Diff() {
       id={params.id}
       source={source}
       target={params.target ?? ''}
-      path={params.path ?? ''}
+      path={params.path}
     />
   )
 }

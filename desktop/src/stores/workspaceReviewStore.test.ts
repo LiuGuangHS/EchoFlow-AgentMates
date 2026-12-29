@@ -523,6 +523,80 @@ describe('revert planning', () => {
     await store().load(SESSION, UNSTAGED)
   }
 
+  it('leaves an in-flight status read intact and rejects a discard of the cached files after a failed read', async () => {
+    await loadMixed()
+    const pending = deferred<ReviewStatusResult>()
+    reviewApi.getStatus.mockReturnValueOnce(pending.promise)
+    reviewApi.revert.mockResolvedValue(writeResult())
+    const reading = store().load(SESSION, UNSTAGED, { force: true })
+    await store().revert(SESSION, UNSTAGED, [TRACKED])
+    pending.resolve(status('snap-2'))
+    await reading
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(entry().loading).toBe(false)
+    expect(entry().status?.snapshot).toBe('snap-2')
+
+    reviewApi.getStatus.mockRejectedValueOnce(new Error('Status unavailable'))
+    await store().load(SESSION, UNSTAGED, { force: true })
+    await store().revert(SESSION, UNSTAGED, [TRACKED])
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(entry().error).toBe('Status unavailable')
+  })
+
+  it('rejects an all-uncommitted discard containing an index-only path before dispatch', async () => {
+    const source = { kind: 'uncommitted' } as const
+    reviewApi.getStatus.mockResolvedValueOnce(status('snap-1', {
+      source,
+      files: [file(TRACKED, { staged: true }), file('staged', { staged: true, unstaged: false })],
+    }))
+    await store().load(SESSION, source)
+    reviewApi.revert.mockResolvedValueOnce(writeResult())
+    await store().revert(SESSION, source, [TRACKED, 'staged'])
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(store().prepareRevert(SESSION, source, ['staged'])).toBeNull()
+    expect(store().prepareRevert(SESSION, source, [TRACKED])?.plan.revertPaths).toEqual([TRACKED])
+  })
+
+  it('rejects the entire discard if even one path is no longer in the comparison', async () => {
+    await loadMixed()
+    reviewApi.revert.mockResolvedValue(writeResult())
+    await store().revert(SESSION, UNSTAGED, [TRACKED, 'src/gone.ts'])
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+  })
+
+  it('prevents re-entry without losing the first discard response', async () => {
+    await loadMixed()
+    const first = deferred<ReviewWriteResult>()
+    reviewApi.revert.mockReturnValueOnce(first.promise).mockResolvedValue(writeResult())
+    const writing = store().revert(SESSION, UNSTAGED, [TRACKED])
+    const duplicate = store().revert(SESSION, UNSTAGED, [TRACKED])
+    first.resolve(writeResult({ state: 'stale' }))
+    await Promise.all([writing, duplicate])
+    expect(reviewApi.revert).toHaveBeenCalledTimes(1)
+    expect(entry().stale).toBe(true)
+    expect(store().isWriting(SESSION)).toBe(false)
+  })
+
+  it('requires a fresh read and decision when the discard response was lost', async () => {
+    await loadMixed()
+    const paths = [TRACKED]
+    const confirmation = store().prepareRevert(SESSION, UNSTAGED, paths)!
+    reviewApi.revert.mockRejectedValueOnce(new Error('Connection lost')).mockResolvedValue(writeResult())
+    const result = await store().revert(SESSION, UNSTAGED, paths, confirmation)
+    expect(result.state).toBe('error')
+    expect(entry().error).toBe('Connection lost')
+    expect(store().isWriting(SESSION)).toBe(false)
+    expect(store().prepareRevert(SESSION, UNSTAGED, paths)).toBeNull()
+
+    reviewApi.getStatus.mockResolvedValueOnce(status('snap-1'))
+    await store().load(SESSION, UNSTAGED, { force: true })
+    await store().revert(SESSION, UNSTAGED, paths, confirmation)
+    expect(reviewApi.revert).toHaveBeenCalledTimes(1)
+    const fresh = store().prepareRevert(SESSION, UNSTAGED, paths)!
+    await store().revert(SESSION, UNSTAGED, paths, fresh)
+    expect(reviewApi.revert).toHaveBeenCalledTimes(2)
+  })
+
   /**
    * The per-file discard on an untracked file runs `fs.rm`: Git has never
    * stored the content, so nothing but the server-side backup survives. The

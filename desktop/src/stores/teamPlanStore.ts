@@ -1,8 +1,11 @@
 import { create } from 'zustand'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
+import { t } from '../i18n'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { isTeamPlanActive } from '@/lib/teamRunning'
 import { teamPlansApi, type TeamMemberChoice, type TeamPlanAction, type TeamPlanEdits, type TeamRuntimeControl } from '@/api/teamPlans'
+import { isPhoneWorkspaceRoute } from '../../../src/shared/phoneWorkspace'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 
 export type TeamPlanDraft = TeamPlanEdits & { planId: string; revision: number; dirty: boolean; baseline: TeamPlanEdits }
@@ -20,6 +23,15 @@ const reads = new Map<string, Promise<void>>()
 const epochs = new Map<string, number>()
 const actionRequests = new Map<string, string>()
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+
+/** Public connections allow plan review and end, but no runtime control. */
+export function canControlTeamPlan(teamName: string, action: 'pause' | 'resume' | 'recover') {
+  const workspace = getPhoneWorkspace()
+  if (!workspace) return true
+  return !workspace.remote && isPhoneWorkspaceRoute(
+    'POST', `/api/teams/${encodeURIComponent(teamName)}/plan/${action}`, !!workspace.projectRoot,
+  )
+}
 
 export function pendingCancellation(plan: TeamPlanRecord | null | undefined) {
   if (plan?.state !== 'cancelled' || plan.revision < 2) return
@@ -156,6 +168,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
     control: async (id, action, members) => {
       const entry = get().bySession[id]
       if (!entry?.control || entry.plan?.state !== 'running' || entry.busy) return false
+      if (!canControlTeamPlan(entry.plan.teamName, action)) return false
       const owner = connectionSignal()
       const { plan, control } = entry
       const selection = members && clone(members)
@@ -190,6 +203,9 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const owner = connectionSignal()
       let entry = get().bySession[id]
       if (!entry?.plan || isTeamPlanActive(entry.plan) || entry.busy || entry.conflict) return false
+      const phoneRecovery = action === 'recover' && !!getPhoneWorkspace()
+      if (phoneRecovery && (entry.plan.state !== 'interrupted' || entry.plan.sessionId !== id ||
+          feedback !== undefined || !canControlTeamPlan(entry.plan.teamName, 'recover'))) return false
       if ((action === 'approve' || action === 'retry') && entry.draft?.dirty) {
         if (!await get().save(id) || owner.aborted) return false
         entry = get().bySession[id]
@@ -209,6 +225,13 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       try {
         const { plan: next, control } = await teamPlansApi.act(plan, action, requestId, feedback)
         if (owner.aborted) return false
+        // Recovery advances the plan once and leaves the roster paused. Keep
+        // the original request ID until the host confirms that transition.
+        if (phoneRecovery && (next?.sessionId !== id || next.teamName !== plan.teamName ||
+            next.planId !== plan.planId || next.incarnationId !== plan.incarnationId ||
+            next.revision !== plan.revision + 1 || next.state !== 'running' || control?.state !== 'paused')) {
+          throw new Error(t('agentTeams.read.failed'))
+        }
         actionRequests.delete(key)
         if (get().bySession[id]?.plan !== entry.plan) return false
         epochs.set(id, (epochs.get(id) ?? 0) + 1)

@@ -1,6 +1,5 @@
 import { feature } from 'bun:bundle'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
-import type { Permutations } from 'src/types/utils.js'
 import { getSessionId } from '../bootstrap/state.js'
 import type { AppState } from '../state/AppState.js'
 import type {
@@ -340,14 +339,14 @@ export function resetCommandQueue(): void {
 // Editable mode helpers
 // ============================================================================
 
-const NON_EDITABLE_MODES = new Set<PromptInputMode>([
-  'task-notification',
-] satisfies Permutations<Exclude<PromptInputMode, EditablePromptInputMode>>)
+const NON_EDITABLE_MODES = {
+  'task-notification': true,
+} satisfies Record<Exclude<PromptInputMode, EditablePromptInputMode>, true>
 
 export function isPromptInputModeEditable(
   mode: PromptInputMode,
 ): mode is EditablePromptInputMode {
-  return !NON_EDITABLE_MODES.has(mode)
+  return !Object.hasOwn(NON_EDITABLE_MODES, mode)
 }
 
 /**
@@ -446,8 +445,8 @@ export function popAllEditable(
   const queuedTexts = editable.map(cmd => extractTextFromValue(cmd.value))
   const newInput = [...queuedTexts, currentInput].filter(Boolean).join('\n')
 
-  // Calculate cursor offset: length of joined queued commands + 1 + current cursor offset
-  const cursorOffset = queuedTexts.join('\n').length + 1 + currentCursorOffset
+  // Only the non-empty inputs actually joined above contribute separators.
+  const cursorOffset = newInput.length - currentInput.length + currentCursorOffset
 
   // Extract images from queued commands
   const images: PastedContent[] = []

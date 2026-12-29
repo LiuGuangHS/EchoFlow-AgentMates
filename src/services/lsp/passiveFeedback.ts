@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'url'
 import type { PublishDiagnosticsParams } from 'vscode-languageserver-protocol'
+import { Diagnostic } from 'vscode-languageserver-types'
 import { logForDebugging } from '../../utils/debug.js'
 import { toError } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
@@ -61,17 +62,8 @@ export function formatDiagnosticsForAttachment(
   }
 
   const diagnostics = params.diagnostics.map(
-    (diag: {
-      message: string
-      severity?: number
-      range: {
-        start: { line: number; character: number }
-        end: { line: number; character: number }
-      }
-      source?: string
-      code?: string | number
-    }) => ({
-      message: diag.message,
+    diag => ({
+      message: Diagnostic.getMessageString(diag),
       severity: mapLSPSeverity(diag.severity),
       range: {
         start: {

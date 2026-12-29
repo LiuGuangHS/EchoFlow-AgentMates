@@ -7,6 +7,8 @@
 import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import { type ChildProcess, spawn, spawnSync } from 'child_process'
 import { readFile } from 'fs/promises'
+import { createRequire } from 'node:module'
+import { isBundledWorkerHost } from '../utils/bundledMode.js'
 import { logForDebugging } from '../utils/debug.js'
 import { isEnvTruthy, isRunningOnHomespace } from '../utils/envUtils.js'
 import { logError } from '../utils/log.js'
@@ -18,22 +20,76 @@ import { getPlatform } from '../utils/platform.js'
 // (post-wake, post-boot). Load happens on first voice keypress — no
 // preload, because there's no way to make dlopen non-blocking and a
 // startup freeze is worse than a first-press delay.
-type AudioNapi = typeof import('audio-capture-napi')
-let audioNapi: AudioNapi | null = null
-let audioNapiPromise: Promise<AudioNapi> | null = null
+type AudioNapi = {
+  isNativeAudioAvailable(): unknown
+  isNativeRecordingActive(): unknown
+  startNativeRecording(onData: (data: unknown) => void, onEnd: () => void): unknown
+  stopNativeRecording(): unknown
+}
 
-function loadAudioNapi(): Promise<AudioNapi> {
-  audioNapiPromise ??= (async () => {
-    const t0 = Date.now()
-    const mod = await import('audio-capture-napi')
-    // vendor/audio-capture-src/index.ts defers require(...node) until the
-    // first function call — trigger it here so timing reflects real cost.
-    mod.isNativeAudioAvailable()
-    audioNapi = mod
-    logForDebugging(`[voice] audio-capture-napi loaded in ${Date.now() - t0}ms`)
-    return mod
-  })()
-  return audioNapiPromise
+function isAudioNapi(value: unknown): value is AudioNapi {
+  return (
+    typeof value === 'object' && value !== null &&
+    'isNativeAudioAvailable' in value && typeof value.isNativeAudioAvailable === 'function' &&
+    'isNativeRecordingActive' in value && typeof value.isNativeRecordingActive === 'function' &&
+    'startNativeRecording' in value && typeof value.startNativeRecording === 'function' &&
+    'stopNativeRecording' in value && typeof value.stopNativeRecording === 'function'
+  )
+}
+
+// Capture methods are synchronous. An incompatible async binding must not
+// report success through a truthy Promise or leak a rejection into the CLI.
+function nativeBoolean(result: unknown): boolean | undefined {
+  if (typeof result === 'boolean') return result
+  if (result instanceof Promise) {
+    void result.catch(() => logForDebugging('[voice] Unexpected asynchronous audio failure'))
+  }
+  return undefined
+}
+
+function stopNative(napi: AudioNapi): boolean {
+  try {
+    const result = napi.stopNativeRecording()
+    return result === undefined || nativeBoolean(result) === true
+  } catch {
+    logForDebugging('[voice] Native audio stop failed')
+    return false
+  }
+}
+
+let audioNapiPromise: Promise<AudioNapi | null> | null = null
+
+async function importAudioNapi(): Promise<AudioNapi | null> {
+  try {
+    // Bundled Bun external imports otherwise resolve from the caller's project.
+    const mod: unknown = isBundledWorkerHost(import.meta.url)
+      ? createRequire(process.execPath)('audio-capture-napi')
+      : await import(import.meta.resolve('audio-capture-napi'))
+    if (isAudioNapi(mod)) return mod
+    if (typeof mod === 'object' && mod !== null && 'default' in mod && isAudioNapi(mod.default)) {
+      return mod.default
+    }
+  } catch {
+    logForDebugging('[voice] Optional native audio module could not be loaded')
+  }
+  return null
+}
+
+async function loadAudioNapi(): Promise<AudioNapi | null> {
+  const startedAt = audioNapiPromise === null ? Date.now() : undefined
+  const napi = await (audioNapiPromise ??= importAudioNapi())
+  if (!napi) return null
+  // The wrapper can defer loading its platform binary until this call.
+  try {
+    const available = nativeBoolean(napi.isNativeAudioAvailable())
+    if (startedAt !== undefined) {
+      logForDebugging(`[voice] audio-capture-napi loaded in ${Date.now() - startedAt}ms`)
+    }
+    return available === true ? napi : null
+  } catch {
+    logForDebugging('[voice] Native audio availability check failed')
+    return null
+  }
 }
 
 // ─── Constants ───────────────────────────────────────────────────────
@@ -195,7 +251,7 @@ export async function checkVoiceDependencies(): Promise<{
 }> {
   // Native audio module (cpal) handles everything on macOS, Linux, and Windows
   const napi = await loadAudioNapi()
-  if (napi.isNativeAudioAvailable()) {
+  if (napi) {
     return { available: true, missing: [], installCommand: null }
   }
 
@@ -241,7 +297,7 @@ export type RecordingAvailability = {
 // signed or cross-architecture binaries (e.g., x64-on-arm64).
 export async function requestMicrophonePermission(): Promise<boolean> {
   const napi = await loadAudioNapi()
-  if (!napi.isNativeAudioAvailable()) {
+  if (!napi) {
     return true // non-native platforms skip this check
   }
 
@@ -269,7 +325,7 @@ export async function checkRecordingAvailability(): Promise<RecordingAvailabilit
 
   // Native audio module (cpal) handles everything on macOS, Linux, and Windows
   const napi = await loadAudioNapi()
-  if (napi.isNativeAudioAvailable()) {
+  if (napi) {
     return { available: true, reason: null }
   }
 
@@ -330,8 +386,71 @@ export async function checkRecordingAvailability(): Promise<RecordingAvailabilit
 
 // ─── Recording (native audio on macOS/Linux/Windows, SoX/arecord fallback on Linux) ─────────────
 
-let activeRecorder: ChildProcess | null = null
-let nativeRecordingActive = false
+// An attempt owns its callbacks even while the module or ALSA probe is pending.
+type Recording = { stop?: () => void }
+let currentRecording: Recording | null = null
+
+function startNativeRecording(
+  napi: AudioNapi,
+  recording: Recording,
+  onData: (chunk: Buffer) => void,
+  onEnd: () => void,
+  silenceDetection: boolean,
+): boolean {
+  try {
+    const active = nativeBoolean(napi.isNativeRecordingActive())
+    if (active === undefined || (active && !stopNative(napi))) return false
+  } catch {
+    logForDebugging('[voice] Native audio state check failed')
+    return false
+  }
+
+  let stopping = false
+  const stop = () => {
+    if (stopping) return
+    stopping = true
+    // voiceStreamSTT defers CloseStream one turn to flush queued native PCM.
+    setImmediate(() => {
+      if (currentRecording === recording) currentRecording = null
+    })
+    stopNative(napi)
+  }
+
+  // A binding can call back before returning its start result. Publish only
+  // accepted data, and ignore callbacks from a rejected or replaced recorder.
+  let pending: Array<() => void> | null = []
+  function forward(callback: () => void) {
+    if (pending) pending.push(callback)
+    else if (currentRecording?.stop === stop) callback()
+  }
+
+  let started: boolean | undefined
+  try {
+    const result = napi.startNativeRecording(
+      data => {
+        if (Buffer.isBuffer(data)) forward(() => onData(data))
+      },
+      () => {
+        // Push-to-talk ignores silence until the client explicitly stops.
+        if (silenceDetection) forward(() => {
+          if (!stopping) onEnd()
+        })
+      },
+    )
+    started = nativeBoolean(result)
+  } catch {
+    logForDebugging('[voice] Native audio start failed')
+  }
+  const buffered = pending
+  pending = null
+  if (started !== true) {
+    if (started === undefined) stopNative(napi)
+    return false
+  }
+  recording.stop = stop
+  for (const callback of buffered) forward(callback)
+  return true
+}
 
 export async function startRecording(
   onData: (chunk: Buffer) => void,
@@ -340,42 +459,29 @@ export async function startRecording(
 ): Promise<boolean> {
   logForDebugging(`[voice] startRecording called, platform=${process.platform}`)
 
+  stopRecording()
+  const recording: Recording = {}
+  currentRecording = recording
+  function finish() {
+    // Both error and close can fire. An old process can also outlive a restart.
+    if (currentRecording !== recording) return
+    currentRecording = null
+    onEnd()
+  }
+
   // Try native audio module first (macOS, Linux, Windows via cpal)
   const napi = await loadAudioNapi()
-  const nativeAvailable =
-    napi.isNativeAudioAvailable() &&
-    (process.platform !== 'linux' || (await linuxHasAlsaCards()))
-  const useSilenceDetection = options?.silenceDetection !== false
-  if (nativeAvailable) {
-    // Ensure any previous recording is fully stopped
-    if (nativeRecordingActive || napi.isNativeRecordingActive()) {
-      napi.stopNativeRecording()
-      nativeRecordingActive = false
-    }
-    const started = napi.startNativeRecording(
-      (data: Buffer) => {
-        onData(data)
-      },
-      () => {
-        if (useSilenceDetection) {
-          nativeRecordingActive = false
-          onEnd()
-        }
-        // In push-to-talk mode, ignore the native module's silence-triggered
-        // onEnd.  Recording continues until the caller explicitly calls
-        // stopRecording() (e.g. when the user presses Ctrl+X).
-      },
-    )
-    if (started) {
-      nativeRecordingActive = true
-      return true
-    }
-    // Native recording failed — fall through to platform fallbacks
+  const nativeAvailable = napi && (process.platform !== 'linux' || (await linuxHasAlsaCards()))
+  if (currentRecording !== recording) return false
+  const silenceDetection = options?.silenceDetection !== false
+  if (nativeAvailable && startNativeRecording(napi, recording, onData, finish, silenceDetection)) {
+    return true
   }
 
   // Windows has no supported fallback
   if (process.platform === 'win32') {
     logForDebugging('[voice] Windows native recording unavailable, no fallback')
+    currentRecording = null
     return false
   }
 
@@ -384,25 +490,29 @@ export async function startRecording(
   // on headless Linux with both alsa-utils and SoX, the availability
   // check falls through to SoX (probe.ok=false, not WSL) but this path
   // would still pick broken arecord. Probe is memoized; zero latency.
-  if (
+  const useArecord =
     process.platform === 'linux' &&
     hasCommand('arecord') &&
     (await probeArecord()).ok
-  ) {
-    return startArecordRecording(onData, onEnd)
-  }
+  if (currentRecording !== recording) return false
 
-  // Fallback: SoX rec (Linux, or macOS if native module unavailable)
-  return startSoxRecording(onData, onEnd, options)
+  const child = useArecord ? startArecordRecording() : startSoxRecording(silenceDetection)
+  recording.stop = () => {
+    if (child.pid !== undefined && !child.killed) child.kill('SIGTERM')
+  }
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (currentRecording === recording) onData(chunk)
+  })
+  child.stderr?.resume()
+  child.once('close', finish)
+  child.once('error', err => {
+    logError(err)
+    finish()
+  })
+  return child.pid !== undefined
 }
 
-function startSoxRecording(
-  onData: (chunk: Buffer) => void,
-  onEnd: () => void,
-  options?: { silenceDetection?: boolean },
-): boolean {
-  const useSilenceDetection = options?.silenceDetection !== false
-
+function startSoxRecording(useSilenceDetection: boolean) {
   // Record raw PCM: 16 kHz, 16-bit signed, mono, to stdout.
   // --buffer 1024 forces SoX to flush audio in small chunks instead of
   // accumulating data in its internal buffer. Without this, SoX may buffer
@@ -439,37 +549,10 @@ function startSoxRecording(
     )
   }
 
-  const child = spawn('rec', args, {
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-
-  activeRecorder = child
-
-  child.stdout?.on('data', (chunk: Buffer) => {
-    onData(chunk)
-  })
-
-  // Consume stderr to prevent backpressure
-  child.stderr?.on('data', () => {})
-
-  child.on('close', () => {
-    activeRecorder = null
-    onEnd()
-  })
-
-  child.on('error', err => {
-    logError(err)
-    activeRecorder = null
-    onEnd()
-  })
-
-  return true
+  return spawn('rec', args, { stdio: 'pipe' })
 }
 
-function startArecordRecording(
-  onData: (chunk: Buffer) => void,
-  onEnd: () => void,
-): boolean {
+function startArecordRecording() {
   // Record raw PCM: 16 kHz, 16-bit signed little-endian, mono, to stdout.
   // arecord does not support built-in silence detection, so this backend
   // is best suited for push-to-talk (silenceDetection: false).
@@ -486,41 +569,10 @@ function startArecordRecording(
     '-', // write to stdout
   ]
 
-  const child = spawn('arecord', args, {
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-
-  activeRecorder = child
-
-  child.stdout?.on('data', (chunk: Buffer) => {
-    onData(chunk)
-  })
-
-  // Consume stderr to prevent backpressure
-  child.stderr?.on('data', () => {})
-
-  child.on('close', () => {
-    activeRecorder = null
-    onEnd()
-  })
-
-  child.on('error', err => {
-    logError(err)
-    activeRecorder = null
-    onEnd()
-  })
-
-  return true
+  return spawn('arecord', args, { stdio: 'pipe' })
 }
 
 export function stopRecording(): void {
-  if (nativeRecordingActive && audioNapi) {
-    audioNapi.stopNativeRecording()
-    nativeRecordingActive = false
-    return
-  }
-  if (activeRecorder) {
-    activeRecorder.kill('SIGTERM')
-    activeRecorder = null
-  }
+  if (currentRecording?.stop) currentRecording.stop()
+  else currentRecording = null
 }

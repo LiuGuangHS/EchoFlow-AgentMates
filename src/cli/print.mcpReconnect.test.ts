@@ -1,13 +1,20 @@
-import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
-import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
+import { afterAll, afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { z } from 'zod/v4'
+import type { Command } from '../commands.js'
+import type { SDKControlResponse, StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import type { Tool } from '../Tool.js'
+import { MCPTool } from '../tools/MCPTool/MCPTool.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
 import type {
   ConnectedMCPServer,
   MCPServerConnection,
+  McpSdkServerConfig,
+  ScopedMcpServerConfig,
 } from '../services/mcp/types.js'
 import { Stream } from '../utils/stream.js'
 import { StructuredIO } from './structuredIO.js'
+import { streamJsonOptions } from './__tests__/headlessFixtures.js'
 
 const originalAnthropicApiKey = process.env.ANTHROPIC_API_KEY
 process.env.ANTHROPIC_API_KEY = 'test-key'
@@ -27,20 +34,41 @@ let resolveSdkSetup: (() => void) | undefined
 const sdkCleanup = mock(async () => {})
 let hasConfig = true
 let externallyAddedConfig = false
-let resolveReconnect: ((result: ReturnType<typeof reconnectResult>) => void) | undefined
+type ReconnectResult = Awaited<ReturnType<typeof mcpClient.reconnectMcpServerImpl>>
+let resolveReconnect: ((result: ReconnectResult) => void) | undefined
 const cleanup = mock(async () => {})
 const clearServerCache = mock(async () => {})
+const serverConfig = {
+  type: 'sse',
+  url: 'https://example.com/mcp',
+  scope: 'user',
+} satisfies ScopedMcpServerConfig
+const sdkConfig = { type: 'sdk', name: 'test-server' } satisfies McpSdkServerConfig
+
+function promptCommand(name: string): Command {
+  return {
+    type: 'prompt',
+    name,
+    description: 'Echo the prompt arguments',
+    source: 'mcp',
+    isMcp: true,
+    progressMessage: 'running',
+    contentLength: 0,
+    async getPromptForCommand(args) {
+      return [{ type: 'text', text: args }]
+    },
+  }
+}
 
 function reconnectResult(
   client: MCPServerConnection = connectedClient(),
   withAssets = false,
-) {
+): ReconnectResult {
   return {
-    name: 'test-server',
     client,
-    tools: withAssets ? [{ name: 'mcp__test-server__lookup' } as Tool] : [],
+    tools: withAssets ? [{ ...MCPTool, name: 'mcp__test-server__lookup' }] : [],
     commands: withAssets
-      ? [{ name: 'mcp__test-server__prompt', description: '', argumentHint: '' }]
+      ? [promptCommand('mcp__test-server__prompt')]
       : [],
     resources: withAssets
       ? [{
@@ -56,9 +84,9 @@ function connectedClient(): ConnectedMCPServer {
   return {
     name: 'test-server',
     type: 'connected',
-    client: {} as ConnectedMCPServer['client'],
+    client: new Client({ name: 'test-server', version: '1' }),
     capabilities: {},
-    config: { type: 'sse', url: 'https://example.com/mcp' },
+    config: serverConfig,
     cleanup,
   }
 }
@@ -67,7 +95,7 @@ function failedClient(): MCPServerConnection {
   return {
     name: 'test-server',
     type: 'failed',
-    config: { type: 'sse', url: 'https://example.com/mcp' },
+    config: serverConfig,
     error: 'reconnect failed',
   }
 }
@@ -75,28 +103,30 @@ function failedClient(): MCPServerConnection {
 mock.module('../services/mcp/client.js', () => ({
   ...mcpClient,
   reconnectMcpServerImpl: () =>
-    new Promise<ReturnType<typeof reconnectResult>>(resolve => {
+    new Promise<ReconnectResult>(resolve => {
       resolveReconnect = resolve
     }),
   clearServerCache,
-  setupSdkMcpClients: async () => {
+  setupSdkMcpClients: async (): ReturnType<typeof mcpClient.setupSdkMcpClients> => {
     await new Promise<void>(resolve => { resolveSdkSetup = resolve })
     return {
-      clients: [{ ...connectedClient(), cleanup: sdkCleanup }],
-      tools: [{ name: 'unprefixed-sdk-tool', mcpInfo: { serverName: 'test-server', toolName: 'sdk' } } as Tool],
+      clients: [{
+        ...connectedClient(),
+        config: { ...sdkConfig, scope: 'dynamic' },
+        cleanup: sdkCleanup,
+      }],
+      tools: [{
+        ...MCPTool,
+        name: 'unprefixed-sdk-tool',
+        mcpInfo: { serverName: 'test-server', toolName: 'sdk' },
+      }],
     }
   },
 }))
 
 mock.module('../services/mcp/config.js', () => ({
   ...mcpConfig,
-  getMcpConfigByName: () =>
-    hasConfig
-      ? {
-          type: 'sse',
-          url: 'https://example.com/mcp',
-        }
-      : undefined,
+  getMcpConfigByName: () => hasConfig ? serverConfig : null,
   isMcpServerDisabled: () => isDisabled,
   isMcpServerDisabledForExecution: () => isDisabled,
   setMcpServerEnabled: (_name: string, enabled: boolean) => {
@@ -121,22 +151,21 @@ function startHeadless(input: Stream<string>, initialClient?: MCPServerConnectio
     ...state,
     mcp: {
       ...state.mcp,
+      pluginReconnectKey: 11,
       clients: [
         initialClient ?? {
           name: 'test-server',
           type: 'disabled',
-          config: { type: 'sse', url: 'https://example.com/mcp' },
+          config: serverConfig,
         },
         {
           name: 'other-server',
           type: 'pending',
-          config: { type: 'stdio', command: 'other' },
+          config: { type: 'stdio', command: 'other', args: [], scope: 'dynamic' },
         },
       ],
-      tools: [{ name: 'mcp__test-server__old', isReadOnly: () => true } as Tool],
-      commands: [
-        { name: 'mcp__test-server__old', description: '', argumentHint: '' },
-      ],
+      tools: [{ ...MCPTool, name: 'mcp__test-server__old', isReadOnly: () => true }],
+      commands: [promptCommand('mcp__test-server__old')],
       resources: { 'test-server': [] },
     },
   }
@@ -146,21 +175,21 @@ function startHeadless(input: Stream<string>, initialClient?: MCPServerConnectio
     [],
     initialTools,
     [],
-    (() => undefined) as unknown as CanUseToolFn,
-    sdkSetupEnabled ? { 'test-server': { type: 'sdk', name: 'test-server' } } : {},
+    async () => { throw new Error('MCP controls must not invoke tools') },
+    sdkSetupEnabled ? { 'test-server': sdkConfig } : {},
     () => state,
     update => {
       state = update(state)
     },
     [],
-    { outputFormat: 'stream-json' },
+    streamJsonOptions,
   )
   return { io, output, getState: () => state, setState: (next: typeof state) => { state = next } }
 }
 
-async function nextControlResponse(output: AsyncIterable<unknown>) {
+async function nextControlResponse(output: AsyncIterable<StdoutMessage>) {
   for await (const message of output) {
-    if ((message as { type?: string }).type === 'control_response') return message
+    if (message.type === 'control_response') return message
   }
   throw new Error('Missing control response')
 }
@@ -190,6 +219,85 @@ afterAll(() => {
 })
 
 describe('headless MCP reconnect races', () => {
+  test('mcp_clear_auth reports failure without reconnecting and accepts a successful retry', async () => {
+    const auth = await import('../services/mcp/auth.js')
+    const client = await import('../services/mcp/client.js')
+    using revoke = spyOn(auth, 'revokeServerTokens').mockResolvedValueOnce(false).mockResolvedValue(true)
+    using reconnect = spyOn(client, 'reconnectMcpServerImpl').mockResolvedValue(reconnectResult(connectedClient(), true))
+    const input = new Stream<string>()
+    const { output, getState } = startHeadless(input, connectedClient())
+    const next = await controlReader(output)
+    const original = getState().mcp
+    const request = { subtype: 'mcp_clear_auth', serverName: 'test-server' }
+    try {
+      enqueueControl(input, 'clear', request)
+      expect(await next()).toMatchObject({
+        response: {
+          request_id: 'clear', subtype: 'error',
+          error: 'Could not clear authentication for test-server.',
+        },
+      })
+      expect(revoke).toHaveBeenCalledWith('test-server', serverConfig)
+      expect(reconnect).not.toHaveBeenCalled()
+      expect(getState().mcp).toBe(original)
+
+      enqueueControl(input, 'retry', request)
+      expect(await next()).toMatchObject({ response: { request_id: 'retry', subtype: 'success' } })
+      expect(revoke).toHaveBeenCalledTimes(2)
+      expect(reconnect).toHaveBeenCalledTimes(1)
+      expect(reconnect).toHaveBeenCalledWith('test-server', serverConfig)
+      expect(getState().mcp.tools.map(tool => tool.name)).toEqual(['mcp__test-server__lookup'])
+    } finally {
+      input.done()
+    }
+  })
+
+  test('mcp_status reports both legacy and explicit stdio without exposing the environment', async () => {
+    const input = new Stream<string>()
+    const { output } = startHeadless(input, {
+      name: 'legacy',
+      type: 'pending',
+      config: {
+        command: 'legacy',
+        args: ['--stdio'],
+        scope: 'project',
+        env: { FIXTURE: 'private' },
+      },
+    })
+    try {
+      enqueueControl(input, 'stdio-status', { subtype: 'mcp_status' })
+      const status = await nextControlResponse(output)
+      expect(status).toHaveProperty('response.response.mcpServers.0.config', {
+        type: 'stdio', command: 'legacy', args: ['--stdio'],
+      })
+      expect(status).toHaveProperty('response.response.mcpServers.1.config', {
+        type: 'stdio', command: 'other', args: [],
+      })
+    } finally {
+      input.done()
+    }
+  })
+
+  test('mcp_status keeps IDE config private even with leftover stdio fields', async () => {
+    const input = new Stream<string>()
+    const ide = {
+      type: 'ws-ide',
+      url: 'ws://localhost',
+      ideName: 'fixture',
+      scope: 'local',
+    } satisfies ScopedMcpServerConfig
+    const config = { ...ide, command: 'previous-command', args: ['--stdio'] }
+    const { output } = startHeadless(input, { name: 'ide', type: 'pending', config })
+    try {
+      enqueueControl(input, 'ide-status', { subtype: 'mcp_status' })
+      const status = await nextControlResponse(output)
+      expect(status).toHaveProperty('response.response.mcpServers.0.name', 'ide')
+      expect(status).toHaveProperty('response.response.mcpServers.0.config', undefined)
+    } finally {
+      input.done()
+    }
+  })
+
   test('reconnect sees a config added externally after this CLI started', async () => {
     hasConfig = false
     externallyAddedConfig = true
@@ -197,7 +305,7 @@ describe('headless MCP reconnect races', () => {
     const { output, getState } = startHeadless(input, {
       name: 'unrelated-server',
       type: 'pending',
-      config: { type: 'stdio', command: 'unrelated' },
+      config: { type: 'stdio', command: 'unrelated', args: [], scope: 'project' },
     })
     input.enqueue(`${JSON.stringify({
       type: 'control_request',
@@ -234,6 +342,7 @@ describe('headless MCP reconnect races', () => {
     })
     expect(cleanup).toHaveBeenCalledTimes(1)
     expect(clearServerCache).not.toHaveBeenCalled()
+    expect(getState().mcp.pluginReconnectKey).toBe(11)
     expect(getState().mcp.clients[0]?.type).toBe('disabled')
     expect(getState().mcp.clients[1]?.name).toBe('other-server')
     input.done()
@@ -316,10 +425,7 @@ describe('headless MCP reconnect races', () => {
       type: 'control_response',
       response: { request_id: 'toggle-disable', subtype: 'success' },
     })
-    expect(clearServerCache).toHaveBeenCalledWith(
-      'test-server',
-      { type: 'sse', url: 'https://example.com/mcp' },
-    )
+    expect(clearServerCache).toHaveBeenCalledWith('test-server', serverConfig)
     expect(getState().mcp.clients[0]?.type).toBe('disabled')
     expect(getState().mcp.clients[1]?.name).toBe('other-server')
     input.done()
@@ -349,6 +455,7 @@ describe('headless MCP reconnect races', () => {
       response: { request_id: requestId, subtype: 'success' },
     })
     expect(getState().mcp.clients[0]?.type).toBe('connected')
+    expect(getState().mcp.pluginReconnectKey).toBe(11)
     expect(getState().mcp.tools).toHaveLength(1)
     expect(getState().mcp.commands).toHaveLength(1)
     expect(getState().mcp.resources['test-server']).toHaveLength(1)
@@ -383,6 +490,7 @@ describe('headless MCP reconnect races', () => {
       },
     })
     expect(getState().mcp.clients[0]?.type).toBe('failed')
+    expect(getState().mcp.pluginReconnectKey).toBe(11)
     input.done()
   })
 })
@@ -395,14 +503,7 @@ test.each(['mcp_reconnect', 'mcp_toggle'] as const)(
     cleanup.mockImplementationOnce(() => cleanupFinished)
     const input = new Stream<string>()
     const { output, getState } = startHeadless(input)
-    const iterator = output[Symbol.asyncIterator]()
-    const nextResponse = async () => {
-      while (true) {
-        const { value, done } = await iterator.next()
-        if (done) throw new Error('Missing control response')
-        if (value.type === 'control_response') return value
-      }
-    }
+    const nextResponse = await controlReader(output)
     try {
       input.enqueue(`${JSON.stringify({
         type: 'control_request',
@@ -437,6 +538,7 @@ test.each(['mcp_reconnect', 'mcp_toggle'] as const)(
       finishCleanup()
       await cleanupFinished
       await Bun.sleep(0)
+      expect(getState().mcp.pluginReconnectKey).toBe(11)
       expect(getState().mcp.clients[0]).toBe(newer)
       expect(getState().mcp.tools).toHaveLength(1)
       expect(getState().mcp.commands).toHaveLength(1)
@@ -448,15 +550,20 @@ test.each(['mcp_reconnect', 'mcp_toggle'] as const)(
   },
 )
 
-async function controlReader(output: AsyncIterable<unknown>) {
+async function controlReader(output: AsyncIterable<StdoutMessage>) {
   const iterator = output[Symbol.asyncIterator]()
   return async () => {
     while (true) {
-      const { value, done } = await iterator.next()
-      if (done) throw new Error('Missing control response')
-      if ((value as { type?: string }).type === 'control_response') return value
+      const next = await iterator.next()
+      if (next.done === true) throw new Error('Missing control response')
+      if (next.value.type === 'control_response') return next.value
     }
   }
+}
+
+function toolNames({ response }: SDKControlResponse) {
+  if (response.subtype === 'error') throw new Error(response.error)
+  return z.array(z.string()).parse(response.response?.toolNames)
 }
 
 function enqueueControl(input: Stream<string>, requestId: string, request: Record<string, unknown>) {
@@ -465,7 +572,7 @@ function enqueueControl(input: Stream<string>, requestId: string, request: Recor
 
 test('removes startup and dynamic tools after disable and restores only fresh tools on enable', async () => {
   const input = new Stream<string>()
-  const { output } = startHeadless(input, connectedClient(), [{ name: 'mcp__test-server__startup' } as Tool])
+  const { output } = startHeadless(input, connectedClient(), [{ ...MCPTool, name: 'mcp__test-server__startup' }])
   const next = await controlReader(output)
   try {
     enqueueControl(input, 'reconnect', { subtype: 'mcp_reconnect', serverName: 'test-server' })
@@ -475,21 +582,21 @@ test('removes startup and dynamic tools after disable and restores only fresh to
     enqueueControl(input, 'disable', { subtype: 'mcp_toggle', serverName: 'test-server', enabled: false })
     await next()
     enqueueControl(input, 'disabled-pool', { subtype: 'get_context_usage', estimateOnly: true })
-    const disabled = await next() as { response: { response: { toolNames: string[] } } }
-    expect(disabled.response.response.toolNames.filter(name => name.startsWith('mcp__test-server__'))).toEqual([])
+    const disabled = toolNames(await next())
+    expect(disabled.filter(name => name.startsWith('mcp__test-server__'))).toEqual([])
     enqueueControl(input, 'enable', { subtype: 'mcp_toggle', serverName: 'test-server', enabled: true })
     await Bun.sleep(0)
     resolveReconnect?.(reconnectResult(connectedClient(), true))
     await next()
     enqueueControl(input, 'enabled-pool', { subtype: 'get_context_usage', estimateOnly: true })
-    const enabled = await next() as { response: { response: { toolNames: string[] } } }
-    expect(enabled.response.response.toolNames.filter(name => name.startsWith('mcp__test-server__'))).toEqual(['mcp__test-server__lookup'])
+    const enabled = toolNames(await next())
+    expect(enabled.filter(name => name.startsWith('mcp__test-server__'))).toEqual(['mcp__test-server__lookup'])
   } finally { input.done() }
 })
 
 test('invalidates a pending connection when disabling without a connected client', async () => {
   const input = new Stream<string>()
-  const { output } = startHeadless(input, { name: 'test-server', type: 'pending', config: connectedClient().config })
+  const { output } = startHeadless(input, { name: 'test-server', type: 'pending', config: serverConfig })
   enqueueControl(input, 'disable-pending', { subtype: 'mcp_toggle', serverName: 'test-server', enabled: false })
   await nextControlResponse(output)
   expect(clearServerCache).toHaveBeenCalledTimes(1)
@@ -520,8 +627,8 @@ test('filters a late initialization result from tool assembly and status after p
   await next()
   setState(lateState)
   enqueueControl(input, 'late-pool', { subtype: 'get_context_usage', estimateOnly: true })
-  const pool = await next() as { response: { response: { toolNames: string[] } } }
-  expect(pool.response.response.toolNames.filter(name => name.startsWith('mcp__test-server__'))).toEqual([])
+  const pool = toolNames(await next())
+  expect(pool.filter(name => name.startsWith('mcp__test-server__'))).toEqual([])
   enqueueControl(input, 'late-status', { subtype: 'mcp_status' })
   expect(await next()).toMatchObject({ response: { response: { mcpServers: [
     { name: 'test-server', status: 'disabled' }, { name: 'other-server' },
@@ -547,7 +654,6 @@ test.each([false, true])('cleans SDK tools and transports when initialization fi
   expect(sdkCleanup).toHaveBeenCalledTimes(1)
   expect(getState().mcp.tools.some(tool => tool.mcpInfo?.serverName === 'test-server')).toBe(false)
   enqueueControl(input, 'sdk-pool', { subtype: 'get_context_usage', estimateOnly: true })
-  const pool = await next() as { response: { response: { toolNames: string[] } } }
-  expect(pool.response.response.toolNames).not.toContain('unprefixed-sdk-tool')
+  expect(toolNames(await next())).not.toContain('unprefixed-sdk-tool')
   input.done()
 })

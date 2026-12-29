@@ -17,7 +17,7 @@ type Props = {
   onSelectTool: (tool: Tool, index: number) => void;
   onBack: () => void;
 };
-export function MCPToolListView(t0) {
+export function MCPToolListView(t0: Props) {
   const $ = _c(21);
   const {
     server,
@@ -49,12 +49,12 @@ export function MCPToolListView(t0) {
     }
     t1 = t2;
   }
-  const serverTools = t1;
+  const serverTools: Tool[] = t1;
   let t2;
   if ($[4] !== server.name || $[5] !== serverTools) {
     let t3;
     if ($[7] !== server.name) {
-      t3 = (tool, index) => {
+      t3 = (tool: Tool, index: number) => {
         const toolName = getMcpDisplayName(tool.name, server.name);
         const fullDisplayName = tool.userFacingName ? tool.userFacingName({}) : toolName;
         const displayName = extractMcpToolDisplayName(fullDisplayName);
@@ -104,8 +104,8 @@ export function MCPToolListView(t0) {
   const t6 = `${t4} ${t5}`;
   let t7;
   if ($[11] !== onBack || $[12] !== onSelectTool || $[13] !== serverTools || $[14] !== toolOptions) {
-    t7 = serverTools.length === 0 ? <Text dimColor={true}>No tools available</Text> : <Select options={toolOptions} onChange={value => {
-      const index_0 = parseInt(value);
+    t7 = serverTools.length === 0 ? <Text dimColor={true}>No tools available</Text> : <Select<string> options={toolOptions} onChange={value => {
+      const index_0 = parseInt(value, 10);
       const tool_0 = serverTools[index_0];
       if (tool_0) {
         onSelectTool(tool_0, index_0);

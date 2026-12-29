@@ -6,7 +6,7 @@
  */
 
 import { isPaneBackend, type PaneBackendType } from './swarm/backends/types.js'
-import { readTeamFile } from './swarm/teamHelpers.js'
+import { readTeamFile, type TeamFile } from './swarm/teamHelpers.js'
 
 export type TeamSummary = {
   name: string
@@ -33,11 +33,10 @@ export type TeammateStatus = {
 }
 
 /**
- * Get detailed teammate statuses for a team
- * Reads isActive from config to determine status
+ * Pass a snapshot when the caller also needs the original member identities.
  */
-export function getTeammateStatuses(teamName: string): TeammateStatus[] {
-  const teamFile = readTeamFile(teamName)
+export function getTeammateStatuses(team: string | TeamFile | null): TeammateStatus[] {
+  const teamFile = typeof team === 'string' ? readTeamFile(team) : team
   if (!teamFile) {
     return []
   }

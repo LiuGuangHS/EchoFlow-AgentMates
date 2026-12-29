@@ -9,8 +9,8 @@ import { isWorkspaceDocumentFile, workspaceMediaKind } from './fileCapabilities'
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { sessionsApi } from '../api/sessions'
 import { workspaceOpen } from './workspace/openTarget'
-import { openLocalFileWithSystem, phoneFileTarget, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
-import { isPhoneWorkspaceMode } from './phoneWorkspace'
+import { openLocalFileWithSystem, openPhoneWorkspaceFile, reportOpenFailure, resolveAbsoluteOpenPath } from './systemFileOpen'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from './phoneWorkspace'
 import { isWorkspaceFileMissing } from './workspaceFileStats'
 import { classifyPreviewLink, type PreviewLinkTarget } from './previewLinkRouter'
 
@@ -61,6 +61,13 @@ export function rejectRemoteFileUrl(href: PreviewLinkTarget): boolean {
 
 export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boolean {
   if (rejectRemoteFileUrl(href)) return true
+  if (isPhoneWorkspaceMode()) {
+    const { path, line, column, url } = classifyPreviewLink(href)
+    if (path) openPhoneWorkspaceFile(sessionId, path, line ? { line, column } : undefined)
+    else if (url) getPhoneWorkspace()?.openExternal(url)
+    else return false
+    return true
+  }
   const serverBaseUrl = getServerBaseUrl()
   const signal = connectionSignal()
   const { fileLinkAction } = useWorkbenchPreferences.getState()
@@ -107,11 +114,6 @@ export function openPreviewLink(href: PreviewLinkTarget, sessionId: string): boo
 
   function routeFile(path: string, preview?: () => string | null, checkDocument = false) {
     if (!path.trim() || path.includes('\0') || /^[\\/]{2}/.test(path)) return reportOpenFailure(path)
-    if (isPhoneWorkspaceMode()) {
-      const target = phoneFileTarget(sessionId, path)
-      if (!target) return reportOpenFailure(path)
-      return target.open()
-    }
     void openFile(path, preview, checkDocument).catch(() => {
       if (!signal.aborted) reportOpenFailure(path)
     })

@@ -4,7 +4,7 @@ import { useTranslation } from '../../i18n'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
-import { listPendingPermissions, useChatStore, type PendingPermission } from '../../stores/chatStore'
+import { getPendingPermission, listPendingPermissions, permissionSource, useChatStore, type PendingPermission } from '../../stores/chatStore'
 import { AskUserQuestion } from './AskUserQuestion'
 import { PermissionDialog } from './PermissionDialog'
 import { isExitPlanModeTool } from './PlanModePreview'
@@ -54,7 +54,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
     setDetailOpen(false)
     setReasonOpen(false)
     setReason('')
-  }, [requestId])
+  }, [sessionId, requestId])
 
   if (!current) return null
 
@@ -74,14 +74,18 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
     title = t('permission.planReadyTitle')
     detail = current.description ?? ''
   } else {
-    title = getPermissionTitle(current.toolName, current.input, t, current.displayName)
+    title = getPermissionTitle(current.toolName, current.input, t, current.displayName, current.agentId)
     detail = extractToolDetails(current.toolName, current.input, t).primary || current.description || current.toolName
   }
 
+  const source = permissionSource(current)
+  if (kind !== 'tool' && source) title += ` · ${source}`
+  const canDecide = () => !current.submitting &&
+    getPendingPermission(useChatStore.getState().sessions[sessionId], current.requestId) === current
   const submitReason = (event: FormEvent) => {
     event.preventDefault()
     const message = reason.trim()
-    if (current.submitting || !message) return
+    if (!canDecide() || !message) return
     respondToPermission(sessionId, current.requestId, false, { denyMessage: message })
   }
 
@@ -104,6 +108,9 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
               <span className="shrink-0 text-[12px] tabular-nums text-[var(--color-on-warning-container)]">{position}</span>
             ) : null}
           </div>
+          {kind === 'tool' && current.displayName && !current.agentId && (
+            <p className="break-all font-mono text-xs text-[var(--color-text-secondary)]">{current.requestId}</p>
+          )}
           {detail ? (
             <p
               className={`mt-0.5 line-clamp-2 break-words text-[12px] leading-[1.5] text-[var(--color-text-secondary)] ${
@@ -127,7 +134,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
               size="lg"
               block
               disabled={current.submitting}
-              onClick={() => respondToPermission(sessionId, current.requestId, false)}
+              onClick={() => canDecide() && respondToPermission(sessionId, current.requestId, false)}
             >
               {t('permission.deny')}
             </Button>
@@ -136,7 +143,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
               size="lg"
               block
               disabled={current.submitting}
-              onClick={() => respondToPermission(sessionId, current.requestId, true)}
+              onClick={() => canDecide() && respondToPermission(sessionId, current.requestId, true)}
             >
               {t('permission.allow')}
             </Button>
@@ -150,7 +157,7 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
                 variant="ghost"
                 size="md"
                 disabled={current.submitting}
-                onClick={() => respondToPermission(sessionId, current.requestId, true, { rule: 'always' })}
+                onClick={() => canDecide() && respondToPermission(sessionId, current.requestId, true, { rule: 'always' })}
               >
                 {current.allowAlwaysLabel ?? t('permission.allowForSession')}
               </Button>
@@ -208,15 +215,19 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
         contentClassName="p-3"
       >
         {kind === 'question' ? (
-          <AskUserQuestion sessionId={sessionId} toolUseId={current.toolUseId ?? current.requestId} input={current.input} />
+          <AskUserQuestion sessionId={sessionId} requestId={current.requestId}
+            agentId={current.agentId} displayName={current.displayName}
+            toolUseId={current.toolUseId ?? current.requestId} input={current.input} />
         ) : (
           <PermissionDialog
+            key={JSON.stringify([sessionId, current.requestId])}
             sessionId={sessionId}
             requestId={current.requestId}
             toolName={current.toolName}
             input={current.input}
             description={current.description}
             displayName={current.displayName}
+            agentId={current.agentId}
           />
         )}
       </MobileBottomSheet>

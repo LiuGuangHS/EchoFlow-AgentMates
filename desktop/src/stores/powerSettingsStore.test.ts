@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from '../lib/desktopHost/browserHost'
-import { LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../lib/persistenceMigrations'
 import { PREVENT_SLEEP_STORAGE_KEY } from '../lib/preventSleepPreference'
 import { usePowerSettingsStore } from './powerSettingsStore'
@@ -16,6 +16,38 @@ describe('desktop power preference', () => {
     usePowerSettingsStore.setState({ preventSleepWhileRunning: false, saving: false, error: false })
   })
   afterEach(() => { Reflect.deleteProperty(window, 'desktopHost'); vi.restoreAllMocks() })
+
+  it('restores the old opt-in during a failed copy and on the successful next launch', async () => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.preventSleep, '1')
+    const report = runDesktopPersistenceMigrations({
+      getItem: localStorage.getItem.bind(localStorage),
+      removeItem: localStorage.removeItem.bind(localStorage),
+      setItem(key, value) {
+        if (key === PREVENT_SLEEP_STORAGE_KEY) throw new Error('quota')
+        localStorage.setItem(key, value)
+      },
+    })
+    expect(report.failedKeys).toContain(PREVENT_SLEEP_STORAGE_KEY)
+    await usePowerSettingsStore.getState().restore()
+    expect(usePowerSettingsStore.getState().preventSleepWhileRunning).toBe(true)
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBeNull()
+    runDesktopPersistenceMigrations()
+    await usePowerSettingsStore.getState().restore()
+    expect(setEnabled.mock.calls).toEqual([[true], [true]])
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBe('1')
+  })
+
+  it.each(['pending', 'unknown', '1'])('does not restore a missing opt-in under marker %s', async state => {
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.preventSleep, '1')
+    localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + PREVENT_SLEEP_STORAGE_KEY, state)
+    await usePowerSettingsStore.getState().restore()
+    expect(setEnabled).toHaveBeenCalledExactlyOnceWith(false)
+    if (state !== '1') {
+      await expect(usePowerSettingsStore.getState().setPreventSleepWhileRunning(true)).rejects.toThrow()
+      expect(setEnabled).toHaveBeenCalledTimes(1)
+      expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBeNull()
+    }
+  })
 
   it('restores an old install as off and restores an opt-in after restart', async () => {
     await usePowerSettingsStore.getState().restore()

@@ -9,7 +9,7 @@ import {
   IMAGE_TARGET_RAW_SIZE,
 } from '../constants/apiLimits.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import { getImageProcessor } from '../tools/FileReadTool/imageProcessor.js'
+import * as imageProcessor from '../tools/FileReadTool/imageProcessor.js'
 import { quote } from './bash/shellQuote.js'
 import { createPrivateStorageTempDirectory } from './cachePaths.js'
 import { logForDebugging } from './debug.js'
@@ -19,6 +19,7 @@ import {
   detectImageFormatFromBase64,
   type ImageDimensions,
   maybeResizeAndDownsampleImageBuffer,
+  readImageHeaderDimensions,
 } from './imageResizer.js'
 import { logError } from './log.js'
 
@@ -75,6 +76,34 @@ export type ImageWithDimensions = {
   dimensions?: ImageDimensions
 }
 
+async function getNativeClipboard() {
+  const plugin = imageProcessor.loadNativeImageModule()
+  if (!plugin || (typeof plugin !== 'object' && typeof plugin !== 'function') ||
+      !('getNativeModule' in plugin) || typeof plugin.getNativeModule !== 'function') {
+    throw new Error('Native clipboard module unavailable')
+  }
+  const clipboard: unknown = await plugin.getNativeModule()
+  if (!clipboard || typeof clipboard !== 'object') throw new Error('Native clipboard unavailable')
+  return clipboard
+}
+
+function readClipboardPng(value: unknown) {
+  if (!value || typeof value !== 'object' || !('png' in value) || !imageProcessor.isPngBuffer(value.png)) {
+    throw new Error('Invalid native clipboard PNG')
+  }
+  const dimensions = readImageHeaderDimensions(value.png)
+  if (!dimensions || !('width' in value) || !('height' in value) ||
+      dimensions.width !== value.width || dimensions.height !== value.height ||
+      dimensions.width > IMAGE_MAX_WIDTH || dimensions.height > IMAGE_MAX_HEIGHT ||
+      !('originalWidth' in value) || typeof value.originalWidth !== 'number' ||
+      !Number.isSafeInteger(value.originalWidth) || value.originalWidth < dimensions.width ||
+      !('originalHeight' in value) || typeof value.originalHeight !== 'number' ||
+      !Number.isSafeInteger(value.originalHeight) || value.originalHeight < dimensions.height) {
+    throw new Error('Invalid native clipboard dimensions')
+  }
+  return { png: value.png, ...dimensions, originalWidth: value.originalWidth, originalHeight: value.originalHeight }
+}
+
 /**
  * Check if clipboard contains an image without retrieving it.
  */
@@ -90,13 +119,14 @@ export async function hasImageInClipboard(): Promise<boolean> {
     // when the module/export is missing. Catch a throw too: it would surface
     // as an unhandled rejection in useClipboardImageHint's setTimeout.
     try {
-      const { getNativeModule } = await import('image-processor-napi')
-      const hasImage = getNativeModule()?.hasClipboardImage
-      if (hasImage) {
-        return hasImage()
+      const clipboard = await getNativeClipboard()
+      if ('hasClipboardImage' in clipboard && typeof clipboard.hasClipboardImage === 'function') {
+        const hasImage: unknown = await clipboard.hasClipboardImage()
+        if (typeof hasImage === 'boolean') return hasImage
+        throw new Error('Invalid native clipboard image check')
       }
     } catch (e) {
-      logError(e as Error)
+      logError(e)
     }
   }
   const result = await execFileNoThrowWithCwd('osascript', [
@@ -119,21 +149,19 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     getFeatureValue_CACHED_MAY_BE_STALE('tengu_collage_kaleidoscope', true)
   ) {
     try {
-      const { getNativeModule } = await import('image-processor-napi')
-      const readClipboard = getNativeModule()?.readClipboardImage
-      if (!readClipboard) {
+      const clipboard = await getNativeClipboard()
+      if (!('readClipboardImage' in clipboard) || typeof clipboard.readClipboardImage !== 'function') {
         throw new Error('native clipboard reader unavailable')
       }
-      const native = readClipboard(IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT)
-      if (!native) {
-        return null
-      }
+      const result: unknown = await clipboard.readClipboardImage(IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT)
+      if (result === null) return null
+      const native = readClipboardPng(result)
       // The native path caps dimensions but not file size. A complex
       // 2000×2000 PNG can still exceed the 3.75MB raw / 5MB base64 API
       // limit — for that edge case, run through the same size-cap that
       // the osascript path uses (degrades to JPEG if needed). Cheap if
       // already under: just a sharp metadata read.
-      const buffer: Buffer = native.png
+      const buffer = native.png
       if (buffer.length > IMAGE_TARGET_RAW_SIZE) {
         const resized = await maybeResizeAndDownsampleImageBuffer(
           buffer,
@@ -163,7 +191,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
         },
       }
     } catch (e) {
-      logError(e as Error)
+      logError(e)
       // Fall through to osascript fallback.
     }
   }
@@ -201,7 +229,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
       imageBuffer[0] === 0x42 &&
       imageBuffer[1] === 0x4d
     ) {
-      const sharp = await getImageProcessor()
+      const sharp = await imageProcessor.getImageProcessor()
       imageBuffer = await sharp(imageBuffer).png().toBuffer()
     }
 
@@ -380,7 +408,7 @@ export async function tryReadImageFromPath(
     imageBuffer[0] === 0x42 &&
     imageBuffer[1] === 0x4d
   ) {
-    const sharp = await getImageProcessor()
+    const sharp = await imageProcessor.getImageProcessor()
     imageBuffer = await sharp(imageBuffer).png().toBuffer()
   }
 

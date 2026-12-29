@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WorkspaceDiffSurfaceProps } from '../workspace/WorkspaceDiffSurface'
 
 const reviewApi = vi.hoisted(() => ({
+  getRevision: vi.fn(),
   getStatus: vi.fn(),
   getDiff: vi.fn(),
   stage: vi.fn(),
@@ -185,6 +186,7 @@ beforeEach(() => {
   useWorkspaceStore.setState({ bySession: {}, sideWidth: 860, bottomHeight: 420 })
   useWorkspaceReviewStore.setState({ byKey: {} })
   for (const mock of Object.values(reviewApi)) mock.mockReset()
+  reviewApi.getRevision.mockRejectedValue(new Error('Offline revision probe'))
   reviewApi.getStatus.mockResolvedValue(status())
   reviewApi.getDiff.mockImplementation((_session: string, _source: unknown, path: string) =>
     Promise.resolve(diffFor(path)))
@@ -333,6 +335,48 @@ describe('comparison picker', () => {
 })
 
 describe('bulk actions', () => {
+  it('excludes index-only changes from the all-uncommitted discard count and request', async () => {
+    const source = { kind: 'uncommitted' } as const
+    reviewApi.getStatus.mockResolvedValue(status({
+      source,
+      files: [
+        file(STAGED_FILE, { status: 'deleted', staged: true, unstaged: false }),
+        file(MODIFIED, { staged: true }),
+        file('missing.ts', { status: 'deleted' }),
+        file(UNTRACKED, { status: 'untracked' }),
+        file('ignored', { sessionOnly: true }),
+      ],
+    }))
+    reviewApi.revert.mockResolvedValue(writeResult())
+    await renderReview({ source })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard all' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveTextContent('2 file(s)')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Discard changes' }))
+    await settle()
+    expect(reviewApi.revert).toHaveBeenCalledTimes(1)
+    expect(reviewApi.revert).toHaveBeenCalledWith(SESSION, {
+      source, snapshot: 'snap-1', paths: [MODIFIED, 'missing.ts'],
+    })
+  })
+
+  it('offers only unstage for an index-only file and disables discard all without tracked worktree edits', async () => {
+    const source = { kind: 'uncommitted' } as const
+    reviewApi.getStatus.mockResolvedValue(status({
+      source,
+      files: [file(STAGED_FILE, { staged: true, unstaged: false }), file(UNTRACKED, { status: 'untracked' })],
+    }))
+    await renderReview({ source })
+
+    const staged = within(screen.getByTestId(`workspace-review-section-${STAGED_FILE}`))
+    expect(staged.queryByRole('button', { name: 'Discard changes' })).toBeNull()
+    expect(staged.getByRole('button', { name: 'Unstage file' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Discard all' })).toBeDisabled()
+    const untracked = within(screen.getByTestId(`workspace-review-section-${UNTRACKED}`))
+    expect(untracked.getByRole('button', { name: 'Discard changes' })).toBeEnabled()
+  })
+
   it('stages every changed file, untracked ones included', async () => {
     // Staging an untracked file is additive and reversible — it is exactly what
     // "stage all" means in every Git client.
@@ -793,6 +837,146 @@ describe('toolbar density', () => {
   it('matches the shared workbench bar height', async () => {
     await renderReview()
     expect((await screen.findByTestId('workspace-review-toolbar')).className).toContain('h-10')
+  })
+})
+
+describe('discard confirmation lifetime', () => {
+  function requestDiscard(scope: 'file' | 'bulk') {
+    const button = scope === 'bulk'
+      ? screen.getByTestId('workspace-review-revert-all')
+      : within(screen.getByTestId(`workspace-review-section-${MODIFIED}`)).getByRole('button', { name: 'Discard changes' })
+    fireEvent.click(button)
+    return within(screen.getByRole('dialog')).getByRole('button', { name: 'Discard changes' })
+  }
+
+  beforeEach(() => {
+    reviewApi.getStatus.mockResolvedValue(status({ writeSnapshot: 'git-1' }))
+    reviewApi.revert.mockResolvedValue(writeResult())
+  })
+
+  it.each(['file', 'bulk'] as const)('requires a new %s decision when focus refresh changes a restore into a deletion', async (scope) => {
+    reviewApi.getRevision.mockResolvedValue(status())
+    await renderReview()
+    const confirm = requestDiscard(scope)
+    expect(screen.getByRole('dialog')).toHaveTextContent('recoverable copy')
+
+    const refreshed = status({
+      snapshot: 'view-2',
+      writeSnapshot: 'git-2',
+      files: [file(MODIFIED, { status: 'untracked' }), file(STAGED_FILE)],
+      untracked: [MODIFIED],
+    })
+    reviewApi.getRevision.mockResolvedValue(refreshed)
+    reviewApi.getStatus.mockResolvedValue(refreshed)
+    reviewApi.getDiff.mockImplementation(async (_session, _source, path) => ({ ...diffFor(path), snapshot: 'view-2' }))
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    expect(reviewApi.getStatus).toHaveBeenCalledTimes(2)
+    fireEvent.click(confirm)
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    const freshConfirm = requestDiscard(scope)
+    if (scope === 'file') expect(screen.getByRole('dialog')).toHaveTextContent(`Will be deleted: ${MODIFIED}`)
+    else expect(screen.getByRole('dialog')).toHaveTextContent('1 file(s)')
+    fireEvent.click(freshConfirm)
+    await settle()
+    expect(reviewApi.revert).toHaveBeenCalledTimes(1)
+    expect(reviewApi.revert).toHaveBeenCalledWith(SESSION, {
+      source: { kind: 'unstaged' },
+      paths: scope === 'file' ? [MODIFIED] : [STAGED_FILE],
+      snapshot: 'git-2',
+    })
+  })
+
+  it.each([
+    ['display snapshot', status({ snapshot: 'view-2', writeSnapshot: 'git-1' })],
+    ['write snapshot', status({ writeSnapshot: 'git-2' })],
+    ['deletion plan', status({ writeSnapshot: 'git-1', untracked: [MODIFIED, UNTRACKED] })],
+  ] as const)('checks the %s at dispatch even before the next render', async (_field, next) => {
+    await renderReview()
+    const confirm = requestDiscard('bulk')
+    const [key, previous] = Object.entries(useWorkspaceReviewStore.getState().byKey)[0]!
+    act(() => {
+      useWorkspaceReviewStore.setState({ byKey: { [key]: { ...previous!, status: next } } })
+      confirm.click()
+    })
+    await settle()
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each(['session', 'tab', 'source', 'hidden'])('drops the dialog permanently across a %s change', async (change) => {
+    const tab = currentTab(openReviewTab())
+    const original = <WorkspaceReviewTab sessionId={SESSION} tab={tab} />
+    const view = render(original)
+    await settle()
+    requestDiscard('bulk')
+    const nextTab = { ...tab }
+    if (change === 'tab') nextTab.id = 'other-tab'
+    if (change === 'source') nextTab.source = { kind: 'uncommitted' }
+    view.rerender(<WorkspaceReviewTab sessionId={change === 'session' ? 'session-b' : SESSION} tab={nextTab} active={change !== 'hidden'} />)
+    await settle()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    view.rerender(original)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+  })
+
+  it('rejects a comparison change already committed to the workspace before the tab rerenders', async () => {
+    const { tabId } = await renderReview()
+    const confirm = requestDiscard('file')
+    act(() => {
+      useWorkspaceStore.getState().setReviewSource(SESSION, tabId, { kind: 'uncommitted' })
+      confirm.click()
+    })
+    await settle()
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('invalidates the old dialog during a status read and only allows a fresh decision after recovery', async () => {
+    await renderReview()
+    const confirm = requestDiscard('bulk')
+    let rejectStatus!: (error: Error) => void
+    reviewApi.getStatus.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectStatus = reject }))
+    act(() => { void useWorkspaceReviewStore.getState().load(SESSION, { kind: 'unstaged' }, { force: true }) })
+    fireEvent.click(confirm)
+    await act(async () => { rejectStatus(new Error('Status unavailable')) })
+    expect(reviewApi.revert).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText('Status unavailable')).toBeInTheDocument()
+    expect(screen.getByTestId('workspace-review-revert-all')).toBeDisabled()
+
+    fireEvent.click(screen.getByTestId('workspace-review-refresh'))
+    await settle()
+    fireEvent.click(requestDiscard('bulk'))
+    await settle()
+    expect(reviewApi.revert).toHaveBeenCalledTimes(1)
+    expect(reviewApi.revert).toHaveBeenCalledWith(SESSION, expect.objectContaining({ snapshot: 'git-1' }))
+  })
+
+  it('blocks a second discard during the write and waits for refresh and confirmation after server stale', async () => {
+    let finish!: (result: ReviewWriteResult) => void
+    reviewApi.revert.mockReturnValueOnce(new Promise<ReviewWriteResult>(resolve => { finish = resolve }))
+    await renderReview()
+    fireEvent.click(requestDiscard('bulk'))
+    try {
+      expect(screen.getByTestId('workspace-review-revert-all')).toBeDisabled()
+    } finally {
+      await act(async () => { finish(writeResult({ state: 'stale' })) })
+    }
+    expect(screen.getByTestId('workspace-review-stale')).toBeInTheDocument()
+    expect(screen.getByTestId('workspace-review-revert-all')).toBeDisabled()
+    expect(reviewApi.getStatus).toHaveBeenCalledTimes(1)
+
+    reviewApi.getStatus.mockResolvedValue(status({ writeSnapshot: 'git-2' }))
+    fireEvent.click(screen.getByTestId('workspace-review-refresh'))
+    await settle()
+    expect(reviewApi.revert).toHaveBeenCalledTimes(1)
+    fireEvent.click(requestDiscard('bulk'))
+    await settle()
+    expect(reviewApi.revert).toHaveBeenCalledTimes(2)
+    expect(reviewApi.revert).toHaveBeenLastCalledWith(SESSION, expect.objectContaining({ snapshot: 'git-2' }))
   })
 })
 

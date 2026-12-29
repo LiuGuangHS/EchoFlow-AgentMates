@@ -105,6 +105,24 @@ test('live tool groups show every step inline and keep the reader disclosure cho
     for (const text of ['读取 image.png', '编辑 a.ts', '写入 b.ts', '运行 bun test', '子 Agent 核对者'])
       assert.ok(labels(legacy).includes(text), text)
     assert.deepEqual(group().segments.map(item => item.key), ['read', 'edit', 'write', 'run', 'agent'])
+
+    state = createChatState('interrupted')
+    event({ type: 'tool_use_complete', toolName: 'Bash', toolUseId: 'cmd', input: { command: 'sleep 10' } })
+    event({ type: 'tool_result', toolUseId: 'cmd', content: 'partial\\n<error>Command was aborted before completion</error>', isError: true })
+    event({ type: 'status', state: 'idle' })
+    ui = { expanded: new Set(), open: new Set(), closed: new Set(), revealed: new Set() }
+    assert.match(disclosure(render()).props.accessibilityLabel, /已停止/)
+    disclosure(render()).props.onPress()
+    assert.ok(labels(render()).some(label => /sleep 10.*已停止/.test(label)))
+    ui.expanded.add(group().steps[0].id)
+    assert.ok(render().some(node => node.type === 'Icon' && node.props.name === 'stop'))
+    assert.ok(!render().some(node => node.type === 'Icon' && ['check', 'circle-alert'].includes(node.props.name)))
+    event({ type: 'tool_result', toolUseId: 'second', content: 'Exit code 2', isError: true })
+    assert.match(disclosure(render()).props.accessibilityLabel, /失败/)
+    assert.ok(labels(render()).some(label => /sleep 10.*已停止/.test(label)))
+    event({ type: 'tool_result', toolUseId: 'cmd', content: 'completed', isError: false })
+    assert.ok(!labels(render()).some(label => label.includes('已停止')))
+    assert.match(disclosure(render()).props.accessibilityLabel, /失败/)
   `
   try {
     execFileSync(process.execPath, ['--no-env-file', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })

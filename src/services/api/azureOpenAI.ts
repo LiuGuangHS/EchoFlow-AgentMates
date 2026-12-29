@@ -11,6 +11,7 @@ import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { toolToAPISchema } from 'src/utils/api.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { Message } from 'src/types/message.js'
+import { normalizeUsage } from './emptyUsage.js'
 
 const DEFAULT_API_VERSION = '2025-04-01-preview'
 
@@ -181,12 +182,18 @@ export async function buildAzureOpenAITools(params: {
       ),
   )
 
-  return toolSchemas.map(schema => ({
-    type: 'function',
-    name: schema.name,
-    description: schema.description ?? '',
-    parameters: schema.input_schema ?? {},
-  }))
+  return toolSchemas.map(schema => {
+    // Only custom tools describe a function the local tool runner can execute.
+    if (!('input_schema' in schema)) {
+      throw new Error(`Azure OpenAI cannot expose SDK tool type "${schema.type}" as a function`)
+    }
+    return {
+      type: 'function',
+      name: schema.name,
+      description: schema.description ?? '',
+      parameters: schema.input_schema,
+    }
+  })
 }
 
 function contentBlocksToText(content: unknown): string {
@@ -352,11 +359,12 @@ export function buildAzureOpenAIInput(
   for (const msg of messages) {
     if (msg.type !== 'user' && msg.type !== 'assistant') continue
 
+    const role = msg.type
     const content = msg.message.content
     if (!Array.isArray(content)) {
       const text = contentBlocksToText(content)
       if (text.trim().length > 0) {
-        inputs.push({ type: 'message', role: msg.type, content: text })
+        inputs.push({ type: 'message', role, content: text })
       }
       continue
     }
@@ -374,7 +382,7 @@ export function buildAzureOpenAIInput(
         : [...contentParts]
       inputs.push({
         type: 'message',
-        role: msg.type,
+        role,
         content: messageContent,
       })
       contentParts.length = 0
@@ -395,7 +403,7 @@ export function buildAzureOpenAIInput(
 
       if (typed.type === 'text' && typeof typed.text === 'string') {
         contentParts.push({ type: 'input_text', text: typed.text })
-      } else if ((typed.type === 'image' || typed.type === 'document' || typed.type === 'search_result') && msg.type === 'user') {
+      } else if ((typed.type === 'image' || typed.type === 'document' || typed.type === 'search_result') && role === 'user') {
         hasNonTextBlock = true
         const media = contentBlocksToOpenAIContent([typed])
         if (Array.isArray(media)) {
@@ -414,7 +422,7 @@ export function buildAzureOpenAIInput(
               ? typed.input
               : JSON.stringify(typed.input ?? {}),
         })
-      } else if (typed.type === 'tool_result' && msg.type === 'user') {
+      } else if (typed.type === 'tool_result' && role === 'user') {
         flushMessage()
         inputs.push({
           type: 'function_call_output',
@@ -439,7 +447,7 @@ function mapOutputItemToBlocks(item: OpenAIResponseOutputItem): BetaContentBlock
       if (!content || typeof content !== 'object') continue
       if (content.type === 'output_text' || content.type === 'text') {
         const text = content.text ?? ''
-        blocks.push({ type: 'text', text })
+        blocks.push({ type: 'text', text, citations: null })
       }
     }
   }
@@ -458,7 +466,7 @@ function mapOutputItemToBlocks(item: OpenAIResponseOutputItem): BetaContentBlock
         ),
         name,
         input: parsed ?? {},
-      } as BetaContentBlock)
+      })
     }
   }
 
@@ -480,15 +488,13 @@ export function parseAzureOpenAIResponse(response: OpenAIResponse): {
   }
 
   if (contentBlocks.length === 0 && response.output_text) {
-    contentBlocks.push({ type: 'text', text: response.output_text })
+    contentBlocks.push({ type: 'text', text: response.output_text, citations: null })
   }
 
-  const usage: BetaUsage = {
-    input_tokens: response.usage?.input_tokens ?? response.usage?.prompt_tokens ?? 0,
-    output_tokens: response.usage?.output_tokens ?? response.usage?.completion_tokens ?? 0,
-    cache_read_input_tokens: 0,
-    cache_creation_input_tokens: 0,
-  } as BetaUsage
+  const usage = normalizeUsage({
+    input_tokens: response.usage?.input_tokens ?? response.usage?.prompt_tokens,
+    output_tokens: response.usage?.output_tokens ?? response.usage?.completion_tokens,
+  })
 
   const stopReason =
     response.status === 'incomplete'

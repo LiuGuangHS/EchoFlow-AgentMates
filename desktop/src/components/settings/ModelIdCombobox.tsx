@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -45,10 +46,11 @@ export function ModelIdCombobox({
   const listId = `${inputId}-models`
   const rootRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
-  const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const [open, setOpen] = useState(false)
   const [filtering, setFiltering] = useState(false)
-  const [activeIndex, setActiveIndex] = useState(-1)
+  // Only opening or typing starts a new search (undefined). A lost target
+  // stays unselected (null) even if the catalog later brings it back.
+  const [activeModelId, setActiveModelId] = useState<string | null>()
   const hasModels = groups.some((group) => group.models.length > 0)
   const normalizedQuery = filtering ? value.trim().toLocaleLowerCase() : ''
 
@@ -83,12 +85,14 @@ export function ModelIdCombobox({
     () => new Map(visibleModels.map((modelId, index) => [modelId, index])),
     [visibleModels],
   )
+  const activeIndex = activeModelId == null ? -1 : optionIndexById.get(activeModelId) ?? -1
+  const activeOptionId = activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined
   const hasMoreModels = totalMatches > visibleModels.length
 
   const close = useCallback(() => {
     setOpen(false)
     setFiltering(false)
-    setActiveIndex(-1)
+    setActiveModelId(undefined)
   }, [])
 
   useDismissable({
@@ -98,27 +102,25 @@ export function ModelIdCombobox({
     stopEscapePropagation: true,
   })
 
-  useEffect(() => {
-    if (!hasModels && open) close()
-  }, [close, hasModels, open])
-
-  useEffect(() => {
+  // A key can follow focus or typing before a passive effect sets the initial target.
+  useLayoutEffect(() => {
     if (!open) return
-    if (visibleModels.length === 0) {
-      setActiveIndex(-1)
+    if (!hasModels) {
+      close()
       return
     }
-
-    const selectedIndex = normalizedQuery
-      ? -1
-      : visibleModels.findIndex((modelId) => modelId === value)
-    setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0)
-  }, [normalizedQuery, open, value, visibleModels])
+    if (activeModelId === undefined) {
+      const selected = !normalizedQuery && optionIndexById.has(value)
+      setActiveModelId(selected ? value : visibleModels[0] ?? null)
+    } else if (activeModelId !== null && activeIndex < 0) {
+      setActiveModelId(null)
+    }
+  }, [activeIndex, activeModelId, close, hasModels, normalizedQuery, open, optionIndexById, value, visibleModels])
 
   useEffect(() => {
-    if (!open || activeIndex < 0) return
-    optionRefs.current[activeIndex]?.scrollIntoView?.({ block: 'nearest' })
-  }, [activeIndex, open])
+    if (!activeOptionId) return
+    inputRef.current?.ownerDocument.getElementById(activeOptionId)?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeOptionId])
 
   const openAllModels = () => {
     if (!hasModels) return
@@ -134,34 +136,23 @@ export function ModelIdCombobox({
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (!hasModels) return
 
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       if (!open) {
         openAllModels()
         return
       }
-      setActiveIndex((current) => visibleModels.length > 0
-        ? (current + 1 + visibleModels.length) % visibleModels.length
-        : -1)
+      if (!visibleModels.length) return
+      const next = event.key === 'ArrowDown'
+        ? visibleModels[activeIndex + 1] ?? visibleModels[0]
+        : visibleModels[activeIndex - 1] ?? visibleModels[visibleModels.length - 1]
+      setActiveModelId(next)
       return
     }
 
-    if (event.key === 'ArrowUp') {
+    if (event.key === 'Enter' && open && activeModelId != null && activeIndex >= 0) {
       event.preventDefault()
-      if (!open) {
-        openAllModels()
-        return
-      }
-      setActiveIndex((current) => visibleModels.length > 0
-        ? (current - 1 + visibleModels.length) % visibleModels.length
-        : -1)
-      return
-    }
-
-    if (event.key === 'Enter' && open && activeIndex >= 0) {
-      event.preventDefault()
-      const activeModel = visibleModels[activeIndex]
-      if (activeModel) selectModel(activeModel)
+      selectModel(activeModelId)
     }
   }
 
@@ -192,7 +183,7 @@ export function ModelIdCombobox({
           aria-haspopup={hasModels ? 'listbox' : undefined}
           aria-expanded={hasModels ? open : undefined}
           aria-controls={hasModels && open ? listId : undefined}
-          aria-activedescendant={hasModels && open && activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
+          aria-activedescendant={activeOptionId}
           onFocus={() => {
             if (!open) openAllModels()
           }}
@@ -203,6 +194,7 @@ export function ModelIdCombobox({
             const nextValue = event.target.value
             onChange(nextValue)
             if (hasModels) {
+              setActiveModelId(undefined)
               setFiltering(true)
               setOpen(true)
             }
@@ -278,9 +270,6 @@ export function ModelIdCombobox({
                     const active = index === activeIndex
                     return (
                       <button
-                        ref={(node) => {
-                          optionRefs.current[index] = node
-                        }}
                         key={model.id}
                         id={`${listId}-${index}`}
                         type="button"
@@ -288,7 +277,7 @@ export function ModelIdCombobox({
                         tabIndex={-1}
                         aria-selected={selected}
                         onPointerDown={(event) => event.preventDefault()}
-                        onMouseEnter={() => setActiveIndex(index)}
+                        onMouseEnter={() => setActiveModelId(model.id)}
                         onClick={() => selectModel(model.id)}
                         className={cx(
                           'flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[13px] outline-none transition-colors duration-150',

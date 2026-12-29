@@ -264,10 +264,7 @@ export async function handleSessionsApi(
       if (segments.length !== 4) throw ApiError.notFound('Placeholder route not found')
       if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
       await sessionService.discardPlaceholder(sessionId, () => {
-        if (context.deviceSignal?.aborted || context.isDeviceCurrent?.() === false) {
-          throw new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
-        }
-        if (req.signal.aborted) throw new ApiError(499, 'Request cancelled', 'ABORTED')
+        assertSessionRequestCurrent(req, context)
         assertSessionCanDiscardPlaceholder(sessionId)
       })
       // Marking a deletion stops the runtime and side chats. Only do it after a successful discard.
@@ -385,17 +382,18 @@ export async function handleSessionsApi(
           { status: 405 }
         )
       }
-      return await rewindSession(req, sessionId)
+      return await rewindSession(req, sessionId, context)
     }
 
     if (subResource === 'branch') {
+      if (segments.length !== 4) throw ApiError.notFound('Branch route not found')
       if (req.method !== 'POST') {
         return Response.json(
           { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
           { status: 405 }
         )
       }
-      return await branchSession(req, sessionId, Boolean(context.localRuntime))
+      return await branchSession(req, sessionId, context)
     }
 
     if (subResource === 'side-chats') {
@@ -1467,15 +1465,30 @@ async function deleteSession(sessionId: string, context: ApiRequestContext): Pro
   return finishSessionDeletion(sessionId, context)
 }
 
-async function finishSessionDeletion(sessionId: string, context: ApiRequestContext): Promise<Response> {
-  closeSessionConnection(sessionId, 'session deleted')
-  await context.retireSession?.(sessionId)
-  emitSessionTurnEvent({ type: 'deleted', sessionId })
-  cleanupAdapterSessionMappings(sessionId)
+// The transcript is gone. A failed observer must not turn this into a
+// retryable DELETE or prevent the other owners from retiring their state.
+async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestContext) {
+  const cleanupFailures: Array<{ sessionId: string; stage: string }> = []
+  if (!sessionIds.length) return {}
   recentProjectsCache = null
-  // A deleted lead ends its reviewed team for good; Stop and lead restarts only pause it.
-  void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
-  return Response.json({ ok: true })
+  for (const sessionId of sessionIds) {
+    const report = (stage: string) => {
+      cleanupFailures.push({ sessionId, stage })
+      console.warn(`[Sessions] Deleted ${sessionId}, but ${stage} cleanup failed`)
+    }
+    try { closeSessionConnection(sessionId, 'session deleted') } catch { report('socket') }
+    try { await context.retireSession?.(sessionId) } catch { report('runtime') }
+    try { emitSessionTurnEvent({ type: 'deleted', sessionId }) } catch { report('observer') }
+    try { cleanupAdapterSessionMappings(sessionId) } catch { report('adapter') }
+    // A deleted lead ends its reviewed team for good; Stop and lead restarts only pause it.
+    void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
+  }
+  return cleanupFailures.length ? { cleanupFailures } : {}
+}
+
+async function finishSessionDeletion(sessionId: string, context: ApiRequestContext): Promise<Response> {
+  const cleanup = await cleanupDeletedSessions([sessionId], context)
+  return Response.json({ ok: true, ...cleanup })
 }
 
 async function batchDeleteSessions(req: Request, context: ApiRequestContext): Promise<Response> {
@@ -1494,21 +1507,13 @@ async function batchDeleteSessions(req: Request, context: ApiRequestContext): Pr
     conversationService.unmarkSessionsDeleted(result.failures.map((failure) => failure.sessionId))
   }
 
-  for (const sessionId of result.successes) {
-    closeSessionConnection(sessionId, 'session deleted')
-    await context.retireSession?.(sessionId)
-    emitSessionTurnEvent({ type: 'deleted', sessionId })
-    cleanupAdapterSessionMappings(sessionId)
-    void endTeamsForParent(sessionId).catch(error => console.error(`[Sessions] Failed to end the deleted session's team: ${error}`))
-  }
-  if (result.successes.length > 0) {
-    recentProjectsCache = null
-  }
+  const cleanup = await cleanupDeletedSessions(result.successes, context)
 
   return Response.json({
     ok: result.failures.length === 0,
     successes: result.successes,
     failures: result.failures,
+    ...cleanup,
   })
 }
 
@@ -2058,7 +2063,9 @@ async function getGitInfo(sessionId: string, req: Request, context: ApiRequestCo
   }
 }
 
-async function rewindSession(req: Request, sessionId: string): Promise<Response> {
+async function rewindSession(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
+  const signal = context.deviceSignal ? AbortSignal.any([req.signal, context.deviceSignal]) : req.signal
+  if (signal.aborted) return new Response(null, { status: 499 })
   let body: RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   try {
     body = (await req.json()) as RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
@@ -2086,15 +2093,26 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
     throw ApiError.badRequest('targetUserMessageId (string) or userMessageIndex (integer) is required')
   }
 
+  if (body.dryRun && body.previewToken !== undefined) {
+    throw ApiError.badRequest('A rewind preview token is only valid on confirmation.')
+  }
   const mode = parseSessionRewindMode(body.mode)
   const result = body.dryRun
-    ? await previewSessionRewind(sessionId, body)
-    : await executeSessionRewind(sessionId, body, mode)
+    ? await previewSessionRewind(sessionId, body, mode, signal)
+    : await executeSessionRewind(sessionId, body, mode, signal)
 
   return Response.json(result)
 }
 
-async function branchSession(req: Request, sessionId: string, desktopControl: boolean): Promise<Response> {
+function assertSessionRequestCurrent(req: Request, context: ApiRequestContext): void {
+  if (context.deviceSignal?.aborted || context.isDeviceCurrent?.() === false) {
+    throw new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
+  }
+  if (req.signal.aborted) throw new ApiError(499, 'Request cancelled', 'ABORTED')
+}
+
+async function branchSession(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
+  assertSessionRequestCurrent(req, context)
   if (isSideChatId(sessionId)) throw ApiError.conflict('Temporary side chats cannot be branched')
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
   if (launchInfo?.agentProfile === 'lean') throw ApiError.conflict('Forking is unavailable in lean sessions')
@@ -2105,7 +2123,7 @@ async function branchSession(req: Request, sessionId: string, desktopControl: bo
     throw ApiError.badRequest('Invalid JSON body')
   }
 
-  if (typeof body.targetMessageId !== 'string' || body.targetMessageId.trim().length === 0) {
+  if (typeof body?.targetMessageId !== 'string' || body.targetMessageId.trim().length === 0) {
     throw ApiError.badRequest('targetMessageId (string) is required in request body')
   }
 
@@ -2121,9 +2139,10 @@ async function branchSession(req: Request, sessionId: string, desktopControl: bo
   const antigravity = original?.driverId === 'antigravity-acp'
     ? { original, child: inheritAntigravityBinding(sessionId, launchInfo) }
     : undefined
-  if (antigravity && !desktopControl) throw new ApiError(403, 'Antigravity forks require desktop control')
+  if (antigravity && !context.localRuntime) throw new ApiError(403, 'Antigravity forks require desktop control')
   try {
     const result = await createSessionBranch({
+      assertCurrent: () => assertSessionRequestCurrent(req, context),
       antigravity,
       sourceSessionId: sessionId,
       sourceTranscriptPath: launchInfo.filePath,
@@ -2145,6 +2164,7 @@ async function branchSession(req: Request, sessionId: string, desktopControl: bo
     }, { status: 201 })
   } catch (error) {
     if (error instanceof SessionBranchingError) {
+      if (error.code === 'SOURCE_CHANGED') throw ApiError.conflict(error.message)
       if (error.code === 'SOURCE_NOT_FOUND') {
         throw ApiError.notFound(error.message)
       }

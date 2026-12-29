@@ -12,7 +12,7 @@ import { TaskConfirmStep } from './steps/TaskConfirmStep.js'
 
 type Props = {
   mode: 'create' | 'edit'
-  initialData?: Partial<ScheduledTaskWizardData>
+  initialData?: ScheduledTaskWizardData
   onComplete: (data: ScheduledTaskWizardData) => void
   onCancel: () => void
 }
@@ -37,9 +37,9 @@ export function ScheduledTaskWizard({
   const title = mode === 'create' ? 'New scheduled task' : 'Edit scheduled task'
 
   return (
-    <WizardProvider
+    <WizardProvider<ScheduledTaskWizardData>
       steps={steps}
-      initialData={initialData as ScheduledTaskWizardData}
+      initialData={initialData}
       onComplete={onComplete}
       onCancel={onCancel}
       title={title}

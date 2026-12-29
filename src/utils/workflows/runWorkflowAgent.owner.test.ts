@@ -1,82 +1,87 @@
-import { describe, expect, mock, test } from 'bun:test'
-import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
-import {
-  getEmptyToolPermissionContext,
-  type ToolUseContext,
-} from '../../Tool.js'
+import { describe, expect, mock, spyOn, test } from 'bun:test'
+import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import * as agents from '../../tools/AgentTool/runAgent.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from '../../tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import type { AgentId } from '../../types/ids.js'
+import { createAttachmentMessage } from '../attachments.js'
+import { hasPermissionsToUseTool } from '../permissions/permissions.js'
+import { createAgentId } from '../uuid.js'
+import { runWorkflowAgent, type WorkflowAgentRunParams } from './runWorkflowAgent.js'
+import { executeWorkflowScript, prepareWorkflowScript } from './runtime.js'
 
-const capturedOwners: Array<string | undefined> = []
-const capturedSources: Array<string | undefined> = []
-const runAgentMock = mock((params: { ownerAgentId?: string; querySource?: string }) => {
-  capturedOwners.push(params.ownerAgentId)
-  capturedSources.push(params.querySource)
-  return (async function* () {})()
-})
-const runAgentModule = await import('../../tools/AgentTool/runAgent.js')
-
-mock.module('../../tools/AgentTool/runAgent.js', () => ({
-  // LocalAgentTask pulls in AgentSummary and AgentTool while assembling the
-  // worker tool pool. Preserve every sibling export so this test replaces only
-  // the worker entry point instead of silently changing that module contract.
-  ...runAgentModule,
-  runAgent: runAgentMock,
-}))
-
-const { runWorkflowAgent } = await import('./runWorkflowAgent.js')
-
-function context(ownerAgentId?: string): ToolUseContext {
+function worker(ownerAgentId?: AgentId): WorkflowAgentRunParams {
+  const context = createToolUseContext(getDefaultAppState())
   return {
-    agentId: ownerAgentId as ToolUseContext['agentId'],
-    abortController: new AbortController(),
-    options: {
-      tools: [],
-      mainLoopModel: 'test-model',
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    getAppState: () => ({
-      toolPermissionContext: getEmptyToolPermissionContext(),
-      mcp: { tools: [] },
-    }),
-  } as unknown as ToolUseContext
-}
-
-async function invoke(ownerAgentId?: string): Promise<void> {
-  await runWorkflowAgent({
     prompt: 'Inspect the workflow owner',
-    toolUseContext: context(ownerAgentId),
-    canUseTool: (() => {}) as unknown as CanUseToolFn,
+    toolUseContext: { ...context, agentId: ownerAgentId },
+    canUseTool: hasPermissionsToUseTool,
     runId: 'wf_owner00-abc',
     ownerAgentId,
     abortController: new AbortController(),
     onAgentId: () => {},
     onProgress: () => {},
-  })
+  }
 }
 
 describe('runWorkflowAgent ownership', () => {
   test('does not dispatch an agent after the caller stops during id registration', async () => {
-    const abortController = new AbortController()
-    runAgentMock.mockClear()
+    using dispatch = spyOn(agents, 'runAgent').mockImplementation(async function* () {})
+    const params = worker()
     await expect(runWorkflowAgent({
-      prompt: 'already stopped',
-      toolUseContext: context(),
-      canUseTool: (() => {}) as unknown as CanUseToolFn,
-      runId: 'wf_stop000-abc',
-      abortController,
-      onAgentId: () => abortController.abort(),
-      onProgress: () => {},
-    })).rejects.toThrow()
-    expect(runAgentMock).not.toHaveBeenCalled()
+      ...params,
+      onAgentId: () => params.abortController.abort(new Error('stopped at registration')),
+    })).rejects.toThrow('stopped at registration')
+    expect(dispatch).not.toHaveBeenCalled()
   })
 
   test('persists nested ownership without adding an owner to root workers', async () => {
-    capturedOwners.length = 0
-    capturedSources.length = 0
+    using dispatch = spyOn(agents, 'runAgent').mockImplementation(async function* () {})
+    const owner = createAgentId('parent')
+    await runWorkflowAgent(worker(owner))
+    await runWorkflowAgent(worker())
+    expect(dispatch.mock.calls.map(([params]) => params.ownerAgentId)).toEqual([owner, undefined])
+    expect(dispatch.mock.calls.map(([params]) => params.querySource)).toEqual(['workflow_agent', 'workflow_agent'])
+  })
 
-    await invoke('parent-agent')
-    await invoke()
+  test('invalid schema options reach the caller without dispatching an unstructured agent', async () => {
+    using dispatch = spyOn(agents, 'runAgent').mockImplementation(async function* () {})
+    const params = worker()
+    const prepared = prepareWorkflowScript(
+      "export const meta = { name: 'review', description: 'Review' }\nreturn await agent('check', { schema: 'bad' })",
+    )
+    if (prepared.ok === false) throw new Error(prepared.error)
+    const outcome = await executeWorkflowScript({
+      vmScript: prepared.vmScript,
+      workflowName: prepared.meta.name,
+      toolUseContext: params.toolUseContext,
+      canUseTool: params.canUseTool,
+      runId: params.runId,
+      onAgentController: () => {},
+    })
+    expect(outcome.error).toBe('agent({schema}): schema must be a JSON Schema object')
+    const onAgentId = mock<WorkflowAgentRunParams['onAgentId']>()
+    await expect(runWorkflowAgent({
+      ...params, opts: { schema: { type: 'invalid' } }, onAgentId,
+    })).rejects.toThrow(/agent\(\{schema\}\).*type/)
+    expect(onAgentId).not.toHaveBeenCalled()
+    expect(dispatch).not.toHaveBeenCalled()
+  })
 
-    expect(capturedOwners).toEqual(['parent-agent', undefined])
-    expect(capturedSources).toEqual(['workflow_agent', 'workflow_agent'])
+  test('a structured worker returns the validated tool result in one dispatch', async () => {
+    const callTool = await loadToolCaller()
+    using dispatch = spyOn(agents, 'runAgent').mockImplementation(async function* (params) {
+      const tools = params.availableTools.filter(tool => tool.name === SYNTHETIC_OUTPUT_TOOL_NAME)
+      expect(tools).toHaveLength(1)
+      const [output] = tools
+      if (!output) throw new Error('Missing structured output tool')
+      const result = await callTool(output, { count: 3 }, params.toolUseContext)
+      if (!('structured_output' in result)) throw new Error('Missing structured output')
+      yield createAttachmentMessage({ type: 'structured_output', data: result.structured_output })
+    })
+    const schema = { type: 'object', properties: { count: { type: 'integer' } }, required: ['count'] }
+    const result = await runWorkflowAgent({ ...worker(), opts: { schema } })
+    expect(result.value).toEqual({ count: 3 })
+    expect(dispatch).toHaveBeenCalledTimes(1)
   })
 })

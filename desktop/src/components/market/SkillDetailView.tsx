@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Tabs } from '@base-ui/react/tabs'
 import { ArrowLeft, CircleSlash2, ExternalLink, FileText, Folder, type LucideIcon } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { cx } from '@/lib/cx'
@@ -28,6 +29,7 @@ export type SkillDetailMetaItem = {
 export type SkillDetailTab = {
   key: string
   label: string
+  disabled?: boolean
   icon?: LucideIcon
   /** Small trailing marker: a count, or a warning dot. */
   badge?: ReactNode
@@ -111,12 +113,6 @@ export type SkillDetailViewProps = {
  */
 export function SkillDetailView(props: SkillDetailViewProps) {
   const t = useTranslation()
-  const [uncontrolledTab, setUncontrolledTab] = useState('overview')
-  const tab = props.activeTab ?? uncontrolledTab
-  const setTab = (next: string) => {
-    if (props.activeTab === undefined) setUncontrolledTab(next)
-    props.onTabChange?.(next)
-  }
   const headingRef = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => {
@@ -130,11 +126,8 @@ export function SkillDetailView(props: SkillDetailViewProps) {
 
   const heroActions = props.actionsPlacement === 'hero'
   const sidebarActions = heroActions ? undefined : props.actions
-  const showAside = !heroActions || tab === 'overview'
   const extraTabs = props.extraTabs ?? []
-  const activeExtra = extraTabs.find((extra) => extra.key === tab)
-
-  const tabs: Array<{ key: string; label: string; icon: LucideIcon; badge?: ReactNode }> = [
+  const tabs: Omit<SkillDetailTab, 'content'>[] = [
     { key: 'overview', label: t('market.detail.overview'), icon: FileText },
     {
       key: 'files',
@@ -142,8 +135,54 @@ export function SkillDetailView(props: SkillDetailViewProps) {
       icon: Folder,
       badge: <Badge size="xs" mono>{props.files.length}</Badge>,
     },
-    ...extraTabs.map((extra) => ({ key: extra.key, label: extra.label, icon: extra.icon ?? FileText, badge: extra.badge })),
+    ...extraTabs,
   ]
+
+  // Keep the previous position when a tab disappears. Prefer its successor,
+  // then the last enabled tab (Overview and Files are always available).
+  const [selection, setSelection] = useState({ key: 'overview', index: 0 })
+  const requested = props.activeTab ?? selection.key
+  const requestedIndex = tabs.findIndex(entry => entry.key === requested)
+  const start = requestedIndex < 0 ? selection.index : requestedIndex
+  const active = tabs.slice(start).find(entry => !entry.disabled)
+    ?? tabs.slice(0, start).reverse().find(entry => !entry.disabled)!
+  const tab = active.key
+  const index = tabs.indexOf(active)
+  const showAside = !heroActions || tab === 'overview'
+  const { onTabChange } = props
+  const setTab = (key: string) => {
+    const nextIndex = tabs.findIndex(entry => entry.key === key && !entry.disabled)
+    if (nextIndex < 0) return
+    if (props.activeTab === undefined) setSelection({ key, index: nextIndex })
+    onTabChange?.(key)
+  }
+
+  // A controlled parent may keep passing the stale key across renders.
+  const correction = useRef<{ requested: string; tab: string }>()
+  useLayoutEffect(() => {
+    if (selection.key !== tab || selection.index !== index) setSelection({ key: tab, index })
+    if (requested === tab) {
+      correction.current = undefined
+    } else if (correction.current?.requested !== requested || correction.current.tab !== tab) {
+      correction.current = { requested, tab }
+      onTabChange?.(tab)
+    }
+  }, [index, onTabChange, requested, selection, tab])
+
+  const listRef = useRef<HTMLDivElement>(null)
+  const focusWithin = useRef(false)
+  const pressedTab = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!list || !focusWithin.current) return
+    const { activeElement: focused, body } = list.ownerDocument
+    // A pending controlled choice can disappear while the selected key stays
+    // the same. Leave focus alone if that choice is still available.
+    const lostFocus = focused === body || focused?.matches(':disabled') || focused?.closest('[inert]')
+    if (lostFocus || (selection.key !== tab && list.contains(focused))) {
+      list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
+    }
+  }, [props.extraTabs, selection.key, tab])
 
   return (
     <div
@@ -282,46 +321,67 @@ export function SkillDetailView(props: SkillDetailViewProps) {
             showAside && '@4xl:grid-cols-[minmax(0,1fr)_280px]',
           )}
         >
-          <main className="flex min-w-0 flex-col @4xl:min-h-0">
-            <div
-              role="tablist"
+          <Tabs.Root
+            render={<main />}
+            value={tab}
+            onValueChange={setTab}
+            onFocusCapture={event => { focusWithin.current = event.currentTarget.contains(event.target) }}
+            onBlurCapture={() => { focusWithin.current = false }}
+            className="flex min-w-0 flex-col @4xl:min-h-0"
+          >
+            <Tabs.List
+              ref={listRef}
               aria-label={props.name}
-              className="flex flex-shrink-0 flex-wrap items-center gap-x-5 border-b border-[var(--color-border)]"
+              activateOnFocus
+              onKeyDown={event => {
+                pressedTab.current = null
+                if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) {
+                  event.preventBaseUIHandler()
+                }
+              }}
+              className="flex flex-shrink-0 flex-wrap items-center gap-x-5 border-b border-[var(--color-border)] [[data-touch-h5]_&>button]:min-h-11 [[data-touch-h5]_&>button]:min-w-11"
             >
               {tabs.map((entry) => {
-                const active = tab === entry.key
-                const Icon = entry.icon
+                const Icon = entry.icon ?? FileText
                 return (
-                  <button
+                  <Tabs.Tab
                     key={entry.key}
-                    id={`skill-detail-tab-${entry.key}-trigger`}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    aria-controls={`skill-detail-${entry.key}-panel`}
+                    value={entry.key}
+                    // Native disabled skips the tab during arrow navigation too.
+                    render={entry.disabled ? <button type="button" disabled aria-disabled="true" /> : undefined}
                     data-testid={`skill-detail-tab-${entry.key}`}
-                    onClick={() => setTab(entry.key)}
-                    className={`relative -mb-px inline-flex h-10 items-center gap-1.5 border-b-2 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:shadow-[var(--shadow-focus-ring)] ${
-                      active
-                        ? 'border-[var(--color-brand)] text-[var(--color-text-primary)]'
-                        : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
-                    }`}
+                    onPointerDown={event => { pressedTab.current = event.currentTarget }}
+                    onFocus={event => {
+                      // Pointer focus is followed by a click, even if a controlled
+                      // parent has not committed the new value yet.
+                      if (pressedTab.current === event.currentTarget) event.preventBaseUIHandler()
+                      pressedTab.current = null
+                    }}
+                    className={cx(
+                      'relative -mb-px inline-flex h-10 items-center gap-1.5 border-b-2 border-transparent text-[13px] font-medium transition-colors',
+                      'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] disabled:cursor-not-allowed disabled:opacity-50',
+                      'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
+                      'data-[active]:border-[var(--color-brand)] data-[active]:text-[var(--color-text-primary)]',
+                    )}
                   >
                     <Icon size={14} strokeWidth={1.75} aria-hidden="true" />
                     {entry.label}
                     {entry.badge}
-                  </button>
+                  </Tabs.Tab>
                 )
               })}
-            </div>
+            </Tabs.List>
 
-            {tab === 'overview' && (
-              <div className="mt-5 flex flex-col gap-4 @4xl:min-h-0 @4xl:flex-1">
-                {props.overviewLead}
+            {/* Keep ARIA targets stable, but only mount content for the selected
+                tab. Mounting FilePreview starts a file request. */}
+            <Tabs.Panel
+              keepMounted
+              value="overview"
+              className="mt-5 flex flex-col gap-4 focus-visible:outline-2 focus-visible:outline-[var(--color-border-focus)] @4xl:min-h-0 @4xl:flex-1"
+            >
+              {tab === 'overview' && props.overviewLead}
+              {tab === 'overview' && (
                 <section
-                  id="skill-detail-overview-panel"
-                  role="tabpanel"
-                  aria-labelledby="skill-detail-tab-overview-trigger"
                   className="rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-6 py-6 sm:px-8 @4xl:min-h-0 @4xl:flex-1 @4xl:overflow-y-auto"
                   data-testid="skill-detail-overview"
                 >
@@ -339,33 +399,30 @@ export function SkillDetailView(props: SkillDetailViewProps) {
                     <p className="py-6 text-center text-[13px] text-[var(--color-text-tertiary)]">{t('market.detail.noDescription')}</p>
                   )}
                 </section>
-              </div>
-            )}
+              )}
+            </Tabs.Panel>
 
-            {tab === 'files' && (
-              <section
-                id="skill-detail-files-panel"
-                role="tabpanel"
-                aria-labelledby="skill-detail-tab-files-trigger"
-                className="mt-5 flex min-h-[22rem] flex-col @4xl:min-h-0 @4xl:flex-1"
-                data-testid="skill-detail-files"
-              >
-                <FilePreview files={props.files} loadFile={props.loadFile} />
-              </section>
-            )}
+            <Tabs.Panel
+              keepMounted
+              value="files"
+              className="mt-5 flex min-h-[22rem] flex-col focus-visible:outline-2 focus-visible:outline-[var(--color-border-focus)] @4xl:min-h-0 @4xl:flex-1"
+              data-testid={tab === 'files' ? 'skill-detail-files' : undefined}
+            >
+              {tab === 'files' && <FilePreview files={props.files} loadFile={props.loadFile} />}
+            </Tabs.Panel>
 
-            {activeExtra && (
-              <section
-                id={`skill-detail-${activeExtra.key}-panel`}
-                role="tabpanel"
-                aria-labelledby={`skill-detail-tab-${activeExtra.key}-trigger`}
-                className="mt-5 flex flex-col gap-4"
-                data-testid={`skill-detail-${activeExtra.key}`}
+            {extraTabs.map(extra => (
+              <Tabs.Panel
+                key={extra.key}
+                keepMounted
+                value={extra.key}
+                className="mt-5 flex flex-col gap-4 focus-visible:outline-2 focus-visible:outline-[var(--color-border-focus)]"
+                data-testid={tab === extra.key ? `skill-detail-${extra.key}` : undefined}
               >
-                {activeExtra.content}
-              </section>
-            )}
-          </main>
+                {tab === extra.key && extra.content}
+              </Tabs.Panel>
+            ))}
+          </Tabs.Root>
 
           {showAside && (
             <aside

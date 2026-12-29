@@ -7,6 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../../src/shared/brandCompatibility'
 import { H5_SERVER_URL_STORAGE_KEY, H5_TOKEN_STORAGE_KEY } from '../../lib/desktopRuntime'
 import { MOBILE_H5_PATH } from './mobileH5Handoff'
 
@@ -77,6 +78,36 @@ describe('index.html phone fast path', () => {
   it('sends a phone that already holds this server\'s verified token straight to the phone app', () => {
     const { replaced } = run()
     expect(replaced).toEqual([MOBILE_H5_PATH])
+  })
+
+  it.each([
+    ORIGIN + '/other/', ORIGIN + '/%2F', ORIGIN + '?base=other', ORIGIN + '#other',
+    ORIGIN.replace('://', '://user@'), 'blob:' + ORIGIN + '/', 'http://192.168.1.8:3457',
+  ])('keeps %s on the original entry without starting the bounce timer', server => {
+    const { replaced, session } = run({ stored: { [H5_SERVER_URL_STORAGE_KEY]: server, [H5_TOKEN_STORAGE_KEY]: 'paired' } })
+    expect(replaced).toEqual([])
+    expect(session.size).toBe(0)
+  })
+
+  it('keeps complete root pairs with historical trailing slashes and never combines storage generations', () => {
+    const root = { [H5_SERVER_URL_STORAGE_KEY]: ORIGIN + '///', [H5_TOKEN_STORAGE_KEY]: 'current' }
+    const legacy = { [LEGACY_STORAGE_KEY_MAP.h5ServerUrl]: ORIGIN + '/', [LEGACY_STORAGE_KEY_MAP.h5Token]: 'old' }
+    expect(run({ stored: root }).replaced).toEqual([MOBILE_H5_PATH])
+    expect(run({ stored: legacy }).replaced).toEqual([MOBILE_H5_PATH])
+    expect(run({ stored: { ...legacy, ...root, 'agentmates-h5-confirmed-url': ORIGIN } }).replaced).toEqual([MOBILE_H5_PATH])
+    const other = { ...legacy, [LEGACY_STORAGE_KEY_MAP.h5ServerUrl]: ORIGIN + '/other' }
+    for (const stored of [
+      other,
+      { ...other, [H5_SERVER_URL_STORAGE_KEY]: ORIGIN },
+      { ...other, [H5_SERVER_URL_STORAGE_KEY]: ORIGIN, [H5_TOKEN_STORAGE_KEY]: 'old' },
+      { ...legacy, [H5_TOKEN_STORAGE_KEY]: 'other' },
+      { ...legacy, [CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + H5_TOKEN_STORAGE_KEY]: '1' },
+      { ...legacy, [CURRENT_DESKTOP_PERSISTENCE.versionKey]: '99' },
+      { ...legacy, [LEGACY_STORAGE_KEY_MAP.persistenceVersion]: '99' },
+      { ...root, [H5_TOKEN_STORAGE_KEY]: 'bad token' },
+    ]) {
+      expect(run({ stored }).replaced).toEqual([])
+    }
   })
 
   it('also sends a tablet, whose primary pointer is touch', () => {

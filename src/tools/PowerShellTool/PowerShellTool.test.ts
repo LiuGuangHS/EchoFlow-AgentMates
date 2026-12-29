@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { asAgentId } from '../../types/ids.js'
 import { createAssistantMessage } from '../../utils/messages.js'
@@ -12,11 +14,10 @@ import { PowerShellTool } from './PowerShellTool.js'
 
 const command = "Write-Output 'fixture'"
 const context = (userModified = false): ToolUseContext => ({
-  abortController: new AbortController(),
+  ...createToolUseContext(getDefaultAppState(), { tools: [PowerShellTool] }),
   agentId: asAgentId('powershell-fixture'),
-  setAppState() {},
   userModified,
-}) as ToolUseContext
+})
 
 let restoreSandbox: () => void
 

@@ -1,7 +1,6 @@
-import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 import type { ConnectorAction, ConnectorActionOptions, ConnectorAdapter, ConnectorDefinition, ConnectorDto, ConnectorInstallation } from '../../services/connectors/types.js'
-import { ConnectorsPersistence, type ConnectorRecord } from './connectorsPersistence.js'
+import { ConnectorsPersistence, type ConnectorLease, type ConnectorRecord } from './connectorsPersistence.js'
 import { customConnectorDefinition } from '../../services/connectors/customConnector.js'
 
 export class ConnectorServiceError extends Error {
@@ -30,9 +29,11 @@ export type ConnectorServiceDependencies = {
   platform?: string
 }
 
+type ActiveOperation = { controller: AbortController, lease: ConnectorLease }
+
 export class ConnectorService {
   private persistence: ConnectorsPersistence
-  private operations = new Map<string, AbortController>()
+  private operations = new Map<string, ActiveOperation>()
   private discoveredTools = new Map<string, string[]>()
   private storageFailures = new Map<string, ConnectorRecord>()
   constructor(private deps: ConnectorServiceDependencies) {
@@ -92,16 +93,20 @@ export class ConnectorService {
 
   private patch(id: string, state: ConnectorRecord): void {
     try {
-      this.persistence.set(id, state)
+      this.persistence.set(id, state, this.operations.get(id)?.lease)
       this.storageFailures.delete(id)
     } catch {
-      this.storageFailures.set(id, { enabled: false, runtime: 'error', status: 'error', operation: undefined,
-        failedPhase: 'persistence', error: 'Could not save connector state. Check available disk space and retry.' })
+      this.storageFailed(id)
       throw new Error('Could not save connector state')
     }
   }
 
-  action(id: string, action: ConnectorAction, options: ConnectorActionOptions = {}): ConnectorDto {
+  private storageFailed(id: string) {
+    this.storageFailures.set(id, { enabled: false, runtime: 'error', status: 'error', operation: undefined,
+      failedPhase: 'persistence', error: 'Could not save connector state. Check available disk space and retry.' })
+  }
+
+  private validateAction(id: string, action: ConnectorAction, options: ConnectorActionOptions) {
     if (options.custom !== undefined) {
       if (action !== 'prepare') throw ConnectorServiceError.badRequest('Invalid custom connector action')
       this.addCustom(id, options)
@@ -116,15 +121,7 @@ export class ConnectorService {
     if (action === 'revoke' && (def.authMode !== 'oauth' || !current.installed)) {
       throw ConnectorServiceError.badRequest('Connector does not have an OAuth authorization')
     }
-    if (action === 'cancel') {
-      const controller = this.operations.get(id)
-      if (!controller) throw ConnectorServiceError.conflict('No operation to cancel')
-      if (options.operationId && current.operation?.id !== options.operationId) throw ConnectorServiceError.conflict('Connector operation changed')
-      controller.abort()
-      this.patch(id, { operation: { ...current.operation!, phase: 'cancelling', authUrl: undefined } })
-      return this.get(id)
-    }
-    if (this.operations.has(id)) throw ConnectorServiceError.conflict('A connector operation is already running')
+    if (action === 'cancel') return def
     if (action === 'set-tool' && (!options.tool || typeof options.tool.enabled !== 'boolean' || !current.tools?.includes(options.tool.name))) {
       throw ConnectorServiceError.badRequest('Unknown connector tool')
     }
@@ -136,26 +133,76 @@ export class ConnectorService {
     if (['authenticate', 'check'].includes(action) && (!current.installed || !this.persistence.get(id).installation)) throw ConnectorServiceError.conflict('Prepare this connector first')
     if (options.configuration && !['prepare', 'authenticate'].includes(action)) throw ConnectorServiceError.badRequest('Configuration is only accepted during setup or authentication')
     if (action === 'prepare' && current.installed && options.configuration && Object.values(options.configuration).some(value => value.trim())) throw ConnectorServiceError.badRequest('Use authentication to change credentials on an installed connector')
-    const previous = { ...this.persistence.get(id) }
+    return def
+  }
+
+  action(id: string, action: ConnectorAction, options: ConnectorActionOptions = {}): ConnectorDto {
+    if (action === 'cancel') {
+      this.validateAction(id, action, options)
+      const active = this.operations.get(id)
+      if (!active) throw ConnectorServiceError.conflict('No operation to cancel')
+      if ((options.operationId && active.lease.operationId !== options.operationId) || !active.lease.isCurrent()) {
+        throw ConnectorServiceError.conflict('Connector operation changed')
+      }
+      active.controller.abort()
+      this.patch(id, { operation: { ...this.persistence.get(id).operation!, phase: 'cancelling', authUrl: undefined } })
+      return this.get(id)
+    }
+    if (this.operations.has(id)) throw ConnectorServiceError.conflict('A connector operation is already running')
     const controller = new AbortController()
-    this.patch(id, { operation: { id: randomUUID(), kind: action, phase: action, startedAt: new Date().toISOString() }, error: undefined, failedPhase: undefined,
-      ...(action === 'prepare' ? { status: 'preparing' as const } : {}),
-      ...(action === 'authenticate' ? { status: 'authorizing' as const } : {}) })
-    this.operations.set(id, controller)
-    void this.run(def, action, options, controller, previous).catch(async () => {
-      // Persistence errors can also occur in catch/finally. Consume the promise
-      // and retain the in-memory non-ready state installed by patch().
-      try {
-        await this.deps.bridge.setConnectorPluginEnabled(this.definition(id), false)
-        await this.deps.bridge.reloadConnectorSessions(options.sessionId)
-      } catch { /* runtime remains explicitly non-ready */ }
+    const lease = this.persistence.acquireOperation(id, () => controller.abort())
+    if (!lease) throw ConnectorServiceError.conflict('A connector operation is already running')
+    const active = { controller, lease }
+    this.operations.set(id, active)
+    let def: ConnectorDefinition
+    let previous: ConnectorRecord
+    try {
+      if (this.persistence.refresh(id)) {
+        this.storageFailures.delete(id)
+        this.discoveredTools.delete(id)
+      }
+      def = this.validateAction(id, action, options)
+      previous = { ...this.persistence.get(id) }
+      delete previous.operation
+      this.patch(id, { operation: { id: lease.operationId, kind: action, phase: action, startedAt: new Date().toISOString() }, error: undefined, failedPhase: undefined,
+        ...(action === 'prepare' ? { status: 'preparing' as const } : {}),
+        ...(action === 'authenticate' ? { status: 'authorizing' as const } : {}) })
+    } catch (error) {
       this.operations.delete(id)
-    })
+      if (!(error instanceof ConnectorServiceError)) this.storageFailed(id)
+      lease.release()
+      throw error
+    }
+    void this.execute(def, action, options, active, previous)
     return this.get(id)
   }
 
-  private async run(def: ConnectorDefinition, action: ConnectorAction, options: ConnectorActionOptions, controller: AbortController, previous: ConnectorRecord): Promise<void> {
+  private async execute(def: ConnectorDefinition, action: ConnectorAction, options: ConnectorActionOptions, active: ActiveOperation, previous: ConnectorRecord) {
     const { id } = def
+    const { lease } = active
+    try {
+      await this.run(def, action, options, active, previous)
+      if (lease.isCurrent()) this.patch(id, { operation: undefined })
+      else this.storageFailed(id)
+    } catch {
+      // A failed publication can leave our own plugin enabled. A newer
+      // operation's registration must never be disabled by this cleanup.
+      this.storageFailed(id)
+      if (lease.isCurrent() && this.persistence.get(id).installed) {
+        try {
+          await this.deps.bridge.setConnectorPluginEnabled(this.definition(id), false)
+          if (lease.isCurrent()) await this.deps.bridge.reloadConnectorSessions(options.sessionId)
+        } catch { /* runtime remains explicitly non-ready */ }
+      }
+    } finally {
+      this.operations.delete(id)
+      try { lease.release() } catch { this.storageFailed(id) }
+    }
+  }
+
+  private async run(def: ConnectorDefinition, action: ConnectorAction, options: ConnectorActionOptions, active: ActiveOperation, previous: ConnectorRecord): Promise<void> {
+    const { id } = def
+    const { controller, lease } = active
     let adapter: ConnectorAdapter | undefined
     // A cancelled prepare may only fall back to the prior record while nothing
     // was published; once the bridge owns the new installation the rollback is
@@ -169,11 +216,13 @@ export class ConnectorService {
     const bridge = this.deps.bridge
     let identityResolved = false
     const signal = controller.signal
-    const assertActive = () => { if (signal.aborted) throw new Error('Operation cancelled') }
+    const assertActive = () => {
+      if (signal.aborted || !lease.isCurrent()) throw new Error('Operation cancelled or replaced')
+    }
     const progress = (phase: string, authUrl?: string) => {
       if (!['downloading', 'extracting', 'verifying', 'awaiting-authorization', 'configuring-account', 'authorizing', 'installing-plugin', 'checking', 'enabling-plugin', 'refreshing-sessions', 'verifying-runtime'].includes(phase)) return
-      if (!signal.aborted) {
-        try { this.patch(id, { operation: { ...this.get(id).operation!, phase, authUrl } }) }
+      if (!signal.aborted && lease.isCurrent()) {
+        try { this.patch(id, { operation: { ...this.persistence.get(id).operation!, phase, authUrl } }) }
         catch { controller.abort() }
       }
     }
@@ -200,6 +249,7 @@ export class ConnectorService {
         // previously connected account. A negative check must stay detached.
         this.patch(id, { runtime: 'missing', connection: 'needs-auth', enabled: false, verification: undefined, accountLabel: undefined, status: action === 'authenticate' ? 'authorizing' : 'needs-auth' })
         await bridge.setConnectorPluginEnabled(def, false)
+        if (!lease.isCurrent()) return
         await bridge.reloadConnectorSessions(options.sessionId)
         assertActive()
         if (action === 'authenticate' && options.authMode && options.authMode !== def.authMode) {
@@ -249,6 +299,7 @@ export class ConnectorService {
           assertActive()
           if (!checked.authenticated) throw new Error('Skill package validation failed')
           progress('enabling-plugin')
+          assertActive()
           await bridge.setConnectorPluginEnabled(def, true)
           assertActive()
           await bridge.reloadConnectorSessions(options.sessionId, def)
@@ -343,6 +394,7 @@ export class ConnectorService {
         }
       }
     } catch {
+      if (!lease.isCurrent()) return
       const cancelled = signal.aborted
       // A persistence failure stays a failure even when it also aborted the
       // operation; it is never reported as a user cancellation.
@@ -354,6 +406,7 @@ export class ConnectorService {
           if (removing) removed = !registered
           else published = registered
         } catch { /* keep the last acknowledged bridge result */ }
+        if (!lease.isCurrent()) return
       }
       const firstPublication = published && publishing && !previous.installed
       const registration: ConnectorRecord = firstPublication
@@ -366,10 +419,13 @@ export class ConnectorService {
         try {
           const oldDefinition = this.installedDefinition(def, previous)
           await bridge.installConnectorPlugin(oldDefinition, previous.installation)
+          if (!lease.isCurrent()) return
           await bridge.setConnectorPluginEnabled(oldDefinition, previous.enabled ?? false)
+          if (!lease.isCurrent()) return
           await bridge.reloadConnectorSessions(options.sessionId, previous.enabled ? oldDefinition : undefined)
           restored = true
         } catch { /* failed rollback must remain disabled */ }
+        if (!lease.isCurrent()) return
       }
       let cleanupFailed = false
       if (restoreConfiguration) {
@@ -378,8 +434,10 @@ export class ConnectorService {
       if (originalAuth && previous.installation) {
         try {
           await bridge.installConnectorPlugin(originalAuth, previous.installation)
+          if (!lease.isCurrent()) return
           this.patch(id, { authMode: previous.authMode })
         } catch { cleanupFailed = true }
+        if (!lease.isCurrent()) return
       }
       if (identityResolved && !restored) {
         // A first install that never published has no settings entry to clear:
@@ -389,8 +447,10 @@ export class ConnectorService {
         const publishedToSettings = !removed && (published || !!previous.installed)
         try {
           if (publishedToSettings) await bridge.setConnectorPluginEnabled(def, false)
+          if (!lease.isCurrent()) return
           await bridge.reloadConnectorSessions(options.sessionId)
         } catch { cleanupFailed = true }
+        if (!lease.isCurrent()) return
       }
       if (cancelled && !restored) { try { await adapter?.deactivate() } catch { cleanupFailed = true } }
       if (cancelled && !persistenceFailed && !cleanupFailed) {
@@ -413,9 +473,6 @@ export class ConnectorService {
         this.patch(id, { ...(action === 'prepare' ? previous : {}), ...registration, enabled: restored ? previous.enabled ?? false : false, runtime: 'error', status: 'error', failedPhase,
           error: cancelled ? 'Operation cancelled. Check the connector before using it.' : 'Connector setup failed. Retry or check the connection.' })
       }
-    } finally {
-      this.patch(id, { operation: undefined })
-      this.operations.delete(id)
     }
   }
 }

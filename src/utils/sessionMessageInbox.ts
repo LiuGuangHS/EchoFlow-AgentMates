@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod/v4'
 import type { QueuedCommand } from '../types/textInputTypes.js'
 import { scheduledTaskMessageInputSchema, type ScheduledTaskMetadata } from './scheduledTaskMessage.js'
-import { formatSessionCollaborationPrompt } from './sessionCollaborationEnvelope.js'
+import { formatSessionCollaborationPrompt, parseSessionCollaborationEnvelope } from './sessionCollaborationEnvelope.js'
 
 export const sessionMessageInputSchema = z.strictObject({
   subtype: z.literal('enqueue_session_message'),
@@ -41,22 +41,42 @@ export function createSessionMessageInbox(
   receipt: (value: Receipt & { status: 'consumed' }) => void,
   history: readonly unknown[] = [],
 ) {
-  const consumedHistory = new Set<string>()
-  for (const raw of history) {
-    if (!raw || typeof raw !== 'object') continue
-    const message = raw as { type?: string; uuid?: string; attachment?: { type?: string; source_uuid?: string } }
-    if (message.type === 'user' && message.uuid) consumedHistory.add(message.uuid)
-    if (message.type === 'attachment' && message.attachment?.type === 'queued_command' && message.attachment.source_uuid) consumedHistory.add(message.attachment.source_uuid)
+  const deliveryHistory = new Map<string, 'consumed' | 'unknown'>()
+  function restore(raw: unknown) {
+    if (!raw || typeof raw !== 'object') return
+    const message = raw as {
+      type?: string; uuid?: string; operation?: string; source_uuid?: string; content?: unknown
+      attachment?: { type?: string; source_uuid?: string }
+    }
+    if (message.type === 'user' && message.uuid) deliveryHistory.set(message.uuid, 'consumed')
+    if (message.type === 'attachment' && message.attachment?.type === 'queued_command' && message.attachment.source_uuid) {
+      deliveryHistory.set(message.attachment.source_uuid, 'consumed')
+    }
+    if (message.type !== 'queue-operation') return
+    if (message.operation === 'consumed' && message.source_uuid) {
+      deliveryHistory.set(message.source_uuid, 'consumed')
+    } else if (message.operation === 'enqueue') {
+      // Older external transcripts kept only the enqueue envelope for a
+      // mid-turn delivery. It cannot prove either consumption or cancellation.
+      const legacy = parseSessionCollaborationEnvelope(message.content)
+      const uuid = legacy ? sessionMessageUuid(legacy.messageId) : message.source_uuid
+      if (uuid && !deliveryHistory.has(uuid)) deliveryHistory.set(uuid, 'unknown')
+    }
   }
+  for (const raw of history) restore(raw)
   const messages = new Map<string, { sender: string; text: string; status: Receipt['status']; uuid: string }>()
   return {
+    restore,
     accept(raw: unknown, persisted = false): Receipt {
       const input = z.union([sessionMessageInputSchema, scheduledTaskMessageInputSchema]).parse(raw)
       const scheduled = input.subtype === 'enqueue_scheduled_task' ? input.scheduled_task : undefined
       const sender = input.subtype === 'enqueue_session_message' ? input.sender_session_id : JSON.stringify(scheduled)
-      if (persisted || consumedHistory.has(sessionMessageUuid(input.message_id))) {
+      const uuid = sessionMessageUuid(input.message_id)
+      const prior = deliveryHistory.get(uuid)
+      if (persisted || prior === 'consumed') {
         return { message_id: input.message_id, status: 'consumed', duplicate: true }
       }
+      if (prior === 'unknown') throw new Error('Prior session message consumption is unknown')
       const existing = messages.get(input.message_id)
       if (existing) {
         if (existing.sender !== sender || existing.text !== input.text) {
@@ -67,7 +87,6 @@ export function createSessionMessageInbox(
       if (messages.size >= 10_000 || [...messages.values()].filter(m => m.status === 'queued').length >= 50) {
         throw new Error('Session message inbox is full')
       }
-      const uuid = sessionMessageUuid(input.message_id)
       const entry = { sender, text: input.text, status: 'queued' as Receipt['status'], uuid }
       messages.set(input.message_id, entry)
       if (scheduled) scheduledMessages.set(uuid, scheduled)

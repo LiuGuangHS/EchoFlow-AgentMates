@@ -3,32 +3,42 @@ import { feature } from 'bun:bundle'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Tool, ToolUseContext } from '../../Tool.js'
-import { getEmptyToolPermissionContext } from '../../Tool.js'
+import { normalizeUsage } from '../../services/api/emptyUsage.js'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
+import { getEmptyToolPermissionContext, type Tool, type ToolUseContext } from '../../Tool.js'
+import { BashTool } from '../../tools/BashTool/BashTool.js'
+import { PowerShellTool } from '../../tools/PowerShellTool/PowerShellTool.js'
+import { createFileStateCacheWithSizeLimit } from '../fileStateCache.js'
+import { createAssistantMessage } from '../messages.js'
 import {
   resetSettingsCache,
   setCachedSettingsForSource,
 } from '../settings/settingsCache.js'
+import { SettingsSchema } from '../settings/types.js'
 import {
   _resetForTesting as resetAutoModeState,
   setAutoModeActive,
 } from './autoModeState.js'
 import { createDenialTrackingState } from './denialTracking.js'
 
-process.env.ANTHROPIC_API_KEY = 'test-key'
+const originalEnv = {
+  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+}
 
 let classifierMode: 'allow' | 'block' | 'parse-failure' | 'unavailable' =
   'allow'
 let configDir = ''
 
 const actualSideQuery = await import('../sideQuery.js')
+type ClassifierMessage = Awaited<ReturnType<typeof actualSideQuery.sideQuery>>
 
 beforeEach(() => {
-  spyOn(actualSideQuery, 'sideQuery').mockImplementation(async () => {
+  spyOn(actualSideQuery, 'sideQuery').mockImplementation(async (): Promise<ClassifierMessage> => {
     if (classifierMode === 'unavailable') throw new Error('classifier offline')
-    const content: Awaited<ReturnType<typeof actualSideQuery.sideQuery>>['content'] =
+    const content: ClassifierMessage['content'] =
       classifierMode === 'parse-failure'
-        ? [{ type: 'text', text: 'not structured' }]
+        ? [{ type: 'text', text: 'not structured', citations: null }]
         : [
             {
               type: 'tool_use',
@@ -46,16 +56,15 @@ beforeEach(() => {
       type: 'message',
       role: 'assistant',
       model: 'test-model',
+      container: null,
+      context_management: null,
+      diagnostics: null,
+      stop_details: null,
       stop_reason: 'tool_use',
       stop_sequence: null,
       content,
-      usage: {
-        input_tokens: 1,
-        output_tokens: 1,
-        cache_read_input_tokens: 0,
-        cache_creation_input_tokens: 0,
-      },
-    } as Awaited<ReturnType<typeof actualSideQuery.sideQuery>>
+      usage: normalizeUsage({ input_tokens: 1, output_tokens: 1 }),
+    }
   })
 })
 
@@ -63,6 +72,7 @@ const { hasPermissionsToUseTool } = await import('./permissions.js')
 
 beforeAll(async () => {
   configDir = await mkdtemp(join(tmpdir(), 'agentmates-auto-mode-'))
+  process.env.ANTHROPIC_API_KEY = 'test-key'
   process.env.CLAUDE_CONFIG_DIR = configDir
 })
 
@@ -74,19 +84,23 @@ afterEach(() => {
 })
 
 afterAll(async () => {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
   if (configDir) await rm(configDir, { recursive: true, force: true })
 })
 
-const riskyTool = {
+const riskyTool: Tool = {
+  ...BashTool,
   name: 'RiskyTool',
-  inputSchema: { parse: (input: unknown) => input },
-  toAutoClassifierInput: (input: unknown) => input,
+  toAutoClassifierInput: input => input,
   checkPermissions: async () => ({
-    behavior: 'ask' as const,
+    behavior: 'ask',
     message: 'manual approval required',
-    decisionReason: { type: 'mode' as const, mode: 'default' as const },
+    decisionReason: { type: 'mode', mode: 'default' },
   }),
-} as unknown as Tool
+}
 
 function context(options?: {
   headless?: boolean
@@ -96,15 +110,14 @@ function context(options?: {
   allowRules?: Partial<Record<'session' | 'flagSettings' | 'policySettings', string[]>>
   mode?: 'auto' | 'plan'
 }): ToolUseContext {
-  let state = {
+  const headless = options?.headless ?? false
+  let state: AppState = {
+    ...getDefaultAppState(),
     toolPermissionContext: {
       ...getEmptyToolPermissionContext(),
-      mode: options?.mode ?? ('auto' as const),
-      shouldAvoidPermissionPrompts: options?.headless ?? false,
-      alwaysAllowRules: {
-        ...getEmptyToolPermissionContext().alwaysAllowRules,
-        ...options?.allowRules,
-      },
+      mode: options?.mode ?? 'auto',
+      shouldAvoidPermissionPrompts: headless,
+      alwaysAllowRules: options?.allowRules ?? {},
     },
     denialTracking: {
       ...createDenialTrackingState(),
@@ -114,23 +127,36 @@ function context(options?: {
   }
   return {
     abortController: new AbortController(),
+    readFileState: createFileStateCacheWithSizeLimit(),
     messages: [],
-    options: { tools: [options?.tool ?? riskyTool], mainLoopModel: 'test-model' },
-    getAppState: () => state as never,
-    setAppState: update => {
-      state = update(state as never) as typeof state
+    options: {
+      tools: [options?.tool ?? riskyTool], mainLoopModel: 'test-model',
+      commands: [], agentDefinitions: state.agentDefinitions, mcpClients: [], mcpResources: {},
+      thinkingConfig: { type: 'disabled' }, isNonInteractiveSession: headless, debug: false, verbose: false,
     },
-  } as ToolUseContext
+    getAppState: () => state,
+    setAppState: update => { state = update(state) },
+    setInProgressToolUseIDs: () => {},
+    setResponseLength: () => {},
+    updateFileHistoryState: () => {},
+    updateAttributionState: () => {},
+  }
 }
 
-async function decide(ctx = context()) {
-  return hasPermissionsToUseTool(
-    riskyTool,
-    { command: 'risky' },
-    ctx,
-    { message: { id: 'msg_agent' } } as never,
-    'toolu_risky',
-  )
+function decide(ctx = context(), command = 'risky', toolUseId = 'toolu_risky') {
+  const [tool] = ctx.options.tools
+  if (!tool) throw new Error('Missing tool for permission check')
+  const input = { command }
+  const parent = createAssistantMessage({
+    content: [{ type: 'tool_use', id: toolUseId, name: tool.name, input }],
+  })
+  return hasPermissionsToUseTool(tool, input, ctx, parent, toolUseId)
+}
+
+function classifyAllShell() {
+  setCachedSettingsForSource('userSettings', SettingsSchema().parse({
+    autoMode: { classifyAllShell: true },
+  }))
 }
 
 const transcriptClassifierEnabled = feature('TRANSCRIPT_CLASSIFIER')
@@ -157,10 +183,14 @@ autoModeDescribe('auto mode classifier decisions', () => {
 
   test('denies a classifier-blocked action', async () => {
     classifierMode = 'block'
-    expect(await decide()).toMatchObject({
+    const ctx = context()
+    const previous = ctx.getAppState()
+    expect(await decide(ctx)).toMatchObject({
       behavior: 'deny',
       decisionReason: { type: 'classifier', reason: 'unsafe action' },
     })
+    expect(previous.denialTracking).toEqual({ consecutiveDenials: 0, totalDenials: 0 })
+    expect(ctx.getAppState().denialTracking).toEqual({ consecutiveDenials: 1, totalDenials: 1 })
   })
 
   test('fails closed on an unparseable classifier response', async () => {
@@ -188,37 +218,22 @@ autoModeDescribe('auto mode classifier decisions', () => {
   })
 
   test('classifies Bash even when acceptEdits would allow it under classifyAllShell', async () => {
-    setCachedSettingsForSource('userSettings', {
-      autoMode: { classifyAllShell: true },
-    } as never)
+    classifyAllShell()
     classifierMode = 'block'
-    const shellTool = {
-      name: 'Bash',
-      inputSchema: { parse: (input: unknown) => input },
-      toAutoClassifierInput: (input: unknown) => input,
-      checkPermissions: async (_input: unknown, toolContext: ToolUseContext) =>
+    const shellTool: Tool = {
+      ...BashTool,
+      checkPermissions: async (_input, toolContext) =>
         toolContext.getAppState().toolPermissionContext.mode === 'acceptEdits'
-          ? { behavior: 'allow' as const }
+          ? { behavior: 'allow' }
           : {
-              behavior: 'ask' as const,
+              behavior: 'ask',
               message: 'manual approval required',
-              decisionReason: {
-                type: 'mode' as const,
-                mode: 'default' as const,
-              },
+              decisionReason: { type: 'mode', mode: 'default' },
             },
-    } as unknown as Tool
+    }
     const ctx = context({ tool: shellTool })
 
-    expect(
-      await hasPermissionsToUseTool(
-        shellTool,
-        { command: 'git status' },
-        ctx,
-        { message: { id: 'msg_agent' } } as never,
-        'toolu_shell',
-      ),
-    ).toMatchObject({
+    expect(await decide(ctx, 'git status', 'toolu_shell')).toMatchObject({
       behavior: 'deny',
       decisionReason: { type: 'classifier', reason: 'unsafe action' },
     })
@@ -227,30 +242,18 @@ autoModeDescribe('auto mode classifier decisions', () => {
   test.each(['session', 'flagSettings', 'policySettings'] as const)(
     'classifies Bash before returning a %s allow rule under classifyAllShell',
     async source => {
-      setCachedSettingsForSource('userSettings', {
-        autoMode: { classifyAllShell: true },
-      } as never)
+      classifyAllShell()
       classifierMode = 'block'
-      const shellTool = {
-        name: 'Bash',
-        inputSchema: { parse: (input: unknown) => input },
-        toAutoClassifierInput: (input: unknown) => input,
-        checkPermissions: async () => ({ behavior: 'passthrough' as const }),
-      } as unknown as Tool
+      const shellTool: Tool = {
+        ...BashTool,
+        checkPermissions: async () => ({ behavior: 'passthrough', message: 'Check the Bash allow rule' }),
+      }
       const ctx = context({
         tool: shellTool,
         allowRules: { [source]: ['Bash'] },
       })
 
-      expect(
-        await hasPermissionsToUseTool(
-          shellTool,
-          { command: 'git status' },
-          ctx,
-          { message: { id: 'msg_agent' } } as never,
-          `toolu_shell_${source}`,
-        ),
-      ).toMatchObject({
+      expect(await decide(ctx, 'git status', `toolu_shell_${source}`)).toMatchObject({
         behavior: 'deny',
         decisionReason: { type: 'classifier', reason: 'unsafe action' },
       })
@@ -258,82 +261,49 @@ autoModeDescribe('auto mode classifier decisions', () => {
   )
 
   test('classifies a dynamic Bash allow result under classifyAllShell', async () => {
-    setCachedSettingsForSource('userSettings', {
-      autoMode: { classifyAllShell: true },
-    } as never)
+    classifyAllShell()
     classifierMode = 'block'
-    const shellTool = {
-      name: 'Bash',
-      inputSchema: { parse: (input: unknown) => input },
-      toAutoClassifierInput: (input: unknown) => input,
-      checkPermissions: async () => ({ behavior: 'allow' as const }),
-    } as unknown as Tool
+    const shellTool: Tool = {
+      ...BashTool,
+      checkPermissions: async () => ({ behavior: 'allow' }),
+    }
+    const ctx = context({ tool: shellTool })
 
-    expect(
-      await hasPermissionsToUseTool(
-        shellTool,
-        { command: 'git status' },
-        context({ tool: shellTool }),
-        { message: { id: 'msg_agent' } } as never,
-        'toolu_dynamic_shell',
-      ),
-    ).toMatchObject({
+    expect(await decide(ctx, 'git status', 'toolu_dynamic_shell')).toMatchObject({
       behavior: 'deny',
       decisionReason: { type: 'classifier', reason: 'unsafe action' },
     })
   })
 
   test('classifies a Plan-mode shell allow while Auto remains active', async () => {
-    setCachedSettingsForSource('userSettings', {
-      autoMode: { classifyAllShell: true },
-    } as never)
+    classifyAllShell()
     setAutoModeActive(true)
     classifierMode = 'block'
-    const shellTool = {
-      name: 'Bash',
-      inputSchema: { parse: (input: unknown) => input },
-      toAutoClassifierInput: (input: unknown) => input,
-      checkPermissions: async () => ({ behavior: 'allow' as const }),
-    } as unknown as Tool
+    const shellTool: Tool = {
+      ...BashTool,
+      checkPermissions: async () => ({ behavior: 'allow' }),
+    }
+    const ctx = context({ tool: shellTool, mode: 'plan' })
 
-    expect(
-      await hasPermissionsToUseTool(
-        shellTool,
-        { command: 'git status' },
-        context({ tool: shellTool, mode: 'plan' }),
-        { message: { id: 'msg_agent' } } as never,
-        'toolu_plan_shell',
-      ),
-    ).toMatchObject({
+    expect(await decide(ctx, 'git status', 'toolu_plan_shell')).toMatchObject({
       behavior: 'deny',
       decisionReason: { type: 'classifier', reason: 'unsafe action' },
     })
   })
 
   test('classifies PowerShell instead of returning its interactive guard under classifyAllShell', async () => {
-    setCachedSettingsForSource('userSettings', {
-      autoMode: { classifyAllShell: true },
-    } as never)
+    classifyAllShell()
     classifierMode = 'block'
-    const shellTool = {
-      name: 'PowerShell',
-      inputSchema: { parse: (input: unknown) => input },
-      toAutoClassifierInput: (input: unknown) => input,
+    const shellTool: Tool = {
+      ...PowerShellTool,
       checkPermissions: async () => ({
-        behavior: 'ask' as const,
+        behavior: 'ask',
         message: 'PowerShell permission required',
       }),
-    } as unknown as Tool
+    }
+    const ctx = context({ tool: shellTool })
 
-    expect(
-      await hasPermissionsToUseTool(
-        shellTool,
-        { command: 'Get-ChildItem' },
-        context({ tool: shellTool }),
-        { message: { id: 'msg_agent' } } as never,
-        'toolu_powershell',
-      ),
-    ).toMatchObject({
+    expect(await decide(ctx, 'Get-ChildItem', 'toolu_powershell')).toMatchObject({
       behavior: 'deny',
       decisionReason: { type: 'classifier', reason: 'unsafe action' },
     })

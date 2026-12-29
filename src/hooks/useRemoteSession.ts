@@ -198,7 +198,9 @@ export function useRemoteSession({
           logForDebugging(
             `[useRemoteSession] Init received with ${sdkMessage.slash_commands.length} slash commands`,
           )
-          onInit(sdkMessage.slash_commands)
+          onInit(sdkMessage.slash_commands.map(command =>
+            typeof command === 'string' ? command : command.name,
+          ))
         }
 
         // Track remote subagent lifecycle for the "N in background" counter.

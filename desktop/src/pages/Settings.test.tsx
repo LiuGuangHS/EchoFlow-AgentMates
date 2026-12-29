@@ -8,7 +8,9 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useProviderStore } from '@/stores/providerStore'
 import * as phone from '@/lib/phoneWorkspace'
 import { settingsApi } from '@/api/settings'
+import { api } from '@/api/client'
 import { computerUseApi } from '@/api/computerUse'
+import { composerReferencesApi } from '@/api/composerReferences'
 import { useUIStore } from '@/stores/uiStore'
 import { Settings } from './Settings'
 
@@ -16,6 +18,7 @@ const scrolled: HTMLElement[] = []
 const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
 
 beforeEach(() => {
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'))
   window.desktopHost = { ...browserHost, isDesktop: true, kind: 'electron' }
   useUIStore.setState({ activeSettingsTab: 'network', pendingSettingsTab: null, followSystemTheme: false })
   useSettingsStore.setState({ locale: 'zh', fetchOutputStyles: async () => {}, fetchAppMode: async () => {} })
@@ -31,6 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   scrolled.length = 0
   if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll)
   else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
@@ -41,6 +45,14 @@ afterEach(() => {
   useOpenTargetStore.setState(useOpenTargetStore.getInitialState(), true)
   useUIStore.setState(useUIStore.getInitialState(), true)
   localStorage.removeItem('agentmates-active-settings-tab')
+})
+
+it('keeps About outside the five desktop groups', () => {
+  render(<Settings />)
+  const rail = within(screen.getByRole('navigation'))
+  expect(rail.getAllByRole('group')).toHaveLength(5)
+  expect(rail.getByRole('button', { name: '关于' }).closest('[role="group"]')).toBeNull()
+  expect(rail.getAllByRole('button')).toHaveLength(22)
 })
 
 it.each([true, false])('opens model configuration inside the desktop settings tab on Android (local=%s)', async local => {
@@ -75,6 +87,36 @@ it.each([true, false])('opens model configuration inside the desktop settings ta
   expect(navigate).toHaveBeenCalledWith('settings')
 })
 
+it('opens the same grouped settings directory on a narrow phone and starts each new page at the top', async () => {
+  Reflect.deleteProperty(window, 'desktopHost')
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.projectRoot = '/app/project'
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('max-width'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }))
+  useUIStore.setState({ activeSettingsTab: 'general' })
+  useProviderStore.setState({ fetchProviders: async () => {} })
+  await act(async () => { render(<Settings />) })
+  const frame = screen.getByTestId('settings-page-frame')
+  const scroller = frame.parentElement!
+  scroller.scrollTop = 430
+  const menu = screen.getByRole('button', { name: '全部设置' })
+  fireEvent.click(menu)
+  const directory = within(screen.getByRole('dialog', { name: '全部设置' }))
+  expect(directory.getByRole('button', { name: '通用' })).toHaveAttribute('aria-current', 'page')
+  expect(directory.getByRole('group', { name: '能力扩展' })).toHaveTextContent('记忆')
+  expect(directory.queryByRole('button', { name: '语音输入' })).toBeNull()
+  fireEvent.click(directory.getByRole('button', { name: '模型配置' }))
+  expect(screen.queryByRole('dialog', { name: '全部设置' })).toBeNull()
+  expect(within(frame).getByRole('button', { name: '添加模型' })).toBeVisible()
+  expect(scroller.scrollTop).toBe(0)
+  fireEvent.click(menu)
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(screen.queryByRole('dialog', { name: '全部设置' })).toBeNull()
+  expect(useUIStore.getState().activeSettingsTab).toBe('providers')
+})
+
 it.each([true, false])('saves automatic answer timing through the desktop settings controls on Android (local=%s)', async local => {
   Reflect.deleteProperty(window, 'desktopHost')
   const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
@@ -97,6 +139,24 @@ it.each([true, false])('saves automatic answer timing through the desktop settin
     { enabled: false, timeoutMinutes: 30 },
   ])
   expect(!!screen.queryByRole('button', { name: 'Computer Use' })).toBe(!local)
+})
+
+it('uses the installed reference catalog for each phone extension tab', async () => {
+  Reflect.deleteProperty(window, 'desktopHost')
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({
+    skills: [{ kind: 'skill', id: 'notes', name: 'notes', displayName: 'Notes', source: 'user', modelText: 'Notes', description: '' }],
+    plugins: [{ kind: 'plugin', id: 'docs', name: 'docs', displayName: 'Docs', source: 'plugin', modelText: 'Docs', description: '' }],
+  })
+  useUIStore.setState({ activeSettingsTab: 'skills' })
+  await act(async () => { render(<Settings />) })
+  const frame = within(screen.getByTestId('settings-page-frame'))
+  expect(frame.getByText('Notes')).toBeVisible()
+  expect(frame.queryByText('Docs')).toBeNull()
+  await search('插件')
+  expect(frame.getByText('Docs')).toBeVisible()
+  expect(frame.queryByText('Notes')).toBeNull()
+  expect(globalThis.fetch).not.toHaveBeenCalled()
 })
 
 it('opens the desktop Computer Use panel on a paired phone without granting access on entry', async () => {
@@ -126,6 +186,65 @@ it.each([true, false])('locates the original appearance and language controls on
   expect(screen.getByRole('button', { name: '纯白' })).toHaveFocus()
   await search('语言')
   expect(screen.getByRole('radio', { name: '简体中文' })).toHaveFocus()
+})
+
+it('locates phone preferences and shared runtime controls from the filtered rail', async () => {
+  Reflect.deleteProperty(window, 'desktopHost')
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  useSettingsStore.setState({ autoQuestion: { enabled: false, timeoutMinutes: 5 } })
+  await act(async () => { render(<Settings />) })
+  await search('最多保留的会话标签')
+  expect(screen.getByLabelText('最多保留的会话标签')).toHaveFocus()
+  await search('启动时恢复上次打开的标签')
+  expect(screen.getByRole('switch', { name: '启动时恢复上次打开的标签' })).toHaveFocus()
+  await search('聊天字号')
+  expect(screen.getByRole('slider', { name: '聊天字号' })).toHaveFocus()
+  await search('默认会话权限')
+  expect(screen.getByRole('button', { name: '询问权限' })).toHaveFocus()
+  await search('运行时管理')
+  expect(useUIStore.getState().activeSettingsTab).toBe('runtime')
+  await search('等待时长')
+  expect(screen.getByRole('switch', { name: '等待超时后自动选择答案' })).toHaveFocus()
+  expect(useUIStore.getState().activeSettingsTab).toBe('runtime')
+  await search('关键词触发')
+  expect(screen.getByRole('switch', { name: '启用 Ultracode 关键词触发' })).toHaveFocus()
+})
+
+it('keeps a pending default permission locked when moving from General to Runtime', async () => {
+  Reflect.deleteProperty(window, 'desktopHost')
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  useSettingsStore.setState({ permissionMode: 'default' })
+  let finish!: (result: { ok: true; mode: 'plan' }) => void
+  const save = vi.spyOn(settingsApi, 'setPermissionMode').mockReturnValue(new Promise(resolve => { finish = resolve }))
+  await act(async () => { render(<Settings />) })
+  fireEvent.click(screen.getByRole('button', { name: '询问权限' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: /计划模式/ }))
+  await search('运行时管理')
+  expect(screen.getByRole('button', { name: '询问权限' })).toBeDisabled()
+  await act(async () => finish({ ok: true, mode: 'plan' }))
+  expect(screen.getByRole('button', { name: '计划模式' })).toBeEnabled()
+  expect(save).toHaveBeenCalledExactlyOnceWith('plan')
+})
+
+it('focuses the public default as read-only on both pages', async () => {
+  Reflect.deleteProperty(window, 'desktopHost')
+  const read = vi.spyOn(api, 'get').mockResolvedValue({ enabled: false, revision: 3, driver: 'builtin' })
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.remote = true
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  useSettingsStore.setState({ permissionMode: 'dontAsk' })
+  await act(async () => { render(<Settings />) })
+  for (const tab of ['通用', '运行时管理']) {
+    await search(tab)
+    await search('默认会话权限')
+    const value = screen.getByRole('status', { name: '默认会话权限' })
+    expect(value).toHaveFocus()
+    expect(value).toHaveTextContent('不询问只读')
+    expect(screen.queryByRole('button', { name: '不询问' })).toBeNull()
+  }
+  expect(read).toHaveBeenCalledExactlyOnceWith('/api/browser-use', { signal: expect.any(AbortSignal) })
+  expect(globalThis.fetch).not.toHaveBeenCalled()
 })
 
 async function search(query: string, click = false) {

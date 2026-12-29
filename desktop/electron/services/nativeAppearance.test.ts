@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { getDefaultEchoFlowConfigDir } from '../../../src/utils/echoFlowConfigRoot'
@@ -177,6 +177,40 @@ describe('startupWindowBackground', () => {
 })
 
 describe('applyAppliedAppearance', () => {
+  it.each(['extensions', 'schemaVersion', 'version', 'malformed', 'broken', 'unreadable'] as const)(
+    'protects the native preference while repainting the window with %s',
+    scenario => {
+      const { app, env } = makeApp()
+      const window = fakeWindow()
+      const file = appearanceStatePath(app, env)
+      const next = appearance({ isDark: true, background: DARK_WINDOW_BACKGROUND, lightBackground: WARM_LIGHT })
+      writeAppearanceState(app, appearance(), env)
+      expect(readAppearanceState(app, env)).toEqual(appearance())
+      const extension = { palette: ['paper', 'ink'] }
+      const marker = scenario === 'version' || scenario === 'schemaVersion' ? { [scenario]: 999 } : {}
+      const stored = scenario === 'malformed' ? appearance({ background: 'red' }) : appearance()
+      const original = scenario === 'broken' ? '{broken' : JSON.stringify({ ...stored, extension, ...marker })
+      writeFileSync(file, original)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const failure = scenario === 'unreadable' ? vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+      }) : undefined
+      try {
+        applyAppliedAppearance(next, { app, env, windows: () => [window] })
+        expect(window.setBackgroundColor).toHaveBeenCalledWith(next.background)
+        if (scenario === 'extensions') {
+          expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ ...next, extension })
+        } else {
+          expect(readFileSync(file, 'utf8')).toBe(original)
+          if (scenario !== 'unreadable') expect(readAppearanceState(app, env)).toBeNull()
+        }
+      } finally {
+        failure?.mockRestore()
+        error.mockRestore()
+      }
+    },
+  )
+
   it('repaints every live window and caches the result', () => {
     const { app, env } = makeApp()
     const first = fakeWindow()

@@ -14,7 +14,8 @@ import {
   getWorkflowsDisabledReason,
 } from '../../utils/workflows/enabled.js'
 import { WORKFLOW_SCRIPT_MAX_BYTES } from '../../utils/workflows/constants.js'
-import { createWorkflowRunId } from '../../utils/workflows/paths.js'
+import { parseWorkflowScript } from '../../utils/workflows/meta.js'
+import { createWorkflowRunId, getWorkflowTranscriptDir } from '../../utils/workflows/paths.js'
 import { prepareWorkflowScript } from '../../utils/workflows/runtime.js'
 import { launchWorkflow } from './launchWorkflow.js'
 import { WORKFLOW_TOOL_NAME } from './constants.js'
@@ -34,8 +35,8 @@ const inputSchema = lazySchema(() =>
       .string()
       .optional()
       .describe(
-        'Path to a workflow script file on disk. Every Workflow invocation persists its script under the ' +
-          'session directory and returns the path in the tool result. Takes precedence over `script` and `name`.',
+        'Path to a workflow script file on disk. Takes precedence over `script` and `name`. ' +
+          'The workflow reads this file without overwriting it.',
       ),
     name: z
       .string()
@@ -60,12 +61,14 @@ const inputSchema = lazySchema(() =>
       .regex(/^wf_[a-z0-9-]{6,}$/)
       .optional()
       .describe(
-        'Run ID of a prior Workflow invocation to resume from. Completed agent() calls with unchanged ' +
-          '(prompt, opts) return their cached results instantly; only edited or new calls re-run.',
+        'Run ID of a prior Workflow invocation in the same session and owner context. ' +
+          'Only the verified prefix of completed agent() calls can be reused. ' +
+          'Missing ownership evidence or unresolved work can block a resume.',
       ),
   }),
 )
 type InputSchema = ReturnType<typeof inputSchema>
+export type Input = z.infer<InputSchema>
 
 // Mirrors the official WorkflowOutput in @anthropic-ai/claude-code's
 // sdk-tools.d.ts. Optional fields are optional there too, so a transcript
@@ -192,6 +195,14 @@ export const WorkflowTool = buildTool({
   async prompt() {
     return getWorkflowToolPrompt()
   },
+  renderToolUseMessage(input) {
+    // Mirror resolveScript's precedence without reading a file or executing a script.
+    if (input.scriptPath) return input.scriptPath
+    if (input.name) return input.name
+    if (!input.script) return null
+    const parsed = parseWorkflowScript(input.script)
+    return 'meta' in parsed ? parsed.meta.name : null
+  },
   mapToolResultToToolResultBlockParam(output, toolUseID) {
     return {
       tool_use_id: toolUseID,
@@ -203,16 +214,22 @@ export const WorkflowTool = buildTool({
     const disabled = getWorkflowsDisabledReason()
     if (disabled) throw new Error(describeWorkflowsDisabled(disabled))
 
+    const resumeId = input.resumeFromRunId
+    const resumeDir = resumeId && getWorkflowTranscriptDir(resumeId)
+    const owner = toolUseContext.agentId
     const resolved = await resolveScript(input)
     if ('error' in resolved) throw new Error(resolved.error)
+    if (resumeId && (resumeDir !== getWorkflowTranscriptDir(resumeId) || owner !== toolUseContext.agentId)) {
+      throw new Error('Workflow session or owner changed while resolving the script')
+    }
 
     const prepared = prepareWorkflowScript(resolved.script)
-    if (!prepared.ok) throw new Error(prepared.error)
+    if (prepared.ok === false) throw new Error(prepared.error)
 
-    const workflowRunId = input.resumeFromRunId ?? createWorkflowRunId()
+    const workflowRunId = resumeId ?? createWorkflowRunId()
     const taskId = generateTaskId('local_workflow')
 
-    const launched = launchWorkflow({
+    const launched = await launchWorkflow({
       taskId,
       workflowRunId,
       script: resolved.script,
@@ -223,7 +240,7 @@ export const WorkflowTool = buildTool({
       toolUseContext,
       canUseTool,
       toolUseId: toolUseContext.toolUseId,
-      isResume: input.resumeFromRunId !== undefined,
+      isResume: resumeId !== undefined,
     })
 
     return {

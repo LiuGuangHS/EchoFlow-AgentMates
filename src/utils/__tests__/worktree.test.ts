@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import * as childProcess from 'node:child_process'
 import {
   existsSync,
   mkdtempSync,
@@ -17,13 +18,19 @@ import {
   setCwdState,
   setOriginalCwd,
 } from '../../bootstrap/state.js'
+import { runWithCwdOverride } from '../cwd.js'
+import * as exec from '../execFileNoThrow.js'
+import * as git from '../git.js'
 import { resetGitFileWatcher } from '../git/gitFilesystem.js'
+import * as hooks from '../hooks.js'
+import * as settings from '../settings/settings.js'
 import { resetSettingsCache } from '../settings/settingsCache.js'
 import {
   agentWorktreeUnavailableReason,
   cleanupStaleAgentWorktrees,
   createAgentWorktree,
   createAgentWorktreeIfSupported,
+  execIntoTmuxWorktree,
   removeAgentWorktree,
   worktreeBranchName,
 } from '../worktree.js'
@@ -77,6 +84,48 @@ function commitExternalWorktreesSymlink(): string {
   runGit(repoDir, ['push', 'origin', 'main'])
   return externalDir
 }
+
+test.skipIf(process.platform === 'win32')('tmux only sets up a nested worktree on first creation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tmux-worktree-'))
+  const path = join(root, '.claude', 'worktrees', 'team+example')
+  const local = join('.claude', 'settings.local.json')
+  const sha = 'a'.repeat(40)
+  try {
+    mkdirSync(join(root, '.git', 'refs', 'remotes', 'origin'), { recursive: true })
+    writeFileSync(join(root, '.git', 'refs', 'remotes', 'origin', 'main'), sha)
+    mkdirSync(join(root, '.claude'))
+    writeFileSync(join(root, local), '{"model":"initial"}')
+    using tmux = spyOn(childProcess, 'spawnSync').mockReturnValue({
+      pid: 1, output: [], stdout: '', stderr: '', status: 0, signal: null,
+    })
+    using hook = spyOn(hooks, 'hasWorktreeCreateHook').mockReturnValue(false)
+    using preferences = spyOn(settings, 'getInitialSettings').mockReturnValue({})
+    using branch = spyOn(git, 'getDefaultBranch').mockResolvedValue('main')
+    using add = spyOn(exec, 'execFileNoThrowWithCwd').mockResolvedValue({ code: 0, stdout: '', stderr: '' })
+    using log = spyOn(console, 'log').mockImplementation(() => {})
+    const launch = () => runWithCwdOverride(root, () =>
+      execIntoTmuxWorktree(['--tmux=classic', '--worktree', 'team/example']),
+    )
+    expect(await launch()).toEqual({ handled: true })
+    expect(log).toHaveBeenCalledWith(`Created worktree: ${path} (based on origin/main)`)
+    expect(readFileSync(join(path, local), 'utf8')).toBe('{"model":"initial"}')
+
+    // A linked worktree with a readable HEAD takes the resume path.
+    const gitDir = join(root, '.git', 'worktrees', 'team+example')
+    mkdirSync(gitDir, { recursive: true })
+    writeFileSync(join(path, '.git'), `gitdir: ${gitDir}\n`)
+    writeFileSync(join(gitDir, 'HEAD'), sha)
+    writeFileSync(join(path, local), '{"model":"local"}')
+    expect(await launch()).toEqual({ handled: true })
+    expect(add.mock.calls.map(([, args]) => args)).toEqual([
+      ['worktree', 'add', '-B', 'worktree-team+example', path, sha],
+    ])
+    expect(readFileSync(join(path, local), 'utf8')).toBe('{"model":"local"}')
+    expect(log).toHaveBeenCalledTimes(1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 describe('createAgentWorktree', () => {
   beforeEach(() => {

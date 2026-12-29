@@ -9,7 +9,7 @@
  */
 
 import { z } from 'zod/v4'
-import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
+import { readAssistantOutput, type StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import { lazySchema } from './lazySchema.js'
 import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
@@ -104,15 +104,6 @@ function getToolSummaryText(counts: ToolCounts): string | undefined {
   return capitalize(parts.join(', '))
 }
 
-// The provider owns the remaining block types. Skip each unknown block
-// independently so future extensions cannot hide adjacent text or tools.
-const assistantContent = lazySchema(() => z.object({
-  content: z.array(z.discriminatedUnion('type', [
-    z.object({ type: z.literal('text'), text: z.string() }),
-    z.object({ type: z.literal('tool_use'), name: z.string() }),
-  ]).nullable().catch(null)),
-}))
-
 const userToolResults = lazySchema(() => z.object({
   content: z.array(z.object({
     type: z.literal('tool_result'),
@@ -137,9 +128,9 @@ export function createStreamlinedTransformer(): (
   ): StdoutMessage | null {
     switch (message.type) {
       case 'assistant': {
-        const parsed = assistantContent().safeParse(message.message)
-        if (!parsed.success) return null
-        const content = parsed.data.content.filter(block => block !== null)
+        const output = readAssistantOutput(message.message)
+        if (!output) return null
+        const { content } = output
         const text = extractTextContent(content, '\n').trim()
         const parent = message.parent_tool_use_id ?? null
         if (text.length > 0) {

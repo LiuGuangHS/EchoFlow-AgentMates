@@ -13,6 +13,7 @@ import type {
   TeammateIdentity,
 } from '../../tasks/InProcessTeammateTask/types.js'
 import * as runAgentModule from '../../tools/AgentTool/runAgent.js'
+import { toAgentId } from '../../types/ids.js'
 import type { Message } from '../../types/message.js'
 import { AbortError } from '../errors.js'
 import { createFileStateCacheWithSizeLimit } from '../fileStateCache.js'
@@ -37,7 +38,8 @@ import { writeTeamFileAsync } from './teamHelpers.js'
 const TEAM = 'runtime-team'
 const NAME = 'worker'
 const TASK_ID = 'in-process-worker'
-const TRANSCRIPT_ID = 'aworker-0123456789abcdef'
+const TRANSCRIPT_ID = toAgentId('aworker-0123456789abcdef')
+if (!TRANSCRIPT_ID) throw new Error('Invalid teammate transcript fixture ID')
 
 type RunAgentInput = Parameters<typeof runAgentModule.runAgent>[0]
 type Turn = (input: RunAgentInput) => Promise<Message[]> | Message[]

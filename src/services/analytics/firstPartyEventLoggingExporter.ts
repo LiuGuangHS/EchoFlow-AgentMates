@@ -55,6 +55,101 @@ type FirstPartyEventLoggingPayload = {
   events: FirstPartyEventLoggingEvent[]
 }
 
+// OTel accepts scalars, arrays and byte strings in addition to nested maps.
+// Check the producer's fields in place so the original process data is serialized.
+function isMetadataMap(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    !(value instanceof Uint8Array)
+  )
+}
+
+function hasOptionalStrings(
+  data: Record<string, unknown>,
+  keys: string[],
+): boolean {
+  return keys.every(key => data[key] === undefined || typeof data[key] === 'string')
+}
+
+function isOptionalChoice(value: unknown, choices: string[]): boolean {
+  return value === undefined || (typeof value === 'string' && choices.includes(value))
+}
+
+function isProcessMetrics(value: unknown): boolean {
+  if (!isMetadataMap(value) || !isMetadataMap(value.cpuUsage)) return false
+  return (
+    ['uptime', 'rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers'].every(
+      key => typeof value[key] === 'number',
+    ) &&
+    typeof value.cpuUsage.user === 'number' &&
+    typeof value.cpuUsage.system === 'number' &&
+    (value.constrainedMemory === undefined || typeof value.constrainedMemory === 'number') &&
+    (value.cpuPercent === undefined || typeof value.cpuPercent === 'number')
+  )
+}
+
+function isEnvContext(env: unknown): boolean {
+  if (!isMetadataMap(env)) return false
+  return (
+    (env.terminal === null || typeof env.terminal === 'string') &&
+    [
+      'platform', 'platformRaw', 'arch', 'nodeVersion', 'packageManagers',
+      'runtimes', 'version', 'buildTime', 'deploymentEnvironment',
+    ].every(key => typeof env[key] === 'string') &&
+    [
+      'isRunningWithBun', 'isCi', 'isClaubbit', 'isClaudeCodeRemote', 'isLocalAgentMode',
+      'isConductor', 'isGithubAction', 'isClaudeCodeAction', 'isClaudeAiAuth',
+    ].every(key => typeof env[key] === 'boolean') &&
+    hasOptionalStrings(env, [
+      'remoteEnvironmentType', 'coworkerType', 'claudeCodeContainerId',
+      'claudeCodeRemoteSessionId', 'tags', 'versionBase', 'githubEventName',
+      'githubActionsRunnerEnvironment', 'githubActionsRunnerOs', 'githubActionRef',
+      'wslVersion', 'linuxDistroId', 'linuxDistroVersion', 'linuxKernel', 'vcs',
+    ])
+  )
+}
+
+function isEventMetadata(value: unknown): value is EventMetadata {
+  if (!isMetadataMap(value) || !isEnvContext(value.envContext)) return false
+  return (
+    [
+      'model', 'sessionId', 'userType', 'isInteractive', 'clientType',
+      'sweBenchRunId', 'sweBenchInstanceId', 'sweBenchTaskId',
+    ].every(key => typeof value[key] === 'string') &&
+    hasOptionalStrings(value, [
+      'betas', 'entrypoint', 'agentSdkVersion', 'agentId', 'parentSessionId',
+      'teamName', 'subscriptionType', 'rh',
+    ]) &&
+    isOptionalChoice(value.agentType, ['teammate', 'subagent', 'standalone']) &&
+    isOptionalChoice(value.skillMode, ['discovery', 'coach', 'discovery_and_coach']) &&
+    isOptionalChoice(value.observerMode, ['backseat', 'skillcoach', 'both']) &&
+    (value.kairosActive === undefined || value.kairosActive === true) &&
+    (value.processMetrics === undefined || isProcessMetrics(value.processMetrics))
+  )
+}
+
+function isCoreUserData(value: unknown): value is CoreUserData {
+  if (!isMetadataMap(value)) return false
+  const { platform, githubActionsMetadata } = value
+  return (
+    typeof value.deviceId === 'string' &&
+    typeof value.sessionId === 'string' &&
+    typeof value.appVersion === 'string' &&
+    (platform === 'linux' || platform === 'darwin' || platform === 'win32') &&
+    hasOptionalStrings(value, [
+      'email', 'organizationUuid', 'accountUuid', 'userType', 'subscriptionType', 'rateLimitTier',
+    ]) &&
+    (value.firstTokenTime === undefined || typeof value.firstTokenTime === 'number') &&
+    (githubActionsMetadata === undefined ||
+      (isMetadataMap(githubActionsMetadata) &&
+        hasOptionalStrings(githubActionsMetadata, [
+          'actor', 'actorId', 'repository', 'repositoryId', 'repositoryOwner', 'repositoryOwnerId',
+        ])))
+  )
+}
+
 /**
  * Exporter for 1st-party event logging to /api/event_logging/batch.
  *
@@ -668,36 +763,33 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
         continue
       }
 
-      // Extract event name
       const eventName =
-        (attributes.event_name as string) || (log.body as string) || 'unknown'
+        (typeof attributes.event_name === 'string' && attributes.event_name) ||
+        (typeof log.body === 'string' && log.body) ||
+        'unknown'
+      const eventId =
+        typeof attributes.event_id === 'string' ? attributes.event_id : undefined
+      const coreMetadata = attributes.core_metadata
+      const userMetadata = attributes.user_metadata
+      const hasCore = isEventMetadata(coreMetadata)
 
-      // Extract metadata objects directly (no JSON parsing needed)
-      const coreMetadata = attributes.core_metadata as EventMetadata | undefined
-      const userMetadata = attributes.user_metadata as CoreUserData
-      const eventMetadata = (attributes.event_metadata || {}) as Record<
-        string,
-        unknown
-      >
-
-      if (!coreMetadata) {
-        // Emit partial event if core metadata is missing
+      // An OTel attribute limit can drop user_metadata even when core_metadata survived.
+      if (!hasCore || !isCoreUserData(userMetadata)) {
+        const key = hasCore ? 'user_metadata' : 'core_metadata'
+        const reason = attributes[key] == null ? 'missing' : 'invalid'
+        const transformError = `${key} attribute is ${reason}`
         if (process.env.USER_TYPE === 'ant') {
-          logForDebugging(
-            `1P event logging: core_metadata missing for event ${eventName}`,
-          )
+          logForDebugging(`1P event logging: ${transformError} for event ${eventName}`)
         }
         events.push({
           event_type: 'ClaudeCodeInternalEvent',
           event_data: ClaudeCodeInternalEvent.toJSON({
-            event_id: attributes.event_id as string | undefined,
+            event_id: eventId,
             event_name: eventName,
             client_timestamp: this.hrTimeToDate(log.hrTime),
-            session_id: getSessionId(),
+            session_id: hasCore ? coreMetadata.sessionId : getSessionId(),
             additional_metadata: Buffer.from(
-              jsonStringify({
-                transform_error: 'core_metadata attribute is missing',
-              }),
+              jsonStringify({ transform_error: transformError }),
             ).toString('base64'),
           }),
         })
@@ -708,7 +800,7 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
       const formatted = to1PEventFormat(
         coreMetadata,
         userMetadata,
-        eventMetadata,
+        isMetadataMap(attributes.event_metadata) ? attributes.event_metadata : {},
       )
 
       // _PROTO_* keys are PII-tagged values meant only for privileged BQ
@@ -727,11 +819,12 @@ export class FirstPartyEventLoggingExporter implements LogRecordExporter {
       events.push({
         event_type: 'ClaudeCodeInternalEvent',
         event_data: ClaudeCodeInternalEvent.toJSON({
-          event_id: attributes.event_id as string | undefined,
+          event_id: eventId,
           event_name: eventName,
           client_timestamp: this.hrTimeToDate(log.hrTime),
-          device_id: attributes.user_id as string | undefined,
-          email: userMetadata?.email,
+          device_id:
+            typeof attributes.user_id === 'string' ? attributes.user_id : undefined,
+          email: userMetadata.email,
           auth: formatted.auth,
           ...formatted.core,
           env: formatted.env,

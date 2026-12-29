@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
+import { lockSync } from '../utils/lockfile.js'
+import { decodeJsonText } from '../utils/jsonRead.js'
 import { getEchoFlowInternalDir } from '../utils/echoFlowConfigRoot.js'
 import path from 'node:path'
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun'
@@ -30,14 +32,18 @@ type RemoteData = WebSocketData & { remoteDeviceId: string }
 
 /** v0 did not store devices. Never adopt legacy LAN bearer tokens as remote sessions. */
 export function migratePublicAccessStore(value: unknown): Stored {
-  const old = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
-  if (typeof old.version === 'number' && old.version > 1) throw new Error('Unsupported remote device store version')
-  const devices = Array.isArray(old.devices) ? old.devices.filter((item): item is Device => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid remote device store')
+  const old = value as Record<string, unknown>
+  if ('schemaVersion' in old || (old.version !== undefined && old.version !== 0 && old.version !== 1)) {
+    throw new Error('Unsupported remote device store version')
+  }
+  const devices = old.version !== 1 && old.devices === undefined ? [] : old.devices
+  if (!Array.isArray(devices) || !devices.every((item): item is Device => {
     if (!item || typeof item !== 'object') return false
     const d = item as Device
     return typeof d.id === 'string' && typeof d.name === 'string' &&
-      Number.isFinite(d.createdAt) && Number.isFinite(d.expiresAt) && /^[a-f0-9]{64}$/.test(d.tokenHash)
-  }) : []
+      Number.isFinite(d.createdAt) && Number.isFinite(d.expiresAt) && typeof d.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(d.tokenHash)
+  })) throw new Error('Invalid remote device records')
   return { ...old, version: 1, devices }
 }
 
@@ -178,26 +184,58 @@ export class PublicAccessServer {
 
   private load() {
     if (this.loaded) return
-    let old: unknown = {}
-    try { old = JSON.parse(readFileSync(this.storePath, 'utf8')) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-    this.stored = migratePublicAccessStore(old)
     this.persist()
     this.loaded = true
   }
 
-  private persist() {
+  private readStore() {
+    const stats = lstatSync(this.storePath, { throwIfNoEntry: false })
+    if (!stats) return undefined
+    if (!stats.isFile() || stats.nlink !== 1) throw new Error('Invalid remote device store file')
+    return decodeJsonText(readFileSync(this.storePath))
+  }
+
+  private persist({ added, revokedId }: { added?: Device, revokedId?: string } = {}) {
     mkdirSync(path.dirname(this.storePath), { recursive: true, mode: 0o700 })
     const temporary = `${this.storePath}.${secret()}.tmp`
+    const release = lockSync(this.storePath, { realpath: false })
     try {
-      writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600, flag: 'wx' })
+      const raw = this.readStore()
+      if (raw === undefined && this.loaded) throw new Error('Remote device store was removed')
+      const next = migratePublicAccessStore(raw === undefined ? {} : JSON.parse(raw))
+      // Apply only pending changes to the latest store. Never republish the
+      // cached list after another host removed a device or added an extension.
+      if (this.loaded) {
+        const revoked = new Set(this.pendingRevocations.map(device => device.id))
+        if (revokedId) revoked.add(revokedId)
+        const now = this.now()
+        next.devices = next.devices.filter(device => !revoked.has(device.id) && device.expiresAt > now)
+      }
+      if (added) {
+        if (next.devices.length >= 32 || next.devices.some(device => device.id === added.id)) {
+          throw new Error('Remote device store changed')
+        }
+        next.devices.push(added)
+      }
+      writeFileSync(temporary, JSON.stringify(next), { mode: 0o600, flag: 'wx' })
+      if (raw !== this.readStore()) throw new Error('Remote device store changed')
       renameSync(temporary, this.storePath)
+      // Publication consumes approval even if closing old streams later fails.
+      if (added) this.pending.delete(added.id)
+      const previous = this.stored.devices
+      this.stored = next
       this.pendingRevocations = []
+      for (const device of previous) {
+        if (!next.devices.some(current => current.id === device.id && current.tokenHash === device.tokenHash)) {
+          this.terminateDevice(device.id)
+        }
+      }
     } catch (error) {
-      try { unlinkSync(temporary) } catch {}
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        try { unlinkSync(temporary) } catch {}
+      }
       throw error
-    }
+    } finally { release() }
   }
 
   status() {
@@ -268,7 +306,7 @@ export class PublicAccessServer {
   isDevicePaired(id: string) {
     let devices = this.stored.devices
     if (!this.loaded) {
-      try { devices = migratePublicAccessStore(JSON.parse(readFileSync(this.storePath, 'utf8'))).devices } catch (error) {
+      try { devices = migratePublicAccessStore(JSON.parse(decodeJsonText(readFileSync(this.storePath)))).devices } catch (error) {
         return (error as NodeJS.ErrnoException).code !== 'ENOENT'
       }
     }
@@ -333,7 +371,7 @@ export class PublicAccessServer {
       this.sockets.add(ws)
       this.deps.websocket.open?.(ws)
     },
-    message: (ws: ServerWebSocket<RemoteData>, message: string | Buffer) => {
+    message: (ws: ServerWebSocket<RemoteData>, message: string | Buffer<ArrayBuffer>) => {
       if (!this.authorizedDevice(ws.data.remoteDeviceId)) { ws.close(1008, 'Remote access revoked'); return }
       if (!this.rate(`ws:${ws.data.remoteDeviceId}`, 600)) { ws.close(1008, 'Remote rate limit'); return }
       return this.deps.websocket.message(ws, message)
@@ -479,7 +517,7 @@ export class PublicAccessServer {
           this.terminateDevice(id)
           this.prune()
         }
-        try { this.persist() } catch {
+        try { this.persist({ revokedId: id }) } catch {
           return json({ error: 'Revocation not saved. Check the device store and retry before restarting.' }, 503)
         }
         return json(this.status())
@@ -550,9 +588,7 @@ export class PublicAccessServer {
           // durable store hash-only and compatible with existing browser devices.
           const token = `${p.clientType === 'native' ? NATIVE_TOKEN_PREFIX : ''}${secret()}`
           const device = { id: p.id, name: p.name, createdAt: this.now(), expiresAt: this.now() + SESSION_TTL, tokenHash: hash(token) }
-          this.stored.devices.push(device)
-          try { this.persist() } catch (error) { this.stored.devices.pop(); throw error }
-          this.pending.delete(p.id)
+          this.persist({ added: device })
           if (p.clientType === 'native') return json({ status: 'approved', token, tokenType: 'Bearer', deviceId: device.id, expiresAt: device.expiresAt })
           return secure(Response.json({ status: 'approved' }, { headers: { 'Set-Cookie': `${COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}` } }))
         }

@@ -1,4 +1,11 @@
 import { describe, expect, mock, test } from 'bun:test'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
+import { getDefaultAppState } from '../state/AppStateStore.js'
+import type { ToolUseContext } from '../Tool.js'
+import { BashTool } from '../tools/BashTool/BashTool.js'
+import { getSimplePrompt } from '../tools/BashTool/prompt.js'
+import { PowerShellTool } from '../tools/PowerShellTool/PowerShellTool.js'
 import { executeShellCommandsInPrompt } from '../utils/promptShellExecution.js'
 import {
   buildCommitPrompt,
@@ -14,57 +21,30 @@ import {
   buildSecurityReviewPrompt,
   getSecurityReviewMarkdown,
 } from './security-review.js'
-import { getSimplePrompt } from '../tools/BashTool/prompt.js'
 
-function createTool(name: string, stdout: string) {
-  const call = mock(async () => ({
-    data: { stdout, stderr: '', interrupted: false },
-  }))
+function createTool(tool: typeof BashTool | typeof PowerShellTool, stdout: string) {
   return {
-    call,
-    tool: {
-      name,
-      call,
-      maxResultSizeChars: 100_000,
-      mapToolResultToToolResultBlockParam: () => ({
-        type: 'tool_result' as const,
-        tool_use_id: 'test',
-        content: stdout,
-      }),
-    },
+    ...tool,
+    call: mock(async (_input: { command: string }, _context: ToolUseContext) => ({
+      data: { stdout, stderr: '', interrupted: false },
+    })),
   }
 }
 
-const allow = async () => ({ behavior: 'allow' as const })
-const processResult = async (
-  _tool: unknown,
-  data: { stdout: string },
-) => ({
-  type: 'tool_result' as const,
-  tool_use_id: 'test',
-  content: data.stdout,
-})
+const allow: CanUseToolFn = async () => ({ behavior: 'allow' })
 
-const context = {
-  getAppState: () => ({
-    toolPermissionContext: {
-      alwaysAllowRules: { command: [] },
-    },
-  }),
+function createContext() {
+  return createToolUseContext(getDefaultAppState())
 }
 
 function createPromptExecutor(expectedCommandName: string) {
-  return mock(
-    async (
-      _text: string,
-      executionContext: typeof context,
-      commandName: string,
-      shell: string,
-    ) => {
+  return mock<typeof executeShellCommandsInPrompt>(
+    async (_text, executionContext, commandName, shell) => {
       expect(commandName).toBe(expectedCommandName)
       expect(shell).toBe('powershell')
       const allowed = executionContext.getAppState().toolPermissionContext
         .alwaysAllowRules.command
+      if (!allowed) throw new Error('Missing shell command permission rules')
       expect(allowed.some(rule => rule.startsWith('PowerShell('))).toBe(true)
       expect(allowed.some(rule => rule.startsWith('Bash('))).toBe(false)
       return 'processed'
@@ -119,9 +99,9 @@ describe('built-in command shell prompts', () => {
 
   test('builds /commit with PowerShell execution and permissions', async () => {
     const execute = createPromptExecutor('/commit')
-    const result = await buildCommitPrompt(context as never, {
+    const result = await buildCommitPrompt(createContext(), {
       resolveShell: () => 'powershell',
-      execute: execute as never,
+      execute,
     })
 
     expect(result).toEqual([{ type: 'text', text: 'processed' }])
@@ -132,10 +112,10 @@ describe('built-in command shell prompts', () => {
     const execute = createPromptExecutor('/commit-push-pr')
     const result = await buildCommitPushPrPrompt(
       'keep the title short',
-      context as never,
+      createContext(),
       {
         resolveShell: () => 'powershell',
-        execute: execute as never,
+        execute,
         getBranch: async () => 'main',
       },
     )
@@ -148,9 +128,9 @@ describe('built-in command shell prompts', () => {
 
   test('builds /security-review with PowerShell execution and permissions', async () => {
     const execute = createPromptExecutor('security-review')
-    const result = await buildSecurityReviewPrompt(context as never, {
+    const result = await buildSecurityReviewPrompt(createContext(), {
       resolveShell: () => 'powershell',
-      execute: execute as never,
+      execute,
     })
 
     expect(result).toEqual([{ type: 'text', text: 'processed' }])
@@ -158,16 +138,17 @@ describe('built-in command shell prompts', () => {
   })
 
   test('fails clearly when no shell is enabled', async () => {
+    const context = createContext()
     await expect(
-      buildCommitPrompt(context as never, { resolveShell: () => null }),
+      buildCommitPrompt(context, { resolveShell: () => null }),
     ).rejects.toThrow('No supported command shell is available')
     await expect(
-      buildCommitPushPrPrompt('', context as never, {
+      buildCommitPushPrPrompt('', context, {
         resolveShell: () => null,
       }),
     ).rejects.toThrow('No supported command shell is available')
     await expect(
-      buildSecurityReviewPrompt(context as never, {
+      buildSecurityReviewPrompt(context, {
         resolveShell: () => null,
       }),
     ).rejects.toThrow('No supported command shell is available')
@@ -204,20 +185,19 @@ describe('commit and PR prompts', () => {
 
 describe('embedded command shell routing', () => {
   test('executes PowerShell content without losing Unicode or tabs', async () => {
-    const bash = createTool('Bash', 'bash-output')
-    const powershell = createTool('PowerShell', '中文\tpowershell-output')
+    const bash = createTool(BashTool, 'bash-output')
+    const powershell = createTool(PowerShellTool, '中文\tpowershell-output')
 
     const result = await executeShellCommandsInPrompt(
       'result: !`Write-Output 中文`',
-      {} as never,
+      createContext(),
       '/windows-command',
       'powershell',
       {
         availability: { bash: false, powershell: true },
-        bashTool: bash.tool as never,
-        powerShellTool: powershell.tool as never,
-        checkPermission: allow as never,
-        processResult: processResult as never,
+        bashTool: bash,
+        powerShellTool: powershell,
+        checkPermission: allow,
       },
     )
 
@@ -230,25 +210,25 @@ describe('embedded command shell routing', () => {
   })
 
   test('keeps Bash content on Bash', async () => {
-    const bash = createTool('Bash', 'bash-output')
-    const powershell = createTool('PowerShell', 'powershell-output')
+    const bash = createTool(BashTool, 'bash-output')
+    const powershell = createTool(PowerShellTool, 'powershell-output')
 
     const result = await executeShellCommandsInPrompt(
       'result: !`printf ok`',
-      {} as never,
+      createContext(),
       '/bash-command',
       'bash',
       {
         availability: { bash: true, powershell: false },
-        bashTool: bash.tool as never,
-        powerShellTool: powershell.tool as never,
-        checkPermission: allow as never,
-        processResult: processResult as never,
+        bashTool: bash,
+        powerShellTool: powershell,
+        checkPermission: allow,
       },
     )
 
     expect(result).toBe('result: bash-output')
     expect(bash.call).toHaveBeenCalledTimes(1)
+    expect(bash.call.mock.calls[0]?.[0]).toEqual({ command: 'printf ok' })
     expect(powershell.call).not.toHaveBeenCalled()
   })
 
@@ -256,7 +236,7 @@ describe('embedded command shell routing', () => {
     await expect(
       executeShellCommandsInPrompt(
         'result: !`printf ok`',
-        {} as never,
+        createContext(),
         '/bash-command',
         'bash',
         { availability: { bash: false, powershell: true } },

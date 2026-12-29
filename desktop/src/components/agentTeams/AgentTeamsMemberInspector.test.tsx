@@ -5,6 +5,7 @@ import { AgentTeamsMemberInspector } from '@/components/agentTeams/AgentTeamsMem
 import { FindInPageModal } from '@/components/search/FindInPageModal'
 import { formatWorkbenchMessageTime } from '@/components/agentTeams/agentTeamsModel'
 import { REVEAL_PAGE_SIZE } from '@/components/agentTeams/useProgressiveReveal'
+import * as phone from '@/lib/phoneWorkspace'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type {
   TeamMember,
@@ -521,6 +522,26 @@ describe('AgentTeamsMemberInspector', () => {
         />,
       )
     }
+
+    it('keeps the Android execution and retry countdown without suggesting a member write', () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      onTestFinished(() => { mock.mockRestore() })
+      const failure = 'prompt is too long: 215000 tokens > 200000 maximum'
+      const failed = renderMember({ ...builder, status: 'error', lastError: failure })
+      expect(screen.getByTestId('agent-teams-member-last-error').textContent).toBe(failure)
+      expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe('Read only')
+      expect(screen.getByRole('button', { name: 'View builder execution' })).toBeTruthy()
+      failed.unmount()
+      const stopped = renderMember({ ...builder, status: 'idle', activity: 'stopped' })
+      expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe('Read only')
+      stopped.unmount()
+      renderMember({
+        ...builder, status: 'idle', activity: 'idle', lastError: 'overloaded',
+        autoRetry: { attempt: 2, max: 5, nextAt: now + 45_000 },
+      }, now)
+      expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe('Retrying automatically in 45s')
+    })
 
     it('says a stopped member resumes from its saved conversation when messaged', () => {
       const onOpenExecution = vi.fn()

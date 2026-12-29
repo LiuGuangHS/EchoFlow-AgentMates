@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { promises as fs } from 'node:fs'
+import * as managedFs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ProviderService } from '../../server/services/providerService.js'
 import {
   clearTraceCaptureStateForTests,
   createTraceBodySnapshot,
@@ -11,6 +13,7 @@ import {
   readTraceCaptureSettingsSync,
   setTraceAppendBeforeWriteHookForTests,
   TRACE_CAPTURE_CHAR_LIMIT,
+  type TraceCallStatus,
   traceCaptureService,
   updateTraceCaptureSettings,
 } from './traceCapture.js'
@@ -111,6 +114,206 @@ test('preserves legacy settings fields at canonical JSONL and SQLite locations',
   await record('default')
   expect(await fs.readFile(join(storageDir, 'shared-session.jsonl'), 'utf8')).toContain('default')
   expect((await fs.stat(join(config, 'echoflow-code', 'db', 'trace-index-v1.sqlite'))).isFile()).toBe(true)
+})
+
+test('legacy trace completion agrees across the overview, near window and cached index', async () => {
+  const sessionId = 'legacy-status'
+  const startedAt = '2026-07-15T00:00:00.000Z'
+  const completedAt = '2026-07-15T00:00:01.000Z'
+  const body = createTraceBodySnapshot(null)
+  const response = { status: 200, headers: {}, body }
+  const error = { name: 'Error', message: 'fixture' }
+  const records = [
+    { id: 'incomplete' },
+    { id: 'invalid', completedAt: 'not-a-date' },
+    { id: 'reversed', completedAt: '2026-07-14T23:59:59Z' },
+    { id: 'legacy', completedAt },
+    { id: 'legacy-error', error },
+    { id: 'http', response: { ...response, status: 502 } },
+    { id: 'empty', response },
+    { id: 'explicit', status: 'ok' },
+    { id: 'pending', status: 'pending', completedAt, response, error },
+  ]
+  const expected: TraceCallStatus[] = ['pending', 'pending', 'pending', 'ok', 'error', 'error', 'ok', 'ok', 'pending']
+  const dir = getTraceStorageDir()
+  await fs.mkdir(dir, { recursive: true })
+  const file = join(dir, sessionId + '.jsonl')
+  const text = records.map((item, index) => {
+    const record = { ...item, sessionId, startedAt, source: 'proxy', request: { method: 'POST', url: '', headers: {}, body } }
+    return JSON.stringify(index % 2 ? { type: 'call', record } : record) + '\n'
+  }).join('')
+  await fs.writeFile(file, text)
+  for (const mode of ['on', 'on', 'off']) {
+    process.env.ECHOFLOW_LOCAL_INDEX = mode
+    clearTraceCaptureStateForTests()
+    const overview = await traceCaptureService.getSessionTraceOverview(sessionId)
+    const near = await traceCaptureService.getSessionTraceCallsNear(sessionId, { from: startedAt, to: completedAt })
+    expect(overview.calls.map(call => call.status)).toEqual(expected)
+    expect(near.calls.map(call => call.status)).toEqual(expected)
+    expect(near.revisionToken?.startsWith('file:')).toBe(mode === 'off')
+    expect(overview.summary.failedCalls).toBe(2)
+    expect((await traceCaptureService.getSessionTrace(sessionId)).summary.failedCalls).toBe(2)
+    expect((await traceCaptureService.getSessionTraceCall(sessionId, 'legacy-error'))?.error).toEqual(error)
+  }
+  expect(await fs.readFile(file, 'utf8')).toBe(text)
+})
+
+test.each([true, false])('a legacy HTTP response without a body snapshot remains readable (request body: %s)', async hasRequestBody => {
+  const sessionId = 'legacy-no-body'
+  const dir = getTraceStorageDir()
+  await fs.mkdir(dir, { recursive: true })
+  const entry = {
+    sessionId, id: 'call', source: 'proxy', startedAt: '2026-07-15T00:00:00.000Z',
+    request: { method: 'POST', url: '', headers: {}, body: hasRequestBody ? createTraceBodySnapshot(null) : undefined },
+    response: { status: 204, headers: {} },
+  }
+  const file = join(dir, sessionId + '.jsonl')
+  const text = JSON.stringify(entry) + '\n'
+  await fs.writeFile(file, text)
+  const overview = await traceCaptureService.getSessionTraceOverview(sessionId)
+  expect(overview.calls[0]).toMatchObject({ status: 'ok', response: { status: 204 } })
+  const detail = await traceCaptureService.getSessionTraceCall(sessionId, 'call')
+  expect(detail?.request.body).toMatchObject({ bytes: 0, preview: '', truncated: false })
+  expect(detail?.response?.body).toMatchObject({ bytes: 0, preview: '', truncated: false })
+  expect(await fs.readFile(file, 'utf8')).toBe(text)
+})
+
+test('a bounded near lookup uses only safe identity fields, including on a warm index', async () => {
+  const from = '2026-07-15T00:00:00.000Z'
+  const window = { from, to: '2026-07-15T00:01:00.000Z' }
+  const sessionId = 'near-scope'
+  const base = { sessionId, source: 'proxy' as const, startedAt: from, request: { body: 'private-body' } }
+  await traceCaptureService.recordCall({ ...base, id: 'proxy', metadata: { requestId: 'req-metadata', extra: 'private-value' } })
+  await traceCaptureService.recordCall({
+    ...base, id: 'gateway', response: { status: 200, headers: { 'X-Request-ID': 'req-gateway' } },
+  })
+  await traceCaptureService.recordCall({
+    ...base, id: 'untrusted', querySource: 'agent:custom:private-label',
+    metadata: { requestId: '[redacted]', agentId: 'private-owner'.repeat(100) },
+    response: { status: 200, headers: { 'request-id': 'Bearer private-header' } },
+  })
+  await traceCaptureService.recordCall({
+    ...base, id: 'conflict', metadata: { requestId: 'req-one' },
+    response: { status: 200, headers: { 'request-id': 'req-other' } },
+  })
+  await drainTraceCaptureForTests()
+  for (const mode of ['on', 'off']) {
+    process.env.ECHOFLOW_LOCAL_INDEX = mode
+    clearTraceCaptureStateForTests()
+    const near = await traceCaptureService.getSessionTraceCallsNear(sessionId, window)
+    expect(near.calls.find(call => call.id === 'proxy')?.metadata).toEqual({ requestId: 'req-metadata' })
+    expect(near.calls.find(call => call.id === 'gateway')?.metadata).toEqual({ requestId: 'req-gateway' })
+    expect(JSON.stringify(near)).not.toContain('private-')
+    expect(JSON.stringify(near)).not.toContain('redacted')
+    expect(near.calls.some(call => call.id === 'conflict')).toBe(false)
+    expect(near.limited).toBe(true)
+    const controller = new AbortController()
+    controller.abort()
+    await expect(traceCaptureService.getSessionTraceCallsNear(sessionId, { ...window, signal: controller.signal }))
+      .rejects.toHaveProperty('name', 'AbortError')
+  }
+})
+
+test('a compact side query does not make an otherwise complete legacy window look truncated', async () => {
+  const from = '2026-07-15T00:00:00.000Z'
+  const sessionId = 'near-compact'
+  const base = { sessionId, source: 'anthropic' as const, startedAt: from, request: { body: 'fixture' } }
+  await traceCaptureService.recordCall({ ...base, id: 'summary', querySource: 'compact' })
+  await traceCaptureService.recordCall({ ...base, id: 'legacy' })
+  await drainTraceCaptureForTests()
+  for (const mode of ['on', 'off']) {
+    process.env.ECHOFLOW_LOCAL_INDEX = mode
+    clearTraceCaptureStateForTests()
+    const near = await traceCaptureService.getSessionTraceCallsNear(sessionId, { from, to: from })
+    expect(near.limited).toBeFalsy()
+    expect(near.calls).toMatchObject([{ id: 'summary', querySource: 'compact' }, { id: 'legacy' }])
+  }
+})
+
+test.each([2, '1', -1, null])('trace updates refuse a managed schema replaced after startup (%j)', async schemaVersion => {
+  const service = new ProviderService()
+  await service.updateManagedSettings({ schemaVersion: 1 })
+  const file = join(config, 'echoflow-code', 'settings.json')
+  const original = JSON.stringify({ schemaVersion, extra: true, traceCapture: { enabled: true } })
+  await fs.writeFile(file, original)
+  await expect(updateTraceCaptureSettings({ enabled: false })).rejects.toThrow(/unsupported/i)
+  expect(await fs.readFile(file, 'utf8')).toBe(original)
+})
+
+test('trace updates preserve the original on a managed settings read failure', async () => {
+  const service = new ProviderService()
+  await service.updateManagedSettings({ future: true, traceCapture: { enabled: true, extra: 7 } })
+  const file = join(config, 'echoflow-code', 'settings.json')
+  const original = await fs.readFile(file, 'utf8')
+  const failure = Object.assign(new Error('fixture read failure'), { code: 'EIO' })
+  const reads = [fs, managedFs].map(io => spyOn(io, 'readFile').mockRejectedValueOnce(failure))
+  try {
+    await expect(updateTraceCaptureSettings({ enabled: false })).rejects.toThrow(/read/i)
+  } finally {
+    for (const read of reads) read.mockRestore()
+  }
+  expect(await fs.readFile(file, 'utf8')).toBe(original)
+})
+
+test('trace updates detect a replacement after staging and discard their temporary file', async () => {
+  const service = new ProviderService()
+  await service.updateManagedSettings({ traceCapture: { enabled: true } })
+  const dir = join(config, 'echoflow-code')
+  const file = join(dir, 'settings.json')
+  const replacement = JSON.stringify({ schemaVersion: 2, future: 'preserved' })
+  const write = fs.writeFile
+  const writes = [fs, managedFs].map(io => spyOn(io, 'writeFile').mockImplementation(async (...args) => {
+    await write(...args)
+    if (String(args[0]).startsWith(file + '.tmp.')) await write(file, replacement)
+  }))
+  try {
+    await expect(updateTraceCaptureSettings({ enabled: false })).rejects.toThrow(/changed/i)
+  } finally {
+    for (const spy of writes) spy.mockRestore()
+  }
+  expect(await fs.readFile(file, 'utf8')).toBe(replacement)
+  expect((await fs.readdir(dir)).filter(name => name.startsWith('settings.json'))).toEqual(['settings.json'])
+})
+
+test('trace updates share the managed settings lease during official activation', async () => {
+  const service = new ProviderService()
+  const { id } = await service.addProvider({
+    presetId: 'custom', name: 'Route', apiKey: 'fixture', baseUrl: 'https://fixture.invalid',
+    models: { main: 'before', haiku: '', sonnet: '', opus: '' },
+  })
+  await service.activateProvider(id)
+  await service.updateManagedSettings({ traceCapture: { enabled: true, extra: 7 }, future: true }, { OTHER: 'kept' })
+  const file = join(config, 'echoflow-code', 'settings.json')
+  const staged = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const rename = managedFs.rename
+  const intercept = spyOn(managedFs, 'rename').mockImplementation(async (from, to) => {
+    if (to === file) {
+      staged.resolve()
+      await release.promise
+    }
+    return rename(from, to)
+  })
+  const activation = service.activateOfficial()
+  let trace: ReturnType<typeof updateTraceCaptureSettings> | undefined
+  try {
+    expect(await Promise.race([staged.promise.then(() => 'staged'), activation])).toBe('staged')
+    trace = updateTraceCaptureSettings({ enabled: false })
+    // Let an independent writer finish while the provider still owns the lease.
+    await Promise.race([trace, Bun.sleep(75)])
+  } finally {
+    release.resolve()
+    await Promise.allSettled([activation, trace])
+    intercept.mockRestore()
+  }
+  await activation
+  expect((await trace)?.enabled).toBe(false)
+  expect((await service.listProviders()).activeId).toBeNull()
+  const settings = await service.getManagedSettings()
+  expect(settings.env).toEqual({ OTHER: 'kept' })
+  expect(settings.traceCapture).toEqual({ enabled: false, extra: 7 })
+  expect(settings.future).toBe(true)
+  expect(await record('disabled')).toBeNull()
 })
 
 test('stores and reads custom traces and their index without moving managed settings', async () => {

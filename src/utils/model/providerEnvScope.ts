@@ -66,21 +66,21 @@ export function readProviderEnvForModel(model: string, key: string): string | un
 function runGeneratorIn<S, T, R>(
   storage: AsyncLocalStorage<S>,
   store: S,
-  generator: AsyncGenerator<T, R>,
+  iterator: AsyncIterator<T, R>,
 ): AsyncGenerator<T, R> {
   return (async function* () {
     let done = false
     try {
       while (true) {
-        const step = await storage.run(store, () => generator.next())
-        if (step.done) {
+        const step = await storage.run(store, () => iterator.next())
+        if (step.done === true) {
           done = true
           return step.value
         }
         yield step.value
       }
     } finally {
-      if (!done) await storage.run(store, () => generator.return(undefined as R))
+      if (!done) await storage.run(store, () => iterator.return?.())
     }
   })()
 }

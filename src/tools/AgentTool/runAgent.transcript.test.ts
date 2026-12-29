@@ -3,6 +3,7 @@ import type { UUID } from 'crypto'
 import { mkdtemp, readFile, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join, sep } from 'path'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import {
   getSessionId,
   getSessionProjectDir,
@@ -10,16 +11,18 @@ import {
 } from '../../bootstrap/state.js'
 import * as queryModule from '../../query.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { createTaskStateBase } from '../../Task.js'
 import type { ToolUseContext } from '../../Tool.js'
-import { asAgentId, type SessionId } from '../../types/ids.js'
+import { asAgentId, asSessionId, type SessionId } from '../../types/ids.js'
 import { getAgentProfile, setAgentProfile } from '../../utils/agentProfile.js'
 import type { Message } from '../../types/message.js'
 import type { EffortValue } from '../../utils/effort.js'
-import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import {
   createAssistantMessage,
   createUserMessage,
 } from '../../utils/messages.js'
+import type { ModelAlias } from '../../utils/model/aliases.js'
+import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import * as sessionStorage from '../../utils/sessionStorage.js'
 import {
   flushSessionStorage,
@@ -29,17 +32,19 @@ import {
   resetProjectForTesting,
 } from '../../utils/sessionStorage.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
+import type { CustomAgentDefinition } from './loadAgentsDir.js'
 import { runAgent } from './runAgent.js'
 import * as agentRunner from './runAgent.js'
 import * as agentToolUtils from './agentToolUtils.js'
 import * as localAgentTask from '../../tasks/LocalAgentTask/LocalAgentTask.js'
-import { resumeAgentBackground } from './resumeAgent.js'
+import { resolveResumedAgentModelOverride, resumeAgentBackground } from './resumeAgent.js'
 
 const AGENT_ID = asAgentId('aworker-00112233445566aa')
 const originalProfile = getAgentProfile()
 const writeAgentMetadata = sessionStorage.writeAgentMetadata
 const savedEnv = {
   configDir: process.env.CLAUDE_CONFIG_DIR,
+  haikuModel: process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL,
   persistence: process.env.TEST_ENABLE_SESSION_PERSISTENCE,
   userType: process.env.USER_TYPE,
 }
@@ -61,7 +66,7 @@ beforeEach(async () => {
   process.env.USER_TYPE = 'external'
   // The cwd-based project directory cache outlives each temporary config dir.
   switchSession(
-    '7a1c4c5e-1d2b-4f3a-9b8c-0d1e2f3a4b5c' as SessionId,
+    asSessionId('7a1c4c5e-1d2b-4f3a-9b8c-0d1e2f3a4b5c'),
     join(configDir, 'project'),
   )
   expect(getAgentTranscriptPath(AGENT_ID)).toStartWith(configDir + sep)
@@ -89,6 +94,7 @@ afterEach(async () => {
     setAgentProfile(originalProfile)
     resetProjectForTesting()
     restoreEnv('CLAUDE_CONFIG_DIR', savedEnv.configDir)
+    restoreEnv('ANTHROPIC_DEFAULT_HAIKU_MODEL', savedEnv.haikuModel)
     restoreEnv('TEST_ENABLE_SESSION_PERSISTENCE', savedEnv.persistence)
     restoreEnv('USER_TYPE', savedEnv.userType)
     switchSession(previousSession.id, previousSession.projectDir)
@@ -96,38 +102,20 @@ afterEach(async () => {
   }
 })
 
+const worker: CustomAgentDefinition = {
+  agentType: 'worker',
+  whenToUse: 'Teammate',
+  rawSystemPrompt: 'Work.',
+  getSystemPrompt: () => 'Work.',
+  source: 'projectSettings',
+}
+
 function parentContext(sessionEffort?: EffortValue): ToolUseContext {
-  const agentDefinition = {
-    agentType: 'worker',
-    whenToUse: 'Teammate',
-    rawSystemPrompt: 'Work.',
-    getSystemPrompt: () => 'Work.',
-    source: 'projectSettings',
-  } as const
-  const state = { ...getDefaultAppState(), effortValue: sessionEffort }
-  return {
-    options: {
-      commands: [],
-      debug: false,
-      mainLoopModel: 'sonnet',
-      tools: [],
-      verbose: false,
-      thinkingConfig: { type: 'disabled' as const },
-      mcpClients: [],
-      mcpResources: {},
-      isNonInteractiveSession: true,
-      agentDefinitions: {
-        activeAgents: [agentDefinition],
-        allAgents: [agentDefinition],
-      },
-    },
-    abortController: new AbortController(),
-    readFileState: createFileStateCacheWithSizeLimit(),
-    getAppState: () => state,
-    setAppState: () => {},
-    setResponseLength: () => {},
-    messages: [],
-  } as unknown as ToolUseContext
+  return createToolUseContext({
+    ...getDefaultAppState(),
+    effortValue: sessionEffort,
+    agentDefinitions: { activeAgents: [worker], allAgents: [worker] },
+  }, { mainLoopModel: 'sonnet' })
 }
 
 async function runTurn(params: {
@@ -135,24 +123,23 @@ async function runTurn(params: {
   context?: Message[]
   answer: Message
   recordedUuids: Set<UUID>
+  model?: string
   agentEffort?: EffortValue
   sessionEffort?: EffortValue
-}): Promise<Message[]> {
-  spyOn(queryModule, 'query').mockImplementation(async function* () {
+}) {
+  const query = spyOn(queryModule, 'query').mockImplementation(async function* (): ReturnType<typeof queryModule.query> {
     yield params.answer
-  } as never)
-  const yielded: Message[] = []
-  for await (const message of runAgent({
+    return { reason: 'completed' }
+  })
+  await Array.fromAsync(runAgent({
     agentDefinition: {
-      agentType: 'worker',
-      whenToUse: 'Teammate',
-      getSystemPrompt: () => 'Work.',
-      source: 'projectSettings',
+      ...worker,
       ...(params.agentEffort !== undefined ? { effort: params.agentEffort } : {}),
-    } as never,
+    },
+    model: params.model,
     promptMessages: [params.prompt],
     toolUseContext: parentContext(params.sessionEffort),
-    canUseTool: (async () => ({ behavior: 'allow' })) as never,
+    canUseTool: hasPermissionsToUseTool,
     isAsync: true,
     forkContextMessages: params.context,
     querySource: 'agent:custom',
@@ -172,31 +159,51 @@ async function runTurn(params: {
       planModeRequired: false,
       permissionMode: 'default',
     },
-  })) {
-    yielded.push(message)
-  }
-  return yielded
+  }))
+  return query.mock.calls.at(-1)?.[0].toolUseContext.options.mainLoopModel
 }
 
 describe('a teammate transcript kept across runs', () => {
-  test('immediately resumes a completed lean subagent while its transcript is still buffered', async () => {
+  test.each<[string, string | undefined, ModelAlias | undefined]>([
+    ['no saved model', undefined, undefined],
+    ['an alias', 'haiku', 'haiku'],
+    ['a provider model ID', 'Provider-Deployment-v1', undefined],
+  ])('immediately resumes a buffered lean subagent with %s', async (_case, model, expectedOverride) => {
     setAgentProfile('lean')
     const initial = createUserMessage({ content: 'Inspect the parser.' })
     const answer = createAssistantMessage({ content: 'The parser accepts empty arrays.' })
     // Recording resolves after enqueueing; the normal disk drain runs later.
     await sessionStorage.recordSidechainTranscript([initial, answer], AGENT_ID)
-    await sessionStorage.writeAgentMetadata(AGENT_ID, { agentType: 'general-purpose' })
-    spyOn(localAgentTask, 'registerAsyncAgent').mockReturnValue({ agentId: AGENT_ID, abortController: new AbortController() } as never)
+    await sessionStorage.writeAgentMetadata(AGENT_ID, { agentType: 'general-purpose', model })
+    spyOn(localAgentTask, 'registerAsyncAgent').mockImplementation(({ agentId, description, prompt, selectedAgent }) => ({
+      ...createTaskStateBase(agentId, 'local_agent', description),
+      type: 'local_agent',
+      status: 'running',
+      agentId,
+      agentType: selectedAgent.agentType,
+      prompt,
+      selectedAgent,
+      abortController: new AbortController(),
+      retrieved: false,
+      lastReportedToolCount: 0,
+      lastReportedTokenCount: 0,
+      isBackgrounded: true,
+      pendingMessages: [],
+      retain: false,
+      diskLoaded: false,
+    }))
     let lifecycle: Parameters<typeof agentToolUtils.runAsyncAgentLifecycle>[0] | undefined
     spyOn(agentToolUtils, 'runAsyncAgentLifecycle').mockImplementation(async params => { lifecycle = params })
-    const runner = spyOn(agentRunner, 'runAgent').mockImplementation(async function* () {})
+    const runner = spyOn(agentRunner, 'runAgent')
 
     const result = await resumeAgentBackground({
       agentId: AGENT_ID, prompt: 'Check the related tests.',
-      toolUseContext: parentContext(), canUseTool: (async () => ({ behavior: 'allow' })) as never,
+      toolUseContext: parentContext(), canUseTool: hasPermissionsToUseTool,
     })
     expect(result.agentId).toBe(AGENT_ID)
-    lifecycle?.makeStream(undefined)
+    await lifecycle?.makeStream(undefined).return()
+    expect((await readAgentMetadata(AGENT_ID))?.model).toBe(model)
+    expect(runner.mock.calls[0]?.[0].model).toBe(expectedOverride)
     const messages = runner.mock.calls[0]?.[0].promptMessages
     expect(messages?.map(message => message.uuid).slice(0, 2)).toEqual([initial.uuid, answer.uuid])
     expect(JSON.stringify(messages?.at(-1))).toContain('Check the related tests.')
@@ -222,10 +229,13 @@ describe('a teammate transcript kept across runs', () => {
     const lines = (await readFile(getAgentTranscriptPath(AGENT_ID), 'utf-8'))
       .split('\n')
       .filter(line => line.trim())
-      .map(line => JSON.parse(line) as { uuid?: string })
+      .map(line => {
+        const record: unknown = JSON.parse(line)
+        return record && typeof record === 'object' && 'uuid' in record ? record.uuid : undefined
+      })
     const conversation = [firstPrompt, firstAnswer, secondPrompt, secondAnswer]
     for (const message of conversation) {
-      expect(lines.filter(line => line.uuid === message.uuid)).toHaveLength(1)
+      expect(lines.filter(uuid => uuid === message.uuid)).toHaveLength(1)
     }
     expect(
       (await getAgentTranscript(AGENT_ID))?.messages.map(message => message.uuid),
@@ -255,6 +265,26 @@ describe('a teammate transcript kept across runs', () => {
       planModeRequired: false,
       permissionMode: 'default',
     })
+  })
+
+  test.each(['claude-sonnet-4-5', 'haiku'])('persists the original teammate model %s and only resumes aliases', async model => {
+    process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'Fixture-Haiku-Deployment'
+    const requested = await runTurn({
+      prompt: createUserMessage({ content: 'Start' }),
+      answer: createAssistantMessage({ content: 'Started.' }),
+      recordedUuids: new Set(),
+      model,
+    })
+    await Promise.all(metadataWrites)
+    const metadata = await readAgentMetadata(AGENT_ID)
+    expect(metadata).toMatchObject({ taskKind: 'in_process_teammate', model })
+    if (model === 'haiku') {
+      expect(requested).toBe('Fixture-Haiku-Deployment')
+      expect(resolveResumedAgentModelOverride(metadata?.model)).toBe('haiku')
+    } else {
+      expect(requested).toBe(model)
+      expect(resolveResumedAgentModelOverride(metadata?.model)).toBeUndefined()
+    }
   })
 
   test('records the effort the run launched with', async () => {

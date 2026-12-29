@@ -181,7 +181,7 @@ export function selectUnrecordedTranscriptMessages(
  * @returns Merged clients (parent + agent-specific), agent MCP tools, and cleanup function
  */
 export async function initializeAgentMcpServers(
-  agentDefinition: AgentDefinition,
+  agentDefinition: Pick<AgentDefinition, 'agentType' | 'source' | 'mcpServers'>,
   parentClients: MCPServerConnection[],
 ): Promise<{
   clients: MCPServerConnection[]
@@ -1099,13 +1099,19 @@ export async function* runAgent({
     killShellTasksForAgent(agentId, toolUseContext.getAppState, rootSetAppState)
     /* eslint-disable @typescript-eslint/no-require-imports */
     if (feature('MONITOR_TOOL')) {
-      const mcpMod =
-        require('../../tasks/MonitorMcpTask/MonitorMcpTask.js') as typeof import('../../tasks/MonitorMcpTask/MonitorMcpTask.js')
-      mcpMod.killMonitorMcpTasksForAgent(
-        agentId,
-        toolUseContext.getAppState,
-        rootSetAppState,
-      )
+      const mcpMod: typeof import('../../tasks/MonitorMcpTask/MonitorMcpTask.js') =
+        require('../../tasks/MonitorMcpTask/MonitorMcpTask.js')
+      if (
+        !Object.hasOwn(mcpMod, '__stubMissing') &&
+        'killMonitorMcpTasksForAgent' in mcpMod &&
+        typeof mcpMod.killMonitorMcpTasksForAgent === 'function'
+      ) {
+        mcpMod.killMonitorMcpTasksForAgent(
+          agentId,
+          toolUseContext.getAppState,
+          rootSetAppState,
+        )
+      }
     }
     /* eslint-enable @typescript-eslint/no-require-imports */
   }
@@ -1197,7 +1203,7 @@ async function getAgentSystemPrompt(
 export function resolveSkillName(
   skillName: string,
   allSkills: Command[],
-  agentDefinition: AgentDefinition,
+  agentDefinition: Pick<AgentDefinition, 'agentType'>,
 ): string | null {
   // 1. Direct match
   if (hasCommand(skillName, allSkills)) {

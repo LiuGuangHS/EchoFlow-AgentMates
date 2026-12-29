@@ -277,6 +277,12 @@ function ChordInterceptor(t0) {
             }
             break bb23;
           }
+        case "invalid":
+          {
+            // An unknown action has no handler. Finish the chord without consuming input.
+            setPendingChord(null);
+            break bb23;
+          }
         case "chord_cancelled":
           {
             setPendingChord(null);

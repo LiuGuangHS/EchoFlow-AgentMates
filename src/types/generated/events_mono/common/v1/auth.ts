@@ -82,9 +82,10 @@ type DeepPartial<T> = T extends Builtin
         : Partial<T>
 
 type KeysOfUnion<T> = T extends T ? keyof T : never
+// Local TS 7 fix for the vendored ts-proto 2.6.1 output. Recheck I after P distributes.
 type Exact<P, I extends P> = P extends Builtin
   ? P
-  : P & { [K in keyof P]: Exact<P[K], I[K]> } & {
+  : P & { [K in keyof P]: Exact<P[K], I extends P ? I[K] : never> } & {
       [K in Exclude<keyof I, KeysOfUnion<P>>]: never
     }
 

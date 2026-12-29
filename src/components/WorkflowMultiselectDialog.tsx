@@ -17,10 +17,10 @@ type Props = {
   defaultSelections: Workflow[];
 };
 const WORKFLOWS: WorkflowOption[] = [{
-  value: 'claude' as const,
+  value: 'claude',
   label: '@Claude Code - Tag @claude in issues and PR comments'
 }, {
-  value: 'claude-review' as const,
+  value: 'claude-review',
   label: 'Claude Code Review - Automated code review on new PRs'
 }];
 function renderInputGuide(exitState: ExitState): React.ReactNode {
@@ -34,7 +34,7 @@ function renderInputGuide(exitState: ExitState): React.ReactNode {
       <ConfigurableShortcutHint action="confirm:no" context="Confirmation" fallback="Esc" description="cancel" />
     </Byline>;
 }
-export function WorkflowMultiselectDialog(t0) {
+export function WorkflowMultiselectDialog(t0: Props) {
   const $ = _c(14);
   const {
     onSubmit,
@@ -43,7 +43,7 @@ export function WorkflowMultiselectDialog(t0) {
   const [showError, setShowError] = useState(false);
   let t1;
   if ($[0] !== onSubmit) {
-    t1 = selectedValues => {
+    t1 = (selectedValues: Workflow[]) => {
       if (selectedValues.length === 0) {
         setShowError(true);
         return;
@@ -119,7 +119,7 @@ export function WorkflowMultiselectDialog(t0) {
   }
   return t8;
 }
-function _temp(workflow) {
+function _temp(workflow: WorkflowOption) {
   return {
     label: workflow.label,
     value: workflow.value

@@ -1,19 +1,33 @@
 // @vitest-environment jsdom
 
 import '@testing-library/jest-dom'
-import { fireEvent, render, waitFor, within } from '@testing-library/react'
+import { createRef, useRef, useState } from 'react'
+import { act, fireEvent, render, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from '../../lib/desktopHost/browserHost'
-import { useOpenTargetStore } from '../../stores/openTargetStore'
+import { useOpenTargetStore, type OpenTarget } from '../../stores/openTargetStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useUIStore } from '../../stores/uiStore'
-import { AttachmentGallery } from './AttachmentGallery'
+import { AttachmentGallery, type AttachmentPreview } from './AttachmentGallery'
+import { ConversationImageGalleryContext, type GalleryImage } from './conversationImageGallery'
 
 describe('AttachmentGallery', () => {
-  const openPath = vi.fn().mockResolvedValue(undefined)
+  const openPath = vi.fn()
+  const openTarget = vi.fn()
+  const previousTargets = useOpenTargetStore.getState()
+  const previousHost = window.desktopHost
+
+  afterEach(() => {
+    useOpenTargetStore.setState(previousTargets)
+    window.desktopHost = previousHost
+    vi.restoreAllMocks()
+  })
 
   beforeEach(() => {
     vi.clearAllMocks()
+    openPath.mockResolvedValue(undefined)
+    openTarget.mockResolvedValue(undefined)
     useSettingsStore.setState({ locale: 'en' })
     useUIStore.setState({ toasts: [] })
     useOpenTargetStore.setState({
@@ -24,6 +38,7 @@ describe('AttachmentGallery', () => {
       fetchedAt: Date.now(),
       loading: false,
       error: null,
+      openTarget,
       getTargetsForPath: vi.fn().mockResolvedValue([
         { id: 'code', kind: 'ide', label: 'VS Code', icon: 'vscode', platform: 'darwin' },
         { id: 'system-default', kind: 'system_default', label: 'System default', icon: 'system', platform: 'darwin' },
@@ -268,6 +283,164 @@ describe('AttachmentGallery', () => {
     expect(view.queryByText('Open in VS Code')).not.toBeInTheDocument()
   })
 
+  describe('attachment menu ownership', () => {
+    const a = { type: 'file' as const, name: 'A.pdf', path: '/fake/A.pdf' }
+    const b = { type: 'file' as const, name: 'B.pdf', path: '/fake/B.pdf' }
+    const target: OpenTarget = { id: 'system', kind: 'system_default', label: 'Default', icon: 'system', platform: 'linux' }
+
+    function delayTargets() {
+      let resolve!: (targets: OpenTarget[]) => void
+      let reject!: (error: Error) => void
+      const pending = new Promise<OpenTarget[]>((done, fail) => {
+        resolve = done
+        reject = fail
+      })
+      vi.mocked(useOpenTargetStore.getState().getTargetsForPath).mockReturnValueOnce(pending)
+      return {
+        finish: () => act(async () => { resolve([target]) }),
+        fail: () => act(async () => { reject(new Error('unavailable')) }),
+      }
+    }
+
+    it.each(['first', 'last'])('opens only B when A resolves %s and restores B on selection', async (order) => {
+      const first = delayTargets()
+      const second = delayTargets()
+      const view = render(<AttachmentGallery attachments={[a, b]} />)
+      const [openA, openB] = view.getAllByRole('button', { name: 'Open with' })
+      fireEvent.click(openA!)
+      fireEvent.click(openB!)
+      if (order === 'first') {
+        await first.finish()
+        expect(view.queryByRole('menu')).toBeNull()
+      }
+      await second.finish()
+      if (order === 'last') await first.finish()
+      const item = view.getByRole('menuitem', { name: 'Default application' })
+      expect(item).toHaveFocus()
+      fireEvent.click(item)
+      expect(openTarget.mock.calls).toEqual([['system', b.path]])
+      expect(openPath).not.toHaveBeenCalled()
+      expect(openB).toHaveFocus()
+    })
+
+    it('keeps a dismissed B closed after A resolves', async () => {
+      const first = delayTargets()
+      const view = render(<AttachmentGallery attachments={[a, b]} />)
+      const [openA, openB] = view.getAllByRole('button', { name: 'Open with' })
+      fireEvent.click(openA!)
+      fireEvent.click(openB!)
+      fireEvent.keyDown(await view.findByRole('menu'), { key: 'Escape' })
+      await first.finish()
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(openB).toHaveFocus()
+      expect(openTarget).not.toHaveBeenCalled()
+    })
+
+    it.each(['escape', 'toggle', 'outside', 'tab', 'scroll', 'hidden', 'unmount'])('cancels pending targets on %s', async (action) => {
+      const request = delayTargets()
+      const view = render(<AttachmentGallery attachments={[a]} />)
+      const trigger = view.getByRole('button', { name: 'Open with' })
+      trigger.focus()
+      fireEvent.click(trigger)
+      if (action === 'escape') fireEvent.keyDown(trigger, { key: 'Escape' })
+      if (action === 'toggle') fireEvent.click(trigger)
+      if (action === 'outside') fireEvent.mouseDown(document.body)
+      if (action === 'tab') act(() => view.getByRole('button', { name: 'Open A.pdf' }).focus())
+      if (action === 'scroll') fireEvent.scroll(window)
+      if (action === 'hidden') {
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+        fireEvent(document, new Event('visibilitychange'))
+        hidden.mockRestore()
+      }
+      if (action === 'unmount') view.unmount()
+      await request.finish()
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(openTarget).not.toHaveBeenCalled()
+      if (action === 'escape') expect(trigger).toHaveFocus()
+    })
+
+    it.each(['removed', 'changed path', 'empty', 'session', 'hidden panel'])('discards a pending request after %s even if A returns', async (change) => {
+      const request = delayTargets()
+      const original = <AttachmentGallery key="main" attachments={[a, b]} />
+      const view = render(original)
+      fireEvent.click(view.getAllByRole('button', { name: 'Open with' })[0]!)
+      if (change === 'removed') view.rerender(<AttachmentGallery key="main" attachments={[b]} />)
+      if (change === 'changed path') view.rerender(<AttachmentGallery key="main" attachments={[{ ...a, path: '/other/A.pdf' }, b]} />)
+      if (change === 'empty') view.rerender(<AttachmentGallery key="main" attachments={[]} />)
+      if (change === 'session') view.rerender(<AttachmentGallery key="side" attachments={[a, b]} />)
+      if (change === 'hidden panel') {
+        await act(async () => { view.container.setAttribute('inert', '') })
+        view.container.removeAttribute('inert')
+      }
+      view.rerender(original)
+      await request.finish()
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(openTarget).not.toHaveBeenCalled()
+    })
+
+    it('invalidates the request when same-name files swap places under a reused button', async () => {
+      const other = { ...a, path: '/other/A.pdf' }
+      const request = delayTargets()
+      const view = render(<AttachmentGallery attachments={[a, other]} />)
+      fireEvent.click(view.getAllByRole('button', { name: 'Open with' })[0]!)
+      view.rerender(<AttachmentGallery attachments={[other, a]} />)
+      await request.finish()
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(openTarget).not.toHaveBeenCalled()
+    })
+
+    it('closes a detached menu and moves focus to the remaining trigger', async () => {
+      const view = render(<AttachmentGallery attachments={[a, b]} />)
+      fireEvent.click(view.getAllByRole('button', { name: 'Open with' })[0]!)
+      const stale = await view.findByRole('menuitem', { name: 'Default application' })
+      view.rerender(<AttachmentGallery attachments={[b]} />)
+      fireEvent.click(stale)
+      expect(openTarget).not.toHaveBeenCalled()
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(view.getByRole('button', { name: 'Open with' })).toHaveFocus()
+    })
+
+    it('guards the action even before a hidden panel can dismiss its portal', async () => {
+      const view = render(<AttachmentGallery attachments={[a]} />)
+      fireEvent.click(view.getByRole('button', { name: 'Open with' }))
+      const item = await view.findByRole('menuitem', { name: 'Default application' })
+      view.container.hidden = true
+      fireEvent.click(item)
+      expect(openTarget).not.toHaveBeenCalled()
+      expect(openPath).not.toHaveBeenCalled()
+      expect(view.queryByRole('menu')).toBeNull()
+    })
+
+    it('closes a visible menu when its mounted source is hidden', async () => {
+      const view = render(<AttachmentGallery attachments={[a]} />)
+      fireEvent.click(view.getByRole('button', { name: 'Open with' }))
+      await view.findByRole('menu')
+      await act(async () => { view.container.style.display = 'none' })
+      expect(view.queryByRole('menu')).toBeNull()
+    })
+
+    it('ignores superseded failures, reports the current failure once and allows retry', async () => {
+      const first = delayTargets()
+      const second = delayTargets()
+      const view = render(<AttachmentGallery attachments={[a, b]} />)
+      const [openA, openB] = view.getAllByRole('button', { name: 'Open with' })
+      fireEvent.click(openA!)
+      fireEvent.click(openB!)
+      await first.fail()
+      expect(useUIStore.getState().toasts).toHaveLength(0)
+      await second.fail()
+      expect(useUIStore.getState().toasts.map(({ message }) => message)).toEqual([
+        'Could not open B.pdf. The file may have been moved or deleted.',
+      ])
+      expect(view.queryByRole('menu')).toBeNull()
+      vi.mocked(useOpenTargetStore.getState().getTargetsForPath).mockResolvedValueOnce([])
+      fireEvent.click(openB!)
+      fireEvent.click(await view.findByRole('menuitem', { name: 'Default application' }))
+      expect(openPath.mock.calls).toEqual([[b.path]])
+      expect(openTarget).not.toHaveBeenCalled()
+    })
+  })
+
   it('removes a quoted workspace attachment by id', () => {
     const onRemove = vi.fn()
 
@@ -425,6 +598,254 @@ describe('AttachmentGallery', () => {
     fireEvent.error(view.getByRole('img', { name: 'missing.png' }))
 
     expect(view.getByRole('img', { name: 'kept.png' })).toHaveClass('h-28', 'w-28')
+  })
+
+  describe('image selection identity', () => {
+    const picture = (id: string) => ({
+      id, type: 'image' as const, name: id + '.png', path: '/fake/' + id + '.png',
+      previewUrl: 'data:image/png;base64,' + id.repeat(4),
+    })
+    const a = picture('A')
+    const b = picture('B')
+    const c = picture('C')
+
+    describe('composer image removal', () => {
+      const originalTouch = document.documentElement.getAttribute('data-touch-h5')
+      afterEach(() => {
+        if (originalTouch === null) document.documentElement.removeAttribute('data-touch-h5')
+        else document.documentElement.setAttribute('data-touch-h5', originalTouch)
+      })
+
+      function Draft({ onRemove, initial = [a, b, c] }: { onRemove: (id: string) => void; initial?: AttachmentPreview[] }) {
+        const [files, setFiles] = useState(initial)
+        const editor = useRef<HTMLDivElement>(null)
+        return <div>
+          <div contentEditable aria-label="Queued" />
+          {files.length > 0 && <div>
+            <AttachmentGallery variant="composer" attachments={files} onFocusEditor={() => editor.current?.focus()} onRemove={id => {
+              setFiles(items => items.filter(item => item.id !== id))
+              onRemove(id)
+            }} />
+          </div>}
+          <div ref={editor} contentEditable aria-label="Draft" />
+        </div>
+      }
+
+      it('separates the always visible touch action from preview, including a failed thumbnail', async () => {
+        document.documentElement.setAttribute('data-touch-h5', 'true')
+        const user = userEvent.setup()
+        const onRemove = vi.fn()
+        const view = render(<Draft onRemove={onRemove} />)
+        const open = view.getByRole('button', { name: 'Open B.png' })
+        const remove = view.getByRole('button', { name: 'Remove B.png' })
+        expect(remove).toHaveClass('h-11', 'w-11')
+        expect(remove).not.toHaveClass('opacity-0')
+        expect(open).not.toContainElement(remove)
+        await user.click(open)
+        expect(view.getByRole('dialog')).toHaveAccessibleName('B.png')
+        expect(onRemove).not.toHaveBeenCalled()
+        await user.keyboard('{Escape}')
+        expect(open).toHaveFocus()
+        await user.click(remove)
+        expect(onRemove).toHaveBeenCalledExactlyOnceWith('B')
+        expect(view.queryByRole('dialog')).toBeNull()
+        fireEvent.error(view.getByAltText('C.png'))
+        const fallback = view.getByRole('button', { name: 'Remove C.png' })
+        expect(fallback).toHaveClass('h-11', 'w-11')
+        await user.click(fallback)
+        expect(onRemove.mock.calls).toEqual([['B'], ['C']])
+        expect(openPath).not.toHaveBeenCalled()
+      })
+
+      it('moves keyboard focus to the next preview, previous preview and finally its own editor', async () => {
+        const user = userEvent.setup()
+        const onRemove = vi.fn()
+        const view = render(<><Draft onRemove={vi.fn()} /><Draft onRemove={onRemove} /></>)
+        const tray = within(view.getAllByTestId('composer-attachment-tray')[1]!)
+        tray.getByRole('button', { name: 'Open B.png' }).focus()
+        await user.tab()
+        expect(tray.getByRole('button', { name: 'Remove B.png' })).toHaveFocus()
+        await user.keyboard('{Enter}')
+        expect(tray.getByRole('button', { name: 'Open C.png' })).toHaveFocus()
+        await user.tab()
+        await user.keyboard('[Space]')
+        expect(tray.getByRole('button', { name: 'Open A.png' })).toHaveFocus()
+        await user.tab()
+        await user.keyboard('{Enter}')
+        expect(view.getAllByLabelText('Draft')[1]).toHaveFocus()
+        expect(onRemove.mock.calls).toEqual([['B'], ['C'], ['A']])
+        expect(view.queryByRole('dialog')).toBeNull()
+      })
+
+      it('keeps the last removal in the current answer and lets a tap leave the keyboard closed', async () => {
+        document.documentElement.setAttribute('data-touch-h5', 'true')
+        const user = userEvent.setup()
+        function Answer({ id }: { id: string }) {
+          const field = useRef<HTMLTextAreaElement>(null)
+          const [visible, setVisible] = useState(true)
+          return <div>
+            {visible && <AttachmentGallery variant="composer" attachments={[a]}
+              onFocusEditor={() => field.current?.focus()} onRemove={() => setVisible(false)} />}
+            <textarea ref={field} aria-label={id} />
+          </div>
+        }
+        const view = render(<><Answer id="First" /><Answer id="Second" /></>)
+        const [first, second] = view.getAllByRole('button', { name: 'Remove A.png' })
+        second!.focus()
+        await user.keyboard('[Space]')
+        expect(view.getByLabelText('Second')).toHaveFocus()
+        await user.click(first!)
+        expect(view.getByLabelText('First')).not.toHaveFocus()
+      })
+
+      it('removes only the chosen duplicate and skips a neighboring file without actions', async () => {
+        const user = userEvent.setup()
+        const onRemove = vi.fn()
+        const duplicate = { ...a, id: b.id }
+        const note = { type: 'file' as const, name: 'read-only.txt' }
+        const view = render(<Draft initial={[a, duplicate, note, c]} onRemove={onRemove} />)
+        view.getAllByRole('button', { name: 'Remove A.png' })[1]!.focus()
+        await user.keyboard('{Enter}')
+        expect(onRemove).toHaveBeenCalledExactlyOnceWith('B')
+        expect(view.getByRole('button', { name: 'Open A.png' })).toBeVisible()
+        expect(view.getByRole('button', { name: 'Open C.png' })).toHaveFocus()
+      })
+
+      it('leaves deliberate focus changes alone and keeps read-only previews free of remove actions', async () => {
+        const user = userEvent.setup()
+        const other = createRef<HTMLButtonElement>()
+        const view = render(<>
+          <button type="button" ref={other}>Cancel</button>
+          <Draft initial={[b]} onRemove={() => other.current?.focus()} />
+        </>)
+        view.getByRole('button', { name: 'Remove B.png' }).focus()
+        await user.keyboard('{Enter}')
+        expect(view.getByRole('button', { name: 'Cancel' })).toHaveFocus()
+        view.rerender(<>
+          <AttachmentGallery attachments={[a]} />
+          <AttachmentGallery variant="composer" attachments={[b]} />
+          <AttachmentGallery variant="composer" attachments={[{ ...c, id: undefined }]} onRemove={vi.fn()} />
+        </>)
+        expect(view.getAllByRole('button', { name: /^Open / })).toHaveLength(3)
+        expect(view.queryByRole('button', { name: /^Remove / })).toBeNull()
+      })
+    })
+
+    it('keeps B open, downloadable and focused after a preceding thumbnail fails', () => {
+      const downloads: string[][] = []
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+        downloads.push([this.download, this.href])
+      })
+      const view = render(<AttachmentGallery variant="composer" attachments={[a, b, c]} />)
+      const trigger = view.getByRole('button', { name: 'Open B.png' })
+      trigger.focus()
+      fireEvent.click(trigger)
+      fireEvent.error(within(view.container).getByAltText('A.png'))
+      expect(view.getByRole('dialog')).toHaveAccessibleName('B.png')
+      expect(view.getByText('1 / 2')).toBeInTheDocument()
+      fireEvent.click(view.getByRole('button', { name: 'Open in system app' }))
+      fireEvent.click(view.getByRole('button', { name: 'Download image' }))
+      expect(openPath.mock.calls).toEqual([[b.path]])
+      expect(downloads).toEqual([[b.name, b.previewUrl]])
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(trigger).toHaveFocus()
+    })
+
+    it('tracks the navigated attachment through inserts, removals and reordering', () => {
+      const view = render(<AttachmentGallery variant="composer" attachments={[a, b, c]} />)
+      fireEvent.click(view.getByRole('button', { name: 'Open A.png' }))
+      fireEvent.keyDown(document, { key: 'ArrowRight' })
+      for (const list of [[b, c], [picture('D'), c, b], [c, a, { ...b }]]) {
+        view.rerender(<AttachmentGallery variant="composer" attachments={list} />)
+        expect(view.getByRole('dialog')).toHaveAccessibleName('B.png')
+      }
+      fireEvent.click(view.getByRole('button', { name: 'Previous image' }))
+      view.rerender(<AttachmentGallery variant="composer" attachments={[b, c, a]} />)
+      expect(view.getByRole('dialog')).toHaveAccessibleName('A.png')
+      fireEvent.click(view.getByRole('button', { name: 'Open in system app' }))
+      expect(openPath.mock.calls).toEqual([[a.path]])
+    })
+
+    it.each(['while viewing it', 'after navigating away'])('returns focus to a surviving thumbnail if the opener disappears %s', (when) => {
+      const view = render(<AttachmentGallery variant="composer" attachments={[a, b, c]} />)
+      const trigger = view.getByRole('button', { name: 'Open A.png' })
+      trigger.focus()
+      fireEvent.click(trigger)
+      if (when === 'after navigating away') fireEvent.keyDown(document, { key: 'ArrowRight' })
+      view.rerender(<AttachmentGallery variant="composer" attachments={[b, c]} />)
+      if (when === 'after navigating away') fireEvent.keyDown(document, { key: 'Escape' })
+      expect(view.queryByRole('dialog')).toBeNull()
+      expect(view.getByRole('button', { name: 'Open B.png' })).toHaveFocus()
+      expect(openPath).not.toHaveBeenCalled()
+    })
+
+    it.each(['removed', 'failed', 'path replaced', 'empty'])('closes on active image %s without selecting a neighbor or reopening', (change) => {
+      const original = <AttachmentGallery variant="composer" attachments={[a, b, c]} />
+      const view = render(original)
+      fireEvent.click(view.getByRole('button', { name: 'Open B.png' }))
+      const action = view.getByRole('button', { name: 'Open in system app' })
+      if (change === 'failed') fireEvent.error(within(view.container).getByAltText('B.png'))
+      if (change === 'removed') view.rerender(<AttachmentGallery variant="composer" attachments={[a, c]} />)
+      if (change === 'path replaced') view.rerender(<AttachmentGallery variant="composer" attachments={[a, { ...b, path: '/other/B.png' }, c]} />)
+      if (change === 'empty') view.rerender(<AttachmentGallery variant="composer" attachments={[]} />)
+      expect(view.queryByRole('dialog')).toBeNull()
+      fireEvent.click(action)
+      expect(openPath).not.toHaveBeenCalled()
+      view.rerender(original)
+      expect(view.queryByRole('dialog')).toBeNull()
+    })
+
+    it.each(['composer', 'message', 'selection'])('opens the clicked %s file when previews share a URL', (variant) => {
+      const attachments = [a, b].map((image, index) => ({
+        ...image, previewUrl: a.previewUrl, selectionNumber: variant === 'selection' ? index + 1 : undefined,
+      }))
+      const view = render(<AttachmentGallery variant={variant === 'composer' ? 'composer' : 'message'} attachments={attachments} />)
+      fireEvent.click(view.getByRole('button', { name: variant === 'selection' ? 'Selected element 2: B.png' : 'Open B.png' }))
+      expect(view.getByRole('dialog')).toHaveAccessibleName('B.png')
+      fireEvent.click(view.getByRole('button', { name: 'Open in system app' }))
+      expect(openPath.mock.calls).toEqual([[b.path]])
+    })
+
+    it('keeps a shared preview usable when only the other thumbnail fails', () => {
+      const view = render(<AttachmentGallery variant="composer" attachments={[a, { ...b, previewUrl: a.previewUrl }, c]} />)
+      fireEvent.click(view.getByRole('button', { name: 'Open B.png' }))
+      fireEvent.error(within(view.container).getByAltText('A.png'))
+      expect(view.getByRole('dialog')).toHaveAccessibleName('B.png')
+      expect(view.getByText('1 / 2')).toBeInTheDocument()
+    })
+
+    it('tracks a repeated legacy file by path and occurrence after an unrelated removal', () => {
+      const first = { ...a, id: undefined }
+      const second = { ...first, path: '/elsewhere/A.png' }
+      const view = render(<AttachmentGallery attachments={[c, first, second, { ...second }]} />)
+      fireEvent.click(view.getAllByRole('button', { name: 'Open A.png' })[2]!)
+      expect(view.getByText('4 / 4')).toBeInTheDocument()
+      view.rerender(<AttachmentGallery attachments={[{ ...first }, { ...second }, { ...second }]} />)
+      expect(view.getByText('3 / 3')).toBeInTheDocument()
+      fireEvent.click(view.getByRole('button', { name: 'Open in system app' }))
+      expect(openPath.mock.calls).toEqual([[second.path]])
+    })
+
+    it('preserves the clicked original and subsequent navigation during asynchronous history merging', async () => {
+      let resolve!: (images: GalleryImage[]) => void
+      const history = new Promise<GalleryImage[]>((done) => { resolve = done })
+      const getImages = vi.fn(() => history)
+      const samePixels = { ...b, previewUrl: a.previewUrl }
+      const view = render(
+        <ConversationImageGalleryContext.Provider value={getImages}>
+          <AttachmentGallery attachments={[a, samePixels, c]} />
+        </ConversationImageGalleryContext.Provider>,
+      )
+      fireEvent.click(view.getByRole('button', { name: 'Open A.png' }))
+      expect(view.getByRole('dialog')).toHaveAccessibleName('A.png')
+      fireEvent.click(view.getByRole('button', { name: 'Open in system app' }))
+      expect(openPath.mock.calls).toEqual([[a.path]])
+      fireEvent.keyDown(document, { key: 'ArrowRight' })
+      fireEvent.error(within(view.container).getByAltText('A.png'))
+      await act(async () => resolve([a, c].map((image) => ({ ...image, src: image.previewUrl }))))
+      expect(view.getByRole('dialog')).toHaveAccessibleName('C.png')
+      expect(getImages).toHaveBeenCalledOnce()
+    })
   })
 
   it('previews a path-only pasted image instead of a file chip', () => {

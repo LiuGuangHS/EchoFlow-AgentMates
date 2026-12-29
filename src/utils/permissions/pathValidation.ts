@@ -192,7 +192,7 @@ export function isPathAllowed(
         allowUncPath: getPlatform() === 'windows' && isInWorkingDir,
       },
     )
-    if (!safetyCheck.safe) {
+    if (safetyCheck.safe !== true) {
       return {
         allowed: false,
         decisionReason: {

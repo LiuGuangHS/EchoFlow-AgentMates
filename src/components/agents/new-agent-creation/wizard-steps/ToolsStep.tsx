@@ -4,27 +4,24 @@ import type { Tools } from '../../../../Tool.js';
 import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../../../design-system/KeyboardShortcutHint.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
 import { ToolSelector } from '../../ToolSelector.js';
-import type { AgentWizardData } from '../types.js';
-type Props = {
+import type { AgentStepProps } from '../types.js';
+type Props = AgentStepProps & {
   tools: Tools;
 };
-export function ToolsStep(t0) {
+export function ToolsStep(t0: Props): ReactNode {
   const $ = _c(9);
   const {
-    tools
-  } = t0;
-  const {
+    tools,
     goNext,
     goBack,
     updateWizardData,
     wizardData
-  } = useWizard();
+  } = t0;
   let t1;
   if ($[0] !== goNext || $[1] !== updateWizardData) {
-    t1 = selectedTools => {
+    t1 = (selectedTools: string[] | undefined) => {
       updateWizardData({
         selectedTools
       });

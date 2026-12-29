@@ -10,6 +10,7 @@
 | --- | --- |
 | [项目决策与交付总表](project-handoff.md) | 接手顺序、当前主线、各模块交接、发布前阻塞和发版后的运行时迁移 |
 | [v0.8.1 安全稳定发版计划](v0.8.1-release-plan.md) | 桌面候选范围、Android 下载连续性、六目标升级验收、公开授权和故障处置 |
+| [桌面端 Tauri 移除计划](tauri-removal-plan.md) | 历史宿主退役决策、Electron 资源路径迁移、CLI 与原生签名兼容、六目标升级验收和分批撤回 |
 | [文档与站点维护规范](site-maintenance.md) | 内容格式、公开路由、站点视觉与验证契约；修改 docs/site 前按需读取 |
 | [本地开发与验收清单](backlog-delivery.md) | 原 50 项复查、第三批 20 处增强、T1～T49 与 F01～F06 的入口、恢复流程和实机验收项 |
 | [v0.9.0 模块重构计划](v0.9.0-plan.md) | 当前版本的上游功能对照、首批分工、模块依赖和整版验收 |
@@ -31,7 +32,7 @@
 | [cu-helper 兼容证据与历史集成方案](cu-helper-evidence.md) | 限定版本兼容证据与未实施提案，不作为新授权或完成证明 |
 | [连接器实现与接入证据](connectors-evidence.md) | 连接器说明、固定来源与供应商研究；保留历史数量差异和未联调状态 |
 | [上游学习与后续功能台账](upstream-learning-ledger.md) | 原上游、原生上游与同类项目的固定来源、版本锚点和待验证功能清单 |
-| [未实现功能清单](unimplemented-features-backlog.md) | 原 50 项、后续功能差距及本地实现状态 |
+| [产品功能差距与验收](unimplemented-features-backlog.md) | 按用户操作去重的开发清单、14 个模块的验证范围、参照项目增量与原 50 项 |
 | [未实现功能分析与任务清单](backlog-implementation-plan.md) | 正式版与主线差异、代码入口、设计、任务分工和验收 |
 | [UI 基础整理计划](ui-foundation-plan.zh.md) | 四端组件调用、排版与状态、依赖升级优先级和单场景验证方案 |
 

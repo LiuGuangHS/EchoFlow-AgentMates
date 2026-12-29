@@ -105,11 +105,11 @@ Normal Desktop use needs none of these; QR binding or manual entry writes the lo
 
 **Scanning fails or waits forever.** Select **Scan to bind** again for a fresh QR code. If it still fails, enter **Client ID** and **Client Secret** manually.
 
-**The adapter reports missing credentials.** Neither the environment variables nor `dingtalk.clientId` / `dingtalk.clientSecret` in `~/.claude/adapters.json` took effect. Complete QR binding or manual entry in Settings first.
+**The adapter reports missing credentials.** Neither the environment variables nor `dingtalk.clientId` / `dingtalk.clientSecret` in `adapters.json` in the host's active data directory took effect. Complete QR binding or manual entry in Settings first.
 
 **No permission card appears.** Confirm the template ID belongs to a published template, that the template supports the callback route the adapter uses, and that the bot has published a new version. Text approval works regardless.
 
-**No replies.** Confirm Desktop is running, the tab shows the bound state, the sender is paired or allowlisted, and `~/.claude/adapters.json` is writable. When running from source, also confirm `ADAPTER_SERVER_URL` points at the running Desktop server.
+**No replies.** Confirm Desktop is running, the tab shows the bound state, the sender is paired or allowlisted, and `adapters.json` in the host's active data directory is writable. When running from source, also confirm `ADAPTER_SERVER_URL` points at the running Desktop server.
 
 ## Source
 

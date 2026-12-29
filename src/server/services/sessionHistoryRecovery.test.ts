@@ -67,6 +67,71 @@ test('recovery counts the final usage of a reply whose first content-block line 
   expect(recovery.tokenUsage).toEqual({ input_tokens: 14, output_tokens: 26, cache_read_tokens: 500, cache_creation_tokens: 0 })
 })
 
+test('history, inspection and cold recovery agree when a provider reports only cache durations', async () => {
+  const model = 'claude-sonnet-4-6'
+  const line = (uuid: string, output: number) => entry('assistant', uuid, [], {
+    sessionId: id, requestId: 'req-1',
+    message: {
+      role: 'assistant', id: 'one-reply', model, content: [{ type: 'text', text: uuid }],
+      usage: {
+        input_tokens: 100, output_tokens: output,
+        cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 },
+      },
+    },
+  })
+  await writeFile(file, [line('a', 0), line('b', 20)].map(row => JSON.stringify(row)).join('\n') + '\n')
+  const page = await service.getSessionHistoryPage(id)
+  const recovery = await service.getSessionHistoryRecovery(id)
+  const inspection = await service.getInspectionTranscriptSnapshot(id)
+  expect({
+    page: page.messages.map(message => message.usage?.cache_creation_input_tokens),
+    recovery: recovery.tokenUsage?.cache_creation_tokens,
+    context: inspection?.contextEstimate?.apiUsage.cache_creation_input_tokens,
+    session: inspection?.usage?.totalCacheCreationInputTokens,
+    model: inspection?.usage?.models[0]?.cacheCreationInputTokens,
+  }).toEqual({ page: [300, 300], recovery: 300, context: 300, session: 300, model: 300 })
+  expect(inspection?.usage?.totalCostUSD).toBeCloseTo(0.001725, 10)
+})
+
+test('session costs include advisor calls once without expanding the main model context', async () => {
+  const model = 'claude-sonnet-4-6'
+  const advisor = 'claude-haiku-4-5'
+  const assistant = (uuid: string, output: number, advisorOutput: number) => entry('assistant', uuid, [], {
+    sessionId: id, requestId: 'one-request',
+    message: {
+      role: 'assistant', id: 'one-reply', model, content: [{ type: 'text', text: uuid }],
+      usage: {
+        input_tokens: 100, output_tokens: output, cache_creation_input_tokens: 300,
+        iterations: [
+          { type: 'message', input_tokens: 100, output_tokens: output },
+          {
+            type: 'advisor_message', model: advisor, input_tokens: 5, output_tokens: advisorOutput,
+            cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 2 },
+          },
+        ],
+      },
+    },
+  })
+  const inherited = {
+    ...assistant('inherited', 100, 120), requestId: 'parent-request',
+    forkedFrom: { sessionId: 'parent', messageUuid: 'original' },
+  }
+  await writeFile(file, [inherited, assistant('a', 0, 1), assistant('b', 20, 4)]
+    .map(row => JSON.stringify(row)).join('\n') + '\n')
+  const snapshot = await service.getInspectionTranscriptSnapshot(id)
+  expect(snapshot?.usage).toMatchObject({
+    totalInputTokens: 105, totalOutputTokens: 24, totalCacheCreationInputTokens: 305,
+    models: [
+      { model, inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 300 },
+      { model: advisor, inputTokens: 5, outputTokens: 4, cacheCreationInputTokens: 5 },
+    ],
+  })
+  expect(snapshot?.usage?.totalCostUSD).toBeCloseTo(0.00175625, 10)
+  expect(snapshot?.contextEstimate?.apiUsage).toMatchObject({
+    input_tokens: 100, output_tokens: 20, cache_creation_input_tokens: 300,
+  })
+})
+
 test('recovery retains tool lifecycle ownership and does not revive child tools as root work', async () => {
   await writeFile(file, [
     entry('assistant', 'root-call', [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: 'inspect' } }]),

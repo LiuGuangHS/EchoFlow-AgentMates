@@ -1189,7 +1189,7 @@ esac
         })
         return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
       }
-      for (const step of ['Verify desktop staging inputs', 'Report release comparison ranges']) {
+      for (const step of ['Report release comparison ranges', 'Verify desktop staging inputs']) {
         const result = run(step)
         expect(result.code, result.stderr).toBe(0)
       }
@@ -1470,6 +1470,8 @@ fi
           PREVIOUS_RELEASE: JSON.stringify(previous),
           RUNNER_TEMP: directory,
           GITHUB_OUTPUT: output,
+          GITHUB_STEP_SUMMARY: join(directory, 'summary'),
+          COVERAGE_BASE_SHA: '4'.repeat(40),
           GITHUB_REPOSITORY: 'fixture/release',
           RELEASE_ID: '42',
           RELEASE_TAG: 'v1.2.3',
@@ -1511,8 +1513,35 @@ fi
 
       const verify = 'Verify desktop staging inputs'
       const upload = 'Upload verified desktop draft'
+      const reported = run('Report release comparison ranges')
+      expect(reported.code, reported.stderr).toBe(0)
       const prepared = run(verify)
       expect(prepared.code, prepared.stderr).toBe(0)
+      const comparison = join(evidence, 'comparison.json')
+      const ranges = readFileSync(comparison, 'utf8')
+      if (signed) {
+        for (const report of [comparison, join(evidence, 'previous.json')]) {
+          const original = readFileSync(report, 'utf8')
+          const changed = run(upload, { DRIFT_REPORT: report })
+          expect(changed.log).toContain('assets?name=latest.yml')
+          expect(changed.code, report).not.toBe(0)
+          expect(() => readFileSync(receiptPath)).toThrow()
+          writeFileSync(report, original)
+        }
+      } else {
+        for (const field of ['candidate_sha', 'previous_release_sha', 'coverage_base_sha', 'missing']) {
+          if (field === 'missing') rmSync(comparison)
+          else writeFileSync(comparison, JSON.stringify({ ...JSON.parse(ranges), [field]: '5'.repeat(40) }))
+          const changed = run(upload)
+          expect(changed.log, field).not.toContain('--method')
+          expect(changed.code, field).not.toBe(0)
+          expect(() => readFileSync(receiptPath)).toThrow()
+        }
+        writeFileSync(comparison, ranges)
+        const wrongBase = run(upload, { COVERAGE_BASE_SHA: '6'.repeat(40) })
+        expect(wrongBase.log).not.toContain('--method')
+        expect(wrongBase.code).not.toBe(0)
+      }
       const uploaded = run(upload)
       expect(uploaded.code, uploaded.stderr).toBe(0)
       const stagedReceipt = readFileSync(receiptPath, 'utf8')
@@ -1977,10 +2006,12 @@ fi
     const receipt = index('Upload official draft checksum receipt')
     const verify = index('Verify desktop staging inputs')
     expect(index('Validate standard update metadata set')).toBeLessThan(verify)
+    expect(index('Report release comparison ranges')).toBeLessThan(verify)
     expect(verify).toBeLessThan(upload)
     for (const step of [steps[verify], steps[upload]]) {
       expect(step.env.OFFICIAL_RELEASE).toBe('${{ inputs.official_release }}')
       expect(step.env.PREVIOUS_RELEASE).toBe('${{ needs.release-contract.outputs.previous }}')
+      expect(step.env.COVERAGE_BASE_SHA).toBe('${{ needs.release-verify-gate.outputs.coverage_base_sha }}')
       expect(step.env.RELEASE_SHA).toBe('${{ needs.release-contract.outputs.release_sha }}')
       expect(step.run).toContain('await stagingAssets("artifacts", process.env)')
     }
@@ -2019,6 +2050,7 @@ fi
       expect(help.exitCode, help.stderr.toString()).toBe(0)
       for (const guidance of [body, help.stdout.toString()]) {
         expect(guidance).toContain('evidence/previous.json')
+        expect(guidance).toContain('evidence/comparison.json')
         expect(guidance).toContain('evidence/upgrade-')
         expect(guidance).not.toContain('desktop-release-artifacts')
       }

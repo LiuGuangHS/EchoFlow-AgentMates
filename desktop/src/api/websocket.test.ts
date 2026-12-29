@@ -339,6 +339,30 @@ describe('wsManager reconnect buffering', () => {
     expect(replacement.sent.map(data => JSON.parse(data))).toEqual([{ type: 'sync_state' }, message])
   })
 
+  it('sends the approval image with its attempt id once, without replay on reconnect', async () => {
+    const id = 'image-approval'
+    wsManager.connect(id)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    const attachments = [{ type: 'image' as const, name: 'reply.png', data: 'data:image/png;base64,YQ==' }]
+    wsManager.send(id, {
+      type: 'permission_response',
+      requestId: 'question',
+      allowed: true,
+      attachments,
+      attachmentAttemptId: 'attempt-1',
+    })
+    expect(first.sent.map(payload => JSON.parse(payload))).toEqual([{
+      type: 'permission_response', requestId: 'question', allowed: true, attachments, attachmentAttemptId: 'attempt-1',
+    }])
+    first.fail()
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    replacement.open()
+    replacement.receive({ type: 'session_state', turnState: 'running' })
+    expect(replacement.sent.map(payload => JSON.parse(payload))).toEqual([{ type: 'sync_state' }])
+  })
+
   it('never queues offline approvals ahead of owner reconciliation', async () => {
     wsManager.connect('offline-approval')
     const first = FakeWebSocket.instances[0]!

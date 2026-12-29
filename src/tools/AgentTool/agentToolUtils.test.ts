@@ -1,18 +1,16 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import {
   resetStateForTests,
   setIsInteractive,
   switchSession,
 } from '../../bootstrap/state.js'
 import * as sdkEventQueue from '../../utils/sdkEventQueue.js'
-import type { AppState } from '../../state/AppState.js'
-import { IDLE_SPECULATION_STATE } from '../../state/AppStateStore.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { createTaskStateBase } from '../../Task.js'
-import type { ToolUseContext } from '../../Tool.js'
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
+import { asAgentId, asSessionId } from '../../types/ids.js'
 import type { Message } from '../../types/message.js'
-import type { SessionId } from '../../types/ids.js'
-import { getEmptyToolPermissionContext } from '../../Tool.js'
 import {
   getCommandQueue,
   resetCommandQueue,
@@ -27,18 +25,18 @@ import {
 import { SYNTHETIC_OUTPUT_TOOL_NAME } from '../SyntheticOutputTool/SyntheticOutputTool.js'
 
 describe('runAsyncAgentLifecycle', () => {
-  afterEach(() => {
-    resetCommandQueue()
-  })
-
-  test('notifies the parent before post-completion cleanup finishes', async () => {
-    const taskId = 'agent-notify-first'
-    const abortController = new AbortController()
-    const task: LocalAgentTaskState = {
-      ...createTaskStateBase(taskId, 'local_agent', 'Review code', 'toolu_agent'),
+  function runningTask(
+    taskId: string,
+    prompt: string,
+    toolUseId: string,
+    abortController: AbortController,
+  ): LocalAgentTaskState {
+    return {
+      ...createTaskStateBase(taskId, 'local_agent', prompt, toolUseId),
+      type: 'local_agent',
       status: 'running',
       agentId: taskId,
-      prompt: 'Review code',
+      prompt,
       agentType: 'general-purpose',
       abortController,
       retrieved: false,
@@ -49,17 +47,23 @@ describe('runAsyncAgentLifecycle', () => {
       retain: false,
       diskLoaded: false,
     }
-    let appState = {
+  }
+
+  afterEach(() => {
+    resetCommandQueue()
+  })
+
+  test('notifies the parent before post-completion cleanup finishes', async () => {
+    const taskId = 'agent-notify-first'
+    const abortController = new AbortController()
+    const task = runningTask(taskId, 'Review code', 'toolu_agent', abortController)
+    const context = createToolUseContext({
+      ...getDefaultAppState(),
       tasks: { [taskId]: task },
-      toolPermissionContext: getEmptyToolPermissionContext(),
-      speculation: IDLE_SPECULATION_STATE,
-    } as unknown as AppState
-    const setAppState = (updater: (prev: AppState) => AppState): void => {
-      appState = updater(appState)
-    }
+    })
     const message = createAssistantMessage({
-      content: [{ type: 'text', text: 'Review complete.' }],
-    }) as Message
+      content: [{ type: 'text', text: 'Review complete.', citations: null }],
+    })
     let cleanupStarted = false
 
     async function* makeStream(): AsyncGenerator<Message, void> {
@@ -81,12 +85,8 @@ describe('runAsyncAgentLifecycle', () => {
         },
         description: 'Review code',
         parentToolUseId: 'toolu_agent',
-        toolUseContext: {
-          options: { tools: [] },
-          toolUseId: 'toolu_agent',
-          getAppState: () => appState,
-        } as unknown as ToolUseContext,
-        rootSetAppState: setAppState,
+        toolUseContext: { ...context, toolUseId: 'toolu_agent' },
+        rootSetAppState: context.setAppState,
         agentIdForCleanup: taskId,
         enableSummarization: false,
         getWorktreeResult: () => {
@@ -99,7 +99,7 @@ describe('runAsyncAgentLifecycle', () => {
 
     expect(result).toBe('completed')
     expect(cleanupStarted).toBe(true)
-    expect(appState.tasks[taskId]?.status).toBe('completed')
+    expect(context.getAppState().tasks[taskId]?.status).toBe('completed')
     expect(getCommandQueue()).toHaveLength(1)
     expect(String(getCommandQueue()[0]?.value)).toContain(
       '<status>completed</status>',
@@ -117,39 +117,21 @@ describe('runAsyncAgentLifecycle', () => {
     try {
       const taskId = 'agent-activity'
       const abortController = new AbortController()
-      const task: LocalAgentTaskState = {
-        ...createTaskStateBase(taskId, 'local_agent', 'Probe', 'toolu_parent'),
-        status: 'running',
-        agentId: taskId,
-        prompt: 'Probe',
-        agentType: 'general-purpose',
-        abortController,
-        retrieved: false,
-        lastReportedToolCount: 0,
-        lastReportedTokenCount: 0,
-        isBackgrounded: true,
-        pendingMessages: [],
-        retain: false,
-        diskLoaded: false,
-      }
-      let appState = {
+      const task = runningTask(taskId, 'Probe', 'toolu_parent', abortController)
+      const context = createToolUseContext({
+        ...getDefaultAppState(),
         tasks: { [taskId]: task },
-        toolPermissionContext: getEmptyToolPermissionContext(),
-        speculation: IDLE_SPECULATION_STATE,
-      } as unknown as AppState
-      const setAppState = (updater: (prev: AppState) => AppState): void => {
-        appState = updater(appState)
-      }
+      })
       const toolUseMsg = createAssistantMessage({
         content: [
           { type: 'tool_use', id: 'toolu_child', name: 'Bash', input: { command: 'ls' } },
         ],
-      }) as Message
+      })
       const toolResultMsg = createUserMessage({
         content: [
           { type: 'tool_result', tool_use_id: 'toolu_child', content: 'files', is_error: false },
         ],
-      }) as Message
+      })
       async function* makeStream(): AsyncGenerator<Message, void> {
         yield toolUseMsg
         yield toolResultMsg
@@ -170,12 +152,8 @@ describe('runAsyncAgentLifecycle', () => {
           },
           description: 'Probe',
           parentToolUseId: 'toolu_parent',
-          toolUseContext: {
-            options: { tools: [] },
-            toolUseId: 'toolu_parent',
-            getAppState: () => appState,
-          } as unknown as ToolUseContext,
-          rootSetAppState: setAppState,
+          toolUseContext: { ...context, toolUseId: 'toolu_parent' },
+          rootSetAppState: context.setAppState,
           agentIdForCleanup: taskId,
           enableSummarization: false,
           getWorktreeResult: () => new Promise(() => {}),
@@ -205,35 +183,17 @@ describe('runAsyncAgentLifecycle', () => {
     try {
       const taskId = 'agent-resumed'
       const abortController = new AbortController()
-      const task: LocalAgentTaskState = {
-        ...createTaskStateBase(taskId, 'local_agent', 'Verify', 'toolu_agent'),
-        status: 'running',
-        agentId: taskId,
-        prompt: 'Verify',
-        agentType: 'general-purpose',
-        abortController,
-        retrieved: false,
-        lastReportedToolCount: 0,
-        lastReportedTokenCount: 0,
-        isBackgrounded: true,
-        pendingMessages: [],
-        retain: false,
-        diskLoaded: false,
-      }
-      let appState = {
+      const task = runningTask(taskId, 'Verify', 'toolu_agent', abortController)
+      const context = createToolUseContext({
+        ...getDefaultAppState(),
         tasks: { [taskId]: task },
-        toolPermissionContext: getEmptyToolPermissionContext(),
-        speculation: IDLE_SPECULATION_STATE,
-      } as unknown as AppState
-      const setAppState = (updater: (prev: AppState) => AppState): void => {
-        appState = updater(appState)
-      }
+      })
       async function* makeStream(): AsyncGenerator<Message, void> {
         yield createAssistantMessage({
           content: [
             { type: 'tool_use', id: 'toolu_child', name: 'Bash', input: { command: 'ls' } },
           ],
-        }) as Message
+        })
       }
 
       await Promise.race([
@@ -252,13 +212,9 @@ describe('runAsyncAgentLifecycle', () => {
           description: 'Verify',
           // The original Agent call, recovered from persisted metadata.
           parentToolUseId: 'toolu_agent',
-          toolUseContext: {
-            options: { tools: [] },
-            // SendMessage drove this resume, so the context carries its id.
-            toolUseId: 'toolu_sendmessage',
-            getAppState: () => appState,
-          } as unknown as ToolUseContext,
-          rootSetAppState: setAppState,
+          // SendMessage drove this resume, so the context carries its id.
+          toolUseContext: { ...context, toolUseId: 'toolu_sendmessage' },
+          rootSetAppState: context.setAppState,
           agentIdForCleanup: taskId,
           enableSummarization: false,
           getWorktreeResult: () => new Promise(() => {}),
@@ -280,38 +236,19 @@ describe('runAsyncAgentLifecycle', () => {
   test('keeps start, progress, and terminal owned when root resumes a nested run', async () => {
     resetStateForTests()
     setIsInteractive(false)
-    switchSession('nested-resume-owner-test' as SessionId)
+    switchSession(asSessionId('nested-resume-owner-test'))
     sdkEventQueue.drainSdkEvents()
     const taskId = 'agent-owned-resume'
     const abortController = new AbortController()
-    const task: LocalAgentTaskState = {
-      ...createTaskStateBase(taskId, 'local_agent', 'Resume nested work', 'toolu_agent'),
-      type: 'local_agent',
-      status: 'running',
-      ownerAgentId: 'parent-agent',
-      agentId: taskId,
-      prompt: 'Resume nested work',
-      agentType: 'general-purpose',
-      abortController,
-      retrieved: false,
-      lastReportedToolCount: 0,
-      lastReportedTokenCount: 0,
-      isBackgrounded: true,
-      pendingMessages: [],
-      retain: false,
-      diskLoaded: false,
+    const ownerAgentId = asAgentId('parent-agent')
+    const task = {
+      ...runningTask(taskId, 'Resume nested work', 'toolu_agent', abortController),
+      ownerAgentId,
     }
-    let appState = {
-      tasks: {},
-      toolPermissionContext: getEmptyToolPermissionContext(),
-      speculation: IDLE_SPECULATION_STATE,
-    } as unknown as AppState
-    const setAppState = (updater: (prev: AppState) => AppState): void => {
-      appState = updater(appState)
-    }
+    const context = createToolUseContext(getDefaultAppState())
 
     try {
-      registerTask(task, setAppState)
+      registerTask(task, context.setAppState)
       async function* makeStream(): AsyncGenerator<Message, void> {
         yield createAssistantMessage({
           content: [{
@@ -320,7 +257,7 @@ describe('runAsyncAgentLifecycle', () => {
             name: 'Bash',
             input: { command: 'pwd' },
           }],
-        }) as Message
+        })
       }
 
       await runAsyncAgentLifecycle({
@@ -339,16 +276,12 @@ describe('runAsyncAgentLifecycle', () => {
         parentToolUseId: 'toolu_agent',
         // Deliberately a root continuation. Ownership must come from the
         // resumed run, not from the current caller.
-        toolUseContext: {
-          options: { tools: [] },
-          toolUseId: 'toolu_sendmessage',
-          getAppState: () => appState,
-        } as unknown as ToolUseContext,
-        rootSetAppState: setAppState,
+        toolUseContext: { ...context, toolUseId: 'toolu_sendmessage' },
+        rootSetAppState: context.setAppState,
         agentIdForCleanup: taskId,
         enableSummarization: false,
         getWorktreeResult: async () => ({}),
-        ownerAgentId: 'parent-agent',
+        ownerAgentId,
       })
 
       const events = sdkEventQueue.drainSdkEvents()
@@ -367,14 +300,14 @@ describe('runAsyncAgentLifecycle', () => {
         'task_notification',
       ])
       expect(lifecycle.every(event => (
-        'owner_agent_id' in event && event.owner_agent_id === 'parent-agent'
+        'owner_agent_id' in event && event.owner_agent_id === ownerAgentId
       ))).toBe(true)
       expect(events).toContainEqual(expect.objectContaining({
         subtype: 'agent_tool_activity',
         task_id: taskId,
-        owner_agent_id: 'parent-agent',
+        owner_agent_id: ownerAgentId,
       }))
-      expect(getCommandQueue()[0]?.agentId).toBe('parent-agent')
+      expect(getCommandQueue()[0]?.agentId).toBe(ownerAgentId)
     } finally {
       sdkEventQueue.drainSdkEvents()
       resetStateForTests()
@@ -386,10 +319,10 @@ describe('extractAgentToolActivities', () => {
   test('extracts tool_use blocks from an assistant message', () => {
     const message = createAssistantMessage({
       content: [
-        { type: 'text', text: 'Running a command' },
+        { type: 'text', text: 'Running a command', citations: null },
         { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'ls' } },
       ],
-    }) as Message
+    })
     expect(extractAgentToolActivities(message)).toEqual([
       { kind: 'tool_use', tool_name: 'Bash', tool_use_id: 'toolu_1', input: { command: 'ls' } },
     ])
@@ -401,7 +334,7 @@ describe('extractAgentToolActivities', () => {
         { type: 'tool_use', id: 'toolu_1', name: SYNTHETIC_OUTPUT_TOOL_NAME, input: {} },
         { type: 'tool_use', id: 'toolu_2', name: 'Read', input: { file_path: '/a' } },
       ],
-    }) as Message
+    })
     expect(extractAgentToolActivities(message)).toEqual([
       { kind: 'tool_use', tool_name: 'Read', tool_use_id: 'toolu_2', input: { file_path: '/a' } },
     ])
@@ -412,7 +345,7 @@ describe('extractAgentToolActivities', () => {
       content: [
         { type: 'tool_result', tool_use_id: 'toolu_1', content: 'output', is_error: false },
       ],
-    }) as Message
+    })
     expect(extractAgentToolActivities(message)).toEqual([
       { kind: 'tool_result', tool_use_id: 'toolu_1', content: 'output', is_error: false },
     ])
@@ -423,21 +356,21 @@ describe('extractAgentToolActivities', () => {
       content: [
         { type: 'tool_result', tool_use_id: 'toolu_1', content: 'boom', is_error: true },
       ],
-    }) as Message
+    })
     expect(extractAgentToolActivities(message)).toEqual([
       { kind: 'tool_result', tool_use_id: 'toolu_1', content: 'boom', is_error: true },
     ])
   })
 
   test('returns empty for string-only user content', () => {
-    const message = createUserMessage({ content: 'just text' }) as Message
+    const message = createUserMessage({ content: 'just text' })
     expect(extractAgentToolActivities(message)).toEqual([])
   })
 
   test('returns empty for an assistant message with no tool_use', () => {
     const message = createAssistantMessage({
-      content: [{ type: 'text', text: 'no tools here' }],
-    }) as Message
+      content: [{ type: 'text', text: 'no tools here', citations: null }],
+    })
     expect(extractAgentToolActivities(message)).toEqual([])
   })
 })
@@ -452,7 +385,7 @@ describe('emitAgentToolActivitiesForMessage', () => {
         content: [
           { type: 'tool_use', id: 'toolu_child', name: 'Bash', input: { command: 'pwd' } },
         ],
-      }) as Message
+      })
 
       emitAgentToolActivitiesForMessage(
         message,
@@ -483,7 +416,7 @@ describe('emitAgentToolActivitiesForMessage', () => {
         content: [
           { type: 'tool_use', id: 'toolu_child', name: 'Bash', input: { command: 'pwd' } },
         ],
-      }) as Message
+      })
 
       emitAgentToolActivitiesForMessage(message, 'agent-foregrounded', undefined)
 

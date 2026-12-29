@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from 'react'
+import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { markSessionStale } from '../core/sessionStale'
 import { router, useLocalSearchParams } from 'expo-router'
@@ -123,6 +123,7 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
   const [turn, setTurn] = useState<string>()
   const [picking, setPicking] = useState(false)
   const [preview, setPreview] = useState<Checkpoint | null>(null)
+  const pendingPreview = useRef<Checkpoint | null>(null)
   const [mode, setMode] = useState<RewindMode>('both')
   const checkpoints = resource.value?.checkpoints ?? []
   const latest = latestCheckpoint(checkpoints)
@@ -137,17 +138,21 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
     void resource.run(
       (signal) => rewind(client, id, checkpoint.target, 'both', true, signal),
       (result) => {
+        pendingPreview.current = result
         setMode(defaultRewindMode(result))
         setPreview(result)
       }
     )
   }
   const apply = () => {
-    if (!client || !preview) return
+    if (!client || !preview || resource.busy || pendingPreview.current !== preview) return
+    // Each choice consumes one preview. A conflict returns to the turn page
+    // with the error, where the next action requests a fresh preview.
+    pendingPreview.current = null
+    setPreview(null)
     void resource.run(
-      (signal) => rewind(client, id, preview.target, mode, false, signal),
+      (signal) => rewind(client, id, preview.target, mode, false, signal, preview.previewToken),
       () => {
-        setPreview(null)
         // 改了对话记录之后回到会话页重新读取历史。从会话页进来的就返回原页（让它刷新），
         // 不再在旧会话页上面再叠一个新的，否则返回时会看到回退前的内容。
         markSessionStale(hostId, id)
@@ -157,7 +162,8 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
     )
   }
   const cancelRewind = () => {
-    if (resource.busy) return
+    if (resource.busy || pendingPreview.current !== preview) return
+    pendingPreview.current = null
     setPreview(null)
     resource.setError('')
   }

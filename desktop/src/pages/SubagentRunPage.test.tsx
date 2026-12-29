@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { SubagentRunResponse } from '../api/subagents'
+import * as phone from '../lib/phoneWorkspace'
 import { useSettingsStore } from '../stores/settingsStore'
 import { setComposerText } from '../components/chat/composerTestUtils'
 import type { ReconstructedWorkflowRun } from '../types/workflow'
@@ -1568,6 +1569,56 @@ describe('SubagentRunPage', () => {
     const panel = await screen.findByTestId('session-activity-panel')
     expect(within(panel).getByText('Keep the early teammate checklist')).toBeInTheDocument()
     expect(within(panel).queryByText('Never leak the early shared task')).not.toBeInTheDocument()
+  })
+
+  it.each(['local', 'LAN', 'public'])('streams a read-only Android member on %s and unsubscribes on completion', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (device === 'local') workspace.projectRoot = '/projects'
+    workspace.remote = device === 'public'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const leadSessionId = 'phone-lead-' + device
+    const member = {
+      agentId: 'worker@phone', name: 'worker', role: 'worker', status: 'running' as const,
+      sessionId: device === 'local' ? undefined : 'worker-cli',
+    }
+    const ownerAgentIds = device === 'public' ? ['worker-fragment'] : []
+    const targetAgentId = ownerAgentIds[0] ?? member.sessionId ?? member.agentId
+    const team = { name: 'phone', leadSessionId, incarnationId: 'phone-run-' + device, createdAt: '1234', members: [member] }
+    const tabId = memberSessionId(member.agentId, team.incarnationId)
+    onTestFinished(() => {
+      mock.mockRestore()
+      useChatStore.getState().clearMessages(leadSessionId)
+      useChatStore.getState().clearMessages(tabId)
+    })
+    getMemberTranscriptMock.mockResolvedValue({ memberSessionId: member.sessionId, ownerAgentIds, messages: [] })
+    useTeamStore.getState().openMemberSession(member, team)
+    render(<TeamMemberRunPage tabId={tabId} leadSessionId={leadSessionId} agentId={member.agentId} title="worker" />)
+    const conversation = await screen.findByTestId('team-member-conversation')
+    expect.soft(screen.getByTestId('team-member-readonly-note')).toHaveTextContent(/^Read only$/)
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    const send = (createdAt: number, text: string, target = targetAgentId) => {
+      act(() => useChatStore.getState().handleServerMessage(leadSessionId, {
+        type: 'agent_run_event', targetAgentId: target, runAgentId: 'worker-fragment', streamId: text,
+        targetAgentScopeId: JSON.stringify([team.name, leadSessionId, createdAt]),
+        event: { type: 'thinking', text },
+      }))
+    }
+    send(1000, 'Earlier run')
+    expect(conversation).not.toHaveTextContent('Earlier run')
+    if (member.sessionId) {
+      send(1234, 'Reused alias', member.agentId)
+      expect(conversation).not.toHaveTextContent('Reused alias')
+    }
+    send(1234, 'Current run')
+    expect(conversation).toHaveTextContent('Current run')
+    expect(useChatStore.getState().sessions[leadSessionId]?.messages ?? []).toEqual([])
+
+    act(() => useTeamStore.setState({ activeTeam: { ...team, members: [{ ...member, status: 'completed' }] } }))
+    expect(screen.getByTestId('team-member-readonly-note')).toHaveTextContent('This archived execution is read-only')
+    send(1234, 'Late update')
+    expect(conversation).not.toHaveTextContent('Late update')
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(sendMemberMessageMock).not.toHaveBeenCalled()
   })
 
   it('isolates member streams while viewing A and after entering B in the same tab', async () => {

@@ -45,14 +45,18 @@ export function splitStreamingMarkdown(
     // Blank lines inside an indented continuation belong to the same list
     // or quote. A long table must keep its column header and delimiter row.
     const blank = !line.trim()
-    if (/^\s|^>|^[-+*] |^\d+[.)] |\|/.test(line)) container = true
+    if (/^\s|^>|^(?:[-+*]|\d+[.)])(?:\s|$)|\|/.test(line)) container = true
     const length = position - start
-    const plainBreak = !container && length >= maxSegmentChars && !/^[=|>\s-]/.test(content[position]!)
-    if (length >= minSegmentChars && ((blank && !/\s/.test(content[position]!)) || plainBreak)) {
+    const next = content[position]!
+    // A loose list can continue after a blank line. Even a lone "2" may
+    // become "2. " on the next frame, after the prefix has been committed.
+    const blankBreak = blank && !/\s/.test(next) && !(container && /[\d*+-]/.test(next))
+    const plainBreak = !container && length >= maxSegmentChars && !/[=|>\s-]/.test(next)
+    if (length >= minSegmentChars && (blankBreak || plainBreak)) {
       settled.push(content.slice(start, position))
       start = position
     }
-    if (blank) container = false
+    if (blankBreak) container = false
   }
   return { settled, live: content.slice(start) }
 }

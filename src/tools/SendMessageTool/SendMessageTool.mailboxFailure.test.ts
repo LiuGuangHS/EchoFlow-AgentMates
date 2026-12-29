@@ -2,66 +2,132 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import type { AppState } from '../../state/AppState.js'
-import type { ToolUseContext } from '../../Tool.js'
+import {
+  createToolUseContext,
+  loadToolCaller,
+} from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import type { PermissionMode } from '../../types/permissions.js'
 import * as gracefulShutdownModule from '../../utils/gracefulShutdown.js'
 import * as lockfile from '../../utils/lockfile.js'
+import { getTeamFilePath } from '../../utils/swarm/teamHelpers.js'
 import {
   clearDynamicTeamContext,
   setDynamicTeamContext,
 } from '../../utils/teammate.js'
 import * as mailbox from '../../utils/teammateMailbox.js'
-import { SendMessageTool } from './SendMessageTool.js'
+import { type Input, SendMessageTool } from './SendMessageTool.js'
 
 const TEAM = 'send-team'
+const planApproval: Input = {
+  to: 'worker',
+  message: { type: 'plan_approval_response', request_id: 'plan-1', approve: true },
+}
 
 let configDir: string
 let originalConfigDir: string | undefined
+let originalTeams: string | undefined
 
 beforeEach(async () => {
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
+  originalTeams = process.env.ECHOFLOW_AGENT_TEAMS_ENABLED
   configDir = await mkdtemp(join(tmpdir(), 'agentmates-send-message-'))
   process.env.CLAUDE_CONFIG_DIR = configDir
+  process.env.ECHOFLOW_AGENT_TEAMS_ENABLED = '1'
 })
 
 afterEach(async () => {
   clearDynamicTeamContext()
   if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
   else process.env.CLAUDE_CONFIG_DIR = originalConfigDir
+  if (originalTeams === undefined) delete process.env.ECHOFLOW_AGENT_TEAMS_ENABLED
+  else process.env.ECHOFLOW_AGENT_TEAMS_ENABLED = originalTeams
   await rm(configDir, { recursive: true, force: true })
 })
 
-function toolContext(): ToolUseContext {
-  const appState = {
+function toolContext(mode: PermissionMode = 'default') {
+  const state = getDefaultAppState()
+  const member = (name: string) => ({
+    name,
+    tmuxSessionName: '',
+    tmuxPaneId: '',
+    cwd: configDir,
+    spawnedAt: 1,
+  })
+  return createToolUseContext({
+    ...state,
+    toolPermissionContext: { ...state.toolPermissionContext, mode },
     teamContext: {
       teamName: TEAM,
+      teamFilePath: getTeamFilePath(TEAM),
       leadAgentId: `team-lead@${TEAM}`,
       teammates: {
-        [`team-lead@${TEAM}`]: { name: 'team-lead' },
-        [`worker@${TEAM}`]: { name: 'worker' },
-        [`reviewer@${TEAM}`]: { name: 'reviewer' },
+        [`team-lead@${TEAM}`]: member('team-lead'),
+        [`worker@${TEAM}`]: member('worker'),
+        [`reviewer@${TEAM}`]: member('reviewer'),
       },
     },
-    agentNameRegistry: new Map(),
-    tasks: {},
-    toolPermissionContext: { mode: 'default' },
-  } as unknown as AppState
-  return {
-    getAppState: () => appState,
-    setAppState: () => {},
-    abortController: new AbortController(),
-  } as unknown as ToolUseContext
+  })
 }
 
-async function call(input: unknown): Promise<{ success: boolean } & Record<string, unknown>> {
-  const result = await SendMessageTool.call(
-    input as never,
-    toolContext(),
-    undefined as never,
-    undefined as never,
-  )
-  return result.data as { success: boolean } & Record<string, unknown>
+async function call(input: Input, context = toolContext()) {
+  const callTool = await loadToolCaller()
+  const result = await callTool(SendMessageTool, input, context)
+  return result.data
 }
+
+test.each([
+  { mode: 'auto', expected: 'default' },
+  { mode: 'plan', expected: 'default' },
+  { mode: 'bubble', expected: 'default' },
+  { mode: 'default', expected: 'default' },
+  { mode: 'acceptEdits', expected: 'acceptEdits' },
+  { mode: 'bypassPermissions', expected: 'bypassPermissions' },
+  { mode: 'dontAsk', expected: 'dontAsk' },
+] satisfies {
+  mode: PermissionMode
+  expected: mailbox.PlanApprovalResponseMessage['permissionMode']
+}[])(
+  'worker can read a manual plan approval from a lead in $mode mode',
+  async ({ mode, expected }) => {
+    const context = toolContext(mode)
+    expect(SendMessageTool.isEnabled()).toBe(true)
+    const input = SendMessageTool.inputSchema.parse(planApproval)
+    expect(await SendMessageTool.validateInput?.(input, context)).toEqual({
+      result: true,
+    })
+    expect(await SendMessageTool.checkPermissions(input, context)).toMatchObject({
+      behavior: 'allow',
+    })
+    expect(await call(input, context)).toMatchObject({
+      success: true,
+      request_id: 'plan-1',
+    })
+
+    const inbox = await mailbox.readMailbox('worker', TEAM)
+    expect(inbox).toHaveLength(1)
+    expect(inbox[0].from).toBe('team-lead')
+    expect(mailbox.isPlanApprovalResponse(inbox[0].text)).toMatchObject({
+      requestId: 'plan-1',
+      approved: true,
+      permissionMode: expected,
+    })
+    expect(context.getAppState().toolPermissionContext.mode).toBe(mode)
+  },
+)
+
+test('a worker cannot send a manual plan approval to itself', async () => {
+  setDynamicTeamContext({
+    agentId: `worker@${TEAM}`,
+    agentName: 'worker',
+    teamName: TEAM,
+    planModeRequired: true,
+  })
+  await expect(call(planApproval, toolContext('plan'))).rejects.toThrow(
+    'Only the team lead can approve plans',
+  )
+  expect(await mailbox.readMailbox('worker', TEAM)).toEqual([])
+})
 
 describe('SendMessage when a mailbox write fails', () => {
   test('reports a held inbox lock instead of claiming the message was sent', async () => {

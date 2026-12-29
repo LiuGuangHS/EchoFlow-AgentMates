@@ -1,11 +1,11 @@
 import '../../../preload.ts'
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import React from 'react'
-import { render } from 'ink'
-import { PassThrough } from 'node:stream'
+import { renderTestTerminal } from '../../../tests/fixtures/terminal.js'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import {
   ToolListChangedNotificationSchema,
   PromptListChangedNotificationSchema,
@@ -72,28 +72,30 @@ function Harness({ configs }: { configs?: Record<string, ScopedMcpServerConfig> 
   return null
 }
 
-function terminalStreams() {
-  return {
-    stdout: new PassThrough() as unknown as NodeJS.WriteStream,
-    stderr: new PassThrough() as unknown as NodeJS.WriteStream,
-    stdin: new PassThrough() as unknown as NodeJS.ReadStream,
-    exitOnCtrlC: false,
-    patchConsole: false,
-  }
-}
-
 function connectedServer(): ConnectedMCPServer {
+  const client = new Client({ name: 'lifecycle-test', version: '1' })
   return {
     name: 'test-server',
     type: 'connected',
-    client: {} as ConnectedMCPServer['client'],
+    client,
     capabilities: {},
     config:
       transportType === 'sse'
         ? { type: 'sse', scope: 'project', url: 'https://example.com/mcp' }
         : { type: 'stdio', scope: 'project', command: 'test', args: [] },
-    cleanup: async () => {},
+    cleanup: () => client.close(),
   }
+}
+
+function currentConnection() {
+  const connection = state.mcp.clients[0]
+  if (connection?.type !== 'connected') throw new Error('Expected a connected MCP client')
+  return connection
+}
+
+function reportClose(connection = currentConnection()) {
+  if (!closeHandler) throw new Error('MCP close handler was not registered')
+  closeHandler(connection.name, connection.client)
 }
 
 beforeEach(() => {
@@ -129,11 +131,11 @@ afterEach(() => {
 
 describe('useManageMCPConnections close lifecycle', () => {
   test('marks a disabled server after its connection closes', async () => {
-    const app = render(<Harness />, terminalStreams())
+    await using app = renderTestTerminal(<Harness />)
     await Bun.sleep(0)
 
     expect(closeHandler).toBeDefined()
-    closeHandler?.('test-server', (state.mcp.clients[0] as ConnectedMCPServer).client)
+    reportClose()
     await Bun.sleep(20)
 
     expect(state.mcp.clients).toContainEqual({
@@ -141,15 +143,14 @@ describe('useManageMCPConnections close lifecycle', () => {
       type: 'disabled',
       config: { type: 'sse', scope: 'project', url: 'https://example.com/mcp' },
     })
-    app.unmount()
   })
 
   test('reconnects an enabled remote server after its connection closes', async () => {
     isDisabled = false
-    const app = render(<Harness />, terminalStreams())
+    await using app = renderTestTerminal(<Harness />)
     await Bun.sleep(0)
 
-    closeHandler?.('test-server', (state.mcp.clients[0] as ConnectedMCPServer).client)
+    reportClose()
     await Bun.sleep(20)
 
     expect(reconnectMcpServerImpl).toHaveBeenCalledWith(
@@ -157,7 +158,6 @@ describe('useManageMCPConnections close lifecycle', () => {
       { type: 'sse', scope: 'project', url: 'https://example.com/mcp' },
     )
     expect(state.mcp.clients[0]?.type).toBe('connected')
-    app.unmount()
   })
 
   test('marks local transports failed without reconnecting', async () => {
@@ -167,28 +167,27 @@ describe('useManageMCPConnections close lifecycle', () => {
       ...state,
       mcp: { ...state.mcp, clients: [connectedServer()] },
     }
-    const app = render(<Harness />, terminalStreams())
+    await using app = renderTestTerminal(<Harness />)
     await Bun.sleep(0)
 
-    closeHandler?.('test-server', (state.mcp.clients[0] as ConnectedMCPServer).client)
+    reportClose()
     await Bun.sleep(20)
 
     expect(reconnectMcpServerImpl).not.toHaveBeenCalled()
     expect(state.mcp.clients[0]?.type).toBe('failed')
-    app.unmount()
   })
 
   test('stops automatic reconnect when disable wins before the attempt', async () => {
     isDisabled = false
-    const app = render(<Harness />, terminalStreams())
+    await using app = renderTestTerminal(<Harness />)
     await Bun.sleep(0)
 
     isDisabled = true
-    closeHandler?.('test-server', (state.mcp.clients[0] as ConnectedMCPServer).client)
+    reportClose()
     await Bun.sleep(20)
 
+    expect(state.mcp.clients[0]?.type).toBe('disabled')
     expect(reconnectMcpServerImpl).not.toHaveBeenCalled()
-    app.unmount()
   })
 
   test.each(['failure', 'exception'] as const)('records the final automatic reconnect %s', async kind => {
@@ -206,7 +205,7 @@ describe('useManageMCPConnections close lifecycle', () => {
         client: failedClient, tools: [], commands: [], resources: [],
       }))
     }
-    const app = render(<Harness />, terminalStreams())
+    const app = renderTestTerminal(<Harness />)
     const nativeSetTimeout = globalThis.setTimeout
     const nativeClearTimeout = globalThis.clearTimeout
     const backoffs = [1000, 2000, 4000, 8000]
@@ -228,7 +227,7 @@ describe('useManageMCPConnections close lifecycle', () => {
     let clearSpy: ReturnType<typeof spyOn> | undefined
     try {
       await Bun.sleep(0)
-      const previous = state.mcp.clients[0] as ConnectedMCPServer
+      const previous = currentConnection()
       expect(closeHandler).toBeDefined()
       // shortcut: match retry delays after mount; narrow capture if another timer shares them. Ink/state batch timers stay real.
       const schedule = (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
@@ -247,7 +246,7 @@ describe('useManageMCPConnections close lifecycle', () => {
         nativeClearTimeout(timer)
       })
 
-      closeHandler?.('test-server', previous.client)
+      reportClose(previous)
       for (const [index, delay] of backoffs.entries()) {
         await waitForReconnect(index + 1)
         expect(reconnectMcpServerImpl).toHaveBeenCalledTimes(index + 1)
@@ -274,7 +273,7 @@ describe('useManageMCPConnections close lifecycle', () => {
         : { ...previous, type: 'failed' })
     } finally {
       try {
-        app.unmount()
+        await app.unmount()
       } finally {
         pending.clear()
         clearSpy?.mockRestore()
@@ -286,11 +285,11 @@ describe('useManageMCPConnections close lifecycle', () => {
   }, 20_000)
 
   test('unregisters the close handler on unmount', async () => {
-    const app = render(<Harness />, terminalStreams())
+    await using app = renderTestTerminal(<Harness />)
     await Bun.sleep(0)
     expect(closeHandler).toBeDefined()
 
-    app.unmount()
+    await app.unmount()
     await Bun.sleep(0)
 
     expect(closeHandler).toBeUndefined()
@@ -300,22 +299,22 @@ describe('useManageMCPConnections close lifecycle', () => {
 
 test('ignores a previous connection close after an explicit reconnect', async () => {
   isDisabled = false
-  const previous = state.mcp.clients[0] as ConnectedMCPServer
-  const app = render(<Harness />, terminalStreams())
+  const previous = currentConnection()
+  const app = renderTestTerminal(<Harness />)
   try {
     await Bun.sleep(0)
     await actions.reconnectMcpServer('test-server')
     await Bun.sleep(20)
-    const current = state.mcp.clients[0] as ConnectedMCPServer
+    const current = currentConnection()
     expect(current.type).toBe('connected')
     expect(current.client).not.toBe(previous.client)
     expect(reconnectMcpServerImpl).toHaveBeenCalledTimes(1)
-    closeHandler?.('test-server', previous.client)
+    reportClose(previous)
     await Bun.sleep(20)
     expect(reconnectMcpServerImpl).toHaveBeenCalledTimes(1)
     expect(state.mcp.clients[0]).toBe(current)
   } finally {
-    app.unmount()
+    await app.unmount()
   }
 })
 
@@ -341,7 +340,6 @@ describe('MCP list change notification cache isolation', () => {
         prompts: PromptListChangedNotificationSchema,
         resources: ResourceListChangedNotificationSchema,
       }
-      let app: ReturnType<typeof render> | undefined
       let notificationSpy: ReturnType<typeof spyOn> | undefined
       try {
         async function createFixture(project: string, label: string) {
@@ -397,7 +395,7 @@ describe('MCP list change notification cache isolation', () => {
         reconnectMcpServerImpl.mockResolvedValue({
           client: first.client, tools: [], commands: [], resources: [],
         })
-        app = render(<Harness configs={{ 'test-server': first.client.config }} />, terminalStreams())
+        await using app = renderTestTerminal(<Harness configs={{ 'test-server': first.client.config }} />)
         await Bun.sleep(0)
         await actions.reconnectMcpServer('test-server')
         expect(notify).toBeDefined()
@@ -423,7 +421,6 @@ describe('MCP list change notification cache isolation', () => {
             : state.mcp.resources['test-server']
         expect(published?.[0]?.name).toContain('first-v2')
       } finally {
-        app?.unmount()
         notificationSpy?.mockRestore()
         await Promise.all(connections.map(connection => connection.cleanup()))
         for (const fetchList of Object.values(fetchers)) fetchList.cache.clear()

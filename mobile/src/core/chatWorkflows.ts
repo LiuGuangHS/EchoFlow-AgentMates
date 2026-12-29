@@ -28,6 +28,8 @@ export type ChatWorkflow = {
   previousTasks?: string[]
   /** Seen before the current full resynchronization. A restart may have created another task. */
   beforeSync?: boolean
+  /** The last server snapshot for this attempt, before subsequent notification deltas. */
+  activeTaskIds?: string[]
 }
 
 const MAX_RUNS = 50
@@ -36,6 +38,28 @@ const record = (item: unknown) => item && typeof item === 'object' && !Array.isA
   ? item as Record<string, unknown> : undefined
 const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined
 const index = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const launchTime = (value: unknown) => index(value) && value > 0 && value < 8.64e15 ? value : undefined
+
+// Compare only attempts of the same owner and logical run. A session's active
+// ids carry no owner or run, so a known collision cannot establish a resume.
+function replacesAttempt(
+  runs: ChatWorkflow[], previous: ChatWorkflow, taskId: string, startedAt: number | undefined, started: boolean,
+): boolean {
+  if (previous.previousTasks?.includes(taskId)) return false
+  if (previous.startedAt && startedAt) return startedAt > previous.startedAt
+  if (started) return true
+  const active = previous.activeTaskIds
+  return !!active?.includes(taskId) && !active.includes(previous.taskId) &&
+    !runs.some(run => run !== previous && run.taskId === taskId)
+}
+
+function retiredTasks(previous: ChatWorkflow) {
+  return [...(previous.previousTasks ?? []), previous.taskId].slice(-16)
+}
+
+function awaitingAttempt(run: ChatWorkflow) {
+  return run.status === 'running' && !!run.activeTaskIds?.length && !run.activeTaskIds.includes(run.taskId)
+}
 
 function status(value: unknown): RunStatus | undefined {
   if (value === 'killed') return 'stopped'
@@ -81,6 +105,15 @@ function mergeProgress(previous: Progress[], updates: unknown, sidecar = false):
   return [...rows.values()]
 }
 
+// Match the desktop and sidecar fallback when the final member update was lost.
+function settleProgress(progress: Progress[], state: RunStatus): Progress[] {
+  if (state === 'running') return progress
+  return progress.map(row => {
+    if (row.type !== 'workflow_agent' || row.state === 'done' || row.state === 'error') return row
+    return { ...row, state: state === 'completed' ? 'done' : 'error', skipped: state !== 'failed' }
+  })
+}
+
 /** A resumed run gets a new task id. An old bookend cannot finish the new attempt. */
 export function workflowEvent(
   runs: ChatWorkflow[],
@@ -94,27 +127,32 @@ export function workflowEvent(
   const owner = text(data.owner_agent_id) ?? text(data.ownerAgentId)
   const name = text(data.workflow_name) ?? text(data.workflowName)
   const updates = data.workflow_progress ?? data.workflowProgress
-  const matches = runs.filter(run => (!owner || owner === run.ownerAgentId) &&
+  const matches = runs.filter(run => owner === run.ownerAgentId &&
     (run.taskId === taskId || (runId && run.runId === runId)))
   if (matches.length > 1) return runs
   const previous = matches[0]
-  if (!previous && !name && !runId && data.task_type !== 'local_workflow' && !Array.isArray(updates)) return runs
-  if (previous?.previousTasks?.includes(taskId)) return runs
+  if (!previous && !name && !runId && (data.task_type ?? data.taskType) !== 'local_workflow' && !Array.isArray(updates)) return runs
+  if (!owner && subtype !== 'task_started' && previous?.taskId !== taskId &&
+      runs.some(run => run.ownerAgentId && (run.taskId === taskId || (!previous && runId && run.runId === runId)))) return runs
+  if (runs.some(run => run.ownerAgentId === owner && run.previousTasks?.includes(taskId))) return runs
+  const startedAt = launchTime(data.started_at ?? data.startedAt)
   const resumed = previous && previous.taskId !== taskId
-  if (resumed && subtype !== 'task_started') return runs
+  if (resumed && !replacesAttempt(runs, previous, taskId, startedAt, subtype === 'task_started')) return runs
   const current = resumed ? undefined : previous
   if (current && (current.status !== 'running' || (runId && current.runId && runId !== current.runId))) return runs
   const nextStatus = subtype === 'task_notification' ? status(data.status) : 'running'
   if (!nextStatus) return runs
+  if (current && nextStatus === 'running' && awaitingAttempt(current)) return runs
   const next: ChatWorkflow = {
     taskId, runId: runId ?? current?.runId, ownerAgentId: owner ?? previous?.ownerAgentId,
     name: name?.slice(0, 256) ?? previous?.name ?? '工作流',
     status: nextStatus,
-    startedAt: current?.startedAt ?? (index(data.startedAt) ? data.startedAt : undefined),
-    progress: mergeProgress(current?.progress ?? [], updates),
+    startedAt: current?.startedAt ?? startedAt,
+    progress: settleProgress(mergeProgress(current?.progress ?? [], updates), nextStatus),
     result: text(data.result)?.slice(0, 4096),
     error: (text(data.error) ?? (nextStatus === 'failed' || nextStatus === 'stopped' ? text(data.summary) : undefined))?.slice(0, 1024),
-    previousTasks: resumed ? [...(previous.previousTasks ?? []), previous.taskId].slice(-16) : current?.previousTasks,
+    previousTasks: resumed ? retiredTasks(previous) : current?.previousTasks,
+    activeTaskIds: current?.activeTaskIds,
   }
   return [next, ...runs.filter(run => run !== previous)].slice(0, MAX_RUNS)
 }
@@ -153,8 +191,8 @@ export function parseWorkflowHistory(raw: unknown): ChatWorkflow[] {
     }
     results.push({
       taskId, runId, ownerAgentId, name: text(row.workflowName)?.slice(0, 256) ?? '工作流',
-      status: state, startedAt: index(row.startedAt) ? row.startedAt : undefined,
-      progress,
+      status: state, startedAt: taskId !== runId ? launchTime(row.startedAt) : undefined,
+      progress: settleProgress(progress, state),
       result: text(row.result)?.slice(0, 4096), error: text(row.error)?.slice(0, 1024),
     })
     if (results.length === MAX_RUNS) break
@@ -193,23 +231,39 @@ export function workflowNotifications(notifications?: unknown[]): ChatWorkflow[]
 
 export function mergeWorkflowHistory(live: ChatWorkflow[], history: ChatWorkflow[]): ChatWorkflow[] {
   const remaining = new Set(history)
-  const merged = live.map(run => {
+  const merged: ChatWorkflow[] = []
+  for (const run of live) {
     const saved = history.find(item => item.ownerAgentId === run.ownerAgentId &&
       (run.runId ? item.runId === run.runId : item.taskId === run.taskId))
-    if (!saved) return run
-    remaining.delete(saved)
-    if (saved.taskId !== run.taskId) {
-      if (run.previousTasks?.includes(saved.taskId)) return run
-      const newer = run.startedAt !== undefined && saved.startedAt !== undefined && saved.startedAt > run.startedAt
-      return newer || run.beforeSync ? saved : run
+    if (saved) remaining.delete(saved)
+    if (saved && saved.taskId !== run.taskId) {
+      // Legacy hosts may reconstruct a running task without an active-id snapshot.
+      const restored = run.beforeSync && !run.activeTaskIds && !run.startedAt && saved.startedAt &&
+        saved.status === 'running' && !run.previousTasks?.includes(saved.taskId)
+      if (saved.taskId !== saved.runId && (restored || replacesAttempt(live, run, saved.taskId, saved.startedAt, false))) {
+        merged.push({ ...saved, previousTasks: retiredTasks(run) })
+        continue
+      }
+    }
+    // Keep the original in the reducer for later matching, but don't offer a
+    // stale member or its cached receipt while the next attempt is unresolved.
+    if (awaitingAttempt(run)) continue
+    if (!saved || saved.taskId !== run.taskId || (run.status !== 'running' && run.status !== saved.status)) {
+      merged.push(run)
+      continue
     }
     const last = run.status === 'running' && saved.status !== 'running' ? saved : run
-    return {
-      ...last, runId: saved.runId, startedAt: saved.startedAt ?? run.startedAt,
+    merged.push({
+      ...last, runId: saved.runId, startedAt: run.startedAt ?? saved.startedAt, previousTasks: run.previousTasks,
       name: saved.name === '工作流' ? run.name : saved.name,
       result: last.result ?? saved.result, error: last.error ?? saved.error,
-      progress: mergeProgress(saved.progress, run.progress),
-    }
-  })
-  return [...merged, ...remaining].slice(0, MAX_RUNS)
+      progress: settleProgress(mergeProgress(saved.progress, run.progress), last.status),
+    })
+  }
+  for (const item of remaining) {
+    const collision = live.some(run => run.taskId === item.taskId &&
+      ((!item.ownerAgentId && !item.startedAt) || item.ownerAgentId === run.ownerAgentId))
+    if (!collision) merged.push(item)
+  }
+  return merged.slice(0, MAX_RUNS)
 }

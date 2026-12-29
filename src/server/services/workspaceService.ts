@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import { constants as fsConstants, watch, type FSWatcher, type Stats } from 'node:fs'
 import { execFile as execFileCallback } from 'node:child_process'
 import * as path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { promisify } from 'node:util'
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from 'diff'
 import type { MessageEntry } from './sessionService.js'
@@ -522,17 +523,27 @@ export class WorkspaceService {
 
     let content: Buffer
     try {
-      if (!imageMimeType && stat.stat.size > MAX_PREVIEW_BYTES) {
+      if (imageMimeType) {
+        content = await fs.readFile(resolvedPath.absolutePath)
+      } else {
+        // Bound even a small read: the file may grow between stat and open.
         const fileHandle = await fs.open(resolvedPath.absolutePath, 'r')
         try {
-          const previewBuffer = Buffer.alloc(MAX_PREVIEW_BYTES)
-          const { bytesRead } = await fileHandle.read(previewBuffer, 0, MAX_PREVIEW_BYTES, 0)
-          content = previewBuffer.subarray(0, bytesRead)
+          content = Buffer.alloc(Math.min(stat.stat.size, MAX_PREVIEW_BYTES))
+          let offset = 0
+          while (offset < content.length) {
+            const { bytesRead } = await fileHandle.read(content, offset, content.length - offset, offset)
+            if (!bytesRead) break
+            offset += bytesRead
+          }
+          const current = await fileHandle.stat()
+          if (offset !== content.length || current.dev !== stat.stat.dev || current.ino !== stat.stat.ino ||
+            workspaceFileVersion(current) !== workspaceFileVersion(stat.stat)) {
+            throw new Error('File changed while reading the preview')
+          }
         } finally {
           await fileHandle.close()
         }
-      } else {
-        content = await fs.readFile(resolvedPath.absolutePath)
       }
     } catch (error) {
       return {
@@ -568,14 +579,16 @@ export class WorkspaceService {
       }
     }
 
+    const truncated = content.length < stat.stat.size
     return {
       state: 'ok',
       path: resolvedPath.relativePath,
       previewType: 'text',
-      content: content.toString('utf8'),
+      // Leave an incomplete final UTF-8 sequence buffered only at the preview boundary.
+      content: truncated ? new StringDecoder('utf8').write(content) : content.toString('utf8'),
       language,
       size: stat.stat.size,
-      truncated: content.length < stat.stat.size,
+      truncated,
       readBytes: content.length,
     }
   }

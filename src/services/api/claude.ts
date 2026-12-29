@@ -51,8 +51,8 @@ import type { AgentDefinition } from "../../tools/AgentTool/loadAgentsDir.js";
 
 import {
   type ConnectorTextBlock,
-  type ConnectorTextDelta,
   isConnectorTextBlock,
+  readConnectorTextDelta,
 } from "../../types/connectorText.js";
 
 import type {
@@ -185,7 +185,7 @@ import {
   TASK_BUDGETS_BETA_HEADER,
 } from "src/constants/betas.js";
 
-import type { QuerySource } from "src/constants/querySource.js";
+import { isMainConversation, type QuerySource } from "src/constants/querySource.js";
 
 import type { Notification } from "src/context/notifications.js";
 
@@ -342,6 +342,7 @@ import {
 
 import {
   consumePendingCacheEdits,
+  getCachedMC,
   getPinnedCacheEdits,
   markToolsSentToAPIState,
   pinCacheEdits,
@@ -356,6 +357,7 @@ import { withStreamingVCR, withVCR } from "../vcr.js";
 import { requestAzureOpenAI } from "./azureOpenAI.js";
 
 import { CLIENT_REQUEST_ID_HEADER, getAnthropicClient } from "./client.js";
+import type { RequestAuthorization } from "./requestAuthorization.js"
 
 import {
   CUSTOM_OFF_SWITCH_MESSAGE,
@@ -403,6 +405,7 @@ import {
   CannotRetryError,
   FallbackTriggeredError,
   getStreamRetryKind,
+  hasApiAttemptsLeft,
   is529Error,
   isRetryableStreamTransportError,
   isStreamRequestRejection,
@@ -673,6 +676,9 @@ export function configureTaskBudgetParams(
 
 type APIRequestIdentity = {
   sessionId: string
+  agentId?: string
+  model: string
+  routed: boolean
   localProxy: boolean
   headers: Record<string, string>
 }
@@ -682,10 +688,12 @@ export function getAPIRequestIdentity(
   conversation?: { agentId?: string },
 ): APIRequestIdentity {
   const root = getSessionId()
+  const agentId = conversation?.agentId
   const route = getRequestProviderRoute() ?? getProviderRouteForModel(model)
+  const context = { agentId, model, routed: route !== undefined }
   const baseUrl = route ? route.env.ANTHROPIC_BASE_URL : process.env.ANTHROPIC_BASE_URL
   if (!baseUrl || (!route && (getAPIProvider() !== 'firstParty' || isFirstPartyAnthropicBaseUrl()))) {
-    return { sessionId: root, headers: {}, localProxy: false }
+    return { ...context, sessionId: root, headers: {}, localProxy: false }
   }
 
   const localProxy = isLocalProtocolProxy(baseUrl)
@@ -695,13 +703,14 @@ export function getAPIRequestIdentity(
       'messages',
       route?.providerId ?? baseUrl,
       normalizeModelStringForAPI(model),
-      conversation.agentId ?? null,
+      agentId ?? null,
     ])
     sessionId = resolveOpenAIRequestIdentity(root, scope)?.threadId ?? randomUUID()
   } else {
     sessionId = randomUUID()
   }
   return {
+    ...context,
     sessionId,
     localProxy,
     headers: localProxy ? {} : { 'X-Claude-Code-Session-Id': sessionId },
@@ -724,13 +733,15 @@ export function getAPIMetadata(identity?: APIRequestIdentity) {
     }
   }
 
+  // A saved provider can be selected before the request scope opens or when
+  // the client is created. Its credentials are independent of session OAuth.
+  const route = getRequestProviderRoute() ?? getProviderRouteForModel(identity?.model)
   return {
     ...(identity?.localProxy && { session_id: identity.sessionId }),
     user_id: jsonStringify({
       ...extra,
       device_id: getOrCreateUserID(),
-      // Only include OAuth account UUID when actively using OAuth authentication
-      account_uuid: getOauthAccountUuid(),
+      account_uuid: identity?.routed || route ? '' : getOauthAccountUuid(),
       session_id: identity?.sessionId ?? getSessionId(),
     }),
   };
@@ -921,10 +932,6 @@ export type Options = {
   apiAttemptBudget?: ApiAttemptBudget;
 };
 
-function isMainConversation(source: QuerySource): boolean {
-  return source.startsWith('repl_main_thread') || source === 'sdk'
-}
-
 export async function queryModelWithoutStreaming({
   messages,
   systemPrompt,
@@ -987,6 +994,7 @@ export async function* queryModelWithStreaming({
     options.model,
     isMainQuery || agentId ? { agentId } : undefined,
   )
+  const authorization: RequestAuthorization = {}
   return yield* withStreamingVCR(messages, async function* () {
     yield* withStreamRetry(
       () =>
@@ -998,6 +1006,7 @@ export async function* queryModelWithStreaming({
           signal,
           options,
           identity,
+          authorization,
         )),
       options.model,
       messages,
@@ -1015,6 +1024,16 @@ function shouldDeferLspTool(tool: Tool): boolean {
   return status.status === "pending" || status.status === "not-started";
 }
 
+function isNonStreamingFallbackDisabled(): boolean {
+  return (
+    isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK) ||
+    getFeatureValue_CACHED_MAY_BE_STALE(
+      "tengu_disable_streaming_to_non_streaming_fallback",
+      false,
+    )
+  );
+}
+
 function getNonstreamingFallbackTimeoutMs(): number {
   const override = parseInt(process.env.API_TIMEOUT_MS || "", 10);
   if (override) return override;
@@ -1027,8 +1046,9 @@ export async function* executeNonStreamingRequest(
     fetchOverride?: Options["fetchOverride"];
     source: string;
     sessionHeaders?: Record<string, string>
+    authorization?: RequestAuthorization
     openAITurnState?: OpenAICodexTurnState;
-    agentId?: AgentId;
+    agentId?: string;
   },
   retryOptions: {
     model: string;
@@ -1050,6 +1070,7 @@ export async function* executeNonStreamingRequest(
   originatingRequestId?: string | null,
 ): AsyncGenerator<SystemAPIErrorMessage, BetaMessage> {
   const fallbackTimeoutMs = getNonstreamingFallbackTimeoutMs();
+  const authorization = clientOptions.authorization ?? {}
   const generator = withRetry(
     () =>
       getAnthropicClient({
@@ -1059,6 +1080,7 @@ export async function* executeNonStreamingRequest(
         source: clientOptions.source,
         openAITurnState: clientOptions.openAITurnState,
         agentId: clientOptions.agentId,
+        authorization,
       }),
     async (anthropic, attempt, context) => {
       const start = Date.now();
@@ -1067,7 +1089,10 @@ export async function* executeNonStreamingRequest(
         retryParams,
         MAX_NON_STREAMING_TOKENS,
       );
-      captureRequest(retryParams, adjustedParams.max_tokens)
+      // The non-streaming cap creates a new object. Keep the original budget
+      // provenance while capturing the parameters actually sent to the API.
+      markOutputBudgetSource(adjustedParams, usesDefaultOutputBudget(retryParams) ? 'default' : 'explicit')
+      captureRequest(adjustedParams, adjustedParams.max_tokens)
       onAttempt(attempt, start, adjustedParams.max_tokens)
 
       try {
@@ -1080,7 +1105,7 @@ export async function* executeNonStreamingRequest(
           {
             signal: retryOptions.signal,
             timeout: fallbackTimeoutMs,
-            headers: { ...getOutputBudgetHeaders(retryParams), ...clientOptions.sessionHeaders },
+            headers: { ...getOutputBudgetHeaders(adjustedParams), ...clientOptions.sessionHeaders },
           },
         );
       } catch (err) {
@@ -1220,6 +1245,7 @@ async function* queryModel(
   signal: AbortSignal,
   options: Options,
   identity: APIRequestIdentity,
+  authorization: RequestAuthorization,
 ): AsyncGenerator<
   StreamEvent | AssistantMessage | SystemAPIErrorMessage | SystemStreamingFallbackMessage,
   void
@@ -1434,22 +1460,20 @@ async function* queryModel(
   // The beta header is also captured here to avoid a top-level import of the
   // ant-only CACHE_EDITING_BETA_HEADER constant.
   let cachedMCEnabled = false;
-  let cacheEditingBetaHeader = "";
+  let cacheEditingBetaHeader: string | undefined;
   if (feature("CACHED_MICROCOMPACT")) {
-    const {
-      isCachedMicrocompactEnabled,
-      isModelSupportedForCacheEditing,
-      getCachedMCConfig,
-    } = await import("../compact/cachedMicrocompact.js");
-    const betas = await import("src/constants/betas.js");
-    cacheEditingBetaHeader = betas.CACHE_EDITING_BETA_HEADER;
-    const featureEnabled = isCachedMicrocompactEnabled();
-    const modelSupported = isModelSupportedForCacheEditing(options.model);
-    cachedMCEnabled = featureEnabled && modelSupported;
-    const config = getCachedMCConfig();
-    logForDebugging(
-      `Cached MC gate: enabled=${featureEnabled} modelSupported=${modelSupported} model=${options.model} supportedModels=${jsonStringify(config.supportedModels)}`,
-    );
+    const runtime = await getCachedMC()
+    if (runtime) {
+      const { cache, betaHeader } = runtime
+      cacheEditingBetaHeader = betaHeader
+      const featureEnabled = cache.isCachedMicrocompactEnabled();
+      const modelSupported = cache.isModelSupportedForCacheEditing(options.model);
+      cachedMCEnabled = featureEnabled && modelSupported;
+      const config = cache.getCachedMCConfig();
+      logForDebugging(
+        `Cached MC gate: enabled=${featureEnabled} modelSupported=${modelSupported} model=${options.model} supportedModels=${jsonStringify(config.supportedModels)}`,
+      );
+    }
   }
 
   const useGlobalCacheFeature = shouldUseGlobalCacheScope();
@@ -1757,7 +1781,7 @@ async function* queryModel(
     tools: allTools,
     model: options.model,
     querySource: options.querySource,
-    agentId: options.agentId,
+    agentId: identity.agentId,
   });
 
   const newContext: LLMRequestNewContext | undefined = isBetaTracingEnabled()
@@ -2008,6 +2032,7 @@ async function* queryModel(
       options.querySource === "repl_main_thread";
     if (
       cacheEditingHeaderLatched &&
+      cacheEditingBetaHeader &&
       getAPIProvider() === "firstParty" &&
       options.querySource === "repl_main_thread" &&
       !betasParams.includes(cacheEditingBetaHeader)
@@ -2130,7 +2155,8 @@ async function* queryModel(
   let isAdvisorInProgress = false;
 
   function captureRequest(params: BetaMessageStreamParams, tokens: number) {
-    captureAPIRequest(params, options.querySource)
+    // Backgrounded REPL turns retain the main source but own a separate thread.
+    if (!identity.agentId) captureAPIRequest(params, options.querySource)
     maxOutputTokens = tokens
     const ceiling = Math.min(ESCALATED_MAX_TOKENS, getModelMaxOutputTokens(options.model).upperLimit)
     retryBudget = !usesDefaultOutputBudget(params) || retryMode === 'off'
@@ -2196,18 +2222,29 @@ async function* queryModel(
     }
   };
 
+  // Stream creation and both fallback paths belong to one logical request.
+  const clientOptions = {
+    authorization,
+    model: options.model,
+    fetchOverride: options.fetchOverride,
+    source: options.querySource,
+    openAITurnState: options.openAITurnState,
+    agentId: identity.agentId,
+  }
+  const retryOptions = {
+    model: options.model,
+    fallbackModel: options.fallbackModel,
+    thinkingConfig,
+    ...(isFastModeEnabled() && { fastMode: isFastMode }),
+    signal,
+    querySource: options.querySource,
+    apiAttemptBudget: options.apiAttemptBudget,
+  }
+
   try {
     queryCheckpoint("query_client_creation_start");
     const generator = withRetry(
-      () =>
-        getAnthropicClient({
-          maxRetries: 0, // Disabled auto-retry in favor of manual implementation
-          model: options.model,
-          fetchOverride: options.fetchOverride,
-          source: options.querySource,
-          openAITurnState: options.openAITurnState,
-          agentId: options.agentId,
-        }),
+      () => getAnthropicClient({ ...clientOptions, maxRetries: 0 }),
       async (anthropic, attempt, context) => {
         attemptNumber = attempt;
         isFastModeRequest = context.fastMode ?? false;
@@ -2267,13 +2304,7 @@ async function* queryModel(
         return result.data;
       },
       {
-        model: options.model,
-        fallbackModel: options.fallbackModel,
-        thinkingConfig,
-        ...(isFastModeEnabled() ? { fastMode: isFastMode } : false),
-        signal,
-        querySource: options.querySource,
-        apiAttemptBudget: options.apiAttemptBudget,
+        ...retryOptions,
         // Only an explicit refusal of image input, on a request that carried
         // images, earns the image-free re-send, and only its success is
         // remembered: other 400/422s (a malformed history block, one bad
@@ -2677,7 +2708,7 @@ async function* queryModel(
           case "content_block_delta": {
             stopReasonIsTerminal = false;
             const contentBlock = contentBlocks[part.index];
-            const delta = part.delta as typeof part.delta | ConnectorTextDelta;
+            const delta = part.delta;
             if (!contentBlock) {
               logEvent("tengu_streaming_error", {
                 error_type:
@@ -2688,10 +2719,10 @@ async function* queryModel(
               });
               throw new RangeError("Content block not found");
             }
-            if (
-              feature("CONNECTOR_TEXT") &&
-              delta.type === "connector_text_delta"
-            ) {
+            const connectorText = feature("CONNECTOR_TEXT")
+              ? readConnectorTextDelta(delta)
+              : undefined;
+            if (connectorText !== undefined) {
               if (contentBlock.type !== "connector_text") {
                 logEvent("tengu_streaming_error", {
                   error_type:
@@ -2703,7 +2734,10 @@ async function* queryModel(
                 });
                 throw new Error("Content block is not a connector_text block");
               }
-              contentBlock.connector_text += delta.connector_text;
+              if (typeof contentBlock.connector_text !== "string") {
+                throw new Error("Invalid connector_text block");
+              }
+              contentBlock.connector_text += connectorText;
             } else {
               switch (delta.type) {
                 case "citations_delta":
@@ -3194,12 +3228,7 @@ async function* queryModel(
       // execution when streaming tool execution is active: the partial stream
       // starts a tool, then the non-streaming retry produces the same tool_use
       // and runs it again. See inc-4258.
-      const disableFallback =
-        isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK) ||
-        getFeatureValue_CACHED_MAY_BE_STALE(
-          "tengu_disable_streaming_to_non_streaming_fallback",
-          false,
-        );
+      const disableFallback = isNonStreamingFallbackDisabled();
 
       // The attempt can be discarded and re-sent as a new stream only while
       // nothing from it reached the consumer and no server-side tool work
@@ -3338,6 +3367,7 @@ async function* queryModel(
         );
       }
 
+      if (!hasApiAttemptsLeft(options.apiAttemptBudget)) throw streamingError
       if (disableFallback) {
         logForDebugging(
           `Error streaming (non-streaming fallback disabled): ${errorMessage(streamingError)}`,
@@ -3421,22 +3451,10 @@ async function* queryModel(
           : "other") as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       });
       const result = yield* executeNonStreamingRequest(
+        { ...clientOptions, sessionHeaders: identity.headers },
         {
-          model: options.model,
-          source: options.querySource,
-          openAITurnState: options.openAITurnState,
-          agentId: options.agentId,
-          sessionHeaders: identity.headers,
-        },
-        {
-          model: options.model,
-          fallbackModel: options.fallbackModel,
-          thinkingConfig,
-          ...(isFastModeEnabled() && { fastMode: isFastMode }),
-          signal,
+          ...retryOptions,
           initialConsecutive529Errors: is529Error(streamingError) ? 1 : 0,
-          querySource: options.querySource,
-          apiAttemptBudget: options.apiAttemptBudget,
         },
         paramsFromContext,
         onFallbackAttempt,
@@ -3469,19 +3487,25 @@ async function* queryModel(
     // endpoints but work fine with non-streaming. Before v2.1.8, BetaMessageStream
     // threw 404s during iteration (caught by inner catch with fallback), but now
     // with raw streams, 404s are thrown during creation (caught here).
+    const streamFailure = errorFromRetry instanceof CannotRetryError
+      ? errorFromRetry.originalError
+      : undefined
     const is404StreamCreationError =
+      !stream &&
       !didFallBackToNonStreaming &&
+      !signal.aborted &&
+      hasApiAttemptsLeft(options.apiAttemptBudget) &&
       !isOpenAIPolicyError(errorFromRetry) &&
-      errorFromRetry instanceof CannotRetryError &&
-      errorFromRetry.originalError instanceof APIError &&
-      errorFromRetry.originalError.status === 404;
+      streamFailure instanceof APIError &&
+      streamFailure.status === 404 &&
+      streamFailure.headers?.get("x-should-retry") !== "false" &&
+      !isNonStreamingFallbackDisabled();
 
     if (is404StreamCreationError) {
       // 404 is thrown at .withResponse() before streamRequestId is assigned,
       // and CannotRetryError means every retry failed — so grab the failed
       // request's ID from the error header instead.
-      const failedRequestId =
-        (errorFromRetry.originalError as APIError).requestID ?? "unknown";
+      const failedRequestId = streamFailure.requestID ?? "unknown";
       logForDebugging(
         "Streaming endpoint returned 404, falling back to non-streaming mode",
         { level: "warn" },
@@ -3510,20 +3534,8 @@ async function* queryModel(
       try {
         // Fall back to non-streaming mode
         const result = yield* executeNonStreamingRequest(
-          {
-            model: options.model,
-            source: options.querySource,
-            openAITurnState: options.openAITurnState,
-            agentId: options.agentId,
-            sessionHeaders: identity.headers,
-          },
-          {
-            model: options.model,
-            fallbackModel: options.fallbackModel,
-            thinkingConfig,
-            ...(isFastModeEnabled() && { fastMode: isFastMode }),
-            signal,
-          },
+          { ...clientOptions, sessionHeaders: identity.headers },
+          retryOptions,
           paramsFromContext,
           onFallbackAttempt,
           captureRequest,
@@ -3905,12 +3917,12 @@ function isToolResultBlock(
   );
 }
 
-type CachedMCEditsBlock = {
+export type CachedMCEditsBlock = {
   type: "cache_edits";
   edits: { type: "delete"; cache_reference: string }[];
 };
 
-type CachedMCPinnedEdits = {
+export type CachedMCPinnedEdits = {
   userMessageIndex: number;
   block: CachedMCEditsBlock;
 };

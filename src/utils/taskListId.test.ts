@@ -1,17 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { runWithTeammateContext, type TeammateContext } from './teammateContext.js'
+import { createTeammateContext, runWithTeammateContext } from './teammateContext.js'
 import { getTaskListId } from './tasks.js'
 
 // The real context API rather than a module stub: stubbing the module drops
 // its other exports and breaks every importer of it.
-const TEAMMATE: TeammateContext = {
+const TEAMMATE = createTeammateContext({
   agentId: 'researcher@review-crew',
   agentName: 'researcher',
   teamName: 'review-crew',
   planModeRequired: false,
   parentSessionId: 'leader-session',
-  isInProcessTeammate: true,
-}
+  abortController: new AbortController(),
+})
 
 describe('getTaskListId', () => {
   const originalTaskList = process.env.CLAUDE_CODE_TASK_LIST_ID

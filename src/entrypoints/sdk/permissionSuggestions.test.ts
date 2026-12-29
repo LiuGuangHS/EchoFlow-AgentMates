@@ -3,7 +3,9 @@ import { expect, expectTypeOf, test } from 'bun:test'
 import type { BridgePermissionCallbacks } from '../../bridge/bridgePermissionCallbacks.js'
 import type { RemoteSessionCallbacks } from '../../remote/RemoteSessionManager.js'
 import type { DirectConnectCallbacks } from '../../server/directConnectManager.js'
+import { hookJSONOutputSchema, isSyncHookJSONOutput } from '../../types/hooks.js'
 import type { PermissionAskDecision } from '../../types/permissions.js'
+import type { executePermissionRequestHooks } from '../../utils/hooks.js'
 import {
   type PermissionUpdate,
   permissionUpdateSchema,
@@ -12,10 +14,13 @@ import {
   SDKControlPermissionRequestSchema,
   SDKControlRequestSchema,
   SDKControlSetPermissionModeRequestSchema,
+  StdinMessageSchema,
+  StdoutMessageSchema,
 } from './controlSchemas.js'
 import type { SDKControlPermissionRequest } from './controlTypes.js'
 import {
   HookInputSchema,
+  SDKMessageSchema,
   PermissionRequestHookInputSchema,
   PermissionRequestHookSpecificOutputSchema,
   PermissionResultSchema,
@@ -59,9 +64,11 @@ test('bridge, DirectConnect and RemoteSession agree on required suggestion field
   type Bridge = Parameters<BridgePermissionCallbacks['sendRequest']>[5]
   type Direct = Parameters<DirectConnectCallbacks['onPermissionRequest']>[0]
   type Remote = Parameters<RemoteSessionCallbacks['onPermissionRequest']>[0]
+  type HookSuggestions = Parameters<typeof executePermissionRequestHooks>[5]
   expectTypeOf<Bridge>().toExtend<Wire>()
   expectTypeOf<Direct['permission_suggestions']>().toExtend<Ask>()
   expectTypeOf<Remote['permission_suggestions']>().toExtend<Ask>()
+  expectTypeOf<Ask>().toExtend<HookSuggestions>()
   expectTypeOf<typeof mode>().not.toExtend<NonNullable<Wire>[number]>()
   const field = {
     permission_suggestions: [
@@ -107,8 +114,30 @@ test('only classifier-enabled builds accept auto suggestions', () => {
   expect(accepts([read, auto])).toEqual([classifierEnabled, classifierEnabled])
 })
 
+test('classifier mode travels only on the internal CLI transport when enabled', () => {
+  const command = {
+    type: 'control_request', request_id: 'mode', request: { subtype: 'set_permission_mode', mode: 'auto' },
+  }
+  const status = {
+    type: 'system', subtype: 'status', status: null, permissionMode: 'auto', uuid: 'event', session_id: 'session',
+  }
+  expect(SDKControlRequestSchema().safeParse(command).success).toBe(false)
+  expect(SDKMessageSchema().safeParse(status).success).toBe(false)
+  expect(StdinMessageSchema().safeParse(command).success).toBe(classifierEnabled)
+  expect(StdoutMessageSchema().safeParse(status).success).toBe(classifierEnabled)
+  expect(StdoutMessageSchema().safeParse({ ...status, permissionMode: 'bubble' }).success).toBe(false)
+})
+
 test('suggestion validation preserves each existing permission decision and command contract', () => {
   const decision = { behavior: 'allow', updatedPermissions: [auto] }
+  const local = hookJSONOutputSchema().safeParse({
+    hookSpecificOutput: { hookEventName: 'PermissionRequest', decision },
+  })
+  expect(local.success).toBe(classifierEnabled)
+  if (local.success) {
+    expect(isSyncHookJSONOutput(local.data)).toBe(true)
+    expect(local.data).toMatchObject({ hookSpecificOutput: { decision } })
+  }
   expect(PermissionResultSchema().safeParse(decision).success).toBe(false)
   expect(PermissionRequestHookSpecificOutputSchema().safeParse({
     hookEventName: 'PermissionRequest', decision,

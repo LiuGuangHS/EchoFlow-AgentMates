@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { useMemo, useState, type ComponentType } from 'react'
 import { useTranslation } from '../../../i18n'
-import type { TraceBodySnapshot, TraceCallRecord } from '../../../types/trace'
+import type { TraceBodySnapshot, TraceCallRecord, TraceCallStatus } from '../../../types/trace'
 import { formatTraceJson } from '../../../lib/trace/formatters'
-import { fetchTraceCallDetail } from '../../../lib/trace/callCache'
+import { getCallStatus } from '@/lib/traceViewModel'
+import { useTraceCallDetail } from './useTraceCallDetail'
 import { parseTraceRequestBody, parseTraceResponseBody } from '../../../lib/trace/requestParse'
 import { splitRequestMessages, type LocatedInjection } from '../../../lib/trace/semanticTimeline'
 import type { NormalizedMessage } from '../../../lib/trace/types'
@@ -11,6 +12,7 @@ import { TraceCode } from './TraceCode'
 import { Badge } from '@/components/ui/Badge'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { EmptyState } from '@/components/ui/EmptyState'
+import { ErrorState } from '@/components/ui/ErrorState'
 import { Spinner } from '@/components/ui/Spinner'
 import { Section, useContinuousDetail } from './Section'
 import { Button } from '@/components/ui/Button'
@@ -32,7 +34,8 @@ export function RawRequestDetail({
   call,
   revisionKey,
   at,
-  pending = call?.status === 'pending',
+  validateDetail,
+  approximate,
   summary: Summary,
 }: {
   sessionId: string
@@ -40,38 +43,16 @@ export function RawRequestDetail({
   revisionKey?: string
   /** Record locator for calls outside the capture's indexed window. */
   at?: string
-  pending?: boolean
+  /** Trajectory rows must verify the complete exchange before showing its body. */
+  validateDetail?: (full: TraceCallRecord) => boolean
+  approximate?: boolean
   summary?: ComponentType<{ call: TraceCallRecord; response: ParsedResponse | null }>
 }) {
   const t = useTranslation()
-  const callId = call?.id ?? null
   const continuous = useContinuousDetail()
-  const isTerminal = !pending
-  const [detail, setDetail] = useState<TraceCallRecord | null>(null)
-  const [fetchFailed, setFetchFailed] = useState(false)
-  const fetchKeyRef = useRef<string | null>(null)
-
-  useEffect(() => {
-    if (!callId || !isTerminal) return
-    const key = JSON.stringify([sessionId, callId, revisionKey, at])
-    // Ref guard keeps React StrictMode's double effect run from issuing a
-    // second request; staleness is checked against the ref at resolve time.
-    if (fetchKeyRef.current === key) return
-    fetchKeyRef.current = key
-    // Keep the record on screen while a newer copy loads. Clearing it first
-    // drops the reader back to the truncated snapshot and resets their scroll.
-    void fetchTraceCallDetail(sessionId, callId, revisionKey, at).then((full) => {
-      if (fetchKeyRef.current !== key) return
-      if (full) {
-        setDetail(full)
-        setFetchFailed(false)
-      } else {
-        setFetchFailed(true)
-      }
-    })
-  }, [sessionId, callId, isTerminal, revisionKey, at])
-
-  const effectiveCall = detail && detail.id === callId ? detail : call
+  const { detail, loading: loadingDetail, failed: fetchFailed, retry } = useTraceCallDetail(sessionId, call, revisionKey, at)
+  const mismatch = detail && (detail.id !== call?.id || detail.sessionId !== sessionId || (validateDetail && !validateDetail(detail)))
+  const effectiveCall = mismatch ? null : detail ?? call
   const parsed = useMemo(() => {
     if (!effectiveCall) return { request: null, response: null }
     const semantic = effectiveCall.request.semantic
@@ -96,38 +77,57 @@ export function RawRequestDetail({
     [parsed.request],
   )
 
+  if (mismatch) {
+    return <EmptyState description={t('trajectory.request.unmatched')} variant="dashed" size="sm" />
+  }
   if (!call || !effectiveCall) return null
 
-  const loadingDetail = isTerminal && (!detail || detail.id !== callId) && !fetchFailed
+  const hasPreview = Boolean(call.request.body.preview || call.request.semantic || call.response?.body.preview || call.error)
+  if (loadingDetail && !detail && (validateDetail || !hasPreview)) {
+    return <div className="flex justify-center py-8" data-testid="trace-detail-loading"><Spinner size={16} /></div>
+  }
+  const failure = fetchFailed && (
+    <ErrorState
+      className={continuous ? 'mb-3' : 'mx-6 mt-4'}
+      size="sm"
+      title={t(hasPreview ? 'trace.detail.fetchFailed' : 'trace.loadFailed')}
+      onRetry={retry}
+      retryLabel={t('common.retry')}
+    />
+  )
+  if (failure && !hasPreview) return <div data-testid="trace-llm-detail">{failure}</div>
+
+  const status = getCallStatus(effectiveCall)
   const requestParseFailed = Boolean(effectiveCall.request.body.preview) && parsed.request === null
   const responseParseFailed = Boolean(effectiveCall.response?.body.preview) &&
     (parsed.response === null || parsed.response.message === null)
-  const legacyFallback = !loadingDetail && (requestParseFailed || (isTerminal && !call.error && responseParseFailed))
+  const legacyFallback = Boolean(detail) && status !== 'pending' && (requestParseFailed || (!effectiveCall.error && responseParseFailed))
   const params = parsed.request?.params ?? {}
   const paramEntries = Object.entries(params)
 
   return (
     <div data-testid="trace-llm-detail">
+      {approximate && <p className="mb-3 text-[12px] text-[var(--color-text-tertiary)]">{t('trajectory.request.closest')}</p>}
       {loadingDetail ? (
         <div className="progress-indeterminate-track h-0.5 bg-[var(--color-surface-container)]" data-testid="trace-detail-loading" />
       ) : null}
-      {fetchFailed ? (
-        <NoticeBar text={t('trace.detail.fetchFailed')} />
-      ) : null}
+      {failure}
       {legacyFallback ? (
         <NoticeBar text={t('trace.detail.legacyTruncated')} />
       ) : null}
 
       {Summary && <Summary call={effectiveCall} response={parsed.response} />}
 
-      <Section sectionKey="llm.response" title={t('trace.section.response')} defaultOpen>
-        <ResponseContent
-          call={effectiveCall}
-          pending={!isTerminal}
-          parsedMessage={parsed.response?.message ?? null}
-          stopReason={parsed.response?.stopReason}
-        />
-      </Section>
+      {(status === 'pending' || detail || effectiveCall.error || parsed.response?.message) && (
+        <Section sectionKey="llm.response" title={t('trace.section.response')} defaultOpen>
+          <ResponseContent
+            call={effectiveCall}
+            status={status}
+            parsedMessage={parsed.response?.message ?? null}
+            stopReason={parsed.response?.stopReason}
+          />
+        </Section>
+      )}
 
       {split.injections.length > 0 ? (
         <Section
@@ -202,17 +202,17 @@ export function isAbortedTraceCall(call: TraceCallRecord): boolean {
 
 function ResponseContent({
   call,
-  pending,
+  status,
   parsedMessage,
   stopReason,
 }: {
   call: TraceCallRecord
-  pending: boolean
+  status: TraceCallStatus
   parsedMessage: NormalizedMessage | null
   stopReason?: string
 }) {
   const t = useTranslation()
-  if (call.error) {
+  if (status === 'error' && call.error) {
     const aborted = isAbortedTraceCall(call)
     return (
       <div
@@ -246,7 +246,7 @@ function ResponseContent({
       </div>
     )
   }
-  if (pending) {
+  if (status === 'pending') {
     return (
       <div className="flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-4 py-3 text-[13px] text-[var(--color-text-tertiary)]">
         <Spinner size={14} />
@@ -257,7 +257,8 @@ function ResponseContent({
   if (!parsedMessage) {
     return (
       <EmptyState
-        description={call.response ? t('trace.detail.legacyTruncated') : t('trace.noResponse')}
+        title={status === 'error' ? t('trace.diagnosis.modelError') : undefined}
+        description={call.response?.body.preview || call.response?.body.truncated ? t('trace.detail.legacyTruncated') : t('trace.noResponse')}
         variant="dashed"
         size="sm"
       />

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AppState } from 'react-native'
-import { router } from 'expo-router'
 import type { ApiClient } from '../../core/client'
 import { createToolImageLoader, type ToolImageLoader } from '../../core/toolImages'
+import { openWorkspaceFile } from '../navigation'
 
 /** Share downloads only within the same authenticated connection and transcript. */
 export function useSessionImages(client: ApiClient | null, id: string, workDir?: string | null) {
@@ -20,7 +20,7 @@ export function useSessionImages(client: ApiClient | null, id: string, workDir?:
     sessionId: id,
     workDir,
     openFile(path: string) {
-      router.push({ pathname: '/file', params: { id, host: client.host.id, path } })
+      openWorkspaceFile(client.host.id, id, path)
     },
   } : null, [id, client, loader, workDir])
 }
@@ -86,7 +86,7 @@ export function useRunImages(
       load,
       workDir,
       openFile(path: string) {
-        router.push({ pathname: '/file', params: { id: targetSessionId, host: client.host.id, path } })
+        openWorkspaceFile(client.host.id, targetSessionId, path)
       },
     }
   }, [client, loader, load, workDir, targetSessionId])

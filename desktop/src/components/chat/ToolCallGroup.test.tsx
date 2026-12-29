@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -13,7 +13,7 @@ function agent(id: string): Call {
   return { id, type: 'tool_use', toolName: 'Agent', toolUseId: id, input: { description: id }, timestamp: 1 }
 }
 
-function result(id: string, content: string, isError = false): [string, Result] {
+function result(id: string, content: unknown, isError = false): [string, Result] {
   return [id, { id: `${id}-result`, type: 'tool_result', toolUseId: id, content, isError, timestamp: 2 }]
 }
 
@@ -42,6 +42,48 @@ describe('Agent dispatch status', () => {
       useSettingsStore.setState({ locale: originalLocale })
       useChatStore.setState({ sessions: originalSessions })
     })
+  })
+
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'SU1BR0U=' } }
+  const blocks = [{ type: 'text', text: 'Review ready' }, image]
+  it.each([
+    ['bare blocks', blocks],
+    ['content wrapper', { content: blocks }],
+    ['agent output', { status: 'completed', agentId: 'local', prompt: 'internal', content: blocks }],
+  ] as const)('keeps the summary and result dialog text-only for %s', (_, content) => {
+    render(group([first], [result(first.id, content)]))
+    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    expect(screen.getByText('Review ready')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'View result' }))
+    expect(within(screen.getByRole('dialog')).getByText('Review ready')).toBeVisible()
+    expect(document.body.textContent).not.toContain(image.source.data)
+  })
+
+  it('keeps the failure reason alongside a nested image', () => {
+    const content = { error: 'No permission', output: { content: [{ type: 'image', source: { data: image.source.data } }] } }
+    const { container } = render(group([first], [result(first.id, content, true)]))
+    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    expect(container.textContent).toContain('No permission')
+    expect(container.textContent).not.toContain(image.source.data)
+  })
+
+  it('keeps a diagnostic after image blocks in a failed agent reply', () => {
+    const content = { status: 'failed', content: [image, image], error: 'Permission denied' }
+    const { container } = render(group([first], [result(first.id, content, true)]))
+    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    expect(container.textContent).toContain('Permission denied')
+    expect(container.textContent).not.toContain(image.source.data)
+  })
+
+  it('retains structured report formatting inside a mixed result', () => {
+    const report = { results: [{ file: 'sample.ts', line: 7, message: 'Check return value' }] }
+    const content = { content: [{ type: 'text', text: JSON.stringify(report) }, image] }
+    render(group([first], [result(first.id, content)]))
+    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    fireEvent.click(screen.getByRole('button', { name: 'View result' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('sample.ts:7')
+    expect(screen.getByRole('dialog')).toHaveTextContent('Check return value')
+    expect(screen.getByRole('dialog')).not.toHaveTextContent(image.source.data)
   })
 
   it('lets completed agent details and actions wrap within a narrow split pane', () => {

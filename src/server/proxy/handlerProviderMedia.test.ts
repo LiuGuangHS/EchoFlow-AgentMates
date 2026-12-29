@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -47,11 +48,12 @@ describe('provider image files reach the actual proxy upstream', () => {
         const paths: string[] = []
         const wire: Array<{ body: Record<string, unknown>; headers: Headers }> = []
         let sharedSignal: AbortSignal | null | undefined
-        const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = offlineFetch(async (input, init) => {
           const url = new URL(input instanceof Request ? input.url : String(input))
           expect(url.origin).toBe('https://api.deepseek.com')
           paths.push(url.pathname)
-          expect((init as RequestInit & { proxy?: string }).proxy).toBe('http://127.0.0.1:9876')
+          expect(init).toHaveProperty('proxy', 'http://127.0.0.1:9876')
           expect(init?.signal).toBeDefined()
           if (sharedSignal) expect(init?.signal).toBe(sharedSignal)
           else sharedSignal = init?.signal
@@ -119,7 +121,7 @@ describe('provider image files reach the actual proxy upstream', () => {
           expect(JSON.stringify((completed?.request.body as { upstream: unknown }).upstream)).toBe(serialized)
           expect(image.source.type).toBe('base64')
         } finally {
-          fetchMock.mockRestore()
+          globalThis.fetch = originalFetch
           callMock.mockRestore()
           eventMock.mockRestore()
         }
@@ -142,7 +144,8 @@ describe('provider image files reach the actual proxy upstream', () => {
         const wire: Array<{ body: Record<string, unknown>; headers: Headers }> = []
         let expired = false
         let uploads = 0
-        const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const originalFetch = globalThis.fetch
+        globalThis.fetch = offlineFetch(async (input, init) => {
           const url = new URL(input instanceof Request ? input.url : String(input))
           expect(url.origin).toBe('https://api.deepseek.com')
           if (url.pathname === '/files') {
@@ -203,7 +206,7 @@ describe('provider image files reach the actual proxy upstream', () => {
           if (apiFormat === 'anthropic') expect(tracedBeta).toBe(originalBeta ?? null)
           expect((completed.request.body as { upstream: unknown }).upstream).toEqual(sent.body)
         } finally {
-          fetchMock.mockRestore()
+          globalThis.fetch = originalFetch
           callMock.mockRestore()
           eventMock.mockRestore()
         }

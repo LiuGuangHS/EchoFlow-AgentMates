@@ -1,6 +1,7 @@
 // Supplies the same MACRO.VERSION as the CLI when this file runs on its own.
 import '../../preload.ts'
 import { afterAll, beforeAll, expect, mock, spyOn, test } from 'bun:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,11 +33,16 @@ import * as onboarding from '../projectOnboardingState.js'
 import * as referral from '../services/api/referral.js'
 import * as mcpAuth from '../services/mcp/auth.js'
 import * as channels from '../services/mcp/channelAllowlist.js'
+import * as mcpClient from '../services/mcp/client.js'
 import * as mcpConfig from '../services/mcp/config.js'
 import * as connections from '../services/mcp/MCPConnectionManager.js'
+import type { MCPServerConnection, ScopedMcpServerConfig } from '../services/mcp/types.js'
 import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
+import { createTaskStateBase } from '../Task.js'
+import type { RemoteAgentTaskState } from '../tasks/RemoteAgentTask/RemoteAgentTask.js'
 import type { ToolUseContext } from '../Tool.js'
+import { ExitPlanModeV2Tool } from '../tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
 import { createAbortController } from '../utils/abortController.js'
 import * as auth from '../utils/auth.js'
 import * as preconditions from '../utils/background/remote/preconditions.js'
@@ -46,6 +52,8 @@ import * as repository from '../utils/detectRepository.js'
 import { createFileStateCacheWithSizeLimit } from '../utils/fileStateCache.js'
 import * as worktrees from '../utils/getWorktreePaths.js'
 import * as git from '../utils/git.js'
+import { createAssistantMessage, createUserMessage } from '../utils/messages.js'
+import * as plans from '../utils/plans.js'
 import * as releases from '../utils/releaseNotes.js'
 import { SandboxManager } from '../utils/sandbox/sandbox-adapter.js'
 import * as settings from '../utils/settings/settings.js'
@@ -61,8 +69,15 @@ import { LogSelector } from './LogSelector.js'
 import { MCPAgentServerMenu } from './mcp/MCPAgentServerMenu.js'
 import { MCPRemoteServerMenu } from './mcp/MCPRemoteServerMenu.js'
 import { MCPStdioServerMenu } from './mcp/MCPStdioServerMenu.js'
+import type {
+  AgentMcpServerInfo,
+  ClaudeAIServerInfo,
+  HTTPServerInfo,
+  StdioServerInfo,
+} from './mcp/types.js'
 import { Onboarding } from './Onboarding.js'
 import { Passes } from './Passes/Passes.js'
+import { ExitPlanModePermissionRequest } from './permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.js'
 import PromptInput from './PromptInput/PromptInput.js'
 import { ResumeTask } from './ResumeTask.js'
 import { SandboxOverridesTab } from './sandbox/SandboxOverridesTab.js'
@@ -105,7 +120,7 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
   let error: unknown
   const fail = (cause: unknown) => { error = cause }
   const container = reconciler.createContainer(
-    root, LegacyRoot, null, false, null, 'terminal-test', fail, fail, fail, noop,
+    root, LegacyRoot, null, false, null, 'terminal-test', fail, fail, fail, noop, null,
   )
   function update(element: React.ReactElement | null) {
     reconciler.updateContainerSync(element, container, null, noop)
@@ -155,7 +170,10 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
     const [rest] = parseMultipleKeypresses(pending, null)
     for (const key of [...keys, ...rest]) {
       if (key.kind !== 'key') throw Error('Expected terminal key')
-      reconciler.discreteUpdates(() => input.emit('input', new InputEvent(key)))
+      reconciler.discreteUpdates(
+        event => input.emit('input', event),
+        new InputEvent(key), undefined, undefined, undefined,
+      )
       reconciler.flushSyncWork()
     }
     await Bun.sleep(0)
@@ -234,13 +252,9 @@ test('sandbox overrides describe the fallback and respect an administrator lock'
   expect(managed.text()).not.toContain('dangerouslyDisableSandbox')
 })
 
-test.each(['plan_ready', 'needs_input'])('remote plan %s shows completion only when ready', phase => {
-  const session = {
-    sessionId: 'session_demo', isUltraplan: true, ultraplanPhase: phase,
-    status: 'running', startTime: Date.now(), log: [],
-  }
-  const store = createStore(getDefaultAppState())
-  const toolUseContext: ToolUseContext = {
+function terminalToolContext(state = getDefaultAppState()): ToolUseContext {
+  const store = createStore(state)
+  return {
     options: {
       commands: [], tools: [], mainLoopModel: 'fixture-model', debug: false, verbose: false,
       thinkingConfig: { type: 'disabled' }, mcpClients: [], mcpResources: {},
@@ -256,6 +270,52 @@ test.each(['plan_ready', 'needs_input'])('remote plan %s shows completion only w
     updateFileHistoryState: noop,
     updateAttributionState: noop,
   }
+}
+
+test('plan approval can display current context usage before clearing the conversation', () => {
+  using plan = spyOn(plans, 'getPlan').mockReturnValue('Review the migration')
+  using file = spyOn(plans, 'getPlanFilePath').mockReturnValue('fixture-plan.md')
+  const state = getDefaultAppState()
+  const initial = { ...state, settings: { ...state.settings, showClearContextOnPlanAccept: true } }
+  const toolUseContext = terminalToolContext(initial)
+  toolUseContext.messages = [createUserMessage({ content: 'Review the plan' })]
+  const onAllow = mock()
+  using view = terminal(
+    <ExitPlanModePermissionRequest
+      toolUseContext={toolUseContext}
+      toolUseConfirm={{
+        tool: ExitPlanModeV2Tool, input: {}, description: 'Review the migration', toolUseContext,
+        assistantMessage: createAssistantMessage({ content: 'Ready for review' }),
+        toolUseID: 'plan-review', permissionPromptStartTimeMs: 1,
+        permissionResult: { behavior: 'ask', message: 'Approval required' },
+        onAllow, onReject: noop, onUserInteraction: noop, onAbort: noop,
+        recheckPermission: async () => {},
+      }}
+      onDone={noop} onReject={noop} verbose={false} workerBadge={undefined}
+    />,
+    initial,
+  )
+  expect(view.text()).toMatch(/Yes, clear context \(\d+% used\)/)
+  expect(onAllow).not.toHaveBeenCalled()
+})
+
+test.each(['plan_ready', 'needs_input'])('remote plan %s shows completion only when ready', phase => {
+  const title = 'Review the implementation plan'
+  const session: RemoteAgentTaskState = {
+    ...createTaskStateBase('rplan0001', 'remote_agent', title),
+    type: 'remote_agent',
+    remoteTaskType: 'ultraplan',
+    sessionId: 'session_demo',
+    status: 'running',
+    command: title,
+    title,
+    isUltraplan: true,
+    ultraplanPhase: phase,
+    pollStartedAt: Date.now(),
+    todoList: [],
+    log: [],
+  }
+  const toolUseContext = terminalToolContext()
   using view = terminal(<RemoteSessionDetailDialog session={session} toolUseContext={toolUseContext} onDone={noop} />)
   const frame = view.text()
   if (phase === 'plan_ready') {
@@ -266,6 +326,24 @@ test.each(['plan_ready', 'needs_input'])('remote plan %s shows completion only w
   }
 })
 
+function mcpMenuServer<Config extends ScopedMcpServerConfig>(
+  name: string,
+  type: MCPServerConnection['type'],
+  config: Config,
+) {
+  let client: MCPServerConnection
+  if (type === 'connected') {
+    const sdkClient = new Client({ name, version: '1' })
+    client = {
+      name, type, config, client: sdkClient, capabilities: {},
+      cleanup: () => sdkClient.close(),
+    }
+  } else {
+    client = { name, type, config }
+  }
+  return { name, client, config, scope: config.scope }
+}
+
 test('stdio servers expose the command, connection state and available tools', async () => {
   using reconnect = spyOn(connections, 'useMcpReconnect').mockReturnValue(mock())
   const enable = mock(async (_name: string) => {})
@@ -273,9 +351,11 @@ test('stdio servers expose the command, connection state and available tools', a
   using local = spyOn(mcpConfig, 'getMcpConfigByName').mockReturnValue(null)
   const viewTools = mock()
   const server = {
-    name: 'example', transport: 'stdio', client: { type: 'connected' },
-    config: { command: 'fixture-server', args: ['--stdio', 'project'] },
-  }
+    ...mcpMenuServer('example', 'connected', {
+      scope: 'project', command: 'fixture-server', args: ['--stdio', 'project'],
+    }),
+    transport: 'stdio',
+  } satisfies StdioServerInfo
   const props = { server, onViewTools: viewTools, onCancel: noop, onComplete: noop, serverToolsCount: 2 }
   using connected = terminal(<MCPStdioServerMenu {...props} />)
   expect(connected.text()).toContain('Status: ' + figures.tick + ' connected')
@@ -283,7 +363,11 @@ test('stdio servers expose the command, connection state and available tools', a
   expect(connected.text()).toContain('Tools: 2 tools')
   await connected.press('\r')
   expect(viewTools).toHaveBeenCalledTimes(1)
-  using disabled = terminal(<MCPStdioServerMenu {...props} server={{ ...server, client: { type: 'disabled' } }} />)
+  const disabledServer = {
+    ...mcpMenuServer(server.name, 'disabled', server.config),
+    transport: 'stdio',
+  } satisfies StdioServerInfo
+  using disabled = terminal(<MCPStdioServerMenu {...props} server={disabledServer} />)
   expect(disabled.text()).toContain('Status: ' + figures.radioOff + ' disabled')
   expect(disabled.text()).toContain('Enable')
   expect(disabled.text()).not.toContain('View tools')
@@ -295,7 +379,7 @@ test('agent-only MCP authentication does not imply a live connection', () => {
   const server = {
     name: 'example', transport: 'http', url: 'https://example.invalid/mcp',
     sourceAgents: ['reviewer'], needsAuth: true, isAuthenticated: true,
-  }
+  } satisfies AgentMcpServerInfo
   using view = terminal(<MCPAgentServerMenu agentServer={server} onCancel={noop} />)
   const frame = view.text()
   expect(frame).toContain('Auth: ' + figures.tick + ' authenticated')
@@ -307,14 +391,26 @@ test('agent-only MCP authentication does not imply a live connection', () => {
   expect(unsigned.text()).not.toContain('Re-authenticate')
 })
 
-function remoteServer(transport: 'http' | 'claudeai-proxy', type: string) {
+function remoteServer(
+  transport: 'http' | 'claudeai-proxy',
+  type: 'connected' | 'needs-auth',
+): HTTPServerInfo | ClaudeAIServerInfo {
+  const url = 'https://example.invalid/mcp'
+  if (transport === 'claudeai-proxy') {
+    return {
+      ...mcpMenuServer('docs', type, { type: transport, scope: 'claudeai', url, id: 'mcprs_docs' }),
+      transport,
+      isAuthenticated: false,
+    }
+  }
   return {
-    name: 'docs', scope: 'user', transport, client: { type }, isAuthenticated: false,
-    config: { type: transport, url: 'https://example.invalid/mcp' },
+    ...mcpMenuServer('docs', type, { type: transport, scope: 'user', url }),
+    transport,
+    isAuthenticated: false,
   }
 }
 
-test.each([
+test.each<[MCPServerConnection['type'], string]>([
   ['pending', figures.radioOff + ' connecting…'],
   ['failed', figures.cross + ' failed'],
   ['needs-auth', figures.cross + ' failed'],
@@ -322,7 +418,10 @@ test.each([
   using reconnect = spyOn(connections, 'useMcpReconnect').mockReturnValue(mock())
   using toggle = spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())
   using local = spyOn(mcpConfig, 'getMcpConfigByName').mockReturnValue(null)
-  const server = { name: 'local', client: { type }, config: { command: 'fixture-server' } }
+  const server = {
+    ...mcpMenuServer('local', type, { scope: 'local', command: 'fixture-server', args: [] }),
+    transport: 'stdio',
+  } satisfies StdioServerInfo
   using view = terminal(<MCPStdioServerMenu server={server} serverToolsCount={0}
     onViewTools={noop} onCancel={noop} onComplete={noop} />)
   const frame = view.text()
@@ -345,20 +444,57 @@ test('a remote server with working tools shows effective authentication', async 
   expect(tools).toHaveBeenCalledTimes(1)
 })
 
+test('MCP clear authentication keeps the connection and resources after failure and allows retry', async () => {
+  using reconnect = spyOn(connections, 'useMcpReconnect').mockReturnValue(mock())
+  using toggle = spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())
+  using revoke = spyOn(mcpAuth, 'revokeServerTokens').mockResolvedValueOnce(false).mockResolvedValue(true)
+  using clear = spyOn(mcpClient, 'clearServerCache').mockResolvedValue(undefined)
+  const server = { ...remoteServer('http', 'connected'), isAuthenticated: true }
+  const complete = mock()
+  const state = getDefaultAppState()
+  const resources = { docs: [{ server: 'docs', name: 'guide', uri: 'test://guide' }] }
+  using view = terminal(
+    <MCPRemoteServerMenu server={server} onComplete={complete}
+      onViewTools={noop} onCancel={noop} serverToolsCount={0} />,
+    { ...state, mcp: { ...state.mcp, clients: [server.client], resources } },
+  )
+  expect(view.text()).toContain('Clear authentication')
+  await view.press('\x1b[B')
+  await view.press('\r')
+  expect(revoke).toHaveBeenCalledWith(server.name, server.config)
+  expect(clear).not.toHaveBeenCalled()
+  expect(complete).not.toHaveBeenCalled()
+  await view.waitFor('Error: Could not clear authentication for docs.')
+  expect(view.text()).toContain('Capabilities: resources')
+
+  await view.press('\r')
+  expect(revoke).toHaveBeenCalledTimes(2)
+  expect(clear).toHaveBeenCalledTimes(1)
+  expect(clear).toHaveBeenCalledWith(server.name, server.client.config)
+  expect(complete.mock.calls).toEqual([['Authentication cleared for docs.']])
+  await view.waitFor('Capabilities: none')
+  expect(view.text()).not.toContain('Could not clear authentication')
+})
+
 for (const transport of ['http', 'claudeai-proxy'] as const) {
-  test.each([
+  test.each<[MCPServerConnection['type'], string]>([
     ['needs-auth', 'Authentication successful, but server still requires authentication. You may need to manually restart EchoFlow AgentMates.'],
     ['failed', 'Authentication successful, but server reconnection failed. You may need to manually restart EchoFlow AgentMates for the changes to take effect.'],
     ['connected', 'Authentication successful. Connected to docs.'],
   ])(transport + ' reports the actual post-authentication state %s', async (type, expected) => {
-    const reconnect = mock(async (name: string) => ({ client: { name, type }, tools: [], commands: [] }))
+    const server = remoteServer(transport, 'needs-auth')
+    const reconnect = mock(async (name: string) => ({
+      client: mcpMenuServer(name, type, server.client.config).client,
+      tools: [],
+      commands: [],
+    }))
     using connection = spyOn(connections, 'useMcpReconnect').mockReturnValue(reconnect)
     using toggle = spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())
     using oauth = spyOn(mcpAuth, 'performMCPOAuthFlow').mockResolvedValue(undefined)
     using account = spyOn(auth, 'getOauthAccountInfo').mockReturnValue(undefined)
     using open = spyOn(browser, 'openBrowser').mockResolvedValue(true)
     const complete = mock()
-    using view = terminal(<MCPRemoteServerMenu server={remoteServer(transport, 'needs-auth')}
+    using view = terminal(<MCPRemoteServerMenu server={server}
       onComplete={complete} onViewTools={noop} onCancel={noop} serverToolsCount={0} />)
     const frame = view.text()
     expect(frame).toContain('Status: ' + figures.triangleUpOutline + ' needs authentication')
@@ -385,7 +521,7 @@ for (const transport of ['http', 'claudeai-proxy'] as const) {
 test('passes stay cancellable while loading and when unavailable', async () => {
   const request = Promise.withResolvers<{ eligible: boolean }>()
   using eligibility = spyOn(referral, 'getCachedOrFetchPassesEligibility').mockReturnValue(request.promise)
-  using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockResolvedValue({ redemptions: [] })
+  using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockResolvedValue({ limit: 0, redemptions: [] })
   const done = mock()
   using view = terminal(<Passes onDone={done} />)
   expect(view.text()).toContain('Loading guest pass information…')
@@ -485,7 +621,14 @@ test('channel notice names the source, the injection risk and the matching resta
   using dev = spyOn(bootstrap, 'getHasDevChannels').mockReturnValue(true)
   using enabled = spyOn(channels, 'isChannelsEnabled').mockReturnValue(true)
   using subscription = spyOn(auth, 'getSubscriptionType').mockReturnValue('pro')
-  using tokens = spyOn(auth, 'getClaudeAIOAuthTokens').mockReturnValue({ accessToken: 'fixture' })
+  using tokens = spyOn(auth, 'getClaudeAIOAuthTokens').mockReturnValue({
+    accessToken: 'fixture',
+    refreshToken: null,
+    expiresAt: null,
+    scopes: [],
+    subscriptionType: 'pro',
+    rateLimitTier: null,
+  })
   using servers = spyOn(mcpConfig, 'getMcpConfigsByScope').mockImplementation(scope => ({
     servers: scope === 'project'
       ? { inbox: { type: 'stdio', command: 'fixture-channel', args: [], scope } }

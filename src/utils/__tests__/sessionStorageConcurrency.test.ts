@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, type UUID } from 'node:crypto'
 import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { switchSession } from '../../bootstrap/state.js'
-import { asAgentId, type SessionId } from '../../types/ids.js'
+import { asAgentId, asSessionId } from '../../types/ids.js'
 import type { Message } from '../../types/message.js'
 import * as git from '../git.js'
 import { createAssistantMessage, createUserMessage } from '../messages.js'
@@ -33,7 +33,7 @@ async function transcriptUuids(filePath: string): Promise<string[]> {
 
 describe('concurrent transcript recording', () => {
   let directory: string
-  let sessionId: SessionId
+  let sessionId: UUID
 
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'session-storage-concurrency-'))
@@ -42,8 +42,8 @@ describe('concurrent transcript recording', () => {
     setSessionSettingsCache({ settings: { cleanupPeriodDays: 365 }, errors: [] })
     resetProjectForTesting()
     clearSessionMessagesCache()
-    sessionId = randomUUID() as SessionId
-    switchSession(sessionId)
+    sessionId = randomUUID()
+    switchSession(asSessionId(sessionId))
   })
 
   afterEach(async () => {

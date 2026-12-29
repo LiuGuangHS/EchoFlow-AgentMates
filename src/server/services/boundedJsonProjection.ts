@@ -4,8 +4,8 @@ const MAX_DEPTH = 128
 const MAX_KEY_CHARS = 256
 
 export type BoundedJsonProjectionOptions = {
-  /** Whether the value at this path is kept. The root path is `[]`. */
-  selected(path: readonly string[]): boolean
+  /** Select a metadata subset. Omit to keep all keys within the byte budget. */
+  selected?(path: readonly string[]): boolean
   /** Whether an overlong string at this path is truncated instead of rejected. */
   preview(path: readonly string[]): boolean
   /** Byte budget for every retained key and scalar. */
@@ -54,7 +54,7 @@ export function createBoundedJsonProjection(options: BoundedJsonProjectionOption
     return parent ? [...parent.path, Array.isArray(parent.value) ? String(parent.index) : parent.key] : []
   }
   const selected = (path: string[]): boolean =>
-    !path.includes('\0unselected') && options.selected(path)
+    !options.selected || (!path.includes('\0unselected') && options.selected(path))
   const attach = (value: unknown, path: string[], truncated = false) => {
     const parent = frames.at(-1)
     if (selected(path)) {
@@ -102,8 +102,9 @@ export function createBoundedJsonProjection(options: BoundedJsonProjectionOption
       case 'stringChunk':
       case 'numberChunk': {
         if (scalarMode !== 'key' && !selected(scalarPath)) break
-        const isPreview = scalarMode !== 'key' && options.preview(scalarPath)
-        const bound = scalarMode === 'key' ? MAX_KEY_CHARS : isPreview ? options.previewChars : options.metadataBytes
+        const isPreview = scalarMode === 'string' && options.preview(scalarPath)
+        const keyLimit = options.selected ? MAX_KEY_CHARS : options.metadataBytes
+        const bound = scalarMode === 'key' ? keyLimit : isPreview ? options.previewChars : options.metadataBytes
         const available = bound - scalar.length
         if (token.value.length > available) {
           scalarOverflow = true
@@ -116,7 +117,9 @@ export function createBoundedJsonProjection(options: BoundedJsonProjectionOption
         // A retained metadata map must never silently rename a key. Unknown
         // root/body fields can be discarded without affecting launch state.
         const parent = frames.at(-1)!
-        if (scalarOverflow && parent.value && parent.path.length && parent.path[0] !== 'message') throw options.limitError()
+        if (scalarOverflow && (!options.selected || (parent.value && parent.path.length && parent.path[0] !== 'message'))) {
+          throw options.limitError()
+        }
         frames.at(-1)!.key = scalarOverflow ? '\0unselected' : scalar
         scalarMode = undefined
         break

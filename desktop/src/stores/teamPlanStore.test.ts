@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import * as phone from '@/lib/phoneWorkspace'
 import { api, ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { teamPlansApi } from '@/api/teamPlans'
@@ -29,6 +30,131 @@ beforeEach(() => {
 })
 
 describe('durable team plan review', () => {
+  it.each(['local', 'LAN', 'public'])('respects Android plan controls on %s and preserves the last roster on failure', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (device === 'local') workspace.projectRoot = '/projects'
+    workspace.remote = device === 'public'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { mock.mockRestore() })
+    const store = useTeamPlanStore.getState()
+    const interrupted: TeamPlanRecord = {
+      ...plan(), state: 'interrupted',
+      ...(workspace.remote ? {} : { pendingEnd: { version: 1, requestId: 'ending' } }),
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: interrupted })
+    await store.refresh('session')
+    expect(await store.act('session', 'recover')).toBe(false)
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+    const running = { ...plan(2), state: 'running' as const }
+    const member = { ...running.members[0]!, sessionId: 'worker', state: 'paused' as const, requestIds: [], selectable: true }
+    const control = { revision: 2, state: 'partial' as const, members: [member] }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: running, control }).mockRejectedValueOnce(new Error('offline'))
+    await store.refresh('session')
+    await store.refresh('session')
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: running, control, error: 'offline' })
+    if (!workspace.remote) {
+      vi.mocked(teamPlansApi.control).mockRejectedValueOnce(new Error('lost reply')).mockRejectedValueOnce(new Error('lost reply'))
+    }
+    expect(await store.control('session', 'pause')).toBe(false)
+    expect(await store.control('session', 'resume', [{ id: member.id, sessionId: member.sessionId }])).toBe(false)
+    expect(vi.mocked(teamPlansApi.control).mock.calls.map(call => call[1])).toEqual(workspace.remote ? [] : ['pause', 'resume'])
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: running, control, busy: false })
+  })
+
+  it.each(['local', 'LAN'])('retries Android team recovery on %s with the same identity and request ID after a lost reply', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (device === 'local') workspace.projectRoot = '/projects'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const { teamPlansApi: wire } = await vi.importActual<typeof import('@/api/teamPlans')>('@/api/teamPlans')
+    const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('unexpected request'))
+    const send = vi.mocked(teamPlansApi.act).mockImplementation(wire.act)
+    onTestFinished(() => {
+      send.mockReset()
+      post.mockRestore()
+      mock.mockRestore()
+    })
+    const store = useTeamPlanStore.getState()
+    const interrupted: TeamPlanRecord = { ...plan(3), teamName: 'Test team', state: 'interrupted' }
+    const restored = {
+      plan: { ...interrupted, revision: 4, state: 'running' as const },
+      control: { revision: 1, state: 'paused' as const, members: [] },
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: interrupted })
+    await store.refresh('session')
+    post.mockRejectedValueOnce(new Error('lost reply')).mockResolvedValueOnce(restored)
+    const first = store.act('session', 'recover')
+    expect(await store.act('session', 'recover')).toBe(false)
+    expect(await first).toBe(false)
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: interrupted, busy: false, error: 'lost reply' })
+    expect(post).toHaveBeenCalledExactlyOnceWith('/api/teams/Test%20team/plan/recover', {
+      sessionId: 'session', planId: 'plan', incarnationId: 'incarnation', expectedRevision: 3, requestId: expect.any(String),
+    })
+    expect(await store.act('session', 'recover')).toBe(true)
+    expect(post.mock.calls[1]).toEqual(post.mock.calls[0])
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ ...restored, busy: false, error: null })
+    expect(await store.act('session', 'recover')).toBe(false)
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(teamPlansApi.control).not.toHaveBeenCalled()
+  })
+
+  it('rejects Android team recovery for a different lead, a non-interrupted plan or extra feedback', async () => {
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    onTestFinished(() => { mock.mockRestore() })
+    const store = useTeamPlanStore.getState()
+    const interrupted: TeamPlanRecord = { ...plan(), state: 'interrupted' }
+    for (const record of [plan(), { ...interrupted, sessionId: 'other' }]) {
+      vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: record })
+      await store.refresh('session')
+      expect(await store.act('session', 'recover')).toBe(false)
+    }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: interrupted })
+    await store.refresh('session')
+    expect(await store.act('session', 'recover', 'extra')).toBe(false)
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+  })
+
+  it('keeps the interrupted plan and recovery ID until the paused response matches the requested run', async () => {
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    onTestFinished(() => { mock.mockRestore() })
+    const store = useTeamPlanStore.getState()
+    const interrupted: TeamPlanRecord = { ...plan(5), state: 'interrupted' }
+    const running: TeamPlanRecord = { ...interrupted, state: 'running', revision: 6 }
+    const paused = { state: 'paused' as const, revision: 1, members: [] }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: interrupted })
+    await store.refresh('session')
+    const send = vi.mocked(teamPlansApi.act)
+    for (const response of [
+      { plan: { ...running, incarnationId: 'other' }, control: paused },
+      { plan: { ...running, revision: 5 }, control: paused },
+      { plan: running },
+    ]) {
+      send.mockResolvedValueOnce(response)
+      expect(await store.act('session', 'recover')).toBe(false)
+      expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: interrupted, busy: false, error: expect.any(String) })
+    }
+    send.mockResolvedValueOnce({ plan: running, control: paused })
+    expect(await store.act('session', 'recover')).toBe(true)
+    expect(new Set(send.mock.calls.map(call => call[2])).size).toBe(1)
+    expect(teamPlansApi.control).not.toHaveBeenCalled()
+  })
+
+  it('refreshes a stale Android team recovery without applying it to the replacement run', async () => {
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    onTestFinished(() => { mock.mockRestore() })
+    const store = useTeamPlanStore.getState()
+    const interrupted: TeamPlanRecord = { ...plan(7), state: 'interrupted' }
+    const replacement = { ...interrupted, incarnationId: 'replacement' }
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce({ plan: interrupted }).mockResolvedValueOnce({ plan: replacement })
+    await store.refresh('session')
+    const send = vi.mocked(teamPlansApi.act).mockRejectedValueOnce(new ApiError(409, { message: 'changed' }))
+    expect(await store.act('session', 'recover')).toBe(false)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(useTeamPlanStore.getState().bySession.session).toMatchObject({ plan: replacement, error: null, busy: false })
+    send.mockRejectedValueOnce(new Error('lost reply'))
+    await store.act('session', 'recover')
+    expect(send.mock.calls[1]![2]).not.toBe(send.mock.calls[0]![2])
+  })
+
   it('does not reuse an end request for omitted versus explicitly empty feedback', async () => {
     const interrupted = { ...plan(), state: 'interrupted' as const }
     vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: interrupted })

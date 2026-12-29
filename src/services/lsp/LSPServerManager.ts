@@ -1,7 +1,8 @@
+import { addAbortListener } from 'node:events'
 import * as path from 'path'
 import { pathToFileURL } from 'url'
 import { logForDebugging } from '../../utils/debug.js'
-import { errorMessage } from '../../utils/errors.js'
+import { AbortError, errorMessage } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
 import { getAllLspServers } from './config.js'
 import {
@@ -9,6 +10,16 @@ import {
   type LSPServerInstance,
 } from './LSPServerInstance.js'
 import type { ScopedLspServerConfig } from './types.js'
+
+// Startup and document synchronization can have multiple waiters. An abort
+// releases this caller without cancelling work needed by the others.
+export async function waitForLsp<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work
+  const cancelled = Promise.withResolvers<never>()
+  using listener = addAbortListener(signal, () => cancelled.reject(new AbortError()))
+  return await Promise.race([work, cancelled.promise])
+}
+
 /**
  * LSP Server Manager interface returned by createLSPServerManager.
  * Manages multiple LSP server instances and routes requests based on file extensions.
@@ -27,11 +38,12 @@ export type LSPServerManager = {
     filePath: string,
     method: string,
     params: unknown,
+    signal?: AbortSignal,
   ): Promise<T | undefined>
   /** Get all running server instances */
   getAllServers(): Map<string, LSPServerInstance>
   /** Synchronize file open to LSP server (sends didOpen notification) */
-  openFile(filePath: string, content: string): Promise<void>
+  openFile(filePath: string, content: string, signal?: AbortSignal): Promise<void>
   /** Synchronize file change to LSP server (sends didChange notification) */
   changeFile(filePath: string, content: string): Promise<void>
   /** Synchronize file save to LSP server (sends didSave notification) */
@@ -60,8 +72,10 @@ export function createLSPServerManager(): LSPServerManager {
   // Private state managed via closures
   const servers: Map<string, LSPServerInstance> = new Map()
   const extensionMap: Map<string, string[]> = new Map()
-  // Track which files have been opened on which servers (URI -> server name)
-  const openedFiles: Map<string, string> = new Map()
+  // Each successful initialization owns a fresh startTime object. A restarted
+  // server needs didOpen again even when it has the same name.
+  const openedFiles = new Map<string, { started: Date; version: number }>()
+  const pendingWrites = new Map<string, Promise<void>>()
 
   /**
    * Initialize the manager by loading all configured LSP servers.
@@ -148,25 +162,20 @@ export function createLSPServerManager(): LSPServerManager {
   }
 
   /**
-   * Shutdown all running servers and clear state.
-   * Only servers in 'running' state are explicitly stopped;
-   * servers in other states are cleared without shutdown.
+   * Detach the routing table before stopping servers, including pending starts.
    *
    * @throws {Error} If one or more servers fail to stop
    */
   async function shutdown(): Promise<void> {
-    const toStop = Array.from(servers.entries()).filter(
-      ([, s]) => s.state === 'running' || s.state === 'error',
-    )
+    const toStop = Array.from(servers.entries())
+    servers.clear()
+    extensionMap.clear()
+    openedFiles.clear()
+    pendingWrites.clear()
 
     const results = await Promise.allSettled(
       toStop.map(([, server]) => server.stop()),
     )
-
-    servers.clear()
-    extensionMap.clear()
-    openedFiles.clear()
-
     const errors = results
       .map((r, i) =>
         r.status === 'rejected'
@@ -218,7 +227,7 @@ export function createLSPServerManager(): LSPServerManager {
     const server = getServerForFile(filePath)
     if (!server) return undefined
 
-    if (server.state === 'stopped' || server.state === 'error') {
+    if (server.state !== 'running') {
       try {
         await server.start()
       } catch (error) {
@@ -245,13 +254,18 @@ export function createLSPServerManager(): LSPServerManager {
     filePath: string,
     method: string,
     params: unknown,
+    signal?: AbortSignal,
   ): Promise<T | undefined> {
-    const server = await ensureServerStarted(filePath)
+    const pending = pendingWrites.get(pathToFileURL(path.resolve(filePath)).href)
+    if (pending) await waitForLsp(pending, signal)
+    if (signal?.aborted) throw new AbortError()
+    const server = await waitForLsp(ensureServerStarted(filePath), signal)
     if (!server) return undefined
 
     try {
-      return await server.sendRequest<T>(method, params)
+      return await server.sendRequest<T>(method, params, signal)
     } catch (error) {
+      if (error instanceof AbortError) throw error
       const err = error as Error
       logError(
         new Error(
@@ -267,141 +281,72 @@ export function createLSPServerManager(): LSPServerManager {
     return servers
   }
 
-  async function openFile(filePath: string, content: string): Promise<void> {
-    const server = await ensureServerStarted(filePath)
-    if (!server) return
+  type DocumentUpdate =
+    | { kind: 'open' | 'change'; content: string }
+    | { kind: 'save' | 'close' }
 
-    const fileUri = pathToFileURL(path.resolve(filePath)).href
-
-    // Skip if already opened on this server
-    if (openedFiles.get(fileUri) === server.name) {
-      logForDebugging(
-        `LSP: File already open, skipping didOpen for ${filePath}`,
-      )
-      return
-    }
-
-    // Get language ID from server's extensionToLanguage mapping
-    const ext = path.extname(filePath).toLowerCase()
-    const languageId = server.config.extensionToLanguage[ext] || 'plaintext'
-
-    try {
-      await server.sendNotification('textDocument/didOpen', {
-        textDocument: {
-          uri: fileUri,
-          languageId,
-          version: 1,
-          text: content,
-        },
-      })
-      // Track that this file is now open on this server
-      openedFiles.set(fileUri, server.name)
-      logForDebugging(
-        `LSP: Sent didOpen for ${filePath} (languageId: ${languageId})`,
-      )
-    } catch (error) {
-      const err = new Error(
-        `Failed to sync file open ${filePath}: ${errorMessage(error)}`,
-      )
-      logError(err)
-      // Re-throw to propagate error to caller
-      throw err
-    }
-  }
-
-  async function changeFile(filePath: string, content: string): Promise<void> {
+  // File tools submit change and save without awaiting either. Order writes
+  // per URI, including the very first one that starts the language server.
+  function syncFile(filePath: string, update: DocumentUpdate): Promise<void> {
     const server = getServerForFile(filePath)
-    if (!server || server.state !== 'running') {
-      return openFile(filePath, content)
+    if (!server) return Promise.resolve()
+    const uri = pathToFileURL(path.resolve(filePath)).href
+    const previous = pendingWrites.get(uri) ?? Promise.resolve()
+    // Edits queued during startup share its result. A fresh full edit can
+    // resynchronize an active server, but a save depends on the prior write.
+    const ready = previous.catch(error => {
+      if (update.kind === 'save' || !server.isHealthy()) throw error
+    })
+    const write = async () => {
+      if (server !== getServerForFile(filePath)) return
+      if ('content' in update) await server.start()
+      const started = server.startTime
+      if (!started || !server.isHealthy()) return
+      const opened = openedFiles.get(uri)
+      if (opened?.started !== started) {
+        if (!('content' in update)) return
+        const ext = path.extname(filePath).toLowerCase()
+        const languageId = server.config.extensionToLanguage[ext] || 'plaintext'
+        await server.sendNotification('textDocument/didOpen', {
+          textDocument: { uri, languageId, version: 1, text: update.content },
+        })
+        if (server.isHealthy() && server.startTime === started) {
+          openedFiles.set(uri, { started, version: 1 })
+        }
+      } else if (update.kind === 'change') {
+        const version = opened.version + 1
+        await server.sendNotification('textDocument/didChange', {
+          textDocument: { uri, version },
+          contentChanges: [{ text: update.content }],
+        })
+        opened.version = version
+      } else if (update.kind === 'save') {
+        await server.sendNotification('textDocument/didSave', { textDocument: { uri } })
+      } else if (update.kind === 'close') {
+        await server.sendNotification('textDocument/didClose', { textDocument: { uri } })
+        if (openedFiles.get(uri) === opened) openedFiles.delete(uri)
+      }
     }
-
-    const fileUri = pathToFileURL(path.resolve(filePath)).href
-
-    // If file hasn't been opened on this server yet, open it first
-    // LSP servers require didOpen before didChange
-    if (openedFiles.get(fileUri) !== server.name) {
-      return openFile(filePath, content)
-    }
-
-    try {
-      await server.sendNotification('textDocument/didChange', {
-        textDocument: {
-          uri: fileUri,
-          version: 1,
-        },
-        contentChanges: [{ text: content }],
+    const next = ready
+      .then(() => write().catch(error => {
+        const err = new Error(
+          `Failed to sync file ${update.kind} ${filePath}: ${errorMessage(error)}`,
+          { cause: error },
+        )
+        logError(err)
+        throw err
+      }))
+      .finally(() => {
+        if (pendingWrites.get(uri) === next) pendingWrites.delete(uri)
       })
-      logForDebugging(`LSP: Sent didChange for ${filePath}`)
-    } catch (error) {
-      const err = new Error(
-        `Failed to sync file change ${filePath}: ${errorMessage(error)}`,
-      )
-      logError(err)
-      // Re-throw to propagate error to caller
-      throw err
-    }
-  }
-
-  /**
-   * Save a file in LSP servers (sends didSave notification)
-   * Called after file is written to disk to trigger diagnostics
-   */
-  async function saveFile(filePath: string): Promise<void> {
-    const server = getServerForFile(filePath)
-    if (!server || server.state !== 'running') return
-
-    try {
-      await server.sendNotification('textDocument/didSave', {
-        textDocument: {
-          uri: pathToFileURL(path.resolve(filePath)).href,
-        },
-      })
-      logForDebugging(`LSP: Sent didSave for ${filePath}`)
-    } catch (error) {
-      const err = new Error(
-        `Failed to sync file save ${filePath}: ${errorMessage(error)}`,
-      )
-      logError(err)
-      // Re-throw to propagate error to caller
-      throw err
-    }
-  }
-
-  /**
-   * Close a file in LSP servers (sends didClose notification)
-   *
-   * NOTE: Currently available but not yet integrated with compact flow.
-   * TODO: Integrate with compact - call closeFile() when compact removes files from context
-   * This will notify LSP servers that files are no longer in active use.
-   */
-  async function closeFile(filePath: string): Promise<void> {
-    const server = getServerForFile(filePath)
-    if (!server || server.state !== 'running') return
-
-    const fileUri = pathToFileURL(path.resolve(filePath)).href
-
-    try {
-      await server.sendNotification('textDocument/didClose', {
-        textDocument: {
-          uri: fileUri,
-        },
-      })
-      // Remove from tracking so file can be reopened later
-      openedFiles.delete(fileUri)
-      logForDebugging(`LSP: Sent didClose for ${filePath}`)
-    } catch (error) {
-      const err = new Error(
-        `Failed to sync file close ${filePath}: ${errorMessage(error)}`,
-      )
-      logError(err)
-      // Re-throw to propagate error to caller
-      throw err
-    }
+    pendingWrites.set(uri, next)
+    return next
   }
 
   function isFileOpen(filePath: string): boolean {
+    const server = getServerForFile(filePath)
     const fileUri = pathToFileURL(path.resolve(filePath)).href
-    return openedFiles.has(fileUri)
+    return !!server?.isHealthy() && openedFiles.get(fileUri)?.started === server.startTime
   }
 
   return {
@@ -411,10 +356,13 @@ export function createLSPServerManager(): LSPServerManager {
     ensureServerStarted,
     sendRequest,
     getAllServers,
-    openFile,
-    changeFile,
-    saveFile,
-    closeFile,
+    openFile(file, content, signal) {
+      if (signal?.aborted) return Promise.reject(new AbortError())
+      return waitForLsp(syncFile(file, { kind: 'open', content }), signal)
+    },
+    changeFile: (file, content) => syncFile(file, { kind: 'change', content }),
+    saveFile: file => syncFile(file, { kind: 'save' }),
+    closeFile: file => syncFile(file, { kind: 'close' }),
     isFileOpen,
   }
 }

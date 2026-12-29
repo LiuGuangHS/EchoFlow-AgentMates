@@ -33,17 +33,20 @@ it('copies the full code from a collapsed preview and keeps its toggle local', a
   expect(toggle).toHaveAttribute('aria-expanded', 'true')
 })
 
-it('keeps the diff path label and payload when copying fails and is retried', async () => {
-  useSettingsStore.setState({ locale: 'en' })
-  vi.mocked(copyTextToClipboard).mockResolvedValueOnce(false)
-  render(<DiffViewer filePath="src/example.ts" oldString="before" newString="after" />)
-  const copy = screen.getByRole('button', { name: 'Copy path' })
-  await act(async () => { fireEvent.click(copy) })
-  expect(copy).toHaveAccessibleName('Copy path')
-  fireEvent.click(copy)
-  expect(await screen.findByRole('button', { name: 'Copied' })).toBe(copy)
-  expect(copyTextToClipboard).toHaveBeenLastCalledWith('--- src/example.ts\n+++ src/example.ts')
-})
+it.each(['src/example.ts', '/项目/源 代码/示例.ts', 'C:\\Work Space\\示例.ts'])(
+  'copies the exact diff path %s on both the failed attempt and the retry',
+  async (filePath) => {
+    useSettingsStore.setState({ locale: 'en' })
+    vi.mocked(copyTextToClipboard).mockResolvedValueOnce(false)
+    render(<DiffViewer filePath={filePath} oldString="before" newString="after" />)
+    const copy = screen.getByRole('button', { name: 'Copy path' })
+    await act(async () => { fireEvent.click(copy) })
+    expect(copy).toHaveAccessibleName('Copy path')
+    fireEvent.click(copy)
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBe(copy)
+    expect(vi.mocked(copyTextToClipboard).mock.calls).toEqual([[filePath], [filePath]])
+  },
+)
 
 it('shares tool expansion across header, footer and virtual row remounts', () => {
   useSettingsStore.setState({ locale: 'en' })

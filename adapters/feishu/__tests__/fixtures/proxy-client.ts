@@ -94,7 +94,10 @@ try {
   } else {
     const info = await client.request({ method: 'GET', url: '/open-apis/bot/v3/info' })
     await transport.post(`${domain}/upload`, Buffer.from('fixture-upload'), { headers: { 'Content-Type': 'application/octet-stream' } })
-    const download = await transport.get<{ data: AsyncIterable<Uint8Array>, headers: Record<string, string> }>(`${domain}/download`, {
+    const download = await transport.get<AsyncIterable<Uint8Array>, {
+      data: AsyncIterable<Uint8Array>
+      headers: Record<string, string>
+    }>(`${domain}/download`, {
       responseType: 'stream', $return_headers: true,
     })
     const chunks: Uint8Array[] = []

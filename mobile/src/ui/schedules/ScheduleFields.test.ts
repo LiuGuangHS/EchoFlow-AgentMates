@@ -29,7 +29,7 @@ test('mobile schedule controls preserve weekday aliases, explicit execution targ
     const { ScheduleFields, ScheduleChoice } = require(${JSON.stringify(import.meta.resolve('./ScheduleFields'))})
     const { ScheduleExecutionFields } = require(${JSON.stringify(import.meta.resolve('./ScheduleExecutionFields'))})
     const { EditTimeSheet } = require(${JSON.stringify(import.meta.resolve('./EditTimeSheet'))})
-    const { newScheduleDraft, scheduleDraftForTask } = require(${JSON.stringify(import.meta.resolve('../../core/scheduleDraft'))})
+    const { newScheduleDraft, scheduleDraftForTask, scheduleUpdate } = require(${JSON.stringify(import.meta.resolve('../../core/scheduleDraft'))})
     function find(root, predicate) {
       if (!root || typeof root !== 'object') return
       if (predicate(root)) return root
@@ -53,6 +53,62 @@ test('mobile schedule controls preserve weekday aliases, explicit execution targ
     const compact = ScheduleChoice({ label: '1', compact: true, onPress() {} }).props.style({ pressed: false })
     assert.equal(compact.minWidth, 0)
     assert.equal(compact.minHeight, 44)
+    const choice = label => find(root, item => item.type === ScheduleChoice && item.props.label === label)?.props
+    const input = label => find(root, item => item.type === 'Input' && item.props.accessibilityLabel === label)?.props
+    for (const [cron, saved, preset] of [
+      ['*/07 * * * *', '7 分钟', '10 分钟'], ['13 */5 * * *', '5 小时', '2 小时'],
+      ['0 9 29 * *', '29 号', '1 号'], ['0 9 30 * *', '30 号', '1 号'], ['0 9 31 * *', '31 号', '1 号'],
+    ]) {
+      const task = { id: 'task', prompt: 'check', cron, revision: 4, createdAt: 0 }
+      states = []
+      value = scheduleDraftForTask(task)
+      root = render()
+      assert.equal(choice(saved)?.selected, true, saved)
+      choice(preset).onPress()
+      root = render()
+      assert.equal(choice(saved)?.selected, false, saved)
+      choice(saved).onPress()
+      root = render()
+      assert.equal(scheduleUpdate(value, task), null)
+      if (value.frequency === 'everyNHours') {
+        const label = '每小时的第几分钟'
+        assert.equal(input(label).value, '13')
+        input(label).onChangeText('')
+        root = render()
+        assert.equal(input(label).value, '')
+        assert.throws(() => scheduleUpdate(value, task))
+        input(label).onChangeText('0')
+        assert.deepEqual(scheduleUpdate(value, task), { cron: '0 */5 * * *', expectedRevision: 4 })
+      }
+    }
+    states = []
+    value = scheduleDraftForTask({ cron: '0 9 * * 1,7' })
+    root = render()
+    assert.equal(input('自定义 Cron').value, '0 9 * * 1,7')
+    assert.equal(find(root, item => item.props?.accessibilityLiveRegion === 'polite').props.children, '0 9 * * 1,7 · 电脑本地时间')
+    choice('每周').onPress()
+    root = render()
+    assert.equal(choice('周一').selected, true)
+    assert.equal(choice('周日').selected, false)
+    states = []
+    const legacySunday = { cron: '00 09 * * 7', revision: 3 }
+    value = scheduleDraftForTask(legacySunday)
+    root = render()
+    choice('每周').onPress()
+    root = render()
+    assert.throws(() => scheduleUpdate(value, legacySunday), /一天/)
+    choice('周日').onPress()
+    assert.deepEqual(scheduleUpdate(value, legacySunday), { cron: '0 9 * * 0', expectedRevision: 3 })
+    states = []
+    value = scheduleDraftForTask({ cron: '', schedule: { kind: 'cron', expression: '0 9 * * 0,7', timeZone: 'UTC' } })
+    root = render()
+    assert.equal(ScheduleChoice(choice('周日')).props.disabled, true)
+    assert.equal(ScheduleChoice(choice('周日')).props['aria-selected'], true)
+    choice('周三').onPress()
+    root = render()
+    assert.equal(choice('周日').disabled, false)
+    choice('周日').onPress()
+    assert.deepEqual(value.selectedDays, [3])
     states = []; cursor = 0
     const completed = { kind: 'once', runAt: '2020-01-01T09:00:23Z', timeZone: 'UTC' }
     root = ScheduleFields({ value: { ...newScheduleDraft('UTC'), frequency: 'once', runAt: '2020-01-01T09:00' }, originalSchedule: completed, onChange() {} })

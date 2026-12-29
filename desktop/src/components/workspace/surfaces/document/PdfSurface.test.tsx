@@ -179,6 +179,30 @@ describe('PdfSurface', () => {
       expect(Array.from(engine.open.mock.calls[0]![0] as Uint8Array)).toEqual([37, 80, 68, 70])
     })
 
+    it('cancels only the closing tab’s pending open while the other tab is drawing', async () => {
+      const { engine, opens } = createControllablePdfEngine()
+      const first = render(<Surface engine={engine} />)
+      await waitFor(() => expect(opens).toHaveLength(1))
+      const second = render(<Surface engine={engine} />)
+      await waitFor(() => expect(opens).toHaveLength(2))
+      const readable = createFakePdfDocument({ pages: 2 })
+      await act(async () => opens[1]!.resolve(readable))
+      await waitFor(() => expect(readable.pending()).toHaveLength(2))
+
+      first.unmount()
+      const [closing, active] = vi.mocked(engine.open).mock.calls
+      expect(closing![1]?.aborted).toBe(true)
+      expect(active![1]?.aborted).toBe(false)
+      await act(async () => {
+        opens[0]!.reject(new Error('aborted'))
+        readable.pending().forEach((render) => render.finish())
+      })
+      await waitFor(() => expect(scroller().querySelectorAll('.textLayer span')).toHaveLength(2))
+      expect(readable.destroy).not.toHaveBeenCalled()
+      second.unmount()
+      expect(readable.destroy).toHaveBeenCalledOnce()
+    })
+
     it('leaves restoring the scroll position to the viewer, as the panel expects of an async surface', async () => {
       await show()
 

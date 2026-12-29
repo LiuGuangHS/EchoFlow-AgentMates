@@ -1,5 +1,7 @@
 import { create } from 'zustand'
+import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
 import { readSessionRuntimePreference } from '../lib/persistenceMigrations'
+import { isPhoneWorkspaceMode } from '../lib/phoneWorkspace'
 import { isSideChatSession } from '../lib/sideChatSessions'
 import type { RuntimeSelection } from '../types/runtime'
 import type { SessionListItem } from '../types/session'
@@ -12,6 +14,10 @@ import { normalizeRuntimeSelection } from '../lib/runtimeSelection'
 import { readRuntimeModes, sameRuntimeModes } from '../../../src/shared/runtimeModes'
 
 const STORAGE_KEY = 'agentmates-session-runtime'
+export type SessionRuntimeOwner = 'desktop' | 'phone' | 'disconnected' |
+  `h5:${string}` | `public:${string}` | `loopback:${string}`
+// A bundled document has no stable server identity. Its asset origin is shared by all devices.
+let activeStorageKey: string | null = isPhoneWorkspaceMode() ? null : STORAGE_KEY
 // Session-list metadata can lag behind runtime changes or arrive out of order.
 // Protect local choices until the server confirms them. Object identity also
 // lets callers discard list responses started before a choice/confirmation.
@@ -101,10 +107,19 @@ function matchesSelection(current: RuntimeSelection | null | undefined, selectio
     sameRuntimeModes(current, selection)
 }
 
+function readSelections(key: string) {
+  if (key === STORAGE_KEY) return readSessionRuntimePreference(localStorage)
+  return {
+    current: localStorage.getItem(key),
+    legacy: null,
+    writable: isSupportedDesktopSchema(readDesktopPersistenceVersion(localStorage)),
+  }
+}
+
 function loadSelections(): Record<string, RuntimeSelection> {
-  if (typeof localStorage === 'undefined') return {}
+  if (!activeStorageKey || typeof localStorage === 'undefined') return {}
   try {
-    const { current, legacy, writable } = readSessionRuntimePreference(localStorage)
+    const { current, legacy, writable } = readSelections(activeStorageKey)
     const raw = current ?? legacy
     if (!raw) return {}
     const parsed = JSON.parse(raw) as Record<string, RuntimeSelection>
@@ -120,9 +135,10 @@ function loadSelections(): Record<string, RuntimeSelection> {
 }
 
 function persistSelections(selections: Record<string, RuntimeSelection>, keys: string[], movedFrom?: string): boolean {
+  if (!activeStorageKey) return true
   if (typeof localStorage === 'undefined') return false
   try {
-    const { current, legacy, writable } = readSessionRuntimePreference(localStorage)
+    const { current, legacy, writable } = readSelections(activeStorageKey)
     if (!writable) return false
     const previous = JSON.parse(current ?? legacy ?? '{}')
     if (!previous || typeof previous !== 'object' || Array.isArray(previous)) return false
@@ -146,7 +162,7 @@ function persistSelections(selections: Record<string, RuntimeSelection>, keys: s
         openAIFastMode: _oauth, claudeFastMode: _fast, ultracode: _ultra, ...extensions } = stored
       updated.set(key, { ...selection, ...extensions })
     }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(updated)))
+    localStorage.setItem(activeStorageKey, JSON.stringify(Object.fromEntries(updated)))
     return true
   } catch {
     return false
@@ -198,6 +214,7 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
 
   syncFromSessions: (sessions, startedWith) =>
     set((state) => {
+      if (startedWith && !ownerSnapshots.has(startedWith)) return state
       let selections = state.selections
       const changedKeys: string[] = []
       for (const session of sessions) {
@@ -234,3 +251,20 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
       return { selections }
     }),
 }))
+
+// A missing id compares equal in two empty snapshots, including after A → B → A.
+let ownerSnapshots = new WeakSet([useSessionRuntimeStore.getState().selections])
+useSessionRuntimeStore.subscribe(({ selections }) => ownerSnapshots.add(selections))
+
+export function setSessionRuntimeOwner(owner: SessionRuntimeOwner) {
+  const previous = activeStorageKey
+  if (owner === 'desktop') activeStorageKey = STORAGE_KEY
+  else if (owner === 'phone' || owner === 'disconnected') activeStorageKey = null
+  else activeStorageKey = `${STORAGE_KEY}:${owner}`
+  ownerSnapshots = new WeakSet()
+  // Renewing a credential invalidates outstanding lists, but keeps pending model choices.
+  const selections = activeStorageKey && previous === activeStorageKey
+    ? { ...useSessionRuntimeStore.getState().selections }
+    : loadSelections()
+  useSessionRuntimeStore.setState({ selections })
+}

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 
 /**
  * 开关先按用户的选择显示，等电脑返回的值一致后再撤掉本地值；
@@ -15,6 +15,9 @@ export function settlePending(
 }
 
 export function usePendingSwitches(server: Map<string, boolean>) {
+  // 轮询可能已撤下完成任务的开关，迟到的点击也要按最新列表判断。
+  const latest = useRef(server)
+  useLayoutEffect(() => { latest.current = server }, [server])
   const [pending, setPending] = useState<Record<string, boolean>>({})
   // 电脑返回新数据时在渲染中结算（React 推荐的“随 props 调整 state”写法）。
   const [seen, setSeen] = useState(server)
@@ -23,7 +26,8 @@ export function usePendingSwitches(server: Map<string, boolean>) {
     setPending((current) => settlePending(current, server))
   }
   return {
-    value: (id: string, fallback: boolean) => pending[id] ?? fallback,
+    canToggle: (id: string) => latest.current.has(id),
+    value: (id: string) => pending[id] ?? server.get(id) ?? false,
     set: (id: string, value: boolean) => setPending((current) => ({ ...current, [id]: value })),
     drop: (id: string) =>
       setPending((current) => {

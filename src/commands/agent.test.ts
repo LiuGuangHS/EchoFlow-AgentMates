@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../state/AppStateStore.js'
 import agentCommand, { parseAgentCommandArgs } from './agent.js'
 
 describe('/agent command', () => {
@@ -15,7 +17,8 @@ describe('/agent command', () => {
   })
 
   test('instructs the normal chat loop to use the selected agent', async () => {
-    await expect(agentCommand.getPromptForCommand('debugger inspect auth', {} as never)).resolves.toEqual([
+    const context = createToolUseContext(getDefaultAppState())
+    await expect(agentCommand.getPromptForCommand('debugger inspect auth', context)).resolves.toEqual([
       {
         type: 'text',
         text: [
@@ -29,7 +32,8 @@ describe('/agent command', () => {
   })
 
   test('shows usage when building a prompt without an agent prompt', async () => {
-    await expect(agentCommand.getPromptForCommand('debugger', {} as never)).rejects.toThrow(
+    const context = createToolUseContext(getDefaultAppState())
+    await expect(agentCommand.getPromptForCommand('debugger', context)).rejects.toThrow(
       'Usage: /agent <agent> <prompt>',
     )
   })

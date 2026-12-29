@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { canFocusSkillTests, codeOwnerLogins, evaluateChangePolicy, isProductGuidancePath, requiresSwift } from './change-policy'
+import { buildChangePlan, canFocusSkillTests, codeOwnerLogins, evaluateChangePolicy, isProductGuidancePath, requiresSwift } from './change-policy'
 import { dependentFilesForChangeSet, WIDE_NET_FALLBACK_FILES } from './module-graph'
 import { createSandboxedTestEnvironment } from './test-environment'
 import { contractSuites } from './contract-tests'
@@ -398,6 +398,14 @@ describe('evaluateChangePolicy', () => {
     expect(result.blocked).toBe(true)
     expect(result.missingTestSignals).toEqual(['Adapter product files changed without a matching adapter test file in the PR: adapters/telegram'])
   })
+
+  test.each(['adapters/package.json', 'adapters/bun.lock'])(
+    'checks the desktop storage migration dependency when %s changes', file => {
+      expect(evaluateChangePolicy([file]).checks).toMatchObject({
+        adapters: true, desktopNative: true, desktop: false, persistence: true,
+      })
+    },
+  )
 
   test('requires a regression for every changed adapter, including common', () => {
     const files = [
@@ -904,9 +912,10 @@ describe('independent harness check selection', () => {
   })
 
   test.each([
-    { file: 'harness/package-lock.json', selected: 'true' },
-    { file: 'docs/guide/install.md', selected: 'false' },
-  ])('publishes the explicit harness selection to workflow outputs: %j', scenario => {
+    { file: 'harness/package-lock.json', selected: 'true', mobileSmoke: false },
+    { file: 'docs/guide/install.md', selected: 'false', mobileSmoke: false },
+    { file: 'scripts/build-mobile-runtime.ts', selected: 'false', mobileSmoke: true },
+  ])('publishes the explicit harness selection to workflow outputs and the mobile runtime step: %j', scenario => {
     const root = mkdtempSync(join(tmpdir(), 'harness-policy-output-'))
     try {
       const output = join(root, 'outputs.txt')
@@ -920,7 +929,9 @@ describe('independent harness check selection', () => {
         stdout: 'pipe', stderr: 'pipe',
       })
       expect(proc.exitCode, new TextDecoder().decode(proc.stderr)).toBe(0)
-      expect(readFileSync(output, 'utf8').split('\n')).toContain(`harness_checks=${scenario.selected}`)
+      const outputs = readFileSync(output, 'utf8').split('\n')
+      expect(outputs).toContain(`harness_checks=${scenario.selected}`)
+      expect(outputs).toContain(`mobile_runtime_smoke=${scenario.mobileSmoke}`)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -1055,6 +1066,34 @@ describe('evaluateChangePolicy dependent-file widening', () => {
     }
     expect(evaluateChangePolicy(['harness/src/acpClient.js']).checks)
       .toMatchObject({ harness: true, desktopNative: false, mobile: false })
+  })
+
+  test.each([
+    'scripts/mobile-runtime.ts',
+    'scripts/build-mobile-runtime.ts',
+    'scripts/quality-gate/compiled-cli-zip.ts',
+    'scripts/whatsapp-runtime.ts',
+    'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts',
+    'scripts/quality-gate/mock-llm/mobileRuntime.ts',
+    'scripts/quality-gate/mock-llm/mobileScenario.ts',
+    'mobile/plugins/localRuntimeArtifact.js',
+    'desktop/sidecars/launcherRouting.ts',
+    'adapters/package.json',
+    'adapters/bun.lock',
+    'package.json',
+    'bun.lock',
+  ])('exercises the compiled mobile runtime for %s', file => {
+    const plan = buildChangePlan([file], [], { dependencyGraph: false })
+    expect(plan.result.checks.mobile).toBe(true)
+    expect(plan.mobileRuntimeSmoke).toBe(true)
+  })
+
+  test('keeps ordinary UI changes and unrelated smoke dependencies off the compiled runtime step', () => {
+    for (const file of ['mobile/src/app/index.tsx', 'scripts/quality-gate/mock-llm/server.ts', 'scripts/pr/dead-imports.ts']) {
+      const plan = buildChangePlan([file], [], { dependencyGraph: false })
+      expect(plan.mobileRuntimeSmoke, file).toBe(false)
+      expect(plan.result.checks.desktopNative, file).toBe(false)
+    }
   })
 
   test.each([
@@ -1290,7 +1329,6 @@ describe('desktop persistence writer selection', () => {
     { files: [store, regression, 'desktop/src/lib/tabBehavior.ts'], persistence: true, missing: false },
     { files: ['desktop/src/theme/globals.css'], persistence: false, missing: false },
   ])('reports direct selection and independent regression requirements for %j', async ({ files, persistence, missing }) => {
-    const { buildChangePlan } = await import('./change-policy')
     const plan = buildChangePlan([...files], [], { dependencyGraph: true, verifyTestFiles: true })
     expect(plan.dependency.degraded).toBe(false)
     expect(plan.result.checks).toMatchObject({ desktop: true, persistence })

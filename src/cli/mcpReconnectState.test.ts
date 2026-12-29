@@ -1,7 +1,9 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { describe, expect, expectTypeOf, mock, test } from 'bun:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import type { Command } from '../commands.js'
-import type { Tool } from '../Tool.js'
-import type { ConnectedMCPServer } from '../services/mcp/types.js'
+import type { ConnectedMCPServer, MCPServerConnection } from '../services/mcp/types.js'
+import type { AppState } from '../state/AppStateStore.js'
+import { MCPTool } from '../tools/MCPTool/MCPTool.js'
 import { disableStaleMcpReconnect, type DynamicMcpState } from './mcpReconnectState.js'
 
 describe('disableStaleMcpReconnect', () => {
@@ -10,21 +12,39 @@ describe('disableStaleMcpReconnect', () => {
     const staleClient: ConnectedMCPServer = {
       name: 'test-server',
       type: 'connected',
-      client: {} as ConnectedMCPServer['client'],
+      client: new Client({ name: 'test-server', version: '1' }),
       capabilities: {},
       config: { type: 'sse', url: 'https://old.example.com/mcp', scope: 'dynamic' },
       cleanup,
     }
     const otherClient = {
       name: 'other',
-      type: 'pending' as const,
-      config: { type: 'stdio' as const, command: 'other', args: [], scope: 'dynamic' as const },
-    }
-    const testTool = { name: 'mcp__test-server__lookup' } as Tool
-    const otherTool = { name: 'mcp__other__lookup' } as Tool
-    const testCommand = { name: 'mcp__test-server__prompt' } as Command
-    const otherCommand = { name: 'mcp__other__prompt' } as Command
+      type: 'pending',
+      config: { type: 'stdio', command: 'other', args: [], scope: 'dynamic' },
+    } satisfies MCPServerConnection
+    const testTool = { ...MCPTool, name: 'mcp__test-server__lookup' }
+    const otherTool = { ...MCPTool, name: 'mcp__other__lookup' }
+    const testCommand = {
+      type: 'prompt',
+      name: 'mcp__test-server__prompt',
+      description: 'Echo the prompt arguments',
+      source: 'mcp',
+      isMcp: true,
+      progressMessage: 'running',
+      contentLength: 0,
+      async getPromptForCommand(args) {
+        return [{ type: 'text', text: args }]
+      },
+    } satisfies Command
+    const otherCommand = { ...testCommand, name: 'mcp__other__prompt' }
 
+    const mcp: AppState['mcp'] = {
+      clients: [staleClient, otherClient],
+      tools: [testTool, otherTool],
+      commands: [testCommand, otherCommand],
+      resources: { 'test-server': [], other: [] },
+      pluginReconnectKey: 7,
+    }
     const dynamic: DynamicMcpState = {
       clients: [staleClient, otherClient],
       tools: Object.freeze([testTool, otherTool]),
@@ -35,16 +55,12 @@ describe('disableStaleMcpReconnect', () => {
       'test-server',
       { type: 'sse', url: 'https://new.example.com/mcp', scope: 'dynamic' },
       staleClient,
-      {
-        clients: [staleClient, otherClient],
-        tools: [testTool, otherTool],
-        commands: [testCommand, otherCommand],
-        resources: { 'test-server': [], other: [] },
-      },
+      mcp,
       dynamic,
     )
 
     expect(cleanup).toHaveBeenCalledTimes(1)
+    expectTypeOf(result.mcp).toEqualTypeOf<AppState['mcp']>()
     expect(result.mcp).toEqual({
       clients: [
         {
@@ -57,6 +73,7 @@ describe('disableStaleMcpReconnect', () => {
       tools: [otherTool],
       commands: [otherCommand],
       resources: { other: [] },
+      pluginReconnectKey: 7,
     })
     expect(result.dynamic).toEqual({
       clients: [
@@ -83,7 +100,7 @@ describe('disableStaleMcpReconnect', () => {
           type: 'failed',
           config: { type: 'stdio', command: 'test', args: [], scope: 'dynamic' },
         },
-        { clients: [], tools: [], commands: [], resources: {} },
+        { clients: [], tools: [], commands: [], resources: {}, pluginReconnectKey: 0 },
         { clients: [], tools: [], configs: {} },
       ).mcp.clients,
     ).toEqual([])

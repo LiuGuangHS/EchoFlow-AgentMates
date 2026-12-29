@@ -17,6 +17,7 @@ import {
   formatModelPricing,
 } from '../modelCost.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
+import { getAntModels } from './antModels.js'
 import { checkOpus1mAccess, checkSonnet1mAccess } from './check1mAccess.js'
 import {
   getAPIProvider,
@@ -398,9 +399,9 @@ function getAzureOpenAICodexOptions(): ModelOption[] {
   ]
 }
 
-function getOpenAIModelOptions(): ModelOption[] {
+function getOpenAIModelOptions(fastMode: boolean): ModelOption[] {
   const options = [
-    getDefaultOptionForUser(),
+    getDefaultOptionForUser(fastMode),
     ...OPENAI_CODEX_MODEL_CATALOG.map(model => ({
       value: model.value,
       label: model.label,

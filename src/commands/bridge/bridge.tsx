@@ -14,7 +14,7 @@ import { useRegisterOverlay } from '../../context/overlayContext.js';
 import { Box, Text } from '../../ink.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from '../../services/analytics/index.js';
-import { useAppState, useSetAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateStore, useSetAppState } from '../../state/AppState.js';
 import type { ToolUseContext } from '../../Tool.js';
 import type { LocalJSXCommandContext, LocalJSXCommandOnDone } from '../../types/command.js';
 import { logForDebugging } from '../../utils/debug.js';
@@ -35,19 +35,19 @@ type Props = {
  * Running /remote-control when already connected shows a dialog with the session
  * URL and options to disconnect or continue.
  */
-function BridgeToggle(t0) {
+function BridgeToggle(t0: Props) {
   const $ = _c(10);
   const {
     onDone,
     name
   } = t0;
-  const setAppState = useSetAppState();
+  const store = useAppStateStore();
   const replBridgeConnected = useAppState(_temp);
   const replBridgeEnabled = useAppState(_temp2);
   const replBridgeOutboundOnly = useAppState(_temp3);
   const [showDisconnectDialog, setShowDisconnectDialog] = useState(false);
   let t1;
-  if ($[0] !== name || $[1] !== onDone || $[2] !== replBridgeConnected || $[3] !== replBridgeEnabled || $[4] !== replBridgeOutboundOnly || $[5] !== setAppState) {
+  if ($[0] !== name || $[1] !== onDone || $[2] !== replBridgeConnected || $[3] !== replBridgeEnabled || $[4] !== replBridgeOutboundOnly || $[5] !== store) {
     t1 = () => {
       if ((replBridgeConnected || replBridgeEnabled) && !replBridgeOutboundOnly) {
         setShowDisconnectDialog(true);
@@ -55,7 +55,8 @@ function BridgeToggle(t0) {
       }
       let cancelled = false;
       (async () => {
-        const error = await checkBridgePrerequisites();
+        const perpetual = feature('KAIROS') ? store.getState().kairosEnabled : false;
+        const error = await checkBridgePrerequisites(perpetual);
         if (cancelled) {
           return;
         }
@@ -69,7 +70,7 @@ function BridgeToggle(t0) {
           return;
         }
         if (shouldShowRemoteCallout()) {
-          setAppState(prev => {
+          store.setState(prev => {
             if (prev.showRemoteCallout) {
               return prev;
             }
@@ -87,7 +88,7 @@ function BridgeToggle(t0) {
         logEvent("tengu_bridge_command", {
           action: "connect" as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
         });
-        setAppState(prev_0 => {
+        store.setState(prev_0 => {
           if (prev_0.replBridgeEnabled && !prev_0.replBridgeOutboundOnly) {
             return prev_0;
           }
@@ -112,7 +113,7 @@ function BridgeToggle(t0) {
     $[2] = replBridgeConnected;
     $[3] = replBridgeEnabled;
     $[4] = replBridgeOutboundOnly;
-    $[5] = setAppState;
+    $[5] = store;
     $[6] = t1;
   } else {
     t1 = $[6];
@@ -464,7 +465,7 @@ function _temp5(s_0) {
 function _temp4(s) {
   return s.replBridgeSessionUrl;
 }
-async function checkBridgePrerequisites(): Promise<string | null> {
+async function checkBridgePrerequisites(perpetual: boolean): Promise<string | null> {
   // Check organization policy — remote control may be disabled
   const {
     waitForPolicyLimitsToLoad,
@@ -483,15 +484,7 @@ async function checkBridgePrerequisites(): Promise<string | null> {
   // only when the flag is on AND the session is not perpetual.  In assistant
   // mode (KAIROS) useReplBridge sets perpetual=true, which forces
   // initReplBridge onto the v1 path — so the prerequisite check must match.
-  let useV2 = isEnvLessBridgeEnabled();
-  if (feature('KAIROS') && useV2) {
-    const {
-      isAssistantMode
-    } = await import('../../assistant/index.js');
-    if (isAssistantMode()) {
-      useV2 = false;
-    }
-  }
+  const useV2 = !perpetual && isEnvLessBridgeEnabled();
   const versionError = useV2 ? await checkEnvLessBridgeMinVersion() : checkBridgeMinVersion();
   if (versionError) {
     return versionError;

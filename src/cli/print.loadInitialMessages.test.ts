@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as gracefulShutdownModule from '../utils/gracefulShutdown.js'
+import { PRODUCT_CLI_COMMAND } from '../utils/productIdentity.generated.js'
 
 // Copied before mocking: bun's mock.module is process-wide, so the real module
 // is put back afterwards for any file sharing this process.
@@ -62,14 +63,14 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-function load(resumeSessionAt: string) {
+function load(resumeSessionAt: string | undefined, resume: string | boolean = transcript, outputFormat = 'text') {
   return loadInitialMessages(() => {}, {
     continue: undefined,
     teleport: undefined,
-    resume: transcript,
+    resume,
     resumeSessionAt,
     forkSession: true,
-    outputFormat: 'text',
+    outputFormat,
     restoredWorkerState: Promise.resolve(null),
   })
 }
@@ -94,5 +95,34 @@ test('print resume reports an unknown boundary and shuts down with exit code 1',
     )
   } finally {
     stderr.mockRestore()
+  }
+})
+
+test.each(['text', 'stream-json'])('print resume uses the installed command in %s load errors', async format => {
+  shutdowns.length = 0
+  const stdout = spyOn(process.stdout, 'write').mockImplementation(() => true)
+  const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true)
+  try {
+    const result = await load(undefined, 'invalid-session', format)
+    expect(result.messages).toEqual([])
+    expect(shutdowns).toEqual([1])
+    const usage = `Usage: ${PRODUCT_CLI_COMMAND} -p --resume <session-id>`
+    const out = stdout.mock.calls.map(call => String(call[0])).join('')
+    const err = stderr.mock.calls.map(call => String(call[0])).join('')
+    if (format === 'stream-json') {
+      expect(err).toBe('')
+      expect(JSON.parse(out)).toMatchObject({
+        type: 'result', subtype: 'error_during_execution', is_error: true,
+        errors: [expect.stringContaining(usage)],
+      })
+    } else {
+      expect(out).toBe('')
+      expect(err).toContain(usage)
+      expect(err).toContain('Provided value "invalid-session" is not a valid UUID')
+    }
+  } finally {
+    stdout.mockRestore()
+    stderr.mockRestore()
+    shutdowns.length = 0
   }
 })

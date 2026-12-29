@@ -74,7 +74,7 @@ function riskNotes(files: string[]) {
   return notes
 }
 
-const { result, dependency, selectedBy } = await localChangePlan(
+const { result, dependency, selectedBy, mobileRuntimeSmoke } = await localChangePlan(
   parseListArg('--files'), parseListArg('--labels'), !process.argv.includes('--no-dependency-graph'),
 )
 const testSignalStatus = result.labels.includes('allow-missing-tests') ? 'OVERRIDDEN' : 'BLOCKING'
@@ -83,6 +83,9 @@ const signals = [
   ...coverageWarnings(result.files),
 ]
 const notes = riskNotes(result.files)
+if (mobileRuntimeSmoke) {
+  notes.push('CI runs the Linux x64 runtime smoke in mobile-checks with root and adapter dependencies.')
+}
 const plan: ImpactPlan = {
   schemaVersion: 1,
   changedFiles: result.files.length,

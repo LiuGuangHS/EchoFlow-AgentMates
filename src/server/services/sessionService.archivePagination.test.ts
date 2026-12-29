@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import type { NonSharedBuffer } from 'node:buffer'
 import * as fsSync from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { access, appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -355,16 +356,28 @@ test.each(['complete', 'incomplete index', 'failed overlay', 'lost index coverag
 
     const readDir = spyOn(fs, 'readdir')
     const resolvePath = fs.realpath
-    const realpath = spyOn(fs, 'realpath').mockImplementation(async file => {
+    function resolveForScenario(file: fsSync.PathLike, options: fsSync.BufferEncodingOption): Promise<NonSharedBuffer>
+    function resolveForScenario(file: fsSync.PathLike, options?: fsSync.EncodingOption): Promise<string>
+    async function resolveForScenario(file: fsSync.PathLike, options?: fsSync.EncodingOption | fsSync.BufferEncodingOption) {
       if (scenario === 'lost index coverage' && file === join(root, 'projects')) hasCoverage = false
       if (scenario === 'failed overlay' && file === failedPath) throw new Error('Fixture overlay read failed')
-      return resolvePath(file)
-    })
+      const encoding = typeof options === 'object' ? options?.encoding : options
+      if (encoding === 'buffer') return resolvePath(file, 'buffer')
+      return resolvePath(file, encoding)
+    }
+    const realpath = spyOn(fs, 'realpath').mockImplementation(resolveForScenario)
     try {
       const page = await service.listSessions({ project })
       if (emptyProject) expect(page).toEqual({ total: 0, sessions: [] })
       else expect(page).toMatchObject({ total: 1, sessions: [{ id: firstUseId(0) }] })
       expect(readDir.mock.calls.length > 0).toBe(scenario !== 'complete')
+      if (scenario === 'failed overlay') expect(realpath).toHaveBeenCalledWith(failedPath)
+      if (scenario === 'lost index coverage') expect(hasCoverage).toBe(false)
+      if (scenario === 'complete') {
+        expect(await fs.realpath(root, 'buffer')).toEqual(await resolvePath(root, 'buffer'))
+        expect(await fs.realpath(root, { encoding: 'buffer' })).toEqual(await resolvePath(root, { encoding: 'buffer' }))
+        expect(await fs.realpath(root, 'hex')).toBe(await resolvePath(root, 'hex'))
+      }
     } finally { realpath.mockRestore(); readDir.mockRestore() }
   },
 )

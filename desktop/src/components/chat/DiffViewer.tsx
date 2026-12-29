@@ -1,15 +1,19 @@
+import { useMemo } from 'react'
 import ReactDiffViewer, { DiffMethod } from 'react-diff-viewer-continued'
-import { Highlight, type PrismTheme } from 'prism-react-renderer'
+import { Highlight } from 'prism-react-renderer'
+import { codePrismTheme } from '@/theme/codePrismTheme'
 import { FileCode } from 'lucide-react'
 import { DetailCopyButton } from '@/components/chat/ChatDetailActions'
 import { useTranslation } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
-import { countDiffLines } from './toolCallPresentation'
+import { countDiffLines, type DiffLineCounts } from './toolCallPresentation'
+import { MAX_HIGHLIGHT_LINE_LENGTH, MAX_PREVIEW_CHARS } from './toolTextPreview'
 
-type Props = {
+export type DiffViewerProps = {
   filePath: string
   oldString: string
   newString: string
+  counts?: DiffLineCounts | null
 }
 
 function inferLanguage(filePath: string): string {
@@ -24,33 +28,10 @@ function inferLanguage(filePath: string): string {
   return langMap[ext ?? ''] || 'text'
 }
 
-/** Shared warm syntax theme — must stay in sync with CodeViewer */
-const warmSyntaxTheme: PrismTheme = {
-  plain: {
-    color: 'var(--color-code-fg)',
-    backgroundColor: 'transparent',
-  },
-  styles: [
-    { types: ['comment', 'prolog', 'doctype', 'cdata'], style: { color: 'var(--color-code-comment)' } },
-    { types: ['string', 'attr-value', 'template-string'], style: { color: 'var(--color-code-string)' } },
-    { types: ['keyword', 'selector', 'important', 'atrule'], style: { color: 'var(--color-code-keyword)' } },
-    { types: ['function'], style: { color: 'var(--color-code-function)' } },
-    { types: ['tag'], style: { color: 'var(--color-code-keyword)' } },
-    { types: ['number', 'boolean'], style: { color: 'var(--color-code-number)' } },
-    { types: ['operator'], style: { color: 'var(--color-code-fg)' } },
-    { types: ['punctuation'], style: { color: 'var(--color-code-punctuation)' } },
-    { types: ['variable', 'parameter'], style: { color: 'var(--color-code-fg)' } },
-    { types: ['property', 'attr-name'], style: { color: 'var(--color-code-property)' } },
-    { types: ['builtin', 'class-name', 'constant', 'symbol'], style: { color: 'var(--color-code-type)' } },
-    { types: ['regex'], style: { color: 'var(--color-primary-container)' } },
-    { types: ['inserted'], style: { color: 'var(--color-code-inserted)' } },
-    { types: ['deleted'], style: { color: 'var(--color-code-deleted)' } },
-  ],
-}
-
 function highlightSyntax(str: string, language: string) {
+  if (str.length > MAX_HIGHLIGHT_LINE_LENGTH) return <>{str}</>
   return (
-    <Highlight theme={warmSyntaxTheme} code={str} language={language}>
+    <Highlight theme={codePrismTheme} code={str} language={language}>
       {({ tokens, getTokenProps }) => (
         <>
           {tokens.map((line, i) => (
@@ -88,7 +69,7 @@ const diffPalette = {
   codeFoldGutterBackground: 'var(--color-surface-container)',
   codeFoldBackground: 'var(--color-surface-container)',
   emptyLineBackground: 'var(--color-surface-container-lowest)',
-  gutterColor: 'var(--color-text-tertiary)',
+  gutterColor: 'var(--color-text-secondary)',
   addedGutterColor: 'var(--color-diff-added-text)',
   removedGutterColor: 'var(--color-diff-removed-text)',
   codeFoldContentColor: 'var(--color-text-tertiary)',
@@ -121,6 +102,8 @@ const diffStyles = {
     minWidth: '36px',
     fontSize: '12px',
     fontVariantNumeric: 'tabular-nums',
+    // The renderer otherwise halves line number opacity until mouse hover.
+    pre: { opacity: 1 },
   },
   marker: {
     padding: '0 6px',
@@ -131,17 +114,33 @@ const diffStyles = {
   },
 }
 
+export function DiffCounts({ counts, additionsOnly }: { counts: DiffLineCounts | null; additionsOnly?: boolean }) {
+  const t = useTranslation()
+  if (!counts) {
+    return <span className="shrink-0 text-xs text-[var(--color-text-secondary)]">{t('chat.diffCountUnavailable')}</span>
+  }
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[12px] tabular-nums">
+      <span className="text-[var(--color-diff-added-text)]">+{counts.additions}</span>
+      {additionsOnly ? null : <span className="text-[var(--color-diff-removed-text)]">−{counts.deletions}</span>}
+    </span>
+  )
+}
+
 /**
  * A file change as a block: a 32px head (path, `+N −N`, copy path) over a
  * unified diff with old/new line numbers.
  */
-export function DiffViewer({ filePath, oldString, newString }: Props) {
+export function DiffViewer({ filePath, oldString, newString, counts }: DiffViewerProps) {
   const t = useTranslation()
   const theme = useUIStore((state) => state.theme)
   const language = inferLanguage(filePath)
-  const { additions, deletions } = countDiffLines(oldString, newString)
-  // Split so a long absolute path gives way from the left: the directory
-  // truncates, the file name never does.
+  const plain = oldString.length + newString.length > MAX_PREVIEW_CHARS
+  const totals = useMemo(
+    () => counts === undefined ? countDiffLines(oldString, newString) : counts,
+    [counts, oldString, newString],
+  )
+  // Give the file name the full path column before truncating it.
   const slash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
   const directory = slash >= 0 ? filePath.slice(0, slash + 1) : ''
   const fileName = slash >= 0 ? filePath.slice(slash + 1) : filePath
@@ -151,21 +150,15 @@ export function DiffViewer({ filePath, oldString, newString }: Props) {
       data-diff-block=""
       className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]"
     >
-      <div className="flex h-8 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container)] pl-2.5 pr-1.5 text-[12px]">
+      <div className="flex min-h-8 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container)] pl-2.5 pr-1.5 text-[12px] [[data-touch-h5]_&>button]:min-h-11 [[data-touch-h5]_&>button]:min-w-11">
         <FileCode size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
         <span className="flex min-w-0 font-mono text-[12px]" title={filePath}>
           {directory ? <span className="min-w-0 truncate text-[var(--color-text-tertiary)]">{directory}</span> : null}
-          <span className="shrink-0 text-[var(--color-text-primary)]">{fileName}</span>
+          <span className="max-w-full shrink-0 truncate text-[var(--color-text-primary)]">{fileName}</span>
         </span>
-        <span className="flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-          <span className="text-[var(--color-diff-added-text)]">+{additions}</span>
-          <span className="text-[var(--color-diff-removed-text)]">−{deletions}</span>
-        </span>
+        <DiffCounts counts={totals} />
         <span className="flex-1" />
-        <DetailCopyButton
-          text={`--- ${filePath}\n+++ ${filePath}`}
-          label={t('chat.copyPath')}
-        />
+        <DetailCopyButton text={filePath} label={t('chat.copyPath')} />
       </div>
 
       <div className="max-h-[340px] overflow-auto">
@@ -174,7 +167,7 @@ export function DiffViewer({ filePath, oldString, newString }: Props) {
           newValue={newString}
           splitView={false}
           compareMethod={DiffMethod.WORDS}
-          renderContent={(str) => highlightSyntax(str, language)}
+          renderContent={plain ? undefined : (str) => highlightSyntax(str, language)}
           hideLineNumbers={false}
           hideSummary
           styles={diffStyles}

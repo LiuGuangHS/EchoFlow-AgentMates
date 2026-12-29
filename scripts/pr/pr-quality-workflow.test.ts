@@ -518,6 +518,22 @@ describe('PR quality workflow', () => {
     expect(result.status, result.stdout + result.stderr).toBe(scenario.exit)
   })
 
+  test('the selected Linux mobile runtime smoke uses frozen adapter dependencies and blocks mobile-checks', () => {
+    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
+    expect(jobs['scope-plan'].outputs?.mobile_runtime_smoke).toBe('${{ steps.policy.outputs.mobile_runtime_smoke }}')
+    const job = jobs['mobile-checks']
+    expect(job['runs-on']).toBe('ubuntu-latest')
+    const steps = job.steps ?? []
+    const install = steps.findIndex(step => step['working-directory'] === 'adapters' && step.run === 'bun install --frozen-lockfile')
+    const smoke = steps.findIndex(step => step.run === 'bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts')
+    expect(install).toBeGreaterThanOrEqual(0)
+    expect(smoke).toBeGreaterThan(install)
+    for (const step of [steps[install], steps[smoke]]) {
+      expect(step.if).toBe("needs.scope-plan.outputs.mobile_runtime_smoke != 'false'")
+      expect(step['continue-on-error']).toBeUndefined()
+    }
+  })
+
   test('mobile checks install frozen dependencies and run the isolated local entry point', () => {
     const workflow = readFileSync('.github/workflows/pr-quality.yml', 'utf8')
     const jobs = workflowJobs(workflow)

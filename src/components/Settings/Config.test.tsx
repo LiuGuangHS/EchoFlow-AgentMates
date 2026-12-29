@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import React from 'react'
-import { render } from 'ink'
-import { PassThrough } from 'node:stream'
+import { renderTestTerminal } from '../../../tests/fixtures/terminal.js'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -70,10 +70,23 @@ test('list Escape belongs to Config and restores project instructions', async ()
       }
     }),
   )
-  const app = render(<React.Suspense fallback={null}><Config context={{ options: { mcpClients: [] } } as any} onClose={value => { closed = value }} setTabsHidden={() => {}} onIsSearchModeChange={value => { ownsEsc = value }} /></React.Suspense>, {
-    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), exitOnCtrlC: false, patchConsole: false,
-  })
   try {
+    const context = createToolUseContext(state)
+    await using app = renderTestTerminal(
+      <React.Suspense fallback={null}>
+        <Config
+          context={{
+            ...context,
+            options: { ...context.options, theme: 'dark', ideInstallationStatus: null },
+            setMessages: update => { context.messages = update(context.messages) },
+            onChangeAPIKey: () => {},
+          }}
+          onClose={value => { closed = value }}
+          setTabsHidden={() => {}}
+          onIsSearchModeChange={value => { ownsEsc = value }}
+        />
+      </React.Suspense>,
+    )
     await new Promise(resolve => setTimeout(resolve, 350))
     keyDown({ key: 'return', preventDefault() {} })
     await tick()
@@ -87,7 +100,6 @@ test('list Escape belongs to Config and restores project instructions', async ()
     expect(instructions.getInstructionFilesModeFromSettings(user)).toBe('claude-md-or-agents-md')
     expect(user.pluginConfigs['agents-md@builtin'].options.sibling).toBe(true)
   } finally {
-    app.unmount()
     for (const spy of spies.reverse()) spy.mockRestore()
     if (oldHome === undefined) delete process.env.HOME
     else process.env.HOME = oldHome

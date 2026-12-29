@@ -13,6 +13,7 @@ import { useFocusedResource } from '../core/useFocusedResource'
 import { latestCheckpoint, translateReason } from '../core/changesView'
 import { EmptyState, FloatingButton, Icon, InlineError, Loading, TextButton, useColors } from '../ui/kit'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
+import { openWorkspaceFile } from '../ui/navigation'
 import { useCheckpointFileSummaries } from '../ui/results/hooks'
 import { checkpointLists, sessionKey } from '../ui/results/resultsCache'
 import {
@@ -145,8 +146,7 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
       pathname: '/diff',
       params: { id, host: hostId, source: 'turn', target: latest.target.targetUserMessageId, path },
     })
-  const openFile = (path: string) =>
-    router.push({ pathname: '/file', params: { id, host: hostId, path } })
+  const openFile = (path: string) => openWorkspaceFile(hostId, id, path)
   const openChanges = () => router.push({ pathname: '/changes', params: { id, host: hostId } })
   const openWorkspace = () => router.push({ pathname: '/workspace', params: { id, host: hostId } })
 

@@ -1,7 +1,9 @@
 import { api } from './client'
+import type { LocalMarketUninstall } from '../types/skill'
 import type {
   MarketFileContent,
   MarketInstalledFilter,
+  MarketInstallReview,
   MarketListResponse,
   MarketScope,
   MarketSecurityFilter,
@@ -23,6 +25,8 @@ export type MarketListParams = {
   cursor?: string
   limit?: number
 }
+
+export type MarketUninstall = { uninstallToken: string; owner?: string; local?: boolean }
 
 export const marketApi = {
   list: (params: MarketListParams = {}) => {
@@ -59,17 +63,34 @@ export const marketApi = {
       { timeout: 30_000 },
     ),
 
-  install: (id: string, owner?: string) =>
+  install: (id: string, owner?: string, review?: MarketInstallReview) =>
     api.post<{ ok: boolean; installedPath: string; skill: NormalizedSkill }>(
       '/api/market/install',
-      owner ? { id, owner } : { id },
+      { id, ...(owner ? { owner } : {}), ...review },
       { timeout: 120_000 },
     ),
 
-  uninstall: (id: string) =>
-    api.post<{ ok: boolean; removedPath: string; skill: NormalizedSkill | null }>(
-      '/api/market/uninstall',
-      { id },
+  uninstall: async (id: string, confirmation?: MarketUninstall, options?: { refresh?: boolean }) => {
+    const needsOwner = id.startsWith('clawhub:') && !confirmation?.local
+    if (!confirmation?.uninstallToken || (needsOwner ? !confirmation.owner : confirmation.owner !== undefined)) {
+      throw new Error('Missing skill uninstall confirmation')
+    }
+    return api.post<{ ok: boolean; removedPath: string; skill: NormalizedSkill | null }>(
+      options?.refresh === false ? '/api/market/uninstall?refresh=false' : '/api/market/uninstall',
+      {
+        id,
+        ...(confirmation.owner ? { owner: confirmation.owner } : {}),
+        ...(confirmation.local ? { local: true } : {}),
+        uninstallToken: confirmation.uninstallToken,
+      },
+      { timeout: 30_000 },
+    )
+  },
+
+  uninstallLocal: ({ dirName, instanceId }: LocalMarketUninstall) =>
+    api.post<{ ok: true; removedPath: string }>(
+      '/api/market/uninstall-local',
+      { dirName, instanceId },
       { timeout: 30_000 },
     ),
 

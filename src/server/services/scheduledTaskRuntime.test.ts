@@ -159,6 +159,30 @@ describe('scheduled task persistence', () => {
     expect(await fs.readFile(file, 'utf8')).toBe('{unfinished')
   })
 
+  test.each([
+    Buffer.from('{"schemaVersion":2,"tasks":{"next":true}}'),
+    Buffer.from('{"schemaVersion":1,"tasks":null,"keep":true}'),
+    Buffer.concat([Buffer.from('{"tasks":[],"keep":"'), Buffer.from([0xff]), Buffer.from('"}')]),
+  ])('cannot replace an unrecognized task file with a new reminder (%#)', async original => {
+    const file = path.join(directory, 'scheduled_tasks.json')
+    await fs.writeFile(file, original)
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toHaveLength(1)
+    await expect(task()).rejects.toThrow(/read scheduled tasks/)
+    expect(await fs.readFile(file)).toEqual(original)
+  })
+
+  test('upgrades a PowerShell task document and preserves its byte-exact backup', async () => {
+    const file = path.join(directory, 'scheduled_tasks.json')
+    const original = Buffer.from('\uFEFF{"tasks":[],"extension":true}')
+    await fs.writeFile(file, original)
+    expect((await ensurePersistentStorageUpgraded()).failures).toEqual([])
+    const backup = (await fs.readdir(directory)).find(name => name.startsWith('scheduled_tasks.json.bak-'))
+    expect(await fs.readFile(path.join(directory, backup!))).toEqual(original)
+    await task()
+    expect(JSON.parse(await fs.readFile(file, 'utf8')).extension).toBe(true)
+  })
+
   test('future or malformed task schema is never rewritten or consumed', async () => {
     const file = path.join(directory, 'scheduled_tasks.json')
     const original = JSON.stringify({
@@ -313,6 +337,112 @@ describe('session execution', () => {
     release()
     await runPromise
     expect((await service.getTask(created.id))?.scheduleState).toBe('completed')
+  })
+
+  test.each(['original', 'equivalent offset'])('resending the %s one-shot during execution cannot cause another delivery', async variant => {
+    const created = await task()
+    const schedule = variant === 'original' ? created.schedule
+      : { kind: 'once' as const, runAt: '2099-01-01T09:00:00+08:00', timeZone: 'Asia/Taipei' }
+    let calls = 0
+    install({ canStart: async () => true, execute: async () => {
+      if (++calls === 1) await service.updateTask(created.id, { name: 'Edited', schedule })
+      return { status: 'completed' }
+    } })
+    const run = await scheduler.executeTask(created)
+    expect(run.status).toBe('completed')
+    await new CronScheduler(service).tick(new Date('2099-01-01T01:00:01Z'))
+    await migrationMaintenance.drain()
+    expect(calls).toBe(1)
+    const done = await service.getTask(created.id)
+    expect(done).toMatchObject({ name: 'Edited', schedule, scheduleState: 'completed', completedAt: run.completedAt })
+    expect(done?.scheduleAnchorAt).toBe(created.scheduleAnchorAt)
+    const edited = await service.updateTask(created.id, { schedule: created.schedule })
+    expect(edited).toMatchObject({ completedAt: run.completedAt, scheduleState: 'completed' })
+    await expect(service.updateTask(created.id, { enabled: true })).rejects.toMatchObject({ statusCode: 400 })
+    expect((await scheduler.executeTask(edited)).status).toBe('completed')
+    expect(calls).toBe(2)
+    expect(await service.getTask(created.id)).toMatchObject({ enabled: false, completedAt: run.completedAt })
+  })
+
+  test('an in-flight one-shot cannot retire an explicitly rescheduled occurrence', async () => {
+    const created = await task()
+    const schedule = { kind: 'once' as const, runAt: '2099-01-01T02:00:00Z', timeZone: 'UTC' }
+    let calls = 0
+    install({ canStart: async () => true, execute: async () => {
+      if (++calls === 1) await service.updateTask(created.id, { schedule, enabled: true })
+      return { status: 'completed' }
+    } })
+    const run = await scheduler.executeTask(created)
+    const moved = await service.getTask(created.id)
+    expect(moved).toMatchObject({ scheduleState: 'active', nextRunAt: Date.parse(schedule.runAt) })
+    expect(moved?.scheduleAnchorAt).toBeGreaterThan(Date.parse(run.startedAt))
+    await scheduler.tick(new Date('2099-01-01T01:00:01Z'))
+    await migrationMaintenance.drain()
+    expect(calls).toBe(1)
+    await scheduler.tick(new Date(schedule.runAt))
+    await migrationMaintenance.drain()
+    expect(calls).toBe(2)
+    expect((await service.getTask(created.id))?.scheduleState).toBe('completed')
+    const recurring = await service.updateTask(created.id, {
+      schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' }, enabled: true,
+    })
+    expect(recurring).toMatchObject({ scheduleState: 'active', recurring: true, cron: '0 9 * * *' })
+    expect(recurring.completedAt).toBeUndefined()
+    expect(recurring.nextRunAt).toBeGreaterThan(Date.now())
+  })
+
+  test('pausing an admitted one-shot cannot rearm it before or after completion', async () => {
+    const created = await task()
+    let resumeError: unknown
+    install({ canStart: async () => true, execute: async () => {
+      await service.updateTask(created.id, { enabled: false })
+      await service.updateTask(created.id, { enabled: true }).catch(error => { resumeError = error })
+      return { status: 'completed' }
+    } })
+    const run = await scheduler.executeTask(created)
+    expect(run.status).toBe('completed')
+    expect(resumeError).toMatchObject({ statusCode: 409 })
+    expect(await service.getTask(created.id)).toMatchObject({ scheduleState: 'completed', completedAt: run.completedAt })
+    await expect(service.updateTask(created.id, { enabled: true })).rejects.toMatchObject({ statusCode: 400 })
+  })
+
+  test('resuming a one-shot started in the same millisecond as a replan cannot cause a third delivery', async () => {
+    setSystemTime(new Date('2029-01-01T00:00:00Z'))
+    try {
+      const created = await task()
+      const schedule = { kind: 'once' as const, runAt: '2099-01-01T02:00:00Z', timeZone: 'UTC' }
+      let calls = 0
+      install({ canStart: async () => true, execute: async () => {
+        calls++
+        if (calls === 2) {
+          await service.updateTask(created.id, { enabled: false })
+          setSystemTime(new Date('2029-01-01T00:00:03Z'))
+          await service.updateTask(created.id, { enabled: true })
+        }
+        return { status: 'completed' }
+      } })
+      await scheduler.executeTask(created)
+      const moved = await service.updateTask(created.id, { schedule, enabled: true })
+      const rerun = await scheduler.executeTask(moved)
+      expect(rerun.status).toBe('completed')
+      await scheduler.tick(new Date(schedule.runAt))
+      await migrationMaintenance.drain()
+      expect(calls).toBe(2)
+      expect((await service.getTask(created.id))?.completedAt).toBe(rerun.completedAt)
+    } finally {
+      setSystemTime()
+    }
+  })
+
+  test('an explicit run of an already paused one-shot leaves the original pause resumable', async () => {
+    const created = await task()
+    const paused = await service.updateTask(created.id, { enabled: false })
+    install({ canStart: async () => true, execute: async () => ({ status: 'completed' }) })
+    const run = await scheduler.executeTask(paused)
+    expect(run.status).toBe('completed')
+    expect(await service.getTask(created.id)).toMatchObject({ scheduleState: 'paused', lastFiredAt: run.startedAt })
+    const resumed = await service.updateTask(created.id, { enabled: true })
+    expect(resumed).toMatchObject({ scheduleState: 'active', nextRunAt: created.nextRunAt })
   })
 
   test('pausing during host startup revokes delivery without stopping unrelated turns', async () => {

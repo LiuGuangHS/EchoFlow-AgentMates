@@ -84,9 +84,14 @@ const desktopNativeExactPaths = new Set([
   ...macEntitlements,
   'bun.lock',
   'package.json',
+  // Desktop storage migration transitively imports WhatsApp and its dependencies.
+  'adapters/bun.lock',
+  'adapters/package.json',
   'desktop/bun.lock',
   'desktop/package.json',
   'desktop/package-lock.json',
+  // Electron inherits the renderer's compiler options.
+  'desktop/tsconfig.json',
   'desktop/electron/tsconfig.json',
   'desktop/scripts/build-macos-arm64.sh',
   'desktop/scripts/build-windows-x64.ps1',
@@ -107,6 +112,28 @@ const desktopWebExactPaths = new Set([
   'desktop/tsconfig.node.json',
   'desktop/vite.config.ts',
   'desktop/vitest.config.ts',
+])
+
+const sharedRuntimeInputs = [
+  'scripts/quality-gate/compiled-cli-zip.ts',
+  'scripts/whatsapp-runtime.ts',
+]
+
+// Bun.build takes the launcher by path. Only direct changes to the build,
+// its frozen packages and the smoke itself need a compiled Linux host.
+const mobileRuntimeInputs = new Set([
+  ...sharedRuntimeInputs,
+  'package.json',
+  'bun.lock',
+  'adapters/package.json',
+  'adapters/bun.lock',
+  'desktop/sidecars/launcherRouting.ts',
+  'mobile/plugins/localRuntimeArtifact.js',
+  'scripts/mobile-runtime.ts',
+  'scripts/build-mobile-runtime.ts',
+  'scripts/quality-gate/mock-llm/mobileRuntime.ts',
+  'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts',
+  'scripts/quality-gate/mock-llm/mobileScenario.ts',
 ])
 
 const dedicatedLogin = 'desktop/src/components/settings/EchoFlowAPIOfficialLogin'
@@ -231,6 +258,16 @@ const agentFlowPrefixes = [
 ]
 
 const persistencePrefixes = [
+  'src/shared/brandCompatibility',
+  'src/utils/sessionArchiveData',
+  'src/utils/sessionArchiveStore',
+  'src/utils/sessionMessageInbox.ts',
+  'src/utils/sessionStorage.ts',
+  'src/utils/lockfile.ts',
+  'src/utils/jsonRead.ts',
+  'src/utils/statsCache',
+  'src/utils/swarm/teamPlanStore',
+  'src/utils/teammateMailbox',
   'src/utils/echoFlowConfigRoot',
   'src/utils/envUtils',
   'src/utils/env.ts',
@@ -249,9 +286,29 @@ const persistencePrefixes = [
   'src/server/migrationRuntimeApi',
   'src/services/api/traceCapture',
   'src/services/openaiAuth/storage',
+  'src/server/api/models.ts',
+  'src/server/api/sessions.ts',
+  'src/server/api/remoteHost.ts',
   'src/server/services/storageConsumers',
+  'src/server/services/cronService.ts',
+  'src/server/services/connectorService.ts',
+  'src/server/services/connectorsPersistence',
+  'src/server/services/echoflowApiService',
+  'src/server/services/managedSettingsService',
+  'src/server/services/providerService.ts',
+  'src/server/services/providerSettingsCommit.ts',
+  'src/server/services/providerRuntimeEnv.ts',
+  'src/server/services/recoverableJsonFile.ts',
+  'src/server/services/remoteHostSkillSync.ts',
+  'src/server/services/sessionService.ts',
+  'src/server/services/settingsService.ts',
+  'src/server/services/scheduledTaskFileLock.ts',
+  'src/server/services/scheduledTaskMigrations',
+  'src/server/services/scheduledTaskRuntime.ts',
   'src/server/services/localIndex/',
   'src/server/services/teamService',
+  'src/server/services/teamPlanService.ts',
+  'src/server/services/teamPlanRuntime.ts',
   'src/server/__tests__/teams',
   'src/server/services/sessionCollaboration',
   'src/server/services/doctorService',
@@ -273,6 +330,12 @@ const persistencePrefixes = [
   'desktop/electron/services/dataMigration',
   'desktop/electron/services/echoFlowDataRoot',
   'desktop/electron/services/migrationCredentials',
+  'desktop/electron/services/idlePowerPersistence',
+  'desktop/electron/services/localePreference',
+  'desktop/electron/services/nativeAppearance',
+  'desktop/electron/services/publicAccess',
+  'desktop/electron/services/terminal.ts',
+  'desktop/electron/services/windows.ts',
   'desktop/sidecars/installerStorageRecovery',
   'scripts/issue-router/',
   '.agents/workflows/issue-router.md',
@@ -280,21 +343,31 @@ const persistencePrefixes = [
   'src/server/__tests__/persistence-upgrade',
   'src/server/services/desktopUiPreferencesService',
   'src/server/__tests__/desktop-ui-preferences',
+  'desktop/src/i18n/locale.ts',
+  'desktop/src/lib/appZoom.ts',
+  'desktop/src/lib/chatAppearance.ts',
+  'desktop/src/lib/desktopRuntime.ts',
+  'desktop/src/lib/preventSleepPreference.ts',
   'desktop/src/lib/persistenceMigrations',
   'desktop/src/lib/legacyPreferenceMigration.ts',
   'desktop/src/lib/tabBehavior.ts',
   'desktop/src/lib/workspace/persistence.ts',
+  'desktop/src/lib/workspace/persistenceBridge.ts',
   'desktop/src/pages/EmptySession.tsx',
   'desktop/src/stores/openTargetStore.ts',
   'desktop/src/stores/powerSettingsStore.ts',
   'desktop/src/stores/sessionRuntimeStore.ts',
+  'desktop/src/stores/settingsStore.ts',
   'desktop/src/stores/tabBehaviorStore.ts',
   'desktop/src/stores/tabStore.ts',
+  'desktop/src/stores/uiStore.ts',
+  'desktop/src/theme/systemAppearance.ts',
+  'scripts/pr/contract-tests.ts',
   'scripts/quality-gate/persistence-upgrade',
 ]
 
-const rootTestInputs = new Set(['bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])
-const rootSupportPrefixes = ['runtime/', 'tests/', 'stubs/', 'fixtures/']
+const rootTestInputs = new Set(['package.json', 'bun.lock', 'bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])
+const rootSupportPrefixes = ['runtime/', 'tests/', 'stubs/', 'fixtures/', 'patches/']
 const windowsInstallerInputs = new Set(['desktop/build/build-scope.cmd', 'desktop/build/installer-scope.cpp'])
 
 const policyPrefixes = [
@@ -333,7 +406,6 @@ const policyExactPaths = new Set([
   'CONTRIBUTING.md',
   'docs/en/internals/contributing.md',
   'docs/internals/contributing.md',
-  'package.json',
   'brand/product.json',
   'brand/README.md',
   'scripts/pr/brand-policy-audit.ts',
@@ -553,8 +625,7 @@ export function evaluateChangePolicy(
       file !== 'desktop/sidecars/installerStorageRecovery.test.ts') ||
     /^desktop\/[^/]+\.test\.[cm]?[jt]sx?$/.test(file) || desktopWebExactPaths.has(file)
   ))
-  const touchesSharedRuntime = changedSet.has('scripts/quality-gate/compiled-cli-zip.ts') ||
-    changedSet.has('scripts/whatsapp-runtime.ts')
+  const touchesSharedRuntime = sharedRuntimeInputs.some(file => changedSet.has(file))
   const touchesDesktopNative = touchesSharedRuntime || selectionFiles.some((file) => (
     // The directory package reads the worker and its lockfile by path in directory-harness.mjs.
     nativeWorkerExactPaths.has(file) ||
@@ -621,7 +692,7 @@ export function evaluateChangePolicy(
     checks: {
       desktop: touchesDesktopWeb,
       // The smoke shares its mock server and sandbox with unrelated suites.
-      mobile: touchesSharedRuntime || changedSet.has('scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') || selectionFiles.some((file) => (
+      mobile: files.some(file => mobileRuntimeInputs.has(file)) || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === 'package.json' || file === 'bun.lock' ||
@@ -789,10 +860,11 @@ export function buildChangePlan(files: string[], labels: string[], options: {
   for (const key of Object.keys(result.checks) as Check[]) {
     if (result.checks[key]) selectedBy[key] = direct[key] ? 'path' : dependency.degraded ? 'fallback' : 'importer'
   }
-  return { result, dependency, selectedBy, skillTests, swift: requiresSwift(result, dependency.dependents) }
+  const mobileRuntimeSmoke = dependency.degraded || result.files.some(file => mobileRuntimeInputs.has(file))
+  return { result, dependency, selectedBy, skillTests, mobileRuntimeSmoke, swift: requiresSwift(result, dependency.dependents) }
 }
 
-function writeGithubOutputs({ result, skillTests, swift, selectedBy }: ReturnType<typeof buildChangePlan>) {
+function writeGithubOutputs({ result, skillTests, mobileRuntimeSmoke, swift, selectedBy }: ReturnType<typeof buildChangePlan>) {
   const outputPath = process.env.GITHUB_OUTPUT
   if (!outputPath) {
     return
@@ -808,6 +880,7 @@ function writeGithubOutputs({ result, skillTests, swift, selectedBy }: ReturnTyp
     cli_core_override: result.cliCoreOverride ?? '',
     desktop_checks: String(result.checks.desktop),
     mobile_checks: String(result.checks.mobile),
+    mobile_runtime_smoke: String(mobileRuntimeSmoke),
     server_checks: String(result.checks.server),
     skill_tests: String(skillTests),
     swift_checks: String(swift),
@@ -868,7 +941,7 @@ if (import.meta.main) {
     console.log('  Independent skill test: running the complete skills module in place of server shards and agent E2E.')
   }
   console.log(formatSummary(result))
-  console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift)
+  console.log('  Workflow checks: skill-tests=' + skillTests + ', swift=' + swift + ', mobile-runtime-smoke=' + plan.mobileRuntimeSmoke)
   console.log(`  Dependent files: ${dependency.dependents.length}${dependency.degraded ? ' (degraded fallback)' : ''}`)
   console.log('  Selection reasons:', JSON.stringify(plan.selectedBy))
   writeGithubOutputs(plan)

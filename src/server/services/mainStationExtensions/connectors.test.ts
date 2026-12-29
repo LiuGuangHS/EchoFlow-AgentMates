@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from '../../__tests__/helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -51,7 +52,7 @@ afterEach(async () => {
 
 function stubClient(bodyByPath: Record<string, unknown>) {
   const calls: Array<{ url: string; auth: string | null }> = []
-  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     calls.push({ url, auth: new Headers(init?.headers).get('authorization') })
     const parsed = new URL(url)
@@ -59,7 +60,7 @@ function stubClient(bodyByPath: Record<string, unknown>) {
     const found = bodyByPath[key] ?? bodyByPath[parsed.pathname]
     if (!found) return Response.json({ success: false }, { status: 404 })
     return Response.json({ success: true, data: found })
-  }) as typeof fetch
+  }))
   return { client: new MainStationContentClient(async () => 'sk-test-fixture', 'https://station.test'), calls }
 }
 

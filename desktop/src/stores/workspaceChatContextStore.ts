@@ -30,31 +30,29 @@ type WorkspaceChatContextStore = {
   clearSession: (sessionId: string) => void
 }
 
-function makeReferenceId(reference: Omit<WorkspaceChatReference, 'id'>) {
-  const linePart = reference.lineStart
-    ? `${reference.lineStart}-${reference.lineEnd ?? reference.lineStart}`
-    : reference.messageId ?? 'file'
-  const notePart = (reference.note?.trim() || reference.quote?.trim() || '').slice(0, 48)
-  const diffPart = reference.kind === 'code-comment'
-    ? `${reference.diffSide ?? ''}:${reference.hunkId ?? ''}:`
-    : ''
-  return `${reference.kind}:${reference.path}:${diffPart}${linePart}:${notePart}`
+function makeReferenceId(preferred: string | undefined, used: Set<string>) {
+  if (preferred && !used.has(preferred)) return preferred
+  // HTTP previews may lack randomUUID. IDs only have to be unique within this tray.
+  const base = globalThis.crypto?.randomUUID?.() ?? 'workspace-reference'
+  let id: string = base
+  for (let suffix = 1; used.has(id); suffix++) id = `${base}-${suffix}`
+  return id
 }
 
-function getReferenceDedupKey(reference: WorkspaceChatReference) {
-  if (reference.kind === 'file') return `${reference.kind}:${reference.path}`
-  return [
+function getReferenceDedupKey(reference: Omit<WorkspaceChatReference, 'id'>) {
+  // Plain files match by path. A restored file can also carry a document annotation.
+  return JSON.stringify([
     reference.kind,
     reference.path,
     reference.messageId ?? '',
     reference.sourceRole ?? '',
     reference.lineStart ?? '',
     reference.lineEnd ?? '',
-    reference.kind === 'code-comment' ? reference.diffSide ?? '' : '',
-    reference.kind === 'code-comment' ? reference.hunkId ?? '' : '',
+    reference.diffSide ?? '',
+    reference.hunkId ?? '',
     reference.note?.trim() ?? '',
     reference.quote?.trim() ?? '',
-  ].join(':')
+  ])
 }
 
 export function formatWorkspaceReferenceLocation(reference: WorkspaceChatReference) {
@@ -149,18 +147,26 @@ export const useWorkspaceChatContextStore = create<WorkspaceChatContextStore>((s
 
   addReference: (sessionId, input) =>
     set((state) => {
-      const reference: WorkspaceChatReference = {
-        ...input,
-        id: input.id ?? makeReferenceId(input),
-      }
       const existing = state.referencesBySession[sessionId] ?? []
-      const nextKey = getReferenceDedupKey(reference)
-      const withoutDuplicate = existing.filter((item) => getReferenceDedupKey(item) !== nextKey)
+      const nextKey = getReferenceDedupKey(input)
+      const next: WorkspaceChatReference[] = []
+      const used = new Set<string>()
+      let preferredId = input.id
+      for (const item of existing) {
+        if (getReferenceDedupKey(item) === nextKey) {
+          // Reattaching moves the same card to the end of the tray.
+          preferredId = item.id
+          continue
+        }
+        next.push(item)
+        used.add(item.id)
+      }
+      next.push({ ...input, id: makeReferenceId(preferredId, used) })
 
       return {
         referencesBySession: {
           ...state.referencesBySession,
-          [sessionId]: [...withoutDuplicate, reference],
+          [sessionId]: next,
         },
       }
     }),
@@ -168,10 +174,13 @@ export const useWorkspaceChatContextStore = create<WorkspaceChatContextStore>((s
   removeReference: (sessionId, referenceId) =>
     set((state) => {
       const existing = state.referencesBySession[sessionId] ?? []
+      // An older in-memory draft may already contain repeated IDs.
+      const index = existing.findIndex((reference) => reference.id === referenceId)
+      if (index === -1) return state
       return {
         referencesBySession: {
           ...state.referencesBySession,
-          [sessionId]: existing.filter((reference) => reference.id !== referenceId),
+          [sessionId]: existing.filter((_, position) => position !== index),
         },
       }
     }),

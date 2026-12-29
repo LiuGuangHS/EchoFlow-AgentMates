@@ -1,6 +1,13 @@
-import { describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, test } from 'bun:test'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../state/AppStateStore.js'
 
-process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY ?? 'test-key'
+const savedApiKey = process.env.ANTHROPIC_API_KEY
+process.env.ANTHROPIC_API_KEY = 'test-key'
+afterAll(() => {
+  if (savedApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
+  else process.env.ANTHROPIC_API_KEY = savedApiKey
+})
 
 const { builtInCommandNames } = await import('../commands.js')
 const { default: teamCommand } = await import('./team.js')
@@ -25,7 +32,8 @@ describe('/team command', () => {
   })
 
   test('turns an empty invocation into actionable help instead of a silent turn', async () => {
-    await expect(teamCommand.getPromptForCommand('', {} as never)).resolves.toEqual([
+    const context = createToolUseContext(getDefaultAppState())
+    await expect(teamCommand.getPromptForCommand('', context)).resolves.toEqual([
       {
         type: 'text',
         text: expect.stringContaining('/team <goal>'),
@@ -36,7 +44,7 @@ describe('/team command', () => {
   test('preserves the requested goal and directs the model through TeamCreate', async () => {
     const [prompt] = await teamCommand.getPromptForCommand(
       'audit authentication and fix the highest-risk issue',
-      {} as never,
+      createToolUseContext(getDefaultAppState()),
     )
 
     expect(prompt?.type).toBe('text')

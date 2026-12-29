@@ -7,6 +7,12 @@ test('new schedule defaults distinguish native settings from an explicit model s
     import assert from 'node:assert/strict'
     const React = require(${JSON.stringify(import.meta.resolve('react'))})
     let states = [], cursor = 0
+    function effect(run, deps) {
+      const i = cursor++
+      if (states[i] && deps?.every((value, index) => Object.is(value, states[i].deps?.[index]))) return
+      states[i]?.cleanup?.()
+      states[i] = { deps, cleanup: run() }
+    }
     mock.module(${JSON.stringify(import.meta.resolve('react'))}, () => ({
       ...React, default: React,
       useState(initial) {
@@ -15,14 +21,14 @@ test('new schedule defaults distinguish native settings from an explicit model s
         return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value }]
       },
       useRef(initial) { const i = cursor++; return states[i] ??= { current: initial } },
-      useEffect(effect, deps) {
-        const i = cursor++
-        if (states[i] && deps?.every((value, index) => Object.is(value, states[i].deps?.[index]))) return
-        states[i]?.cleanup?.()
-        states[i] = { deps, cleanup: effect() }
-      },
+      useEffect: effect, useLayoutEffect: effect,
     }))
-    mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({ View: 'View', TextInput: 'TextInput', ScrollView: 'ScrollView', Pressable: 'Pressable' }))
+    mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({ Platform: { OS: 'web' }, View: 'View', TextInput: 'TextInput', ScrollView: 'ScrollView', Pressable: 'Pressable' }))
+    mock.module(${JSON.stringify(import.meta.resolve('expo-crypto'))}, () => ({
+      randomUUID: () => { throw Error('native UUID on web') },
+      getRandomValues: () => { throw Error('native random bytes on web') },
+    }))
+    Object.defineProperty(globalThis, 'crypto', { value: { getRandomValues: crypto.getRandomValues.bind(crypto) } })
     mock.module(${JSON.stringify(import.meta.resolve('react-native-safe-area-context'))}, () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => Object.fromEntries([
       ...['Button','Chevron','FieldRow','Group','InlineError','PageSheet','Separator','TextButton'].map(name => [name, name]), ['useColors', () => ({})],
@@ -59,7 +65,10 @@ test('new schedule defaults distinguish native settings from an explicit model s
     find(root, node => node.type === 'Button').props.onPress()
     for (let i = 0; i < 5; i++) await Promise.resolve()
     assert.equal(created, 1)
-    assert.equal(requests[0].path, '/api/scheduled-tasks')
+    const url = new URL(requests[0].path, 'http://fixture')
+    assert.equal(url.pathname, '/api/scheduled-tasks')
+    assert.match(url.searchParams.get('requestId'), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    assert.ok(!('requestId' in requests[0].body))
     assert.deepEqual(requests[0].body.execution, { kind: 'new-session' })
     assert.equal(requests[0].body.folderPath, '/fixture/project')
     assert.ok(!('providerId' in requests[0].body))
@@ -76,6 +85,7 @@ test('new schedule defaults distinguish native settings from an explicit model s
     find(root, node => node.type === 'Button').props.onPress()
     for (let i = 0; i < 5; i++) await Promise.resolve()
     assert.equal(created, 2)
+    assert.notEqual(requests[1].path, requests[0].path)
     assert.equal(requests[1].body.providerId, 'selected-provider')
     assert.equal(requests[1].body.model, 'selected-model')
   `

@@ -108,6 +108,18 @@ function generateKittyId(): number {
   return Math.floor(Math.random() * 10000)
 }
 
+// A plist dictionary interleaves keys and values. Keep sibling order so
+// another Terminal profile's Bell setting cannot affect this one.
+function plistField(dict: Bun.XML.Node | undefined, key: string) {
+  if (dict?.name !== 'dict') return
+  let matched = false
+  for (const child of dict.children) {
+    if (typeof child === 'string' || !('name' in child)) continue
+    if (matched) return child
+    matched = child.name === 'key' && child.children.length === 1 && child.children[0] === key
+  }
+}
+
 async function isAppleTerminalBellDisabled(): Promise<boolean> {
   try {
     if (env.terminal !== 'Apple_Terminal') {
@@ -120,7 +132,7 @@ async function isAppleTerminalBellDisabled(): Promise<boolean> {
     ])
     const currentProfile = osascriptResult.stdout.trim()
 
-    if (!currentProfile) {
+    if (osascriptResult.code !== 0 || !currentProfile) {
       return false
     }
 
@@ -134,22 +146,12 @@ async function isAppleTerminalBellDisabled(): Promise<boolean> {
       return false
     }
 
-    // Lazy-load plist (~280KB with xmlbuilder+@xmldom) — only hit on
-    // Apple_Terminal with auto-channel, which is a small fraction of users.
-    const plist = await import('plist')
-    const parsed: Record<string, unknown> = plist.parse(defaultsOutput.stdout)
-    const windowSettings = parsed?.['Window Settings'] as
-      | Record<string, unknown>
-      | undefined
-    const profileSettings = windowSettings?.[currentProfile] as
-      | Record<string, unknown>
-      | undefined
-
-    if (!profileSettings) {
-      return false
-    }
-
-    return profileSettings.Bell === false
+    const plist = Bun.XML.parse(defaultsOutput.stdout, { compact: false })
+    if (plist.name !== 'plist') return false
+    const root = plist.children.find(child => typeof child !== 'string' && 'name' in child)
+    const settings = plistField(root, 'Window Settings')
+    const profile = plistField(settings, currentProfile)
+    return plistField(profile, 'Bell')?.name === 'false'
   } catch (error) {
     logError(error)
     return false

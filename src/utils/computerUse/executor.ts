@@ -160,7 +160,7 @@ export function createCodexEngine(): CodexComputerEngine {
     async resolveTarget(target: AppTarget): Promise<ResolvedAppTarget> {
       // Sent as-is: the daemon owns the selector→process mapping, and it must
       // never launch anything to satisfy a match.
-      return callHelper<ResolvedAppTarget>('resolve_app_target', target)
+      return callHelper<ResolvedAppTarget>('resolve_app_target', { ...target })
     },
 
     async getAppState(

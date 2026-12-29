@@ -1,19 +1,40 @@
-import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import { getSessionId, getTotalOutputTokens } from '../../bootstrap/state.js'
+import {
+  getLastAPIRequest,
+  getLastAPIRequestMessages,
+  getSessionId,
+  getTotalOutputTokens,
+  setLastAPIRequest,
+  setLastAPIRequestMessages,
+} from '../../bootstrap/state.js'
 import { resolvePromptCacheKey } from '../../server/proxy/promptCacheKey.js'
 import type { AnthropicRequest } from '../../server/proxy/transform/types.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { asAgentId } from '../../types/ids.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
+import { runWithAgentContext } from '../../utils/agentContext.js'
+import { clearOAuthTokenCache } from '../../utils/auth.js'
 import { enableConfigs } from '../../utils/config.js'
+import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
+import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import { createUserMessage } from '../../utils/messages.js'
+import { runWithAgentProviderRoute, withRequestProviderRoute } from '../../utils/model/providerEnvScope.js'
+import { getQuerySourceForAgent } from '../../utils/promptCategory.js'
 import { sideQuery } from '../../utils/sideQuery.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
 import { countTokensViaHaikuFallback, countTokensWithAPI } from '../tokenEstimation.js'
+import { DEEPSEEK_ANTHROPIC_BASE_URL, DEEPSEEK_PLATFORM_ORIGIN } from '../deepseekAuth/client.js'
+import { writeDeepSeekOAuthTokenFile } from '../deepseekAuth/storage.js'
+import { saveGrokOAuthTokens } from '../grokAuth/storage.js'
+import { GROK_OAUTH_DUMMY_KEY } from '../grokAuth/fetch.js'
+import { clearOpenAIOAuthTokenCache, deleteOpenAIOAuthTokens, saveOpenAIOAuthTokens } from '../openaiAuth/storage.js'
 import { getAPIMetadata, getAPIRequestIdentity, queryModelWithStreaming } from './claude.js'
+import { getAnthropicClient } from './client.js'
+import { flushPromptSnapshotWritesForTests, resetPromptSnapshotStateForTests } from './promptSnapshot.js'
 
 const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
 const originalMacro = globals.MACRO
@@ -21,15 +42,20 @@ const originalEnv = { ...process.env }
 const model = 'claude-sonnet-4-6'
 const messages = [{ role: 'user' as const, content: 'fixture' }]
 const requests: Array<{
+  path: string
+  account?: string
+  tag?: string
   header: string | null
   session?: string
   cache?: string
   device?: string
   stream?: boolean
+  maxTokens?: number
 }> = []
 let sandbox: string
 let server: ReturnType<typeof Bun.serve>
-let nextFailure: 'retry' | 'fallback' | 'empty' | undefined
+const failures: Array<404 | 500 | 529 | '404-no-retry' | 'empty'> = []
+const fallbackFailures: Array<404 | 'empty'> = [404, 'empty']
 
 beforeAll(async () => {
   sandbox = await mkdtemp(join(tmpdir(), 'request-identity-'))
@@ -40,18 +66,21 @@ beforeAll(async () => {
       const user = JSON.parse(body.metadata?.user_id ?? '{}')
       const header = request.headers.get('x-claude-code-session-id')
       requests.push({
+        path: new URL(request.url).pathname, account: user.account_uuid, tag: user.tag,
         header, session: user.session_id, device: user.device_id,
         cache: resolvePromptCacheKey(body, header),
-        stream: body.stream,
+        stream: body.stream, maxTokens: body.max_tokens,
       })
-      const failure = nextFailure
-      nextFailure = undefined
+      const failure = failures.shift()
       if (failure === 'empty') {
         return new Response('', { headers: { 'content-type': 'text/event-stream' } })
       }
       if (failure) {
-        return Response.json({ type: 'error', error: { type: 'api_error', message: failure } },
-          { status: failure === 'fallback' ? 404 : 500, headers: { 'retry-after-ms': '1' } })
+        const status = failure === '404-no-retry' ? 404 : failure
+        const headers = new Headers({ 'retry-after-ms': '1' })
+        if (failure === '404-no-retry') headers.set('x-should-retry', 'false')
+        return Response.json({ type: 'error', error: { type: 'api_error', message: `fixture ${status}` } },
+          { status, headers })
       }
       if (request.url.includes('count_tokens')) return Response.json({ input_tokens: 13 })
       const message = {
@@ -83,6 +112,11 @@ beforeAll(async () => {
   enableConfigs()
 })
 
+afterEach(() => {
+  failures.length = 0
+  requests.length = 0
+})
+
 afterAll(async () => {
   server?.stop(true)
   if (originalMacro === undefined) delete globals.MACRO
@@ -92,30 +126,271 @@ afterAll(async () => {
   await rm(sandbox, { recursive: true, force: true })
 })
 
-async function conversation(requestModel: string, agentId?: string, source: 'sdk' | 'insights' = 'sdk') {
+type RequestOptions = Parameters<typeof queryModelWithStreaming>[0]['options']
+
+async function conversation(
+  requestModel: string,
+  agentId?: string,
+  options: Partial<Pick<RequestOptions,
+    'querySource' | 'apiAttemptBudget' | 'fetchOverride' | 'maxOutputTokensOverride' | 'onStreamingFallback'
+  >> = {},
+  onRetry?: () => void,
+) {
   let received = false
+  let failed = false
+  const fallbacks: string[] = []
   for await (const event of queryModelWithStreaming({
     messages: [createUserMessage({ content: 'fixture' })], systemPrompt: asSystemPrompt([]),
     thinkingConfig: { type: 'disabled' }, tools: [], signal: new AbortController().signal,
     options: {
-      model: requestModel, querySource: agentId ? 'agent:custom' : source,
+      model: requestModel, querySource: agentId ? 'agent:custom' : 'sdk',
+      ...options,
       agentId: agentId ? asAgentId(agentId) : undefined,
       agents: [], isNonInteractiveSession: true, hasAppendSystemPrompt: false,
       mcpTools: [], enablePromptCaching: false,
       getToolPermissionContext: async () => getEmptyToolPermissionContext(),
     },
   })) {
-    if (event.type === 'assistant') received = true
+    if (event.type === 'assistant') {
+      received = true
+      failed ||= !!event.isApiErrorMessage
+    }
+    if (event.type === 'system' && event.subtype === 'streaming_fallback') {
+      fallbacks.push(event.cause)
+    }
+    if (event.type === 'system' && event.subtype === 'api_error') onRetry?.()
   }
   expect(received).toBe(true)
+  return { failed, fallbacks }
 }
 
 function auxiliary() {
   return sideQuery({ model, messages, querySource: 'permission_explainer', maxRetries: 1 })
 }
 
+function accountFixture(provider: 'OPENAI' | 'GROK' | 'DEEPSEEK') {
+  const file = join(getEchoFlowConfigDir(), provider + '.json')
+  const previous = { ...process.env }
+  process.env['ECHOFLOW_' + provider + '_OAUTH_PROVIDER'] = '1'
+  process.env[provider === 'OPENAI' ? 'OPENAI_CODEX_OAUTH_FILE' : provider + '_OAUTH_FILE'] = file
+  if (provider === 'DEEPSEEK') process.env.ANTHROPIC_BASE_URL = DEEPSEEK_ANTHROPIC_BASE_URL
+  return {
+    model: { OPENAI: 'gpt-6-astra', GROK: 'grok-4', DEEPSEEK: 'deepseek-flash' }[provider],
+    recipient(headers: Headers) {
+      if (provider === 'OPENAI') return headers.get('chatgpt-account-id')
+      if (provider === 'GROK') return headers.get('authorization')?.slice('Bearer '.length)
+      return headers.get('x-dsh-auth-token')
+    },
+    signIn(account: string) {
+      const tokens = { accessToken: account, refreshToken: 'refresh-' + account, expiresAt: 4_100_000_000_000 }
+      if (provider === 'OPENAI') return saveOpenAIOAuthTokens({ ...tokens, accountId: account }).success
+      if (provider === 'GROK') return saveGrokOAuthTokens(tokens)
+      writeDeepSeekOAuthTokenFile(file, { token: account, issuer: DEEPSEEK_PLATFORM_ORIGIN, deviceId: 'fixture' })
+      return true
+    },
+    [Symbol.dispose]() {
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, previous)
+      clearOpenAIOAuthTokenCache()
+    },
+  }
+}
+
+for (const provider of ['OPENAI', 'GROK', 'DEEPSEEK'] as const) {
+  test.each([404, 503])(`${provider} can retry HTTP %d with the same login`, async status => {
+    using account = accountFixture(provider)
+    expect(account.signIn('fixture-a')).toBe(true)
+    const attempts: (string | null | undefined)[] = []
+    const result = await conversation(account.model, undefined, {
+      apiAttemptBudget: { remaining: 2 },
+      fetchOverride: async (_input, init) => {
+        attempts.push(account.recipient(new Headers(init?.headers)))
+        return Response.json({ error: { message: 'fixture' } }, {
+          status: attempts.length === 1 ? status : 400, headers: { 'retry-after-ms': '1' },
+        })
+      },
+    })
+    expect(attempts).toEqual(['fixture-a', 'fixture-a'])
+    expect(result.fallbacks).toEqual(status === 404 ? ['404_stream_creation'] : [])
+  })
+
+  test(`${provider} rejects a new login during a retry delay with a reused SDK client`, async () => {
+    using account = accountFixture(provider)
+    expect(account.signIn('fixture-a')).toBe(true)
+    const attempts: (string | null | undefined)[] = []
+    let retries = 0
+    const result = await conversation(account.model, undefined, {
+      apiAttemptBudget: { remaining: 2 },
+      fetchOverride: async (_input, init) => {
+        attempts.push(account.recipient(new Headers(init?.headers)))
+        return Response.json({ error: { message: 'busy' } }, {
+          status: 503, headers: { 'retry-after-ms': '1' },
+        })
+      },
+    }, () => {
+      retries++
+      expect(account.signIn('fixture-b')).toBe(true)
+    })
+    expect(retries).toBe(1)
+    expect(attempts).toEqual(['fixture-a'])
+    expect(result.failed).toBe(true)
+  })
+
+  test.each([404, 503])(`${provider} respects a no-retry response on HTTP %d`, async status => {
+    using account = accountFixture(provider)
+    expect(account.signIn('fixture-a')).toBe(true)
+    const attempts: (string | null | undefined)[] = []
+    const apiAttemptBudget = { remaining: 2 }
+    const result = await conversation(account.model, undefined, {
+      apiAttemptBudget,
+      fetchOverride: async (_input, init) => {
+        attempts.push(account.recipient(new Headers(init?.headers)))
+        return Response.json({ error: { type: 'api_error', message: 'stop' } }, {
+          status, headers: { 'x-should-retry': 'false' },
+        })
+      },
+    })
+    expect(attempts).toEqual(['fixture-a'])
+    expect(result).toEqual({ failed: true, fallbacks: [] })
+    expect(apiAttemptBudget.remaining).toBe(1)
+  })
+
+  test.each([404, 503])(`${provider} retry after HTTP %d cannot switch the account receiving a prompt`, async status => {
+    using account = accountFixture(provider)
+    expect(account.signIn('fixture-a')).toBe(true)
+    const attempts: (string | null | undefined)[] = []
+    const result = await conversation(account.model, undefined, {
+      apiAttemptBudget: { remaining: 2 },
+      fetchOverride: async (_input, init) => {
+        attempts.push(account.recipient(new Headers(init?.headers)))
+        if (status === 503) account.signIn('fixture-b')
+        return Response.json({ error: { type: 'api_error', message: 'interrupted' } }, { status })
+      },
+      onStreamingFallback: () => { expect(account.signIn('fixture-b')).toBe(true) },
+    })
+    expect(attempts).toEqual(['fixture-a'])
+    expect(result.failed).toBe(true)
+    if (status === 404) expect(result.fallbacks).toEqual(['404_stream_creation'])
+    const next: (string | null | undefined)[] = []
+    await conversation(account.model, undefined, {
+      apiAttemptBudget: { remaining: 1 },
+      fetchOverride: async (_input, init) => {
+        next.push(account.recipient(new Headers(init?.headers)))
+        return Response.json({ error: { message: 'next turn' } }, { status: 400 })
+      },
+    })
+    expect(next).toEqual(['fixture-b'])
+  })
+}
+
+test('an explicit Grok transport keeps its own SDK credentials when Codex is also signed in', async () => {
+  using codex = accountFixture('OPENAI')
+  using grok = accountFixture('GROK')
+  expect(codex.signIn('codex-account')).toBe(true)
+  expect(grok.signIn('grok-account')).toBe(true)
+  delete process.env.ANTHROPIC_API_KEY
+  const client = await getAnthropicClient({ model: grok.model, maxRetries: 0 })
+  expect(client.apiKey).toBe(GROK_OAUTH_DUMMY_KEY)
+  expect(client.authToken).toBeNull()
+})
+
+test('signing out during a Codex fallback cannot redirect the prompt to the configured API key', async () => {
+  using account = accountFixture('OPENAI')
+  expect(account.signIn('fixture-a')).toBe(true)
+  const attempts: (string | null | undefined)[] = []
+  const result = await conversation(account.model, undefined, {
+    apiAttemptBudget: { remaining: 2 },
+    fetchOverride: async (_input, init) => {
+      attempts.push(account.recipient(new Headers(init?.headers)))
+      return new Response('stream missing', { status: 404 })
+    },
+    onStreamingFallback: () => { expect(deleteOpenAIOAuthTokens()).toBe(true) },
+  })
+  expect(attempts).toEqual(['fixture-a'])
+  expect(result).toEqual({ failed: true, fallbacks: ['404_stream_creation'] })
+})
+
+function useOAuthSession() {
+  const keys = [
+    'CI', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_SIMPLE',
+    'CLAUDE_CODE_ACCOUNT_UUID', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_EXTRA_METADATA',
+  ]
+  const previous = keys.map(key => process.env[key])
+  delete process.env.CLAUDE_CODE_SIMPLE
+  delete process.env.ANTHROPIC_API_KEY
+  // Keep the OAuth fixture off the system keychain while exercising the real SDK.
+  process.env.CI = '1'
+  process.env.CLAUDE_CODE_ACCOUNT_UUID = 'session-account'
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fixture-only-oauth'
+  process.env.CLAUDE_CODE_EXTRA_METADATA = JSON.stringify({ tag: 'fixture', account_uuid: 'override' })
+  clearOAuthTokenCache()
+  return {
+    [Symbol.dispose]() {
+      keys.forEach((key, index) => {
+        const value = previous[index]
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      })
+      clearOAuthTokenCache()
+    },
+  }
+}
+
+test.each(['/direct', '/proxy/providers/agent'])('an Agent provider at %s never receives the session OAuth UUID', async path => {
+  using oauth = useOAuthSession()
+  const route = {
+    providerId: 'agent', providerName: 'Agent', model: 'claude-haiku-4-5',
+    env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}${path}`, ANTHROPIC_API_KEY: 'fixture-agent' },
+  }
+  const agentId = 'a0000000000000001'
+  failures.push(404)
+  await runWithAgentProviderRoute(route, async () => {
+    const result = await conversation(route.model + '[1m]', agentId)
+    expect(result.failed).toBe(false)
+    await sideQuery({ model: route.model, messages, querySource: 'permission_explainer' })
+    await auxiliary()
+  })
+  expect(requests.map(request => request.path)).toEqual([
+    `${path}/v1/messages`, `${path}/v1/messages`, `${path}/v1/messages`, '/v1/messages',
+  ])
+  expect(requests.map(request => !!request.stream)).toEqual([true, false, false, false])
+  expect(requests.map(request => request.account)).toEqual(['', '', '', 'session-account'])
+  expect(requests[3]?.device).toBeTruthy()
+  expect(requests[0]?.session).toBe(requests[1]?.session)
+  expect(requests[0]?.session).not.toBe(requests[2]?.session)
+  for (const request of requests) {
+    expect(request.tag).toBe('fixture')
+    expect(request.device).toBe(requests[3]?.device)
+    expect(request.cache).toBe(request.session)
+  }
+})
+
+test('prebuilt identities respect both the original provider and the active request route', async () => {
+  using oauth = useOAuthSession()
+  process.env.ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
+  const route = {
+    providerId: 'agent', providerName: 'Agent', model,
+    env: { ANTHROPIC_API_KEY: 'fixture-agent' },
+  }
+  const session = getAPIRequestIdentity(model)
+  const routed = runWithAgentProviderRoute(route, () => getAPIRequestIdentity(model))
+  expect(JSON.parse(getAPIMetadata(session).user_id)).toMatchObject({ account_uuid: 'session-account' })
+  expect(JSON.parse(getAPIMetadata(routed).user_id)).toMatchObject({ account_uuid: '' })
+
+  async function* request() {
+    yield getAPIMetadata(session)
+    yield getAPIMetadata()
+  }
+  await runWithAgentProviderRoute(route, async () => {
+    expect(JSON.parse(getAPIMetadata(session).user_id)).toMatchObject({ account_uuid: '' })
+    for await (const metadata of withRequestProviderRoute(model, request())) {
+      expect(JSON.parse(metadata.user_id)).toMatchObject({ account_uuid: '' })
+    }
+  })
+  expect(JSON.parse(getAPIMetadata().user_id)).toMatchObject({ account_uuid: 'session-account' })
+})
+
 test('one local session keeps stable model threads and isolates concurrent agents', async () => {
-  requests.length = 0
   const root = getSessionId()
   const previousTokens = getTotalOutputTokens()
   const local = JSON.parse(getAPIMetadata().user_id)
@@ -131,6 +406,7 @@ test('one local session keeps stable model threads and isolates concurrent agent
   for (const request of requests) {
     expect(request.header).toBe(request.session)
     expect(request.device).toBe(local.device_id)
+    expect(request.account).toBe('')
   }
   expect(getSessionId()).toBe(root)
   expect(getTotalOutputTokens() - previousTokens).toBe(6)
@@ -138,8 +414,7 @@ test('one local session keeps stable model threads and isolates concurrent agent
 })
 
 test('auxiliary retries reuse their own identity and counters stay separate', async () => {
-  requests.length = 0
-  nextFailure = 'retry'
+  failures.push(500)
   await auxiliary()
   await Promise.all([auxiliary(), auxiliary()])
   expect(await countTokensViaHaikuFallback(messages, [])).toBe(7)
@@ -153,14 +428,13 @@ test('auxiliary retries reuse their own identity and counters stay separate', as
 })
 
 test('stream restart and non-streaming fallback each retain the original request identity', async () => {
-  requests.length = 0
   const originalFallback = process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK
   try {
-    nextFailure = 'fallback'
-    await conversation(model, undefined, 'insights')
+    failures.push(404)
+    await conversation(model, undefined, { querySource: 'insights' })
     process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = '1'
-    nextFailure = 'empty'
-    await conversation(model, undefined, 'insights')
+    failures.push('empty')
+    await conversation(model, undefined, { querySource: 'insights' })
     expect(requests.map(request => !!request.stream)).toEqual([true, false, true, true])
     expect(requests[0]?.header).toBe(requests[1]?.header)
     expect(requests[2]?.header).toBe(requests[3]?.header)
@@ -171,6 +445,243 @@ test('stream restart and non-streaming fallback each retain the original request
     else process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = originalFallback
   }
 }, 15000)
+
+test('a foreground custom agent retries a 529 on its original thread', async () => {
+  failures.push(529)
+  const apiAttemptBudget = { remaining: 2 }
+  const result = await conversation(model, 'a0000000000000001', {
+    querySource: getQuerySourceForAgent('fixture', false),
+    apiAttemptBudget,
+  })
+  expect(requests.map(request => !!request.stream)).toEqual([true, true])
+  expect(result).toEqual({ failed: false, fallbacks: [] })
+  expect(requests[1]?.header).toBe(requests[0]?.header)
+  expect(apiAttemptBudget.remaining).toBe(0)
+})
+
+test('a named built-in agent stops on 529 even with another attempt available', async () => {
+  failures.push(529)
+  const apiAttemptBudget = { remaining: 2 }
+  const agentId = 'a0000000000000001'
+  const result = await conversation(model, agentId, {
+    querySource: getQuerySourceForAgent('Explore', true),
+    apiAttemptBudget,
+  })
+  expect(requests.map(request => !!request.stream)).toEqual([true])
+  expect(requests[0]?.header).toBe(getAPIRequestIdentity(model, { agentId }).sessionId)
+  expect(result).toEqual({ failed: true, fallbacks: [] })
+  expect(apiAttemptBudget.remaining).toBe(1)
+})
+
+test('a background query stops on 529 before spending the remaining budget', async () => {
+  failures.push(529)
+  const apiAttemptBudget = { remaining: 2 }
+  const result = await conversation(model, undefined, { querySource: 'insights', apiAttemptBudget })
+  expect(requests.map(request => !!request.stream)).toEqual([true])
+  expect(result).toEqual({ failed: true, fallbacks: [] })
+  expect(apiAttemptBudget.remaining).toBe(1)
+})
+
+test('a 404 fallback keeps the background source and stops on 529', async () => {
+  failures.push(404, 529)
+  const apiAttemptBudget = { remaining: 3 }
+  const result = await conversation(model, undefined, { querySource: 'insights', apiAttemptBudget })
+  expect(requests.map(request => !!request.stream)).toEqual([true, false])
+  expect(result).toEqual({ failed: true, fallbacks: ['404_stream_creation'] })
+  expect(apiAttemptBudget.remaining).toBe(1)
+})
+
+async function expectNo404Fallback() {
+  const apiAttemptBudget = { remaining: 2 }
+  let notified = false
+  const result = await conversation(model, undefined, {
+    apiAttemptBudget,
+    onStreamingFallback: () => { notified = true },
+  })
+  expect(requests.map(request => !!request.stream)).toEqual([true])
+  expect(result).toEqual({ failed: true, fallbacks: [] })
+  expect(notified).toBe(false)
+  expect(apiAttemptBudget.remaining).toBe(1)
+}
+
+test('a stream creation 404 respects x-should-retry: false', async () => {
+  failures.push('404-no-retry')
+  await expectNo404Fallback()
+})
+
+test('a stream creation 404 respects disabled non-streaming fallback', async () => {
+  const previous = process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK
+  try {
+    process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = '1'
+    failures.push(404)
+    await expectNo404Fallback()
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK
+    else process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = previous
+  }
+})
+
+test.each(fallbackFailures)('failure %p on the last attempt never announces or sends a fallback', async failure => {
+  failures.push(failure)
+  const apiAttemptBudget = { remaining: 1 }
+  const result = await conversation(model, undefined, { apiAttemptBudget })
+  expect(requests).toHaveLength(1)
+  expect(result).toEqual({ failed: true, fallbacks: [] })
+  expect(apiAttemptBudget.remaining).toBe(0)
+})
+
+test('a 404 fallback spends the shared budget before retrying a server failure', async () => {
+  failures.push(404, 500)
+  const apiAttemptBudget = { remaining: 2 }
+  const result = await conversation(model, undefined, { apiAttemptBudget })
+  expect(requests.map(request => !!request.stream)).toEqual([true, false])
+  expect(result.failed).toBe(true)
+  expect(apiAttemptBudget.remaining).toBe(0)
+})
+
+test.each(fallbackFailures)('a fallback after %p keeps the original fetch override', async failure => {
+  failures.push(failure)
+  let fetches = 0
+  const result = await conversation(model, undefined, {
+    fetchOverride: (input, init) => {
+      fetches++
+      return fetch(input, init)
+    },
+  })
+  expect(result.failed).toBe(false)
+  expect(requests.map(request => !!request.stream)).toEqual([true, false])
+  expect(fetches).toBe(2)
+})
+
+test('the REPL request snapshot reflects the actual non-streaming output limit', async () => {
+  const previous = getLastAPIRequest()
+  const messages = getLastAPIRequestMessages()
+  try {
+    failures.push(404)
+    const result = await conversation(model, undefined, {
+      querySource: 'repl_main_thread:outputStyle:Learning',
+      maxOutputTokensOverride: 80_000,
+    })
+    expect(result.failed).toBe(false)
+    expect(requests.map(request => request.maxTokens)).toEqual([80_000, 64_000])
+    const snapshot = getLastAPIRequest()
+    expect(snapshot?.max_tokens).toBe(requests[1]?.maxTokens)
+    // A Ctrl+B background session keeps the main REPL source.
+    await runWithAgentContext({ agentType: 'subagent', agentId: 'background' }, () =>
+      conversation(model, undefined, { querySource: 'repl_main_thread' }),
+    )
+    expect(getLastAPIRequest()).toBe(snapshot)
+  } finally {
+    setLastAPIRequest(previous)
+    setLastAPIRequestMessages(messages)
+  }
+})
+
+test('a 404 fallback keeps the agent snapshot and request identity', async () => {
+  const entrypoint = process.env.CLAUDE_CODE_ENTRYPOINT
+  const path = join(sandbox, 'agent-snapshots.jsonl')
+  const agentId = 'a0000000000000002'
+  try {
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
+    resetPromptSnapshotStateForTests({ resolvePath: () => path })
+    failures.push(404)
+    const result = await runWithAgentContext({ agentType: 'subagent', agentId }, () =>
+      conversation(model, undefined, { querySource: getQuerySourceForAgent('Explore', true) }),
+    )
+    await flushPromptSnapshotWritesForTests()
+    const records = (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(records.filter(record => record.t === 'req')).toMatchObject([
+      { scope: agentId, qs: 'agent:builtin:Explore', model },
+    ])
+    expect(result.failed).toBe(false)
+    expect(requests.map(request => !!request.stream)).toEqual([true, false])
+    const identity = getAPIRequestIdentity(model, { agentId })
+    for (const request of requests) {
+      expect(request.header).toBe(identity.sessionId)
+      expect(request.session).toBe(identity.sessionId)
+    }
+  } finally {
+    await flushPromptSnapshotWritesForTests()
+    resetPromptSnapshotStateForTests()
+    if (entrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT
+    else process.env.CLAUDE_CODE_ENTRYPOINT = entrypoint
+  }
+})
+
+async function runSnapshotQuery(agentId?: RequestOptions['agentId']) {
+  const { query } = await import('../../query.js')
+  let state = getDefaultAppState()
+  const messages = [createUserMessage({ content: 'fixture' })]
+  const replies: string[] = []
+  for await (const event of query({
+    messages,
+    systemPrompt: asSystemPrompt(['snapshot fixture']),
+    userContext: { currentDate: '2026-12-29' },
+    systemContext: {},
+    querySource: agentId ? 'agent:custom' : 'repl_main_thread',
+    canUseTool: async () => { throw new Error('Unexpected tool call') },
+    toolUseContext: {
+      agentId,
+      options: {
+        commands: [], debug: false, mainLoopModel: model, tools: [],
+        verbose: false, thinkingConfig: { type: 'disabled' },
+        mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
+        agentDefinitions: { activeAgents: [], allAgents: [] },
+      },
+      abortController: new AbortController(),
+      readFileState: createFileStateCacheWithSizeLimit(1),
+      getAppState: () => state,
+      setAppState: update => { state = update(state) },
+      setInProgressToolUseIDs: () => {},
+      setResponseLength: () => {},
+      updateFileHistoryState: () => {},
+      updateAttributionState: () => {},
+      messages,
+    },
+  })) {
+    if (event.type !== 'assistant') continue
+    for (const block of event.message.content) {
+      if (block.type === 'text') replies.push(block.text)
+    }
+  }
+  expect(replies).toEqual(['fixture'])
+}
+
+test('query scopes ctx and req together for background REPL and explicitly identified child turns', async () => {
+  const entrypoint = process.env.CLAUDE_CODE_ENTRYPOINT
+  const path = join(sandbox, 'query-snapshots.jsonl')
+  const background = 'background'
+  const child = asAgentId('a0000000000000003')
+  try {
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
+    resetPromptSnapshotStateForTests({ resolvePath: () => path })
+    failures.push(404)
+    await runWithAgentContext({ agentType: 'subagent', agentId: background, subagentName: 'main-session' }, async () => {
+      await runSnapshotQuery()
+      await runSnapshotQuery(child)
+    })
+    await flushPromptSnapshotWritesForTests()
+    const markers = (await readFile(path, 'utf8')).trim().split('\n')
+      .map((line): unknown => JSON.parse(line))
+      .filter(record => record && typeof record === 'object' && 't' in record &&
+        (record.t === 'ctx' || record.t === 'req'))
+    expect(markers).toMatchObject([
+      { t: 'ctx', scope: background },
+      { t: 'req', scope: background, qs: 'repl_main_thread', model },
+      { t: 'ctx', scope: child },
+      { t: 'req', scope: child, qs: 'agent:custom', model },
+    ])
+    expect(requests.map(request => !!request.stream)).toEqual([true, false, true])
+    expect(requests.map(request => request.session)).toEqual(
+      [background, background, child].map(agentId => getAPIRequestIdentity(model, { agentId }).sessionId),
+    )
+  } finally {
+    await flushPromptSnapshotWritesForTests()
+    resetPromptSnapshotStateForTests()
+    if (entrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT
+    else process.env.CLAUDE_CODE_ENTRYPOINT = entrypoint
+  }
+})
 
 test('official endpoint and native cloud SDK retain the local identity without header overrides', () => {
   const base = process.env.ANTHROPIC_BASE_URL
@@ -191,7 +702,6 @@ test('official endpoint and native cloud SDK retain the local identity without h
 })
 
 test('local proxy keeps trace ownership and gets independent cache identities', async () => {
-  requests.length = 0
   const base = process.env.ANTHROPIC_BASE_URL
   try {
     process.env.ANTHROPIC_BASE_URL = base + '/proxy/providers/fixture'

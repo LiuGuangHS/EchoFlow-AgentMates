@@ -5,10 +5,8 @@ import type {
   DingtalkRegistrationBegin,
   DingtalkRegistrationPoll,
   FeishuRegistrationBegin,
-  QrLoginPoll,
   QrLoginStart,
   SlackManifestInfo,
-  WhatsAppLoginPoll,
 } from '../api/adapters'
 import { getDesktopHost } from '../lib/desktopHost'
 
@@ -42,6 +40,19 @@ const CODE_TTL_MS = 60 * 60 * 1000 // 60 minutes
 let configRequestVersion = 0
 let configUpdateQueue: Promise<void> = Promise.resolve()
 
+async function saveConfig(request: () => Promise<AdapterFileConfig>): Promise<void> {
+  const version = ++configRequestVersion
+  const result = configUpdateQueue.then(request)
+  configUpdateQueue = result.then(() => {}, () => {})
+  const config = await result
+  if (version === configRequestVersion) {
+    useAdapterStore.setState({ config, hasLoaded: true, error: null, restartWarning: null })
+  }
+  // Every committed edit, including pairing changes, refreshes the running adapters.
+  const restartWarning = await notifyDesktopRestartAdapters()
+  if (version === configRequestVersion) useAdapterStore.setState({ restartWarning })
+}
+
 export type ImPlatformKey =
   | 'telegram'
   | 'feishu'
@@ -53,8 +64,8 @@ export type ImPlatformKey =
   | 'slack'
 
 /** A QR poll answers with either the saved config or a not-yet state. */
-function isBoundConfig(result: QrLoginPoll): result is AdapterFileConfig {
-  return !('connected' in result) || (result as { connected?: unknown }).connected !== false
+function isBoundConfig(result: AdapterFileConfig | { connected: false }): result is AdapterFileConfig {
+  return !('connected' in result) || result.connected !== false
 }
 
 type QrPollOutcome = {
@@ -62,21 +73,14 @@ type QrPollOutcome = {
   status?: string
   message?: string
   qrDataUrl?: string
+  verificationUrl?: string
 }
 
-function wechatConfig(result: Awaited<ReturnType<typeof adaptersApi.pollWechatLogin>>): AdapterFileConfig | undefined {
-  if ('connected' in result && result.connected === false) return
-  if ('wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) return result
+function savedBinding(result: AdapterFileConfig | { connected: false }): AdapterFileConfig | undefined {
+  if (isBoundConfig(result)) return result
 }
 
-function whatsAppConfig(result: WhatsAppLoginPoll): AdapterFileConfig | undefined {
-  if ('connected' in result && result.connected === false) return
-  if ('whatsapp' in result || 'wechat' in result || 'telegram' in result || 'feishu' in result || 'dingtalk' in result) {
-    return result
-  }
-}
-
-function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp' | 'wechat') {
+function createQrBinding(platform: ImPlatformKey, identity: (config: AdapterFileConfig) => string | undefined) {
   // An initial poll may resume an existing session. Once revoked, only start can reopen it.
   let attempt: { sessionKey?: string } | undefined
   let revision = 0
@@ -95,14 +99,14 @@ function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp' | 'wechat') {
   }
 
   return {
-    async start<T extends { sessionKey: string }>(request: () => Promise<T>): Promise<T> {
+    async start<T extends { sessionKey: string } | { deviceCode: string }>(request: () => Promise<T>): Promise<T> {
       const pending = {}
       attempt = pending
       const result = await request().catch(error => {
         if (attempt === pending) throw error
       })
       if (!result || attempt !== pending) throw new DOMException('', 'AbortError')
-      attempt = { sessionKey: result.sessionKey }
+      attempt = { sessionKey: 'sessionKey' in result ? result.sessionKey : result.deviceCode }
       return result
     },
 
@@ -129,6 +133,8 @@ function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp' | 'wechat') {
       const config = savedConfig(result)
       if (config) {
         attempt = {}
+        // The config read following a successful poll can already reflect a later unbind.
+        if (!identity(config)?.trim()) return
         revision += 1
         void apply(config)
       }
@@ -145,10 +151,15 @@ function createQrBinding(platform: 'feishu' | 'wecom' | 'whatsapp' | 'wechat') {
   }
 }
 
-const feishuBinding = createQrBinding('feishu')
-const wecomBinding = createQrBinding('wecom')
-const wechatBinding = createQrBinding('wechat')
-const whatsappBinding = createQrBinding('whatsapp')
+const feishuBinding = createQrBinding('feishu', config => config.feishu?.appId)
+const wecomBinding = createQrBinding('wecom', config => config.wecom?.botId)
+const qqBinding = createQrBinding('qq', config => config.qq?.appId)
+let qqRevision = 0
+const wechatBinding = createQrBinding('wechat', config => config.wechat?.accountId)
+const whatsappBinding = createQrBinding('whatsapp', config => config.whatsapp?.accountJid)
+const dingtalkBinding = createQrBinding('dingtalk', config => config.dingtalk?.clientId)
+let dingtalkPoll: { deviceCode: string; result: Promise<DingtalkRegistrationPoll | undefined> } | undefined
+const slackBinding = createQrBinding('slack', config => config.slack?.botToken)
 
 function generateCode(): string {
   const maxValid = Math.floor(256 / SAFE_ALPHABET.length) * SAFE_ALPHABET.length
@@ -218,34 +229,7 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     }
   },
 
-  updateConfig: async (patch) => {
-    const requestVersion = ++configRequestVersion
-    let resolveUpdate!: (config: AdapterFileConfig) => void
-    let rejectUpdate!: (error: unknown) => void
-    const result = new Promise<AdapterFileConfig>((resolve, reject) => {
-      resolveUpdate = resolve
-      rejectUpdate = reject
-    })
-    configUpdateQueue = configUpdateQueue
-      .then(async () => {
-        try {
-          resolveUpdate(await adaptersApi.updateConfig(patch))
-        } catch (error) {
-          rejectUpdate(error)
-        }
-      })
-      .catch(() => {})
-    const config = await result
-    if (requestVersion === configRequestVersion) {
-      set({ config, hasLoaded: true, error: null, restartWarning: null })
-    }
-    // 配置文件已写入磁盘，让 Tauri 主进程 kill + respawn adapter sidecar，
-    // 触发各 IM adapter 用新凭据重连。pairing code / paired users
-    // 这种轻量更新也会触发重启 —— 这是个有意为之的简化：保证"任何配置变更
-    // 都立刻生效"，比起精细判断哪些字段值得重启更可靠。
-    const restartWarning = await notifyDesktopRestartAdapters()
-    if (requestVersion === configRequestVersion) set({ restartWarning })
-  },
+  updateConfig: patch => saveConfig(() => adaptersApi.updateConfig(patch)),
 
   generatePairingCode: async () => {
     const code = generateCode()
@@ -263,44 +247,51 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
   startWechatLogin: () => wechatBinding.start(adaptersApi.startWechatLogin),
 
   pollWechatLogin: async (sessionKey) => {
-    const result = await wechatBinding.poll(sessionKey, adaptersApi.pollWechatLogin, wechatConfig)
+    const result = await wechatBinding.poll(sessionKey, adaptersApi.pollWechatLogin, savedBinding)
     if (!result) return { connected: false, status: 'not_started' }
     if ('connected' in result && result.connected === false) {
       return { connected: false, status: result.status, message: result.message }
     }
-    return { connected: Boolean(wechatConfig(result)) }
+    return { connected: true }
   },
 
   startWhatsAppLogin: () => whatsappBinding.start(adaptersApi.startWhatsAppLogin),
 
   pollWhatsAppLogin: async (sessionKey) => {
-    const result = await whatsappBinding.poll(sessionKey, adaptersApi.pollWhatsAppLogin, whatsAppConfig)
+    const result = await whatsappBinding.poll(sessionKey, adaptersApi.pollWhatsAppLogin, savedBinding)
     if (!result) return { connected: false, status: 'expired' }
     if ('connected' in result && result.connected === false) {
       return { connected: false, status: result.status, message: result.message, qrDataUrl: result.qrDataUrl }
     }
-    return { connected: Boolean(whatsAppConfig(result)) }
+    return { connected: true }
   },
 
-  beginDingtalkRegistration: () => adaptersApi.beginDingtalkRegistration(),
+  beginDingtalkRegistration: () => {
+    dingtalkPoll = undefined
+    return dingtalkBinding.start(adaptersApi.beginDingtalkRegistration)
+  },
 
   pollDingtalkRegistration: async (deviceCode) => {
-    const result = await adaptersApi.pollDingtalkRegistration(deviceCode)
-    if (result.config) {
-      configRequestVersion += 1
-      set({ config: result.config })
-      void notifyDesktopRestartAdapters().then((restartWarning) => set({ restartWarning }))
+    // The panel uses an interval. A slow tick may still be saving the single-use success.
+    if (dingtalkPoll?.deviceCode !== deviceCode) {
+      const result = dingtalkBinding.poll(deviceCode, adaptersApi.pollDingtalkRegistration, result =>
+        result.status === 'SUCCESS' ? result.config : undefined,
+      )
+      dingtalkPoll = { deviceCode, result }
     }
-    return result
+    const pending = dingtalkPoll
+    try {
+      return await pending.result ?? { status: 'EXPIRED' }
+    } finally {
+      if (dingtalkPoll === pending) dingtalkPoll = undefined
+    }
   },
 
   unbindWechatAccount: () => wechatBinding.unbind(adaptersApi.unbindWechat),
 
-  unbindDingtalkBot: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindDingtalk()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
+  unbindDingtalkBot: () => {
+    dingtalkPoll = undefined
+    return dingtalkBinding.unbind(adaptersApi.unbindDingtalk)
   },
 
   unbindWhatsAppAccount: () => whatsappBinding.unbind(adaptersApi.unbindWhatsApp),
@@ -325,9 +316,7 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
   startWecomLogin: () => wecomBinding.start(adaptersApi.startWecomLogin),
 
   pollWecomLogin: async (sessionKey) => {
-    const result = await wecomBinding.poll(sessionKey, adaptersApi.pollWecomLogin, result =>
-      isBoundConfig(result) ? result : undefined,
-    )
+    const result = await wecomBinding.poll(sessionKey, adaptersApi.pollWecomLogin, savedBinding)
     if (!result) return { connected: false, status: 'not_started' }
     if (isBoundConfig(result)) return { connected: true }
     // No `qrDataUrl` here, unlike QQ: the WeCom console does not rotate a code,
@@ -339,51 +328,32 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
 
   unbindWecomBot: () => wecomBinding.unbind(adaptersApi.unbindWecom),
 
-  startQqLogin: () => adaptersApi.startQqLogin(),
+  startQqLogin: () => {
+    qqRevision = 0
+    return qqBinding.start(adaptersApi.startQqLogin)
+  },
 
   pollQqLogin: async (sessionKey) => {
-    const result = await adaptersApi.pollQqLogin(sessionKey)
-    if (isBoundConfig(result)) {
-      configRequestVersion += 1
-      set({ config: result })
-      void notifyDesktopRestartAdapters().then((restartWarning) => set({ restartWarning }))
-      return { connected: true }
+    const result = await qqBinding.poll(sessionKey, key => adaptersApi.pollQqLogin(key, qqRevision), savedBinding)
+    if (!result) return { connected: false, status: 'not_started' }
+    if (isBoundConfig(result)) return { connected: true }
+    // The panel keeps omitted fields on a plain wait. A rotation replaces the pair.
+    if (!result.qrDataUrl && !result.verificationUrl) return result
+    if (result.qrRevision !== undefined) {
+      if (result.qrRevision <= qqRevision) return { connected: false, status: 'waiting' }
+      qqRevision = result.qrRevision
     }
-    return {
-      connected: false,
-      status: result.status,
-      message: result.message,
-      qrDataUrl: result.qrDataUrl,
-    }
+    return { ...result, qrDataUrl: result.qrDataUrl ?? '', verificationUrl: result.verificationUrl ?? '' }
   },
 
-  unbindQqBot: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindQq()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
-  },
+  unbindQqBot: () => qqBinding.unbind(adaptersApi.unbindQq),
 
   getSlackManifest: () => adaptersApi.getSlackManifest(),
 
-  unbindSlackApp: async () => {
-    configRequestVersion += 1
-    const config = await adaptersApi.unbindSlack()
-    set({ config })
-    set({ restartWarning: await notifyDesktopRestartAdapters() })
-  },
+  unbindSlackApp: () => slackBinding.unbind(adaptersApi.unbindSlack),
 
   removePairedUser: async (platform, userId) => {
-    const { config } = get()
-    const platformConfig = config[platform]
-    if (!platformConfig) return
-
-    const pairedUsers = (platformConfig.pairedUsers ?? []).filter(
-      (u) => String(u.userId) !== String(userId),
-    )
-
-    await get().updateConfig({
-      [platform]: { pairedUsers },
-    })
+    const user = get().config[platform]?.pairedUsers?.find(item => String(item.userId) === String(userId))
+    if (user) await saveConfig(() => adaptersApi.removePairedUser(platform, userId, user.pairedAt ?? null))
   },
 }))

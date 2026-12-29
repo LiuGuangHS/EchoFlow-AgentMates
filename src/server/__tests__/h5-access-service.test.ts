@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
-import * as os from 'node:os'
+import os from 'node:os'
 import * as path from 'node:path'
 import {
   classifyH5PublicBaseUrl,
@@ -654,7 +654,7 @@ describe('H5AccessService', () => {
 
     const stale = validateH5PublicBaseUrl('http://192.168.1.207:55379', localHosts)
     expect(stale.ok).toBe(false)
-    if (!stale.ok) {
+    if (stale.ok === false) {
       expect(stale.reason).toContain('192.168.1.207')
       expect(stale.reason).toContain('192.168.0.105')
       expect(stale.suggestedHost).toBe('192.168.0.105')
@@ -675,23 +675,25 @@ describe('H5AccessService', () => {
   test('validateH5PublicBaseUrl: invalid URLs are rejected with suggested host', () => {
     const result = validateH5PublicBaseUrl('ftp://example.com', ['192.168.0.105'])
     expect(result.ok).toBe(false)
-    if (!result.ok) {
+    if (result.ok === false) {
       expect(result.suggestedHost).toBe('192.168.0.105')
     }
   })
 
   test('updateSettings rejects a stale LAN host', async () => {
     const service = new H5AccessService()
-    // Pick a private-LAN IP that is virtually guaranteed not to be on the
-    // test machine's interfaces (192.168.255.0/24 is reserved-ish in practice
-    // and we never see it in CI / dev environments).
+    using interfaces = spyOn(os, 'networkInterfaces').mockReturnValue({})
+    await service.updateSettings({ publicBaseUrl: 'https://h5.example.test' })
+    const before = await fs.readFile(getManagedSettingsPath(), 'utf8')
     await expect(
       service.updateSettings({
         publicBaseUrl: 'http://192.168.255.254:55379',
       }),
     ).rejects.toMatchObject({
       statusCode: 400,
+      message: 'H5 host 192.168.255.254 is not bound to any local network interface on this machine. Available LAN IPv4: none',
     })
+    expect(await fs.readFile(getManagedSettingsPath(), 'utf8')).toBe(before)
   })
 
   test('collectLocalIPv4Hosts returns only non-internal IPv4 hosts', () => {

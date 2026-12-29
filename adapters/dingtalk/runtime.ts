@@ -10,6 +10,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 import path from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
+import { prepareStop } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -19,7 +20,7 @@ import {
   parsePermissionCommand,
   type PermissionDecision,
 } from '../common/permission.js'
-import { SessionStore } from '../common/session-store.js'
+import { SessionStore, type SessionEntry } from '../common/session-store.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
@@ -30,7 +31,10 @@ import {
   ProjectSelectionController,
   ProjectPicker,
 } from '../common/project-selection-router.js'
-import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
+import {
+  captureSessionBinding, checkSessionBinding, restoreStoredSessionBinding, sessionRestoreNotice,
+  type SessionBinding, type SessionRestoreResult,
+} from '../common/session-recovery.js'
 import { ECHOFLOW_PRODUCT_NAME } from '../common/brand.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { PAIRING_SUCCESS } from '../common/pairing-notice.js'
@@ -50,9 +54,11 @@ import { DingTalkMediaService } from './media.js'
 import {
   DingTalkAiCardService,
   getImCardRequestTimeoutMs,
+  isRetryableDingTalkRejection,
   type DingTalkAiCardInstance,
   type DingTalkAiCardTarget,
 } from './ai-card.js'
+import { DingTalkCardReceipts } from './card-receipts.js'
 import {
   buildDingTalkPermissionCardParams,
   DINGTALK_PERMISSION_CARD_CALLBACK_ROUTE,
@@ -69,9 +75,9 @@ if (!config.dingtalk.clientId || !config.dingtalk.clientSecret) {
 }
 const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.dingtalk)
 
-const bridge = new WsBridge(config.serverUrl, 'dingtalk')
+const bridge = new WsBridge(config.serverUrl, 'dingtalk', undefined, { onDisconnect: discardReply })
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+const sessionStore = new SessionStore(undefined, { platform: 'dingtalk', accountId: config.dingtalk.clientId })
 const attachmentStore = new AttachmentStore()
 const media = new DingTalkMediaService(attachmentStore)
 const aiCards = new DingTalkAiCardService(getAccessToken, config.dingtalk.clientId)
@@ -79,10 +85,11 @@ const sessionWebhooks = new Map<string, string>()
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
+  sessionStore,
   httpClient,
   defaultWorkDir,
   prepareNewSession,
-  createSession: createSessionForChat,
+  createSession: (chatId, workDir) => createSessionForChat(chatId, workDir, null),
 })
 const runtimeStates = new Map<string, ChatRuntimeState>()
 const aiCardBuffers = new Map<string, MessageBuffer>()
@@ -130,7 +137,7 @@ function getRuntimeState(chatId: string): ChatRuntimeState {
   return state
 }
 
-async function postDingTalk(url: string, body: object, token?: string) {
+async function postDingTalk(url: string, body: object, token?: string, parent?: AbortSignal) {
   return withDeadline('DingTalk request', async signal => {
     const response = await fetch(url, {
       method: 'POST',
@@ -145,10 +152,10 @@ async function postDingTalk(url: string, body: object, token?: string) {
     let data: { accessToken?: string; expireIn?: number; errcode?: number; message?: string } | undefined
     try { data = JSON.parse(bytes.toString('utf8')) } catch { /* Some webhook replies are empty. */ }
     return { response, data }
-  }, { timeoutMs: getImCardRequestTimeoutMs() })
+  }, { timeoutMs: getImCardRequestTimeoutMs(), signal: parent })
 }
 
-async function getAccessToken(): Promise<string> {
+async function getAccessToken(signal?: AbortSignal): Promise<string> {
   const now = Date.now()
   if (accessTokenCache && accessTokenCache.expiresAt > now + 60_000) {
     return accessTokenCache.token
@@ -157,7 +164,7 @@ async function getAccessToken(): Promise<string> {
   const { response: res, data } = await postDingTalk(`${DINGTALK_API}/v1.0/oauth2/accessToken`, {
     appKey: config.dingtalk.clientId,
     appSecret: config.dingtalk.clientSecret,
-  })
+  }, undefined, signal)
   if (!res.ok || !data?.accessToken) {
     throw new Error(data?.message || `accessToken request failed: ${res.status}`)
   }
@@ -190,8 +197,7 @@ async function sendText(chatId: string, text: string, options: { requireDelivery
     try {
       result = await send()
       const { response, data } = result
-      const rejected = response.ok && typeof data?.errcode === 'number' && data.errcode !== 0
-      if (options.requireDelivery && (rejected || response.status === 429 || response.status === 503)) {
+      if (options.requireDelivery && isRetryableDingTalkRejection(response, data?.errcode)) {
         result = await send()
       }
     } catch (error) {
@@ -225,38 +231,52 @@ function getAiCardBuffer(chatId: string): MessageBuffer {
   return buffer
 }
 
-function getOrCreateAiCard(chatId: string): Promise<DingTalkAiCardInstance | null> | null {
+function getOrCreateAiCard(chatId: string, signal: AbortSignal): Promise<DingTalkAiCardInstance | null> | null {
   const target = aiCardTargets.get(chatId)
   if (!target) return null
 
   let card = streamingCards.get(chatId)
   if (!card) {
-    card = aiCards.createForTarget(target)
+    card = aiCards.createForTarget(target, { signal })
     streamingCards.set(chatId, card)
   }
   return card
 }
 
 async function flushToAiCard(chatId: string, newText: string, isComplete: boolean): Promise<void> {
+  const socket = bridge.getSessionSignal(chatId)
+  const signal = socket ? AbortSignal.any([socket, adapterMigrationLifecycle.signal]) : adapterMigrationLifecycle.signal
+  let receipts: DingTalkCardReceipts | undefined
+  if (isComplete) {
+    const sessionId = bridge.getSessionId(chatId) ?? sessionStore.get(chatId)?.sessionId ?? null
+    receipts = new DingTalkCardReceipts(config.dingtalk.clientId, chatId, sessionId)
+  }
   await flushDingTalkAiCard(
     { aiCardBuffers, streamingCards, streamingCardText },
     chatId,
     newText,
     isComplete,
     {
-      getOrCreateCard: () => getOrCreateAiCard(chatId),
+      getOrCreateCard: () => getOrCreateAiCard(chatId, signal),
       sendText: (text) => sendText(chatId, text, { requireDelivery: true }),
       aiCards,
+      transport: { signal, receipts },
     },
   )
 }
 
-function clearTransientChatState(chatId: string): void {
+function discardReply(chatId: string): void {
   resetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText }, chatId)
+  const runtime = getRuntimeState(chatId)
+  if (!runtime.pendingPermissionCount) runtime.state = 'idle'
+  runtime.verb = undefined
+}
+
+function clearTransientChatState(chatId: string): void {
+  discardReply(chatId)
   clearPendingPermissions(chatId)
   const runtime = getRuntimeState(chatId)
   runtime.state = 'idle'
-  runtime.verb = undefined
   runtime.pendingPermissionCount = 0
 }
 
@@ -283,8 +303,10 @@ async function ensureExistingSession(chatId: string): Promise<SessionRestoreResu
 
 async function buildStatusText(chatId: string): Promise<string> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
-  if (result.status === 'missing') return formatImStatus(null)
+  const sessionId = result.status === 'missing' ? null : result.session?.sessionId ?? null
+  const receipts = new DingTalkCardReceipts(config.dingtalk.clientId, chatId, sessionId)
+  const withReceipts = (status: string) => [status, receipts.describe()].filter(Boolean).join('\n\n')
+  if (result.status !== 'restored') return withReceipts(sessionRestoreNotice(result))
   const stored = result.session
 
   const runtime = getRuntimeState(chatId)
@@ -322,7 +344,7 @@ async function buildStatusText(chatId: string): Promise<string> {
     // Ignore task lookup failures.
   }
 
-  return formatImStatus({
+  return withReceipts(formatImStatus({
     sessionId: stored.sessionId,
     projectName,
     branch,
@@ -331,36 +353,47 @@ async function buildStatusText(chatId: string): Promise<string> {
     verb: runtime.verb,
     pendingPermissionCount: runtime.pendingPermissionCount,
     taskCounts,
-  })
+  }))
 }
 
-async function ensureSession(chatId: string): Promise<boolean> {
+async function ensureSession(chatId: string): Promise<SessionBinding | false> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'restored') return true
+  if (result.status === 'restored') return captureSessionBinding(chatId, bridge, sessionStore, result)
   if (result.status === 'unavailable') {
-    await sendText(chatId, SESSION_RECONNECT_NOTICE)
+    await sendText(chatId, sessionRestoreNotice(result))
     return false
   }
 
-  return await createSessionForChat(chatId, defaultWorkDir)
+  return await openSessionForChat(chatId, defaultWorkDir, null)
 }
 
-async function createSessionForChat(chatId: string, workDir: string): Promise<boolean> {
+async function createSessionForChat(chatId: string, workDir: string, expected?: SessionEntry | null): Promise<boolean> {
+  return Boolean(await openSessionForChat(chatId, workDir, expected))
+}
+
+async function openSessionForChat(
+  chatId: string,
+  workDir: string,
+  expected: SessionEntry | null | undefined,
+): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
   try {
+    const previous = checkSessionBinding(chatId, sessionStore, expected)
     bridge.resetSession(chatId)
     clearTransientChatState(chatId)
 
     const sessionId = await httpClient.createSession(workDir)
-    sessionStore.set(chatId, sessionId, workDir)
+    sessionStore.set(chatId, sessionId, workDir, previous)
     bridge.connectSession(chatId, sessionId)
     bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
+    const target = captureSessionBinding(chatId, bridge, sessionStore)
     const opened = await bridge.waitForOpen(chatId)
+    if (opened) target.assertReady(sessionId)
     if (!opened) {
       await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
-    return true
+    return target
   } catch (err) {
     await sendText(chatId, `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
     return false
@@ -390,10 +423,10 @@ async function showProjectPicker(chatId: string): Promise<void> {
   }
 }
 
-function prepareNewSession(chatId: string): void {
+function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)): void {
+  sessionStore.delete(chatId, expected)
   sessionSelectionController.clear(chatId)
   bridge.resetSession(chatId)
-  sessionStore.delete(chatId)
   clearTransientChatState(chatId)
   runtimeStates.delete(chatId)
 }
@@ -450,9 +483,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       }
       runtime.state = 'idle'
       runtime.verb = undefined
-      aiCardBuffers.get(chatId)?.reset()
-      streamingCards.delete(chatId)
-      streamingCardText.delete(chatId)
+      resetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText }, chatId)
       await sendText(chatId, `❌ ${msg.message}`)
       break
     case 'system_notification':
@@ -511,10 +542,18 @@ async function handlePermissionDecision(chatId: string, decision: PermissionDeci
   await sendText(chatId, formatImPermissionSubmissionNotice(result, decision.requestId))
 }
 
-async function routeUserMessage(chatId: string, text: string, attachmentsOrLoader: AttachmentRef[] | (() => Promise<AttachmentRef[]>) = []): Promise<void> {
+async function routeUserMessage(
+  chatId: string,
+  text: string,
+  attachmentsOrLoader: AttachmentRef[] | (() => Promise<AttachmentRef[]>) = [],
+  userId?: string,
+): Promise<void> {
+  const trimmed = text.trim()
+  const stop = trimmed === '/stop' || trimmed === '停止' ? prepareStop(bridge, sessionStore, chatId) : undefined
   return enqueue(chatId, async () => {
+    const target = typeof attachmentsOrLoader === 'function' ? captureSessionBinding(chatId, bridge, sessionStore) : undefined
     const attachments = typeof attachmentsOrLoader === 'function' ? await attachmentsOrLoader() : attachmentsOrLoader
-    const trimmed = text.trim()
+    target?.assertUnchanged()
     const hasAttachments = attachments.length > 0
 
     if (!hasAttachments && await handlePermissionCommand(chatId, trimmed)) return
@@ -540,9 +579,10 @@ async function routeUserMessage(chatId: string, text: string, attachmentsOrLoade
     if (!hasAttachments && (trimmed === '/clear' || trimmed === '清空')) {
       const result = await ensureExistingSession(chatId)
       if (result.status !== 'restored') {
-        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
+        await sendText(chatId, sessionRestoreNotice(result))
         return
       }
+      captureSessionBinding(chatId, bridge, sessionStore, result).assertReady()
       clearTransientChatState(chatId)
       if (!bridge.sendUserMessage(chatId, '/clear')) {
         await sendText(chatId, '⚠️ 无法发送 /clear，请先发送 /new 重新连接会话。')
@@ -552,14 +592,10 @@ async function routeUserMessage(chatId: string, text: string, attachmentsOrLoade
       await sendText(chatId, '🧹 已清空当前会话上下文。')
       return
     }
-    if (!hasAttachments && (trimmed === '/stop' || trimmed === '停止')) {
-      const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
-        return
-      }
-      const sent = bridge.sendStopGeneration(chatId)
-      await sendText(chatId, sent ? '⏹ 已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
+    if (!hasAttachments && stop) {
+      if (!userId) return
+      const { sent, notice } = await stop(ensureExistingSession, 'dingtalk', userId)
+      await sendText(chatId, sent ? `⏹ ${notice}` : notice)
       return
     }
     if (!hasAttachments && (trimmed === '/projects' || trimmed === '项目列表')) {
@@ -571,13 +607,14 @@ async function routeUserMessage(chatId: string, text: string, attachmentsOrLoade
     if (!ready) return
     const effectiveText = trimmed || (attachments.length > 0 ? '(用户发送了附件)' : '')
     if (!effectiveText && attachments.length === 0) return
+    ready.assertReady()
     const sent = bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)
     if (sent) {
       getRuntimeState(chatId).state = 'thinking'
     } else {
       await sendText(chatId, '⚠️ 消息发送失败，连接可能已断开。请发送 /new 重新开始。')
     }
-  })
+  }, sendText)
 }
 
 async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
@@ -603,7 +640,7 @@ async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
   }
 
   aiCardTargets.set(chatId, { type: 'user', userId })
-  await routeUserMessage(chatId, text, () => collectAttachments(chatId, mediaCandidates))
+  await routeUserMessage(chatId, text, () => collectAttachments(chatId, mediaCandidates), userId)
 }
 
 async function handleCardCallback(raw: unknown): Promise<void> {
@@ -696,6 +733,8 @@ async function start(): Promise<void> {
   registerAdapterShutdown(async () => {
     for (const buffer of aiCardBuffers.values()) buffer.reset()
     aiCardBuffers.clear()
+    streamingCards.clear()
+    streamingCardText.clear()
     bridge.destroy()
     dedup.destroy()
     await client.disconnect()

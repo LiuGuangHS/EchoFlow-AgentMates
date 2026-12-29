@@ -1,5 +1,10 @@
 import type { MessageBuffer } from '../common/message-buffer.js'
-import type { DingTalkAiCardInstance, DingTalkAiCardService } from './ai-card.js'
+import {
+  DingTalkCardDeliveryUnknown,
+  type DingTalkAiCardInstance,
+  type DingTalkAiCardService,
+  type DingTalkCardDelivery,
+} from './ai-card.js'
 
 export type DingTalkStreamingState = {
   aiCardBuffers: Map<string, MessageBuffer>
@@ -12,6 +17,7 @@ type DingTalkStreamingDelivery = {
   getOrCreateCard: () => Promise<DingTalkAiCardInstance | null> | null
   sendText: (text: string) => Promise<void>
   aiCards: Pick<DingTalkAiCardService, 'stream' | 'finish'>
+  transport?: DingTalkCardDelivery
 }
 
 export async function flushDingTalkAiCard(
@@ -28,13 +34,19 @@ export async function flushDingTalkAiCard(
   const cardPromise = delivery.getOrCreateCard()
   if (isComplete) resetDingTalkStreamingState(state, chatId)
   const card = cardPromise ? await cardPromise : null
+  if (delivery.transport?.signal?.aborted) return
   if (card) {
     try {
-      if (isComplete) await delivery.aiCards.finish(card, fullText)
-      else await delivery.aiCards.stream(card, `${fullText} ▍`, false)
+      if (isComplete) await delivery.aiCards.finish(card, fullText, delivery.transport)
+      else await delivery.aiCards.stream(card, `${fullText} ▍`, false, delivery.transport)
       return
     } catch (err) {
-      console.warn('[DingTalk][AICard] stream failed, falling back to markdown:', err instanceof Error ? err.message : err)
+      if (err instanceof DingTalkCardDeliveryUnknown) {
+        console.warn('[DingTalk][AICard] Final delivery unconfirmed, check /status:', card.cardInstanceId)
+        return
+      }
+      if (delivery.transport?.signal?.aborted) return
+      console.warn('[DingTalk][AICard] stream failed:', err instanceof Error ? err.message : err)
       if (state.streamingCards.get(chatId) === cardPromise) state.streamingCards.delete(chatId)
     }
   }

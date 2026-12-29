@@ -43,8 +43,21 @@ describe('SearchField', () => {
       <SearchField label="Search" clearLabel="Clear search" value="abc" onChange={onChange} onClear={onClear} />,
     )
     fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
-    expect(onChange).toHaveBeenCalledWith('')
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('')
     expect(onClear).toHaveBeenCalledTimes(1)
+  })
+
+  it('reserves a full-height touch target for xl clear and respects disabled', () => {
+    const onChange = vi.fn()
+    const onClear = vi.fn()
+    render(<SearchField size="xl" label="Search" clearLabel="Clear" disabled value="query"
+      onChange={onChange} onClear={onClear} />)
+    const button = screen.getByRole('button', { name: 'Clear' })
+    expect(button).toHaveClass('w-11', 'h-11')
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onClear).not.toHaveBeenCalled()
   })
 
   it('keeps the input and its clear button distinctly named', () => {

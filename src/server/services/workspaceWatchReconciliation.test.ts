@@ -1,5 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
-import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as nativeFs from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -11,26 +10,33 @@ let root: string
 let service: WorkspaceService
 let abort: AbortController
 let watchSpy: ReturnType<typeof spyOn<typeof nativeFs, 'watch'>>
-const handles: { close: ReturnType<typeof mock> }[] = []
+const handles: {
+  watcher: nativeFs.FSWatcher
+  close: ReturnType<typeof spyOn<nativeFs.FSWatcher, 'close'>>
+}[] = []
 
 beforeEach(async () => {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'workspace-reconcile-')))
   await fs.mkdir(path.join(root, 'src'))
   service = new WorkspaceService(async () => root)
   abort = new AbortController()
-  // Simulate an attached native watcher whose callbacks never arrive. Real
-  // filesystem writes must still invalidate the client's directory/file cache.
-  watchSpy = spyOn(nativeFs, 'watch').mockImplementation((() => {
-    const handle = Object.assign(new EventEmitter(), { close: mock(() => {}) })
-    handles.push(handle)
-    return handle as nativeFs.FSWatcher
-  }) as typeof nativeFs.watch)
+  // Keep the native handle but omit the change listener so only reconciliation
+  // can invalidate the client's directory/file cache.
+  const nativeWatch = nativeFs.watch
+  watchSpy = spyOn(nativeFs, 'watch').mockImplementation(filename => {
+    const watcher = nativeWatch(filename, { recursive: false })
+    handles.push({ watcher, close: spyOn(watcher, 'close') })
+    return watcher
+  })
 })
 
 afterEach(async () => {
   abort.abort()
   watchSpy.mockRestore()
-  handles.splice(0)
+  for (const { watcher, close } of handles.splice(0)) {
+    if (close.mock.calls.length === 0) watcher.close()
+    close.mockRestore()
+  }
   await fs.rm(root, { recursive: true, force: true })
 })
 
@@ -45,16 +51,21 @@ async function until(check: () => boolean) {
 function controlledTimers() {
   const nativeSetTimeout = globalThis.setTimeout
   const nativeClearTimeout = globalThis.clearTimeout
-  const pending = new Map<ReturnType<typeof setTimeout>, { delay: number; invoke: () => unknown }>()
-  let sequence = 0
-  const timerSpy = spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
-    if (delay !== 60 && delay !== WORKSPACE_WATCH_RECONCILIATION.intervalMs) return nativeSetTimeout(callback, delay, ...args)
-    const timer = ++sequence as unknown as ReturnType<typeof setTimeout>
-    pending.set(timer, { delay, invoke: () => callback(...args) })
-    return timer
+  const pending = new Map<Parameters<typeof clearTimeout>[0], { delay: number; invoke: () => unknown }>()
+  globalThis.setTimeout = new Proxy(nativeSetTimeout, {
+    apply(schedule, _receiver: unknown, [callback, delay, ...args]: Parameters<typeof setTimeout>) {
+      const timer = schedule(callback, delay, ...args)
+      if (delay === 60 || delay === WORKSPACE_WATCH_RECONCILIATION.intervalMs) {
+        nativeClearTimeout(timer)
+        pending.set(timer, { delay, invoke: () => callback(...args) })
+      }
+      return timer
+    },
   })
-  const clearSpy = spyOn(globalThis, 'clearTimeout').mockImplementation(timer => {
-    if (!pending.delete(timer as ReturnType<typeof setTimeout>)) nativeClearTimeout(timer)
+  globalThis.clearTimeout = new Proxy(nativeClearTimeout, {
+    apply(clear, _receiver: unknown, [timer]: Parameters<typeof clearTimeout>) {
+      if (!pending.delete(timer)) clear(timer)
+    },
   })
   return {
     pending,
@@ -66,8 +77,8 @@ function controlledTimers() {
       }
     },
     restore() {
-      timerSpy.mockRestore()
-      clearSpy.mockRestore()
+      globalThis.setTimeout = nativeSetTimeout
+      globalThis.clearTimeout = nativeClearTimeout
     },
   }
 }

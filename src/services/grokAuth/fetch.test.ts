@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { GrokFetch } from './types.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -49,14 +50,14 @@ describe('Grok Responses fetch adapter', () => {
       url: string
       headers: Headers
       body: Record<string, unknown>
-      proxy?: string
+      init?: RequestInit
     } | undefined
-    const fetchOverride: typeof fetch = async (input, init) => {
+    const fetchOverride: GrokFetch = async (input, init) => {
       call = {
         url: String(input),
         headers: new Headers(init?.headers),
         body: JSON.parse(String(init?.body)),
-        proxy: (init as RequestInit & { proxy?: string } | undefined)?.proxy,
+        init,
       }
       return new Response([
         'event: response.completed',
@@ -65,7 +66,7 @@ describe('Grok Responses fetch adapter', () => {
       ].join('\n'), { headers: { 'Content-Type': 'text/event-stream' } })
     }
     const grokFetch = buildGrokFetch(fetchOverride, 'test')
-    const response = await grokFetch('https://api.anthropic.com/v1/messages', {
+    const request = {
       method: 'POST',
       body: JSON.stringify({
         model: 'grok-4.5', max_tokens: 64,
@@ -73,7 +74,8 @@ describe('Grok Responses fetch adapter', () => {
         messages: [{ role: 'user', content: 'Say ok' }],
       }),
       proxy: 'http://127.0.0.1:17890',
-    } as RequestInit & { proxy: string })
+    } satisfies BunFetchRequestInit
+    const response = await grokFetch('https://api.anthropic.com/v1/messages', request)
 
     expect(call?.url).toBe(GROK_CLI_API_ENDPOINT)
     expect(call?.headers.get('Authorization')).toBe('Bearer access')
@@ -87,11 +89,34 @@ describe('Grok Responses fetch adapter', () => {
     expect(call?.body.model).toBe('grok-4.5')
     expect(call?.body.reasoning).toEqual({ effort: 'high' })
     expect(call?.body.stream).toBe(true)
-    expect(call?.proxy).toBe('http://127.0.0.1:17890')
+    expect(call?.init).toHaveProperty('proxy', 'http://127.0.0.1:17890')
     expect(response.status).toBe(200)
     await expect(response.json()).resolves.toMatchObject({
       type: 'message', content: [{ type: 'text', text: 'ok' }],
     })
+  })
+
+  test('accepts byte views and ArrayBuffers and preserves a Grok-only catalog effort', async () => {
+    setGrokRuntimeModelCatalog([liveModel('grok-next', {
+      supportsReasoningEffort: true, reasoningEffort: 'deep', reasoningEfforts: ['deep'],
+    })])
+    const body = JSON.stringify({ model: 'grok-next', max_tokens: 64, messages: [{ role: 'user', content: '你好' }] })
+    const bytes = new TextEncoder().encode(body)
+    const padded = new TextEncoder().encode('!' + body + '!')
+    const requests: string[] = []
+    const send = buildGrokFetch(async (_url, init) => {
+      requests.push(String(init?.body))
+      return new Response('event: response.completed\ndata: {"response":{"id":"r","status":"completed","output":[]}}\n\n')
+    }, 'test')
+    for (const body of [bytes.buffer, padded.subarray(1, -1)]) {
+      const response = await send('https://api.anthropic.com/v1/messages', { method: 'POST', body })
+      expect(response.status).toBe(200)
+    }
+    expect(requests).toHaveLength(2)
+    for (const request of requests) {
+      expect(request).toContain('你好')
+      expect(JSON.parse(request)).toMatchObject({ model: 'grok-next', reasoning: { effort: 'deep' } })
+    }
   })
 
   test('drops Claude reasoning effort for Grok models that reject it', async () => {
@@ -99,7 +124,7 @@ describe('Grok Responses fetch adapter', () => {
       liveModel('grok-4.8', { supportsReasoningEffort: false }),
     ])
     let upstreamBody: Record<string, unknown> | undefined
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: GrokFetch = async (_input, init) => {
       upstreamBody = JSON.parse(String(init?.body))
       return new Response([
         'event: response.completed',
@@ -134,7 +159,7 @@ describe('Grok Responses fetch adapter', () => {
       }),
     ])
     let upstreamBody: Record<string, unknown> | undefined
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: GrokFetch = async (_input, init) => {
       upstreamBody = JSON.parse(String(init?.body))
       return new Response([
         'event: response.completed',
@@ -165,7 +190,7 @@ describe('Grok Responses fetch adapter', () => {
     // model launched after this build ran at the upstream default no matter what
     // the user selected.
     let upstreamBody: Record<string, unknown> | undefined
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: GrokFetch = async (_input, init) => {
       upstreamBody = JSON.parse(String(init?.body))
       return new Response([
         'event: response.completed',
@@ -191,7 +216,7 @@ describe('Grok Responses fetch adapter', () => {
   test('routes remotely discovered model IDs without silently replacing them', async () => {
     let upstreamBody: Record<string, unknown> | undefined
     let upstreamHeaders: Headers | undefined
-    const fetchOverride: typeof fetch = async (_input, init) => {
+    const fetchOverride: GrokFetch = async (_input, init) => {
       upstreamBody = JSON.parse(String(init?.body))
       upstreamHeaders = new Headers(init?.headers)
       return new Response([
@@ -216,7 +241,7 @@ describe('Grok Responses fetch adapter', () => {
   })
 
   test('translates subscription SSE back to Anthropic streaming events', async () => {
-    const fetchOverride: typeof fetch = async () => new Response([
+    const fetchOverride: GrokFetch = async () => new Response([
       'event: response.created',
       'data: {"id":"resp_2","object":"response","created_at":1,"model":"grok-4.5","status":"in_progress"}',
       '',
@@ -246,7 +271,7 @@ describe('Grok Responses fetch adapter', () => {
 
   test('refreshes once after a 401, persists rotation, and retries with the new access token', async () => {
     const inferenceAuth: string[] = []
-    const fetchOverride: typeof fetch = async (input, init) => {
+    const fetchOverride: GrokFetch = async (input, init) => {
       if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
         return Response.json({
           access_token: 'new-access',
@@ -284,15 +309,70 @@ describe('Grok Responses fetch adapter', () => {
       accessToken: 'access-b', refreshToken: 'refresh-b', expiresAt: 4_100_000_000_000,
     }
 
-    function send(fetchOverride: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) {
-      return buildGrokFetch(fetchOverride as typeof fetch, 'test')('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
+    function send(fetchOverride: GrokFetch, signal?: AbortSignal) {
+      return buildGrokFetch(fetchOverride, 'test')('https://api.anthropic.com/v1/messages', {
+        method: 'POST', signal,
         body: JSON.stringify({
           model: 'grok-4.5', max_tokens: 64, stream: true,
           messages: [{ role: 'user', content: 'private message for A' }],
         }),
       })
     }
+
+    test('a non-retryable 401 never triggers an exchange or a second inference', async () => {
+      const calls: string[] = []
+      const response = await send(async input => {
+        calls.push(String(input))
+        return new Response('denied', { status: 401, headers: { 'x-should-retry': 'false' } })
+      })
+      expect(response.status).toBe(401)
+      expect(response.headers.get('x-should-retry')).toBe('false')
+      expect(calls).toEqual([GROK_CLI_API_ENDPOINT])
+    })
+
+    test('aborting a pending 401 retry releases the response while a peer continues refreshing', async () => {
+      const started = Promise.withResolvers<void>()
+      const reply = Promise.withResolvers<Response>()
+      const recipients: (string | null)[] = []
+      let refreshes = 0
+      let released = false
+      let refreshSignal: AbortSignal | null | undefined
+      const fetchOverride: GrokFetch = async (input, init) => {
+        if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
+          refreshes++
+          refreshSignal = init?.signal
+          started.resolve()
+          return reply.promise
+        }
+        recipients.push(new Headers(init?.headers).get('authorization'))
+        if (recipients.length === 1) {
+          return new Response(new ReadableStream({ cancel() { released = true } }), { status: 401 })
+        }
+        return new Response('peer', { status: 403 })
+      }
+      const controller = new AbortController()
+      const first = send(fetchOverride, controller.signal).catch(error => error)
+      let second: Promise<Response> | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await started.promise
+        second = send(fetchOverride)
+        controller.abort(new Error('cancel the original request'))
+        expect(await Promise.race([
+          first, new Promise(resolve => { timer = setTimeout(() => resolve('still waiting'), 500) }),
+        ])).toBe(controller.signal.reason)
+        expect(released).toBe(true)
+        expect(refreshSignal?.aborted).toBe(false)
+        reply.resolve(Response.json({ access_token: 'rotated', expires_in: 3600 }))
+        expect((await second).status).toBe(403)
+        expect(recipients).toEqual(['Bearer access', 'Bearer rotated'])
+        expect(refreshes).toBe(1)
+      } finally {
+        clearTimeout(timer)
+        reply.resolve(Response.json({ access_token: 'rotated', expires_in: 3600 }))
+        await Promise.allSettled([first, second])
+      }
+    })
 
     test('does not send a pending message under a login made during request preparation', async () => {
       const recipients: string[] = []
@@ -334,7 +414,7 @@ describe('Grok Responses fetch adapter', () => {
     test('reuses a rotation completed by another request before this 401 arrives', async () => {
       let refreshes = 0
       const recipients: string[] = []
-      const fetchOverride = (async (input, init) => {
+      const fetchOverride: GrokFetch = async (input, init) => {
         if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
           refreshes++
           return Response.json({ access_token: 'fresh-a', refresh_token: 'rotated-a' })
@@ -345,7 +425,7 @@ describe('Grok Responses fetch adapter', () => {
           return new Response('expired', { status: 401 })
         }
         return new Response('event: response.completed\ndata: {"response":{"id":"r","status":"completed","output":[]}}\n\n')
-      }) as typeof fetch
+      }
       const response = await send(fetchOverride)
       await response.text()
       expect(response.status).toBe(200)
@@ -376,12 +456,12 @@ describe('Grok Responses fetch adapter', () => {
 
     test('stops the SDK from replaying a disconnected request after a login change', async () => {
       const recipients: string[] = []
-      const fetchOverride = (async (_input, init) => {
+      const fetchOverride: GrokFetch = async (_input, init) => {
         recipients.push(new Headers(init?.headers).get('Authorization') ?? '')
         if (recipients.length > 1) return new Response('unexpected', { status: 403 })
         expect(saveGrokOAuthTokens(accountB)).toBe(true)
         throw new Error('disconnected after sending')
-      }) as typeof fetch
+      }
       const client = new Anthropic({
         apiKey: GROK_OAUTH_DUMMY_KEY, maxRetries: 1, fetch: buildGrokFetch(fetchOverride, 'test'),
       })
@@ -403,7 +483,7 @@ describe('Grok Responses fetch adapter', () => {
       init: RequestInit = {},
     ): Promise<{ headers: Headers; body: Record<string, unknown> }[]> {
       const calls: { headers: Headers; body: Record<string, unknown> }[] = []
-      const fetchOverride: typeof fetch = async (input, requestInit) => {
+      const fetchOverride: GrokFetch = async (input, requestInit) => {
         if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
           return Response.json({
             access_token: 'new-access',
@@ -458,7 +538,7 @@ describe('Grok Responses fetch adapter', () => {
 
     test('keeps the identity on the retry after a 401 refresh', async () => {
       const calls: { headers: Headers; body: Record<string, unknown> }[] = []
-      const fetchOverride: typeof fetch = async (input, requestInit) => {
+      const fetchOverride: GrokFetch = async (input, requestInit) => {
         if (String(input) === GROK_OAUTH_TOKEN_ENDPOINT) {
           return Response.json({
             access_token: 'new-access',

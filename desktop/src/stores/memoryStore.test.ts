@@ -47,6 +47,7 @@ beforeEach(() => {
   for (const method of Object.values(memoryApiMock)) method.mockReset()
   useMemoryStore.setState({
     projects: [],
+    projectCwd: undefined,
     files: [],
     selectedProjectId: null,
     selectedFile: null,
@@ -61,6 +62,76 @@ beforeEach(() => {
 })
 
 describe('memoryStore request ownership', () => {
+  it.each(['-workspace-demo', 'C--workspace-demo', 'memory~' + 'a'.repeat(32)])(
+    'treats the current flag for %s as metadata until the user selects the memory', async id => {
+    const legacy = project(id, true)
+    memoryApiMock.listProjects.mockResolvedValue({ projects: [legacy] })
+    const store = useMemoryStore.getState()
+    await store.fetchProjects('/workspace/demo')
+    expect(useMemoryStore.getState()).toMatchObject({ projects: [legacy], selectedProjectId: null })
+    store.selectProject(legacy.id)
+    await store.fetchProjects('/workspace/demo')
+    expect(useMemoryStore.getState().selectedProjectId).toBe(legacy.id)
+    await store.fetchProjects('/workspace_demo')
+    expect(useMemoryStore.getState().selectedProjectId).toBeNull()
+  })
+
+  it('leaves other projects available for explicit selection when the active project has no memory', async () => {
+    memoryApiMock.listProjects.mockResolvedValue({ projects: [project('legacy')] })
+    const store = useMemoryStore.getState()
+    await store.fetchProjects('/workspace/empty')
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: null, selectedFile: null, projects: [project('legacy')],
+    })
+    store.selectProject('legacy')
+    await store.fetchProjects('/workspace/empty')
+    expect(useMemoryStore.getState().selectedProjectId).toBe('legacy')
+  })
+
+  it('clears a clean selection when switching to an unrelated project with no memory', async () => {
+    const previous = { ...file('MEMORY.md'), content: 'only A' }
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [project('a', true)] })
+      .mockResolvedValueOnce({ projects: [project('a')] })
+    const store = useMemoryStore.getState()
+    await store.fetchProjects('/workspace/a')
+    useMemoryStore.setState({ selectedFile: previous, files: [previous], draftContent: previous.content })
+    const switching = store.fetchProjects('/workspace/b')
+    expect(useMemoryStore.getState().selectedFile).toBeNull()
+    await switching
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: null, selectedFile: null, files: [], draftContent: '',
+    })
+  })
+
+  it('does not reopen an automatic selection after a different checkout takes its place', async () => {
+    const id = 'memory~' + 'a'.repeat(32) + '~v2-' + 'b'.repeat(24)
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [project(id, true)] })
+      .mockResolvedValue({ projects: [project(id)] })
+    const store = useMemoryStore.getState()
+    await store.fetchProjects('/workspace/a')
+    expect(useMemoryStore.getState().selectedProjectId).toBe(id)
+    await store.fetchProjects('/workspace/a')
+    expect(useMemoryStore.getState().selectedProjectId).toBeNull()
+    await store.fetchProjects()
+    expect(useMemoryStore.getState().selectedProjectId).toBeNull()
+  })
+
+  it('keeps an edited draft associated with its original project when the active cwd changes', async () => {
+    const previous = { ...file('MEMORY.md'), content: 'only A' }
+    const store = useMemoryStore.getState()
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [project('a', true)] })
+      .mockResolvedValue({ projects: [project('b', true), project('a')] })
+    await store.fetchProjects('/workspace/a')
+    useMemoryStore.setState({ selectedFile: previous, files: [previous], draftContent: 'draft for A' })
+    await store.fetchProjects('/workspace/b')
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: 'a', selectedFile: previous, draftContent: 'draft for A',
+    })
+    store.updateDraft(previous.content)
+    await store.fetchProjects('/workspace/b')
+    expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: 'b', selectedFile: null })
+  })
+
   it('keeps the newest cwd project response when requests finish out of order', async () => {
     const first = deferred<{ projects: ReturnType<typeof project>[] }>()
     const second = deferred<{ projects: ReturnType<typeof project>[] }>()

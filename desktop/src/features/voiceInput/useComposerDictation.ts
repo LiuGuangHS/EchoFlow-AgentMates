@@ -185,10 +185,8 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
   const pendingRef = useRef<string | null>(null)
   const previousContextRef = useRef(contextKey)
   const onSubmitRef = useRef(onSubmit)
-  /** Dictated text was written for a send; submit once the draft carries it. */
-  const submitAfterWriteRef = useRef(false)
-  /** The next draft change is our own write, not the user editing. */
-  const ownWriteRef = useRef(false)
+  /** Only the render that commits this editor write may submit it. */
+  const pendingWriteRef = useRef<{ draft: string; send: boolean } | null>(null)
   const spanRef = useRef<WrittenSpan | null>(null)
   const noticeRef = useRef<CorrectionNotice | null>(null)
   const noticeSeqRef = useRef(0)
@@ -217,20 +215,22 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
   }, [setNotice])
 
   useEffect(() => {
+    const write = pendingWriteRef.current
+    pendingWriteRef.current = null
+    const ownWrite = write?.draft === draft && previousContextRef.current === contextKey
     if (draftRef.current !== draft) {
       draftRef.current = draft
       revisionRef.current += 1
       // The user edited the draft: the dictated span may have moved or
       // changed, so there is nothing left the notice could safely revert.
-      if (ownWriteRef.current) ownWriteRef.current = false
-      else if (spanRef.current) clearNotice()
+      if (!ownWrite && spanRef.current) clearNotice()
     }
-    // Submitting from `deliver` itself would send the draft as the parent last
-    // rendered it — without the text that was just written.
-    if (!submitAfterWriteRef.current) return
-    submitAfterWriteRef.current = false
-    onSubmitRef.current?.()
-  }, [clearNotice, draft])
+    // Settling the run also triggers this effect when a selection is replaced
+    // with identical text. A later edit or prefill must never inherit the send.
+    if (write?.send && ownWrite && phase === 'idle' && !blocked && !composingRef.current) {
+      onSubmitRef.current?.()
+    }
+  }, [blocked, clearNotice, contextKey, draft, phase])
 
   const setPending = useCallback((text: string | null) => {
     pendingRef.current = text
@@ -248,22 +248,28 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
   }, [composerRef])
 
   /** Writes at `start..end` of the draft through the editor, as one undo step. */
-  const replaceRange = useCallback((start: number, end: number, text: string, flash: boolean): boolean => {
+  const replaceRange = useCallback((
+    start: number,
+    end: number,
+    text: string,
+    { flash = false, send = false } = {},
+  ): boolean => {
     const composer = composerRef.current
     if (!composer || !text) return false
     const current = draftRef.current
-    if (`${current.slice(0, start)}${text}${current.slice(end)}` !== current) ownWriteRef.current = true
+    const nextDraft = `${current.slice(0, start)}${text}${current.slice(end)}`
     composer.insertTextAtOffsets(start, end, text, { flash })
+    pendingWriteRef.current = { draft: nextDraft, send }
     return true
   }, [composerRef])
 
   /** Writes dictated text at `point`; returns where the text (after any spacing) starts. */
-  const writeText = useCallback((text: string, point: InsertionPoint): number | null => {
+  const writeText = useCallback((text: string, point: InsertionPoint, send = false): number | null => {
     const current = draftRef.current
     const start = Math.min(point.start, current.length)
     const end = Math.min(Math.max(point.end, start), current.length)
     const spaced = withDictationSpacing(current.slice(0, start), text, current.slice(end))
-    if (!replaceRange(start, end, spaced, true)) return null
+    if (!replaceRange(start, end, spaced, { flash: true, send })) return null
     return start + spaced.indexOf(text)
   }, [replaceRange])
 
@@ -279,7 +285,7 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
       return false
     }
     if (next === span.text) return true
-    if (!replaceRange(span.start, span.start + span.text.length, next, false)) return false
+    if (!replaceRange(span.start, span.start + span.text.length, next)) return false
     span.text = next
     return true
   }, [clearNotice, replaceRange])
@@ -299,7 +305,7 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
       run.correction?.abort()
       run.recording?.cancel()
     }
-    submitAfterWriteRef.current = false
+    pendingWriteRef.current = null
     settle()
   }, [settle])
 
@@ -318,13 +324,8 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
       composing: composingRef.current,
     })
     if (placement === 'insert') {
-      const start = writeText(result.text, run.point)
-      if (start === null) return
-      if (run.send) {
-        // Sent straight away: there is no draft left to revert in.
-        submitAfterWriteRef.current = true
-        return
-      }
+      const start = writeText(result.text, run.point, run.send)
+      if (start === null || run.send) return
       spanRef.current = { start, text: result.text, heard: result.heard }
       if (result.changes?.length) {
         showNotice({
@@ -478,7 +479,7 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
       heard: '',
     }
     activeRef.current = run
-    submitAfterWriteRef.current = false
+    pendingWriteRef.current = null
     // Starting over is a deliberate choice; the previous held text goes.
     setPending(null)
     setIssue(null)

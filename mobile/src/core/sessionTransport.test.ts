@@ -273,6 +273,79 @@ describe('approval handoff', () => {
     requestId: 'same', permissionType: 'tool', approvalOutcome: 'rejected',
   } as const
 
+  test.each([
+    { code: 'ATTACHMENT_PROCESSING_FAILED', attachmentAttemptId: 'desktop' },
+    { code: 'PERMISSION_RESPONSE_DROPPED', attachmentAttemptId: 'desktop' },
+    { code: 'ATTACHMENT_PROCESSING_FAILED' },
+  ])('a foreign attachment rejection cannot unlock a native text answer: %o', async failure => {
+    const sender = harness()
+    const other = harness()
+    try {
+      const [a, b] = await Promise.all([sender.ready(), other.ready()])
+      const question = { ...toolRequest, toolName: 'AskUserQuestion' }
+      const answer = { ...allow, updatedInput: { answers: { Choice: 'Text' } } }
+      a.receive(question)
+      b.receive(question)
+      expect(sender.transport.send(answer)).toBe(true)
+      b.receive({ ...rejected, ...failure })
+      expect(other.transport.send({ type: 'ask_user_question_activity', requestId: 'same' })).toBe(false)
+      a.receive({ ...rejected, ...failure })
+      expect(sender.transport.state.error).toBeUndefined()
+      expect(other.transport.state.error).toBeUndefined()
+      expect(sender.transport.send(answer)).toBe(false)
+      expect(a.sent.filter(frame => frame.type === 'permission_response')).toEqual([answer])
+      a.receive({ ...rejected, code: 'PERMISSION_RESPONSE_DROPPED' })
+      expect(sender.transport.send(answer)).toBe(true)
+      b.receive({ ...rejected, code: 'PERMISSION_RESPONSE_DROPPED' })
+      expect(other.transport.send(answer)).toBe(false)
+    } finally {
+      sender.sockets.at(-1)?.receive(emptyApprovals)
+      sender.transport.dispose()
+      other.transport.dispose()
+    }
+  })
+
+  test('an attachment rejection with no local submission stays out of both native pages', async () => {
+    const first = harness()
+    const second = harness()
+    try {
+      const [a, b] = await Promise.all([first.ready(), second.ready()])
+      for (const socket of [a, b]) {
+        socket.receive({ ...toolRequest, toolName: 'AskUserQuestion' })
+        socket.receive({ ...rejected, code: 'ATTACHMENT_PROCESSING_FAILED', attachmentAttemptId: 'desktop' })
+      }
+      expect(first.transport.state.error).toBeUndefined()
+      expect(second.transport.state.error).toBeUndefined()
+      expect(second.transport.send(allow)).toBe(true)
+    } finally {
+      first.sockets.at(-1)?.receive(emptyApprovals)
+      first.transport.dispose()
+      second.transport.dispose()
+    }
+  })
+
+  test('only the matching attachment rejection releases an identified image answer', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      socket.receive({ ...toolRequest, toolName: 'AskUserQuestion' })
+      const answer: ClientMessage = {
+        ...allow, attachmentAttemptId: 'current', attachments: [{ type: 'image', data: 'YQ==' }],
+      }
+      expect(h.transport.send(answer)).toBe(true)
+      const failure = { ...rejected, code: 'ATTACHMENT_PROCESSING_FAILED' }
+      socket.receive({ ...failure, attachmentAttemptId: 'other' })
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive(failure)
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive({ ...failure, attachmentAttemptId: 'current' })
+      expect(h.transport.send(allow)).toBe(true)
+    } finally {
+      h.sockets.at(-1)?.receive(emptyApprovals)
+      h.transport.dispose()
+    }
+  })
+
   test.each([undefined, false, true])('cold start honours the owner submitting flag (%s) for notifications and in-app decisions', async submitting => {
     const h = harness(undefined, undefined, undefined, { hostId: 'cold-' + submitting })
     try {

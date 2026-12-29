@@ -5,11 +5,14 @@ import * as path from 'node:path'
 import {
   buildConversationCliSpawnOptions,
   ConversationService,
+  conversationService,
+  ControlRequestOutcomeUnknownError,
   DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
 } from '../services/conversationService.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
-import { hahaOAuthService } from '../services/hahaOAuthService.js'
+import { HahaOAuthService, hahaOAuthService } from '../services/hahaOAuthService.js'
+import type { WebSocketData } from '../ws/handler.js'
 import { ProviderService } from '../services/providerService.js'
 import { sessionService } from '../services/sessionService.js'
 import { updateTraceCaptureSettings, traceCaptureService } from '../services/traceCaptureService.js'
@@ -18,6 +21,7 @@ import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environ
 import { deleteEnvWithLegacy, currentEnvName, readEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
 describe('ConversationService', () => {
+  const originalRefresh = hahaOAuthService['refreshFn']
   let tmpDir: string
   let originalConfigDir: string | undefined
   let originalApiKey: string | undefined
@@ -94,6 +98,7 @@ describe('ConversationService', () => {
   })
 
   afterEach(async () => {
+    hahaOAuthService.setRefreshFn(originalRefresh)
     hahaOAuthService.setFetchAccountUuidFn()
     if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
     else process.env.CLAUDE_CONFIG_DIR = originalConfigDir
@@ -210,7 +215,6 @@ describe('ConversationService', () => {
       },
       pendingOutbound: [],
       usesOfficialOAuth: false,
-      officialOAuthToken: null,
       pendingPermissionRequests: new Map(),
     }
     service.sessions.set(sessionId, session)
@@ -435,7 +439,6 @@ describe('ConversationService', () => {
         }
         const service = new ConversationService() as any
         service.shouldMarkManagedOAuth = () => entrypoint === 'claude-desktop'
-        service.buildOfficialOAuthEnv = async () => ({ CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
         const childEnv = await service.buildChildEnv(tmpDir, 'ws://127.0.0.1:3456/sdk/test')
         const probeHome = path.join(tmpDir, 'team-probe')
         const probeEnv = createSandboxedTestEnvironment(probeHome, {
@@ -695,43 +698,48 @@ describe('ConversationService', () => {
     }
   })
 
-  test('sendMessage updates a running official OAuth CLI token before the user turn', async () => {
-    const { hahaOAuthService } = await import('../services/hahaOAuthService.js')
+  async function runningOAuthSession(
+    accessToken: string, profile = false, service = new ConversationService(), id = 'running-official',
+  ) {
     await hahaOAuthService.saveTokens({
-      accessToken: 'fresh-after-wake-token',
+      accessToken,
       refreshToken: 'refresh-xxx',
       expiresAt: Date.now() + 30 * 60_000,
-      scopes: ['user:inference'],
+      scopes: profile ? ['user:inference', 'user:profile'] : ['user:inference'],
       subscriptionType: 'max',
     })
-
-    const service = new ConversationService() as any
+    const env = await service['buildChildEnv'](tmpDir, `ws://127.0.0.1:3456/sdk/${id}`, { providerId: null })
     const sent: string[] = []
-    service.sessions.set('sleep-wake-session', {
-      proc: {},
-      outputCallbacks: [],
-      workDir: tmpDir,
-      permissionMode: 'default',
-      sdkToken: 'sdk-token',
-      sdkSocket: {
-        send(line: string) {
-          sent.push(line)
-        },
-      },
-      pendingOutbound: [],
-      startupPending: false,
-      startupExitCode: null,
-      stdoutLines: [],
-      stderrLines: [],
-      outputDrain: Promise.resolve(),
-      sdkMessages: [],
-      initMessage: null,
-      pendingPermissionRequests: new Map(),
-      usesOfficialOAuth: true,
-      officialOAuthToken: 'stale-before-sleep-token',
-    })
+    installNetworkTestSession(service, id, sent)
+    const session = service['sessions'].get(id)
+    if (!session) throw new Error('Missing session fixture')
+    session.usesOfficialOAuth = true
+    if (!env.CLAUDE_CODE_OAUTH_TOKEN || !env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID) {
+      throw new Error('Expected an injected desktop login')
+    }
+    session.officialOAuth = {
+      accessToken: env.CLAUDE_CODE_OAUTH_TOKEN,
+      grantId: env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID,
+      accountUuid: env.CLAUDE_CODE_ACCOUNT_UUID,
+    }
+    session.sdkMessages = []
+    session.seenSdkMessageUuids = new Set()
+    session.pendingControlRequests = new Map()
+    hahaOAuthService.setRefreshFn(async () => ({
+      accessToken: 'fresh-after-wake-token',
+      refreshToken: 'rotated-refresh',
+      expiresAt: Date.now() + 3600_000,
+      scopes: profile ? ['user:inference', 'user:profile'] : ['user:inference'],
+      subscriptionType: 'max',
+      rateLimitTier: null,
+    }))
+    return { service, id, session, sent, env }
+  }
 
-    const ok = await service.sendMessage('sleep-wake-session', 'hello after wake')
+  test('sendMessage updates a running official OAuth CLI token before the user turn', async () => {
+    const { service, id, sent } = await runningOAuthSession('stale-before-sleep-token')
+    await hahaOAuthService.recoverFromUnauthorized('stale-before-sleep-token')
+    const ok = await service.sendMessage(id, 'hello after wake')
 
     expect(ok).toBe(true)
     expect(sent).toHaveLength(2)
@@ -740,15 +748,358 @@ describe('ConversationService', () => {
     expect(JSON.parse(sent[1]!).type).toBe('user')
   })
 
-  test('recovers a running official OAuth CLI token after the provider rejects it with 401', async () => {
-    const { hahaOAuthService } = await import('../services/hahaOAuthService.js')
+  test.each([true, false])('official OAuth updates keep one authorization across refresh-token rotation (profile %j)', async profile => {
+    const { service, id, env, sent } = await runningOAuthSession('original', profile)
+    await hahaOAuthService.recoverFromUnauthorized('original')
+    expect(await service.sendMessage(id, 'continue')).toBe(true)
+    expect(sent.map(line => JSON.parse(line))).toEqual([
+      { type: 'update_environment_variables', variables: {
+        CLAUDE_CODE_OAUTH_TOKEN: 'fresh-after-wake-token',
+        CLAUDE_CODE_ACCOUNT_UUID: profile ? 'account-uuid-from-profile' : '',
+        ECHOFLOW_CLAUDE_OAUTH_GRANT_ID: env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID,
+      } },
+      expect.objectContaining({ type: 'user' }),
+    ])
+    expect(env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID).toBeTruthy()
+    expect(await service.sendMessage(id, 'next')).toBe(true)
+    expect(sent).toHaveLength(3)
+  })
+
+  test.each(['logout', 'new login', 'new unprofiled login'])('official OAuth blocks a stale turn after %s', async reason => {
+    const { service, id, session, sent } = await runningOAuthSession('original', reason !== 'new unprofiled login')
+    await hahaOAuthService.deleteTokens()
+    if (reason !== 'logout') {
+      await hahaOAuthService.saveTokens({
+        accessToken: 'other-login', refreshToken: 'other-refresh', expiresAt: Date.now() + 3600_000,
+        scopes: ['user:inference'], subscriptionType: 'pro',
+      })
+    }
+    expect(await service.sendMessage(id, 'private turn')).toBe(false)
+    expect(session.officialOAuth?.accessToken).toBe('original')
+    expect(sent).toEqual([])
+  })
+
+  test('official OAuth leaves an existing settings-only session on its original route', async () => {
+    const service = new ConversationService()
+    const sent: string[] = []
+    const session = installNetworkTestSession(service, 'settings', sent)
+    session.usesOfficialOAuth = true
     await hahaOAuthService.saveTokens({
-      accessToken: 'rejected-running-token',
-      refreshToken: 'refresh-running-token',
-      expiresAt: Date.now() + 30 * 60_000,
-      scopes: ['user:inference'],
-      subscriptionType: 'pro',
+      accessToken: 'new-login', refreshToken: null, expiresAt: null,
+      scopes: ['user:inference'], subscriptionType: null,
     })
+    expect(await service.sendMessage('settings', 'continue')).toBe(true)
+    expect(sent.map(line => JSON.parse(line).type)).toEqual(['user'])
+  })
+
+  const sessionDelivery = {
+    subtype: 'enqueue_session_message', message_id: 'message-1', sender_session_id: 'source',
+    text: 'fixture', start_if_idle: true,
+  }
+
+  for (const request of [
+    sessionDelivery,
+    {
+      subtype: 'enqueue_scheduled_task', text: 'fixture', message_id: 'occurrence',
+      scheduled_task: {
+        taskId: 'task', runId: 'run', taskName: 'fixture', scheduledFor: '2026-12-29T00:00:00Z',
+      },
+    },
+    { subtype: 'optimize_prompt', request_id: crypto.randomUUID(), prompt: 'fixture' },
+    { subtype: 'side_question', question_id: crypto.randomUUID(), question: 'fixture', history: [] },
+    { subtype: 'send_agent_message', agent_id: 'agent', content: 'fixture' },
+    { subtype: 'get_context_usage', estimateOnly: false },
+  ]) {
+    test('official OAuth checks the login before dispatching ' + request.subtype, async () => {
+      const { service, id, sent } = await runningOAuthSession('original')
+      await hahaOAuthService.deleteTokens()
+      let receipts = 0
+      const send = service.requestControl(id, request, 100, undefined, undefined, async () => {
+        receipts++
+        return true
+      })
+      await expect(send).rejects.toThrow(/OAuth/)
+      expect(receipts).toBe(0)
+      expect(sent).toEqual([])
+    })
+  }
+
+  test('official OAuth follows a rotation during the delivery receipt without replaying it', async () => {
+    const { service, id, session, sent } = await runningOAuthSession('original', true)
+    const request = sessionDelivery
+    let receipts = 0
+    session.sdkSocket = { send(line) {
+      sent.push(line)
+      const frame = JSON.parse(line)
+      if (frame.type === 'control_request') queueMicrotask(() => {
+        service.handleSdkPayload(id, JSON.stringify({ type: 'control_response', response: {
+          subtype: 'success', request_id: frame.request_id,
+          response: { status: 'consumed', message_id: request.message_id },
+        } }))
+      })
+    } }
+    const response = await service.requestControl(id, request, 1_000, undefined, undefined, async () => {
+      receipts++
+      await hahaOAuthService.recoverFromUnauthorized('original')
+      return true
+    })
+    expect(response).toEqual({ status: 'consumed', message_id: request.message_id })
+    expect(receipts).toBe(1)
+    expect(sent.map(line => JSON.parse(line))).toMatchObject([
+      { type: 'update_environment_variables', variables: { CLAUDE_CODE_OAUTH_TOKEN: 'fresh-after-wake-token' } },
+      { type: 'control_request', request },
+    ])
+  })
+
+  test.each(['refresh', 'receipt'])('official OAuth stops an expired control request after %s', async stage => {
+    const { service, id, session, sent } = await runningOAuthSession('original')
+    let now = Date.now()
+    using clock = spyOn(Date, 'now').mockImplementation(() => now)
+    const load = hahaOAuthService.loadTokens.bind(hahaOAuthService)
+    using read = spyOn(hahaOAuthService, 'loadTokens').mockImplementationOnce(async () => {
+      const tokens = await load()
+      if (stage === 'refresh') now += 12_000
+      return tokens
+    })
+    let receipts = 0
+    const pending = service.requestControl(id, sessionDelivery,
+      10_000, undefined, undefined, async () => {
+        receipts++
+        if (stage === 'receipt') now += 10_000
+        return true
+      })
+    const error = await pending.catch((reason: unknown) => reason)
+    expect(error).toBeInstanceOf(Error)
+    expect(error).not.toBeInstanceOf(ControlRequestOutcomeUnknownError)
+    expect(error).toMatchObject({ message: expect.stringMatching(/timed out/i) })
+    expect(receipts).toBe(stage === 'refresh' ? 0 : 1)
+    expect(sent).toEqual([])
+    expect(session.pendingControlRequests.size).toBe(0)
+    expect(session.outputCallbacks).toHaveLength(0)
+  })
+
+  test.each(['cancel', 'logout', 'other writer'])('official OAuth stops before dispatch after %s in the receipt', async reason => {
+    const { service, id, sent } = await runningOAuthSession('original')
+    const controller = new AbortController()
+    let receipts = 0
+    const pending = service.requestControl(id, sessionDelivery,
+      100, controller.signal, undefined, async () => {
+        receipts++
+        if (reason === 'cancel') controller.abort(new Error('cancelled'))
+        else if (reason === 'logout') await hahaOAuthService.deleteTokens()
+        else await new HahaOAuthService().saveTokens({
+          accessToken: 'other', refreshToken: 'other-refresh', expiresAt: null,
+          scopes: ['user:inference'], subscriptionType: null,
+        })
+        return true
+      })
+    await expect(pending).rejects.toThrow(reason === 'cancel' ? /cancelled/ : /OAuth/)
+    expect(receipts).toBe(1)
+    expect(sent).toEqual([])
+  })
+
+  test.each(['rotation', 'logout', 'other writer'])('official OAuth SDK WebSocket rechecks a committed queued turn after %s', async change => {
+    const { handleWebSocket } = await import('../ws/handler.js')
+    const id = crypto.randomUUID()
+    const sdkToken = crypto.randomUUID()
+    const server = Bun.serve<WebSocketData>({
+      hostname: '127.0.0.1', port: 0,
+      fetch(req, host) {
+        const url = new URL(req.url)
+        if (url.pathname !== '/sdk/' + id) return new Response(null, { status: 404 })
+        const upgraded = host.upgrade(req, { data: {
+          sessionId: id, channel: 'sdk', connectedAt: Date.now(), sdkToken: url.searchParams.get('token'),
+          serverHost: '127.0.0.1', serverPort: host.port,
+        } })
+        return upgraded ? undefined : new Response(null, { status: 400 })
+      },
+      websocket: handleWebSocket,
+    })
+    let client: WebSocket | undefined
+    try {
+      const { service, session } = await runningOAuthSession('original', true, conversationService, id)
+      session.sdkToken = sdkToken
+      if (!session.sdkSocket) throw new Error('Missing initial socket')
+      service.detachSdkConnection(id, session.sdkSocket)
+      const results: unknown[] = []
+      service.onOutput(id, message => {
+        if (message.type === 'result') results.push(message)
+      })
+      let commits = 0
+      const messageUuid = crypto.randomUUID()
+      expect(await service.sendMessage(id, 'queued fixture', undefined, {
+        messageUuid, onCommitted: () => { commits++ },
+      })).toBe(true)
+      expect(service.sendInterrupt(id)).toBe(true)
+      if (change === 'rotation') await hahaOAuthService.recoverFromUnauthorized('original')
+      else if (change === 'logout') await hahaOAuthService.deleteTokens()
+      else await new HahaOAuthService().saveTokens({
+        accessToken: 'other', refreshToken: 'other-refresh', expiresAt: null,
+        scopes: ['user:inference'], subscriptionType: null,
+      })
+      const opened = Promise.withResolvers<void>()
+      const frames: string[] = []
+      const delivered: string[] = []
+      const socket = new WebSocket('ws://127.0.0.1:' + server.port + '/sdk/' + id + '?token=' + sdkToken)
+      client = socket
+      socket.onopen = () => opened.resolve()
+      socket.onerror = () => opened.reject(new Error('SDK connection failed'))
+      socket.onmessage = event => {
+        const frame = JSON.parse(String(event.data))
+        frames.push(frame.request?.subtype ?? frame.type)
+        if (frame.type === 'user') delivered.push(frame.uuid)
+        if (frame.request?.subtype === 'cancel_side_question' || frame.request?.subtype === 'side_question') {
+          socket.send(JSON.stringify({ type: 'control_response', response: {
+            request_id: frame.request_id, subtype: 'success',
+            response: frame.request.subtype === 'side_question' ? { response: 'answer' } : { cancelled: true },
+          } }))
+        }
+      }
+      await opened.promise
+      const questionId = crypto.randomUUID()
+      const question = service.requestControl(id, {
+        subtype: 'side_question', question_id: questionId, question: 'fixture', history: [],
+      }, 1_000)
+      if (change === 'rotation') await expect(question).resolves.toEqual({ response: 'answer' })
+      else await expect(question).rejects.toThrow(/OAuth/)
+      expect(await service.requestControl(id, { subtype: 'cancel_side_question', question_id: questionId }, 1_000))
+        .toEqual({ cancelled: true })
+      expect(commits).toBe(1)
+      expect(delivered).toEqual(change === 'rotation' ? [messageUuid] : [])
+      expect(session.pendingOutbound).toHaveLength(0)
+      if (change === 'rotation') {
+        expect(frames).toEqual(['update_environment_variables', 'user', 'interrupt', 'side_question', 'cancel_side_question'])
+        expect(results).toEqual([])
+      } else {
+        expect(frames).toEqual(['interrupt', 'cancel_side_question'])
+        expect(results).toMatchObject([{ type: 'result', is_error: true, result: expect.stringMatching(/OAuth/) }])
+      }
+    } finally {
+      client?.close()
+      server.stop(true)
+      conversationService['sessions'].delete(id)
+    }
+  })
+
+  test('official OAuth preserves accepted input when the reconnected socket drops the credential update', async () => {
+    const { service, id, session } = await runningOAuthSession('original')
+    if (!session.sdkSocket) throw new Error('Missing initial socket')
+    service.detachSdkConnection(id, session.sdkSocket)
+    let commits = 0
+    // The team mailbox owns disconnected mail even when the same OAuth CLI
+    // can buffer a regular user turn for the next connection.
+    expect(await service.sendMessage(id, 'worker mail', undefined, {
+      requireConnected: true, onCommitted: () => { commits++ },
+    })).toBe(false)
+    expect(session.pendingOutbound).toEqual([])
+    expect(commits).toBe(0)
+    expect(await service.sendMessage(id, 'fixture', undefined, { onCommitted: () => { commits++ } })).toBe(true)
+    await hahaOAuthService.recoverFromUnauthorized('original')
+    const dropped: string[] = []
+    expect(service.attachSdkConnection(id, { send(line) {
+      dropped.push(JSON.parse(line).type)
+      return 0
+    } })).toBe(false)
+    expect(dropped).toEqual(['update_environment_variables'])
+    expect(session.pendingOutbound).toHaveLength(1)
+    expect(session.officialOAuth?.accessToken).toBe('original')
+    const accepted: string[] = []
+    expect(service.attachSdkConnection(id, { send(line) {
+      accepted.push(JSON.parse(line).type)
+      return -1
+    } })).toBe(true)
+    expect(accepted).toEqual(['update_environment_variables', 'user'])
+    expect(session.pendingOutbound).toHaveLength(0)
+    expect(commits).toBe(1)
+  })
+
+  test('official OAuth cannot inject a pending rotation into a replacement process', async () => {
+    const { service, id, sent } = await runningOAuthSession('original')
+    const rotated = await hahaOAuthService.recoverFromUnauthorized('original')
+    const replacement: string[] = []
+    using load = spyOn(hahaOAuthService, 'loadTokens').mockImplementationOnce(async () => {
+      installNetworkTestSession(service, id, replacement)
+      return rotated
+    })
+    expect(await service.sendMessage(id, 'stale')).toBe(false)
+    expect(load).toHaveBeenCalled()
+    expect(sent).toEqual([])
+    expect(replacement).toEqual([])
+  })
+
+  test('official OAuth rechecks the login between a credential update and the user frame', async () => {
+    const { service, id, session, sent } = await runningOAuthSession('original')
+    await hahaOAuthService.recoverFromUnauthorized('original')
+    let logout: Promise<void> | undefined
+    session.sdkSocket = { send(line) {
+      const type = JSON.parse(line).type
+      sent.push(type)
+      if (type === 'update_environment_variables') logout = hahaOAuthService.deleteTokens()
+      return -1
+    } }
+    let commits = 0
+    const accepted = await service.sendMessage(id, 'fixture', undefined, { onCommitted: () => { commits++ } })
+    await logout
+    expect(accepted).toBe(false)
+    expect(commits).toBe(0)
+    expect(sent).toEqual(['update_environment_variables'])
+  })
+
+  test('official OAuth rechecks the SDK socket that started recovery before publishing a rotation', async () => {
+    const { service, id, session, sent } = await runningOAuthSession('original')
+    const replacement: string[] = []
+    const original = await hahaOAuthService.loadTokens()
+    using load = spyOn(hahaOAuthService, 'loadTokens').mockImplementationOnce(async () => {
+      service.attachSdkConnection(id, { send: line => replacement.push(line) })
+      return original
+    })
+    service.handleSdkPayload(id, JSON.stringify({ type: 'system', subtype: 'api_retry', error_status: 401 }))
+    expect(await session.officialOAuth?.recovery).toBe(false)
+    expect(load).toHaveBeenCalled()
+    expect(session.officialOAuth?.accessToken).toBe('original')
+    expect(sent).toEqual([])
+    expect(replacement).toEqual([])
+    expect(await service.sendMessage(id, 'new input')).toBe(true)
+    expect(replacement.map(line => JSON.parse(line).type)).toEqual(['update_environment_variables', 'user'])
+  })
+
+  test.each(['turn', '401'])('official OAuth does not commit a dropped credential update during %s', async source => {
+    const { service, id, session, sent } = await runningOAuthSession('original')
+    session.sdkSocket = {
+      send(line) {
+        sent.push(line)
+        return 0
+      },
+    }
+    if (source === '401') {
+      service.handleSdkPayload(id, JSON.stringify({ type: 'system', subtype: 'api_retry', error_status: 401 }))
+      await session.officialOAuth?.recovery
+    } else {
+      await hahaOAuthService.recoverFromUnauthorized('original')
+      expect(await service.sendMessage(id, 'not delivered')).toBe(false)
+    }
+    expect(session.officialOAuth?.accessToken).toBe('original')
+    expect(sent.map(line => JSON.parse(line).type)).toEqual(['update_environment_variables'])
+    session.sdkSocket = { send: line => sent.push(line) }
+    expect(await service.sendMessage(id, 'new user input')).toBe(true)
+    expect(sent.slice(1).map(line => JSON.parse(line).type)).toEqual(['update_environment_variables', 'user'])
+  })
+
+  test('official OAuth cancels a launch when logout interrupts the UUID lookup', async () => {
+    await hahaOAuthService.saveTokens({
+      accessToken: 'original', refreshToken: null, expiresAt: null,
+      scopes: ['user:inference', 'user:profile'], subscriptionType: null,
+    })
+    hahaOAuthService.setFetchAccountUuidFn(async () => {
+      await hahaOAuthService.deleteTokens()
+      return 'previous-account'
+    })
+    const service = new ConversationService()
+    await expect(service['buildChildEnv'](tmpDir, undefined, { providerId: null })).rejects.toThrow(/OAuth/)
+  })
+
+  test('recovers a running official OAuth CLI token after the provider rejects it with 401', async () => {
+    const { service, session, sent, id, env } = await runningOAuthSession('rejected-running-token')
     hahaOAuthService.setRefreshFn(async () => ({
       accessToken: 'recovered-running-token',
       refreshToken: 'refresh-running-next',
@@ -758,38 +1109,83 @@ describe('ConversationService', () => {
       rateLimitTier: null,
     }))
 
-    const service = new ConversationService() as any
-    const sent: string[] = []
-    const session: any = {
-      outputCallbacks: [],
-      sdkMessages: [],
-      sdkMessageBytes: 0,
-      seenSdkMessageUuids: new Set<string>(),
-      sdkSocket: { send: (line: string) => sent.push(line) },
-      pendingOutbound: [],
-      initMessage: null,
-      pendingPermissionRequests: new Map(),
-      pendingControlRequests: new Map(),
-      usesOfficialOAuth: true,
-      officialOAuthToken: 'rejected-running-token',
-    }
-    service.sessions.set('official-401-session', session)
-
-    service.handleSdkPayload('official-401-session', JSON.stringify({
+    service.handleSdkPayload(id, JSON.stringify({
       type: 'system',
       subtype: 'api_retry',
       error_status: 401,
       retry_attempt: 1,
       max_retries: 10,
     }))
-    await session.officialOAuthRefreshPromise
+    await session.officialOAuth?.recovery
 
-    expect(session.officialOAuthToken).toBe('recovered-running-token')
+    expect(session.officialOAuth?.accessToken).toBe('recovered-running-token')
     expect(sent).toHaveLength(1)
     expect(JSON.parse(sent[0]!)).toEqual({
       type: 'update_environment_variables',
-      variables: { CLAUDE_CODE_OAUTH_TOKEN: 'recovered-running-token' },
+      variables: {
+        CLAUDE_CODE_OAUTH_TOKEN: 'recovered-running-token',
+        CLAUDE_CODE_ACCOUNT_UUID: '',
+        ECHOFLOW_CLAUDE_OAUTH_GRANT_ID: env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID,
+      },
     })
+  })
+
+  test('official OAuth resumes the same SDK turn through api_retry and StructuredIO', async () => {
+    const { service, session, sent, id, env } = await runningOAuthSession('original', true)
+    const { StructuredIO } = await import('../../cli/structuredIO.js')
+    const { getAnthropicClient } = await import('../../services/api/client.js')
+    const { toSDKRetryMessage } = await import('../../services/api/errors.js')
+    const { withRetry } = await import('../../services/api/withRetry.js')
+    const { clearOAuthTokenCache, getOauthAccountUuid } = await import('../../utils/auth.js')
+    const { fromArray, returnValue } = await import('../../utils/generators.js')
+    const previous = new Map<string, string | undefined>()
+    try {
+      for (const key of [
+        'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+        'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_ACCOUNT_UUID', 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID',
+        'ECHOFLOW_SESSION_ID', 'ECHOFLOW_DESKTOP_SERVER_URL',
+        'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+      ]) {
+        previous.set(key, process.env[key])
+        if (env[key] === undefined) delete process.env[key]
+        else process.env[key] = env[key]
+      }
+      clearOAuthTokenCache()
+      const calls: { authorization: string | null; uuid: string }[] = []
+      const model = 'claude-opus-4-7'
+      const attempts = withRetry(
+        () => getAnthropicClient({
+          model, maxRetries: 0,
+          fetchOverride: async (_input, init) => {
+            calls.push({ authorization: new Headers(init?.headers).get('authorization'), uuid: getOauthAccountUuid() })
+            return calls.length === 1
+              ? Response.json({ type: 'error', error: { type: 'authentication_error', message: 'Expired' } }, { status: 401 })
+              : Response.json({ type: 'message', content: [] })
+          },
+        }),
+        client => client.messages.create({
+          model, messages: [{ role: 'user', content: 'fixture' }], max_tokens: 1,
+        }),
+        { model, querySource: 'sdk', thinkingConfig: { type: 'disabled' }, maxRetries: 1 },
+      )
+      const first = await attempts.next()
+      if (first.done === true) throw new Error('Expected the API rejection')
+      service.handleSdkPayload(id, JSON.stringify(toSDKRetryMessage(first.value)))
+      expect(await session.officialOAuth?.recovery).toBe(true)
+      expect(sent).toHaveLength(1)
+      expect(await Array.fromAsync(new StructuredIO(fromArray(sent)).structuredInput)).toEqual([])
+      await expect(returnValue(attempts)).resolves.toMatchObject({ type: 'message' })
+      expect(calls).toEqual([
+        { authorization: 'Bearer original', uuid: 'account-uuid-from-profile' },
+        { authorization: 'Bearer fresh-after-wake-token', uuid: 'account-uuid-from-profile' },
+      ])
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      clearOAuthTokenCache()
+    }
   })
 
   test('does not run Claude OAuth recovery for a third-party provider 401', async () => {
@@ -813,7 +1209,6 @@ describe('ConversationService', () => {
       pendingPermissionRequests: new Map(),
       pendingControlRequests: new Map(),
       usesOfficialOAuth: false,
-      officialOAuthToken: null,
     }
     service.sessions.set('custom-provider-401-session', session)
 
@@ -824,7 +1219,7 @@ describe('ConversationService', () => {
     }))
     await Promise.resolve()
 
-    expect(session.officialOAuthRefreshPromise).toBeUndefined()
+    expect(session.officialOAuth?.recovery).toBeUndefined()
     expect(refreshCalls).toBe(0)
     expect(sent).toEqual([])
   })
@@ -1083,7 +1478,8 @@ describe('ConversationService', () => {
     }
   })
 
-  test('buildChildEnv does NOT inject CLAUDE_CODE_OAUTH_TOKEN when not official mode', async () => {
+  test.each([undefined, 'claude-desktop'])('buildChildEnv does NOT inject CLAUDE_CODE_OAUTH_TOKEN when not official mode (parent %j)', async parent => {
+    if (parent) process.env.CLAUDE_CODE_ENTRYPOINT = parent
     const internalDir = getEchoFlowInternalDir(tmpDir)
     await fs.mkdir(internalDir, { recursive: true })
     await fs.writeFile(
@@ -1101,9 +1497,8 @@ describe('ConversationService', () => {
       subscriptionType: null,
     })
 
-    const service = new ConversationService() as any
-    const env = (await service.buildChildEnv('/tmp')) as Record<string, string>
-
+    const service = new ConversationService()
+    const env = await service['buildChildEnv']('/tmp')
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
     expect(env.CLAUDE_CODE_ENTRYPOINT).toBeUndefined()
   })
@@ -1339,7 +1734,11 @@ describe('ConversationService', () => {
     await fs.mkdir(internalDir, { recursive: true })
     await fs.writeFile(
       path.join(internalDir, 'settings.json'),
-      JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: 'custom-provider-token' } }),
+      JSON.stringify({ env: {
+        ANTHROPIC_AUTH_TOKEN: 'custom-provider-token',
+        ANTHROPIC_BASE_URL: 'https://custom.invalid',
+        CLAUDE_CODE_ACCOUNT_UUID: 'unrelated-settings-account',
+      } }),
       'utf-8',
     )
 
@@ -1352,14 +1751,47 @@ describe('ConversationService', () => {
       subscriptionType: 'max',
     })
 
-    const service = new ConversationService() as any
-    const env = (await service.buildChildEnv('/tmp', undefined, {
-      providerId: null,
-    })) as Record<string, string>
+    const service = new ConversationService()
+    const env = await service['buildChildEnv']('/tmp', undefined, { providerId: null })
 
     expect(env.ANTHROPIC_API_KEY).toBeUndefined()
     expect(env.CLAUDE_CODE_ENTRYPOINT).toBe('claude-desktop')
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('forced-official-token')
+
+    // Exercise both settings passes in a fresh CLI process. Construct the
+    // client without issuing a request, so the fixture stays offline.
+    const probeEnv = createSandboxedTestEnvironment(path.join(tmpDir, 'probe'), {
+      CLAUDE_CONFIG_DIR: tmpDir, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_TELEMETRY: '1',
+    })
+    for (const key of [
+      'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+      'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_ACCOUNT_UUID', 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID',
+      'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+    ]) {
+      if (env[key] !== undefined) probeEnv[key] = env[key]
+    }
+    const repo = path.resolve(import.meta.dir, '../../..')
+    const probe = Bun.spawn([process.execPath, '--no-env-file', '--preload', path.join(repo, 'preload.ts'), '-e', `
+      const settings = await import(${JSON.stringify(path.join(repo, 'src/utils/managedEnv.ts'))})
+      settings.applySafeConfigEnvironmentVariables()
+      settings.applyConfigEnvironmentVariables()
+      const { getAnthropicClient } = await import(${JSON.stringify(path.join(repo, 'src/services/api/client.ts'))})
+      const { getOauthAccountUuid } = await import(${JSON.stringify(path.join(repo, 'src/utils/auth.ts'))})
+      const client = await getAnthropicClient({ maxRetries: 0 })
+      console.log(JSON.stringify({
+        host: new URL(client.baseURL).hostname,
+        usesHostToken: client.authToken === 'forced-official-token',
+        uuid: getOauthAccountUuid(),
+      }))
+    `], { cwd: tmpDir, env: probeEnv, stdout: 'pipe', stderr: 'pipe' })
+    const [output, stderr, code] = await Promise.all([
+      new Response(probe.stdout).text(), new Response(probe.stderr).text(), probe.exited,
+    ])
+    expect({ code, stderr }).toEqual({ code: 0, stderr: '' })
+    expect(JSON.parse(output.trim())).toEqual({
+      host: 'api.anthropic.com', usesHostToken: true, uuid: '',
+    })
+    expect(env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBe('1')
   })
 
   test('buildChildEnv does not inject Claude OAuth when ChatGPT Official is active', async () => {
@@ -1616,6 +2048,8 @@ describe('ConversationService', () => {
 
     expect(env.CLAUDE_CODE_ENTRYPOINT).toBe('claude-desktop')
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
+    expect(env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBeUndefined()
+    expect(env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID).toBeUndefined()
   })
 
   test('buildChildEnv injects desktop Computer Use host bundle id for sdk sessions', async () => {

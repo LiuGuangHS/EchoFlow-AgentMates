@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties } from 'react'
-import { Highlight, type PrismTheme } from 'prism-react-renderer'
+import { Highlight } from 'prism-react-renderer'
+import { codePrismTheme } from '@/theme/codePrismTheme'
 import { DetailCopyButton, DetailToggle } from '@/components/chat/ChatDetailActions'
-import { MAX_PREVIEW_CHARS, previewHead } from './toolTextPreview'
+import { MAX_HIGHLIGHT_LINE_LENGTH, MAX_PREVIEW_CHARS, previewHead } from './toolTextPreview'
 import { useTranslation } from '../../i18n'
 
 export type CodeViewerChrome = 'card' | 'embedded'
@@ -22,31 +23,6 @@ type Props = {
   unboundedHeight?: boolean
 }
 
-const warmPrismTheme: PrismTheme = {
-  plain: {
-    color: 'var(--color-code-fg)',
-    backgroundColor: 'transparent',
-  },
-  styles: [
-    // Comments are told apart by colour alone: a slanted comment is often
-    // Chinese, and CJK has no italic — the browser just shears the glyphs.
-    { types: ['comment', 'prolog', 'doctype', 'cdata'], style: { color: 'var(--color-code-comment)' } },
-    { types: ['string', 'attr-value', 'template-string'], style: { color: 'var(--color-code-string)' } },
-    { types: ['keyword', 'selector', 'important', 'atrule'], style: { color: 'var(--color-code-keyword)' } },
-    { types: ['function'], style: { color: 'var(--color-code-function)' } },
-    { types: ['tag'], style: { color: 'var(--color-code-keyword)' } },
-    { types: ['number', 'boolean'], style: { color: 'var(--color-code-number)' } },
-    { types: ['operator'], style: { color: 'var(--color-code-fg)' } },
-    { types: ['punctuation'], style: { color: 'var(--color-code-punctuation)' } },
-    { types: ['variable', 'parameter'], style: { color: 'var(--color-code-fg)' } },
-    { types: ['property', 'attr-name'], style: { color: 'var(--color-code-property)' } },
-    { types: ['builtin', 'class-name', 'constant', 'symbol'], style: { color: 'var(--color-code-type)' } },
-    { types: ['regex'], style: { color: 'var(--color-primary-container)' } },
-    { types: ['inserted'], style: { color: 'var(--color-code-inserted)' } },
-    { types: ['deleted'], style: { color: 'var(--color-code-deleted)' } },
-  ],
-}
-
 const warmShikiTheme = {
   name: 'warm-code',
   type: 'dark' as const,
@@ -55,7 +31,7 @@ const warmShikiTheme = {
   tokenColors: [
     { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: 'var(--color-code-comment)' } },
     { scope: ['string', 'string.quoted', 'string.template', 'string.other.link'], settings: { foreground: 'var(--color-code-string)' } },
-    { scope: ['string.regexp'], settings: { foreground: 'var(--color-primary-container)' } },
+    { scope: ['string.regexp'], settings: { foreground: 'var(--color-diff-syntax-regexp)' } },
     { scope: ['keyword', 'keyword.control', 'storage', 'storage.type', 'storage.modifier'], settings: { foreground: 'var(--color-code-keyword)' } },
     { scope: ['keyword.operator'], settings: { foreground: 'var(--color-code-keyword)' } },
     { scope: ['entity.name.function', 'support.function'], settings: { foreground: 'var(--color-code-function)' } },
@@ -151,7 +127,7 @@ function PrismCodeContent({
 }) {
   return (
     <Highlight
-      theme={warmPrismTheme}
+      theme={codePrismTheme}
       code={code}
       language={language || 'text'}
     >
@@ -311,7 +287,7 @@ export function CodeViewer({
   const visibleCode = expanded ? code : previewHead(firstLines)
   // A minified file can occupy one enormous line. Rendering thousands of
   // highlighted spans offers little value and blocks scroll and copy.
-  const plain = visibleCode.length > MAX_PREVIEW_CHARS || allLines.some(line => line.length > 8192)
+  const plain = visibleCode.length > MAX_PREVIEW_CHARS || allLines.some(line => line.length > MAX_HIGHLIGHT_LINE_LENGTH)
 
   const effectiveShowLineNumbers = showLineNumbers && !!language && language !== 'text'
   const languageLabel = language || 'code'

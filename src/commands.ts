@@ -60,11 +60,16 @@ import usage from './commands/usage/index.js'
 import theme from './commands/theme/index.js'
 import vim from './commands/vim/index.js'
 import { feature } from 'bun:bundle'
+import { proactiveModule } from './proactive/runtime.js'
 // Dead code elimination: conditional imports
 /* eslint-disable @typescript-eslint/no-require-imports */
-const proactive =
-  feature('PROACTIVE') || feature('KAIROS')
-    ? require('./commands/proactive.js').default
+const proactiveCommand: typeof import('./commands/proactive.js') | null =
+  (feature('PROACTIVE') || feature('KAIROS')) && proactiveModule
+    ? require('./commands/proactive.js')
+    : null
+const proactive: Command | null =
+  proactiveCommand && !Object.hasOwn(proactiveCommand, '__stubMissing')
+    ? proactiveCommand.default
     : null
 const briefCommand =
   feature('KAIROS') || feature('KAIROS_BRIEF')

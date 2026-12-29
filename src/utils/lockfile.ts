@@ -12,6 +12,7 @@
 import type { CheckOptions, LockOptions, UnlockOptions } from 'proper-lockfile'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import { lstatSync, mkdir, mkdirSync, rmdirSync, utimesSync, type BigIntStats } from 'node:fs'
 import { rename, rm, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -53,6 +54,45 @@ export type LockLease = {
 
 const currentLease = new AsyncLocalStorage<LockLease>()
 
+/** A suspended writer can outlive its lock. Bind publication, renewal and
+ * cleanup to the acquired directory, including proper-lockfile's exit hook. */
+export function lockDirectoryGuard(lockfilePath: string) {
+  let owner: BigIntStats | undefined
+  function inspect() {
+    const dir = lstatSync(lockfilePath, { bigint: true })
+    if (!dir.isDirectory()) throw new Error('Invalid lock directory')
+    if (owner && (dir.dev !== owner.dev || dir.ino !== owner.ino || dir.birthtimeNs !== owner.birthtimeNs)) {
+      throw Object.assign(new Error('Lock directory was replaced'), { code: 'ENOENT' })
+    }
+    return dir
+  }
+  function remove() {
+    inspect()
+    rmdirSync(lockfilePath)
+  }
+  function touch(_path: string, atime: Date, mtime: Date) {
+    inspect()
+    utimesSync(lockfilePath, atime, mtime)
+  }
+  function guarded<T>(action: () => T, done: (error: unknown, result?: T) => void) {
+    let result: T
+    try { result = action() } catch (error) { done(error); return }
+    done(null, result)
+  }
+  return {
+    inspect,
+    claim() { owner = inspect() },
+    fs: {
+      mkdir, mkdirSync, statSync: inspect, rmdirSync: remove, utimesSync: touch,
+      stat(_path: string, done: (error: unknown, result?: BigIntStats) => void) { guarded(inspect, done) },
+      rmdir(_path: string, done: (error: unknown) => void) { guarded(remove, done) },
+      utimes(file: string, atime: Date, mtime: Date, done: (error: unknown) => void) {
+        guarded(() => touch(file, atime, mtime), done)
+      },
+    },
+  }
+}
+
 /** Check every enclosing writer, including the lifecycle above a list or inbox. */
 export function assertHeld(): void {
   currentLease.getStore()?.assertHeld()
@@ -62,6 +102,7 @@ export function assertHeld(): void {
 export async function withLease<T>(
   acquire: (onCompromised: (error: Error) => void) => Promise<() => Promise<void>>,
   run: (lease: LockLease) => Promise<T>,
+  checkOwner?: () => void,
 ): Promise<T> {
   const inherited = currentLease.getStore()
   // Detached callbacks that start after release must acquire their own lock.
@@ -75,6 +116,7 @@ export async function withLease<T>(
       parent?.assertHeld()
       if (failure) throw failure
       if (!lease.active) throw Object.assign(new Error('Lock lease released'), { code: 'ERELEASED' })
+      checkOwner?.()
     },
   }
   try {

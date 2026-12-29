@@ -118,7 +118,8 @@ export function BrowseMarketplace({
     }
   }, [viewState, targetMarketplace, setParentViewState, marketplaces.length]);
   useKeybinding('confirm:no', handleBack, {
-    context: 'Confirmation'
+    context: 'Confirmation',
+    isActive: typeof viewState === 'string'
   });
 
   // Load marketplaces and count installed plugins
@@ -163,6 +164,10 @@ export function BrowseMarketplace({
         const errorResult = formatMarketplaceLoadingErrors(failures, successCount);
         if (errorResult) {
           if (errorResult.type === 'warning') {
+            const targetFailure = failures.find(failure => failure.name === targetMarketplace)
+            if (targetFailure) {
+              throw new Error(`Failed to load marketplace '${targetFailure.name}': ${targetFailure.error}`)
+            }
             setWarning(errorResult.message + '. Showing available marketplaces.');
           } else {
             throw new Error(errorResult.message);
@@ -180,49 +185,25 @@ export function BrowseMarketplace({
 
         // Handle targetMarketplace and targetPlugin after marketplaces are loaded
         if (targetPlugin) {
-          // Search for the plugin across all marketplaces
-          let foundPlugin: InstallablePlugin | null = null;
-          let foundMarketplace: string | null = null;
-          for (const [name_0] of Object.entries(config)) {
-            const marketplace_0 = await getMarketplace(name_0);
-            if (marketplace_0) {
-              const plugin_0 = marketplace_0.plugins.find(p => p.name === targetPlugin);
-              if (plugin_0) {
-                const pluginId = createPluginId(plugin_0.name, name_0);
-                foundPlugin = {
-                  entry: plugin_0,
-                  marketplaceName: name_0,
-                  pluginId,
-                  // isPluginGloballyInstalled: only block when user/managed scope
-                  // exists (nothing to add). Project/local-scope installs don't
-                  // block — user may want to promote to user scope (gh-29997).
-                  isInstalled: isPluginGloballyInstalled(pluginId)
-                };
-                foundMarketplace = name_0;
-                break;
-              }
+          // Only search sources that loaded successfully and passed marketplace policy.
+          for (const { name, data } of marketplaces_0) {
+            if (targetMarketplace && name !== targetMarketplace) continue
+            const entry = data?.plugins.find(plugin => plugin.name === targetPlugin)
+            if (!entry) continue
+
+            const pluginId = createPluginId(entry.name, name)
+            // Project/local installations can still be promoted to user scope.
+            if (isPluginGloballyInstalled(pluginId)) {
+              setError(`Plugin '${pluginId}' is already installed globally. Use '/plugin' to manage existing plugins.`)
+              return
             }
+            setSelectedMarketplace(name)
+            setSelectedPlugin({ entry, marketplaceName: name, pluginId, isInstalled: false })
+            setViewState('plugin-details')
+            return
           }
-          if (foundPlugin && foundMarketplace) {
-            // Block only on global (user/managed) install — project/local scope
-            // means the user might still want to add a user-scope entry so the
-            // plugin is available in other projects (gh-29997, gh-29240, gh-29392).
-            // The plugin-details view offers all three scope options; the backend
-            // (installPluginOp → addInstalledPlugin) already supports multiple
-            // scope entries per plugin.
-            const pluginId_0 = foundPlugin.pluginId;
-            const globallyInstalled = isPluginGloballyInstalled(pluginId_0);
-            if (globallyInstalled) {
-              setError(`Plugin '${pluginId_0}' is already installed globally. Use '/plugin' to manage existing plugins.`);
-            } else {
-              // Navigate to the plugin details view
-              setSelectedMarketplace(foundMarketplace);
-              setSelectedPlugin(foundPlugin);
-              setViewState('plugin-details');
-            }
-          } else {
-            setError(`Plugin "${targetPlugin}" not found in any marketplace`);
-          }
+          const location = targetMarketplace ? `marketplace "${targetMarketplace}"` : 'any marketplace'
+          setError(`Plugin "${targetPlugin}" not found in ${location}`)
         } else if (targetMarketplace) {
           // Navigate directly to the specified marketplace
           const marketplaceExists = marketplaceInfos.some(m_0 => m_0.name === targetMarketplace);
@@ -328,7 +309,7 @@ export function BrowseMarketplace({
         marketplaceName: plugin_1.marketplaceName,
         scope: 'user'
       });
-      if (result.success) {
+      if (result.success === true) {
         successCount_0++;
       } else {
         failureCount++;
@@ -349,7 +330,8 @@ export function BrowseMarketplace({
       setResult(message);
     } else if (successCount_0 === 0) {
       // All failed - show error with reasons
-      setError(`Failed to install: ${formatFailureDetails(newFailedPlugins, true)}`);
+      setError(`Failed to install: ${formatFailureDetails(newFailedPlugins, true)}`)
+      return
     } else {
       // Mixed results - show partial success
       const message_0 = `✓ Installed ${successCount_0} of ${successCount_0 + failureCount} plugins. ` + `Failed: ${formatFailureDetails(newFailedPlugins, false)}. ` + `Run /reload-plugins to activate successfully installed plugins.`;
@@ -377,7 +359,7 @@ export function BrowseMarketplace({
       marketplaceName: plugin_2.marketplaceName,
       scope
     });
-    if (result_0.success) {
+    if (result_0.success === true) {
       const loaded = await findPluginOptionsTarget(plugin_2.pluginId);
       if (loaded) {
         setIsInstalling(false);

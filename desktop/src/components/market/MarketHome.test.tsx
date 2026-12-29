@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -18,13 +18,15 @@ class MockIntersectionObserver implements IntersectionObserver {
 
   readonly root: Element | Document | null
   readonly rootMargin: string
+  readonly scrollMargin: string
   readonly thresholds: ReadonlyArray<number> = []
   readonly targets = new Set<Element>()
   disconnected = false
 
   constructor(private readonly callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
-    this.root = (options?.root as Element | null) ?? null
+    this.root = options?.root ?? null
     this.rootMargin = options?.rootMargin ?? '0px'
+    this.scrollMargin = options?.scrollMargin ?? '0px'
     MockIntersectionObserver.instances.push(this)
   }
 
@@ -126,7 +128,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  cleanup()
   vi.unstubAllGlobals()
+  useMarketStore.setState(useMarketStore.getInitialState())
   Element.prototype.getBoundingClientRect = originalGetBoundingClientRect
   setViewportHeight(768)
 })
@@ -274,6 +278,17 @@ describe('MarketHome infinite scroll', () => {
     render(<MarketHome onRequestInstall={vi.fn()} />)
 
     fireEvent.click(screen.getByTestId('market-load-more'))
+    expect(loadMore).toHaveBeenCalledTimes(1)
+  })
+
+  it('can page past an empty security-filtered page without restarting the search', () => {
+    const loadMore = vi.fn()
+    const fetchList = vi.fn()
+    useMarketStore.setState({ scope: 'market', items: [], nextCursor: 'next', loadMore, fetchList })
+    render(<MarketHome onRequestInstall={vi.fn()} />)
+    expect(fetchList).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('market-empty')).not.toBeInTheDocument()
+    act(() => MockIntersectionObserver.live()[0]?.emit())
     expect(loadMore).toHaveBeenCalledTimes(1)
   })
 })

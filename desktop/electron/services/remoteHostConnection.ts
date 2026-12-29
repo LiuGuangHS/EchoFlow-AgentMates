@@ -118,6 +118,7 @@ export async function negotiateHost(transport: HostFetch, auth: HostCredential, 
       ...(caps.im === true && caps.imControl === true && { imControl: true }),
       ...(caps.im === true && caps.imControl === true && caps.imSelection === true && { imSelection: true }),
       ...(caps.im === true && caps.imControl === true && caps.imReconnect === true && { imReconnect: true }),
+      ...(caps.extensions === true && caps.settings === true && caps.mcpAddRollback === true && { mcpAddRollback: true }),
       extensions: caps.extensions === true, localRuntimeControl: false,
     },
     diagnostics: {

@@ -1,40 +1,51 @@
-import type { Buffer } from 'buffer'
 import { createRequire } from 'node:module'
+import type { Create, JpegOptions, PngOptions, ResizeOptions, WebpOptions } from 'sharp'
 import { isInBundledMode } from '../../utils/bundledMode.js'
 
+type ImageMetadata = { width: number; height: number; format: string; orientation?: number }
+
 export type SharpInstance = {
-  metadata(): Promise<{ width: number; height: number; format: string; orientation?: number }>
+  metadata(): Promise<ImageMetadata>
   autoOrient?(): SharpInstance
   resize(
     width: number,
     height: number,
-    options?: { fit?: string; withoutEnlargement?: boolean },
+    options?: Pick<ResizeOptions, 'fit' | 'withoutEnlargement'>,
   ): SharpInstance
-  jpeg(options?: { quality?: number }): SharpInstance
-  png(options?: {
-    compressionLevel?: number
-    palette?: boolean
-    colors?: number
-  }): SharpInstance
-  webp(options?: { quality?: number; lossless?: boolean }): SharpInstance
+  jpeg(options?: Pick<JpegOptions, 'quality'>): SharpInstance
+  png(options?: Pick<PngOptions, 'compressionLevel' | 'palette' | 'colors'>): SharpInstance
+  webp(options?: Pick<WebpOptions, 'quality' | 'lossless'>): SharpInstance
   toBuffer(): Promise<Buffer>
 }
 
 export type SharpFunction = (input: Buffer) => SharpInstance
 
-type SharpCreatorOptions = {
-  create: {
-    width: number
-    height: number
-    channels: 3 | 4
-    background: { r: number; g: number; b: number }
-  }
+type SharpCreator = (options: { create: Create }) => SharpInstance
+type SharpModule = typeof import('sharp').default
+
+let imageProcessor: SharpFunction | undefined
+let imageCreator: SharpCreator | undefined
+
+function isPackaged() {
+  return isInBundledMode() || isCompiledImageProcessorUrl(import.meta.url)
 }
 
-type SharpCreator = (options: SharpCreatorOptions) => SharpInstance
+// The native package is optional and may expose processing and clipboard
+// support independently. Resolve it from the installation, never the caller's cwd.
+export function loadNativeImageModule(): unknown {
+  const requireImage = createRequire(isPackaged() ? process.execPath : import.meta.url)
+  return requireImage('image-processor-napi')
+}
 
-let imageProcessorModule: { default: SharpFunction } | null = null
-let imageCreatorModule: { default: SharpCreator } | null = null
+function nativeFactory(plugin: unknown): (input: Buffer) => unknown {
+  let factory = plugin
+  if (plugin && (typeof plugin === 'object' || typeof plugin === 'function')) {
+    if ('sharp' in plugin && typeof plugin.sharp === 'function') factory = plugin.sharp
+    else if ('default' in plugin && typeof plugin.default === 'function') factory = plugin.default
+  }
+  if (typeof factory !== 'function') throw new Error('Native image processor has no image factory')
+  return input => factory(input)
+}
 
 export async function getImageProcessor(
   options: { requireAutoOrient?: boolean } = {},
@@ -42,34 +53,21 @@ export async function getImageProcessor(
   // Request-level re-encoding must preserve EXIF display orientation. The
   // optional native processor has no orientation contract; use shipped sharp
   // through the same executable-relative loader as other bundled fallbacks.
-  if (options.requireAutoOrient) return unwrapDefault(await loadSharp())
-  if (imageProcessorModule) {
-    return imageProcessorModule.default
-  }
+  if (options.requireAutoOrient) return loadSharp()
+  if (imageProcessor) return imageProcessor
 
-  if (isInBundledMode()) {
-    // Try to load the native image processor first
+  if (isPackaged()) {
     try {
-      // Use the native image processor module
-      const imageProcessor = await import('image-processor-napi')
-      const sharp = imageProcessor.sharp || imageProcessor.default
-      imageProcessorModule = { default: sharp }
-      return sharp
-    } catch {
-      // Fall back to sharp if native module is not available
-      // biome-ignore lint/suspicious/noConsole: intentional warning
-      console.warn(
-        'Native image processor not available, falling back to sharp',
-      )
+      const factory = nativeFactory(loadNativeImageModule())
+      imageProcessor = input => nativePipeline(input, factory)
+      return imageProcessor
+    } catch (error) {
+      warnNativeFallback(error)
     }
   }
 
-  // Use sharp for non-bundled builds or as fallback.
-  // Single structural cast: our SharpFunction is a subset of sharp's actual type surface.
-  const imported = await loadSharp()
-  const sharp = unwrapDefault(imported)
-  imageProcessorModule = { default: sharp }
-  return sharp
+  imageProcessor = await loadSharp()
+  return imageProcessor
 }
 
 /**
@@ -78,24 +76,21 @@ export async function getImageProcessor(
  * so this always uses sharp directly.
  */
 export async function getImageCreator(): Promise<SharpCreator> {
-  if (imageCreatorModule) {
-    return imageCreatorModule.default
-  }
-
-  const imported = await loadSharp()
-  const sharp = unwrapDefault(imported)
-  imageCreatorModule = { default: sharp }
-  return sharp
+  imageCreator ??= await loadSharp()
+  return imageCreator
 }
 
-async function loadSharp(): Promise<MaybeDefault<SharpFunction & SharpCreator>> {
+async function loadSharp(): Promise<SharpModule> {
   // External imports in a compiled Bun executable otherwise resolve from the
   // caller's project. The desktop ships sharp beside the executable's ancestors
   // in app.asar.unpacked/node_modules, outside Electron's virtual ASAR filesystem.
-  if (isInBundledMode() || isCompiledImageProcessorUrl(import.meta.url)) {
-    return createRequire(process.execPath)('sharp')
+  if (isPackaged()) {
+    const installed: SharpModule | { default: SharpModule } = createRequire(process.execPath)('sharp')
+    const sharp = typeof installed === 'function' ? installed : installed.default
+    if (typeof sharp !== 'function') throw new Error('Missing installed sharp factory')
+    return sharp
   }
-  return await import('sharp') as unknown as MaybeDefault<SharpFunction & SharpCreator>
+  return (await import('sharp')).default
 }
 
 export function isCompiledImageProcessorUrl(moduleUrl: string): boolean {
@@ -104,11 +99,102 @@ export function isCompiledImageProcessorUrl(moduleUrl: string): boolean {
   return modulePath.includes('/$bunfs/') || modulePath.includes('/~BUN/')
 }
 
-// Dynamic import shape varies by module interop mode — ESM yields { default: fn }, CJS yields fn directly.
-type MaybeDefault<T> = T | { default: T }
+function warnNativeFallback(error: unknown) {
+  const reason = error instanceof Error ? error.message : String(error)
+  console.warn('Native image processor not available, falling back to sharp:', reason)
+}
 
-function unwrapDefault<T extends (...args: never[]) => unknown>(
-  mod: MaybeDefault<T>,
-): T {
-  return typeof mod === 'function' ? mod : mod.default
+type NativeImage = {
+  [K in Exclude<keyof SharpInstance, 'autoOrient'>]: (...args: Parameters<SharpInstance[K]>) => unknown
+}
+
+function isNativeImage(value: unknown): value is NativeImage {
+  return typeof value === 'object' && value !== null &&
+    ['metadata', 'resize', 'jpeg', 'png', 'webp', 'toBuffer'].every(
+      method => typeof Reflect.get(value, method) === 'function',
+    )
+}
+
+function isMetadata(value: unknown): value is ImageMetadata {
+  return typeof value === 'object' && value !== null &&
+    'width' in value && typeof value.width === 'number' && Number.isSafeInteger(value.width) && value.width > 0 &&
+    'height' in value && typeof value.height === 'number' && Number.isSafeInteger(value.height) && value.height > 0 &&
+    'format' in value && typeof value.format === 'string' && value.format.trim().length > 0 &&
+    (!('orientation' in value) || value.orientation === undefined ||
+      (typeof value.orientation === 'number' && Number.isInteger(value.orientation) &&
+        value.orientation >= 1 && value.orientation <= 8))
+}
+
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex')
+
+export function isPngBuffer(value: unknown): value is Buffer {
+  return Buffer.isBuffer(value) && value.length >= 24 && value.subarray(0, 8).equals(pngSignature)
+}
+
+// A native method can fail after resize or encoding. Keep the requested steps
+// so sharp can process the original input with the same options on failure.
+function nativePipeline(input: Buffer, create: (input: Buffer) => unknown): SharpInstance {
+  const steps: Array<(image: NativeImage) => unknown> = []
+  let format: 'jpeg' | 'png' | 'webp' | undefined
+
+  function validOutput(value: unknown, expected: typeof format): value is Buffer {
+    if (!Buffer.isBuffer(value) || !value.length) return false
+    if (expected === 'png') return isPngBuffer(value)
+    if (expected === 'jpeg') return value[0] === 0xff && value[1] === 0xd8 && value[2] === 0xff
+    if (expected === 'webp') {
+      return value.toString('ascii', 0, 4) === 'RIFF' && value.toString('ascii', 8, 12) === 'WEBP'
+    }
+    return true
+  }
+
+  async function run<T>(
+    method: 'metadata' | 'toBuffer',
+    valid: (value: unknown, expected: typeof format) => value is T,
+  ): Promise<T> {
+    const operations = steps.slice()
+    const expected = format
+    async function execute(initial: unknown) {
+      if (!isNativeImage(initial)) throw new Error('Incomplete image processor')
+      let image = initial
+      for (const step of operations) {
+        const next = await step(image)
+        if (!isNativeImage(next)) throw new Error('Invalid image processor chain')
+        image = next
+      }
+      const output = await image[method]()
+      if (!valid(output, expected)) throw new Error(`Invalid image processor ${method} result`)
+      return output
+    }
+    try {
+      return await execute(await create(input))
+    } catch (error) {
+      warnNativeFallback(error)
+      const sharp = await loadSharp()
+      return execute(sharp(input))
+    }
+  }
+
+  return {
+    resize(...args) {
+      steps.push(image => image.resize(...args))
+      return this
+    },
+    jpeg(...args) {
+      format = 'jpeg'
+      steps.push(image => image.jpeg(...args))
+      return this
+    },
+    png(...args) {
+      format = 'png'
+      steps.push(image => image.png(...args))
+      return this
+    },
+    webp(...args) {
+      format = 'webp'
+      steps.push(image => image.webp(...args))
+      return this
+    },
+    metadata: () => run('metadata', isMetadata),
+    toBuffer: () => run('toBuffer', validOutput),
+  }
 }

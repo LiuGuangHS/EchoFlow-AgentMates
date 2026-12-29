@@ -34,7 +34,7 @@ export type SecurityReport = {
 }
 
 export type NormalizedSkill = {
-  /** `${source}:${slug}` — globally unique */
+  /** `${source}:${slug}` — ClawHub identities additionally require the author handle. */
   id: string
   source: MarketSource
   slug: string
@@ -52,12 +52,12 @@ export type NormalizedSkill = {
   requiresApiKey?: boolean
   verified?: boolean
   /** Set on SkillHub entries that mirror a ClawHub skill */
-  upstream?: { source: MarketSource; slug: string }
+  upstream?: { source: MarketSource; slug: string; owner?: string }
   /** After dedupe: ids of merged duplicate entries from other sources */
   mirrors?: string[]
   installState: InstallState
   notInstallableReason?: NotInstallableReason
-  installedInfo?: { version?: string; installedAt?: string; dirName: string }
+  installedInfo?: { version?: string; installedAt?: string; dirName: string; owner?: string; uninstallToken?: string }
   /** Editor's pick in the curated catalog. */
   featured?: boolean
   /**
@@ -82,6 +82,8 @@ export type MarketFileMeta = {
 }
 
 export type NormalizedSkillDetail = NormalizedSkill & {
+  /** Opaque identifier of the publisher, release, scan and contents reviewed for installation. */
+  reviewId?: string
   /** Full SKILL.md body (markdown, frontmatter stripped) */
   description: string
   /** Raw frontmatter parsed from SKILL.md description, when present */
@@ -160,7 +162,7 @@ export interface MarketProvider {
   readonly source: MarketSource
   list(params: { cursor?: string; limit: number }): Promise<ProviderListPage>
   search(params: { q: string; cursor?: string; limit: number }): Promise<ProviderListPage>
-  detail(slug: string): Promise<NormalizedSkillDetail>
+  detail(slug: string, options?: { requireOwner?: boolean }): Promise<NormalizedSkillDetail>
   listFiles(slug: string, version?: string): Promise<ProviderFileEntry[]>
   fetchFile(slug: string, filePath: string): Promise<{ content: string; size: number }>
 }
@@ -174,6 +176,7 @@ export const MARKET_ERROR_CODES = {
   installInProgress: 'MARKET_INSTALL_IN_PROGRESS',
   alreadyInstalled: 'MARKET_ALREADY_INSTALLED',
   notInstallable: 'MARKET_NOT_INSTALLABLE',
+  reviewRequired: 'MARKET_REVIEW_REQUIRED',
   checksumMismatch: 'MARKET_CHECKSUM_MISMATCH',
   diskError: 'MARKET_DISK_ERROR',
   notInstalled: 'MARKET_NOT_INSTALLED',
@@ -206,7 +209,7 @@ export const MARKET_LIMITS = {
   searchResultCap: 50,
 } as const
 
-/** Shape of a registry owner handle accepted from clients (`?owner=` / install body). */
+/** Registry owner handles in requests and installation markers. */
 export const MARKET_OWNER_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
 
 /** A release note worth showing: registries stamp placeholders on synced versions. */

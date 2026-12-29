@@ -1,8 +1,11 @@
 import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
+import { teamsApi } from '../api/teams'
+import * as phone from '../lib/phoneWorkspace'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   memberSessionId,
+  memberQuestionForTab,
   memberReplySettlement,
   mergeMemberTranscriptDelta,
   mergeMemberTranscriptMessages,
@@ -860,6 +863,47 @@ describe('teamStore incremental transcript polling', () => {
       return () => useTabStore.setState({ tabs, activeTabId })
     })
 
+    it('matches member approvals by current execution and request owner through same-name collisions', () => {
+      const a = execution('cli-A')
+      const tab = {
+        type: 'team-member' as const, sessionId: tabId, teamMemberAgentId: agentId,
+        teamLeadSessionId: 'lead-session', teamIncarnationId: 'run',
+      }
+      const leader = { requestId: 'lead', toolName: 'AskUserQuestion', toolUseId: 'shared', displayName: 'worker', input: {} }
+      const mine = { ...leader, requestId: 'mine', agentId }
+      const other = { ...leader, requestId: 'other', agentId: 'other@team-workbench' }
+      const roster = { ...a.team, members: [...a.team.members, {
+        ...a.team.members[1]!, agentId: other.agentId, sessionId: 'cli-B',
+      }] }
+      useTeamStore.setState({ activeTeam: roster, memberTeamBySession: { [tabId]: a.team } })
+      const match = (requests = [other, mine]) =>
+        memberQuestionForTab(useTeamStore.getState(), tab, 'shared', requests)
+      expect(match()).toBe(mine)
+      expect(match([other])).toBeNull()
+      expect(match([mine, { ...mine, requestId: 'another' }])).toBeNull()
+      expect(memberQuestionForTab(useTeamStore.getState(), tab, 'shared', [leader])).toBeNull()
+      const runtime = { providerId: 'fixture', modelId: 'fixture' }
+      const worker = {
+        id: 'worker', name: 'worker', sessionId: 'cli-A', state: 'waiting_approval' as const,
+        selectable: false, runtime, requestIds: ['lead'],
+      }
+      const entry = {
+        plan: {
+          schemaVersion: 1 as const, planId: 'plan', sessionId: 'lead-session', teamName: roster.name,
+          incarnationId: 'run', revision: 1, state: 'running' as const, workDir: '/fixture',
+          members: [], tasks: [], leaderRuntime: runtime, createdAt: 1, updatedAt: 2,
+        },
+        control: { revision: 1, state: 'running' as const, members: [worker] },
+        loading: false, busy: false, conflict: false, error: null,
+      }
+      expect(memberQuestionForTab(useTeamStore.getState(), tab, 'shared', [leader], entry)).toBe(leader)
+      entry.control.members.push({ ...worker, sessionId: 'cli-B' })
+      expect(memberQuestionForTab(useTeamStore.getState(), tab, 'shared', [leader], entry)).toBeNull()
+      expect(memberQuestionForTab(useTeamStore.getState(), { ...tab, teamIncarnationId: 'elsewhere' }, 'shared', [mine])).toBeNull()
+      useTeamStore.setState({ activeTeam: execution('cli-next').team })
+      expect(match()).toBeNull()
+    })
+
     it('pins history, paging and delayed responses to the selected member execution', async () => {
       const a = execution('cli-A')
       const b = execution('cli-B')
@@ -1022,6 +1066,29 @@ describe('teamStore incremental transcript polling', () => {
       expect(sendMemberMessageMock.mock.calls).toEqual([
         [b.team.name, agentId, 'For B', { incarnationId: 'run', sessionId: 'cli-B' }],
       ])
+    })
+
+    it.each([null, 'beta'])('clears the previous provider label on a switch to %s even when refresh fails', async providerId => {
+      const frame = execution('cli-A')
+      const worker = { ...frame.team.members[1]!, providerId: 'alpha', providerName: 'Alpha', effortLevel: 'high' }
+      frame.team.members[1] = worker
+      const store = useTeamStore.getState()
+      getWorkbenchMock.mockResolvedValueOnce(frame).mockRejectedValueOnce(new Error('Archive unavailable'))
+      updateMemberRuntimeMock.mockResolvedValueOnce({ member: { agentId, model: 'model-b', providerId } })
+      await store.fetchWorkbench(frame.team.name)
+      store.openMemberSession(worker, frame.team, frame)
+      await store.updateMemberRuntime(tabId, { providerId, modelId: 'model-b' })
+
+      const state = useTeamStore.getState()
+      const timeline = state.workbenchesBySession['lead-session']!
+      expect(timeline.error).toBe('Archive unavailable')
+      for (const team of [state.activeTeam, state.memberTeamBySession[tabId], timeline.snapshots[0]!.team]) {
+        const member = team!.members[1]!
+        expect(member).toMatchObject({ sessionId: 'cli-A', model: 'model-b', providerId })
+        expect(member.providerName).toBeUndefined()
+        expect(member.effortLevel).toBeUndefined()
+      }
+      expect(worker.providerName).toBe('Alpha')
     })
 
     it('ignores a late model change after reopening the same member in another execution', async () => {
@@ -2497,6 +2564,179 @@ describe('teamStore workbench timeline', () => {
     getWorkbenchForSessionMock.mockResolvedValueOnce({ teamName: 'team-workbench', source: 'archive', snapshots })
     await useTeamStore.getState().fetchTeamForSession('lead-session', { force: true })
   }
+
+  describe('Android workbench', () => {
+    function connect(device: 'local' | 'LAN' | 'public') {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      if (device === 'local') workspace.projectRoot = '/projects'
+      workspace.remote = device === 'public'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      getMemberTranscriptMock.mockReset()
+      sendMemberMessageMock.mockReset()
+      updateMemberRuntimeMock.mockReset()
+    })
+
+    afterEach(() => {
+      vi.mocked(teamsApi.list).mockReset()
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    })
+
+    it.each(['local', 'LAN', 'public'] as const)('uses only the lead timeline on %s for creation, watcher events and retries', async device => {
+      connect(device)
+      vi.mocked(teamsApi.list).mockResolvedValueOnce({ teams: [] })
+      await useTeamStore.getState().fetchTeams()
+      expect(teamsApi.list).toHaveBeenCalledTimes(device === 'local' ? 0 : 1)
+      const chat = useChatStore.getState()
+      const first = frame(1)
+      const identity = { teamName: first.team.name, incarnationId: first.team.incarnationId }
+      const response = { sessionId: 'lead-session', ...identity, source: 'live', snapshots: [first] }
+      getWorkbenchForSessionMock.mockRejectedValueOnce(new Error('starting')).mockResolvedValue(response)
+      chat.handleServerMessage('lead-session', { type: 'team_created', ...identity })
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(2)
+      expect(useTeamStore.getState().activeTeam?.incarnationId).toBe(identity.incarnationId)
+      const second = frame(2)
+      second.team.members.push({ agentId: 'new', role: 'reader', status: 'idle' })
+      getWorkbenchForSessionMock.mockResolvedValueOnce({ ...response, snapshots: [first, second] })
+      chat.handleServerMessage('lead-session', { type: 'team_update', ...identity, members: [second.team.members[2]!] })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useTeamStore.getState().activeTeam?.members.at(-1)?.agentId).toBe('new')
+      getWorkbenchForSessionMock.mockResolvedValueOnce({ ...response, snapshots: [first, second, frame(3)] })
+      chat.handleServerMessage('lead-session', { type: 'team_workbench_updated', ...identity })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useTeamStore.getState().workbenchesBySession['lead-session']?.snapshots.map(s => s.version)).toEqual(['s1', 's2', 's3'])
+      expect(getWorkbenchForSessionMock.mock.calls).toEqual(Array(4).fill(['lead-session', identity]))
+      expect(getTeamMock).not.toHaveBeenCalled()
+      expect(getWorkbenchMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps the selected frame on failure, rejects unrelated responses and ignores a late result after replacement', async () => {
+      connect('LAN')
+      const first = frame(1)
+      const teamName = first.team.name
+      const store = useTeamStore.getState()
+      const timeline = () => useTeamStore.getState().workbenchesBySession['lead-session']
+      await discover(first)
+      store.setWorkbenchHistoryIndex('lead-session', 0)
+      getWorkbenchForSessionMock.mockRejectedValueOnce(new Error('offline'))
+      await store.fetchWorkbench(teamName)
+      expect(timeline()).toMatchObject({ snapshots: [first], error: 'offline', loading: false })
+      const response = { sessionId: 'lead-session', teamName, source: 'live', snapshots: [first, frame(2)] }
+      for (const invalid of [
+        { ...response, sessionId: 'other' },
+        { ...response, snapshots: [runSnapshot('old-run')] },
+        { ...response, snapshots: [runSnapshot('old-run'), frame(2)] },
+        { ...response, teamName: 'unrelated' },
+        { ...response, snapshots: [] },
+      ]) {
+        getWorkbenchForSessionMock.mockResolvedValueOnce(invalid)
+        await store.fetchWorkbench(teamName)
+        expect(timeline()?.snapshots).toEqual([first])
+        expect(timeline()?.error).toBeTruthy()
+      }
+      expect(useTeamStore.getState().workbenchHistoryIndexBySession['lead-session']).toBe(0)
+      getWorkbenchForSessionMock.mockResolvedValueOnce(response)
+      await store.fetchWorkbench(teamName)
+      expect(timeline()).toMatchObject({ snapshots: response.snapshots, error: null, loading: false })
+      const pending = deferred<typeof response>()
+      getWorkbenchForSessionMock.mockReturnValueOnce(pending.promise)
+      const late = store.fetchWorkbench(teamName)
+      const replacement = runSnapshot('run-2')
+      await discover(replacement)
+      pending.resolve(response)
+      await late
+      expect(timeline()).toMatchObject({ snapshots: [replacement], error: null, loading: false })
+    })
+
+    it('uses the event lead when creation was missed and skips ambiguous or retired team names', async () => {
+      connect('public')
+      const store = useTeamStore.getState()
+      const first = frame(1)
+      const name = first.team.name
+      const identity = { incarnationId: first.team.incarnationId }
+      getWorkbenchForSessionMock.mockResolvedValueOnce({ sessionId: 'lead-session', teamName: name, source: 'live', snapshots: [first] })
+      store.handleTeamWorkbenchUpdated(name, identity, 'lead-session')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useTeamStore.getState().activeTeam?.incarnationId).toBe(first.team.incarnationId)
+      await discover(runSnapshot('run-2', 'other-lead'))
+      getWorkbenchForSessionMock.mockClear()
+      await store.fetchTeamDetail(name)
+      await store.fetchWorkbench(name)
+      store.handleTeamUpdate(name, [{ agentId: 'unknown', role: 'reader', status: 'idle' }])
+      const worker = { ...first.team.members[1]!, status: 'error' as const }
+      const status = (id: string) => useTeamStore.getState().workbenchesBySession[id]?.snapshots.at(-1)?.team.members[1]?.status
+      store.handleTeamUpdate(name, [worker])
+      expect([status('lead-session'), status('other-lead')]).toEqual(['running', 'running'])
+      store.handleTeamUpdate(name, [worker], undefined, 'other-lead')
+      expect([status('lead-session'), status('other-lead')]).toEqual(['running', 'error'])
+      store.handleTeamWorkbenchUpdated(name, { incarnationId: 'obsolete' }, 'other-lead')
+      expect(getWorkbenchForSessionMock).not.toHaveBeenCalled()
+      expect(getTeamMock).not.toHaveBeenCalled()
+      expect(getWorkbenchMock).not.toHaveBeenCalled()
+    })
+
+    it('retires automatic creation retries and the outstanding frame when the connection changes', async () => {
+      connect('local')
+      const first = frame(1)
+      const response = { sessionId: 'lead-session', teamName: first.team.name, source: 'live', snapshots: [first] }
+      const pending = deferred<typeof response>()
+      getWorkbenchForSessionMock.mockReturnValueOnce(pending.promise).mockResolvedValue(response)
+      useTeamStore.getState().handleTeamCreated(first.team.name, 'lead-session', { incarnationId: first.team.incarnationId })
+      endConnection()
+      pending.resolve(response)
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(getWorkbenchForSessionMock).toHaveBeenCalledTimes(1)
+      expect(useTeamStore.getState().workbenchesBySession['lead-session']).toMatchObject({ loading: false, snapshots: [] })
+      expect(useTeamStore.getState().activeTeam).toBeNull()
+    })
+
+    it('rejects activity lookups from a different lead or a previous connection before opening a member', async () => {
+      connect('LAN')
+      const store = useTeamStore.getState()
+      const first = frame(1)
+      const response = { sessionId: 'lead-session', teamName: first.team.name, source: 'archive', snapshots: [first] }
+      const open = vi.spyOn(store, 'openMemberSession').mockImplementation(() => {})
+      const lookup = () => store.openMemberFromActivity('lead-session', first.team.name, 'worker', 1000)
+      getWorkbenchForSessionMock.mockResolvedValueOnce({ ...response, snapshots: [runSnapshot('run-1', 'other-lead')] })
+      expect(await lookup()).toBe(false)
+      const pending = deferred<typeof response>()
+      getWorkbenchForSessionMock.mockReturnValueOnce(pending.promise)
+      const late = lookup()
+      endConnection()
+      pending.resolve(response)
+      expect(await late).toBe(false)
+      expect(open).not.toHaveBeenCalled()
+    })
+
+    it.each(['local', 'LAN', 'public'] as const)('reads the selected execution on %s and refuses both member writes', async device => {
+      connect(device)
+      const snapshot = frame(1)
+      const member = snapshot.team.members[1]!
+      member.sessionId = 'worker-cli'
+      const id = memberSessionId(member.agentId, snapshot.team.incarnationId)
+      await discover(snapshot)
+      const store = useTeamStore.getState()
+      getMemberTranscriptMock.mockResolvedValueOnce({
+        memberSessionId: 'worker-cli', messages: [{ id: 'msg', type: 'user', content: 'kept', timestamp: snapshot.generatedAt }],
+      }).mockRejectedValueOnce(new Error('offline'))
+      await store.refreshMemberSession(id)
+      await store.refreshMemberSession(id)
+      expect(getMemberTranscriptMock).toHaveBeenCalledWith(snapshot.team.name, member.agentId, {
+        leadSessionId: 'lead-session', memberSessionId: 'worker-cli', incarnationId: snapshot.team.incarnationId,
+      })
+      expect(useChatStore.getState().sessions[id]?.messages[0]).toMatchObject({ type: 'user_text', content: 'kept' })
+      expect(store.getMemberWriteAccess(id)).toBe('readonly')
+      await expect(store.sendMessageToMember(id, 'send')).rejects.toBeInstanceOf(ApiError)
+      await expect(store.updateMemberRuntime(id, { providerId: null, modelId: 'changed' })).rejects.toBeInstanceOf(ApiError)
+      expect(sendMemberMessageMock).not.toHaveBeenCalled()
+      expect(updateMemberRuntimeMock).not.toHaveBeenCalled()
+    })
+  })
 
   it.each([
     ['named', 'A'], ['named', 'B'], ['session', 'A'], ['session', 'B'],

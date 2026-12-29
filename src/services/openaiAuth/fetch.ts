@@ -1,5 +1,7 @@
-import type { ClientOptions } from '@anthropic-ai/sdk'
 import { randomUUID } from 'crypto'
+import { waitForGrant, type RequestAuthorization } from '../api/requestAuthorization.js'
+import { providerErrorHeaders } from '../api/errorUtils.js'
+import type { OpenAIFetch } from './types.js'
 import type { OpenAICodexTurnState } from './turnState.js'
 import { resolveOpenAIRequestIdentity } from './requestIdentity.js'
 import { encodeOpenAIRequestBody } from './requestCompression.js'
@@ -9,14 +11,14 @@ import {
   OPENAI_CODEX_ORIGINATOR,
   OPENAI_CODEX_TOKEN_USER_AGENT,
 } from './client.js'
-import { ensureFreshOpenAITokens } from './index.js'
+import { getFreshOpenAIGrant } from './index.js'
 import {
   OPENAI_CODEX_REASONING_EFFORT_ENV_KEY,
   isOpenAIReasoningEffort,
   resolveOpenAICodexModel,
   resolveOpenAIReasoningEffortWithPriority,
 } from './models.js'
-import { getOpenAIOAuthTokens } from './storage.js'
+import { getOpenAIOAuthGeneration, getOpenAIOAuthTokens } from './storage.js'
 import { resolvePromptCacheKey } from '../../server/proxy/promptCacheKey.js'
 import { anthropicToOpenaiResponses } from '../../server/proxy/transform/anthropicToOpenaiResponses.js'
 import { openaiResponsesToAnthropic } from '../../server/proxy/transform/openaiResponsesToAnthropic.js'
@@ -36,20 +38,26 @@ export function shouldUseOpenAICodexAuth(): boolean {
 }
 
 export function buildOpenAICodexFetch(
-  fetchOverride: ClientOptions['fetch'],
+  fetchOverride: OpenAIFetch | undefined,
   source: string | undefined,
   turnState?: OpenAICodexTurnState,
   agentId?: string,
-): ClientOptions['fetch'] {
+  authorization?: RequestAuthorization,
+): OpenAIFetch {
   const inner = fetchOverride ?? globalThis.fetch
+  if (authorization && authorization.generation === undefined) {
+    authorization.generation = getOpenAIOAuthGeneration()
+  }
 
   return async (input, init) => {
+    const url = input instanceof Request ? new URL(input.url) : new URL(String(input))
+    const isMessages = url.pathname.endsWith('/v1/messages')
+    let generation = authorization?.generation
+    if (isMessages && generation === undefined) generation = getOpenAIOAuthGeneration()
     // Fail closed before ANY passthrough to `inner`. The old placement was
     // after the non-messages early return, which left that path unguarded.
     await assertDirectTransportAllowed()
-    const url = input instanceof Request ? new URL(input.url) : new URL(String(input))
-
-    if (!url.pathname.endsWith('/v1/messages')) {
+    if (!isMessages) {
       return inner(input, init)
     }
 
@@ -93,17 +101,9 @@ export function buildOpenAICodexFetch(
       ...(readLegacyProductEnv('OPENAI_FAST_MODE') === '1' ? { service_tier: 'priority' as const } : {}),
     }
 
-    const tokens = await ensureFreshOpenAITokens()
-    if (!tokens) {
-      throw new Error(
-        'OpenAI OAuth token is missing or expired. Run claude auth login --openai again.',
-      )
-    }
-
     const headers = new Headers()
     headers.set('Content-Type', 'application/json')
     headers.set('Accept', 'text/event-stream')
-    headers.set('Authorization', `Bearer ${tokens.accessToken}`)
     headers.set('originator', OPENAI_CODEX_ORIGINATOR)
     headers.set('User-Agent', OPENAI_CODEX_TOKEN_USER_AGENT)
     if (identity) {
@@ -112,6 +112,20 @@ export function buildOpenAICodexFetch(
     }
     const routingState = turnState?.get()
     if (routingState) headers.set('x-codex-turn-state', routingState)
+
+    // Complete request preparation before the authoritative login check.
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
+    const wireBody = await encodeOpenAIRequestBody(JSON.stringify(upstreamBody), headers, signal)
+    const grant = await waitForGrant(() => getFreshOpenAIGrant(generation ?? null).catch(() => null), signal)
+    signal?.throwIfAborted()
+    if (!grant) {
+      if (generation !== getOpenAIOAuthGeneration()) return authorizationChanged()
+      throw new Error(
+        'OpenAI OAuth token is missing or expired. Run claude auth login --openai again.',
+      )
+    }
+    const { tokens } = grant
+    headers.set('Authorization', `Bearer ${tokens.accessToken}`)
     if (tokens.accountId) {
       headers.set('ChatGPT-Account-Id', tokens.accountId)
     }
@@ -120,9 +134,10 @@ export function buildOpenAICodexFetch(
       `[API REQUEST] ${url.pathname} remapped_to=OpenAI/Codex model=${mappedModel} source=${source ?? 'unknown'} request_id=${randomUUID()}`,
     )
 
-    const wireBody = await encodeOpenAIRequestBody(JSON.stringify(upstreamBody), headers, init?.signal)
+    if (grant.generation !== getOpenAIOAuthGeneration()) return authorizationChanged()
+    if (authorization) authorization.generation = grant.generation
     const upstreamAbort = transformedBody.stream
-      ? createTerminalAwareAbortBridge(init?.signal)
+      ? createTerminalAwareAbortBridge(signal)
       : null
     let upstream: Response
     try {
@@ -131,7 +146,7 @@ export function buildOpenAICodexFetch(
         method: 'POST',
         headers,
         body: wireBody,
-        signal: upstreamAbort?.signal ?? init?.signal,
+        signal: upstreamAbort?.signal ?? signal,
       })
     } catch (error) {
       upstreamAbort?.dispose()
@@ -149,12 +164,7 @@ export function buildOpenAICodexFetch(
           error: { type: 'permission_error', ...policyError },
         }, {
           status: 403,
-          headers: {
-            'x-should-retry': 'false',
-            ...(upstream.headers.get('x-request-id')
-              ? { 'x-request-id': upstream.headers.get('x-request-id')! }
-              : {}),
-          },
+          headers: providerErrorHeaders(upstream.headers, true),
         })
       }
       return Response.json(
@@ -165,13 +175,16 @@ export function buildOpenAICodexFetch(
             message: `OpenAI upstream returned HTTP ${upstream.status}: ${errorText.slice(0, 500)}`,
           },
         },
-        { status: upstream.status },
+        {
+          status: upstream.status,
+          headers: providerErrorHeaders(upstream.headers, grant.generation !== getOpenAIOAuthGeneration()),
+        },
       )
     }
 
     // The server's first successful response pins this agentic turn. Do not
     // rotate the value on continuations or persist it into another user turn.
-    if (!init?.signal?.aborted) turnState?.capture(upstream.headers.get('x-codex-turn-state'))
+    if (!signal?.aborted) turnState?.capture(upstream.headers.get('x-codex-turn-state'))
 
     if (transformedBody.stream) {
       if (!upstream.body) {
@@ -232,6 +245,13 @@ export function buildOpenAICodexFetch(
       ),
     )
   }
+}
+
+function authorizationChanged(): Response {
+  return Response.json(
+    { type: 'error', error: { type: 'api_error', message: 'OpenAI authorization changed before sending' } },
+    { status: 401, headers: { 'x-should-retry': 'false' } },
+  )
 }
 
 type TerminalAwareAbortBridge = {
@@ -303,7 +323,7 @@ async function readAnthropicBody(
   }
 
   if (directBody instanceof Uint8Array || directBody instanceof ArrayBuffer) {
-    return JSON.parse(Buffer.from(directBody).toString('utf8')) as AnthropicRequest
+    return JSON.parse(new TextDecoder().decode(directBody))
   }
 
   if (input instanceof Request) {

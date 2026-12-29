@@ -14,14 +14,18 @@ import { createPortal, flushSync } from 'react-dom'
 import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, Settings, Target, Undo2, XCircle } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { teamsApi } from '../../api/teams'
-import { sessionsApi, type SessionRewindMode, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
-import { listPendingPermissions, useChatStore, usesNativeAgent } from '../../stores/chatStore'
+import { sessionsApi, type SessionRewindMode, type SessionRewindResponse, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
+import {
+  approvalConnectionReady, hasPendingPermissionRequests, listPendingPermissions, useChatStore, usesNativeAgent,
+  type PendingPermission,
+} from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
-import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useTabStore } from '../../stores/tabStore'
+import { memorySettingsLink } from '@/lib/memoryNavigation'
 import { teamIdentityKey, teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
 import { interruptedTeamNameOf, useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -47,8 +51,12 @@ import { RenderItemBoundary } from './RenderItemBoundary'
 import { StreamingIndicator } from './StreamingIndicator'
 import { InlineTaskSummary } from './InlineTaskSummary'
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
-import { describeRewindResult, getApiErrorMessage, rewindToTurnCheckpoint } from './turnRewind'
-import { useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
+import {
+  captureRewindState, describeRewindResult, getApiErrorMessage, isCurrentRewind, isRewindHostCurrent,
+  previewTurnRewind, reloadRewoundHistory, rewindToTurnCheckpoint, type RewindState,
+} from './turnRewind'
+import { restoreUserMessageDraft, useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
+import { createUserMessageEditDraft } from './userMessageEdit'
 import type { UserMessageEditAction } from './UserMessage'
 import { WorkspaceChangesFallback } from '@/components/chat/WorkspaceChangesFallback'
 import { AgentTeamsInlineCard } from '../agentTeams/AgentTeamsSummary'
@@ -108,7 +116,7 @@ type RenderItem =
    * agent/image/memory renderers still work from.
    */
   | { kind: 'tool_group'; toolCalls: ToolCall[]; steps: ActivityStep[]; id: string }
-  | { kind: 'message'; message: UIMessage }
+  | { kind: 'message'; message: UIMessage; skipToolResult?: boolean }
   /**
    * Stands in for the TeamCreate call so the transcript records that this turn
    * handed work to a team, without expanding into the workbench inline.
@@ -146,6 +154,7 @@ type RewindTurnTarget = {
   content: string
   expectedContent: string
   attachments?: Extract<UIMessage, { type: 'user_text' }>['attachments']
+  sessionReferences?: Extract<UIMessage, { type: 'user_text' }>['sessionReferences']
 }
 
 type BranchableMessageTarget = {
@@ -156,8 +165,15 @@ type BranchableMessageTarget = {
 type TurnChangeCardModel = {
   target: RewindTurnTarget
   checkpoint: SessionTurnCheckpoint
+  lastUserMessageId?: string
   workDir: string | null
   isLatest: boolean
+}
+
+type TurnUndo = {
+  source: RewindState
+  card: TurnChangeCardModel
+  preview?: SessionRewindResponse
 }
 
 const EMPTY_TURN_CHANGE_CARDS: TurnChangeCardModel[] = []
@@ -890,6 +906,7 @@ export function buildRenderModel(
   messages: UIMessage[],
   activeAskUserQuestionToolUseId?: string | null,
   options: {
+    pendingPermissions?: PendingPermission[]
     hideTeamCoordinationTools?: boolean
     teamMemberNames?: ReadonlySet<string>
     teamTaskWindows?: Array<{ startedAt: number; endedAt?: number }>
@@ -898,6 +915,10 @@ export function buildRenderModel(
   } = {},
 ): RenderModel {
   const items: RenderItem[] = []
+  const unrendered = new Map(options.pendingPermissions?.map(request => [request.requestId, request]))
+  const liveQuestionTools = new Set(options.pendingPermissions?.flatMap(request =>
+    request.toolName === 'AskUserQuestion' ? [request.toolUseId ?? request.requestId] : []))
+  const ambiguousQuestionTools = new Set<string>()
   const toolResultMap = new Map<string, ToolResult>()
   const childToolCallsByParent = new Map<string, ToolCall[]>()
   const toolUseIds = new Set<string>()
@@ -991,6 +1012,11 @@ export function buildRenderModel(
 
   for (const msg of messages) {
     if (msg.type === 'tool_use') {
+      // Results carry a tool id only. A preceding result or another request
+      // using that id cannot prove which member's answer it contains.
+      if (msg.permissionRequestId && (toolUseIds.has(msg.toolUseId) || toolResultMap.has(msg.toolUseId))) {
+        ambiguousQuestionTools.add(msg.toolUseId)
+      }
       toolUseIds.add(msg.toolUseId)
     }
     if (msg.type === 'tool_result') {
@@ -1022,6 +1048,16 @@ export function buildRenderModel(
   })
 
   for (const msg of messages) {
+    if (msg.type === 'permission_request') unrendered.delete(msg.requestId)
+    if (msg.type === 'tool_use' && msg.toolName === 'AskUserQuestion') {
+      if (msg.permissionRequestId &&
+          (unrendered.delete(msg.permissionRequestId) || ambiguousQuestionTools.has(msg.toolUseId))) {
+        flushGroup()
+        items.push({ kind: 'message', message: msg, skipToolResult: true })
+        continue
+      }
+      if (liveQuestionTools.has(msg.toolUseId) && !toolResultMap.has(msg.toolUseId)) continue
+    }
     if (msg.type === 'assistant_text' && !msg.content.trim()) {
       continue
     }
@@ -1188,6 +1224,15 @@ export function buildRenderModel(
   }
 
   flushGroup()
+  // A cold transcript can arrive after the live approval snapshot.
+  for (const request of unrendered.values()) {
+    const { requestId, toolName, toolUseId, input, displayName, agentId, description } = request
+    const row = { id: `pending:${requestId}`, toolName, input, displayName, agentId, timestamp: 0 }
+    const message: UIMessage = toolName === 'AskUserQuestion'
+      ? { ...row, type: 'tool_use', toolUseId: toolUseId ?? requestId, permissionRequestId: requestId }
+      : { ...row, type: 'permission_request', requestId, toolUseId, description }
+    items.push({ kind: 'message', message, skipToolResult: true })
+  }
   return { renderItems: items, toolResultMap, childToolCallsByParent, supersededAskUserQuestionIds }
 }
 
@@ -1375,6 +1420,7 @@ function collectTurnTargets(messages: UIMessage[]): Array<{ target: RewindTurnTa
         content: message.content,
         expectedContent: message.modelContent ?? message.content,
         attachments: message.attachments,
+        sessionReferences: message.sessionReferences,
       }
       hasResponseForCurrentTarget = false
       continue
@@ -1639,15 +1685,9 @@ function memoryFileLabel(path: string) {
   return normalized.split('/').pop() || normalized
 }
 
-function openMemorySettings(path?: string) {
-  const ui = useUIStore.getState()
-  if (path) ui.setPendingMemoryPath(path)
-  ui.setPendingSettingsTab('memory')
-  useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
-}
-
 function MemoryEventCard({ message }: { message: MemoryEvent }) {
   const t = useTranslation()
+  const openMemorySettings = memorySettingsLink()
   const visibleFiles = message.files.slice(0, 3)
   const hiddenCount = Math.max(0, message.files.length - visibleFiles.length)
 
@@ -1663,14 +1703,14 @@ function MemoryEventCard({ message }: { message: MemoryEvent }) {
               <div className="text-[13px] font-medium text-[var(--color-text-primary)]">
                 {t('chat.memorySavedTitle', { count: message.files.length })}
               </div>
-              <Button
+              {openMemorySettings && <Button
                 variant="secondary"
                 size="sm"
                 onClick={() => openMemorySettings(message.files[0]?.path)}
                 icon={<Settings size={13} aria-hidden="true" />}
               >
                 {t('chat.memoryOpenSettings')}
-              </Button>
+              </Button>}
             </div>
             {message.message ? (
               <div className="mt-1 text-[var(--color-text-tertiary)]">{message.message}</div>
@@ -2556,9 +2596,7 @@ export function MessageList({
     resolvedSessionId ? s.sessions[resolvedSessionId] : undefined,
   )
   const branchSession = useSessionStore((s) => s.branchSession)
-  const reloadHistory = useChatStore((s) => s.reloadHistory)
   const loadOlderHistory = useChatStore((s) => s.loadOlderHistory)
-  const queueComposerPrefill = useChatStore((s) => s.queueComposerPrefill)
   const memberSessionTeam = useTeamStore((s) => (
     resolvedSessionId ? s.getTeamByMemberSessionId(resolvedSessionId) : null
   ))
@@ -2621,7 +2659,11 @@ export function MessageList({
     return statuses
   }, [backgroundAgentTasks])
   const hasRunningBackgroundTasks = hasAnyRunningBackgroundTasks(backgroundAgentTasks)
-  const pendingPermissions = listPendingPermissions(sessionState)
+  const pendingPermission = sessionState?.pendingPermission
+  const pendingById = sessionState?.pendingPermissions
+  const pendingPermissions = useMemo(() => listPendingPermissions({
+    pendingPermission: pendingPermission ?? null, pendingPermissions: pendingById,
+  }), [pendingPermission, pendingById])
   const activeAskUserQuestionToolUseId =
     pendingPermissions
       .find((permission) => permission.toolName === 'AskUserQuestion')?.toolUseId ?? null
@@ -2702,7 +2744,13 @@ export function MessageList({
   const [isLoadingTurnChangeCards, setIsLoadingTurnChangeCards] = useState(false)
   const [branchingMessageId, setBranchingMessageId] = useState<string | null>(null)
   const [rewindingTurnId, setRewindingTurnId] = useState<string | null>(null)
-  const [turnUndoConfirmTargetId, setTurnUndoConfirmTargetId] = useState<string | null>(null)
+  const [turnUndo, setTurnUndo] = useState<TurnUndo | null>(null)
+  const pendingUndo = useRef<TurnUndo | null>(null)
+  const activeUndoRef = useRef<RewindState | null>(null)
+  useLayoutEffect(() => () => {
+    pendingUndo.current = null
+    activeUndoRef.current = null
+  }, [resolvedSessionId])
   const [isAwayFromLatest, setIsAwayFromLatest] = useState(false)
   const [virtualViewport, setVirtualViewport] = useState<VirtualViewport>({
     scrollTop: SCROLL_BOTTOM_SENTINEL,
@@ -3004,6 +3052,13 @@ export function MessageList({
 
   useLayoutEffect(() => {
     if (lastSessionIdRef.current !== resolvedSessionId) {
+      if (lastSessionIdRef.current !== undefined) {
+        setTurnUndo(null)
+        setTurnChangeCards(EMPTY_TURN_CHANGE_CARDS)
+        setTurnActionErrors({})
+        setTurnChangeLoadError(null)
+        setRewindingTurnId(null)
+      }
       const snapshot = resolvedSessionId ? sessionScrollSnapshots.get(resolvedSessionId) : undefined
       restoringScrollAnchorRef.current = snapshot?.wasAtBottom ? null : snapshot?.anchor ?? null
       shouldAutoScrollRef.current = snapshot?.wasAtBottom ?? true
@@ -3168,6 +3223,7 @@ export function MessageList({
     supersededAskUserQuestionIds,
   } = useMemo(
     () => buildRenderModel(messages, activeAskUserQuestionToolUseId, {
+      pendingPermissions,
       hideTeamCoordinationTools: !isDirectAgentSession,
       teamMemberNames,
       teamTaskWindows,
@@ -3176,6 +3232,7 @@ export function MessageList({
     }),
     [
       activeAskUserQuestionToolUseId,
+      pendingPermissions,
       activeTeamName,
       activeTeamStartedAt,
       isDirectAgentSession,
@@ -3469,36 +3526,48 @@ export function MessageList({
           : showConversationNavigator && conversationNavigationMode === 'edge'
             ? 'px-7 py-4'
             : 'px-6 py-4'
-  const confirmTurnCard = useMemo(
-    () => visibleTurnChangeCards.find((card) => card.target.messageId === turnUndoConfirmTargetId) ?? null,
-    [turnUndoConfirmTargetId, visibleTurnChangeCards],
-  )
-  // Undo is not reversible, so the dialog — not just the card — has to say which
-  // changes it will leave behind when the checkpoint could not cover them all.
-  const confirmUnverifiedSources = confirmTurnCard?.checkpoint.unverifiedChangeSources ?? []
-  const confirmHasCodeCheckpoint = Boolean(confirmTurnCard?.checkpoint.code.available)
-  const confirmCanRestoreCode = confirmHasCodeCheckpoint &&
-    confirmTurnCard?.checkpoint.restoreAvailable !== false
-  const confirmBodyText = confirmTurnCard?.isLatest
+  const confirmTurnCard = turnUndo && turnUndo.source.sessionId === resolvedSessionId &&
+    visibleTurnChangeCards.includes(turnUndo.card) ? turnUndo.card : null
+  useLayoutEffect(() => {
+    if (turnUndo && !confirmTurnCard && !rewindingTurnId) {
+      if (pendingUndo.current === turnUndo) pendingUndo.current = null
+      setTurnUndo(null)
+    }
+  }, [confirmTurnCard, rewindingTurnId, turnUndo])
+
+  const undoPreview = turnUndo?.preview
+  const confirmLatest = confirmTurnCard?.isLatest && (!undoPreview ||
+    undoPreview.target.userMessageIndex + 1 === undoPreview.target.userMessageCount)
+  const phoneWorkspace = getPhoneWorkspace()
+  const localConversationOnly = Boolean(phoneWorkspace?.projectRoot)
+  const confirmUnverifiedSources = undoPreview?.unverifiedChangeSources ?? confirmTurnCard?.checkpoint.unverifiedChangeSources ?? []
+  const restoreUnavailable = confirmTurnCard?.checkpoint.restoreAvailable === false || undoPreview?.restoreAvailable === false
+  const confirmHasCodeCheckpoint = !turnUndo?.source.projectRoot &&
+    confirmTurnCard?.checkpoint.code.available && undoPreview?.code.available
+  const confirmCanRestoreCode = confirmHasCodeCheckpoint && !restoreUnavailable &&
+    Boolean(undoPreview?.code.filesChanged.length)
+  const confirmBodyText = confirmLatest
     ? t('chat.turnChangesLatestConfirmBody')
     : t('chat.turnChangesHistoricalConfirmBody')
-  const confirmCaution = confirmHasCodeCheckpoint && !confirmCanRestoreCode
-    ? t('chat.turnChangesConversationOnlyConfirmBody')
-    : confirmUnverifiedSources.length > 0
-      ? t('chat.turnChangesPartialCoverageConfirmBody', {
-          sources: confirmUnverifiedSources.join(', '),
-        })
-      : null
-  const confirmBody = !confirmHasCodeCheckpoint
-    ? t('chat.conversationRewindConfirmBody')
-    : confirmCaution === null
-      ? confirmBodyText
-      : (
-          <div className="space-y-2 text-sm leading-6 text-[var(--color-text-secondary)]">
-            {confirmCanRestoreCode ? <p>{confirmBodyText}</p> : null}
-            <p className="text-[var(--color-warning)]">{confirmCaution}</p>
-          </div>
-        )
+  const confirmBody = !undoPreview
+    ? t('chat.editMessageCheckingCheckpoints')
+    : confirmCanRestoreCode
+      ? (
+        <div className="space-y-2 text-sm leading-6 text-[var(--color-text-secondary)]">
+          <p>{confirmBodyText}</p>
+          <ul className="max-h-40 overflow-y-auto break-all font-mono text-xs">
+            {undoPreview.code.filesChanged.map(path => <li key={path}>{path}</li>)}
+          </ul>
+          {confirmUnverifiedSources.length > 0 && (
+            <p className="text-[var(--color-warning)]">
+              {t('chat.turnChangesPartialCoverageConfirmBody', { sources: confirmUnverifiedSources.join(', ') })}
+            </p>
+          )}
+        </div>
+      )
+      : !localConversationOnly && restoreUnavailable
+        ? t('chat.turnChangesConversationOnlyConfirmBody')
+        : t('chat.conversationRewindConfirmBody')
 
   useEffect(() => {
     const liveKeys = new Set(renderItemKeys)
@@ -3549,7 +3618,9 @@ export function MessageList({
     // Keep the bounded workspace evidence even if full turn previews exceed
     // their budget. These files describe the current workspace, not a turn.
     Promise.allSettled([
-      sessionsApi.getTurnCheckpoints(resolvedSessionId, { signal: controller.signal }),
+      // The local phone sheet reads frozen boundaries. A live file may have
+      // changed again since the turn, or have no recorded after-state at all.
+      sessionsApi.getTurnCheckpoints(resolvedSessionId, { signal: controller.signal }, localConversationOnly),
       sessionsApi.getWorkspaceStatus(resolvedSessionId, controller.signal),
     ])
       .then(([checkpointResult, workspaceResult]) => {
@@ -3570,26 +3641,28 @@ export function MessageList({
           return
         }
         const targetByMessageId = new Map(
-          completedTurnTargets.map((target) => [target.messageId, target] as const),
+          completedTurnTargets.map((target) => [target.transcriptMessageId ?? target.messageId, target] as const),
         )
         const targetByUserMessageIndex = new Map(
-          completedTurnTargets.map((target) => [target.userMessageIndex, target] as const),
+          completedTurnTargets.filter(target => !target.transcriptMessageId)
+            .map((target) => [target.userMessageIndex, target] as const),
         )
 
-        const nextCards = normalizeTurnCheckpoints(checkpointResult.value).flatMap((checkpoint) => {
-            const target =
-              targetByMessageId.get(checkpoint.target.targetUserMessageId) ??
-              (sessionState?.historyWindowed ? undefined : targetByUserMessageIndex.get(checkpoint.target.userMessageIndex))
-            if (!target) {
-              return []
-            }
-            return [{
-              target,
-              checkpoint,
-              workDir: checkpoint.workDir ?? workspaceStatus?.workDir ?? null,
-              isLatest: target.messageId === latestCompletedTurnId,
-            }]
-          })
+        const checkpoints = normalizeTurnCheckpoints(checkpointResult.value)
+        const lastUserMessageId = checkpoints.find(({ target }) =>
+          target.userMessageIndex === target.userMessageCount - 1)?.target.targetUserMessageId
+        const nextCards = checkpoints.flatMap((checkpoint) => {
+          const target = targetByMessageId.get(checkpoint.target.targetUserMessageId) ??
+            (localConversationOnly || sessionState?.historyWindowed ? undefined : targetByUserMessageIndex.get(checkpoint.target.userMessageIndex))
+          if (!target) return []
+          return [{
+            target,
+            checkpoint,
+            lastUserMessageId,
+            workDir: checkpoint.workDir ?? workspaceStatus?.workDir ?? null,
+            isLatest: target.messageId === latestCompletedTurnId,
+          }]
+        })
         setTurnChangeCards(nextCards)
       })
       .catch((error) => {
@@ -3607,12 +3680,62 @@ export function MessageList({
       cancelled = true
       controller.abort()
     }
-  }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, native, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady])
+  }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, native, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady, localConversationOnly, sessionState?.historyWindowed])
 
-  const handleUndoCurrentTurn = useCallback(async (mode: SessionRewindMode = 'both') => {
-    if (!resolvedSessionId || !confirmTurnCard || rewindingTurnId || hasRunningBackgroundTasks) return
+  const openTurnUndo = useCallback(async (card: TurnChangeCardModel) => {
+    if (!resolvedSessionId || pendingUndo.current || activeUndoRef.current || rewindingTurnId || hasRunningBackgroundTasks) return
+    const source = captureRewindState(resolvedSessionId, card.lastUserMessageId)
+    const request = { source, card }
+    pendingUndo.current = request
+    setTurnUndo(request)
+    try {
+      // A card describes one turn. The confirmation must cover the full range
+      // from the selected prompt, including changes made by later turns.
+      const preview = await previewTurnRewind(resolvedSessionId, {
+        checkpointTarget: card.checkpoint.target,
+        expectedContent: card.target.expectedContent,
+        source,
+      })
+      if (pendingUndo.current !== request) return
+      const ready = { ...request, preview }
+      pendingUndo.current = ready
+      setTurnUndo(ready)
+    } catch (error) {
+      if (pendingUndo.current !== request) return
+      pendingUndo.current = null
+      setTurnUndo(null)
+      if (isRewindHostCurrent(source)) {
+        setTurnActionErrors(current => ({ ...current, [card.target.messageId]: getApiErrorMessage(error) }))
+      }
+    }
+  }, [hasRunningBackgroundTasks, resolvedSessionId, rewindingTurnId])
 
+  const cancelTurnUndo = () => {
+    if (rewindingTurnId || pendingUndo.current !== turnUndo) return
+    pendingUndo.current = null
+    setTurnUndo(null)
+  }
+
+  const handleUndoCurrentTurn = useCallback(async (mode: SessionRewindMode) => {
+    if (!resolvedSessionId || !turnUndo || !confirmTurnCard || !undoPreview || pendingUndo.current !== turnUndo ||
+        activeUndoRef.current || rewindingTurnId || hasRunningBackgroundTasks || (mode === 'both' && !confirmCanRestoreCode)) return
+
+    const { source } = turnUndo
     const target = confirmTurnCard.target
+    pendingUndo.current = null
+    const session = useChatStore.getState().sessions[resolvedSessionId]
+    const prompt = session?.messages.find(message => message.id === target.messageId)
+    if (!session || !approvalConnectionReady(session) || session.isSwitchingProject || session.isPreparingTurn ||
+        hasPendingPermissionRequests(session) || hasAnyRunningBackgroundTasks(session.backgroundAgentTasks) ||
+        !isCurrentRewind(resolvedSessionId, source) || !isRewindHostCurrent(source) ||
+        prompt?.type !== 'user_text' || (prompt.modelContent ?? prompt.content) !== target.expectedContent ||
+        (prompt.transcriptMessageId && prompt.transcriptMessageId !== undoPreview.target.targetUserMessageId)) {
+      setTurnUndo(null)
+      if (isRewindHostCurrent(source)) addToast({ type: 'warning', message: t('chat.rewindTargetChanged') })
+      return
+    }
+    const draft = createUserMessageEditDraft(prompt)
+    activeUndoRef.current = source
     setRewindingTurnId(target.messageId)
     setTurnActionErrors((current) => {
       if (!(target.messageId in current)) return current
@@ -3623,36 +3746,43 @@ export function MessageList({
 
     try {
       const result = await rewindToTurnCheckpoint(resolvedSessionId, {
-        checkpointTarget: confirmTurnCard.checkpoint.target,
+        checkpointTarget: undoPreview.target,
         expectedContent: target.expectedContent,
+        previewToken: undoPreview.previewToken,
+        source,
+        isCurrent: () => activeUndoRef.current === source,
       }, mode)
 
-      await reloadHistory(resolvedSessionId)
-      queueComposerPrefill(resolvedSessionId, {
-        text: target.content,
-        attachments: target.attachments,
-      })
-      addToast(describeRewindResult(result, mode, t))
-
-      setTurnUndoConfirmTargetId(null)
+      const refreshed = await reloadRewoundHistory(source, result.target.targetUserMessageId)
+      if (!isRewindHostCurrent(source)) return
+      // The receipt committed the rewind even when a newer approval blocked the reload.
+      restoreUserMessageDraft(resolvedSessionId, draft, t)
+      if (activeUndoRef.current === source) addToast(refreshed
+        ? describeRewindResult(result, mode, t)
+        : { type: 'warning', message: t('chat.history.loadFailed') })
     } catch (error) {
+      if (activeUndoRef.current !== source || !isRewindHostCurrent(source)) return
       setTurnActionErrors((current) => ({
         ...current,
         [target.messageId]: getApiErrorMessage(error),
       }))
-      setTurnUndoConfirmTargetId(null)
     } finally {
-      setRewindingTurnId(null)
+      if (activeUndoRef.current === source) {
+        activeUndoRef.current = null
+        setTurnUndo(current => current === turnUndo ? null : current)
+        setRewindingTurnId(null)
+      }
     }
   }, [
     addToast,
+    confirmCanRestoreCode,
     confirmTurnCard,
     hasRunningBackgroundTasks,
-    queueComposerPrefill,
-    reloadHistory,
     resolvedSessionId,
     rewindingTurnId,
     t,
+    turnUndo,
+    undoPreview,
   ])
 
   // Rolling the conversation back never depends on the checkpoint, so it stays
@@ -3661,18 +3791,19 @@ export function MessageList({
   const confirmActions: ActionDialogAction[] = [
     {
       label: t('common.cancel'),
-      onClick: () => setTurnUndoConfirmTargetId(null),
+      onClick: cancelTurnUndo,
       variant: 'secondary',
     },
     {
       label: t('chat.turnChangesUndoConversationOnly'),
+      disabled: !undoPreview,
       onClick: () => { void handleUndoCurrentTurn('conversation') },
       variant: confirmCanRestoreCode ? 'secondary' : 'danger',
       loading: Boolean(rewindingTurnId),
     },
     ...(confirmCanRestoreCode
       ? [{
-          label: confirmTurnCard?.isLatest
+          label: confirmLatest
             ? t('chat.turnChangesLatestConfirmUndo')
             : t('chat.turnChangesHistoricalConfirmUndo'),
           onClick: () => { void handleUndoCurrentTurn('both') },
@@ -3768,9 +3899,10 @@ export function MessageList({
           conversationOnly: true,
         }]
       }
-      return latest && target.awaitingReplay ? [{ target: cardTarget, unconfirmed: true as const }] : []
+      // A WebView may have handed this frame to the phone before a connection gap.
+      return !phoneWorkspace && latest && target.awaitingReplay ? [{ target: cardTarget, unconfirmed: true as const }] : []
     }),
-    [turnInProgress, unansweredTurnTargets],
+    [phoneWorkspace, turnInProgress, unansweredTurnTargets],
   )
   const editTurnCards = useMemo(
     () => unansweredEditCards.length === 0 ? completedEditCards : [...completedEditCards, ...unansweredEditCards],
@@ -3794,7 +3926,7 @@ export function MessageList({
     completedMessageIds: completedTurnMessageIds,
     blockedReason: editBlockedReason,
     pendingReason: editPendingReason,
-    disabled: native || isDirectAgentSession || isSideChatSession || Boolean(turnUndoConfirmTargetId),
+    disabled: native || isDirectAgentSession || isSideChatSession || Boolean(turnUndo),
     rewindingTurnId,
     setRewindingTurnId,
     t,
@@ -4176,7 +4308,7 @@ export function MessageList({
               activeThinkingId={activeThinkingId}
               agentTaskNotifications={agentTaskNotifications}
               toolResult={
-                item.message.type === 'tool_use'
+                item.message.type === 'tool_use' && !item.skipToolResult
                   ? toolResultByToolUseId.get(item.message.toolUseId) ?? null
                   : null
               }
@@ -4200,9 +4332,12 @@ export function MessageList({
         {resolvedSessionId && cardsForItem.map((card) => {
           const error = turnActionErrors[card.target.messageId] ?? null
           const openUndoDialog = () => {
-            setTurnUndoConfirmTargetId(card.target.messageId)
+            void openTurnUndo(card)
           }
-          if (!card.checkpoint.code.available) {
+          // An incomplete frozen comparison can still list readable files.
+          // The local phone only offers conversation rollback in either case.
+          const hasRecordedFiles = localConversationOnly && card.checkpoint.code.filesChanged.length > 0
+          if (!card.checkpoint.code.available && !hasRecordedFiles) {
             return (
               <div
                 key={`conversation-rewind-${card.target.messageId}`}
@@ -4443,12 +4578,8 @@ export function MessageList({
 
       <ActionDialog
         open={Boolean(confirmTurnCard)}
-        onClose={() => {
-          if (!rewindingTurnId) {
-            setTurnUndoConfirmTargetId(null)
-          }
-        }}
-        title={confirmTurnCard?.isLatest
+        onClose={cancelTurnUndo}
+        title={confirmLatest
           ? t('chat.turnChangesLatestConfirmTitle')
           : t('chat.turnChangesHistoricalConfirmTitle')}
         body={confirmBody}
@@ -4586,6 +4717,9 @@ export const MessageBlock = memo(function MessageBlock({
         return (
           <AskUserQuestion
             sessionId={sessionId}
+            requestId={message.permissionRequestId}
+            agentId={message.agentId}
+            displayName={message.displayName}
             toolUseId={message.toolUseId}
             input={message.input}
             result={toolResult?.content}
@@ -4632,6 +4766,7 @@ export const MessageBlock = memo(function MessageBlock({
         <PermissionDialog
           sessionId={sessionId}
           requestId={message.requestId}
+          agentId={message.agentId}
           toolName={message.toolName}
           input={message.input}
           description={message.description}

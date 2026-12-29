@@ -29,6 +29,7 @@ import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation, type TranslationKey } from '@/i18n'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { isTouchH5Document } from '@/lib/touchH5'
 import type {
   TeamMember,
@@ -410,20 +411,19 @@ export function AgentTeamsMemberInspector({
     workState === 'stopped' || workState === 'retrying' || workState === 'error'
   )
   const failureReason = awaitsRecovery ? member.lastError : undefined
-  // Resending into a context that no longer fits fails the same way, so the
-  // hint names the step that clears it. A scheduled retry keeps its countdown.
-  const contextLimited = workState !== 'retrying' && memberHitContextLimit(member)
-  const recoveryHint = !awaitsRecovery
-    ? undefined
-    : contextLimited
-      ? t('agentTeams.member.contextLimitHint')
-      : workState === 'stopped'
-        ? t('agentTeams.member.stoppedHint')
-        : workState === 'error'
-          ? t('agentTeams.member.errorHint')
-          : member.autoRetry && now !== undefined
-            ? retryCountdown(member.autoRetry, now, t)
-            : undefined
+  // A scheduled retry still runs when this client can only read the member.
+  let recoveryHint: string | undefined
+  if (awaitsRecovery) {
+    if (workState === 'retrying') {
+      if (member.autoRetry && now !== undefined) recoveryHint = retryCountdown(member.autoRetry, now, t)
+    } else if (getPhoneWorkspace()) {
+      recoveryHint = t('settings.agents.readOnly')
+    } else if (memberHitContextLimit(member)) {
+      recoveryHint = t('agentTeams.member.contextLimitHint')
+    } else {
+      recoveryHint = t(workState === 'stopped' ? 'agentTeams.member.stoppedHint' : 'agentTeams.member.errorHint')
+    }
+  }
 
   return (
     <section

@@ -1,34 +1,69 @@
-// @generated stub from scan-missing-imports
-// 该文件自动生成，对应 ant-internal 的 feature() gated 模块。
-// 所有外部 build 的代码路径在 DCE 后都不会真的执行这里的代码，这只是
-// bun build resolver 的占位符。
-const __target = function noop() {}
-const __handler: ProxyHandler<any> = {
-  get(_t, prop) {
-    if (prop === '__esModule') return true
-    if (prop === 'default') return new Proxy(__target, __handler)
-    if (prop === Symbol.toPrimitive) return () => undefined
-    if (prop === Symbol.iterator) return function* () {}
-    if (prop === Symbol.asyncIterator) return async function* () {}
-    if (prop === 'then') return undefined
-    return new Proxy(__target, __handler)
-  },
-  apply() {
-    return new Proxy(__target, __handler)
-  },
-  construct() {
-    return new Proxy(__target, __handler)
-  },
+type NotebookText = string | string[]
+
+type RichOutput = {
+  data: {
+    'text/plain'?: NotebookText
+    [mimeType: string]: unknown
+  }
+  metadata?: Record<string, unknown>
 }
-const stub: any = new Proxy(__target, __handler)
-export default stub
-export const __stubMissing = true
-// 兼容常见的命名导出 —— 没列在这里的也会通过 default Proxy 兜底
-export const createCachedMCState = stub
-export const isCachedMicrocompactEnabled = stub
-export const isModelSupportedForCacheEditing = stub
-export const getCachedMCConfig = stub
-export const markToolsSentToAPI = stub
-export const resetCachedMCState = stub
-export const checkProtectedNamespace = stub
-export const getCoordinatorUserContext = stub
+
+export type NotebookCellOutput =
+  | { output_type: 'stream'; name?: 'stdout' | 'stderr'; text: NotebookText }
+  | (RichOutput & { output_type: 'execute_result'; execution_count?: number | null })
+  | (RichOutput & { output_type: 'display_data' })
+  | { output_type: 'error'; ename: string; evalue: string; traceback: string[] }
+
+export type NotebookCell = {
+  // Notebooks before nbformat 4.5 may omit cell IDs.
+  id?: string
+  metadata: Record<string, unknown>
+  attachments?: Record<string, Record<string, unknown>>
+  source: NotebookText
+} & (
+  | {
+      cell_type: 'code'
+      execution_count: number | null
+      outputs: NotebookCellOutput[]
+    }
+  // Existing markdown-to-code edits can leave both execution fields absent.
+  | { cell_type: 'code'; execution_count?: undefined; outputs?: undefined }
+  | { cell_type: 'markdown' | 'raw'; execution_count?: undefined; outputs?: undefined }
+  // Older code-to-markdown conversions left an empty execution state behind.
+  | { cell_type: 'markdown'; execution_count: null; outputs: [] }
+)
+
+export type NotebookCellType = NotebookCell['cell_type']
+
+export type NotebookContent = {
+  nbformat: number
+  nbformat_minor: number
+  metadata: {
+    language_info?: { name?: string; [key: string]: unknown }
+    [key: string]: unknown
+  }
+  cells: NotebookCell[]
+}
+
+export type NotebookOutputImage = {
+  image_data: string
+  media_type: 'image/png' | 'image/jpeg'
+}
+
+export type NotebookCellSourceOutput =
+  | { output_type: 'stream' | 'error'; text: string; image?: undefined }
+  | {
+      output_type: 'execute_result' | 'display_data'
+      text: string
+      image?: NotebookOutputImage
+    }
+
+// readNotebook joins source lines and supplies a positional ID for legacy cells.
+export type NotebookCellSource = {
+  cell_id: string
+  cellType: NotebookCellType
+  source: string
+  execution_count?: number
+  language?: string
+  outputs?: NotebookCellSourceOutput[]
+}

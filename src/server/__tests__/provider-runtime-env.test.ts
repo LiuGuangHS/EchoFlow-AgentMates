@@ -3,12 +3,14 @@ import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
+import { ProviderService } from '../services/providerService.js'
 
 import {
   activeProviderNeedsProxy,
   getManagedEnvKeys,
   mergeActiveProviderManagedEnv,
   readActiveProviderManagedEnv,
+  readSavedProviderRuntime,
 } from '../services/providerRuntimeEnv.js'
 import { PROVIDER_TOOL_SEARCH_OPT_IN_SCHEMA_VERSION } from '../types/provider.js'
 import { get3PModelCapabilityOverride } from '../../utils/model/modelSupportOverrides.js'
@@ -23,6 +25,19 @@ let originalHome: string | undefined
 async function writeJson(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true })
   await fs.writeFile(filePath, JSON.stringify(value, null, 2), 'utf-8')
+}
+
+async function savedRoute() {
+  const service = new ProviderService()
+  const { id, models } = await service.addProvider({
+    presetId: 'custom', name: 'Route', apiFormat: 'anthropic', runtimeKind: 'anthropic_compatible',
+    apiKey: 'fixture', baseUrl: 'https://fixture.invalid',
+    models: { main: 'main-model', haiku: 'small', sonnet: 'medium', opus: 'large', fable: 'fable-model' },
+    proxy: { mode: 'direct' },
+  })
+  const file = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+  const index = JSON.parse(await fs.readFile(file, 'utf8'))
+  return { service, id, models, file, index }
 }
 
 describe('providerRuntimeEnv', () => {
@@ -40,6 +55,83 @@ describe('providerRuntimeEnv', () => {
     if (originalHome !== undefined) process.env.HOME = originalHome
     else delete process.env.HOME
     await fs.rm(tmpDir, { recursive: true, force: true })
+  })
+
+  test.each(['PowerShell BOM', 'invalid UTF-8'])('synchronous provider readers handle %s consistently', async encoding => {
+    const { id, models, file, index } = await savedRoute()
+    index.activeId = id
+    index.providers[0].apiFormat = 'openai_chat'
+    const prefix = encoding === 'PowerShell BOM' ? '\uFEFF' : ''
+    const bytes = Buffer.from(prefix + JSON.stringify(index))
+    if (encoding === 'invalid UTF-8') bytes[bytes.indexOf(models.main)] = 0xff
+    await fs.writeFile(file, bytes)
+
+    const active = readActiveProviderManagedEnv(tmpDir)
+    const saved = readSavedProviderRuntime(tmpDir, id)
+    const needsProxy = activeProviderNeedsProxy(tmpDir)
+    if (encoding === 'PowerShell BOM') {
+      expect(active?.ANTHROPIC_MODEL).toBe(models.main)
+      expect(saved).toMatchObject({ provider: { id, models }, needsProxy: true })
+      expect(needsProxy).toBe(true)
+    } else {
+      expect({ active, saved, needsProxy }).toEqual({ active: null, saved: null, needsProxy: false })
+    }
+    expect(await fs.readFile(file)).toEqual(bytes)
+  })
+
+  test.each([false, { keep: true }, 'claude-fable-5-2'])('preserves model extensions without applying them on activation (%j)', async extra => {
+    const { service, id, models, file, index } = await savedRoute()
+    index.providers[0].models.extra = extra
+    await writeJson(file, index)
+
+    await service.activateProvider(id)
+    await service.updateProvider(id, { name: 'Renamed' })
+    const env = await service.getProviderRuntimeEnv(id)
+    expect(env.ANTHROPIC_MODEL).toBe(models.main)
+    expect(env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS).toBeUndefined()
+    expect(readActiveProviderManagedEnv(tmpDir)).toEqual(env)
+    const settings = JSON.parse(await fs.readFile(path.join(getEchoFlowInternalDir(tmpDir), 'settings.json'), 'utf8'))
+    expect(settings.env.ANTHROPIC_MODEL).toBe(models.main)
+    expect(settings.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS).toBeUndefined()
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject({
+      activeId: id, providers: [{ name: 'Renamed', models: { ...models, extra } }],
+    })
+  })
+
+  test('native model selection only accepts known model slots', async () => {
+    const { service, id, file, index } = await savedRoute()
+    index.providers[0].models.extra = 'display-only'
+    await writeJson(file, index)
+    await expect(service.nativeModelFingerprint(id, 'display-only')).rejects.toThrow('Unsupported native provider or model')
+    expect(await service.nativeModelFingerprint(id, 'fable-model')).toBeTruthy()
+  })
+
+  test('native model fingerprints ignore proxy extensions and track effective overrides', async () => {
+    const { service, id, models, file, index } = await savedRoute()
+    const fingerprint = () => service.nativeModelFingerprint(id, models.main)
+    const provider = index.providers[0]
+    const direct = await fingerprint()
+    provider.proxy.extra = { display: 'unused' }
+    await writeJson(file, index)
+    expect(await fingerprint()).toBe(direct)
+
+    provider.proxy = { mode: 'manual', url: 'http://127.0.0.1:3128' }
+    await writeJson(file, index)
+    const manual = await fingerprint()
+    expect(manual).not.toBe(direct)
+    provider.proxy = { extra: true, url: provider.proxy.url, mode: 'manual' }
+    await writeJson(file, index)
+    expect(await fingerprint()).toBe(manual)
+    provider.proxy.url = 'http://127.0.0.1:3129'
+    await writeJson(file, index)
+    expect(await fingerprint()).not.toBe(manual)
+
+    delete provider.proxy
+    await writeJson(file, index)
+    const inherited = await fingerprint()
+    provider.proxy = { mode: 'follow_global', extra: 1 }
+    await writeJson(file, index)
+    expect(await fingerprint()).toBe(inherited)
   })
 
   test('Fable 5.2 uses a 1M window on a saved route unless the user supplies a model limit', async () => {

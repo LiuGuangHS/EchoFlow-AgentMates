@@ -48,11 +48,15 @@ describe('Grok OAuth desktop token file', () => {
       access_token: 'access',
       refresh_token: 'refresh',
       expires_at: '2099-01-01T00:00:00.000Z',
+      id_token: 'identity',
+      client_id: 'client',
       token_type: 'Bearer',
     }))
     expect(getGrokOAuthTokens()).toMatchObject({
       accessToken: 'access',
       refreshToken: 'refresh',
+      idToken: 'identity',
+      clientId: 'client',
       tokenType: 'Bearer',
     })
 

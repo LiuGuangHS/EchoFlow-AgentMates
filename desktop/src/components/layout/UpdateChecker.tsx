@@ -1,5 +1,6 @@
-import { useEffect } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { Button } from '@/components/ui/Button'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { useTranslation } from '../../i18n'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
@@ -8,6 +9,7 @@ import { useSettingsStore } from '../../stores/settingsStore'
 
 export function UpdateChecker() {
   const t = useTranslation()
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
   const autoUpdateEnabled = useSettingsStore((s) => s.autoUpdateEnabled)
   const status = useUpdateStore((s) => s.status)
   const availableVersion = useUpdateStore((s) => s.availableVersion)
@@ -19,8 +21,8 @@ export function UpdateChecker() {
   const dismissPrompt = useUpdateStore((s) => s.dismissPrompt)
 
   useEffect(() => {
-    if (autoUpdateEnabled) void initialize()
-  }, [autoUpdateEnabled, initialize])
+    if (autoUpdateEnabled && !connection.aborted) void initialize()
+  }, [autoUpdateEnabled, connection, initialize])
 
   if (!isDesktopRuntime() || !autoUpdateEnabled) return null
 

@@ -189,8 +189,8 @@ export type SelectProps<T> = {
    */
   readonly onRemoveImage?: (id: number) => void;
 };
-export function Select(t0) {
-  const $ = _c(72);
+export function Select<T>(t0: SelectProps<T>) {
+  const $ = _c(65);
   const {
     isDisabled: t1,
     hideIndexes: t2,
@@ -298,7 +298,7 @@ export function Select(t0) {
   } else {
     t11 = $[14];
   }
-  const state = useSelectState(t11);
+  const state = useSelectState<T>(t11);
   const t12 = disableSelection || (hideIndexes ? "numeric" : false);
   let t13;
   if ($[15] !== pastedContents) {
@@ -463,6 +463,7 @@ export function Select(t0) {
       const maxIndexWidth_1 = t18;
       const hasInputOptions = state.visibleOptions.some(_temp7);
       const hasDescriptions = !inlineDescriptions && !hasInputOptions && state.visibleOptions.some(_temp8);
+      const indexWidth = hideIndexes ? 0 : maxIndexWidth_1 + 2;
       const optionData = state.visibleOptions.map((option_3, index_3) => {
         const isFirstVisibleOption_1 = option_3.index === state.visibleFromIndex;
         const isLastVisibleOption_1 = option_3.index === state.visibleToIndex - 1;
@@ -482,6 +483,9 @@ export function Select(t0) {
           option: option_3,
           index: i_1,
           label: label_1,
+          labelWidth: hasDescriptions
+            ? 2 + indexWidth + stringWidth(getTextContent(option_3.label)) + (isSelected_1 ? 2 : 0)
+            : 0,
           isFocused: isFocused_1,
           isSelected: isSelected_1,
           isOptionDisabled: isOptionDisabled_1,
@@ -490,45 +494,34 @@ export function Select(t0) {
         };
       });
       if (hasDescriptions) {
-        let t19;
-        if ($[61] !== hideIndexes || $[62] !== maxIndexWidth_1) {
-          t19 = data => {
-            if (data.option.type === "input") {
-              return 0;
-            }
-            const labelText_2 = getTextContent(data.option.label);
-            const indexWidth = hideIndexes ? 0 : maxIndexWidth_1 + 2;
-            const checkmarkWidth = data.isSelected ? 2 : 0;
-            return 2 + indexWidth + stringWidth(labelText_2) + checkmarkWidth;
-          };
-          $[61] = hideIndexes;
-          $[62] = maxIndexWidth_1;
-          $[63] = t19;
-        } else {
-          t19 = $[63];
-        }
-        const maxLabelWidth = Math.max(...optionData.map(t19));
-        let t20;
-        if ($[64] !== hideIndexes || $[65] !== maxIndexWidth_1 || $[66] !== maxLabelWidth) {
-          t20 = data_0 => {
-            if (data_0.option.type === "input") {
-              return null;
-            }
-            const labelText_3 = getTextContent(data_0.option.label);
-            const indexWidth_0 = hideIndexes ? 0 : maxIndexWidth_1 + 2;
-            const checkmarkWidth_0 = data_0.isSelected ? 2 : 0;
-            const currentLabelWidth = 2 + indexWidth_0 + stringWidth(labelText_3) + checkmarkWidth_0;
-            const padding = maxLabelWidth - currentLabelWidth;
-            return <TwoColumnRow key={String(data_0.option.value)} isFocused={data_0.isFocused}><Box flexDirection="row" flexShrink={0}>{data_0.isFocused ? <Text color="suggestion">{figures.pointer}</Text> : data_0.shouldShowDownArrow ? <Text dimColor={true}>{figures.arrowDown}</Text> : data_0.shouldShowUpArrow ? <Text dimColor={true}>{figures.arrowUp}</Text> : <Text> </Text>}<Text> </Text><Text dimColor={data_0.isOptionDisabled} color={data_0.isOptionDisabled ? undefined : data_0.isSelected ? "success" : data_0.isFocused ? "suggestion" : undefined}>{!hideIndexes && <Text dimColor={true}>{`${data_0.index}.`.padEnd(maxIndexWidth_1 + 2)}</Text>}{data_0.label}</Text>{data_0.isSelected && <Text color="success"> {figures.tick}</Text>}{padding > 0 && <Text>{" ".repeat(padding)}</Text>}</Box><Box flexGrow={1} marginLeft={2}><Text wrap="wrap" dimColor={data_0.isOptionDisabled || data_0.option.dimDescription !== false} color={data_0.isOptionDisabled ? undefined : data_0.isSelected ? "success" : data_0.isFocused ? "suggestion" : undefined}><Ansi>{data_0.option.description || " "}</Ansi></Text></Box></TwoColumnRow>;
-          };
-          $[64] = hideIndexes;
-          $[65] = maxIndexWidth_1;
-          $[66] = maxLabelWidth;
-          $[67] = t20;
-        } else {
-          t20 = $[67];
-        }
-        t17 = <Box {...styles.container()}>{optionData.map(t20)}</Box>;
+        const maxLabelWidth = Math.max(...optionData.map(data => data.labelWidth));
+        const rows = optionData.map(data => {
+          const padding = maxLabelWidth - data.labelWidth;
+          const color = data.isOptionDisabled ? undefined : data.isSelected ? "success" : data.isFocused ? "suggestion" : undefined;
+          return (
+            <TwoColumnRow key={String(data.option.value)} isFocused={data.isFocused}>
+              <Box flexDirection="row" flexShrink={0}>
+                {data.isFocused ? <Text color="suggestion">{figures.pointer}</Text>
+                  : data.shouldShowDownArrow ? <Text dimColor>{figures.arrowDown}</Text>
+                  : data.shouldShowUpArrow ? <Text dimColor>{figures.arrowUp}</Text>
+                  : <Text> </Text>}
+                <Text> </Text>
+                <Text dimColor={data.isOptionDisabled} color={color}>
+                  {!hideIndexes && <Text dimColor>{`${data.index}.`.padEnd(indexWidth)}</Text>}
+                  {data.label}
+                </Text>
+                {data.isSelected && <Text color="success"> {figures.tick}</Text>}
+                {padding > 0 && <Text>{" ".repeat(padding)}</Text>}
+              </Box>
+              <Box flexGrow={1} marginLeft={2}>
+                <Text wrap="wrap" dimColor={data.isOptionDisabled || data.option.dimDescription !== false} color={color}>
+                  <Ansi>{data.option.description || " "}</Ansi>
+                </Text>
+              </Box>
+            </TwoColumnRow>
+          );
+        });
+        t17 = <Box {...styles.container()}>{rows}</Box>;
         break bb0;
       }
       T0 = Box;
@@ -610,14 +603,14 @@ export function Select(t0) {
     return t17;
   }
   let t18;
-  if ($[68] !== T0 || $[69] !== t15 || $[70] !== t16) {
+  if ($[61] !== T0 || $[62] !== t15 || $[63] !== t16) {
     t18 = <T0 {...t15}>{t16}</T0>;
-    $[68] = T0;
-    $[69] = t15;
-    $[70] = t16;
-    $[71] = t18;
+    $[61] = T0;
+    $[62] = t15;
+    $[63] = t16;
+    $[64] = t18;
   } else {
-    t18 = $[71];
+    t18 = $[64];
   }
   return t18;
 }

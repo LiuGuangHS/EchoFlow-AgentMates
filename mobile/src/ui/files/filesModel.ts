@@ -7,6 +7,11 @@ export type FilesTab = 'changed' | 'all'
 /** 路由参数 tab：只有 `all` 进「所有文件」，其余（含缺省）进「已修改」。 */
 export const parseFilesTab = (value?: string): FilesTab => (value === 'all' ? 'all' : 'changed')
 
+// 与 useFileRouteParams 配对，push 和 setParams 都传原始文件名。
+export function workspaceFileRoute(host: string, id: string, path: string) {
+  return { pathname: '/file' as const, params: { host, id, path } }
+}
+
 /* ───────────── 已修改 ───────────── */
 
 export type ChangedRow = {

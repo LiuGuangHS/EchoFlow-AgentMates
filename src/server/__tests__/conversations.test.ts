@@ -18,6 +18,7 @@ import {
   ConversationStartupError,
   MAX_CAPTURED_SDK_MESSAGE_BYTES,
   MAX_CAPTURED_SDK_TOTAL_BYTES,
+  type SessionStartOptions,
   buildDenyMessage,
   conversationService,
 } from '../services/conversationService.js'
@@ -3754,6 +3755,7 @@ describe('WebSocket Chat Integration', () => {
       },
       model1mSupport: {
         main: true,
+        fable: false,
         haiku: true,
         sonnet: true,
         opus: true,
@@ -6304,7 +6306,7 @@ describe('WebSocket Chat Integration', () => {
       apiKey: 'key-current-valid',
       baseUrl: 'http://127.0.0.1:1/anthropic',
       apiFormat: 'anthropic',
-      ...(savedEffort ? { model1mSupport: { main: true, haiku: false, sonnet: false, opus: false } } : {}),
+      ...(savedEffort ? { model1mSupport: { main: true, fable: false, haiku: false, sonnet: false, opus: false } } : {}),
       models: {
         main: 'current-main',
         haiku: 'current-haiku',
@@ -6491,18 +6493,13 @@ describe('WebSocket Chat Integration', () => {
     const originalStartSession = conversationService.startSession.bind(conversationService)
     const startCalls: Array<{
       sessionId: string
-      options: { permissionMode?: string; model?: string; effort?: string; providerId?: string | null } | undefined
+      options: SessionStartOptions | undefined
     }> = []
 
-    conversationService.startSession = (async function patchedStartSession(
-      sid: string,
-      workDir: string,
-      sdkUrl: string,
-      options?: { permissionMode?: string; model?: string; effort?: string; thinking?: 'enabled' | 'adaptive' | 'disabled'; providerId?: string | null },
-    ) {
+    conversationService.startSession = async (sid, workDir, sdkUrl, options) => {
       startCalls.push({ sessionId: sid, options })
       return originalStartSession(sid, workDir, sdkUrl, options)
-    }) as typeof conversationService.startSession
+    }
 
     try {
       const messages = await runTurn(sessionId, 'default ChatGPT Official runtime')

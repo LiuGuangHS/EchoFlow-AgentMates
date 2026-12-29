@@ -1,42 +1,27 @@
 import { c as _c } from "react/compiler-runtime";
 import React, { type ReactNode } from 'react';
 import { Box } from '../../../../ink.js';
-import type { SettingSource } from '../../../../utils/settings/constants.js';
 import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Select } from '../../../CustomSelect/select.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../../../design-system/KeyboardShortcutHint.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
-import type { AgentWizardData } from '../types.js';
-export function LocationStep() {
+import type { AgentStepProps, AgentWizardData } from '../types.js';
+type LocationOption = {
+  label: string;
+  value: Extract<AgentWizardData['location'], 'projectSettings' | 'userSettings'>;
+};
+const locationOptions: LocationOption[] = [
+  { label: "Project (.claude/agents/)", value: "projectSettings" },
+  { label: "Personal (~/.claude/agents/)", value: "userSettings" }
+];
+export function LocationStep(props: AgentStepProps): ReactNode {
   const $ = _c(11);
   const {
     goNext,
     updateWizardData,
     cancel
-  } = useWizard();
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = {
-      label: "Project (.claude/agents/)",
-      value: "projectSettings" as SettingSource
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = [t0, {
-      label: "Personal (~/.claude/agents/)",
-      value: "userSettings" as SettingSource
-    }];
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  const locationOptions = t1;
+  } = props;
   let t2;
   if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
     t2 = <Byline><KeyboardShortcutHint shortcut={"\u2191\u2193"} action="navigate" /><KeyboardShortcutHint shortcut="Enter" action="select" /><ConfigurableShortcutHint action="confirm:no" context="Confirmation" fallback="Esc" description="cancel" /></Byline>;
@@ -46,9 +31,9 @@ export function LocationStep() {
   }
   let t3;
   if ($[3] !== goNext || $[4] !== updateWizardData) {
-    t3 = value => {
+    t3 = (value: LocationOption['value']) => {
       updateWizardData({
-        location: value as SettingSource
+        location: value
       });
       goNext();
     };

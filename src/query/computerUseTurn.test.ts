@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import type { Tool, ToolUseContext } from '../Tool.js'
+import { buildTool, type ToolUseContext } from '../Tool.js'
 import type { QueryParams } from '../query.js'
 
 let root: string
@@ -80,17 +80,17 @@ type ModelCall = NonNullable<QueryParams['deps']>['callModel']
 function startTurn(
   toolAction: (context: ToolUseContext) => void | Promise<void>,
   observeFollowup?: (messages: Parameters<ModelCall>[0]['messages']) => void,
+  options: { querySource?: QueryParams['querySource']; abortController?: AbortController } = {},
 ) {
   let state = getDefaultAppState()
-  const tool = {
+  const tool = buildTool({
     name: 'FixtureDesktop',
     inputSchema: z.object({}),
     maxResultSizeChars: 1000,
-    isConcurrencySafe: () => false,
-    isReadOnly: () => false,
-    isEnabled: () => true,
     userFacingName: () => 'fixture desktop',
     description: async () => 'exercise a turn boundary',
+    prompt: async () => 'Run the fixture desktop action',
+    renderToolUseMessage: () => null,
     call: async (_: unknown, context: ToolUseContext) => {
       await toolAction(context)
       return { data: 'observed' }
@@ -98,7 +98,7 @@ function startTurn(
     mapToolResultToToolResultBlockParam: (data: string, id: string) => (
       { type: 'tool_result', tool_use_id: id, content: data }
     ),
-  } as unknown as Tool
+  })
   let calls = 0
   const callModel: ModelCall = async function* (request) {
     const firstCall = calls++ === 0
@@ -115,7 +115,7 @@ function startTurn(
     userContext: {},
     systemContext: {},
     canUseTool: async (_tool, input) => ({ behavior: 'allow', updatedInput: input }),
-    querySource: 'sdk',
+    querySource: options.querySource ?? 'sdk',
     toolUseContext: {
       options: {
         commands: [], tools: [tool], debug: false, verbose: false,
@@ -123,7 +123,7 @@ function startTurn(
         mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
         agentDefinitions: { activeAgents: [], allAgents: [] },
       },
-      abortController: new AbortController(),
+      abortController: options.abortController ?? new AbortController(),
       readFileState: createFileStateCache(16),
       getAppState: () => state,
       setAppState: update => { state = update(state) },
@@ -133,9 +133,66 @@ function startTurn(
       updateAttributionState: () => {},
       messages: [],
     },
-    deps: { callModel, microcompact: async messages => ({ messages }), autocompact: async () => ({}), uuid: randomUUID },
+    deps: {
+      callModel,
+      microcompact: async messages => ({ messages }),
+      autocompact: async () => ({ wasCompacted: false }),
+      uuid: randomUUID,
+    },
   })
 }
+
+type TurnOutcome = 'completed' | 'aborted_streaming' | 'aborted_tools'
+const outcomes: TurnOutcome[] = ['completed', 'aborted_streaming', 'aborted_tools']
+
+async function runBackgroundTurn(
+  outcome: TurnOutcome,
+  toolAction: (context: ToolUseContext) => void | Promise<void>,
+) {
+  const { runWithAgentContext } = await import('../utils/agentContext.js')
+  const abortController = new AbortController()
+  return runWithAgentContext({ agentType: 'subagent', agentId: 'background', subagentName: 'main-session' }, async () => {
+    const turn = startTurn(
+      async context => {
+        await toolAction(context)
+        if (outcome === 'aborted_tools') abortController.abort('interrupt')
+      },
+      () => {
+        if (outcome === 'aborted_streaming') abortController.abort('interrupt')
+      },
+      { querySource: 'repl_main_thread', abortController },
+    )
+    while (true) {
+      const step = await turn.next()
+      if (step.done) return step.value
+    }
+  })
+}
+
+test.each(outcomes)(
+  'an ALS-only background query leaves the foreground Computer Use lock held on %s',
+  async reason => {
+    const foreground = Symbol()
+    expect(await lock.tryAcquireComputerUseLock(foreground)).toEqual({ kind: 'acquired', fresh: true })
+    expect(await runBackgroundTurn(reason, () => {})).toEqual({ reason })
+    expect(lock.isLockHeldLocally(foreground)).toBe(true)
+    expect(await lock.checkComputerUseLock()).toEqual({ kind: 'held_by_self' })
+  },
+)
+
+test.each(outcomes)(
+  'an ALS-only background query releases its own Computer Use lock on %s',
+  async reason => {
+    let acquired = false
+    const terminal = await runBackgroundTurn(reason, async context => {
+      const result = await lock.tryAcquireComputerUseLock(context.computerUseTurn)
+      acquired = result.kind === 'acquired' && result.fresh
+    })
+    expect(terminal).toEqual({ reason })
+    expect(acquired).toBe(true)
+    expect(await lock.checkComputerUseLock()).toEqual({ kind: 'free' })
+  },
+)
 
 test('a queued Computer Use request keeps its own SDK turn', async () => {
   const normal = { mode: 'prompt' as const, value: 'Keep inspecting', uuid: randomUUID() }

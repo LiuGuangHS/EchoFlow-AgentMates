@@ -160,9 +160,11 @@ export function useCapabilityMenu(options: {
 } {
   const { open, cwd, references, handlers, lean = false, agentProfile } = options
   const workspace = getPhoneWorkspace()
-  const available = lean ? isLeanAction : workspace ? isPhoneAction : null
   const t = useTranslation()
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
+  const available = lean ? isLeanAction : workspace
+    ? (action: CapabilityAction) => isPhoneAction(action, !workspace.projectRoot && data.connectors.length > 0)
+    : null
   const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
   const [armed, setArmed] = useState(options.initialTeamArmed ?? false)
@@ -230,13 +232,14 @@ export function useCapabilityMenu(options: {
     installingSkillIds,
     agents: data.agents,
     connectors: data.connectors,
+    readOnlyConnectors: !!workspace,
     workflows: data.workflows,
     agentTeam: { enabled: agentTeamsEnabled, armed: agentTeamArmed, disabledReason },
     computerUse: data.computerUse,
     browserUse: getDesktopHost().isDesktop,
     agentProfile: profileValue ? { value: profileValue, locked: profileLocked ?? true } : undefined,
     t,
-  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t])
+  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t, workspace])
 
   const setComputerUseEnabled = (enabled: boolean) => setData(previous => previous.computerUse
     ? { ...previous, computerUse: { ...previous.computerUse, enabled } }
@@ -292,7 +295,7 @@ export function useCapabilityMenu(options: {
         handlers.onClose()
         return
       case 'market':
-        useUIStore.getState().setPendingMarketTarget({ section: action.section, connectorId: action.connectorId })
+        useUIStore.getState().setPendingMarketTarget({ section: workspace ? 'connectors' : action.section, connectorId: action.connectorId })
         useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
         handlers.onClose()
         return
@@ -403,8 +406,9 @@ function isLeanAction(action: CapabilityAction): boolean {
 }
 
 // The phone can invoke installed tools. Management requires the desktop APIs.
-function isPhoneAction(action: CapabilityAction): boolean {
-  return action.type !== 'market' && action.type !== 'installSkill' &&
+function isPhoneAction(action: CapabilityAction, canViewConnectors: boolean): boolean {
+  if (action.type === 'market') return canViewConnectors && action.section === 'plugins'
+  return action.type !== 'installSkill' &&
     action.type !== 'saveWorkflowPanel' && action.type !== 'settings'
 }
 

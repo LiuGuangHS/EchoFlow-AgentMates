@@ -1,21 +1,22 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Tool } from '../Tool.js'
 import * as mcpClient from '../services/mcp/client.js'
-import type { ConnectedMCPServer } from '../services/mcp/types.js'
+import type { ConnectedMCPServer, ScopedMcpServerConfig } from '../services/mcp/types.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
+import { MCPTool } from '../tools/MCPTool/MCPTool.js'
 import { reconcileMcpServers, type DynamicMcpState } from './print.js'
 
 const name = 'plugin:office-supabase:service'
 const config = { type: 'http' as const, url: 'http://127.0.0.1:1/original', scope: 'dynamic' as const }
 const oldTools = [
-  { name: 'mcp__plugin_office-supabase_service__authenticate' },
-  { name: 'mcp__plugin_office-supabase_service__list_tables' },
-] as Tool[]
-const unrelated = { name: 'mcp__plugin_other_service__lookup' } as Tool
-const fresh = { name: 'mcp__plugin_office-supabase_service__list_projects' } as Tool
+  { ...MCPTool, name: 'mcp__plugin_office-supabase_service__authenticate' },
+  { ...MCPTool, name: 'mcp__plugin_office-supabase_service__list_tables' },
+]
+const unrelated = { ...MCPTool, name: 'mcp__plugin_other_service__lookup' }
+const fresh = { ...MCPTool, name: 'mcp__plugin_office-supabase_service__list_projects' }
 let root: string
 let previousConfigDir: string | undefined
 
@@ -24,10 +25,12 @@ beforeEach(async () => {
   previousConfigDir = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = root
   spyOn(mcpClient, 'clearServerCache').mockResolvedValue(undefined)
-  spyOn(mcpClient, 'connectToServer').mockImplementation(async (serverName, serverConfig) => ({
-    name: serverName, config: serverConfig, type: 'connected', capabilities: {},
-    client: {} as ConnectedMCPServer['client'], cleanup: async () => {},
-  }))
+  const connect = async (name: string, config: ScopedMcpServerConfig): Promise<ConnectedMCPServer> => {
+    const client = new Client({ name, version: '1' })
+    return { name, config, type: 'connected', capabilities: {}, client, cleanup: () => client.close() }
+  }
+  const { cache } = mcpClient.connectToServer
+  spyOn(mcpClient, 'connectToServer').mockImplementation(Object.assign(connect, { cache }))
   spyOn(mcpClient, 'fetchToolsForClient').mockResolvedValue([fresh])
 })
 

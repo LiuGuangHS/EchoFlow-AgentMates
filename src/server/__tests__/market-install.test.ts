@@ -118,7 +118,7 @@ describe('installMarketSkill', () => {
     }
     const grant = (enabled: boolean) => request('/grants', { deviceId: 'desktop', grant: 'extensions', enabled })
     const item = { kind: 'skill', name: 'demo', data: {
-      id: 'clawhub:demo', source: 'clawhub', slug: 'demo', installedAt: '2026-01-01', fileCount: 2,
+      id: 'clawhub:demo', source: 'clawhub', slug: 'demo', owner: 'bob', installedAt: '2026-01-01', fileCount: 2,
     } }
     stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }, { path: 'helper.py', content: HELPER_PY }])
     const fixture = globalThis.fetch
@@ -144,6 +144,8 @@ describe('installMarketSkill', () => {
       expect(await fs.readdir(path.join(config, 'echoflow-code', 'tmp'))).toEqual([])
       expect(await request('/sync/apply', item)).toEqual({ status: 'added' })
       expect(await fs.readFile(path.join(target, 'helper.py'), 'utf8')).toBe(HELPER_PY)
+      expect(requestedUrls.every(url => new URL(url).searchParams.get('owner') === 'bob')).toBe(true)
+      expect(JSON.parse(await fs.readFile(path.join(target, '.market-meta.json'), 'utf8')).owner).toBe('bob')
     } finally {
       device.abort()
       if (originalToken === undefined) delete process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
@@ -234,6 +236,9 @@ describe('installMarketSkill', () => {
     expect(await fs.readFile(path.join(installed, 'scripts', 'helper.py'), 'utf-8')).toBe(HELPER_PY)
     const meta = JSON.parse(await fs.readFile(path.join(installed, '.market-meta.json'), 'utf-8'))
     expect(meta.id).toBe('clawhub:demo')
+    expect(meta.owner).toBe('alice')
+    expect(result.skill.installedInfo?.owner).toBe('alice')
+    expect(requestedUrls.slice(1).every(url => new URL(url).searchParams.get('owner') === 'alice')).toBe(true)
     expect(meta.version).toBe('1.0.0')
     expect(meta.fileCount).toBe(2)
   })
@@ -254,9 +259,9 @@ describe('installMarketSkill', () => {
     expect(paths.some((p) => p.includes('/versions/'))).toBe(true)
     expect(paths.filter((p) => p.endsWith('/file')).length).toBe(2)
     expect(owners.every((owner) => owner === 'bob')).toBe(true)
-    // `.market-meta.json` keeps its shape: no owner field.
     const meta = JSON.parse(await fs.readFile(path.join(tmpHome, '.claude', 'skills', catalogSlug, '.market-meta.json'), 'utf-8'))
-    expect(Object.keys(meta).sort()).toEqual(['fileCount', 'id', 'installedAt', 'slug', 'source', 'version'])
+    expect(Object.keys(meta).sort()).toEqual(['fileCount', 'id', 'installedAt', 'owner', 'slug', 'source', 'version'])
+    expect(meta.owner).toBe('bob')
   })
 
   it('without an owner a catalog slug installs the catalog owner\'s copy', async () => {
@@ -267,6 +272,21 @@ describe('installMarketSkill', () => {
 
     expect(requestedUrls.length).toBeGreaterThan(0)
     expect(requestedUrls.every((url) => new URL(url).searchParams.get('owner') === 'ivangdavila')).toBe(true)
+  })
+
+  it('refuses an unresolved owner or a publisher differing from the catalog before downloading', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const upstream = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const response = await upstream(input)
+      const slug = new URL(String(input)).pathname.split('/').pop()
+      if (slug !== 'demo' && slug !== 'git') return response
+      return Response.json({ ...await response.json(), owner: slug === 'git' ? { handle: 'bob' } : undefined })
+    }) as typeof fetch
+    for (const [slug, owner] of [['demo', 'alice'], ['demo', undefined], ['git', undefined]] as const) {
+      await expect(installMarketSkill('clawhub', slug, owner)).rejects.toBeInstanceOf(ApiError)
+    }
+    expect(requestedUrls.some(url => url.includes('/file?'))).toBe(false)
   })
 
   it('aborts on checksum mismatch and leaves no residue', async () => {
@@ -381,18 +401,172 @@ describe('installMarketSkill', () => {
   })
 })
 
+describe('market installation safeguards', () => {
+  it('binds the legacy two-argument call to its original directory, even with identical bytes', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const { installedPath } = await installMarketSkill('clawhub', 'demo')
+    const saved = path.join(tmpHome, 'saved')
+    await fs.rename(installedPath, saved)
+    await fs.cp(saved, installedPath, { recursive: true })
+    await expect(uninstallMarketSkill('clawhub', 'demo')).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(path.join(installedPath, 'SKILL.md'), 'utf8')).toBe(SKILL_MD)
+  })
+
+  it('does not turn a missing confirmation into a legacy call', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const { installedPath } = await installMarketSkill('clawhub', 'demo')
+    await expect(uninstallMarketSkill('clawhub', 'demo', undefined)).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(path.join(installedPath, 'SKILL.md'), 'utf8')).toBe(SKILL_MD)
+  })
+
+  it('returns a directory exchanged at the rename boundary without deleting either copy', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const { installedPath, skill } = await installMarketSkill('clawhub', 'demo', 'alice')
+    const saved = path.join(tmpHome, 'saved')
+    const originalRename = fs.rename
+    const rename = spyOn(fs, 'rename').mockImplementationOnce(async (from, to) => {
+      await originalRename(installedPath, saved)
+      await fs.mkdir(installedPath)
+      await fs.writeFile(path.join(installedPath, 'manual'), 'preserve')
+      await originalRename(from, to)
+    })
+    try {
+      await expect(uninstallMarketSkill('clawhub', 'demo', {
+        owner: 'alice', uninstallToken: skill.installedInfo?.uninstallToken,
+      })).rejects.toThrow()
+    } finally {
+      rename.mockRestore()
+    }
+    expect(await fs.readFile(path.join(installedPath, 'manual'), 'utf8')).toBe('preserve')
+    expect(await fs.readFile(path.join(saved, 'SKILL.md'), 'utf8')).toBe(SKILL_MD)
+  })
+
+  it('retains the published receipt even if cross-device staging cleanup fails', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const rename = spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('cross-device'), { code: 'EXDEV' }))
+    const remove = spyOn(fs, 'rm').mockRejectedValueOnce(new Error('cleanup unavailable'))
+    try {
+      const { skill } = await installMarketSkill('clawhub', 'demo', 'alice')
+      expect(skill.installedInfo?.uninstallToken).toMatch(/^[a-f0-9]{64}$/)
+    } finally {
+      remove.mockRestore()
+      rename.mockRestore()
+    }
+  })
+
+  it('does not let the legacy in-process call remove an owner-pinned install', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const { installedPath } = await installMarketSkill('clawhub', 'demo', 'alice')
+    await expect(uninstallMarketSkill('clawhub', 'demo')).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(path.join(installedPath, 'SKILL.md'), 'utf8')).toBe(SKILL_MD)
+  })
+
+  it('serializes writes to the same directory including aliases and uninstalls', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const first = installMarketSkill('clawhub', 'DEMO', 'alice')
+    const conflicts = await Promise.allSettled([
+      installMarketSkill('clawhub', 'demo', 'bob'),
+      uninstallMarketSkill('clawhub', 'demo'),
+    ])
+    const installed = await first
+    for (const result of conflicts) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { code: 'MARKET_INSTALL_IN_PROGRESS' } })
+    }
+    expect(await fs.readFile(path.join(installed.installedPath, 'SKILL.md'), 'utf8')).toBe(SKILL_MD)
+  })
+
+  it('rejects upstream content that aliases the reserved root marker', async () => {
+    stubClawhub([
+      { path: 'SKILL.md', content: SKILL_MD },
+      { path: './.MARKET-META.JSON', content: 'invalid' },
+    ])
+    await expect(installMarketSkill('clawhub', 'demo')).rejects.toMatchObject({ statusCode: 422 })
+    expect(await fs.stat(path.join(tmpHome, '.claude', 'skills', 'demo')).catch(() => null)).toBeNull()
+  })
+
+  it('rolls back its own receipt on failed publication while preserving the previous installation', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    const { installedPath, skill } = await installMarketSkill('clawhub', 'demo', 'alice')
+    const saved = path.join(tmpHome, 'saved')
+    const receipts = path.join(tmpHome, '.claude', 'echoflow-code', 'market-installations')
+    const original = (await fs.readdir(receipts)).sort()
+    const receipt = original.find(file => file.endsWith('.json'))
+    expect(receipt).toBeDefined()
+    expect(original).toContain(receipt + '.required')
+    await fs.rename(installedPath, saved)
+    const rename = spyOn(fs, 'rename').mockRejectedValueOnce(new Error('unavailable'))
+    try {
+      await expect(installMarketSkill('clawhub', 'demo', 'bob')).rejects.toMatchObject({ statusCode: 500 })
+      expect(rename).toHaveBeenCalledTimes(1)
+    } finally {
+      rename.mockRestore()
+    }
+    expect((await fs.readdir(receipts)).sort()).toEqual(original)
+    expect(await fs.readFile(path.join(saved, 'SKILL.md'), 'utf8')).toBe(SKILL_MD)
+    await fs.rename(saved, installedPath)
+    const result = await uninstallMarketSkill('clawhub', 'demo', {
+      owner: 'alice', uninstallToken: skill.installedInfo?.uninstallToken,
+    })
+    expect(result.removedPath).toBe(installedPath)
+    expect(await fs.readdir(receipts)).not.toContain(receipt + '.required')
+  })
+
+  it('publishes nothing when the private receipt store is unavailable', async () => {
+    const internal = path.join(tmpHome, '.claude', 'echoflow-code')
+    await fs.mkdir(internal, { recursive: true })
+    const blocked = path.join(internal, 'market-installations')
+    await fs.writeFile(blocked, 'preserve')
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    await expect(installMarketSkill('clawhub', 'demo', 'alice')).rejects.toMatchObject({ statusCode: 500 })
+    expect(await fs.readFile(blocked, 'utf8')).toBe('preserve')
+    expect(await fs.stat(path.join(tmpHome, '.claude', 'skills', 'demo')).catch(() => null)).toBeNull()
+  })
+})
+
 describe('uninstallMarketSkill', () => {
-  it('removes a market-installed skill', async () => {
+  it.each(['original', 'owner'])('removes a market-installed skill (%s)', async mode => {
     stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
     await installMarketSkill('clawhub', 'demo')
     resetMarketCacheForTests()
     stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
 
-    const result = await uninstallMarketSkill('clawhub', 'demo')
+    const result = mode === 'original'
+      ? await uninstallMarketSkill('clawhub', 'demo')
+      : await uninstallMarketSkill('clawhub', 'demo', 'alice')
 
     const exists = await fs.stat(path.join(tmpHome, '.claude', 'skills', 'demo')).catch(() => null)
     expect(exists).toBeNull()
     expect(result.skill?.installState).toBe('installable')
+    expect(new URL(requestedUrls.at(-1)!).searchParams.get('owner')).toBe('alice')
+  })
+
+  it('serializes removal and installation per directory and releases the lock', async () => {
+    stubClawhub([{ path: 'SKILL.md', content: SKILL_MD }])
+    await installMarketSkill('clawhub', 'demo', 'alice')
+    const removal = uninstallMarketSkill('clawhub', 'demo', 'alice')
+    const results = await Promise.allSettled([
+      removal,
+      uninstallMarketSkill('clawhub', 'demo', 'alice'),
+      installMarketSkill('clawhub', 'Demo', 'bob'),
+    ])
+    expect(results[0].status).toBe('fulfilled')
+    for (const result of results.slice(1)) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { code: 'MARKET_INSTALL_IN_PROGRESS' } })
+    }
+    expect((await installMarketSkill('clawhub', 'demo', 'bob')).skill.author.handle).toBe('bob')
+  })
+
+  it('keeps the directory if its owner marker is a link', async () => {
+    const target = path.join(tmpHome, '.claude', 'skills', 'demo')
+    const external = path.join(tmpHome, 'borrowed.json')
+    await fs.mkdir(target, { recursive: true })
+    await fs.writeFile(external, JSON.stringify({
+      id: 'clawhub:demo', source: 'clawhub', slug: 'demo', owner: 'alice', installedAt: 'x', fileCount: 1,
+    }))
+    await fs.symlink(external, path.join(target, '.market-meta.json'))
+    stubClawhub([])
+    await expect(uninstallMarketSkill('clawhub', 'demo', 'alice')).rejects.toMatchObject({ code: 'MARKET_NOT_MANAGED' })
+    expect((await fs.lstat(target)).isDirectory()).toBe(true)
   })
 
   it('refuses to delete a directory the market did not create', async () => {
@@ -441,7 +615,7 @@ describe('uninstallMarketSkill', () => {
       await fs.writeFile(path.join(target, 'SKILL.md'), SKILL_MD)
       await fs.writeFile(path.join(target, '.market-meta.json'), JSON.stringify(marker))
 
-      const error = await uninstallMarketSkill('clawhub', 'demo').catch((caught) => caught)
+      const error = await uninstallMarketSkill('clawhub', 'demo', 'alice').catch((caught) => caught)
 
       expect(error).toBeInstanceOf(ApiError)
       expect((error as ApiError).code).toBe('MARKET_NOT_MANAGED')

@@ -202,7 +202,7 @@ export async function recoverBoundedSessionHistory(options: {
         }
         if (workspaceResults.length) saveActivity({ ordinal, message: { ...base, content: workspaceResults, toolUseResult: message.toolUseResult } }, 'workspace')
         if (agentBlocks.length) saveActivity({ ordinal, message: { ...base, content: agentBlocks } })
-      }, options.signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
+      }, options.signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES, projectFileResults: true })
       database.exec('COMMIT')
       const priority = [goalBase, goalStatus, lastTodo, lastTask?.message.id === lastTodo?.message.id ? undefined : lastTask, lastUser].filter((value): value is Evidence => Boolean(value))
       const messages = new Map(priority.map(evidence => [evidence.message.id, evidence]))

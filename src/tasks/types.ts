@@ -1,13 +1,16 @@
 // Union of all concrete task state types
 // Use this for components that need to work with any task type
 
+import type { TaskStateBase } from '../Task.js'
 import type { DreamTaskState } from './DreamTask/DreamTask.js'
 import type { InProcessTeammateTaskState } from './InProcessTeammateTask/types.js'
 import type { LocalAgentTaskState } from './LocalAgentTask/LocalAgentTask.js'
 import type { LocalShellTaskState } from './LocalShellTask/guards.js'
 import type { LocalWorkflowTaskState } from './LocalWorkflowTask/LocalWorkflowTask.js'
-import type { MonitorMcpTaskState } from './MonitorMcpTask/MonitorMcpTask.js'
 import type { RemoteAgentTaskState } from './RemoteAgentTask/RemoteAgentTask.js'
+
+// The task list can display monitor state even without the optional runtime.
+export type MonitorMcpTaskState = TaskStateBase & { type: 'monitor_mcp' }
 
 export type TaskState =
   | LocalShellTaskState
@@ -19,14 +22,7 @@ export type TaskState =
   | DreamTaskState
 
 // Task types that can appear in the background tasks indicator
-export type BackgroundTaskState =
-  | LocalShellTaskState
-  | LocalAgentTaskState
-  | RemoteAgentTaskState
-  | InProcessTeammateTaskState
-  | LocalWorkflowTaskState
-  | MonitorMcpTaskState
-  | DreamTaskState
+export type BackgroundTaskState = TaskState
 
 /**
  * Check if a task should be shown in the background tasks indicator.

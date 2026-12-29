@@ -423,7 +423,7 @@ export function TeamMemberRunPage({
   const [loading, setLoading] = useState(!hasConversationSnapshot)
 
   useEffect(() => {
-    if (!member || writeAccess !== 'current') return
+    if (!member || (writeAccess !== 'current' && writeAccess !== 'readonly')) return
     const memberTeam = snapshot?.team ?? useTeamStore.getState().getTeamByMemberSessionId(tabId)
     const streamScopeId = teamStreamScopeId(memberTeam ?? undefined)
     // Logical aliases are shared across CLI executions. Only legacy in-process
@@ -597,6 +597,8 @@ export function TeamMemberRunPage({
             {t('subagentRun.openCurrentExecution')}
           </Button>
         </span>
+      ) : writeAccess === 'readonly' ? (
+        <span role="status">{t('settings.agents.readOnly')}</span>
       ) : t('teams.archivedMemberReadOnly')}
       conversationTestId="team-member-conversation"
       readOnlyTestId="team-member-readonly-note"

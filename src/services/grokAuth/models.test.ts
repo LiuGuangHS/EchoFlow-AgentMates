@@ -3,6 +3,7 @@ import {
   GROK_DEFAULT_MAIN_MODEL,
   GROK_MODEL_CATALOG,
   GROK_MODEL_CATALOG_ENV_KEY,
+  type GrokModelCatalogEntry,
   getGrokContextWindowForModel,
   getGrokRuntimeModelCatalog,
   resolveGrokModel,
@@ -98,8 +99,8 @@ describe('Grok model catalog', () => {
   })
 
   test('loads launch capabilities only for Grok and prefers a subsequently accepted live catalog', () => {
-    const snapshot = [{
-      value: 'grok-future-release', label: 'Future', description: '',
+    const snapshot: GrokModelCatalogEntry[] = [{
+      value: 'grok-future-release', label: 'Future', description: '', contextWindow: 500_000, source: 'cli',
       supportsReasoningEffort: true, reasoningEffort: 'low', reasoningEfforts: ['low', 'max'],
     }]
     process.env[GROK_MODEL_CATALOG_ENV_KEY] = JSON.stringify(snapshot)
@@ -113,11 +114,20 @@ describe('Grok model catalog', () => {
     expect(resolveGrokReasoningEffort('grok-future-release', 'max', getGrokRuntimeModelCatalog())).toBeUndefined()
   })
 
+  test('defaults only omitted display fields in the launch snapshot', () => {
+    process.env.ECHOFLOW_GROK_OAUTH_PROVIDER = '1'
+    process.env[GROK_MODEL_CATALOG_ENV_KEY] = JSON.stringify([{ value: 'grok-next' }])
+    expect(getGrokRuntimeModelCatalog()).toEqual([{ value: 'grok-next', label: 'grok-next', description: '' }])
+  })
+
   test('ignores invalid launch snapshots without losing the bundled fallback', () => {
     process.env.ECHOFLOW_GROK_OAUTH_PROVIDER = '1'
     for (const raw of [
       '{', 'null', '{}', '[]', '[null]',
       JSON.stringify([{ value: ' ' }]),
+      JSON.stringify([{ value: 'grok-future', label: null }]),
+      JSON.stringify([{ value: 'grok-future', description: 1 }]),
+      JSON.stringify([{ value: 'grok-future', source: 'unrecognized' }]),
       JSON.stringify([{ value: 'grok-future', supportsReasoningEffort: 'false' }]),
       JSON.stringify([{ value: 'grok-future', reasoningEfforts: ['max', 1] }]),
       JSON.stringify([{ value: 'grok-future', reasoningEffort: {} }]),

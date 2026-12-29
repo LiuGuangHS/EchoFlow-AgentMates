@@ -4,12 +4,18 @@ import { usePluginStore } from '@/stores/pluginStore'
 import { mcpApi } from '@/api/mcp'
 import '@testing-library/jest-dom'
 import { it, expect, vi } from 'vitest'
-import { ExtensionMarket } from './ExtensionMarket'
+import { ExtensionMarket, InstalledReferences } from './ExtensionMarket'
 import * as phone from '@/lib/phoneWorkspace'
 import { composerReferencesApi } from '@/api/composerReferences'
 import { useUIStore } from '@/stores/uiStore'
 vi.mock('@/i18n', () => ({ useTranslation: () => (key: string) => key }))
-vi.mock('@/pages/Connectors', () => ({ Connectors: ({ mode, embedded, externalQuery, installedFilter, management, focusConnectorId }: { mode?: string, management?: boolean, embedded?: boolean, externalQuery?: string, installedFilter?: string, focusConnectorId?: string }) => <div data-testid={`catalog-${mode || "plugins"}`} data-management={management} data-embedded={embedded} data-query={externalQuery} data-filter={installedFilter} data-focus={focusConnectorId} /> }))
+vi.mock('@/pages/Connectors', () => ({
+  Connectors: (props: React.ComponentProps<typeof import('./Connectors').Connectors> = {}) => (
+    <div data-testid={`catalog-${props.mode || 'plugins'}`} data-management={props.management}
+      data-embedded={props.embedded} data-query={props.externalQuery} data-filter={props.installedFilter}
+      data-focus={props.focusConnectorId} data-readonly={props.readOnly} />
+  ),
+}))
 vi.mock('@/pages/InstalledSkills', () => ({ InstalledSkills: () => <div data-testid="installed-skills" /> }))
 vi.mock('@/components/plugins/MarketplaceBrowser', () => ({ MarketplaceBrowser: () => <div data-testid="legacy-marketplace" /> }))
 vi.mock('@/pages/Market', () => ({ Market: ({ featured }: { featured: React.ReactNode }) => <div data-testid="existing-skill-market">{featured}</div> }))
@@ -25,6 +31,7 @@ it('uses installed references and their desktop details on the phone without req
   try {
     render(<ExtensionMarket />)
     expect(screen.queryByTestId('catalog-plugins')).toBeNull()
+    expect(screen.queryByRole('radio', { name: 'mainStationExt.tabConnectors' })).toBeNull()
     expect(await screen.findByText('Docs')).toBeVisible()
     expect(list).toHaveBeenCalledWith('/phone/project')
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Notes' } })
@@ -35,6 +42,54 @@ it('uses installed references and their desktop details on the phone without req
   } finally {
     list.mockRestore()
     current.mockRestore()
+  }
+})
+
+it('opens the paired read-only catalog from the composer and keeps the installed search across sections', async () => {
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const list = vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({ plugins: [], skills: [] })
+  try {
+    await act(async () => { render(<ExtensionMarket />) })
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'notes' } })
+    act(() => useUIStore.getState().setPendingMarketTarget({ section: 'connectors', connectorId: 'github' }))
+    expect(useUIStore.getState().pendingMarketTarget).toBeNull()
+    const catalog = screen.getByTestId('catalog-plugins')
+    expect(catalog).toHaveAttribute('data-readonly', 'true')
+    expect(catalog).toHaveAttribute('data-focus', 'github')
+    expect(screen.getByRole('radio', { name: 'mainStationExt.tabConnectors' })).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(screen.getByRole('radio', { name: 'market.installedFilter.installed' }))
+    expect(screen.getByRole('searchbox')).toHaveValue('notes')
+    expect(screen.queryByTestId('catalog-plugins')).toBeNull()
+    expect(list).toHaveBeenCalledTimes(1)
+  } finally {
+    list.mockRestore()
+    current.mockRestore()
+    useUIStore.setState({ pendingMarketTarget: null })
+  }
+})
+
+it('filters the same installed directory in settings and refreshes when the project changes', async () => {
+  const list = vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({
+    plugins: [{ kind: 'plugin', id: 'docs', name: 'docs', displayName: 'Docs', source: 'plugin', modelText: 'Docs', description: 'Explain APIs' }],
+    skills: [{ kind: 'skill', id: 'notes', name: 'notes', displayName: 'Notes', source: 'user', modelText: 'Notes', description: 'Review notes' }],
+  })
+  const previous = useUIStore.getState().newSessionDraft
+  try {
+    useUIStore.setState({ newSessionDraft: { workDir: '/A', revision: 1, hasContent: false } })
+    const page = render(<InstalledReferences kind="skill" />)
+    expect(await screen.findByText('Notes')).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'settings.tab.skills' })).toBeVisible()
+    expect(list).toHaveBeenCalledWith('/A')
+    expect(screen.queryByText('Docs')).toBeNull()
+    page.rerender(<InstalledReferences kind="plugin" />)
+    expect(screen.getByRole('heading', { name: 'settings.tab.plugins' })).toBeVisible()
+    expect(await screen.findByText('Docs')).toBeVisible()
+    expect(screen.queryByText('Notes')).toBeNull()
+    await act(async () => useUIStore.setState({ newSessionDraft: { workDir: '/B', revision: 2, hasContent: false } }))
+    expect(list).toHaveBeenLastCalledWith('/B')
+  } finally {
+    list.mockRestore()
+    act(() => useUIStore.setState({ newSessionDraft: previous }))
   }
 })
 

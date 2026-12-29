@@ -5,7 +5,9 @@ import { join, resolve } from 'node:path'
 import { startMockLlmServer, type MockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import type { MockRequest } from '../../../scripts/quality-gate/mock-llm/scriptedModel.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import * as cachePaths from '../../utils/cachePaths.js'
 import { conversationService, ControlRequestOutcomeUnknownError } from './conversationService.js'
+import { HahaOAuthService, hahaOAuthService } from './hahaOAuthService.js'
 import { ProviderService } from './providerService.js'
 import { sessionService } from './sessionService.js'
 import { optimizeDraftRequest, optimizeNewDraft, optimizeSessionDraft, recentConversation } from './promptOptimizeService.js'
@@ -301,14 +303,24 @@ test('a real SDK socket can optimize during main tool approval, with shared cont
     expect(pending).toMatchObject([{ toolName: 'Bash', toolUseId: 'main_tool' }])
     let file = ''
     let before = ''
+    let entries: { type: string; message?: { content?: unknown } }[] = []
     const snapshotDeadline = Date.now() + 3000
     do {
       file ||= (await sessionService.findSessionFile(sessionId))?.filePath ?? ''
       if (file) before = await readFile(file, 'utf8')
-      if (before.endsWith('\n') && before.split('\n').some(line => line && JSON.parse(line).type === 'file-history-snapshot')) break
+      // The main turn can flush the approval request after its file snapshot.
+      // Wait for both writes before testing that optimization leaves it untouched.
+      if (before.endsWith('\n')) {
+        entries = before.trim().split('\n').map(line => JSON.parse(line))
+        if (entries.some(entry => entry.type === 'file-history-snapshot') &&
+            entries.some(entry => entry.type === 'assistant')) break
+      }
       await Bun.sleep(10)
     } while (Date.now() < snapshotDeadline)
-    expect(before.trim().split('\n').map(line => JSON.parse(line).type)).toContain('file-history-snapshot')
+    expect(entries.map(entry => entry.type)).toContain('file-history-snapshot')
+    expect(entries.find(entry => entry.type === 'assistant')?.message?.content).toMatchObject([
+      { type: 'tool_use', id: 'main_tool', name: 'Bash' },
+    ])
     const result = await optimizeSessionDraft(sessionId, 'improve that', AbortSignal.timeout(5000))
     expect(result).toBe('Verify the login refresh.')
     expect(requests).toHaveLength(2)
@@ -345,6 +357,65 @@ test('an empty saved provider response fails without switching to the official C
     statusCode: 502, code: 'PROMPT_OPTIMIZE_EMPTY',
   })
   expect(mock.requests).toHaveLength(1)
+})
+
+test.each(['rotation', 'logout', 'new login'])('official draft rechecks its login after private directory creation (%s)', async change => {
+  const writer = new HahaOAuthService()
+  const initial = {
+    accessToken: 'original', refreshToken: 'first-refresh', expiresAt: Date.now() + 3600_000,
+    scopes: ['user:inference'], subscriptionType: null,
+  }
+  const replacement = { ...initial, accessToken: 'renewed', refreshToken: 'next-refresh' }
+  await writer.saveTokens(initial)
+  const previous = {
+    knownGrant: hahaOAuthService['knownGrant'],
+    accountUuid: hahaOAuthService['accountUuid'],
+    accountUuidGrantId: hahaOAuthService['accountUuidGrantId'],
+    accountUuidRetryAt: hahaOAuthService['accountUuidRetryAt'],
+    refreshFn: hahaOAuthService['refreshFn'],
+  }
+  restores.push(() => { Object.assign(hahaOAuthService, previous) })
+  hahaOAuthService.setRefreshFn(async () => ({ ...replacement, rateLimitTier: null }))
+
+  const marker = join(home, 'launches')
+  const fixture = join(home, 'draft.ts')
+  await writeFile(fixture, [
+    "import { appendFile } from 'node:fs/promises'",
+    "await appendFile(process.env.MARKER, 'started')",
+    "const result = process.env.CLAUDE_CODE_OAUTH_TOKEN === 'renewed' ? 'current' : 'stale'",
+    "console.log(JSON.stringify({ type: 'result', subtype: 'success', result }))",
+  ].join('\n'))
+  const prepare = conversationService.preparePromptOptimizeCli.bind(conversationService)
+  using launcher = spyOn(conversationService, 'preparePromptOptimizeCli').mockImplementation(async runtime => {
+    const { env } = await prepare(runtime)
+    return { command: [process.execPath, '--no-env-file', fixture], env: { ...env, MARKER: marker } }
+  })
+  const create = cachePaths.createPrivateStorageTempDirectory
+  let directory = ''
+  using storage = spyOn(cachePaths, 'createPrivateStorageTempDirectory').mockImplementationOnce(async prefix => {
+    directory = await create(prefix)
+    if (change === 'rotation') await hahaOAuthService.recoverFromUnauthorized(initial.accessToken)
+    else if (change === 'logout') await writer.deleteTokens()
+    else await writer.saveTokens(replacement)
+    return directory
+  })
+
+  const id = crypto.randomUUID()
+  if (change === 'new login') await history(id, null)
+  const draft = change === 'new login'
+    ? optimizeSessionDraft(id, 'revise', signal())
+    : optimizeNewDraft('revise', signal(), { providerId: null })
+  if (change === 'rotation') {
+    expect(await draft).toBe('current')
+    expect(await readFile(marker, 'utf8')).toBe('started')
+  } else {
+    const result = await draft.catch((error: unknown) => error)
+    expect(await Bun.file(marker).exists()).toBe(false)
+    expect(result).toMatchObject({ statusCode: 409, code: 'CONFLICT' })
+  }
+  expect(launcher).toHaveBeenCalledTimes(1)
+  expect(storage).toHaveBeenCalledTimes(1)
+  await expect(readdir(directory)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 test.each(['refusal', 'max_tokens', 'tool_use'])('an incomplete official result fails once (%s)', async stop_reason => {

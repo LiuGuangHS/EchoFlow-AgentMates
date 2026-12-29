@@ -1055,7 +1055,7 @@ const peripheralAttachmentProducers = new Set([
   'team_context',
 ])
 
-async function maybe<A>(label: string, f: () => Promise<A[]>): Promise<A[]> {
+async function maybe(label: string, f: () => Promise<Attachment[]>): Promise<Attachment[]> {
   if (getAgentProfile() === 'lean' && peripheralAttachmentProducers.has(label)) {
     return []
   }
@@ -1139,7 +1139,7 @@ export async function getQueuedCommandAttachments(
 }
 
 export function getAgentPendingMessageAttachments(
-  toolUseContext: ToolUseContext,
+  toolUseContext: Pick<ToolUseContext, 'agentId' | 'getAppState' | 'setAppState' | 'setAppStateForTasks' | 'skillSelectionState'>,
 ): Attachment[] {
   const agentId = toolUseContext.agentId
   if (!agentId) return []

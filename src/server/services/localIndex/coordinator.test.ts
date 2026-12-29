@@ -37,12 +37,10 @@ import type {
   ReconciliationWatcherOptions,
 } from './reconciliationWatcher.js'
 import { aggregateActivityStatsForMode } from '../../api/activityStats.js'
-import { legacyEnvName, type LegacyEnvName } from '../../../shared/brandCompatibility.js'
-
-type EnvironmentName = 'HOME' | 'CLAUDE_CONFIG_DIR' | LegacyEnvName<'LOCAL_INDEX'>
+import { envNamesWithLegacy } from '../../../shared/brandCompatibility.js'
 
 const tempDirs: string[] = []
-const originalEnvironment: Partial<Record<EnvironmentName, string>> = {}
+const originalEnvironment = new Map<string, string | undefined>()
 
 async function createTempDir(label: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), `agentmates-${label}-`))
@@ -50,25 +48,20 @@ async function createTempDir(label: string): Promise<string> {
   return directory
 }
 
-function restoreEnvironment(name: EnvironmentName): void {
-  const value = originalEnvironment[name]
-  if (value === undefined) delete process.env[name]
-  else process.env[name] = value
-}
+beforeEach(() => {
+  for (const name of ['HOME', 'CLAUDE_CONFIG_DIR', ...envNamesWithLegacy('LOCAL_INDEX')]) {
+    originalEnvironment.set(name, process.env[name])
+  }
+})
 
 afterEach(async () => {
-  for (const name of ['HOME', 'CLAUDE_CONFIG_DIR', legacyEnvName('LOCAL_INDEX')] as const) {
-    restoreEnvironment(name)
+  for (const [name, value] of originalEnvironment) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
   }
   await Promise.all(tempDirs.splice(0).map(directory =>
     rm(directory, { recursive: true, force: true }),
   ))
-})
-
-beforeEach(() => {
-  for (const name of ['HOME', 'CLAUDE_CONFIG_DIR', legacyEnvName('LOCAL_INDEX')] as const) {
-    originalEnvironment[name] = process.env[name]
-  }
 })
 
 function deferred<T>() {

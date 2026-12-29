@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { getEmptyToolPermissionContext, type Tool, type Tools } from '../Tool.js'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { getEmptyToolPermissionContext, type Tools } from '../Tool.js'
+import { MCPTool } from '../tools/MCPTool/MCPTool.js'
 import type { MCPServerConnection, ScopedMcpServerConfig } from '../services/mcp/types.js'
 import { getAgentProfile, setAgentProfile } from '../utils/agentProfile.js'
 import { isComputerUseRuntimeTool } from '../utils/computerUse/common.js'
@@ -17,8 +19,14 @@ import { computerUsePermissionContext, createComputerUseMcpRefresh, readComputer
 
 const config: ScopedMcpServerConfig = { type: 'stdio', command: 'fixture', args: [], scope: 'dynamic' }
 const names = ['mcp__computer-use__js', 'mcp__computer-use__js_reset']
-const tools = names.map(name => ({ name })) as Tools
-const connected = () => ({ name: 'computer-use', type: 'connected', config, cleanup: async () => {} }) as unknown as MCPServerConnection
+const tools = names.map(name => ({ ...MCPTool, name }))
+function connected(): MCPServerConnection {
+  const client = new Client({ name: 'computer-use', version: '1' })
+  return {
+    name: 'computer-use', type: 'connected', config, client, capabilities: {},
+    cleanup: () => client.close(),
+  }
+}
 
 function fixture() {
   let enabled = false
@@ -262,7 +270,7 @@ describe('headless Computer Use inventory refresh', () => {
     const enabled = computerUsePermissionContext(disabled, names)
     expect(enabled.alwaysAllowRules.cliArg).toEqual(['Read', ...names])
     expect(computerUsePermissionContext(enabled, names)).toBe(enabled)
-    expect(isComputerUseRuntimeTool({ name: names[0]! } as Tool)).toBe(true)
-    expect(isComputerUseRuntimeTool({ name: 'Read' } as Tool)).toBe(false)
+    expect(isComputerUseRuntimeTool({ name: names[0]! })).toBe(true)
+    expect(isComputerUseRuntimeTool({ name: 'Read' })).toBe(false)
   })
 })

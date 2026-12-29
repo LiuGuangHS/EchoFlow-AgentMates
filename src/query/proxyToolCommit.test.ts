@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import type { Tool, ToolUseContext } from '../Tool.js'
 import type { QueryParams } from '../query.js'
 import type { ForkedAgentResult } from '../utils/forkedAgent.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
@@ -67,6 +66,8 @@ async function runScenario(root: string, scenario: Scenario) {
   bootstrap.setOriginalCwd(root)
   bootstrap.setProjectRoot(root)
   process.chdir(root)
+  const { createToolUseContext } = await import('../../tests/fixtures/toolUseContext.js')
+  const { buildTool } = await import('../Tool.js')
   const { query } = await import('../query.js')
   const { queryModelWithStreaming: callModel } = await import('../services/api/claude.js')
   const { getDefaultAppState } = await import('../state/AppStateStore.js')
@@ -169,10 +170,11 @@ async function runScenario(root: string, scenario: Scenario) {
     return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
   } })
   process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${server.port}`
-  const tool = {
+  const tool = buildTool({
     name: 'FixtureWrite', inputSchema: z.object({ file_path: z.string(), content: z.string() }),
     prompt: async () => 'Write a fixture file', maxResultSizeChars: 1000, isConcurrencySafe: () => false, isReadOnly: () => false,
     isEnabled: () => true, userFacingName: () => 'fixture write', description: async () => 'Write a fixture file',
+    renderToolUseMessage: () => null,
     call: async (value: typeof input) => {
       executions++
       executedPaths.push(value.file_path)
@@ -180,23 +182,14 @@ async function runScenario(root: string, scenario: Scenario) {
       return { data: 'written' }
     },
     mapToolResultToToolResultBlockParam: (data: string, id: string) => ({ type: 'tool_result', tool_use_id: id, content: data }),
-  } as unknown as Tool
-  let state = getDefaultAppState()
-  const toolUseContext = {
-    options: { commands: [], debug: false, mainLoopModel: 'fixture-model', tools: [tool], verbose: false,
-      thinkingConfig: { type: 'disabled' }, mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
-      agentDefinitions: { activeAgents: [], allAgents: [] } },
-    abortController: new AbortController(), readFileState: new Map(),
-    getAppState: () => state, setAppState: (update: (value: typeof state) => typeof state) => { state = update(state) },
-    setInProgressToolUseIDs: () => {}, setResponseLength: () => {},
-    updateFileHistoryState: () => {}, updateAttributionState: () => {}, messages: [],
-  } as unknown as ToolUseContext
+  })
+  const toolUseContext = createToolUseContext(getDefaultAppState(), { tools: [tool] })
   const params: QueryParams = {
     messages: [createUserMessage({ content: 'Run the fixture write once' })],
     systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
     canUseTool: async (_tool, value) => ({ behavior: 'allow', updatedInput: value }),
     toolUseContext, querySource: 'sdk', maxTurns: malformedScenario ? 3 : 2,
-    deps: { callModel, microcompact: async messages => ({ messages }), autocompact: async () => ({}), uuid: randomUUID },
+    deps: { callModel, microcompact: async messages => ({ messages }), autocompact: async () => ({ wasCompacted: false }), uuid: randomUUID },
   }
   try {
     let fork: ForkedAgentResult | undefined

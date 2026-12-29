@@ -1,18 +1,16 @@
-import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
+import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import type { ToolUseContext } from '../../Tool.js'
+import type { ToolProgress, WebSearchProgress } from '../../Tool.js'
 
 const originalEnvironment = { ...process.env }
-const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
-const originalMacro = globals.MACRO
+const originalFetch = globalThis.fetch
+const originalMacro = Object.getOwnPropertyDescriptor(globalThis, 'MACRO')
 let sandbox: string
 let server: ReturnType<typeof Bun.serve>
 let WebSearchTool: typeof import('./WebSearchTool.js').WebSearchTool
-let getEmptyToolPermissionContext: typeof import('../../Tool.js').getEmptyToolPermissionContext
-let fetchMock: ReturnType<typeof spyOn>
 const requests: Array<{ model: string; tools?: Array<{ name: string; type?: string }> }> = []
 
 beforeAll(async () => {
@@ -35,40 +33,48 @@ beforeAll(async () => {
     return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
   } })
   process.env.ANTHROPIC_BASE_URL = 'https://api.deepseek.com/anthropic'
-  const fixtureFetch = globalThis.fetch
-  fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-    const request = new Request(input, init)
-    expect(new URL(request.url).origin + new URL(request.url).pathname).toBe('https://api.deepseek.com/anthropic/v1/messages')
-    return fixtureFetch(new Request(`http://127.0.0.1:${server.port}/v1/messages`, request))
-  })
-  globals.MACRO = { BUILD_TIME: '' }
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    const request = new Request(...args)
+    const url = new URL(request.url)
+    expect(url.origin + url.pathname).toBe('https://api.deepseek.com/anthropic/v1/messages')
+    return originalFetch(new Request(`http://127.0.0.1:${server.port}/v1/messages`, request))
+  }, { preconnect() { throw new Error('Unexpected preconnect during offline search') } })
+  Object.assign(globalThis, { MACRO: { BUILD_TIME: '' } })
   ;({ WebSearchTool } = await import('./WebSearchTool.js'))
-  ;({ getEmptyToolPermissionContext } = await import('../../Tool.js'))
   const { enableConfigs } = await import('../../utils/config.js')
   enableConfigs()
 })
 
 afterAll(async () => {
   server?.stop(true)
-  fetchMock?.mockRestore()
+  globalThis.fetch = originalFetch
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, originalEnvironment)
-  if (originalMacro === undefined) delete globals.MACRO
-  else globals.MACRO = originalMacro
+  if (originalMacro) Object.defineProperty(globalThis, 'MACRO', originalMacro)
+  else Reflect.deleteProperty(globalThis, 'MACRO')
   await rm(sandbox, { recursive: true, force: true })
 })
 
 test('DeepSeek Auto WebSearch calls the native search schema and returns its results', async () => {
   expect(WebSearchTool.isEnabled()).toBe(true)
-  const result = await WebSearchTool.call({ query: 'fixture search' }, {
-    options: { mainLoopModel: 'deepseek-flash', thinkingConfig: { type: 'disabled' },
-      isNonInteractiveSession: true, agentDefinitions: { activeAgents: [] } },
-    abortController: new AbortController(),
-    getAppState: () => ({ toolPermissionContext: getEmptyToolPermissionContext() }),
-  } as unknown as ToolUseContext, undefined as never, undefined as never)
+  const { createToolUseContext, loadToolCaller } = await import('../../../tests/fixtures/toolUseContext.js')
+  const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+  const callTool = await loadToolCaller()
+  const context = createToolUseContext(getDefaultAppState(), {
+    mainLoopModel: 'deepseek-flash',
+    tools: [WebSearchTool],
+  })
+  const progress: ToolProgress<WebSearchProgress>[] = []
+  const result = await callTool(WebSearchTool, { query: 'fixture search' }, context, {
+    onProgress: event => progress.push(event),
+  })
 
   expect(requests).toHaveLength(1)
-  expect(requests[0]!.model).toBe('deepseek-flash')
-  expect(requests[0]!.tools).toContainEqual(expect.objectContaining({ type: 'web_search_20250305', name: 'web_search' }))
+  expect(requests[0]?.model).toBe('deepseek-flash')
+  expect(requests[0]?.tools).toContainEqual(expect.objectContaining({ type: 'web_search_20250305', name: 'web_search' }))
+  expect(progress).toContainEqual({
+    toolUseID: 'search_fixture',
+    data: { type: 'search_results_received', query: 'fixture search', resultCount: 1 },
+  })
   expect(result.data.results).toContainEqual({ tool_use_id: 'search_fixture', content: [{ title: 'DeepSeek fixture', url: 'https://example.invalid/result' }] })
 })

@@ -35,7 +35,9 @@ The root license does not cover third-party portions. [THIRD_PARTY_LICENSES.md](
 
 ## Can my phone run tasks without the computer?
 
-No. Phone H5, the Android client, and messaging relay connect to services running on your computer; tasks still execute there. Keep the computer on, the application running, and the required network connected. Your phone locking or briefly disconnecting does not mean the computer can sleep or shut down.
+It depends on the selected device. The public Android pairing build, phone H5, and messaging relay run tasks on the connected computer or server. Keep that host, its service, and the network connection available.
+
+In the Android ARM64 standalone development build, select **此手机** (This phone) to run tasks with the built-in server and CLI using the phone's projects and model settings. Keep the app in the foreground. Tasks stay on the device where they started when you switch devices.
 
 Public tunnels and messaging platforms handle the relevant transmitted content. Do not share pairing codes, tokens, or credential-bearing links. For connection methods, revocation, and privacy limits, see [Phone (H5) and IM](../desktop/remote.md) and the [mobile client](../mobile/index.md).
 

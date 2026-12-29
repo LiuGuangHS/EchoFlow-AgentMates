@@ -12,7 +12,6 @@
 import { SettingsService } from '../services/settingsService.js'
 import { ProviderService } from '../services/providerService.js'
 import type { SavedProvider } from '../types/provider.js'
-import { attributionHeaderEnvForModel } from '../services/attributionHeaderPolicy.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { hasSavedModelCatalog, type ApiRequestContext } from '../remoteBrowserPolicy.js'
 import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
@@ -452,8 +451,14 @@ async function handleCurrentModel(req: Request): Promise<Response> {
     const settings = activeProvider || isOpenAIProviderActive || isGrokProviderActive
       ? await providerService.getManagedSettings()
       : await settingsService.getUserSettings()
-    const explicitModel = (settings.model as string) || ''
-    const contextTier = (settings.modelContext as string) || undefined
+    const storedModel = typeof settings.model === 'string' ? settings.model : ''
+    const storedTier = typeof settings.modelContext === 'string' ? settings.modelContext : undefined
+    // Older PUTs split vendor IDs at the first colon. Rejoin those IDs on
+    // read without rewriting the user's settings.
+    const contextTier = storedTier?.toLowerCase() === '1m' ? storedTier : undefined
+    const explicitModel = storedModel && storedTier && !contextTier
+      ? `${storedModel}:${storedTier}`
+      : storedModel
     const env = (settings.env as Record<string, string>) || {}
     const runtimeEnvModel = process.env.ANTHROPIC_MODEL?.trim() || ''
     const settingsEnvModel = typeof env.ANTHROPIC_MODEL === 'string'
@@ -523,7 +528,11 @@ async function handleCurrentModel(req: Request): Promise<Response> {
         context: contextTier || 'unknown',
       }
 
-    return Response.json({ model: { ...modelEntry, context: contextTier || modelEntry.context } })
+    return Response.json({ model: {
+      ...modelEntry,
+      ...(activeId && contextTier && { id: lookupId }),
+      context: contextTier || modelEntry.context,
+    } })
   }
 
   if (req.method === 'PUT') {
@@ -533,34 +542,8 @@ async function handleCurrentModel(req: Request): Promise<Response> {
       throw ApiError.badRequest('Missing or invalid "modelId" in request body')
     }
 
-    // Parse composite IDs like 'claude-opus-4-7-20250610:1m'
-    // Persist the base model ID for CLI compatibility and context tier separately
-    const colonIdx = modelId.indexOf(':')
-    const baseId = colonIdx !== -1 ? modelId.slice(0, colonIdx) : modelId
-    const contextTier = colonIdx !== -1 ? modelId.slice(colonIdx + 1) : undefined
-
-    const updates: Record<string, unknown> = { model: baseId }
-    if (contextTier) {
-      updates.modelContext = contextTier
-    } else {
-      // Clear context tier when switching to a non-composite model
-      updates.modelContext = undefined
-    }
     const { activeId } = await providerService.listProviders()
-    if (activeId) {
-      const currentManagedSettings = await providerService.getManagedSettings()
-      const currentEnv =
-        (currentManagedSettings.env as Record<string, string> | undefined) ?? {}
-      await providerService.updateManagedSettings({
-        ...updates,
-        env: {
-          ...currentEnv,
-          ...attributionHeaderEnvForModel(baseId),
-        },
-      })
-    } else {
-      await settingsService.updateUserSettings(updates)
-    }
+    await providerService.setCurrentModel(modelId, activeId)
     return Response.json({ ok: true, model: modelId })
   }
 

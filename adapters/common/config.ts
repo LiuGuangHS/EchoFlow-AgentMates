@@ -172,13 +172,17 @@ export function validateStoredAdapterConfig(value: unknown): { whatsappAuthDir?:
   return { whatsappAuthDir: whatsapp?.authDir, whatsappAccountJid: whatsapp?.accountJid }
 }
 
+export function getAdapterConfigPath(root = getEchoFlowConfigDir()): string {
+  return path.join(root, 'adapters.json')
+}
+
 type ConfigSource = {
   configDir?: string
   env?: Readonly<Record<string, string | undefined>>
 }
 
 function loadFile(root: string, strict: boolean): Record<string, any> {
-  const file = path.join(root, 'adapters.json')
+  const file = getAdapterConfigPath(root)
   try {
     const value = JSON.parse(fs.readFileSync(file, 'utf-8'))
     if (!isRecord(value)) throw Error('Invalid adapter configuration')
@@ -215,6 +219,10 @@ export const adapterCredentialFields = {
 } as const
 
 export type AdapterPlatform = keyof typeof platformSettings
+
+export function isAdapterPlatform(value: unknown): value is AdapterPlatform {
+  return typeof value === 'string' && Object.hasOwn(platformSettings, value)
+}
 
 /** Read-only discovery for a launcher inspecting a specific storage binding. */
 export function getConfiguredAdapterPlatforms(options: ConfigSource = {}): AdapterPlatform[] {

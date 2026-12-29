@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import type { ToolUseContext } from '../Tool.js'
-import type { SDKControlResponse } from '../entrypoints/sdk/controlTypes.js'
+import { asAgentId } from '../types/ids.js'
+import { runningAgentTask, streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import type { AppState } from '../state/AppState.js'
 import { getAgentProfile, setAgentProfile } from '../utils/agentProfile.js'
 
@@ -36,28 +36,31 @@ afterAll(() => {
 test.each(['lean', 'standard'] as const)('SDK running-agent messages preserve human skill provenance in %s mode', async profile => {
   setAgentProfile(profile)
   clearCommandQueue()
-  const agentId = 'a0123456789abcdef'
+  const agentId = asAgentId('a0123456789abcdef')
   const input = new Stream<string>()
   let state: AppState = {
     ...getDefaultAppState(),
-    tasks: { [agentId]: { type: 'local_agent', agentId, status: 'running', pendingMessages: [] } as never },
+    tasks: { [agentId]: runningAgentTask(agentId) },
   }
   const getAppState = () => state
   const setAppState = (update: (value: typeof state) => typeof state) => { state = update(state) }
-  const output = __runHeadlessStreamingForTests(new StructuredIO(input), [], [], [], [], (() => undefined) as never, {}, getAppState, setAppState, [], { outputFormat: 'stream-json' })
+  const output = __runHeadlessStreamingForTests(
+    new StructuredIO(input), [], [], [], [], unexpectedToolCall,
+    {}, getAppState, setAppState, [], streamJsonOptions,
+  )
   const iterator = output[Symbol.asyncIterator]()
   async function request(id: string, request: unknown) {
     input.enqueue(JSON.stringify({ type: 'control_request', request_id: id, request }) + '\n')
     while (true) {
       const item = await iterator.next()
-      if (item.done) throw new Error('Missing control response')
-      if (item.value.type === 'control_response') return (item.value as SDKControlResponse).response
+      if (item.done === true) throw new Error('Missing control response')
+      if (item.value.type === 'control_response') return item.value.response
     }
   }
   const child = {
     agentId, getAppState, setAppState, messages: [],
     skillSelectionState: { messages: [createUserMessage({ content: 'Use $old.' })] },
-  } as unknown as ToolUseContext
+  }
   const selects = (name: string) => isExplicitSkillRequest(getSkillSelectionMessages(child), name)
   try {
     expect(await request('select', {

@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,8 +8,11 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
 import type { UIMessage } from '@/types/chat'
 import type { GalleryImage } from '@/components/chat/conversationImageGallery'
+import * as clipboard from '@/lib/clipboard'
+import { TOOL_RESULT_IMAGE_MAX_BYTES } from '@/lib/toolResultContent'
 import { ToolCallBlock } from './ToolCallBlock'
 import { ToolCallGroup } from './ToolCallGroup'
+import { ToolResultBlock } from './ToolResultBlock'
 
 type GalleryImages = GalleryImage[]
 
@@ -183,6 +186,18 @@ describe('ToolCallBlock · images returned by a tool (#1397)', () => {
     expect(screen.getAllByRole('img')).toHaveLength(1)
   })
 
+  it('parses wrapped grep hits without feeding the image data to search', () => {
+    const content = { status: 'completed', content: [{ type: 'text', text: 'src/a.ts:3:const hit = 1' }, IMAGE_BLOCK] }
+    const { container } = render(
+      <ToolCallBlock toolName="Grep" input={{ pattern: 'hit' }} result={{ content, isError: false }} />,
+    )
+    expect(disclosureOf(container)).toHaveTextContent('1 file · 1 match')
+    fireEvent.click(disclosureOf(container))
+    expect(container.querySelector('[data-search-result] mark')).toHaveTextContent('hit')
+    expect(screen.getByRole('img')).toBeVisible()
+    expect(container.innerHTML).not.toContain(MARKER)
+  })
+
   it('still shows a picture that arrives with an error', () => {
     const { container } = render(
       <ToolCallBlock
@@ -227,6 +242,19 @@ describe('ToolCallBlock · images returned by a tool (#1397)', () => {
     expect(screen.getByText('Images not shown: 1')).toBeInTheDocument()
   })
 
+  it('keeps a rejected oversized picture out of the shell transcript', () => {
+    const data = 'A'.repeat(4 * Math.ceil((TOOL_RESULT_IMAGE_MAX_BYTES + 1) / 3))
+    const content = { content: [{ type: 'image', source: { ...IMAGE_BLOCK.source, data } }] }
+    const { container } = render(
+      <ToolCallBlock toolName="Bash" input={{ command: 'plot' }} result={{ content, isError: false }} />,
+    )
+    fireEvent.click(disclosureOf(container))
+    expect(screen.getByText('Images not shown: 1')).toBeVisible()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(container.textContent).not.toContain('No output')
+    expect(container.textContent).not.toContain('AAAAAA')
+  })
+
   it('shows nothing for a call that has not returned', () => {
     const { container } = render(
       <ToolCallBlock toolName="Read" input={{ file_path: '/tmp/pic.png' }} isPending />,
@@ -269,6 +297,123 @@ describe('ToolCallBlock · images returned by a tool (#1397)', () => {
     unmount()
 
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:tool-image-1')
+  })
+})
+
+describe.each(['call', 'standalone'])('tool result text in the %s view', view => {
+  function result(content: unknown, isError = false) {
+    return view === 'call'
+      ? <ToolCallBlock toolName="mcp__shots__take" input={{}} result={{ content, isError }} />
+      : <ToolResultBlock content={content} isError={isError} />
+  }
+
+  beforeEach(() => {
+    vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  async function copy() {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy' })) })
+    const calls = vi.mocked(clipboard.copyTextToClipboard).mock.calls
+    expect(calls).toHaveLength(1)
+    return calls[0]![0]
+  }
+
+  const text = '  中文😀\r\n\tline 2  '
+  const blocks = [{ type: 'text', text }, IMAGE_BLOCK, 'tail', { text: 'end' }]
+  it.each([
+    ['bare blocks', blocks],
+    ['content wrapper', { content: blocks }],
+    ['completed wrapper', { status: 'completed', content: blocks }],
+  ] as const)('shows and copies the same text and image for %s', async (_, content) => {
+    const { container } = render(result(content))
+    expect(container.innerHTML).not.toContain(MARKER)
+    fireEvent.click(disclosureOf(container))
+    expect(container.innerHTML).not.toContain(MARKER)
+    expect(screen.getAllByRole('img')).toHaveLength(1)
+    const copied = await copy()
+    expect(Buffer.byteLength(copied)).toBe(Buffer.byteLength(text + '\ntail\nend'))
+    expect(copied).toBe(text + '\ntail\nend')
+  })
+
+  it('keeps the omission notice and only the text when images are dropped', async () => {
+    const content = { content: ['ok', SVG_BLOCK, ...Array(7).fill(IMAGE_BLOCK)] }
+    const { container } = render(result(content))
+    fireEvent.click(disclosureOf(container))
+    expect(screen.getAllByRole('img')).toHaveLength(6)
+    expect(screen.getByText('Images not shown: 2')).toBeVisible()
+    expect(await copy()).toBe('ok')
+    expect(container.innerHTML).not.toContain(MARKER)
+  })
+
+  it('keeps image-only wrappers out of text and releases the previous picture', () => {
+    const { container, rerender } = render(result({ content: [IMAGE_BLOCK] }))
+    expect(screen.getByRole('img')).toBeVisible()
+    rerender(result({ status: 'completed', content: [SVG_BLOCK] }))
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:tool-image-1')
+    expect(screen.getByText('Images not shown: 1')).toBeVisible()
+    fireEvent.click(disclosureOf(container))
+    expect(container.innerHTML).not.toContain(SVG_BLOCK.source.data)
+    expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull()
+  })
+
+  it('retains a failed capture and its error without copying the image source', async () => {
+    const { container } = render(result({ content: [{ type: 'text', text: 'Capture aborted' }, IMAGE_BLOCK] }, true))
+    fireEvent.click(disclosureOf(container))
+    expect(screen.getByRole('img')).toBeVisible()
+    expect(container.textContent).toContain('Capture aborted')
+    expect(container.innerHTML).not.toContain(MARKER)
+    if (view === 'call') expect(await copy()).toBe('Capture aborted')
+  })
+
+  it.each([
+    ['an ordinary object', { message: 'ok', count: 2 }],
+    ['business fields beside content', { content: [{ type: 'text', text: 'keep' }], id: 17 }],
+    ['an ordinary image record', { type: 'image', name: 'example', data: 'user value' }],
+    ['an array of image records', [{ type: 'image', name: 'catalog', data: 'user value' }]],
+    ['text and business fields', [{ text: 'keep', score: 5 }]],
+    ['an ordinary content object', { content: 'literal', data: MARKER }],
+    ['structured array', [1, false, null, { name: 'row', data: 'QUJD' }]],
+    ['an unrecognized wrapper', { status: 'completed', content: [{ task: 'ok' }] }],
+    ['literal JSON text', '  {"type":"image","source":{"data":"QUJD"}}\r\n'],
+    ['unfinished JSON text', '{"content": ['],
+  ] as const)('preserves %s byte for byte', async (_, content) => {
+    const { container } = render(result(content))
+    fireEvent.click(disclosureOf(container))
+    expect(await copy()).toBe(typeof content === 'string' ? content : JSON.stringify(content, null, 2))
+  })
+
+  it('keeps structured error details around a nested image without its bytes', async () => {
+    const content = { error: 'retry later', code: 429, output: { content: [IMAGE_BLOCK, { type: 'text', text: 'partial' }] } }
+    const { container } = render(result(content))
+    fireEvent.click(disclosureOf(container))
+    const copied = await copy()
+    expect(copied).not.toContain(MARKER)
+    expect(JSON.parse(copied)).toMatchObject({
+      error: 'retry later', code: 429, output: { content: [{ type: 'image' }, { type: 'text', text: 'partial' }] },
+    })
+    expect(container.innerHTML).not.toContain(MARKER)
+  })
+
+  it('retains the diagnostic if a malformed response cannot be serialized', () => {
+    const content = { error: 'Capture aborted', content: [IMAGE_BLOCK], cause: {} }
+    content.cause = content
+    const { container } = render(result(content, true))
+    fireEvent.click(disclosureOf(container))
+    expect(container.textContent).toContain('Capture aborted')
+    expect(container.innerHTML).not.toContain(MARKER)
+  })
+
+  it('keeps unknown rows alongside text, an image and an MCP image in a nested result', async () => {
+    const content = ['partial', IMAGE_BLOCK, { id: 8, content: [{ type: 'image', mimeType: 'image/png', data: MARKER }] }]
+    const { container } = render(result(content))
+    fireEvent.click(disclosureOf(container))
+    const copied = await copy()
+    expect(copied).not.toContain(MARKER)
+    expect(JSON.parse(copied)).toMatchObject(['partial', { type: 'image' }, { id: 8, content: [{ type: 'image' }] }])
+    expect(screen.getAllByRole('img')).toHaveLength(1)
   })
 })
 

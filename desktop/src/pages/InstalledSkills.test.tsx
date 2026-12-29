@@ -1,31 +1,39 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { InstalledSkills } from '@/pages/InstalledSkills'
 import { useSkillStore } from '@/stores/skillStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
+import { api, ApiError } from '@/api/client'
 import { marketApi } from '@/api/market'
 import type { SkillDetail } from '@/types/skill'
 
 vi.mock('@/components/markdown/MarkdownRenderer', () => ({ MarkdownRenderer: () => <div /> }))
 vi.mock('@/components/chat/CodeViewer', () => ({ CodeViewer: () => <div /> }))
-vi.mock('@/api/market', () => ({ marketApi: { uninstall: vi.fn().mockResolvedValue(undefined) } }))
 
 const originalClearSelection = useSkillStore.getState().clearSelection
 const fetchSkills = vi.fn()
+const confirmation = { dirName: 'example', instanceId: 'a'.repeat(64) }
 const detail: SkillDetail = {
-  meta: { name: 'example', displayName: 'Example skill', description: 'Reusable workflow', source: 'user', userInvocable: true, hasDirectory: true, contentLength: 24 },
+  meta: { name: 'example', displayName: 'Example skill', description: 'Reusable workflow', source: 'user', rootFlavor: 'claude', userInvocable: true, hasDirectory: true, contentLength: 24 },
   tree: [], files: [], skillRoot: '/fixture/example',
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.spyOn(marketApi, 'uninstall')
+  vi.spyOn(api, 'post').mockResolvedValue({ ok: true, removedPath: detail.skillRoot, skill: null })
+  vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
   useSettingsStore.setState({ locale: 'en' })
   useSessionStore.setState({ sessions: [], activeSessionId: null })
   useUIStore.setState({ pendingSettingsTab: null })
   useSkillStore.setState({ skills: [detail.meta], selectedSkill: null, selectedSkillContext: null, selectedSkillReturnTab: 'skills', isLoading: false, isDetailLoading: false, error: null, clearSelection: originalClearSelection, fetchSkills })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 function selectSkill(selected = detail, context = '') {
@@ -68,13 +76,161 @@ describe('InstalledSkills', () => {
   it('uninstalls a market skill through the existing confirmation flow and refreshes its project', async () => {
     useSessionStore.setState({ activeSessionId: 'a', sessions: [{ id: 'a', workDir: '/fixture/project' } as never] })
     render(<InstalledSkills />)
-    selectSkill({ ...detail, marketMeta: { id: 'fixture/example', installedAt: '2026-09-14' } as NonNullable<SkillDetail['marketMeta']> }, '/fixture/project')
+    selectSkill({ ...detail, localUninstall: confirmation, marketMeta: {
+      id: 'skillhub:example', slug: 'example', source: 'skillhub', installedAt: '2026-09-14',
+    } }, '/fixture/project')
     fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
-    expect(marketApi.uninstall).not.toHaveBeenCalled()
+    expect(api.post).not.toHaveBeenCalled()
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
-    await waitFor(() => expect(marketApi.uninstall).toHaveBeenCalledWith('fixture/example'))
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall-local', confirmation, expect.anything())
     await waitFor(() => expect(screen.getByRole('searchbox')).toBeInTheDocument())
     expect(fetchSkills).toHaveBeenLastCalledWith('/fixture/project')
+  })
+
+  it('refreshes the current project after a token-confirmed local uninstall', async () => {
+    useSessionStore.setState({ activeSessionId: 'a', sessions: [{ id: 'a', workDir: '/fixture/project' } as never] })
+    render(<InstalledSkills />)
+    const marketMeta = { id: 'clawhub:example', source: 'clawhub', slug: 'example', installedAt: '2026-09-14' }
+    const marketUninstallToken = 'a'.repeat(64)
+    selectSkill({ ...detail, marketMeta, marketUninstallToken }, '/fixture/project')
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    expect(marketApi.uninstall).not.toHaveBeenCalled()
+    expect(api.post).not.toHaveBeenCalled()
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+    await waitFor(() => expect(marketApi.uninstall).toHaveBeenCalledWith(marketMeta.id, {
+      local: true, uninstallToken: marketUninstallToken,
+    }))
+    await waitFor(() => expect(screen.getByRole('searchbox')).toBeInTheDocument())
+    expect(fetchSkills).toHaveBeenLastCalledWith('/fixture/project')
+  })
+
+  const legacy = { id: 'clawhub:example', slug: 'example', source: 'clawhub', installedAt: '2026-09-14' }
+  const alice = { ...detail, marketMeta: { ...legacy, owner: 'alice' }, localUninstall: confirmation }
+  const bob = { ...detail, marketMeta: { ...legacy, owner: 'bob' }, localUninstall: { ...confirmation, instanceId: 'b'.repeat(64) } }
+
+  it('requires a local directory confirmation for a legacy ClawHub install without guessing an owner', async () => {
+    render(<InstalledSkills />)
+    selectSkill({ ...detail, marketMeta: legacy, localUninstall: confirmation })
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveTextContent('This older installation has no publisher on record.')
+    expect(dialog).toHaveTextContent(detail.skillRoot)
+    expect(dialog).not.toHaveTextContent('@')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(api.post).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall-local', confirmation, expect.anything())
+    await waitFor(() => expect(useSkillStore.getState().selectedSkill).toBeNull())
+  })
+
+  it.each([legacy, alice.marketMeta, { ...legacy, source: 'skillhub', id: 'skillhub:example' }])(
+    'keeps the detail readable and warns about an older host without local confirmation for $id', marketMeta => {
+      render(<InstalledSkills />)
+      selectSkill({ ...detail, marketMeta })
+      expect(screen.getByText('Example skill')).toBeInTheDocument()
+      expect(screen.getByText('Uninstall skill')).toBeInTheDocument()
+      expect(screen.getByText(/incompatible host protocol/i)).toBeInTheDocument()
+      expect(screen.queryByTestId('local-skill-uninstall-button')).toBeNull()
+      expect(api.post).not.toHaveBeenCalled()
+    },
+  )
+
+  it('never uses a local confirmation for a different directory', () => {
+    render(<InstalledSkills />)
+    selectSkill({ ...alice, localUninstall: { ...confirmation, dirName: 'other' } })
+    expect(screen.queryByTestId('local-skill-uninstall-button')).toBeNull()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it.each([[409, /version changed/i], [405, /incompatible host protocol/i]] as const)(
+    'keeps the selection on HTTP %s without retrying the unconditional route', async (status, message) => {
+      vi.mocked(api.post).mockRejectedValueOnce(new ApiError(status, { error: 'fixture' }))
+      render(<InstalledSkills />)
+      selectSkill(alice)
+      fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+      await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' })) })
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall-local', confirmation, expect.anything())
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(useSkillStore.getState().selectedSkill).toBe(alice)
+      expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'error', message: expect.stringMatching(message) })
+    },
+  )
+
+  it('drops an open confirmation when an identical skill is reinstalled', () => {
+    render(<InstalledSkills />)
+    selectSkill(alice)
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    selectSkill({ ...alice, localUninstall: bob.localUninstall })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('discards a stale confirmation and does not clear a new selection after removal', async () => {
+    let finish!: () => void
+    vi.mocked(api.post).mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ ok: true, removedPath: detail.skillRoot, skill: null })
+    }))
+    render(<InstalledSkills />)
+    selectSkill(alice)
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    selectSkill(bob)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    selectSkill(alice)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    act(() => {
+      useSkillStore.getState().clearSelection()
+      useSkillStore.setState({ selectedSkill: alice, selectedSkillContext: '' })
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    expect(screen.getByRole('dialog')).toHaveTextContent('@alice')
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall-local', confirmation, expect.anything())
+    selectSkill(bob)
+    fetchSkills.mockClear()
+    await act(async () => { finish() })
+    expect(useSkillStore.getState().selectedSkill).toBe(bob)
+    expect(fetchSkills).not.toHaveBeenCalled()
+  })
+
+  it('binds local removal to the inspected files and drops confirmation when selection changes', async () => {
+    render(<InstalledSkills />)
+    const marketMeta = { id: 'clawhub:example', source: 'clawhub', slug: 'example' }
+    const selected = { ...detail, marketMeta, marketUninstallToken: 'a'.repeat(64) }
+    selectSkill(selected)
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    selectSkill({ ...selected, marketUninstallToken: 'b'.repeat(64) })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+    await waitFor(() => expect(marketApi.uninstall).toHaveBeenCalledWith(marketMeta.id, {
+      local: true, uninstallToken: 'b'.repeat(64),
+    }))
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall', {
+      id: marketMeta.id, local: true, uninstallToken: 'b'.repeat(64),
+    }, expect.anything())
+  })
+
+  it('does not retry an expired host instance with the file token when both are available', async () => {
+    const selected = { ...alice, marketUninstallToken: 'c'.repeat(64) }
+    vi.mocked(api.post).mockRejectedValueOnce(new ApiError(409, { error: 'MARKET_NOT_MANAGED' }))
+    render(<InstalledSkills />)
+    selectSkill(selected)
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' })) })
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall-local', confirmation, expect.anything())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(useSkillStore.getState().selectedSkill).toBe(selected)
+    expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'error', message: expect.stringMatching(/version changed/i) })
+  })
+
+  it('requires the local confirmation even if a host returned a market marker', () => {
+    render(<InstalledSkills />)
+    selectSkill({ ...detail, marketMeta: { id: 'clawhub:example', source: 'clawhub', slug: 'example' } })
+    expect(screen.queryByTestId('local-skill-uninstall-button')).not.toBeInTheDocument()
+    expect(marketApi.uninstall).not.toHaveBeenCalled()
   })
 
   it('never offers arbitrary deletion for non-market skills', () => {

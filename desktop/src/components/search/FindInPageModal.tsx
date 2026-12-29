@@ -16,6 +16,7 @@ import {
 } from './findHighlights'
 import { SearchField } from '@/components/ui/SearchField'
 import { IconButton } from '@/components/ui/IconButton'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { useTranslation } from '../../i18n'
 
 // JS-based scoped find-in-page. We walk text nodes in the document body EXCLUDING the
@@ -206,9 +207,11 @@ export function FindInPageModal({ open, onClose }: Props) {
   }
 
   if (!open) return null
+  const touch = isTouchH5Document()
+  const actionSize = touch ? '2xl' : 'xs'
 
   return createPortal(
-    <div className="fixed right-3 top-3 z-[var(--z-dialog)]" data-find-bar>
+    <div className="fixed right-3 top-3 z-[var(--z-dialog)] max-w-[calc(100vw-1.5rem)]" data-find-bar>
       {/* Highlight colors have to be real CSS declarations (the Custom Highlight
           API takes no class). They use the dedicated search-highlight pair —
           these wash over arbitrary page content, not a brand-soft panel, so
@@ -218,13 +221,13 @@ export function FindInPageModal({ open, onClose }: Props) {
         ::highlight(${FIND_ACTIVE_HIGHLIGHT}) { background-color: var(--color-search-highlight-active); color: var(--color-on-search-highlight-active); }
       `}</style>
       <div
-        className="animate-overlay-in-top flex h-10 items-center gap-1 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] pl-2.5 pr-1.5 shadow-[var(--shadow-dropdown)]"
+        className="animate-overlay-in-top flex min-h-10 items-center gap-1 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] pl-2.5 pr-1.5 shadow-[var(--shadow-dropdown)] [[data-touch-h5]_&]:p-1"
         role="dialog"
         aria-label={t('search.findInPage.title')}
       >
         <SearchField
           ref={inputRef}
-          size="sm"
+          size={touch ? 'xl' : 'sm'}
           containerClassName="w-56 min-w-0"
           value={query}
           onChange={setQuery}
@@ -234,13 +237,13 @@ export function FindInPageModal({ open, onClose }: Props) {
           label={t('search.findInPage.placeholder')}
           onKeyDown={onKeyDown}
         />
-        <span className="min-w-[48px] shrink-0 px-1 text-center font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
+        <span role="status" className="min-w-[48px] shrink-0 px-1 text-center font-mono text-[11px] tabular-nums text-[var(--color-text-secondary)]">
           {count > 0 ? `${activeIndex + 1} / ${count}` : (debouncedQuery.trim() ? '0' : '')}
         </span>
         <IconButton
           icon={<ChevronUp size={14} strokeWidth={1.75} aria-hidden="true" />}
           label={t('search.findInPage.previousMatch')}
-          size="xs"
+          size={actionSize}
           tone="secondary"
           disabled={count === 0}
           onClick={() => step(false)}
@@ -248,7 +251,7 @@ export function FindInPageModal({ open, onClose }: Props) {
         <IconButton
           icon={<ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />}
           label={t('search.findInPage.nextMatch')}
-          size="xs"
+          size={actionSize}
           tone="secondary"
           disabled={count === 0}
           onClick={() => step(true)}
@@ -256,7 +259,7 @@ export function FindInPageModal({ open, onClose }: Props) {
         <IconButton
           icon={<X size={14} strokeWidth={1.75} aria-hidden="true" />}
           label={t('search.findInPage.close')}
-          size="xs"
+          size={actionSize}
           tone="secondary"
           onClick={onClose}
         />

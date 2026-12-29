@@ -1,5 +1,5 @@
 import { Search, X } from 'lucide-react'
-import { forwardRef, type InputHTMLAttributes, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, type InputHTMLAttributes, type KeyboardEvent, type MouseEventHandler, type ReactNode } from 'react'
 
 import { Field } from './Field'
 import { cx } from '@/lib/cx'
@@ -26,7 +26,7 @@ export type SearchFieldProps =
      * translated, distinct name, so it has to ask for one.
      */
     clearLabel: string
-    onClear?: () => void
+    onClear?: MouseEventHandler<HTMLButtonElement>
     /** Overrides the magnifier. */
     icon?: ReactNode
     containerClassName?: string
@@ -82,6 +82,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
   'aria-describedby': describedBy,
   ...props
 }: SearchFieldProps, ref) {
+  const large = size === 'xl'
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (onNavigate && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
@@ -130,24 +131,28 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
               '[&::-webkit-search-cancel-button]:appearance-none',
               FIELD_SIZE_CLASSES[size],
               TEXT_INSET[size],
-              clearable && value ? 'pr-8' : '',
+              clearable && value && (large ? 'pr-12' : 'pr-8'),
               className,
             )}
             {...props}
           />
           {clearable && value && (
             <IconButton
-              size="2xs"
+              size={large ? '2xl' : '2xs'}
               shape="circle"
               tone="muted"
               label={clearLabel}
               showTooltip={false}
               disabled={disabled}
-              icon={<X size={12} strokeWidth={1.75} />}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2"
-              onClick={() => {
+              icon={<X size={large ? 16 : 12} strokeWidth={1.75} />}
+              className={cx('absolute top-1/2 -translate-y-1/2', large ? 'right-0' : 'right-1.5')}
+              onMouseDown={event => {
+                // Keep an active editor focused through the pointer click.
+                if (event.currentTarget.ownerDocument.activeElement?.id === control.id) event.preventDefault()
+              }}
+              onClick={event => {
                 onChange('')
-                onClear?.()
+                onClear?.(event)
               }}
             />
           )}

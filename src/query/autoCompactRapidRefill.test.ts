@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import type { Tool, ToolUseContext } from '../Tool.js'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { buildTool, type ToolUseContext } from '../Tool.js'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
 import type { QueryParams } from '../query.js'
 
 let query: typeof import('../query.js')['query']
@@ -70,33 +72,18 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true })
 })
 
-const readTool = {
+const readTool = buildTool({
   name: 'FixtureRead', inputSchema: z.object({}), maxResultSizeChars: 1000,
   isConcurrencySafe: () => true, isReadOnly: () => true, isEnabled: () => true,
   userFacingName: () => 'read', description: async () => 'fixture',
+  prompt: async () => 'Run the fixture tool',
+  renderToolUseMessage: () => null,
   call: async () => ({ data: 'small file' }),
   mapToolResultToToolResultBlockParam: (data: string, id: string) => ({ type: 'tool_result', tool_use_id: id, content: data }),
-} as unknown as Tool
+})
 
 function context(): ToolUseContext {
-  let state = getDefaultAppState()
-  return {
-    options: {
-      commands: [], debug: false, mainLoopModel: 'custom-100k', tools: [readTool],
-      verbose: false, thinkingConfig: { type: 'disabled' },
-      mcpClients: [], mcpResources: {}, isNonInteractiveSession: true,
-      agentDefinitions: { activeAgents: [], allAgents: [] },
-    },
-    abortController: new AbortController(),
-    readFileState: new Map(),
-    getAppState: () => state,
-    setAppState: update => { state = update(state) },
-    setInProgressToolUseIDs: () => {},
-    setResponseLength: () => {},
-    updateFileHistoryState: () => {},
-    updateAttributionState: () => {},
-    messages: [],
-  } as ToolUseContext
+  return createToolUseContext(getDefaultAppState(), { mainLoopModel: 'custom-100k', tools: [readTool] })
 }
 
 const THRESHOLD = 67_000 // custom-100k: 100K - 20K summary reserve - 13K buffer
@@ -110,12 +97,7 @@ function providerAssistant(content: Parameters<typeof messagesModule.createAssis
 }
 
 function usageFor(promptTokens: number) {
-  return {
-    input_tokens: promptTokens,
-    output_tokens: 200,
-    cache_creation_input_tokens: 0,
-    cache_read_input_tokens: 0,
-  } as never
+  return normalizeUsage({ input_tokens: promptTokens, output_tokens: 200 })
 }
 
 // Uses the production decision on the real loop messages; only the summary

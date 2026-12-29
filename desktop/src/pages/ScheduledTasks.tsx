@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { Info } from 'lucide-react'
 import { useTaskStore } from '../stores/taskStore'
 import { useUIStore } from '../stores/uiStore'
@@ -12,13 +12,13 @@ import { TaskEmptyState } from '../components/tasks/TaskEmptyState'
 import { NewTaskModal } from '../components/tasks/NewTaskModal'
 
 export function ScheduledTasks() {
-  const { tasks, fetchTasks, isLoading, error } = useTaskStore()
+  const { tasks, fetchTasks, loaded, isLoading, error } = useTaskStore()
   const { activeModal, openModal, closeModal } = useUIStore()
   const t = useTranslation()
-  const [initialized, setInitialized] = useState(false)
+  const createButton = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
-    fetchTasks().then(() => setInitialized(true))
+    void fetchTasks()
   }, [fetchTasks])
 
   return (
@@ -47,7 +47,7 @@ export function ScheduledTasks() {
             </p>
           </div>
           {/* The label carries its own "+", so no icon beside it. */}
-          <Button size="base" className="shrink-0" onClick={() => openModal('new-task')}>{t('tasks.newTask')}</Button>
+          <Button ref={createButton} size="base" className="shrink-0" onClick={() => openModal('new-task')}>{t('tasks.newTask')}</Button>
         </header>
 
         {/* Desktop-online notice: a standing condition, not a fault, so it is
@@ -59,23 +59,23 @@ export function ScheduledTasks() {
 
         {/* Content */}
         <div className="mt-5">
-          {!initialized && isLoading ? (
-            <div className="flex items-center justify-center py-16">
-              <Spinner size={20} tone="brand" label={t('common.loading')} />
-            </div>
-          ) : error && tasks.length === 0 ? (
-            // Without this the store's error falls through to the empty state,
-            // so a failed load reads as "you have no tasks".
+          {error && (
             <ErrorState
-              title={t('common.error')}
+              title={tasks.length ? t('scheduledPage.refreshFailed') : t('common.error')}
               detail={error}
               onRetry={() => void fetchTasks()}
               retryLabel={t('common.retry')}
+              className="mb-4 [overflow-wrap:anywhere]"
             />
-          ) : tasks.length === 0 ? (
+          )}
+          {tasks.length > 0 ? (
+            <TaskList tasks={tasks} createButton={createButton} />
+          ) : isLoading || (!loaded && !error) ? (
+            <div className="flex items-center justify-center py-16">
+              <Spinner size={20} tone="brand" label={t('common.loading')} />
+            </div>
+          ) : !error && (
             <TaskEmptyState onCreateTask={() => openModal('new-task')} />
-          ) : (
-            <TaskList tasks={tasks} />
           )}
         </div>
       </div>

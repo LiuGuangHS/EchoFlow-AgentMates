@@ -102,7 +102,11 @@ test('without the bundled workspace both devices keep the native home, settings 
     const button = tree => find(tree, 'Button', '在本机使用')
     assert.equal(button(render()), undefined)
     let starts = 0
-    app.startPhone = () => starts++
+    app.startPhone = async () => {
+      starts++
+      return true
+    }
+    require('expo-router').router.dismissTo = target => navigation.push(target)
     const view = render()
     assert.ok(find(view, 'Button', '扫码连接'))
     assert.ok(find(view, 'Button', '手动输入地址'))
@@ -177,8 +181,9 @@ test('without the bundled workspace both devices keep the native home, settings 
     assert.match(switcher(remote).props.accessibilityLabel, /书房电脑.*切换设备/)
     switcher(remote).props.onPress()
     assert.deepEqual(navigation, ['/hosts', '/hosts'])
-    find(remote, 'Button', '返回本机').props.onPress()
+    await find(remote, 'Button', '返回本机').props.onPress()
     assert.equal(starts, 2)
+    assert.deepEqual(navigation, ['/hosts', '/hosts', '/'])
     delete app.startPhone
     assert.equal(find(home.render(), 'Button', '返回本机'), undefined)
     entry.dispose()

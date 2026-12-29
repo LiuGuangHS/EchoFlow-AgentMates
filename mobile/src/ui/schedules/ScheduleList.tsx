@@ -5,7 +5,7 @@ import { router } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
 import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask } from '../../core/operations'
-import { latestByTask, type RunSummary } from '../../core/schedulesView'
+import { latestByTask, taskIsActive, type RunSummary } from '../../core/schedulesView'
 import { useFocusedResource } from '../../core/useFocusedResource'
 import {
   Button,
@@ -56,12 +56,14 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
   const tasks = resource.value?.tasks
   const runs = useMemo(() => latestByTask(resource.value?.runs ?? []), [resource.value])
   const server = useMemo(
-    () => new Map((tasks ?? []).map((task) => [task.id, task.enabled !== false])),
+    () => new Map((tasks ?? [])
+      .filter((task) => task.scheduleState !== 'completed')
+      .map((task) => [task.id, taskIsActive(task)])),
     [tasks]
   )
   const switches = usePendingSwitches(server)
   const toggle = (task: ScheduledTask, value: boolean) => {
-    if (!client) return
+    if (!client || !switches.canToggle(task.id)) return
     void resource.run(async (signal) => {
       switches.set(task.id, value)
       try {
@@ -117,7 +119,7 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
                     task={task}
                     phoneProject={phoneProject}
                     run={runs.get(task.id)}
-                    enabled={switches.value(task.id, task.enabled !== false)}
+                    enabled={switches.value(task.id)}
                     now={new Date(now)}
                     disabled={resource.busy || !client}
                     onOpen={() =>

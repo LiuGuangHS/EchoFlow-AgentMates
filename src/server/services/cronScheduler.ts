@@ -15,7 +15,7 @@ import { assertHeld, replaceLockedFile, type LockLease } from '../../utils/lockf
 import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, unwatchFile, watch, watchFile, type FSWatcher } from 'node:fs'
 import * as path from 'path'
 import * as os from 'os'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
@@ -30,6 +30,7 @@ import { SessionService } from './sessionService.js'
 import { resolveClaudeCodeRuntimePath } from './claudeCodeRuntimeService.js'
 import { sendTaskNotification } from './notificationService.js'
 import { ProviderService } from './providerService.js'
+import { hahaOAuthService } from './hahaOAuthService.js'
 import { SettingsService } from './settingsService.js'
 import { stripBOM } from '../../utils/jsonRead.js'
 import { isProviderManagedEnvVar } from '../../utils/managedEnvConstants.js'
@@ -569,6 +570,7 @@ type TaskExecutionOptions = { createSession?: boolean; onStarted?: () => void; a
 
 export class CronScheduler {
   private intervalId: ReturnType<typeof setInterval> | null = null
+  private cancelActivation?: () => void
   private sessionTasks = new Map<string, AbortController>()
   private sessionTaskPromises = new Set<Promise<TaskRun | undefined>>()
   private standaloneTaskPromises = new Map<string, Promise<TaskRun>>()
@@ -602,10 +604,23 @@ export class CronScheduler {
     if (generation === this.stopGeneration && tasks.some(task => task.execution)) this.start()
   }
 
+  // A queued tick or a manual request can outlive the startup watcher.
+  private pendingInstallMarker(): string | undefined {
+    if (this.intervalId) return
+    const marker = process.env.ECHOFLOW_STANDALONE_INSTALL_MARKER
+    if (marker && existsSync(marker)) return marker
+  }
+
   /** Start the scheduler (called on server boot). */
   start(): void {
     if (migrationMaintenance.isActive) return
-    if (this.intervalId) return // already running
+    if (this.intervalId || this.cancelActivation) return
+    const marker = this.pendingInstallMarker()
+    if (marker) {
+      // Keep recovery and the first scan behind the installer's health check.
+      this.waitForActivation(marker)
+      return
+    }
     console.log('[CronScheduler] Starting — checking every 60 s')
     // Clean up stale "running" entries left by previously crashed processes
     migrationMaintenance.track(this.cleanupStaleRuns()).catch((err) =>
@@ -617,9 +632,42 @@ export class CronScheduler {
     this.tick()
   }
 
+  private waitForActivation(marker: string): void {
+    let watcher: FSWatcher | undefined
+    const cancel = () => {
+      this.cancelActivation = undefined
+      if (watcher) watcher.close()
+      else unwatchFile(marker, activate)
+    }
+    const activate = () => {
+      if (this.cancelActivation !== cancel || existsSync(marker)) return
+      cancel()
+      this.start()
+    }
+    const fallback = () => {
+      if (this.cancelActivation !== cancel) return
+      watcher?.close()
+      watcher = undefined
+      // A failed directory watch is not an activation signal.
+      watchFile(marker, { interval: 500, persistent: false }, activate)
+      activate()
+    }
+    this.cancelActivation = cancel
+    try {
+      watcher = watch(path.dirname(marker))
+      watcher.on('change', activate)
+      watcher.once('error', fallback)
+    } catch {
+      fallback()
+      return
+    }
+    activate() // The installer may have finished while we registered the watcher.
+  }
+
   /** Stop the scheduler and kill any running task processes. */
   stop(): void {
     this.stopGeneration++
+    this.cancelActivation?.()
     const wasRunning = this.intervalId !== null || this.hasActiveWork()
     if (!wasRunning) return
 
@@ -641,7 +689,7 @@ export class CronScheduler {
 
   /** One tick of the scheduler — evaluate all tasks against the current time. */
   async tick(now = new Date()): Promise<void> {
-    if (migrationMaintenance.isActive) return
+    if (migrationMaintenance.isActive || this.cancelActivation || this.pendingInstallMarker()) return
     const generation = this.stopGeneration
     try {
       if (this.pendingReceipts.size) await migrationMaintenance.track(this.repairPendingReceipts())
@@ -729,6 +777,9 @@ export class CronScheduler {
    */
   executeTask(task: CronTask, options: TaskExecutionOptions = {}): Promise<TaskRun> {
     if (migrationMaintenance.isActive) return Promise.reject(new Error('Data migration is in progress'))
+    if (this.cancelActivation || this.pendingInstallMarker()) {
+      return Promise.reject(new ApiError(503, 'Waiting for standalone activation', 'SCHEDULED_TASK_UNAVAILABLE'))
+    }
     if (task.execution) return migrationMaintenance.track(this.launchSessionTask(task, new Date().toISOString(), options).then(run => {
       if (!run) throw ApiError.conflict('Scheduled task changed or this occurrence was already claimed')
       return run
@@ -767,6 +818,7 @@ export class CronScheduler {
 
   async stopAndWait(): Promise<void> {
     this.stopGeneration++
+    this.cancelActivation?.()
     for (const controller of this.sessionTasks.values()) controller.abort(new Error('Data migration is in progress'))
     await Promise.allSettled([...this.sessionTaskPromises])
     const entries = [...this.runningTasks.values()]
@@ -1225,6 +1277,9 @@ export class CronScheduler {
         ...additionalDirectories.flatMap(directory => ['--add-dir', directory]),
         ...this.getRuntimeArgs(task),
       ])
+      if (!hahaOAuthService.syncDesktopOAuthEnv(childEnv)) {
+        throw ApiError.conflict('Claude OAuth login changed before the scheduled launch')
+      }
       assertHeld()
       proc = Bun.spawn(cliArgs, buildCronTaskSpawnOptions(workDir, childEnv))
     } catch (error) {
@@ -1398,6 +1453,7 @@ export class CronScheduler {
     const cleanEnv = await getProcessEnvWithTerminalShellEnvironment()
     delete cleanEnv.CLAUDE_CODE_OAUTH_TOKEN
     delete cleanEnv.CLAUDE_CODE_ACCOUNT_UUID
+    delete cleanEnv.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
     deleteEnvWithLegacy(cleanEnv, 'AGENT_TEAMS_ENABLED')
 
     if (this.shouldStripInheritedProviderEnv(task.providerId)) {
@@ -1434,6 +1490,9 @@ export class CronScheduler {
       cleanEnv,
     )
     const agentTeamsEnabled = await new SettingsService().getAgentTeamsEnabled()
+    const officialOAuthEnv = this.shouldMarkManagedOAuth(task.providerId)
+      ? await hahaOAuthService.prepareDesktopOAuthEnv(cleanEnv)
+      : undefined
 
     return {
       ...cleanEnv,
@@ -1450,9 +1509,7 @@ export class CronScheduler {
           }
         : {}),
       ...(explicitProviderEnv ?? {}),
-      ...(this.shouldMarkManagedOAuth(task.providerId)
-        ? await this.buildOfficialOAuthEnv()
-        : {}),
+      ...officialOAuthEnv,
       ...networkEnv,
       ...attributionHeaderEnv,
     }
@@ -1514,27 +1571,6 @@ export class CronScheduler {
     } catch {
       return true
     }
-  }
-
-  private async buildOfficialOAuthEnv(): Promise<Record<string, string>> {
-    const env: Record<string, string> = {
-      CLAUDE_CODE_ENTRYPOINT: 'claude-desktop',
-    }
-    try {
-      const { hahaOAuthService } = await import('./hahaOAuthService.js')
-      const token = await hahaOAuthService.ensureFreshAccessToken()
-      if (token) {
-        env.CLAUDE_CODE_OAUTH_TOKEN = token
-        const accountUuid = await hahaOAuthService.getAccountUuid(token)
-        if (accountUuid) env.CLAUDE_CODE_ACCOUNT_UUID = accountUuid
-      }
-    } catch (err) {
-      console.error(
-        '[cronScheduler] ensureFreshAccessToken failed:',
-        err instanceof Error ? err.message : err,
-      )
-    }
-    return env
   }
 
   // ─── Cleanup ───────────────────────────────────────────────────────────────

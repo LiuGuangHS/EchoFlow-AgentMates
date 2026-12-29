@@ -11,6 +11,7 @@ import {
   Settings,
 } from 'lucide-react'
 import { ToolCallBlock, formatDuration, type ToolCallChrome } from './ToolCallBlock'
+import { extractTextContent as toolResultText } from './ToolResultBlock'
 import { ActivityGroup, ToolTimeline } from './ActivityGroup'
 import { ThinkingBlock } from './ThinkingBlock'
 import {
@@ -31,9 +32,9 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Modal } from '@/components/ui/Modal'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
-import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useTabStore } from '../../stores/tabStore'
+import { memorySettingsLink } from '@/lib/memoryNavigation'
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
-import { useUIStore } from '../../stores/uiStore'
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import { AGENT_LIFECYCLE_TYPES } from '../../types/team'
 
@@ -396,6 +397,8 @@ function MemoryToolActivityGroup({
     ? 'chat.memorySavedFromToolsTitle'
     : 'chat.memoryReferencedTitle'
   const visibleFiles = activity.files.slice(0, 4)
+  const openMemorySettings = memorySettingsLink()
+  const FileRow = openMemorySettings ? 'button' : 'div'
   const hiddenCount = Math.max(0, activity.files.length - visibleFiles.length)
 
   return (
@@ -430,15 +433,15 @@ function MemoryToolActivityGroup({
           <div className="border-t border-[var(--color-border)] px-3 py-2.5">
             <div className="space-y-1.5">
               {visibleFiles.map((file) => (
-                <button
+                <FileRow
                   key={file.path}
-                  type="button"
+                  type={openMemorySettings ? 'button' : undefined}
                   title={file.path}
-                  onClick={() => openMemorySettings(file.path)}
-                  className="group flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+                  onClick={openMemorySettings && (() => openMemorySettings(file.path))}
+                  className={`group flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left ${openMemorySettings ? 'transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]' : ''}`}
                 >
                   <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--color-memory-border)] bg-[var(--color-memory-icon-bg)] text-[var(--color-text-tertiary)] group-hover:text-[var(--color-memory-accent)]">
-                    <Settings size={12} strokeWidth={2} aria-hidden="true" />
+                    {openMemorySettings ? <Settings size={12} strokeWidth={2} aria-hidden="true" /> : <BookMarked size={12} aria-hidden="true" />}
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -457,7 +460,7 @@ function MemoryToolActivityGroup({
                       </span>
                     ) : null}
                   </span>
-                </button>
+                </FileRow>
               ))}
               {hiddenCount > 0 ? (
                 <div className="px-2 py-1 text-[12px] text-[var(--color-text-tertiary)]">
@@ -937,13 +940,6 @@ function ToolCallTree({
   )
 }
 
-function openMemorySettings(path?: string) {
-  const ui = useUIStore.getState()
-  if (path) ui.setPendingMemoryPath(path)
-  ui.setPendingSettingsTab('memory')
-  useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
-}
-
 function getMemoryToolActivity(
   toolCalls: ToolCall[],
   resultMap: Map<string, ToolResult>,
@@ -1159,7 +1155,9 @@ function formatRecentToolUseSummary(
 }
 
 function getAgentErrorSummary(content: unknown): string {
-  const text = extractTextContent(content).replace(/\s+/g, ' ').trim()
+  const record = content && typeof content === 'object' ? content as Record<string, unknown> : null
+  const reason = record && (getStringField(record, 'error') || getStringField(record, 'message'))
+  const text = (reason || extractTextContent(content)).replace(/\s+/g, ' ').trim()
   if (!text) return ''
   if (text.includes(`Agent type 'Explore' not found`)) {
     return 'Explore agent unavailable in this session'
@@ -1355,30 +1353,14 @@ function isAgentLifecycleResult(content: unknown): boolean {
 }
 
 function extractTextContent(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (Array.isArray(content)) {
-    return content
-      .map((chunk) => {
-        if (typeof chunk === 'string') return chunk
-        if (chunk && typeof chunk === 'object' && 'text' in chunk) {
-          return typeof chunk.text === 'string' ? chunk.text : ''
-        }
-        return ''
-      })
-      .filter(Boolean)
-      .join('\n')
+  // Completed Agent results carry the prompt and usage alongside the reply.
+  // Only the reply belongs in the agent summary and its result dialog.
+  if (
+    content && typeof content === 'object' && 'agentId' in content &&
+    'status' in content && content.status === 'completed' &&
+    'content' in content && Array.isArray(content.content)
+  ) {
+    return toolResultText(content.content, 0)
   }
-  if (content && typeof content === 'object') {
-    if (
-      'status' in content &&
-      (content as Record<string, unknown>).status === 'completed' &&
-      Array.isArray((content as Record<string, unknown>).content)
-    ) {
-      return extractTextContent((content as Record<string, unknown>).content)
-    }
-    }
-  if (content && typeof content === 'object') {
-    return JSON.stringify(content)
-  }
-  return ''
+  return toolResultText(content, 0)
 }

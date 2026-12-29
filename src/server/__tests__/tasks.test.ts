@@ -6,9 +6,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import * as os from 'os'
+import type { Task } from '../../utils/tasks.js'
 import { TaskService } from '../services/taskService.js'
 
-const taskFixture = (overrides: Record<string, unknown>) => ({
+const taskFixture = (overrides: Partial<Task>): Task => ({
   id: '1',
   subject: 'Test task',
   description: '',
@@ -17,6 +18,13 @@ const taskFixture = (overrides: Record<string, unknown>) => ({
   blockedBy: [],
   ...overrides,
 })
+
+const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
+
+function restoreConfigDir() {
+  if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = originalConfigDir
+}
 
 async function rmWithRetry(targetPath: string): Promise<void> {
   await fs.rm(targetPath, {
@@ -40,8 +48,8 @@ describe('TaskService', () => {
   })
 
   afterEach(async () => {
-    await fs.rm(tmpDir, { recursive: true, force: true })
-    delete process.env.CLAUDE_CONFIG_DIR
+    restoreConfigDir()
+    await rmWithRetry(tmpDir)
   })
 
   it('should return empty list when no tasks dir', async () => {
@@ -107,10 +115,17 @@ describe('TaskService', () => {
     expect(task!.status).toBe('completed')
   })
 
-  it('should return null for unknown task', async () => {
+  it('should return null for unknown task until it appears in the requested list', async () => {
     const svc = new TaskService()
-    const task = await svc.getTask('nonexistent')
-    expect(task).toBeNull()
+    const lookup = () => svc.getTask('default-list', 'task-1')
+    expect(await lookup()).toBeNull()
+
+    const tasksDir = path.join(tmpDir, 'tasks', 'default-list')
+    await fs.mkdir(tasksDir, { recursive: true })
+    await fs.writeFile(path.join(tasksDir, 'task-1.json'), JSON.stringify(taskFixture({ id: 'task-1' })))
+    expect(await lookup()).toMatchObject({ id: 'task-1', taskListId: 'default-list' })
+    expect(await svc.getTask('default-list', 'nonexistent')).toBeNull()
+    expect(await svc.getTask('another-list', 'task-1')).toBeNull()
   })
 
   it('should skip invalid JSON files gracefully', async () => {
@@ -129,7 +144,7 @@ describe('TaskService', () => {
 // ============================================================================
 
 describe('Tasks API', () => {
-  let server: any
+  let server: ReturnType<typeof import('../serverRuntime.js').startServer>
   let baseUrl: string
   let tmpDir: string
 
@@ -144,11 +159,14 @@ describe('Tasks API', () => {
   })
 
   afterEach(async () => {
-    server?.stop(true)
-    const { stopServerRuntimeForShutdown } = await import('../../server/serverRuntime.js')
-    await stopServerRuntimeForShutdown()
-    await rmWithRetry(tmpDir)
-    delete process.env.CLAUDE_CONFIG_DIR
+    try {
+      server?.stop(true)
+      const { stopServerRuntimeForShutdown } = await import('../../server/serverRuntime.js')
+      await stopServerRuntimeForShutdown()
+    } finally {
+      restoreConfigDir()
+      await rmWithRetry(tmpDir)
+    }
   })
 
   it('should return empty tasks list', async () => {

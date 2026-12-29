@@ -174,12 +174,38 @@ describe('MarketSkillDetail', () => {
 
   it('offers uninstall instead once installed', () => {
     const onRequestUninstall = vi.fn()
-    setStore({ detail: makeDetail({ installState: 'installed' }) })
+    setStore({ selectedOwner: 'ada', detail: makeDetail({
+      installState: 'installed', installedInfo: { dirName: 'weather', owner: 'ada', uninstallToken: 'a'.repeat(64) },
+    }) })
     render(<MarketSkillDetail onRequestInstall={vi.fn()} onRequestUninstall={onRequestUninstall} />)
 
     expect(screen.queryByTestId('market-install-button')).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('market-uninstall-button'))
-    expect(onRequestUninstall).toHaveBeenCalledWith('skill-1')
+    expect(onRequestUninstall).toHaveBeenCalledWith('skill-1', 'ada')
+  })
+
+  it.each([undefined, 'bob'])('hides uninstall if the installed author is %s instead of ada', owner => {
+    setStore({ selectedOwner: 'ada', detail: makeDetail({
+      installState: 'installed', installedInfo: { dirName: 'weather', owner },
+    }) })
+    render(<MarketSkillDetail onRequestInstall={vi.fn()} onRequestUninstall={vi.fn()} />)
+    expect(screen.queryByTestId('market-uninstall-button')).toBeNull()
+  })
+
+  it('requires both the selected publisher and a proof, even when one already matches', () => {
+    setStore({ selectedOwner: 'ada', detail: makeDetail({
+      installState: 'installed', installedInfo: { dirName: 'weather', owner: 'ada' },
+    }) })
+    render(<MarketSkillDetail onRequestInstall={vi.fn()} onRequestUninstall={vi.fn()} />)
+    expect(screen.queryByTestId('market-uninstall-button')).toBeNull()
+  })
+
+  it('rejects a proof for a different installed publisher', () => {
+    setStore({ selectedOwner: 'ada', detail: makeDetail({
+      installState: 'installed', installedInfo: { dirName: 'weather', owner: 'bob', uninstallToken: 'b'.repeat(64) },
+    }) })
+    render(<MarketSkillDetail onRequestInstall={vi.fn()} onRequestUninstall={vi.fn()} />)
+    expect(screen.queryByTestId('market-uninstall-button')).toBeNull()
   })
 
   it('disables the action and shows a spinner while installing', () => {

@@ -6,18 +6,17 @@ import type { AgentColorName } from '../../../../tools/AgentTool/agentColorManag
 import { ConfigurableShortcutHint } from '../../../ConfigurableShortcutHint.js';
 import { Byline } from '../../../design-system/Byline.js';
 import { KeyboardShortcutHint } from '../../../design-system/KeyboardShortcutHint.js';
-import { useWizard } from '../../../wizard/index.js';
 import { WizardDialogLayout } from '../../../wizard/WizardDialogLayout.js';
 import { ColorPicker } from '../../ColorPicker.js';
-import type { AgentWizardData } from '../types.js';
-export function ColorStep() {
+import type { AgentStepProps } from '../types.js';
+export function ColorStep(props: AgentStepProps): ReactNode {
   const $ = _c(14);
   const {
     goNext,
     goBack,
     updateWizardData,
     wizardData
-  } = useWizard();
+  } = props;
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = {
@@ -30,21 +29,23 @@ export function ColorStep() {
   useKeybinding("confirm:no", goBack, t0);
   let t1;
   if ($[1] !== goNext || $[2] !== updateWizardData || $[3] !== wizardData.agentType || $[4] !== wizardData.location || $[5] !== wizardData.selectedModel || $[6] !== wizardData.selectedTools || $[7] !== wizardData.systemPrompt || $[8] !== wizardData.whenToUse) {
-    t1 = color => {
+    t1 = (color: AgentColorName | undefined) => {
+      const { agentType, whenToUse, systemPrompt, selectedTools, location } = wizardData;
+      if (!agentType || !whenToUse || !systemPrompt || !location) return;
       updateWizardData({
         selectedColor: color,
         finalAgent: {
-          agentType: wizardData.agentType,
-          whenToUse: wizardData.whenToUse,
-          getSystemPrompt: () => wizardData.systemPrompt,
-          tools: wizardData.selectedTools,
+          agentType,
+          whenToUse,
+          rawSystemPrompt: systemPrompt,
+          getSystemPrompt: () => systemPrompt,
+          rawTools: selectedTools,
+          tools: selectedTools,
           ...(wizardData.selectedModel ? {
             model: wizardData.selectedModel
           } : {}),
-          ...(color ? {
-            color: color as AgentColorName
-          } : {}),
-          source: wizardData.location
+          ...(color ? { color } : {}),
+          source: location
         }
       });
       goNext();

@@ -41,7 +41,11 @@ import { logMCPDebug } from '../../utils/log.js'
 import { getPlatform } from '../../utils/platform.js'
 import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import { clearKeychainCache } from '../../utils/secureStorage/macOsKeychainHelpers.js'
-import type { SecureStorageData } from '../../utils/secureStorage/types.js'
+import type {
+  McpOAuthClientConfig,
+  SecureStorage,
+  SecureStorageData,
+} from '../../utils/secureStorage/types.js'
 import { sleep } from '../../utils/sleep.js'
 import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
 import { logEvent } from '../analytics/index.js'
@@ -483,26 +487,60 @@ async function revokeToken({
   }
 }
 
+// Keep extensions from the same issuer, but drop the large, re-fetchable
+// metadata blobs from both legacy records and fresh discovery responses.
+function compactDiscoveryState(
+  state: OAuthDiscoveryState,
+  previous?: OAuthDiscoveryState,
+) {
+  const sameIssuer = previous?.authorizationServerUrl === state.authorizationServerUrl
+  const compact = {
+    ...(sameIssuer ? previous : undefined),
+    ...state,
+    resourceMetadataUrl: state.resourceMetadataUrl,
+  }
+  delete compact.authorizationServerMetadata
+  delete compact.resourceMetadata
+  return compact
+}
+
+// Registration and token exchange require a durable result. Optional discovery
+// and step-up caches can still fall back to probing the server.
+function saveMcpCredentials(storage: SecureStorage, data: SecureStorageData): void {
+  if (!storage.update(data).success) {
+    throw new Error('Failed to save MCP OAuth credentials')
+  }
+}
+
 /**
  * Revokes tokens on the OAuth server if a revocation endpoint is available.
  * Per RFC 7009, we revoke the refresh token first (the long-lived credential),
  * then the access token. Revoking the refresh token prevents generation of new
  * access tokens and many servers implicitly invalidate associated access tokens.
+ * Clear-only callers receive false if the grant changed or the write failed.
+ * Re-authentication rejects in those cases so the next flow cannot clear
+ * a replacement registration.
  */
 export async function revokeServerTokens(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   { preserveStepUpState = false }: { preserveStepUpState?: boolean } = {},
-): Promise<void> {
+): Promise<boolean> {
   const storage = getSecureStorage()
-  const existingData = storage.read()
-  if (!existingData?.mcpOAuth) return
-
   const serverKey = getServerKey(serverName, serverConfig)
-  const tokenData = existingData.mcpOAuth[serverKey]
+  clearKeychainCache()
+  let data = storage.read()
+  const tokenData = data?.mcpOAuth?.[serverKey]
+  if (!tokenData) return true
+
+  function localFailure(message: string): false {
+    logMCPDebug(serverName, message)
+    if (preserveStepUpState) throw new Error(message)
+    return false
+  }
 
   // Attempt server-side revocation if there are tokens to revoke (best-effort)
-  if (tokenData?.accessToken || tokenData?.refreshToken) {
+  if (tokenData.accessToken || tokenData.refreshToken) {
     try {
       // For XAA (and any PRM-discovered auth), the AS is at a different host
       // than the MCP URL — use the persisted discoveryState if we have it.
@@ -593,67 +631,96 @@ export async function revokeServerTokens(
       // Log error but don't throw - revocation is best-effort
       logMCPDebug(serverName, `Failed to revoke tokens: ${errorMessage(error)}`)
     }
+    // Another process can replace the grant during discovery or revocation.
+    // Compare and merge against the same uncached snapshot without yielding.
+    clearKeychainCache()
+    data = storage.read()
   } else {
     logMCPDebug(serverName, 'No tokens to revoke')
   }
 
-  // Always clear local tokens, regardless of server-side revocation result.
-  clearServerTokensFromLocalStorage(serverName, serverConfig)
-
-  // When re-authenticating, preserve step-up auth state (scope + discovery)
-  // so the next performMCPOAuthFlow can use cached scope instead of
-  // re-probing. For "Clear Auth" (default), wipe everything.
+  const current = data?.mcpOAuth?.[serverKey]
   if (
-    preserveStepUpState &&
-    tokenData &&
-    (tokenData.stepUpScope || tokenData.discoveryState)
+    !current ||
+    current.accessToken !== tokenData.accessToken ||
+    current.refreshToken !== tokenData.refreshToken ||
+    current.expiresAt !== tokenData.expiresAt ||
+    current.scope !== tokenData.scope ||
+    current.clientId !== tokenData.clientId ||
+    current.clientSecret !== tokenData.clientSecret ||
+    current.discoveryState?.authorizationServerUrl !==
+      tokenData.discoveryState?.authorizationServerUrl
   ) {
-    const freshData = storage.read() || {}
-    const updatedData: SecureStorageData = {
-      ...freshData,
-      mcpOAuth: {
-        ...freshData.mcpOAuth,
-        [serverKey]: {
-          ...freshData.mcpOAuth?.[serverKey],
-          serverName,
-          serverUrl: serverConfig.url,
-          accessToken: freshData.mcpOAuth?.[serverKey]?.accessToken ?? '',
-          expiresAt: freshData.mcpOAuth?.[serverKey]?.expiresAt ?? 0,
-          ...(tokenData.stepUpScope
-            ? { stepUpScope: tokenData.stepUpScope }
-            : {}),
-          ...(tokenData.discoveryState
-            ? {
-                // Strip legacy bulky metadata fields here too so users with
-                // existing overflowed blobs recover on next re-auth (#30337).
-                discoveryState: {
-                  authorizationServerUrl:
-                    tokenData.discoveryState.authorizationServerUrl,
-                  resourceMetadataUrl:
-                    tokenData.discoveryState.resourceMetadataUrl,
-                },
-              }
-            : {}),
-        },
-      },
-    }
-    storage.update(updatedData)
-    logMCPDebug(serverName, 'Preserved step-up auth state across revocation')
+    return localFailure('MCP authorization changed during revocation')
   }
+
+  const mcpOAuth = { ...data.mcpOAuth }
+  const keepStepUp = preserveStepUpState && Boolean(current.stepUpScope || current.discoveryState)
+  if (keepStepUp) {
+    const retained = {
+      ...current,
+      serverName,
+      serverUrl: serverConfig.url,
+      accessToken: '',
+      expiresAt: 0,
+    }
+    delete retained.refreshToken
+    delete retained.scope
+    delete retained.clientId
+    delete retained.clientSecret
+    if (current.discoveryState) {
+      retained.discoveryState = compactDiscoveryState(current.discoveryState)
+    }
+    mcpOAuth[serverKey] = retained
+  } else {
+    delete mcpOAuth[serverKey]
+  }
+  if (!storage.update({ ...data, mcpOAuth }).success) {
+    return localFailure('Failed to clear stored MCP credentials')
+  }
+  logMCPDebug(
+    serverName,
+    keepStepUp
+      ? 'Preserved step-up auth state across revocation'
+      : 'Cleared stored tokens',
+  )
+  return true
+}
+
+function invalidateStoredCredentials(
+  serverKey: string,
+  scope: 'all' | 'client' | 'tokens' | 'discovery',
+): boolean {
+  const storage = getSecureStorage()
+  const data = storage.read()
+  const entry = data?.mcpOAuth?.[serverKey]
+  if (!entry) return false
+
+  // Keychain readers share this snapshot until a write succeeds.
+  const mcpOAuth = { ...data.mcpOAuth }
+  switch (scope) {
+    case 'all':
+      delete mcpOAuth[serverKey]
+      break
+    case 'client':
+      mcpOAuth[serverKey] = { ...entry, clientId: undefined, clientSecret: undefined }
+      break
+    case 'tokens':
+      mcpOAuth[serverKey] = { ...entry, accessToken: '', refreshToken: undefined, expiresAt: 0 }
+      break
+    case 'discovery':
+      mcpOAuth[serverKey] = { ...entry, discoveryState: undefined, stepUpScope: undefined }
+      break
+  }
+  return storage.update({ ...data, mcpOAuth }).success
 }
 
 export function clearServerTokensFromLocalStorage(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
 ): void {
-  const storage = getSecureStorage()
-  const existingData = storage.read()
-  if (!existingData?.mcpOAuth) return
-
   const serverKey = getServerKey(serverName, serverConfig)
-  if (existingData.mcpOAuth[serverKey]) {
-    delete existingData.mcpOAuth[serverKey]
-    storage.update(existingData)
+  if (invalidateStoredCredentials(serverKey, 'all')) {
     logMCPDebug(serverName, 'Cleared stored tokens')
   }
 }
@@ -822,7 +889,7 @@ async function performMCPXaaAuth(
     const existingData = storage.read() || {}
     const serverKey = getServerKey(serverName, serverConfig)
     const prev = existingData.mcpOAuth?.[serverKey]
-    storage.update({
+    saveMcpCredentials(storage, {
       ...existingData,
       mcpOAuth: {
         ...existingData.mcpOAuth,
@@ -840,9 +907,10 @@ async function performMCPXaaAuth(
           // Persist the AS URL so _doRefresh and revokeServerTokens can locate
           // the token/revocation endpoints when MCP URL ≠ AS URL (the common
           // XAA topology).
-          discoveryState: {
-            authorizationServerUrl: tokens.authorizationServerUrl,
-          },
+          discoveryState: compactDiscoveryState(
+            { authorizationServerUrl: tokens.authorizationServerUrl },
+            prev?.discoveryState,
+          ),
         },
       },
     })
@@ -1322,14 +1390,7 @@ export async function performMCPOAuthFlow(
         error.errorCode === 'invalid_client' &&
         error.message.includes('Client not found')
       ) {
-        const storage = getSecureStorage()
-        const existingData = storage.read() || {}
-        const serverKey = getServerKey(serverName, serverConfig)
-        if (existingData.mcpOAuth?.[serverKey]) {
-          delete existingData.mcpOAuth[serverKey].clientId
-          delete existingData.mcpOAuth[serverKey].clientSecret
-          storage.update(existingData)
-        }
+        invalidateStoredCredentials(serverKey, 'client')
       }
     }
 
@@ -1549,7 +1610,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       },
     }
 
-    storage.update(updatedData)
+    saveMcpCredentials(storage, updatedData)
   }
 
   async tokens(): Promise<OAuthTokens | undefined> {
@@ -1717,7 +1778,6 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    this._pendingStepUpScope = undefined
     const storage = getSecureStorage()
     const existingData = storage.read() || {}
     const serverKey = getServerKey(this.serverName, this.serverConfig)
@@ -1742,7 +1802,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       },
     }
 
-    storage.update(updatedData)
+    saveMcpCredentials(storage, updatedData)
+    this._pendingStepUpScope = undefined
   }
 
   /**
@@ -1825,7 +1886,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       const existingData = storage.read() || {}
       const serverKey = getServerKey(this.serverName, this.serverConfig)
       const prev = existingData.mcpOAuth?.[serverKey]
-      storage.update({
+      saveMcpCredentials(storage, {
         ...existingData,
         mcpOAuth: {
           ...existingData.mcpOAuth,
@@ -1839,9 +1900,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             scope: tokens.scope,
             clientId,
             clientSecret: clientConfig.clientSecret,
-            discoveryState: {
-              authorizationServerUrl: tokens.authorizationServerUrl,
-            },
+            discoveryState: compactDiscoveryState(
+              { authorizationServerUrl: tokens.authorizationServerUrl },
+              prev?.discoveryState,
+            ),
           },
         },
       })
@@ -1908,9 +1970,16 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       const serverKey = getServerKey(this.serverName, this.serverConfig)
       const existing = existingData.mcpOAuth?.[serverKey]
       if (existing) {
-        existing.stepUpScope = this._scopes
-        storage.update(existingData)
-        logMCPDebug(this.serverName, `Persisted step-up scope: ${this._scopes}`)
+        const result = storage.update({
+          ...existingData,
+          mcpOAuth: {
+            ...existingData.mcpOAuth,
+            [serverKey]: { ...existing, stepUpScope: this._scopes },
+          },
+        })
+        if (result.success) {
+          logMCPDebug(this.serverName, `Persisted step-up scope: ${this._scopes}`)
+        }
       }
     }
 
@@ -1975,51 +2044,31 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   async invalidateCredentials(
     scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery',
   ): Promise<void> {
-    const storage = getSecureStorage()
-    const existingData = storage.read()
-    if (!existingData?.mcpOAuth) return
-
-    const serverKey = getServerKey(this.serverName, this.serverConfig)
-    const tokenData = existingData.mcpOAuth[serverKey]
-    if (!tokenData) return
-
-    switch (scope) {
-      case 'all':
-        delete existingData.mcpOAuth[serverKey]
-        break
-      case 'client':
-        tokenData.clientId = undefined
-        tokenData.clientSecret = undefined
-        break
-      case 'tokens':
-        tokenData.accessToken = ''
-        tokenData.refreshToken = undefined
-        tokenData.expiresAt = 0
-        break
-      case 'verifier':
-        this._codeVerifier = undefined
-        return
-      case 'discovery':
-        tokenData.discoveryState = undefined
-        tokenData.stepUpScope = undefined
-        break
+    if (scope === 'verifier') {
+      this._codeVerifier = undefined
+      return
     }
 
-    storage.update(existingData)
-    logMCPDebug(this.serverName, `Invalidated credentials (scope: ${scope})`)
+    const serverKey = getServerKey(this.serverName, this.serverConfig)
+    if (invalidateStoredCredentials(serverKey, scope)) {
+      logMCPDebug(this.serverName, `Invalidated credentials (scope: ${scope})`)
+    }
   }
 
-  async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
+  async saveDiscoveryState({
+    authorizationServerUrl,
+    resourceMetadataUrl,
+  }: OAuthDiscoveryState): Promise<void> {
     const storage = getSecureStorage()
     const existingData = storage.read() || {}
     const serverKey = getServerKey(this.serverName, this.serverConfig)
 
     logMCPDebug(
       this.serverName,
-      `Saving discovery state (authServer: ${state.authorizationServerUrl})`,
+      `Saving discovery state (authServer: ${authorizationServerUrl})`,
     )
 
-    // Persist only the URLs, NOT the full metadata blobs.
+    // Persist the URLs and extensions without the full metadata blobs.
     // authorizationServerMetadata alone is ~1.5-2KB per MCP server (every
     // grant type, PKCE method, endpoint the IdP supports). On macOS the
     // keychain write goes through `security -i` which has a 4096-byte stdin
@@ -2038,10 +2087,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           serverUrl: this.serverConfig.url,
           accessToken: existingData.mcpOAuth?.[serverKey]?.accessToken || '',
           expiresAt: existingData.mcpOAuth?.[serverKey]?.expiresAt || 0,
-          discoveryState: {
-            authorizationServerUrl: state.authorizationServerUrl,
-            resourceMetadataUrl: state.resourceMetadataUrl,
-          },
+          discoveryState: compactDiscoveryState(
+            { authorizationServerUrl, resourceMetadataUrl },
+            existingData.mcpOAuth?.[serverKey]?.discoveryState,
+          ),
         },
       },
     }
@@ -2064,10 +2113,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       return {
         authorizationServerUrl: cached.authorizationServerUrl,
         resourceMetadataUrl: cached.resourceMetadataUrl,
-        resourceMetadata:
-          cached.resourceMetadata as OAuthDiscoveryState['resourceMetadata'],
-        authorizationServerMetadata:
-          cached.authorizationServerMetadata as OAuthDiscoveryState['authorizationServerMetadata'],
+        resourceMetadata: cached.resourceMetadata,
+        authorizationServerMetadata: cached.authorizationServerMetadata,
       }
     }
 
@@ -2087,8 +2134,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         if (metadata) {
           return {
             authorizationServerUrl: metadata.issuer,
-            authorizationServerMetadata:
-              metadata as OAuthDiscoveryState['authorizationServerMetadata'],
+            authorizationServerMetadata: metadata,
           }
         }
       } catch (error) {
@@ -2289,8 +2335,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         )
 
         if (newTokens) {
-          logMCPDebug(this.serverName, `Token refresh successful`)
           await this.saveTokens(newTokens)
+          logMCPDebug(this.serverName, `Token refresh successful`)
           emitRefreshEvent('success')
           return newTokens
         }
@@ -2419,11 +2465,11 @@ export function saveMcpClientSecret(
   const storage = getSecureStorage()
   const existingData = storage.read() || {}
   const serverKey = getServerKey(serverName, serverConfig)
-  storage.update({
+  saveMcpCredentials(storage, {
     ...existingData,
     mcpOAuthClientConfig: {
       ...existingData.mcpOAuthClientConfig,
-      [serverKey]: { clientSecret },
+      [serverKey]: { ...existingData.mcpOAuthClientConfig?.[serverKey], clientSecret },
     },
   })
 }
@@ -2437,15 +2483,16 @@ export function clearMcpClientConfig(
   if (!existingData?.mcpOAuthClientConfig) return
   const serverKey = getServerKey(serverName, serverConfig)
   if (existingData.mcpOAuthClientConfig[serverKey]) {
-    delete existingData.mcpOAuthClientConfig[serverKey]
-    storage.update(existingData)
+    const mcpOAuthClientConfig = { ...existingData.mcpOAuthClientConfig }
+    delete mcpOAuthClientConfig[serverKey]
+    storage.update({ ...existingData, mcpOAuthClientConfig })
   }
 }
 
 export function getMcpClientConfig(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
-): { clientSecret?: string } | undefined {
+): McpOAuthClientConfig | undefined {
   const storage = getSecureStorage()
   const data = storage.read()
   const serverKey = getServerKey(serverName, serverConfig)

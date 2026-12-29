@@ -15,6 +15,7 @@ import { errorMessage } from '../../utils/errors.js';
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js';
 import { loadMarketplacesWithGracefulDegradation } from '../../utils/plugins/marketplaceHelpers.js';
 import { loadKnownMarketplacesConfig, removeMarketplaceSource } from '../../utils/plugins/marketplaceManager.js';
+import { buildPluginId, parsePluginIdentifier } from '../../utils/plugins/pluginIdentifier.js';
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js';
 import type { EditableSettingSource } from '../../utils/settings/constants.js';
 import { getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js';
@@ -28,7 +29,7 @@ import { type ParsedCommand, parsePluginArgs } from './parseArgs.js';
 import type { PluginSettingsProps, ViewState } from './types.js';
 import { ValidatePlugin } from './ValidatePlugin.js';
 type TabId = 'discover' | 'installed' | 'marketplaces' | 'errors';
-function MarketplaceList(t0) {
+function MarketplaceList(t0: Pick<PluginSettingsProps, 'onComplete'>): React.ReactNode {
   const $ = _c(4);
   const {
     onComplete
@@ -181,13 +182,13 @@ function buildMarketplaceAction(name: string): ErrorRowAction {
     }
   };
 }
-function buildPluginAction(pluginName: string): ErrorRowAction {
+function buildPluginAction(pluginId: string): ErrorRowAction {
   return {
     kind: 'navigate',
     tab: 'installed',
     viewState: {
       type: 'manage-plugins',
-      targetPlugin: pluginName,
+      targetPlugin: pluginId,
       action: 'uninstall'
     }
   };
@@ -202,7 +203,7 @@ function isTransientError(error: PluginError): boolean {
  * then falling back to the source field (format: "pluginName@marketplace").
  */
 function getPluginNameFromError(error: PluginError): string | undefined {
-  if ('pluginId' in error && error.pluginId) return error.pluginId;
+  if ('pluginId' in error && error.pluginId) return parsePluginIdentifier(error.pluginId).name;
   if ('plugin' in error && error.plugin) return error.plugin;
   // Fallback: source often contains "pluginName@marketplace"
   if (error.source.includes('@')) return error.source.split('@')[0];
@@ -277,19 +278,20 @@ function buildErrorRows(failedMarketplaces: Array<{
   }
 
   // --- Plugin errors ---
-  const shownPluginNames = new Set<string>();
+  const shownPluginIds = new Set<string>();
   for (const error of pluginLoadingErrors) {
     const pluginName = getPluginNameFromError(error);
-    if (pluginName && shownPluginNames.has(pluginName)) continue;
-    if (pluginName) shownPluginNames.add(pluginName);
-    const marketplace = 'marketplace' in error ? error.marketplace : undefined;
-    // Try pluginId@marketplace format first, then just pluginName
-    const scope = pluginName ? pluginScopes.get(error.source) ?? pluginScopes.get(pluginName) : undefined;
+    const source = parsePluginIdentifier(error.source);
+    const marketplace = 'marketplace' in error ? error.marketplace : source.name === pluginName ? source.marketplace : undefined;
+    const pluginId = pluginName && buildPluginId(pluginName, marketplace);
+    if (pluginId && shownPluginIds.has(pluginId)) continue;
+    if (pluginId) shownPluginIds.add(pluginId);
+    const scope = pluginId ? pluginScopes.get(pluginId) ?? pluginScopes.get(error.source) ?? pluginScopes.get(pluginName) : undefined;
     rows.push({
       label: pluginName ? marketplace ? `${pluginName} @ ${marketplace}` : pluginName : error.source,
       message: formatErrorMessage(error),
       guidance: getErrorGuidance(error),
-      action: pluginName ? buildPluginAction(pluginName) : {
+      action: pluginId ? buildPluginAction(pluginId) : {
         kind: 'none'
       },
       scope
@@ -354,7 +356,11 @@ function removeExtraMarketplace(name: string, sources: Array<{
     }
   }
 }
-function ErrorsTabContent(t0) {
+function ErrorsTabContent(t0: {
+  setViewState: (state: ViewState) => void
+  setActiveTab: (tab: TabId) => void
+  markPluginsChanged: () => void
+}): React.ReactNode {
   const $ = _c(26);
   const {
     setViewState,
@@ -725,40 +731,27 @@ function getInitialTab(viewState: ViewState): TabId {
   if (viewState.type === 'manage-marketplaces') return 'marketplaces';
   return 'discover';
 }
-export function PluginSettings(t0) {
+export function PluginSettings(t0: PluginSettingsProps): React.ReactNode {
   const $ = _c(75);
   const {
     onComplete,
     args,
     showMcpRedirectMessage
   } = t0;
-  let parsedCommand;
-  let t1;
-  if ($[0] !== args) {
-    parsedCommand = parsePluginArgs(args);
-    t1 = getInitialViewState(parsedCommand);
-    $[0] = args;
-    $[1] = parsedCommand;
-    $[2] = t1;
-  } else {
-    parsedCommand = $[1];
-    t1 = $[2];
-  }
-  const initialViewState = t1;
-  const [viewState, setViewState] = useState(initialViewState);
-  let t2;
-  if ($[3] !== initialViewState) {
-    t2 = getInitialTab(initialViewState);
-    $[3] = initialViewState;
-    $[4] = t2;
-  } else {
-    t2 = $[4];
-  }
-  const [activeTab, setActiveTab] = useState(t2);
+  const parsedCommand = React.useMemo(() => parsePluginArgs(args), [args])
+  const [viewState, setView] = useState<ViewState>(() => getInitialViewState(parsedCommand))
+  const [activeTab, setActiveTab] = useState<TabId>(() => getInitialTab(viewState))
+  const setViewState = useCallback((next: ViewState) => {
+    setView(next)
+    if (next.type === 'browse-marketplace' || next.type === 'discover-plugins' ||
+        next.type === 'manage-plugins' || next.type === 'manage-marketplaces') {
+      setActiveTab(getInitialTab(next))
+    }
+  }, [])
   const [inputValue, setInputValue] = useState(viewState.type === "add-marketplace" ? viewState.initialValue || "" : "");
   const [cursorOffset, setCursorOffset] = useState(0);
-  const [error, setError] = useState(null);
-  const [result, setResult] = useState(null);
+  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<string | null>(null)
   const [childSearchActive, setChildSearchActive] = useState(false);
   const setAppState = useSetAppState();
   const pluginErrorCount = useAppState(_temp0);
@@ -776,42 +769,22 @@ export function PluginSettings(t0) {
     t3 = $[6];
   }
   const markPluginsChanged = t3;
-  let t4;
-  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = tabId => {
-      const tab = tabId as TabId;
-      setActiveTab(tab);
-      setError(null);
-      bb37: switch (tab) {
-        case "discover":
-          {
-            setViewState({
-              type: "discover-plugins"
-            });
-            break bb37;
-          }
-        case "installed":
-          {
-            setViewState({
-              type: "manage-plugins"
-            });
-            break bb37;
-          }
-        case "marketplaces":
-          {
-            setViewState({
-              type: "manage-marketplaces"
-            });
-            break bb37;
-          }
-        case "errors":
-      }
-    };
-    $[7] = t4;
-  } else {
-    t4 = $[7];
-  }
-  const handleTabChange = t4;
+  const handleTabChange = useCallback((tabId: string) => {
+    setError(null)
+    switch (tabId) {
+      case 'discover':
+        setViewState({ type: 'discover-plugins' })
+        break
+      case 'installed':
+        setViewState({ type: 'manage-plugins' })
+        break
+      case 'marketplaces':
+        setViewState({ type: 'manage-marketplaces' })
+        break
+      case 'errors':
+        setActiveTab('errors')
+    }
+  }, [setViewState])
   let t5;
   let t6;
   if ($[8] !== onComplete || $[9] !== result || $[10] !== viewState.type) {
@@ -831,24 +804,6 @@ export function PluginSettings(t0) {
     t6 = $[12];
   }
   useEffect(t5, t6);
-  let t7;
-  let t8;
-  if ($[13] !== activeTab || $[14] !== viewState.type) {
-    t7 = () => {
-      if (viewState.type === "browse-marketplace" && activeTab !== "discover") {
-        setActiveTab("discover");
-      }
-    };
-    t8 = [viewState.type, activeTab];
-    $[13] = activeTab;
-    $[14] = viewState.type;
-    $[15] = t7;
-    $[16] = t8;
-  } else {
-    t7 = $[15];
-    t8 = $[16];
-  }
-  useEffect(t7, t8);
   let t9;
   if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
     t9 = () => {
@@ -977,14 +932,18 @@ export function PluginSettings(t0) {
   } else {
     t16 = $[43];
   }
+  const browseMarketplace = viewState.type === 'browse-marketplace' ? viewState.targetMarketplace : undefined
+  const browsePlugin = viewState.type === 'browse-marketplace' || viewState.type === 'discover-plugins'
+    ? viewState.targetPlugin
+    : undefined
   let t17;
-  if ($[44] !== error || $[45] !== markPluginsChanged || $[46] !== result || $[47] !== viewState.targetMarketplace || $[48] !== viewState.targetPlugin || $[49] !== viewState.type) {
+  if ($[44] !== error || $[45] !== markPluginsChanged || $[46] !== result || $[47] !== browseMarketplace || $[48] !== browsePlugin || $[49] !== viewState.type) {
     t17 = <Tab id="discover" title="Discover">{viewState.type === "browse-marketplace" ? <BrowseMarketplace error={error} setError={setError} result={result} setResult={setResult} setViewState={setViewState} onInstallComplete={markPluginsChanged} targetMarketplace={viewState.targetMarketplace} targetPlugin={viewState.targetPlugin} /> : <DiscoverPlugins error={error} setError={setError} result={result} setResult={setResult} setViewState={setViewState} onInstallComplete={markPluginsChanged} onSearchModeChange={setChildSearchActive} targetPlugin={viewState.type === "discover-plugins" ? viewState.targetPlugin : undefined} />}</Tab>;
     $[44] = error;
     $[45] = markPluginsChanged;
     $[46] = result;
-    $[47] = viewState.targetMarketplace;
-    $[48] = viewState.targetPlugin;
+    $[47] = browseMarketplace;
+    $[48] = browsePlugin;
     $[49] = viewState.type;
     $[50] = t17;
   } else {

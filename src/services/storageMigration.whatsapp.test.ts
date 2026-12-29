@@ -108,6 +108,23 @@ test.each([false, true])('CLI migrates the whole account and preserves the saved
   } finally { process.exitCode = previousExitCode ?? 0 }
 }, 30_000)
 
+test('keeps the current key and the rotated backup byte-for-byte when adopting a linked device', async () => {
+  const f = await fixture(true)
+  const key = '15550100001.4'
+  for (const byte of [1, 2]) {
+    await f.auth.state.keys.set({ 'identity-key': { [key]: Buffer.alloc(33, byte) } })
+  }
+  const files = [`identity-key-${key}.json`, `identity-key-${key}.json.bak`]
+  const snapshot = (dir: string) => Promise.all(files.map(file => readFile(path.join(dir, file))))
+  const before = await snapshot(f.directory)
+  const preview = await previewWhatsAppAdoption(f.binding, f.directory, f.config)
+  const sources = await readApprovedWhatsAppSources(f.binding, await armWhatsAppStorageApproval(f.binding, preview))
+  const result = await executeStorageMigration({ binding: f.binding, sources, hooks: f.hooks })
+  expect(result.state).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  expect(await snapshot(path.join(f.binding.root, preview.account.destination))).toEqual(before)
+})
+
 test('a cold WhatsApp launch resumes its transaction and preserves later account updates', async () => {
   const f = await fixture(true)
   await mkdir(f.binding.root)

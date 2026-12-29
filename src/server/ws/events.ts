@@ -25,6 +25,8 @@ export type StopTarget = {
   /** null explicitly targets a lead with no foreground turn. */
   turnId: string | null
   team?: TeamStopTarget
+  /** A rewind confirmation cannot authorize stopping new approvals or background work. */
+  forRewind?: boolean
 }
 
 export type ClientMessage =
@@ -133,13 +135,13 @@ export type ServerMessage =
       event: AgentRunStreamMessage
     }
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; messageUuid?: string; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
-  | { type: 'content_delta'; text?: string; toolInput?: string }
+  | { type: 'content_delta'; text?: string; toolInput?: string; toolUseId?: string }
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string }
   | {
       type: 'permission_request'
       requestId: string
-      /** The owner is applying a decision or cannot yet confirm its delivery. */
+      /** Submission is blocked while delivery or the owner is uncertain. */
       submitting?: boolean
       toolName: string
       toolUseId?: string
@@ -148,6 +150,8 @@ export type ServerMessage =
       input: unknown
       description?: string
       displayName?: string
+      /** Source identity when provided by the SDK or a managed worker. */
+      agentId?: string
       /** Present on questions supporting attachment receipts. Null means no confirmed rejection. */
       rejectedAttachmentAttemptId?: string | null
       /** Server epoch milliseconds; null cancels a previously announced automatic-answer timer. */
@@ -225,7 +229,7 @@ export type ServerMessage =
 
 export type AgentRunStreamMessage =
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
-  | { type: 'content_delta'; text?: string; toolInput?: string }
+  | { type: 'content_delta'; text?: string; toolInput?: string; toolUseId?: string }
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string }
   | { type: 'thinking'; text: string; complete?: boolean }

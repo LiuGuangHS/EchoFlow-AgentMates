@@ -84,9 +84,13 @@ Persistence changes require `bun run check:persistence-upgrade`. For Electron, s
 
 ### Optional Root TypeScript Comparison
 
-`check:policy` tests the comparison tool itself. The nightly `type-diagnostics` step compares the candidate with its first parent, `HEAD^1`. The report in `artifacts/type-diagnostics.log` is advisory. Nightly skips this diagnostic for older release candidates that lack the comparison script.
+The root `tsconfig.json` checks the CLI, server, harness and imported sources from other projects in one program. `check:policy` tests the comparison tool itself. The nightly `type-diagnostics` step compares the candidate with its first parent, `HEAD^1`. The report in `artifacts/type-diagnostics.log` is advisory. Nightly skips this diagnostic for older release candidates that lack the comparison script.
 
-For a local comparison, use the same Node and TypeScript versions and the same dependency installation on both sides. In each checkout, place the root and required subproject `node_modules` at their project-relative paths. Use real directories or hard-link individual files. A directory symlink can resolve paths into the other checkout.
+The root, IM adapters and desktop projects use the root TypeScript 7.1.2 compiler with separate configurations. `check:adapters` checks `adapters/tsconfig.json` before running tests. For desktop development, run `bun install --frozen-lockfile` at the root, in `adapters/` and in `desktop/`. From `desktop/`, run `bun run typecheck` for the renderer and `bun run typecheck:electron` for Electron. CI checks the renderer during the build with `tsc -b`. The ESLint parser and tests that use the older compiler API load TypeScript 6.0.3 from the desktop installation.
+
+Mobile and the site each use their own lockfile and `typecheck` script. Generate the docs manifest before checking the site. Select the language service for each project in your editor. For desktop, use the root native TypeScript 7 language server to match CI.
+
+For a local comparison, use the same Node and TypeScript versions and the same frozen dependency installation on both sides. In each checkout, place the root and required subproject `node_modules` at their project-relative paths. Use real directories or hard-link individual files. A directory symlink can resolve paths into the other checkout. A v3 baseline includes the comparison script digest. Regenerate it when the compiler version, comparison script or baseline format changes.
 
 Start at the candidate root. Set `BASE_DIR` to the absolute path of the clean baseline checkout, `BASE_SHA` to the expected full baseline commit and `TYPE_BASELINE` to an unused absolute path for a temporary JSON file. Both runs use the candidate's comparison script so older baselines also work.
 
@@ -96,13 +100,18 @@ Start at the candidate root. Set `BASE_DIR` to the absolute path of the clean ba
   candidate="$PWD"
   export PR_BASE_REF="$BASE_SHA"
   cd "$BASE_DIR"
-  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" --write-baseline "$TYPE_BASELINE"
+  migration=()
+  if [[ "$(node -p 'require("./package.json").devDependencies.typescript')" != "$(node -p 'require(process.argv[1]).devDependencies.typescript' "$candidate/package.json")" ]]; then
+    migration=(--compiler-options-from "$candidate/tsconfig.json")
+  fi
+  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
+    --write-baseline "$TYPE_BASELINE" "${migration[@]}"
   cd "$candidate"
   bun run check:types --baseline "$TYPE_BASELINE"
 )
 ```
 
-Review added and removed inputs, total diagnostics and new diagnostics. The local command exits nonzero on new diagnostics. With `0 new`, the total can still include existing diagnostics.
+For this upgrade, `--compiler-options-from` translates only the old base directory, the strictness default and the TypeScript extension option. The baseline retains its own file patterns and path mappings. Review changes to root files, transitive sources and dependencies, including any scope warnings. Check the environment if the commit, project, compiler options or installed dependencies differ. The local command exits nonzero on new diagnostics. With `0 new`, the total can still include existing diagnostics.
 
 ### Local Pre-Push Reminder
 

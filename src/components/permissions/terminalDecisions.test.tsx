@@ -27,7 +27,7 @@ import { PermissionRuleInput } from './rules/PermissionRuleInput.js'
 import { PermissionRuleList } from './rules/PermissionRuleList.js'
 import { SandboxPermissionRequest } from './SandboxPermissionRequest.js'
 
-type Menu = select.SelectProps<string>
+type Menu = select.SelectProps<unknown>
 const columns = 140
 
 // Keep Ink's real Select and invoke only choices the dialog actually offers.

@@ -119,7 +119,7 @@ describe('translateCliMessage: agent_run_message', () => {
       {
         type: 'agent_run_event',
         ...route,
-        event: { type: 'content_delta', toolInput: '{"file_path":"a.ts"}' },
+        event: { type: 'content_delta', toolUseId: 'tool-1', toolInput: '{"file_path":"a.ts"}' },
       },
       {
         type: 'agent_run_event',

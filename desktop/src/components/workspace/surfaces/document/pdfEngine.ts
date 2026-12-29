@@ -59,8 +59,11 @@ export type PdfDocumentHandle = {
 }
 
 export type PdfEngine = {
-  /** Takes ownership of `data`: pdf.js may transfer (and so detach) its buffer. */
-  open(data: Uint8Array): Promise<PdfDocumentHandle>
+  /**
+   * Takes ownership of `data`: pdf.js may transfer (and so detach) its buffer.
+   * Once open, the caller owns the handle and the signal no longer cancels it.
+   */
+  open(data: Uint8Array, signal?: AbortSignal): Promise<PdfDocumentHandle>
 }
 
 export type PdfEngineOptions = {
@@ -81,7 +84,7 @@ const MAX_CANVAS_PIXELS = 16 * 1024 * 1024
 const WORKER_START_TIMEOUT_MS = 15_000
 
 function abortError(): Error {
-  const error = new Error('The PDF render was cancelled')
+  const error = new Error('The PDF operation was cancelled')
   error.name = 'AbortError'
   return error
 }
@@ -92,6 +95,18 @@ function isCancelled(error: unknown): boolean {
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortError()
+}
+
+// Destroying a pdf.js loading task does not guarantee that its promise settles.
+// Stop waiting independently, including while another tab is starting the worker.
+function waitForOpen<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(abortError())
+    if (signal.aborted) cancel()
+    else signal.addEventListener('abort', cancel, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
+  })
 }
 
 /** Turn whatever pdf.js threw while opening into something the panel can word. */
@@ -261,14 +276,16 @@ export function createPdfEngine(options: PdfEngineOptions): PdfEngine {
   }
 
   return {
-    async open(data) {
+    async open(data, signal) {
+      throwIfAborted(signal)
       // Memoised so concurrent opens share one worker, but not a failure: an engine
       // that could not start is worth trying again on the next document.
       ready ??= start().catch((error: unknown) => {
         ready = null
         throw error
       })
-      const { pdfjs, worker } = await ready
+      const { pdfjs, worker } = await waitForOpen(ready, signal)
+      throwIfAborted(signal)
       const base = options.assetBaseUrl?.(pdfjs)
       const task = pdfjs.getDocument({
         data,
@@ -288,9 +305,12 @@ export function createPdfEngine(options: PdfEngineOptions): PdfEngine {
           : {}),
       })
       try {
-        return new PdfjsDocumentHandle(pdfjs, await task.promise, task)
+        const document = await waitForOpen(task.promise, signal)
+        throwIfAborted(signal)
+        return new PdfjsDocumentHandle(pdfjs, document, task)
       } catch (error) {
-        await task.destroy().catch(() => undefined)
+        const closing = task.destroy().catch(() => undefined)
+        await waitForOpen(closing, signal)
         throw classifyOpenError(error)
       }
     },

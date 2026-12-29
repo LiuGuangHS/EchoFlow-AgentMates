@@ -1,19 +1,10 @@
 import type { ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
 import { Text } from '../Text'
-import { type } from '../palette'
-import { StatusGlyph, Spinner, useColors, type StatusKind } from '../kit'
+import { StatusGlyph, useColors, type StatusKind } from '../kit'
 import { relativeLabel, type DashboardRow } from '../../core/dashboard'
-import {
-  decisionAction,
-  outcomeLine,
-  pendingWhileOffline,
-  projectOf,
-  settledOutcome,
-  stalledLabel,
-  type Outcome,
-} from './homeModel'
-import { Elapsed, Highlight, PlainDot, TaskRow, TimeLabel, useNow } from './parts'
+import { decisionAction, outcomeLine, projectOf, settledOutcome, type Outcome } from './homeModel'
+import { Highlight, PlainDot, TaskRow, TimeLabel } from './parts'
 
 const outcomeGlyph: Record<Outcome, StatusKind> = {
   done: 'done',
@@ -24,75 +15,6 @@ const outcomeGlyph: Record<Outcome, StatusKind> = {
 }
 
 const untitled = (row: DashboardRow) => row.session.title || '未命名任务'
-
-/** 进行中：转圈 · 实时步骤（没有就写项目）· 走秒时长；卡住时换成琥珀虚线圈。 */
-export function RunningRow({
-  row,
-  background,
-  onPress,
-}: {
-  row: DashboardRow
-  /** 这个会话正在跑的后台任务数；未知时不显示。 */
-  background?: number
-  onPress(): void
-}) {
-  const colors = useColors()
-  const { activity } = row
-  const project = projectOf(row.session)?.name
-  const stalled = Boolean(activity?.stalled)
-  const step = activity?.preview?.trim() || project || '正在处理'
-  return (
-    <TaskRow
-      glyph={stalled ? <StatusGlyph status="stalled" /> : <Spinner />}
-      title={untitled(row)}
-      subtitle={stalled ? <StalledText row={row} /> : step}
-      subtitleMono={!stalled}
-      subtitleColor={stalled ? colors.attn : undefined}
-      trailing={
-        activity?.startedAt || background ? (
-          <View style={{ alignItems: 'flex-end', gap: 3 }}>
-            {activity?.startedAt ? <Elapsed since={activity.startedAt} /> : null}
-            {background ? (
-              <Text style={{ ...type.caption, color: colors.ink3 }}>
-                后台 {background}
-              </Text>
-            ) : null}
-          </View>
-        ) : null
-      }
-      accessibilityLabel={`${untitled(row)}，${stalled ? '没有进展' : '进行中'}，${step}${background ? `，后台 ${background} 项` : ''}`}
-      onPress={onPress}
-    />
-  )
-}
-
-function StalledText({ row }: { row: DashboardRow }) {
-  const now = useNow(30000)
-  return <>{stalledLabel(row.activity, now)}</>
-}
-
-/** 最近：完成绿勾 / 出错红叹号 / 你停止了灰方块 / 未查看蓝点；没有记录的历史会话只写项目。 */
-export function SettledRow({ row, onPress }: { row: DashboardRow; onPress?(): void }) {
-  const colors = useColors()
-  const outcome = settledOutcome(row.activity)
-  const line = outcomeLine(outcome, projectOf(row.session)?.name)
-  return (
-    <TaskRow
-      glyph={<StatusGlyph status={outcomeGlyph[outcome]} />}
-      title={untitled(row)}
-      titleWeight={outcome === 'review' ? '600' : '500'}
-      subtitle={line}
-      subtitleColor={outcome === 'failed' ? colors.err : undefined}
-      trailing={
-        onPress ? (
-          <TimeLabel text={relativeLabel(row.session.modifiedAt)} unread={outcome === 'review'} />
-        ) : null
-      }
-      accessibilityLabel={`${untitled(row)}，${line}`}
-      onPress={onPress}
-    />
-  )
-}
 
 /** 搜索结果：所有状态共用一行，标题和项目名里的关键词高亮；不是实时视图，所以不转圈不呼吸。 */
 export function SearchRow({
@@ -189,28 +111,6 @@ export function SearchRow({
       onPress={onPress}
     />
   )
-}
-
-/** 断开前的快照：等待和运行的状态都已无法确认，只如实说明。 */
-export function OfflineRow({ row }: { row: DashboardRow }) {
-  const state = row.activity?.activityState
-  if (state === 'waiting')
-    return (
-      <TaskRow
-        glyph={<PlainDot />}
-        title={untitled(row)}
-        subtitle={pendingWhileOffline(row.activity)}
-      />
-    )
-  if (state === 'running')
-    return (
-      <TaskRow
-        glyph={<StatusGlyph status="idle" />}
-        title={untitled(row)}
-        subtitle="断开时在运行 · 状态未知"
-      />
-    )
-  return <SettledRow row={row} />
 }
 
 /** 列表末尾的“显示更早的 N 个”。 */

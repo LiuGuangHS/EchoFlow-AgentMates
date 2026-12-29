@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../../src/shared/brandCompatibility'
+import { connectionSignal } from '../../api/connectionLifetime'
+import { H5_SERVER_URL_STORAGE_KEY, H5_TOKEN_STORAGE_KEY } from '../../lib/desktopRuntime'
 
 /**
  * The phone app: the Expo web build of `mobile/`, which the desktop server
@@ -34,12 +37,13 @@ export async function isMobileH5Available(fetchMarker: MarkerFetch = (input, ini
 }
 
 /**
- * The phone app only talks to the computer that served it. A page pointed at a
- * different server (`?serverUrl=`, a dev launcher) stays on this app.
+ * The phone app builds API and socket URLs at the origin root. Even on the
+ * same origin a reverse proxy can serve a different computer under a prefix.
  */
 export function servesItsOwnServer(serverUrl: string, pageOrigin: string): boolean {
   try {
-    return new URL(serverUrl).origin === pageOrigin
+    const url = new URL(serverUrl)
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.href.replace(/\/+$/, '') === pageOrigin
   } catch {
     return false
   }
@@ -67,10 +71,24 @@ export function phoneAppCanAuthenticate({
   pageOrigin: string
 }): boolean {
   if (!storagePersistent) return false
-  if (!authToken) return true
-  if (stored.token !== authToken || !stored.serverUrl) return false
+  if (authToken) {
+    if (/\s|[\u0000-\u001f\u007f]/.test(authToken)) return false
+    return stored.token === authToken && !!stored.serverUrl && servesItsOwnServer(stored.serverUrl, pageOrigin)
+  }
+  // /remote deliberately hides LAN credentials from the app. Check only
+  // address and key presence: /m/ would prefer a bearer over this role.
   try {
-    return new URL(stored.serverUrl).origin === pageOrigin
+    const storage = window.localStorage
+    const server = stored.serverUrl ?? storage.getItem(H5_SERVER_URL_STORAGE_KEY)
+    const hasToken = !!stored.token || H5_TOKEN_STORAGE_KEY in storage
+    if (server !== null || hasToken) return !server || !hasToken || new URL(server).origin !== pageOrigin
+    if (!(LEGACY_STORAGE_KEY_MAP.h5Token in storage)) return true
+    for (const key of [H5_SERVER_URL_STORAGE_KEY, H5_TOKEN_STORAGE_KEY]) {
+      const marker = storage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key)
+      if (marker !== null && marker !== 'retry') return true
+    }
+    const oldServer = storage.getItem(LEGACY_STORAGE_KEY_MAP.h5ServerUrl)
+    return !oldServer || new URL(oldServer).origin !== pageOrigin
   } catch {
     return false
   }
@@ -94,7 +112,7 @@ export function useMobileH5Handoff({
   leave = () => window.location.replace(MOBILE_H5_PATH),
 }: {
   ready: boolean
-  /** Read once, when `ready` first turns true. */
+  /** Rechecked before leaving in case the pairing changed during the probe. */
   eligible: () => boolean
   serverUrl: () => string
   available?: () => Promise<boolean>
@@ -102,24 +120,28 @@ export function useMobileH5Handoff({
 }): MobileH5Handoff {
   const [state, setState] = useState<MobileH5Handoff>('checking')
   const decided = useRef(false)
-  const eligibleRef = useRef(eligible)
-  eligibleRef.current = eligible
+  const canLeave = useRef<(() => boolean) | null>(null)
+  useEffect(() => {
+    canLeave.current = () => ready && eligible() && servesItsOwnServer(serverUrl(), window.location.origin)
+    return () => { canLeave.current = null }
+  })
   useEffect(() => {
     if (!ready || decided.current) return
     decided.current = true
-    if (!eligibleRef.current() || !servesItsOwnServer(serverUrl(), window.location.origin)) {
+    if (!canLeave.current?.()) {
       setState('unavailable')
       return
     }
-    // Not cancelled on unmount or re-render: the decision is made exactly once.
+    const connection = connectionSignal()
     void available().then((ok) => {
-      if (!ok) {
+      if (!canLeave.current) return
+      if (!ok || connection.aborted || !canLeave.current()) {
         setState('unavailable')
         return
       }
       setState('leaving')
       leave()
     })
-  }, [ready, serverUrl, available, leave])
+  }, [ready, available, leave])
   return state
 }

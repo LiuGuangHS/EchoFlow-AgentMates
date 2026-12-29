@@ -7,6 +7,7 @@ import type { BackgroundAgentTask, ChatState, ServerMessage, UIMessage } from '.
 import type { TeamWorkbenchSessionTimeline, TeamWorkbenchTask, TeamWorkbenchTimeline } from '../../types/team'
 import type { WorkflowRun } from '../../types/workflow'
 import { browserHost } from '../../lib/desktopHost/browserHost'
+import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
 import { tabChipClass } from '@/components/ui/tabChip'
 
 type ToolUseMessage = Extract<UIMessage, { type: 'tool_use' }>
@@ -328,6 +329,94 @@ describe('TabBar', () => {
 
     Reflect.deleteProperty(window, 'desktopHost')
     Reflect.deleteProperty(window, '__TAURI__')
+  })
+
+  it('keeps long titles, horizontal scrolling and background close independently reachable on touch', async () => {
+    window.desktopHost = browserHost
+    const phone = await import('../../lib/phoneWorkspace')
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+    try {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+      const title = 'Long session title '.repeat(24) + 'end'
+      const disconnectSession = vi.fn()
+      useChatStore.setState({ sessions: {}, disconnectSession })
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'first', title: 'First', type: 'session', status: 'idle' },
+          { sessionId: 'second', title, type: 'session', status: 'idle' },
+          { sessionId: 'third', title: 'Third', type: 'session', status: 'idle' },
+        ],
+        activeTabId: 'first',
+      })
+      render(<TabBar />)
+      const strip = screen.getByTestId('tab-bar-scroll-region')
+      expect(strip).toHaveClass('overflow-x-auto')
+      Object.defineProperties(strip, {
+        scrollLeft: { configurable: true, value: 100 },
+        clientWidth: { configurable: true, value: 160 },
+        scrollWidth: { configurable: true, value: 600 },
+      })
+      fireEvent.touchMove(strip)
+      fireEvent.scroll(strip)
+      for (const name of ['Scroll tabs left', 'Scroll tabs right']) {
+        expect(screen.getByRole('button', { name })).toHaveClass('w-11')
+      }
+      const select = screen.getByRole('button', { name: title })
+      const close = screen.getByRole('button', { name: 'Close ' + title })
+      expect(select).toHaveClass('min-w-11', 'h-11')
+      expect(within(select).getByText(title)).toHaveClass('truncate')
+      expect(select).not.toContainElement(close)
+      expect(close).toHaveClass('h-11', 'w-11')
+      expect(close.parentElement).not.toHaveClass('opacity-0')
+      fireEvent.click(select)
+      expect(useTabStore.getState().activeTabId).toBe('second')
+      expect(disconnectSession).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'Close Third' }))
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('third')
+      expect(useTabStore.getState().activeTabId).toBe('second')
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['first', 'second'])
+      fireEvent.click(close)
+      expect(useTabStore.getState().activeTabId).toBe('first')
+    } finally {
+      document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
+      host.mockRestore()
+    }
+  })
+
+  it('opens the active phone session tree and keeps the native picker as the fallback when the dock is full', async () => {
+    window.desktopHost = browserHost
+    vi.stubEnv('MODE', 'phone-workspace')
+    const phone = await import('../../lib/phoneWorkspace')
+    const messages: unknown[] = []
+    const workspace = new phone.PhoneWorkspace({ postMessage: raw => messages.push(JSON.parse(raw)) })
+    workspace.connected = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const { useWorkspaceStore } = await import('../../stores/workspaceStore')
+    const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+    try {
+      const { TabBar } = await import('./TabBar')
+      const { WorkspaceHeaderProvider } = await import('./WorkspaceHeaderContext')
+      const { useTabStore } = await import('../../stores/tabStore')
+      useTabStore.setState({ tabs: [{ sessionId, title: 'Main', type: 'session', status: 'idle' }], activeTabId: sessionId })
+      render(<WorkspaceHeaderProvider><TabBar /></WorkspaceHeaderProvider>)
+      const files = screen.getByRole('button', { name: 'workspace.launcher.files' })
+      fireEvent.click(files)
+      expect(useWorkspaceStore.getState().getActiveTab(sessionId, 'side')).toMatchObject({ kind: 'file', path: '', preview: true })
+      expect(screen.queryByTestId('workspace-header-slot')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('workspace-toggle-bottom')).not.toBeInTheDocument()
+      expect(messages).toEqual([])
+      act(() => useWorkspaceStore.getState().setLayout(sessionId, 'hidden'))
+      vi.spyOn(useWorkspaceStore.getState(), 'openTarget').mockReturnValueOnce(null)
+      fireEvent.click(files)
+      expect(messages).toEqual([{ type: 'files', sessionId }])
+    } finally {
+      host.mockRestore()
+      vi.restoreAllMocks()
+      vi.unstubAllEnvs()
+    }
   })
 
   it('opens phone files for the current session and hides the action outside sessions', async () => {

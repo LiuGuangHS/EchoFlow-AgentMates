@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronRight,
   CircleCheck,
@@ -12,7 +12,8 @@ import {
   TriangleAlert,
   type LucideIcon,
 } from 'lucide-react'
-import { usePluginStore, type PluginActionTarget } from '../../stores/pluginStore'
+import { PluginBatchError, usePluginStore, type PluginActionTarget } from '../../stores/pluginStore'
+import { connectionSignal } from '../../api/connectionLifetime'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTranslation } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
@@ -30,6 +31,21 @@ import type { PluginSummary } from '../../types/plugin'
 type PluginBucket = 'attention' | 'enabled' | 'disabled'
 type BatchAction = 'enable' | 'disable'
 
+type BatchConfirmation = {
+  action: BatchAction
+  targets: PluginActionTarget[]
+  keys: string[]
+  names: string
+  cwd?: string
+  sessionId?: string
+  owner: AbortSignal
+  version: number
+}
+
+function activeSession(state: ReturnType<typeof useSessionStore.getState>) {
+  return state.sessions.find(session => session.id === state.activeSessionId)
+}
+
 export function PluginList() {
   const {
     plugins,
@@ -45,18 +61,53 @@ export function PluginList() {
     bulkEnablePlugins,
     bulkDisablePlugins,
   } = usePluginStore()
-  const sessions = useSessionStore((s) => s.sessions)
+  const session = useSessionStore(activeSession)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const addToast = useUIStore((s) => s.addToast)
   const t = useTranslation()
-  const [selectedPluginIds, setSelectedPluginIds] = useState<Set<string>>(() => new Set())
-  const [confirmBatchAction, setConfirmBatchAction] = useState<BatchAction | null>(null)
-  const activeSession = sessions.find((session) => session.id === activeSessionId)
-  const currentWorkDir = activeSession?.workDir || undefined
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set())
+  const [batch, setBatch] = useState<BatchConfirmation | null>(null)
+  const contextVersion = useRef(0)
+  const currentWorkDir = session?.workDir || undefined
+  const owner = connectionSignal()
 
   useEffect(() => {
     void fetchPlugins(currentWorkDir)
-  }, [fetchPlugins, currentWorkDir])
+  }, [fetchPlugins, currentWorkDir, owner])
+
+  useEffect(() => {
+    // Observe each transition, including a switch away and back in one render.
+    const invalidate = () => {
+      contextVersion.current++
+      setBatch(null)
+      setSelectedKeys(new Set())
+    }
+    const unsubscribeSession = useSessionStore.subscribe((next, previous) => {
+      if (next.activeSessionId === previous.activeSessionId && next.sessions === previous.sessions) return
+      const before = activeSession(previous)
+      const after = activeSession(next)
+      if (next.activeSessionId !== previous.activeSessionId || before?.workDir !== after?.workDir ||
+        before?.projectPath !== after?.projectPath) invalidate()
+    })
+    const unsubscribeList = usePluginStore.subscribe((next, previous) => {
+      if (next.pluginsContext !== previous.pluginsContext) return invalidate()
+      if (next.error) setBatch(null)
+      if (next.plugins === previous.plugins) return
+      const selectable = new Set(next.plugins.filter(canMutatePlugin).map(selectionKey))
+      setBatch(current => current?.keys.every(key => selectable.has(key)) ? current : null)
+      setSelectedKeys(current => {
+        const retained = new Set([...current].filter(key => selectable.has(key)))
+        return retained.size === current.size ? current : retained
+      })
+    })
+    owner.addEventListener('abort', invalidate)
+    return () => {
+      contextVersion.current++
+      unsubscribeSession()
+      unsubscribeList()
+      owner.removeEventListener('abort', invalidate)
+    }
+  }, [owner])
 
   const grouped = useMemo(() => {
     const buckets: Record<PluginBucket, PluginSummary[]> = {
@@ -78,17 +129,9 @@ export function PluginList() {
     return buckets
   }, [plugins])
 
-  useEffect(() => {
-    setSelectedPluginIds((current) => {
-      const selectableIds = new Set(plugins.filter(canMutatePlugin).map((plugin) => plugin.id))
-      const next = new Set([...current].filter((id) => selectableIds.has(id)))
-      return next.size === current.size ? current : next
-    })
-  }, [plugins])
-
   const selectedPlugins = useMemo(
-    () => plugins.filter((plugin) => selectedPluginIds.has(plugin.id) && canMutatePlugin(plugin)),
-    [plugins, selectedPluginIds],
+    () => plugins.filter(plugin => selectedKeys.has(selectionKey(plugin)) && canMutatePlugin(plugin)),
+    [plugins, selectedKeys],
   )
   const enableCandidates = useMemo(
     () => selectedPlugins.filter((plugin) => !plugin.enabled),
@@ -98,15 +141,31 @@ export function PluginList() {
     () => selectedPlugins.filter((plugin) => plugin.enabled),
     [selectedPlugins],
   )
-  const confirmBatchPlugins = confirmBatchAction === 'enable' ? enableCandidates : disableCandidates
-  const confirmBatchNames = useMemo(
-    () => formatPluginNames(confirmBatchPlugins),
-    [confirmBatchPlugins],
-  )
+
+  const warnAboutReload = (sessionId?: string, saved?: string) => {
+    const { refreshWarning, lastSessionReload: receipt, lastReloadSummary: summary, error } = usePluginStore.getState()
+    let message = error
+    if (refreshWarning) {
+      message = t('settings.plugins.reloadWarning', { message: refreshWarning })
+    } else if (receipt?.reason === 'not_running') {
+      message = t('settings.mcp.toast.syncNotRunning')
+    } else if (receipt?.reason === 'failed' || receipt?.error) {
+      message = t('settings.mcp.toast.syncFailed', { error: receipt.error || t('common.error') })
+    } else if (sessionId && receipt?.applied !== true) {
+      message = t('settings.mcp.toast.syncUnconfirmed')
+    } else if (receipt?.errors || summary?.errors) {
+      message = t('settings.plugins.errorCount', { count: String(receipt?.errors || summary?.errors) })
+    }
+    if (message) addToast({ type: 'warning', message: saved ? `${saved} · ${message}` : message })
+    return !!message
+  }
 
   const handleReload = async () => {
+    const version = contextVersion.current
+    const sessionId = activeSessionId || undefined
     try {
-      const reloadSummary = await reloadPlugins(currentWorkDir, activeSessionId || undefined)
+      const reloadSummary = await reloadPlugins(currentWorkDir, sessionId)
+      if (owner.aborted || version !== contextVersion.current || warnAboutReload(sessionId)) return
       addToast({
         type: reloadSummary.errors > 0 ? 'warning' : 'success',
         message: t('settings.plugins.reloadToast', {
@@ -116,6 +175,7 @@ export function PluginList() {
         }),
       })
     } catch (err) {
+      if (owner.aborted || version !== contextVersion.current) return
       addToast({
         type: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -123,48 +183,61 @@ export function PluginList() {
     }
   }
 
-  const togglePluginSelection = (pluginId: string, selected: boolean) => {
-    setSelectedPluginIds((current) => {
+  const togglePluginSelection = (key: string, selected: boolean) => {
+    setBatch(null)
+    setSelectedKeys((current) => {
       const next = new Set(current)
       if (selected) {
-        next.add(pluginId)
+        next.add(key)
       } else {
-        next.delete(pluginId)
+        next.delete(key)
       }
       return next
     })
   }
 
   const clearSelection = () => {
-    setSelectedPluginIds(new Set())
+    setBatch(null)
+    setSelectedKeys(new Set())
   }
 
-  const toActionTargets = (items: PluginSummary[]): PluginActionTarget[] =>
-    items.map((plugin) => ({ id: plugin.id, scope: plugin.scope }))
+  const openBatch = (action: BatchAction) => {
+    const items = action === 'enable' ? enableCandidates : disableCandidates
+    setBatch({
+      action, targets: items.map(({ id, scope }) => ({ id, scope })),
+      keys: items.map(selectionKey), names: formatPluginNames(items), cwd: currentWorkDir,
+      sessionId: activeSessionId || undefined, owner, version: contextVersion.current,
+    })
+  }
 
   const handleBatchConfirm = async () => {
-    if (!confirmBatchAction) return
+    if (!batch) return
+    setBatch(null)
+    const { action, targets, keys, cwd, sessionId } = batch
+    const current = () => !batch.owner.aborted && batch.version === contextVersion.current
+    const state = usePluginStore.getState()
+    if (!current() || state.isLoading || state.isApplying || state.error ||
+      (state.pluginsContext !== null && state.pluginsContext !== (cwd ?? ''))) return
+    const selectable = new Set(state.plugins.filter(canMutatePlugin).map(selectionKey))
+    if (!targets.length || !keys.every(key => selectable.has(key) && selectedKeys.has(key))) return
 
-    const action = confirmBatchAction
-    const targets = action === 'enable' ? enableCandidates : disableCandidates
-    if (targets.length === 0) {
-      setConfirmBatchAction(null)
-      return
-    }
-
-    try {
-      const changed = action === 'enable'
-        ? await bulkEnablePlugins(toActionTargets(targets), currentWorkDir, activeSessionId || undefined)
-        : await bulkDisablePlugins(toActionTargets(targets), currentWorkDir, activeSessionId || undefined)
-
-      setSelectedPluginIds((current) => {
+    const discard = (count: number) => {
+      setSelectedKeys((current) => {
         const next = new Set(current)
-        for (const plugin of targets) {
-          next.delete(plugin.id)
-        }
+        for (const key of keys.slice(0, count)) next.delete(key)
         return next
       })
-      setConfirmBatchAction(null)
+    }
+    const saved = (count: number) =>
+      `${t(action === 'enable' ? 'settings.plugins.status.enabled' : 'settings.plugins.status.disabled')} ${count}`
+    try {
+      const changed = action === 'enable'
+        ? await bulkEnablePlugins(targets, cwd, sessionId)
+        : await bulkDisablePlugins(targets, cwd, sessionId)
+
+      if (!current()) return
+      discard(keys.length)
+      if (warnAboutReload(sessionId, saved(changed))) return
       addToast({
         type: 'success',
         message: t(action === 'enable' ? 'settings.plugins.bulkEnableToast' : 'settings.plugins.bulkDisableToast', {
@@ -172,7 +245,17 @@ export function PluginList() {
         }),
       })
     } catch (err) {
-      setConfirmBatchAction(null)
+      if (!current()) return
+      if (err instanceof PluginBatchError) {
+        // Only an explicit refusal and the unsent tail remain eligible for retry.
+        discard(err.appliedCount + (err.unconfirmed ? 1 : 0))
+        const target = targets[err.appliedCount]!
+        const reason = err.unconfirmed ? t('remoteHost.syncUnknown') : err.message
+        const message = [err.appliedCount ? saved(err.appliedCount) : null, target.id, reason].filter(Boolean).join(' · ')
+        addToast({ type: err.unconfirmed ? 'warning' : 'error', message })
+        if (err.appliedCount) warnAboutReload(sessionId)
+        return
+      }
       addToast({
         type: 'error',
         message: err instanceof Error ? err.message : String(err),
@@ -187,7 +270,7 @@ export function PluginList() {
   if (error) {
     // Was a bare red line of text with no role, so a screen reader only found
     // the failure by walking into it.
-    return <ErrorState title={error} />
+    return <ErrorState title={error} retryLabel={t('settings.plugins.refresh')} onRetry={() => void fetchPlugins(currentWorkDir)} />
   }
 
   if (plugins.length === 0) {
@@ -281,7 +364,7 @@ export function PluginList() {
             size="sm"
             icon={<ToggleRight size={14} strokeWidth={1.75} aria-hidden="true" />}
             disabled={enableCandidates.length === 0 || isApplying}
-            onClick={() => setConfirmBatchAction('enable')}
+            onClick={() => openBatch('enable')}
           >
             {t('settings.plugins.enableSelected')}
           </Button>
@@ -290,7 +373,7 @@ export function PluginList() {
             size="sm"
             icon={<ToggleLeft size={14} strokeWidth={1.75} aria-hidden="true" />}
             disabled={disableCandidates.length === 0 || isApplying}
-            onClick={() => setConfirmBatchAction('disable')}
+            onClick={() => openBatch('disable')}
           >
             {t('settings.plugins.disableSelected')}
           </Button>
@@ -301,21 +384,21 @@ export function PluginList() {
         fetchPluginDetail,
         cwd: currentWorkDir,
         t,
-        selectedPluginIds,
+        selectedKeys,
         onToggleSelection: togglePluginSelection,
       })}
       {renderGroup('enabled', grouped.enabled, {
         fetchPluginDetail,
         cwd: currentWorkDir,
         t,
-        selectedPluginIds,
+        selectedKeys,
         onToggleSelection: togglePluginSelection,
       })}
       {renderGroup('disabled', grouped.disabled, {
         fetchPluginDetail,
         cwd: currentWorkDir,
         t,
-        selectedPluginIds,
+        selectedKeys,
         onToggleSelection: togglePluginSelection,
       })}
 
@@ -359,18 +442,16 @@ export function PluginList() {
       )}
 
       <ConfirmDialog
-        open={confirmBatchAction !== null}
-        onClose={() => setConfirmBatchAction(null)}
+        open={batch !== null}
+        onClose={() => setBatch(null)}
         onConfirm={handleBatchConfirm}
-        title={confirmBatchAction === 'enable'
-          ? t('settings.plugins.bulkEnableTitle', { count: String(confirmBatchPlugins.length) })
-          : t('settings.plugins.bulkDisableTitle', { count: String(confirmBatchPlugins.length) })}
-        body={confirmBatchAction === 'enable'
-          ? t('settings.plugins.bulkEnableBody', { names: confirmBatchNames })
-          : t('settings.plugins.bulkDisableBody', { names: confirmBatchNames })}
-        confirmLabel={confirmBatchAction === 'enable' ? t('settings.plugins.enable') : t('settings.plugins.disable')}
+        title={t(batch?.action === 'enable' ? 'settings.plugins.bulkEnableTitle' : 'settings.plugins.bulkDisableTitle',
+          { count: String(batch?.targets.length ?? 0) })}
+        body={t(batch?.action === 'enable' ? 'settings.plugins.bulkEnableBody' : 'settings.plugins.bulkDisableBody',
+          { names: batch?.names ?? '' })}
+        confirmLabel={batch?.action === 'enable' ? t('settings.plugins.enable') : t('settings.plugins.disable')}
         cancelLabel={t('common.cancel')}
-        confirmVariant={confirmBatchAction === 'disable' ? 'danger' : 'primary'}
+        confirmVariant={batch?.action === 'disable' ? 'danger' : 'primary'}
         loading={isApplying}
       />
     </div>
@@ -381,8 +462,8 @@ type RenderGroupOptions = {
   fetchPluginDetail: (id: string, cwd?: string) => Promise<void>
   cwd: string | undefined
   t: ReturnType<typeof useTranslation>
-  selectedPluginIds: Set<string>
-  onToggleSelection: (pluginId: string, selected: boolean) => void
+  selectedKeys: Set<string>
+  onToggleSelection: (key: string, selected: boolean) => void
 }
 
 /** 13 semibold secondary over the card it names, with an optional 12px hint. */
@@ -407,7 +488,7 @@ function renderGroup(
     fetchPluginDetail,
     cwd,
     t,
-    selectedPluginIds,
+    selectedKeys,
     onToggleSelection,
   }: RenderGroupOptions,
 ) {
@@ -429,10 +510,11 @@ function renderGroup(
       />
       <Card radius="lg" surface="lowest" padding="none" className="divide-y divide-[var(--color-border)] overflow-hidden">
         {items.map((plugin) => {
-          const selected = selectedPluginIds.has(plugin.id)
+          const key = selectionKey(plugin)
+          const selected = selectedKeys.has(key)
           return (
             <div
-              key={plugin.id}
+              key={key}
               className={cx(
                 'group flex items-start gap-3 px-4 py-3 transition-colors duration-150',
                 selected ? 'bg-[var(--color-surface-selected)]' : 'hover:bg-[var(--color-surface-hover)]',
@@ -443,7 +525,7 @@ function renderGroup(
                   label={t('settings.plugins.selectPlugin', { name: plugin.name })}
                   labelHidden
                   checked={selected}
-                  onChange={(event) => onToggleSelection(plugin.id, event.currentTarget.checked)}
+                  onChange={(event) => onToggleSelection(key, event.currentTarget.checked)}
                   containerClassName="mt-1 h-5 w-5 shrink-0"
                 />
               ) : (
@@ -512,7 +594,11 @@ function renderGroup(
 }
 
 function canMutatePlugin(plugin: PluginSummary) {
-  return plugin.scope !== 'managed' && plugin.scope !== 'builtin'
+  return !plugin.isBuiltin && (plugin.scope === 'user' || plugin.scope === 'project' || plugin.scope === 'local')
+}
+
+function selectionKey(plugin: PluginSummary) {
+  return JSON.stringify([plugin.id, plugin.scope, plugin.projectPath, plugin.installPath, plugin.version, plugin.enabled])
 }
 
 function formatPluginNames(plugins: PluginSummary[]) {

@@ -1,10 +1,87 @@
-import { describe, expect, test } from 'bun:test'
+import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { getModelStrings, resetModelStringsForTestingOnly, setModelStrings } from '../bootstrap/state.js'
+import { clearBetasCaches } from '../utils/betas.js'
+import * as bedrock from '../utils/model/bedrock.js'
+import { CLAUDE_SONNET_4_5_CONFIG } from '../utils/model/configs.js'
 import {
+  countTokensWithAPI,
   roughTokenCountEstimation,
   roughTokenCountEstimationForContent,
   roughTokenCountEstimationForMessages,
 } from './tokenEstimation.js'
 import { OPENAI_REASONING_ENVELOPE_PREFIX } from '../utils/openAIReasoningEnvelope.js'
+
+describe('Bedrock CountTokens', () => {
+  const id = 'anthropic.claude-sonnet-4-5-20250929-v1:0'
+  const arn = `arn:aws:bedrock:us-west-2::foundation-model/${id}`
+  const profile = `arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.${id}`
+  const application = 'arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123456789'
+
+  for (const { name, model, lookup, expectedId, status } of [
+    { name: 'foundation ARN', model: `${arn}[1m]`, lookup: null, expectedId: arn },
+    { name: 'foundation ID', model: id, lookup: null, expectedId: id },
+    { name: 'profile ARN', model: profile, lookup: profile, expectedId: id },
+    { name: 'default profile', model: undefined, lookup: CLAUDE_SONNET_4_5_CONFIG.bedrock, expectedId: id },
+    { name: 'unresolved profile', model: application, lookup: application, expectedId: null },
+    { name: 'runtime rejection', model: arn, lookup: null, expectedId: arn, status: 400 },
+  ]) {
+    test(name, async () => {
+      const previous = { ...process.env }
+      const models = getModelStrings()
+      const requests: string[] = []
+      using server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(request) {
+          requests.push(`${request.method} ${new URL(request.url).pathname}`)
+          return status === 400
+            ? Response.json({ message: 'invalid input' }, { status })
+            : Response.json({ inputTokens: 37 })
+        },
+      })
+      using profiles = spyOn(bedrock, 'getBedrockInferenceProfiles').mockResolvedValue([])
+      using backing = spyOn(bedrock, 'getInferenceProfileBackingModel').mockResolvedValue(lookup ? expectedId : null)
+      using create = spyOn(bedrock, 'createBedrockRuntimeClient')
+      using destroy = spyOn(BedrockRuntimeClient.prototype, 'destroy')
+      const dir = await mkdtemp(join(tmpdir(), 'bedrock-count-'))
+      try {
+        const env = createSandboxedTestEnvironment(dir, {
+          NODE_ENV: 'production', // Exercise the SDK instead of a token-count VCR fixture.
+          CLAUDE_CODE_SIMPLE: '1',
+          CLAUDE_CODE_USE_BEDROCK: '1',
+          CLAUDE_CODE_SKIP_BEDROCK_AUTH: '1',
+          AWS_EC2_METADATA_DISABLED: 'true',
+          AWS_REGION: 'us-west-2',
+          ANTHROPIC_BEDROCK_BASE_URL: server.url.origin,
+          ...(model && { ANTHROPIC_MODEL: model }),
+        })
+        for (const key of Object.keys(process.env)) delete process.env[key]
+        Object.assign(process.env, env)
+        resetModelStringsForTestingOnly()
+        clearBetasCaches()
+
+        const count = await countTokensWithAPI('count this message')
+        expect(backing.mock.calls).toEqual(lookup ? [[lookup]] : [])
+        expect(requests).toEqual(expectedId ? [`POST /model/${encodeURIComponent(expectedId)}/count-tokens`] : [])
+        expect(count).toBe(expectedId && !status ? 37 : null)
+        expect(create).toHaveBeenCalledTimes(expectedId ? 1 : 0)
+        expect(destroy).toHaveBeenCalledTimes(expectedId ? 1 : 0)
+      } finally {
+        clearBetasCaches()
+        if (models) setModelStrings(models)
+        else resetModelStringsForTestingOnly()
+        for (const key of Object.keys(process.env)) delete process.env[key]
+        Object.assign(process.env, previous)
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  }
+})
 
 describe('roughTokenCountEstimationForContent', () => {
   test('does not treat OpenAI encrypted reasoning bytes as plaintext tokens', () => {

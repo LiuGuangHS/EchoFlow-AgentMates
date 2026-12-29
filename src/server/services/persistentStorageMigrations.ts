@@ -1,6 +1,10 @@
 import * as fs from 'fs/promises'
 import { replaceLockedFile } from '../../utils/lockfile.js'
+import { decodeJsonText } from '../../utils/jsonRead.js'
+import { isBlankFileContent } from './blankFileContent.js'
+import { recoverProviderSettings } from './providerSettingsCommit.js'
 import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
+import { assertJsonFileUnchanged, publishJsonFile, withJsonFileLease } from './recoverableJsonFile.js'
 import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
 import * as path from 'path'
 import { randomBytes } from 'node:crypto'
@@ -21,6 +25,7 @@ import {
 // v12 adds the main-station desktop free tier reference. The main-station
 // session and free-tier credential stay in their own files, never in the index.
 export const CURRENT_PROVIDER_INDEX_SCHEMA_VERSION = PROVIDER_ECHOFLOW_MAIN_FREE_SCHEMA_VERSION
+export const CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION = 1
 
 type MigrationReport = {
   migratedEntries: string[]
@@ -121,14 +126,12 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(value, null, 2) + '\n'
 }
 
-async function readJsonFile(filePath: string): Promise<{ missing: boolean; value: unknown; raw: string }> {
+async function readScheduledTasks(filePath: string): Promise<unknown> {
   try {
-    const raw = await fs.readFile(filePath, 'utf-8')
-    return { missing: false, value: JSON.parse(raw), raw }
+    const raw = decodeJsonText(await fs.readFile(filePath))
+    return isBlankFileContent(raw) ? undefined : JSON.parse(raw)
   } catch (error) {
-    if (errnoCode(error) === 'ENOENT') {
-      return { missing: true, value: undefined, raw: '' }
-    }
+    if (errnoCode(error) === 'ENOENT') return undefined
     throw error
   }
 }
@@ -138,26 +141,9 @@ async function backupFile(filePath: string, suffix: string): Promise<void> {
   await fs.copyFile(filePath, backupPath)
 }
 
-async function writeJsonFile(filePath: string, value: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp.${Date.now()}-${randomBytes(3).toString('hex')}`
-  try {
-    await fs.writeFile(tmpPath, stableStringify(value), 'utf-8')
-    await fs.rename(tmpPath, filePath)
-  } catch (error) {
-    await fs.unlink(tmpPath).catch(() => {})
-    throw error
-  }
-}
-
-async function quarantineMalformedFile(filePath: string): Promise<void> {
-  const invalidPath = `${filePath}.invalid-${Date.now()}-${randomBytes(3).toString('hex')}`
-  await fs.rename(filePath, invalidPath)
-}
-
 class UnsupportedStorageSchemaError extends Error {}
 
-function assertSupportedSchema(value: unknown, maximum: number): void {
+export function assertSupportedSchema(value: unknown, maximum: number): void {
   if (isRecord(value) && value.schemaVersion !== undefined && (!Number.isSafeInteger(value.schemaVersion) || (value.schemaVersion as number) < 0 || (value.schemaVersion as number) > maximum)) {
     throw new UnsupportedStorageSchemaError('Unsupported persistent storage schema; upgrade the application before writing this data')
   }
@@ -244,7 +230,7 @@ function migrateProvidersIndex(value: unknown): JsonObject {
 }
 
 function migrateManagedSettings(value: unknown): JsonObject {
-  assertSupportedSchema(value, 1)
+  assertSupportedSchema(value, CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION)
   if (!isRecord(value)) return {}
   if (value.env !== undefined && !isRecord(value.env)) {
     return { ...value, env: {} }
@@ -263,29 +249,31 @@ async function migrateJsonEntry(
   migrate: (value: unknown) => JsonObject,
 ): Promise<void> {
   try {
-    const current = await readJsonFile(filePath)
-    if (current.missing) return
+    const original = await fs.readFile(filePath).catch(error => {
+      if (errnoCode(error) === 'ENOENT') return undefined
+      throw error
+    })
+    if (!original) return
+    let current: unknown
+    try {
+      current = JSON.parse(decodeJsonText(original))
+    } catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error
+    }
+    const migrated = current === undefined ? {} : migrate(current)
+    if (current !== undefined && stableStringify(migrated) === stableStringify(current)) return
 
-    const migrated = migrate(current.value)
-    if (stableStringify(migrated) === stableStringify(current.value)) return
-
-    await backupFile(filePath, 'bak-before-migration')
-    await writeJsonFile(filePath, migrated)
+    await withJsonFileLease(filePath, async () => {
+      await assertJsonFileUnchanged(filePath, original)
+      // Keep the source in place until its replacement can be published.
+      const suffix = current === undefined ? 'invalid' : 'bak-before-migration'
+      const backup = `${filePath}.${suffix}-${Date.now()}-${randomBytes(3).toString('hex')}`
+      await fs.writeFile(backup, original, { mode: 0o600, flag: 'wx' })
+      await publishJsonFile(filePath, original, migrated)
+    })
     report.migratedEntries.push(entryName)
   } catch (error) {
     if (error instanceof UnsupportedStorageSchemaError) throw error
-    if (error instanceof SyntaxError) {
-      try {
-        await quarantineMalformedFile(filePath)
-        await writeJsonFile(filePath, {})
-        report.migratedEntries.push(entryName)
-        return
-      } catch (recoveryError) {
-        report.failures.push(`${entryName}: ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`)
-        return
-      }
-    }
-
     report.failures.push(`${entryName}: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
@@ -301,16 +289,17 @@ async function runPersistentStorageMigrations(configDir: string): Promise<Migrat
   const report: MigrationReport = { migratedEntries: [], failures: [] }
   const internalDir = getEchoFlowInternalDir(configDir)
   await ensureEchoFlowConfigRoot(configDir)
+  await recoverProviderSettings(configDir)
 
   // Task definitions are user-authored data: never quarantine/reset malformed JSON.
   const tasksPath = path.join(configDir, 'scheduled_tasks.json')
   try {
     await withScheduledTaskFileLock(tasksPath, async file => {
-      const current = await readJsonFile(file)
-      if (current.missing) return
-      const migrated = migrateScheduledTasks(current.value)
+      const current = await readScheduledTasks(file)
+      if (current === undefined) return
+      const migrated = migrateScheduledTasks(current)
       const contents = stableStringify(migrated)
-      if (contents === stableStringify(current.value)) return
+      if (contents === stableStringify(current)) return
       await backupFile(file, 'bak-before-migration')
       await replaceLockedFile(file, contents)
       report.migratedEntries.push('scheduled_tasks.json')
@@ -342,6 +331,16 @@ export function ensurePersistentStorageUpgraded(): Promise<MigrationReport> {
     migrationPromise = runPersistentStorageMigrations(configDir)
   }
   return migrationPromise
+}
+
+/** Never normalize a failed entry for a later write without first saving its source. */
+export async function ensureSettingsFileUpgraded(name: 'providers.json' | 'settings.json'): Promise<void> {
+  const pending = ensurePersistentStorageUpgraded()
+  const report = await pending
+  const failure = report.failures.find(reason => reason.startsWith('echoflow-code/' + name + ':'))
+  if (!failure) return
+  if (migrationPromise === pending) migrationPromise = null
+  throw new Error(`Storage migration failed for ${name}. Retry after resolving the storage error.`)
 }
 
 export function resetPersistentStorageMigrationsForTests(): void {

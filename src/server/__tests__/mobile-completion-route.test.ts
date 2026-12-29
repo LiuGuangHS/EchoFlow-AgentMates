@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { configureSessionCollaborationHost, getSessionCollaborationService, handleSessionCollaborationEvent } from '../services/sessionCollaborationHost.js'
 import { cronScheduler } from '../services/cronScheduler.js'
+import type { ScheduledRunSummary } from '../services/localIndex/scheduledRunIndex.js'
 import { handleSessionsApi } from '../api/sessions.js'
 import { groupDashboard } from '../../../mobile/src/core/dashboard.js'
 import type { Session } from '../../../mobile/src/core/types.js'
@@ -28,8 +29,13 @@ afterEach(async () => {
 test('production mobile-status keeps successful completion after runtime/host recovery and a fresh phone snapshot', async () => {
   const service = await getSessionCollaborationService()
   const now = new Date()
+  const scheduled: ScheduledRunSummary = {
+    id: 'scheduled-run', taskId: 'task', sessionId: 'scheduled', status: 'completed',
+    startedAt: now.toISOString(), completedAt: now.toISOString(),
+    hasOutput: true, hasError: false,
+  }
   const runs = spyOn(cronScheduler, 'getRunsPage').mockResolvedValue({
-    runs: [{ id: 'scheduled-run', taskId: 'task', taskName: 'Fixture', status: 'completed', sessionId: 'scheduled', startedAt: now.toISOString(), completedAt: now.toISOString() }],
+    runs: [scheduled],
     revisionToken: 'stable',
   })
   await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId: 'manual' })
@@ -56,4 +62,5 @@ test('production mobile-status keeps successful completion after runtime/host re
   expect(groupDashboard(sessions, recovered, now).completedToday).toBe(2)
   expect(groupDashboard(sessions, [], now).completedToday).toBe(0)
   expect(runs).toHaveBeenCalledTimes(2)
+  expect(runs.mock.calls.map(([options]) => options?.summaryOnly)).toEqual([true, true])
 })

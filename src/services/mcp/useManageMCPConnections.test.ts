@@ -1,31 +1,24 @@
 import { describe, expect, mock, test } from 'bun:test'
-import type { ConnectedMCPServer } from './types.js'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import type { ConnectedMCPServer, DisabledMCPServer } from './types.js'
 import { discardConnectionAttemptIfDisabled } from './useManageMCPConnections.js'
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>(resolvePromise => {
-    resolve = resolvePromise
-  })
-  return { promise, resolve }
-}
 
 function connectedServer(cleanup: () => Promise<void>): ConnectedMCPServer {
   return {
     name: 'test-server',
     type: 'connected',
-    client: {} as ConnectedMCPServer['client'],
+    client: new Client({ name: 'test-client', version: '1' }),
     capabilities: {},
-    config: { type: 'sse', url: 'https://example.com/mcp' },
+    config: { type: 'sse', scope: 'project', url: 'https://example.com/mcp' },
     cleanup,
   }
 }
 
 describe('discardConnectionAttemptIfDisabled', () => {
   test('closes a reconnect that resolves after the server is disabled', async () => {
-    const reconnect = deferred<ConnectedMCPServer>()
+    const reconnect = Promise.withResolvers<ConnectedMCPServer>()
     const cleanup = mock(async () => {})
-    const updateServer = mock(() => {})
+    const updateServer = mock((_update: DisabledMCPServer) => {})
 
     const completion = reconnect.promise.then(client =>
       discardConnectionAttemptIfDisabled(client, true, updateServer),
@@ -38,13 +31,13 @@ describe('discardConnectionAttemptIfDisabled', () => {
     expect(updateServer).toHaveBeenCalledWith({
       name: 'test-server',
       type: 'disabled',
-      config: { type: 'sse', url: 'https://example.com/mcp' },
+      config: { type: 'sse', scope: 'project', url: 'https://example.com/mcp' },
     })
   })
 
   test('leaves the active reconnect result untouched after re-enable', () => {
     const cleanup = mock(async () => {})
-    const updateServer = mock(() => {})
+    const updateServer = mock((_update: DisabledMCPServer) => {})
 
     const discarded = discardConnectionAttemptIfDisabled(
       connectedServer(cleanup),

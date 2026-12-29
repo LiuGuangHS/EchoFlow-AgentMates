@@ -39,6 +39,7 @@ import {
 import { DEEPSEEK_OAUTH_DUMMY_KEY } from '../deepseekAuth/client.js'
 import { buildDeepSeekFetch } from '../deepseekAuth/fetch.js'
 import { buildProviderMediaFetch } from './providerMedia/fetch.js'
+import { bindProvider, type RequestAuthorization } from './requestAuthorization.js'
 import {
   getProviderRouteForModel,
   getRequestProviderRoute,
@@ -218,6 +219,7 @@ export async function getAnthropicClient({
   source,
   openAITurnState,
   agentId,
+  authorization = {},
 }: {
   apiKey?: string
   maxRetries: number
@@ -226,6 +228,7 @@ export async function getAnthropicClient({
   source?: string
   openAITurnState?: OpenAICodexTurnState
   agentId?: string
+  authorization?: RequestAuthorization
 }): Promise<Anthropic> {
   const containerId = process.env.CLAUDE_CODE_CONTAINER_ID
   const remoteSessionId = process.env.CLAUDE_CODE_REMOTE_SESSION_ID
@@ -265,6 +268,7 @@ export async function getAnthropicClient({
   }
 
   if (providerRoute) {
+    bindProvider(authorization, 'routed')
     return createProviderRouteClient(providerRoute, {
       defaultHeaders,
       maxRetries,
@@ -277,41 +281,46 @@ export async function getAnthropicClient({
   await checkAndRefreshOAuthTokenIfNeeded()
   logForDebugging('[API:auth] OAuth token check complete')
 
-  const isOpenAIModel = model ? isOpenAIResponsesModel(model) : false
-  const forceOpenAICodex = shouldForceOpenAICodexProvider()
   const forceGrok = isEnvTruthy(readLegacyProductEnv('GROK_OAUTH_PROVIDER'))
   // Selected account mode stays selected while signed out: the fetch wrapper
   // answers with a sign-in-required error instead of this request falling
   // through to a different credential.
   const usingDeepSeek = isEnvTruthy(readLegacyProductEnv('DEEPSEEK_OAUTH_PROVIDER'))
   const isClaudeSubscriber = forceGrok || usingDeepSeek ? false : isClaudeAISubscriber()
-  const hasOpenAIAuth = shouldUseOpenAICodexAuth()
-  const usingGrok = forceGrok && shouldUseGrokAuth()
-  const hasFallbackApiKey = hasOpenAIAuth &&
-    !process.env.ANTHROPIC_AUTH_TOKEN &&
-    !apiKey &&
-    !!getAnthropicApiKey()
-  const usingOpenAICodex = !usingDeepSeek && shouldUseOpenAICodexTransport({
+  const usingGrok = !usingDeepSeek && forceGrok && shouldUseGrokAuth()
+  const hasOpenAIAuth = !usingDeepSeek && !usingGrok && shouldUseOpenAICodexAuth()
+  const usingOpenAICodex = hasOpenAIAuth && shouldUseOpenAICodexTransport({
     hasOpenAIAuth,
     isClaudeSubscriber,
-    forceOpenAICodex,
-    isOpenAIModel,
+    forceOpenAICodex: shouldForceOpenAICodexProvider(),
+    isOpenAIModel: !!model && isOpenAIResponsesModel(model),
     hasAnthropicAuthToken: !!process.env.ANTHROPIC_AUTH_TOKEN,
     hasExplicitApiKey: !!apiKey,
-    hasFallbackApiKey,
+    hasFallbackApiKey: !process.env.ANTHROPIC_AUTH_TOKEN && !apiKey && !!getAnthropicApiKey(),
   })
 
-  if (!isClaudeSubscriber && !usingOpenAICodex && !usingGrok && !usingDeepSeek) {
+  let resolvedFetch: ClientOptions['fetch']
+  let transportKey: string | undefined
+  if (usingDeepSeek) {
+    bindProvider(authorization, 'deepseek')
+    transportKey = DEEPSEEK_OAUTH_DUMMY_KEY
+    resolvedFetch = buildDeepSeekFetch(fetchOverride, undefined, authorization)
+  } else if (usingGrok) {
+    bindProvider(authorization, 'grok')
+    transportKey = GROK_OAUTH_DUMMY_KEY
+    resolvedFetch = buildGrokFetch(fetchOverride, source, authorization)
+  } else if (usingOpenAICodex) {
+    bindProvider(authorization, 'openai')
+    transportKey = OPENAI_OAUTH_DUMMY_KEY
+    resolvedFetch = buildOpenAICodexFetch(fetchOverride, source, openAITurnState, agentId, authorization)
+  } else {
+    bindProvider(authorization, 'default')
+    resolvedFetch = buildFetch(fetchOverride, source)
+  }
+  if (!isClaudeSubscriber && !transportKey) {
     await configureApiKeyHeaders(defaultHeaders, getIsNonInteractiveSession())
   }
 
-  const resolvedFetch = usingDeepSeek
-    ? buildDeepSeekFetch(fetchOverride)
-    : usingGrok
-    ? buildGrokFetch(fetchOverride, source)
-    : usingOpenAICodex
-      ? buildOpenAICodexFetch(fetchOverride, source, openAITurnState, agentId)
-      : buildFetch(fetchOverride, source)
   const stagingOAuthBaseUrl = process.env.USER_TYPE === 'ant' &&
     isEnvTruthy(process.env.USE_STAGING_OAUTH)
     ? getOauthConfig().BASE_API_URL
@@ -326,7 +335,7 @@ export async function getAnthropicClient({
     fetchOptions: getProxyFetchOptions({
       forAnthropicAPI: true,
       targetUrl: baseURL,
-    }) as ClientOptions['fetchOptions'],
+    }),
     ...(resolvedFetch && {
       fetch: resolvedFetch,
     }),
@@ -340,32 +349,27 @@ export async function getAnthropicClient({
         ? process.env.ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION
         : getAWSRegion()
 
-    const bedrockArgs: ConstructorParameters<typeof AnthropicBedrock>[0] = {
+    const bearerToken = process.env.AWS_BEARER_TOKEN_BEDROCK
+    const skipAuth =
+      !!bearerToken || isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)
+    const credentials = skipAuth ? null : await refreshAndGetAwsCredentials()
+    const bedrockArgs = {
       ...ARGS,
       awsRegion,
-      ...(isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH) && {
-        skipAuth: true,
+      ...(skipAuth && { skipAuth: true }),
+      ...(bearerToken && {
+        defaultHeaders: {
+          ...defaultHeaders,
+          Authorization: `Bearer ${bearerToken}`,
+        },
+      }),
+      ...(credentials && {
+        awsAccessKey: credentials.accessKeyId,
+        awsSecretKey: credentials.secretAccessKey,
+        awsSessionToken: credentials.sessionToken,
       }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
-    }
-
-    // Add API key authentication if available
-    if (process.env.AWS_BEARER_TOKEN_BEDROCK) {
-      bedrockArgs.skipAuth = true
-      // Add the Bearer token for Bedrock API key authentication
-      bedrockArgs.defaultHeaders = {
-        ...bedrockArgs.defaultHeaders,
-        Authorization: `Bearer ${process.env.AWS_BEARER_TOKEN_BEDROCK}`,
-      }
-    } else if (!isEnvTruthy(process.env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)) {
-      // Refresh auth and get credentials with cache clearing
-      const cachedCredentials = await refreshAndGetAwsCredentials()
-      if (cachedCredentials) {
-        bedrockArgs.awsAccessKey = cachedCredentials.accessKeyId
-        bedrockArgs.awsSecretKey = cachedCredentials.secretAccessKey
-        bedrockArgs.awsSessionToken = cachedCredentials.sessionToken
-      }
-    }
+    } satisfies ConstructorParameters<typeof AnthropicBedrock>[0]
     // we have always been lying about the return type - this doesn't support batching or models
     return new AnthropicBedrock(bedrockArgs) as unknown as Anthropic
   }
@@ -480,18 +484,10 @@ export async function getAnthropicClient({
 
   // Determine authentication method based on available tokens
   const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
-    apiKey: usingOpenAICodex
-      ? OPENAI_OAUTH_DUMMY_KEY
-      : usingGrok
-        ? GROK_OAUTH_DUMMY_KEY
-      : usingDeepSeek
-        ? DEEPSEEK_OAUTH_DUMMY_KEY
-      : isClaudeSubscriber
-        ? null
-        : resolveAnthropicClientApiKey({ explicitApiKey: apiKey }),
-    authToken: isClaudeSubscriber && !usingOpenAICodex && !usingGrok && !usingDeepSeek
+    apiKey: transportKey ?? (isClaudeSubscriber ? null : resolveAnthropicClientApiKey({ explicitApiKey: apiKey })),
+    authToken: isClaudeSubscriber && !transportKey
       ? getClaudeAIOAuthTokens()?.accessToken
-      : undefined,
+      : null,
     // The SDK appends /v1 to every API path, including messages and token counts.
     ...(baseURL ? { baseURL: normalizeAnthropicBaseUrl(baseURL) } : {}),
     ...ARGS,
@@ -539,10 +535,10 @@ function createProviderRouteClient(
     timeout: parseInt(process.env.API_TIMEOUT_MS || String(600 * 1000), 10),
     dangerouslyAllowBrowser: true,
     fetchOptions: getProxyFetchOptions({
-      forAnthropicAPI: true,
+      // The session's SSH auth socket forwards only to Anthropic.
       targetUrl: baseURL,
-      ...(route.proxyUrl !== undefined ? { proxyUrl: route.proxyUrl } : {}),
-    }) as ClientOptions['fetchOptions'],
+      proxyUrl: route.proxyUrl,
+    }),
     fetch: buildFetch(fetchOverride, source, route),
     ...(isDebugToStdErr() && { logger: createStderrLogger() }),
   })
@@ -631,6 +627,12 @@ function buildFetch(
     } catch {
       // never let logging crash the fetch
     }
-    return inner(input, { ...init, headers, body: signClaudeCodeCCHBody(init?.body) })
+    return inner(input, {
+      ...init,
+      // Without an explicit opt-out Bun re-reads the session's HTTP(S)_PROXY.
+      ...(route?.proxyUrl === null && typeof Bun !== 'undefined' && { proxy: false }),
+      headers,
+      body: signClaudeCodeCCHBody(init?.body),
+    })
   }
 }

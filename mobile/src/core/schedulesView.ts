@@ -1,6 +1,7 @@
 import { formatDuration } from './dashboard'
 import type { ScheduledTask, TaskRun } from './operations'
-import { dateTimeInZone, parseCron } from '../../../src/shared/taskSchedule'
+import { dateTimeInZone, parseCron, upcomingTaskRun } from '../../../src/shared/taskSchedule'
+export { taskIsActive } from '../../../src/shared/taskSchedule'
 
 /**
  * Scheduled plans use their explicit timezone and the server's next occurrence.
@@ -36,15 +37,18 @@ export function parseDailyCron(cron: string): DailySchedule | null {
   return { hour, minute, weekdays: match[3] === '1-5' }
 }
 
-/** 每周固定几天：m h * * d[,d…]，d 为 0–7（0 和 7 都是周日）。 */
+/** 每周固定几天：m h * * d[,d…]。结构化计划兼容 0 和 7 表示周日。 */
 export type WeeklySchedule = { hour: number; minute: number; days: number[] }
-export function parseWeeklyCron(cron: string): WeeklySchedule | null {
+export function parseWeeklyCron(cron: string, legacyClock = false): WeeklySchedule | null {
   const match = /^(\d{1,2}) (\d{1,2}) \* \* ([0-7](?:,[0-7])*)$/.exec(cron.trim())
   if (!match) return null
   const minute = Number(match[1])
   const hour = Number(match[2])
   if (hour > 23 || minute > 59) return null
-  const days = [...new Set(match[3]!.split(',').map((day) => Number(day) % 7))].sort(
+  const weekdays = match[3]!.split(',').map(Number)
+  // The original host compares Date.getDay() directly. Preserve the whole rule if it contains 7.
+  if (legacyClock && weekdays.includes(7)) return null
+  const days = [...new Set(weekdays.map(day => day % 7))].sort(
     (a, b) => ((a + 6) % 7) - ((b + 6) % 7)
   )
   return { hour, minute, days }
@@ -61,35 +65,45 @@ export function isClockValid(time: string) {
   return !!match && Number(match[1]) <= 23 && Number(match[2]) <= 59
 }
 
+type LegacyTaskMode = 'once' | 'recurring'
+
+/** Tool lists omit recurring even for repeating tasks. Only full host records have a default. */
+export function legacyTaskMode(task: Partial<ScheduledTask>): LegacyTaskMode | undefined {
+  if (task.schedule !== undefined || typeof task.id !== 'string' || !task.id ||
+      typeof task.prompt !== 'string' || !Number.isFinite(task.createdAt) || !task.cron) return
+  if (task.recurring === true) return 'recurring'
+  if (task.recurring === false || task.recurring === undefined) return 'once'
+}
+
 /** Separate recurrence and clock captions; preserve unknown expressions verbatim. */
-export function scheduleParts(cron: string) {
+export function scheduleParts(cron: string, legacy?: LegacyTaskMode) {
+  const once = legacy === 'once'
   const parsed = parseDailyCron(cron)
   if (!parsed) {
-    const weekly = parseWeeklyCron(cron)
+    const weekly = parseWeeklyCron(cron, legacy !== undefined)
     if (weekly) return {
-          repeat: `每周${weekly.days.map((day) => weekdayDigits[day]).join('、')}`,
-          time: `${pad(weekly.hour)}:${pad(weekly.minute)}`,
-        }
+      repeat: `${once ? '仅一次 · ' : '每'}周${weekly.days.map((day) => weekdayDigits[day]).join('、')}`,
+      time: `${pad(weekly.hour)}:${pad(weekly.minute)}`,
+    }
     const parsed = parseCron(cron)
-    if (parsed.frequency === 'monthly') return { repeat: `每月 ${parsed.monthDay} 号`, time: parsed.time }
+    if (parsed.frequency === 'monthly') return { repeat: `${once ? '仅一次 ·' : '每月'} ${parsed.monthDay} 号`, time: parsed.time }
+    if (once) return { repeat: '仅一次', time: cron }
     if (parsed.frequency === 'everyNMinutes') return { repeat: `每 ${parsed.minuteInterval} 分钟`, time: '' }
     if (parsed.frequency === 'everyNHours') return { repeat: `每 ${parsed.hourInterval} 小时`, time: parsed.minuteOffset ? `第 ${parsed.minuteOffset} 分钟` : '整点' }
     return null
   }
-  return {
-    repeat: parsed.weekdays ? '工作日' : '每天',
-    time: `${pad(parsed.hour)}:${pad(parsed.minute)}`,
-  }
+  const repeat = parsed.weekdays ? '工作日' : '每天'
+  const single = parsed.weekdays ? '仅一次 · 工作日' : '仅一次'
+  return { repeat: once ? single : repeat, time: `${pad(parsed.hour)}:${pad(parsed.minute)}` }
 }
 
 const isWorkday = (date: Date) => date.getDay() >= 1 && date.getDay() <= 5
 
-/** 下一次触发时间（手机本地时区）；算不出时返回 null。 */
+/** 任务沿用服务端的下次时间，旧 Cron 字符串按手机本地时区计算。 */
 export function nextRunAt(cron: string | ScheduledTask, now = new Date()): Date | null {
   if (typeof cron !== 'string') {
-    if (cron.enabled === false || cron.scheduleState === 'completed') return null
-    const at = cron.nextRunAt ?? (cron.schedule?.kind === 'once' ? Date.parse(cron.schedule.runAt) : NaN)
-    return Number.isFinite(at) && at > now.getTime() ? new Date(at) : null
+    const at = upcomingTaskRun(cron, now.getTime())
+    return at === null ? null : new Date(at)
   }
   const parsed = parseDailyCron(cron)
   if (!parsed) {
@@ -186,9 +200,9 @@ export function latestRunLine(
   }
 }
 
-export function taskScheduleParts(task: Pick<ScheduledTask, 'cron' | 'schedule'>) {
+export function taskScheduleParts(task: Pick<ScheduledTask, 'cron'> & Partial<ScheduledTask>) {
   if (task.schedule?.kind === 'once') return { repeat: '仅一次', time: dateTimeInZone(task.schedule.runAt, task.schedule.timeZone).replace('T', ' ') }
-  return scheduleParts(task.schedule?.expression ?? task.cron)
+  return scheduleParts(task.schedule?.expression ?? task.cron, legacyTaskMode(task))
 }
 
 const firstLine = (text?: string) =>

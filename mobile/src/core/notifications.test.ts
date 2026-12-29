@@ -98,6 +98,15 @@ test('only a real push trigger may supply fallback data and known hosts remain r
     trigger: { type: 'push', payload: { ...planPayload, requestId: undefined } },
   }, 'allow', new Set(['known-host']))?.action).toBeUndefined()
 })
+function recordRoutes(ready: boolean, ...hosts: string[]) {
+  const opened: NotificationTarget[] = []
+  const options = {
+    ready, hostIds: new Set(hosts), handled: new Set<string>(),
+    open: (target: NotificationTarget) => { opened.push(target) },
+  }
+  return { opened, options }
+}
+
 test('cold-start responses wait for readiness and cached/listener replay opens only once', () => {
   const response = {
     actionIdentifier: 'expo.modules.notifications.actions.DEFAULT',
@@ -107,8 +116,7 @@ test('cold-start responses wait for readiness and cached/listener replay opens o
       trigger: { type: 'push', payload: planPayload },
     } },
   }
-  const opened: NotificationTarget[] = []
-  const options = { ready: false, hostIds: new Set(['known-host']), handled: new Set<string>(), open: (target: NotificationTarget) => opened.push(target) }
+  const { opened, options } = recordRoutes(false, 'known-host')
   expect(routeNotificationResponse(response, options)).toBe(false)
   expect(options.handled.size).toBe(0)
   expect(opened).toEqual([])
@@ -117,7 +125,39 @@ test('cold-start responses wait for readiness and cached/listener replay opens o
   expect(routeNotificationResponse(response, options)).toBe(false)
   expect(opened).toEqual([{ hostId: 'known-host', sessionId: 'plan-session', requestId: 'pending-plan', action: undefined }])
 })
-test('a removed host or failed navigation does not consume the cached response', () => {
+test.each(['allow', 'deny'])('a missing host invalidates %s only after the registry loads', actionIdentifier => {
+  const response = {
+    actionIdentifier,
+    notification: { request: {
+      identifier: 'removed-tool',
+      content: { data: null },
+      trigger: { type: 'push', payload: planPayload },
+    } },
+  }
+  const { opened, options } = recordRoutes(false)
+  expect(routeNotificationResponse(response, options)).toBe(false)
+  expect(options.handled.size).toBe(0)
+  options.ready = true
+  expect(routeNotificationResponse(response, options)).toBe(false)
+  options.hostIds.add('known-host')
+  expect(routeNotificationResponse(response, options)).toBe(false)
+  expect(opened).toEqual([])
+  expect(routeNotificationResponse({ ...response, actionIdentifier: 'open' }, options)).toBe(true)
+  expect(opened).toEqual([{ hostId: 'known-host', sessionId: 'plan-session', requestId: 'pending-plan', action: undefined }])
+})
+test('a read-only tap can still locate a host that becomes available later', () => {
+  const response = {
+    actionIdentifier: 'open',
+    notification: { request: { identifier: 'view', content: { data: planPayload } } },
+  }
+  const { opened, options } = recordRoutes(true)
+  expect(routeNotificationResponse(response, options)).toBe(false)
+  expect(options.handled.size).toBe(0)
+  options.hostIds.add('known-host')
+  expect(routeNotificationResponse(response, options)).toBe(true)
+  expect(opened).toEqual([{ hostId: 'known-host', sessionId: 'plan-session', requestId: 'pending-plan', action: undefined }])
+})
+test('failed navigation to a known host leaves the exact action available for one retry', () => {
   const response = {
     actionIdentifier: 'deny',
     notification: { request: {
@@ -126,16 +166,13 @@ test('a removed host or failed navigation does not consume the cached response',
       trigger: null,
     } },
   }
-  const options = { ready: true, hostIds: new Set<string>(), handled: new Set<string>(), open: () => { throw new Error('navigation unavailable') } }
+  const { opened, options } = recordRoutes(true, 'known-host')
+  const unavailable = { ...options, open: () => { throw new Error('navigation unavailable') } }
+  expect(() => routeNotificationResponse(response, unavailable)).toThrow('navigation unavailable')
+  expect(options.handled.size).toBe(0)
+  expect(routeNotificationResponse(response, options)).toBe(true)
   expect(routeNotificationResponse(response, options)).toBe(false)
-  expect(options.handled.size).toBe(0)
-  options.hostIds.add('known-host')
-  expect(() => routeNotificationResponse(response, options)).toThrow('navigation unavailable')
-  expect(options.handled.size).toBe(0)
-  const opened: NotificationTarget[] = []
-  expect(routeNotificationResponse(response, { ...options, open: (target) => opened.push(target) })).toBe(true)
-  expect(opened[0].action).toBe('deny')
-  expect(opened[0].requestId).toBe('pending-plan')
+  expect(opened).toEqual([{ hostId: 'known-host', sessionId: 'plan-session', requestId: 'pending-plan', action: 'deny' }])
 })
 test('only new real waiting requests alert, questions never get tool allow actions', () => {
   const request = {
@@ -184,6 +221,25 @@ test('hiding the command on the lock screen also hides the Bash command in local
   )[0]
   expect(question.preview).toContain('要用哪个分支？')
 })
+test('failed turns use the start clock, including a later failure between two dashboard reads', () => {
+  const running = { id: 's', activityState: 'running' as const, startedAt: 120 }
+  const failed = { ...running, activityState: 'failed' as const, lastProgressAt: 150 }
+  const next = { ...failed, startedAt: 360, lastProgressAt: 390 }
+  const now = new Date()
+  expect(notificationEvents(null, [failed], prefs, now)).toEqual([])
+  const first = notificationEvents([running], [failed], prefs, now)
+  const second = notificationEvents([failed], [next], prefs, now)
+  expect([first[0]?.kind, second[0]?.kind]).toEqual(['error', 'error'])
+  expect(first[0].key).not.toBe(second[0].key)
+  expect(notificationEvents([next], [failed], prefs, now)).toEqual([])
+  expect(notificationEvents([{ ...running, startedAt: 360 }], [failed], prefs, now)).toEqual([])
+  for (const startedAt of [360, undefined, NaN, 0, -1, Infinity]) {
+    const update = { ...next, startedAt, lastProgressAt: 500 }
+    expect(notificationEvents([next], [update], prefs, now)).toEqual([])
+    expect(notificationEvents([update], [next], prefs, now)).toEqual([])
+  }
+})
+
 test('completed alerts require new durable success evidence after the initial baseline', () => {
   const success = { id: 's', activityState: 'idle' as const, terminalOutcome: 'completed' as const, completedAt: 100 }
   expect(

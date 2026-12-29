@@ -20,6 +20,7 @@ import { truncate } from '../../utils/format.js'
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { parseAddress } from '../../utils/peerAddress.js'
+import { toExternalPermissionMode } from '../../utils/permissions/PermissionMode.js'
 import { semanticBoolean } from '../../utils/semanticBoolean.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import type { BackendType } from '../../utils/swarm/backends/types.js'
@@ -45,6 +46,7 @@ import {
   createShutdownRejectedMessage,
   createShutdownRequestMessage,
   isStructuredProtocolMessage,
+  type PlanApprovalResponseMessage,
   writeToMailbox,
 } from '../../utils/teammateMailbox.js'
 import { resumeAgentBackground } from '../AgentTool/resumeAgent.js'
@@ -708,15 +710,15 @@ async function handlePlanApproval(
     )
   }
 
-  const leaderMode = appState.toolPermissionContext.mode
-  const modeToInherit = leaderMode === 'plan' ? 'default' : leaderMode
-
-  const approvalResponse = {
+  const leaderMode = toExternalPermissionMode(appState.toolPermissionContext.mode)
+  const approvalResponse: PlanApprovalResponseMessage = {
     type: 'plan_approval_response',
     requestId,
     approved: true,
     timestamp: new Date().toISOString(),
-    permissionMode: modeToInherit,
+    // Approval exits plan mode. The mailbox's SDK mode set excludes CLI auto.
+    permissionMode:
+      leaderMode === 'plan' || leaderMode === 'auto' ? 'default' : leaderMode,
   }
 
   const written = await writeToMailbox(

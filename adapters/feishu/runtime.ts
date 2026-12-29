@@ -25,8 +25,8 @@ import {
   parsePermissionCommand,
   type PermissionDecision,
 } from '../common/permission.js'
-import { SessionStore } from '../common/session-store.js'
-import { SessionRebuild } from '../common/chat-runtime.js'
+import { SessionStore, type SessionEntry } from '../common/session-store.js'
+import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState, type ImPermissionSubmissionResult } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
@@ -38,7 +38,10 @@ import {
   ProjectPicker,
   projectMatchNotice,
 } from '../common/project-selection-router.js'
-import { restoreStoredSessionBinding, SESSION_RECONNECT_NOTICE, type SessionRestoreResult } from '../common/session-recovery.js'
+import {
+  captureSessionBinding, checkSessionBinding, restoreStoredSessionBinding, sessionRestoreNotice,
+  type SessionBinding, type SessionRestoreResult,
+} from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { buildFeishuPairingNotice } from './pairing-notice.js'
 import { extractInboundPayload } from './extract-payload.js'
@@ -80,7 +83,7 @@ const larkClient = new Lark.Client({
 
 const bridge = new WsBridge(config.serverUrl, 'feishu')
 const dedup = new MessageDedup()
-const sessionStore = new SessionStore()
+const sessionStore = new SessionStore(undefined, { platform: 'feishu', accountId: `${config.feishu.domain}:${config.feishu.appId}` })
 const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.feishu)
 
 // Attachment plumbing — shared by inbound (download) and outbound (upload) paths.
@@ -95,10 +98,11 @@ const streamingCards = new Map<string, StreamingCard>()
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
+  sessionStore,
   httpClient,
   defaultWorkDir,
   prepareNewSession,
-  createSession: createSessionForChat,
+  createSession: async (chatId, workDir) => Boolean(await openSessionForChat(chatId, workDir, null)),
 })
 const runtimeStates = new Map<string, ChatRuntimeState>()
 const pendingPermissions = new Map<string, Set<string>>()
@@ -252,8 +256,7 @@ async function ensureExistingSession(chatId: string): Promise<SessionRestoreResu
 
 async function buildStatusText(chatId: string): Promise<string> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'unavailable') return SESSION_RECONNECT_NOTICE
-  if (result.status === 'missing') return formatImStatus(null)
+  if (result.status !== 'restored') return sessionRestoreNotice(result)
   const stored = result.session
 
   const runtime = getRuntimeState(chatId)
@@ -667,17 +670,17 @@ function buildPermissionCard(
 
 // ---------- session management ----------
 
-async function ensureSession(chatId: string): Promise<boolean> {
+async function ensureSession(chatId: string): Promise<SessionBinding | false> {
   const result = await ensureExistingSession(chatId)
-  if (result.status === 'restored') return true
+  if (result.status === 'restored') return captureSessionBinding(chatId, bridge, sessionStore, result)
   if (result.status === 'unavailable') {
-    await sendText(chatId, SESSION_RECONNECT_NOTICE)
+    await sendText(chatId, sessionRestoreNotice(result))
     return false
   }
 
   const workDir = defaultWorkDir
   if (workDir) {
-    return await createSessionForChat(chatId, workDir)
+    return await openSessionForChat(chatId, workDir, null)
   }
 
   await showProjectPicker(chatId)
@@ -685,8 +688,18 @@ async function ensureSession(chatId: string): Promise<boolean> {
 }
 
 async function createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<boolean> {
+  return Boolean(await openSessionForChat(chatId, workDir, rebuild ? null : undefined, rebuild))
+}
+
+async function openSessionForChat(
+  chatId: string,
+  workDir: string,
+  expected: SessionEntry | null | undefined,
+  rebuild?: SessionRebuild,
+): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
   try {
+    const previous = checkSessionBinding(chatId, sessionStore, expected)
     // Always tear down any stale WS connection before creating a new session.
     // Without this, bridge.connectSession() below would short-circuit when an
     // old OPEN connection still exists (e.g. /projects → pick_project path),
@@ -702,17 +715,19 @@ async function createSessionForChat(chatId: string, workDir: string, rebuild?: S
     rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
     if (rebuild && !rebuild.isCurrent()) return false
-    sessionStore.set(chatId, sessionId, workDir)
+    sessionStore.set(chatId, sessionId, workDir, previous)
     bridge.connectSession(chatId, sessionId)
     bridge.onServerMessage(chatId, (msg) => handleServerMessage(chatId, msg))
-    rebuild?.expectBinding(sessionId)
+    const target = captureSessionBinding(chatId, bridge, sessionStore)
+    rebuild?.expectBinding(target.session)
     const opened = await bridge.waitForOpen(chatId)
     if (rebuild && !rebuild.isCurrent()) return false
+    if (opened) target.assertReady(sessionId)
     if (!opened) {
       await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
       return false
     }
-    return true
+    return target
   } catch (err) {
     if (rebuild && !rebuild.isCurrent()) return false
     await sendText(chatId, `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
@@ -743,10 +758,10 @@ async function showProjectPicker(chatId: string): Promise<void> {
   }
 }
 
-function prepareNewSession(chatId: string): void {
+function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)): void {
+  sessionStore.delete(chatId, expected)
   sessionSelectionController.clear(chatId)
   bridge.resetSession(chatId)
-  sessionStore.delete(chatId)
   // Abort any in-flight streaming card for the previous session
   const inflightCard = streamingCards.get(chatId)
   if (inflightCard) {
@@ -913,17 +928,14 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
           streamingCards.delete(chatId)
           void card.abort(new Error('session reset')).catch(() => {})
         }
-        const stored = sessionStore.get(chatId)
-        const workDir = stored?.workDir || defaultWorkDir
+        const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId) === runtime)
+        if (!rebuild.isCurrent()) return
+        const workDir = rebuild.workDir
         if (workDir) {
-          const rebuild = new SessionRebuild(bridge, sessionStore, chatId)
           await sendText(chatId, '⚠️ 会话上下文已失效，正在自动重建...')
-          if (!rebuild.isCurrent()) return
+          if (!rebuild.deleteIfCurrent()) return
           bridge.resetSession(chatId)
-          sessionStore.delete(chatId)
-          imageWatchers.delete(chatId)
-          uploadedImageKeys.delete(chatId)
-          runtimeStates.delete(chatId)
+          clearTransientChatState(chatId)
           const ok = await createSessionForChat(chatId, workDir, rebuild)
           if (!rebuild.isCurrent()) return
           if (ok) {
@@ -1019,6 +1031,8 @@ async function handleMessage(data: any): Promise<void> {
   // The early-return guard at the top of handleMessage already proved it
   // non-undefined, but TS doesn't track that across the async closure.
   const safeMessageId = messageId
+  const stop = !hasAttachments && (msgText === '/stop' || msgText === '停止')
+    ? prepareStop(bridge, sessionStore, chatId) : undefined
 
   // All user input (commands + normal chat) goes through a single per-chat
   // serial queue. Without this, rapidly-fired commands could have their
@@ -1055,9 +1069,10 @@ async function handleMessage(data: any): Promise<void> {
     if (!hasAttachments && (msgText === '/clear' || msgText === '清空')) {
       const result = await ensureExistingSession(chatId)
       if (result.status !== 'restored') {
-        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
+        await sendText(chatId, sessionRestoreNotice(result))
         return
       }
+      captureSessionBinding(chatId, bridge, sessionStore, result).assertReady()
       clearTransientChatState(chatId)
       const sent = bridge.sendUserMessage(chatId, '/clear')
       if (sent) getRuntimeState(chatId).state = 'thinking'
@@ -1068,14 +1083,9 @@ async function handleMessage(data: any): Promise<void> {
       await sendText(chatId, '🧹 已清空当前会话上下文。')
       return
     }
-    if (!hasAttachments && (msgText === '/stop' || msgText === '停止')) {
-      const result = await ensureExistingSession(chatId)
-      if (result.status !== 'restored') {
-        await sendText(chatId, result.status === 'unavailable' ? SESSION_RECONNECT_NOTICE : formatImStatus(null))
-        return
-      }
-      const sent = bridge.sendStopGeneration(chatId)
-      await sendText(chatId, sent ? '⏹ 已发送停止信号。' : '停止信号发送失败，请检查连接后重试。')
+    if (stop) {
+      const { sent, notice } = await stop(ensureExistingSession, 'feishu', senderOpenId)
+      await sendText(chatId, sent ? `⏹ ${notice}` : notice)
       return
     }
     if (!hasAttachments && (msgText === '/projects' || msgText === '项目列表')) {
@@ -1085,16 +1095,15 @@ async function handleMessage(data: any): Promise<void> {
 
     // ----- Normal message flow (with optional inbound attachments) -----
 
-    const ready = await ensureSession(chatId)
-    if (!ready) return
+    const target = await ensureSession(chatId)
+    if (!target) return
 
     // Download attachments (if any). Each download is independent —
     // a single failure must not poison the rest, so we use allSettled.
     let attachments: AttachmentRef[] | undefined
     if (hasAttachments) {
       try {
-        const stored = sessionStore.get(chatId)
-        const sessionId = stored?.sessionId ?? chatId
+        const sessionId = target.session?.sessionId ?? chatId
         const settled = await Promise.allSettled(
           pendingDownloads.map((p) =>
             media.downloadResource({
@@ -1160,6 +1169,7 @@ async function handleMessage(data: any): Promise<void> {
     // via sendText, and Claude shouldn't be invoked with empty content.
     if (!effectiveText && !(attachments && attachments.length > 0)) return
 
+    target.assertReady()
     // Pre-create the streaming card immediately so the user sees a
     // "☁️ 正在思考中..." indicator while the backend is still thinking
     // (before the first content_delta arrives). We intentionally do NOT
@@ -1175,7 +1185,7 @@ async function handleMessage(data: any): Promise<void> {
     if (!sent) {
       await sendText(chatId, '⚠️ 消息发送失败，连接可能已断开。请发送 /new 重新开始。')
     }
-  })
+  }, sendText)
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<ImPermissionSubmissionResult> {
@@ -1232,6 +1242,7 @@ async function handleCardAction(data: any): Promise<any> {
     let toast = { type: 'warning', content: '该项目不可用，请发送 /projects 刷新列表。' }
     await enqueue(chatId, async () => {
       if (!isAllowedUser('feishu', event.operator!.open_id!)) return
+      const previous = sessionStore.get(chatId)
       const match = await httpClient.matchProjectWithScope(realPath)
       if (!match.project || match.project.realPath !== realPath) {
         toast.content = projectMatchNotice(match)
@@ -1240,13 +1251,15 @@ async function handleCardAction(data: any): Promise<any> {
       const listed = await httpClient.listRecentProjects()
       const selected = listed.find(project => project.realPath === realPath)
       if (!selected) return
+      checkSessionBinding(chatId, sessionStore, previous)
       projectSelectionController.clear(chatId)
-      const ok = await createSessionForChat(chatId, selected.realPath)
+      runtimeStates.delete(chatId)
+      const ok = await openSessionForChat(chatId, selected.realPath, previous)
       if (ok) {
         toast = { type: 'info', content: `📁 ${selected.projectName}` }
         await sendText(chatId, `✅ 已新建会话：**${selected.projectName}**`)
       }
-    })
+    }, async (_, message) => { toast.content = message })
     return { toast }
   }
 }

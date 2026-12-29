@@ -55,7 +55,8 @@ export const LEGACY_ARCHIVE_PARSER_VERSION = 14
 // 15: retain request-level usage for reconciling copied subagent histories.
 // 16: preserve Claude Fast and Ultracode in cold and incremental summaries.
 // 17: infer missing roles before computing titles, timestamps, counts and locators.
-export const SESSION_SUMMARY_PARSER_VERSION = 17
+// 18: recover provider cache-write totals masked by incomplete duration buckets.
+export const SESSION_SUMMARY_PARSER_VERSION = 18
 
 export type SessionSourceCandidate = {
   path: string

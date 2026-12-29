@@ -119,10 +119,34 @@
           var narrow = window.matchMedia('(max-width: 767px)').matches
           var coarse = window.matchMedia('(pointer: coarse)').matches
           if (!narrow && !coarse) return
+          // /m/ always calls the root API. Leave subpaths and uncertain
+          // migrations to the full entry, where the pairing can be verified.
+          function servesRoot(value) {
+            var url = new URL(value)
+            return (url.protocol === 'http:' || url.protocol === 'https:') && url.href.replace(/\/+$/, '') === window.location.origin
+          }
+          var storage = window.localStorage
+          var serverKey = 'agentmates-h5-server-url'
+          var tokenKey = 'agentmates-h5-token'
+          var server = storage.getItem(serverKey)
+          var token = storage.getItem(tokenKey)
           // legacy-compatibility: pre-AgentMates H5 keys, removed with brandCompatibility.ts
-          var server = window.localStorage.getItem('agentmates-h5-server-url') || window.localStorage.getItem('cc-haha-h5-server-url')
-          var token = window.localStorage.getItem('agentmates-h5-token') || window.localStorage.getItem('cc-haha-h5-token')
-          if (!server || !token || new URL(server).origin !== window.location.origin) return
+          var oldServer = storage.getItem('cc-haha-h5-server-url')
+          var oldToken = storage.getItem('cc-haha-h5-token')
+          if (server === null && token === null) {
+            // A versioned store with only legacy keys needs the desktop migration gate.
+            if (storage.getItem('agentmates.persistence.schemaVersion') !== null ||
+                storage.getItem('cc-haha.persistence.schemaVersion') !== null) return
+            var copied = 'agentmates.persistence.legacyCopied.'
+            if (storage.getItem(copied + serverKey) !== null || storage.getItem(copied + tokenKey) !== null) return
+            server = oldServer
+            token = oldToken
+          }
+          token = token && token.trim()
+          if (!server || !token || /\s|[\u0000-\u001f\u007f]/.test(token) || !servesRoot(server)) return
+          var sameAddress = Boolean(oldServer && servesRoot(oldServer))
+          var sameToken = Boolean(oldToken && oldToken.trim() === token)
+          if (sameAddress !== sameToken && storage.getItem('agentmates-h5-confirmed-url') !== window.location.origin) return
           // Landing back here right after leaving means /m/ could not take the
           // page (not built into this server): let the app's entry decide.
           // legacy-compatibility: pre-AgentMates session handoff marker key

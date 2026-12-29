@@ -8,10 +8,16 @@ internal data class DutyHost(
   val headers: Map<String, String>,
   val token: String
 ) {
+  private fun matchesPairing(id: String, credential: String): Boolean =
+    hostId == id && credential.startsWith("native_") && headers["Authorization"] == "Bearer $credential"
+
   fun canRetire(id: String, oldOrigin: String, proof: String, credential: String, pending: String?): Boolean =
-    hostId == id && origin == oldOrigin && credential.startsWith("native_") &&
-      headers["Authorization"] == "Bearer $credential" && proof.isNotEmpty() &&
-      (pending == null || pending == proof)
+    matchesPairing(id, credential) && origin == oldOrigin && proof.isNotEmpty() && (pending == null || pending == proof)
+
+  // After process death only the committed origin is known. A pending proof is mandatory here.
+  fun canRetireAfterRestart(id: String, currentOrigin: String, proof: String, credential: String, pending: String?): Boolean =
+    matchesPairing(id, credential) && proof.isNotEmpty() && pending == proof &&
+      currentOrigin.startsWith("https://") && origin != currentOrigin
 
   fun sameBinding(previous: DutyHost?): Boolean =
     previous != null && hostId == previous.hostId && token == previous.token &&

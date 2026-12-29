@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import {
   H5_HOST_ID,
   H5_SERVER_URL_STORAGE_KEY,
@@ -9,6 +10,7 @@ import {
 } from './h5Session'
 import { buildSocketOptions, normalizeHostUrl } from './connection'
 import { ApiClient } from './client'
+import { SessionTransport } from './sessionTransport'
 
 const lan = { origin: 'http://192.168.1.8:3456', hostname: '192.168.1.8' }
 const tunnel = { origin: 'https://quiet-lake.trycloudflare.com', hostname: 'quiet-lake.trycloudflare.com' }
@@ -43,6 +45,87 @@ test('a token paired with another server is never sent to this one', () => {
   expect(storedH5Token(lan, null)).toBeNull()
   const throwing = { getItem: () => { throw new Error('denied') } }
   expect(storedH5Token(lan, throwing)).toBeNull()
+})
+
+test('only a root pairing can open the page HTTP client and web socket', async () => {
+  const { fetch, calls } = probe(403)
+  const http: { path: string; paired: boolean }[] = []
+  const sockets: { path: string; paired: boolean }[] = []
+  async function open(values: Record<string, string>) {
+    const result = await resolveH5Session({ location: lan, storage: storage(values), fetch })
+    if ('entry' in result) return result.entry
+    const credential = h5CredentialValue(result.credential)
+    const client = new ApiClient(result.host, credential, {
+      fetch: async (input, init) => {
+        http.push({ path: new URL(input).pathname, paired: init.headers.Authorization === 'Bearer paired' })
+        return Response.json({ sessions: [], total: 0, messages: [] })
+      },
+    })
+    await client.listSessions()
+    const opened = Promise.withResolvers<void>()
+    const transport = new SessionTransport({
+      client, credential, platform: 'web', sessionId: 'example',
+      socketFactory: ({ url }) => {
+        const target = new URL(url)
+        sockets.push({ path: target.pathname, paired: target.searchParams.get('token') === 'paired' })
+        opened.resolve()
+        return { readyState: 0, send() {}, close() {}, onopen: null, onmessage: null, onerror: null, onclose: null }
+      },
+      onState() {}, onConnection() {}, onError: opened.reject,
+    })
+    try {
+      transport.start()
+      await opened.promise
+    } finally {
+      transport.dispose()
+    }
+  }
+
+  const legacy = { [LEGACY_STORAGE_KEY_MAP.h5ServerUrl]: lan.origin + '/other/', [LEGACY_STORAGE_KEY_MAP.h5Token]: 'paired' }
+  const current = { [H5_SERVER_URL_STORAGE_KEY]: lan.origin + '/other', [H5_TOKEN_STORAGE_KEY]: 'paired' }
+  const entries = [await open(current), await open(legacy)]
+  expect({ probe: calls.length, http, sockets }).toEqual({ probe: 0, http: [], sockets: [] })
+  expect(entries).toEqual([lan.origin + '/?reconnect=1', lan.origin + '/?reconnect=1'])
+
+  await open({ ...current, [H5_SERVER_URL_STORAGE_KEY]: lan.origin + '///' })
+  expect(http).toEqual([
+    { path: '/api/sessions', paired: true },
+    { path: '/api/sessions/example/messages', paired: true },
+  ])
+  expect(sockets).toEqual([{ path: '/ws/example', paired: true }])
+  expect(calls).toHaveLength(0)
+})
+
+test('rejects a path, port, userinfo, query, fragment or non-HTTP scheme on a stored base', () => {
+  for (const base of [
+    lan.origin + '/other/', lan.origin + '/%2F', lan.origin + '?base=other', lan.origin + '#other',
+    lan.origin + '?///', lan.origin + '#///',
+    lan.origin.replace('://', '://user@'), 'blob:' + lan.origin + '/', 'http://192.168.1.8:3457',
+  ]) {
+    expect(storedH5Token(lan, desktopToken(base))).toBeNull()
+  }
+})
+
+test('accepts intact legacy root pairs and confirmed rotations without reviving cleared or mixed pairs', () => {
+  const legacy = { [LEGACY_STORAGE_KEY_MAP.h5ServerUrl]: lan.origin + '/', [LEGACY_STORAGE_KEY_MAP.h5Token]: 'old' }
+  const current = { [H5_SERVER_URL_STORAGE_KEY]: lan.origin, [H5_TOKEN_STORAGE_KEY]: 'new' }
+  const token = (values: Record<string, string>) => storedH5Token(lan, storage(values))
+  expect(token(legacy)).toBe('old')
+  expect(token({ ...legacy, [CURRENT_DESKTOP_PERSISTENCE.versionKey]: '99' })).toBeNull()
+  expect(token({ ...legacy, [LEGACY_STORAGE_KEY_MAP.persistenceVersion]: '99' })).toBeNull()
+  expect(token({ ...legacy, [CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + H5_TOKEN_STORAGE_KEY]: 'retry' })).toBe('old')
+  for (const key of [H5_SERVER_URL_STORAGE_KEY, H5_TOKEN_STORAGE_KEY]) {
+    for (const marker of ['1', 'pending', 'unknown']) {
+      expect(token({ ...legacy, [CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key]: marker })).toBeNull()
+    }
+  }
+  const other = { ...legacy, [LEGACY_STORAGE_KEY_MAP.h5ServerUrl]: lan.origin + '/other' }
+  expect(token({ ...other, [H5_SERVER_URL_STORAGE_KEY]: lan.origin })).toBeNull()
+  expect(token({ ...legacy, [H5_TOKEN_STORAGE_KEY]: 'new' })).toBeNull()
+  expect(token({ ...other, ...current, [H5_TOKEN_STORAGE_KEY]: 'old' })).toBeNull()
+  expect(token({ ...legacy, ...current })).toBeNull()
+  expect(token({ ...legacy, ...current, 'agentmates-h5-confirmed-url': lan.origin })).toBe('new')
+  expect(token({ ...other, ...current })).toBe('new')
 })
 
 test('a remote browser is authenticated by its device cookie on the gateway', async () => {

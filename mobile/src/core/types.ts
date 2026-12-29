@@ -212,4 +212,5 @@ export type ChatState = {
   activeTextId?: string
   activeThinkingId?: string
   activeToolId?: string
+  parallelToolIds?: string[]
 }

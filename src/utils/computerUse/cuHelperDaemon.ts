@@ -90,9 +90,8 @@ type Pending = {
 
 type DaemonState = {
   generation: number
-  /** The short-lived `open` process (LaunchServices launcher) — NOT the daemon.
-   *  It exits ~immediately after reparenting the daemon to launchd. */
-  proc: ChildProcess
+  /** Only a locally launched helper owns a LaunchServices process and pidfile. */
+  launcher?: { proc: ChildProcess; pidfile: string }
   socket: net.Socket
   pending: Map<string, Pending>
   nextId: number
@@ -100,8 +99,6 @@ type DaemonState = {
   /** Daemon pid read from its pidfile, for force-termination (the daemon is
    *  reparented to launchd, so `proc.kill` can't reach it). */
   daemonPid?: number
-  /** Pidfile path to clean up on teardown. */
-  pidfile: string
   /** Focused test seams; production uses the verified `ps` probe + SIGTERM. */
   verifyDaemonPid?: (pid: number) => boolean
   killDaemonPid?: (pid: number) => void
@@ -442,7 +439,7 @@ function resetState(reason: string, expectedGeneration?: number): void {
       }
       s.pending.clear()
       try { s.socket.destroy() } catch {}
-      // The daemon is reparented to launchd (LaunchServices launch), so `s.proc`
+      // The daemon is reparented to launchd (LaunchServices launch), so the launcher
       // is the already-exited `open`, not the daemon — terminate the daemon by
       // the pid it wrote to its pidfile.
       if (s.daemonPid) {
@@ -456,8 +453,10 @@ function resetState(reason: string, expectedGeneration?: number): void {
           } catch {}
         }
       }
-      try { s.proc.kill('SIGTERM') } catch {}
-      try { fs.rmSync(s.pidfile, { force: true }) } catch {}
+      if (s.launcher) {
+        try { s.launcher.proc.kill('SIGTERM') } catch {}
+        try { fs.rmSync(s.launcher.pidfile, { force: true }) } catch {}
+      }
     })
     .catch(() => {})
 }
@@ -551,13 +550,12 @@ async function startDaemon(generation: number): Promise<DaemonState> {
 
   const state: DaemonState = {
     generation,
-    proc,
+    launcher: { proc, pidfile },
     socket,
     pending: new Map(),
     nextId: 0,
     buf: '',
     daemonPid,
-    pidfile,
   }
 
   attachSocketHandlers(state)
@@ -903,13 +901,11 @@ export function __setDaemonSocketForTests(
   activeDaemonGeneration = generation
   const state: DaemonState = {
     generation,
-    proc: { kill: () => true } as unknown as ChildProcess,
     socket,
     pending: new Map(),
     nextId: 0,
     buf: '',
     daemonPid: options.daemonPid,
-    pidfile: '/tmp/cu-helper-daemon-test.pid',
     verifyDaemonPid: options.verifyDaemonPid,
     killDaemonPid: options.killDaemonPid,
   }

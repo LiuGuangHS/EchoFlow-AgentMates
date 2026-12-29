@@ -44,6 +44,7 @@ import {
   flushProcessOutput,
   getProcessOutputDrainTimeoutMs,
 } from './process.js'
+import { PRODUCT_CLI_COMMAND } from './productIdentity.generated.js'
 import { getCurrentSessionTitle, sessionIdExists } from './sessionStorage.js'
 import { sleep } from './sleep.js'
 import { profileReport } from './startupProfiler.js'
@@ -177,7 +178,7 @@ function printResumeHint(): void {
       writeSync(
         1,
         chalk.dim(
-          `\nResume this session with:\nclaude --resume ${resumeArg}\n`,
+          `\nResume this session with:\n${PRODUCT_CLI_COMMAND} --resume ${resumeArg}\n`,
         ),
       )
       resumeHintPrinted = true

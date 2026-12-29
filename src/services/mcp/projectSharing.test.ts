@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import type { NonSharedBuffer } from 'node:buffer'
 import * as fs from 'fs/promises'
 import { writeFileSync } from 'fs'
 import * as nativeFs from 'fs'
@@ -12,6 +13,7 @@ import * as lockfile from '../../utils/lockfile.js'
 import * as platform from '../../utils/platform.js'
 import { addMcpConfig, findProjectMcpRegistryKey, getProjectMcpDirectoryIdentity, readProjectMcpJsonSnapshot, resolveProjectMcpDirectory, resolveProjectMcpDirectorySync, withProjectMcpConfigLock, writeMcpjsonFile } from './config.js'
 import { updateProjectMcpSelections } from './projectSharing.js'
+import type { McpHTTPServerConfig, McpServerConfig, McpStdioServerConfig } from './types.js'
 
 let fixture: string
 let configDir: string | undefined
@@ -39,7 +41,7 @@ describe('project MCP file mutation boundaries', () => {
   it('updates every target beyond the directory I/O pool capacity in input order', async () => {
     const directories = Array.from({ length: 20 }, (_, index) => join(fixture, `project-${index}`))
     for (const directory of directories) await fs.mkdir(directory)
-    const config = { type: 'http' as const, url: 'https://fixture.invalid' }
+    const config: McpHTTPServerConfig = { type: 'http', url: 'https://fixture.invalid' }
     const results = await updateProjectMcpSelections('shared', config, directories.map(projectPath => ({
       projectPath, selected: true, expectedRevision: null,
     })))
@@ -59,8 +61,10 @@ describe('project MCP file mutation boundaries', () => {
     const directories = Array.from({ length: 19 }, (_, index) => join(fixture, `project-${index}`))
     for (const directory of directories) await fs.mkdir(directory)
     const alias = join(fixture, 'first-alias')
-    await fs.symlink(directories[0]!, alias, process.platform === 'win32' ? 'junction' : 'dir')
-    const last = directories.at(-1)!
+    const first = directories[0]
+    const last = directories.at(-1)
+    if (!first || !last) throw new Error('Expected project directories')
+    await fs.symlink(first, alias, process.platform === 'win32' ? 'junction' : 'dir')
     const original = JSON.stringify({ mcpServers: {}, futureTop: true })
     await fs.writeFile(join(last, '.mcp.json'), original)
     const results = await updateProjectMcpSelections('shared', { type: 'http', url: 'https://fixture.invalid' }, [
@@ -69,11 +73,11 @@ describe('project MCP file mutation boundaries', () => {
     ])
 
     expect(results).toHaveLength(20)
-    expect(results[0]).toMatchObject({ projectPath: directories[0], success: false, error: 'Duplicate project target' })
-    expect(results.at(-1)).toMatchObject({ projectPath: directories[0], success: false, error: 'Duplicate project target' })
+    expect(results[0]).toMatchObject({ projectPath: first, success: false, error: 'Duplicate project target' })
+    expect(results.at(-1)).toMatchObject({ projectPath: first, success: false, error: 'Duplicate project target' })
     expect(results[18]).toMatchObject({ projectPath: last, success: false, error: 'Project .mcp.json changed; reload the project list and retry' })
     expect(results.slice(1, 18).every(result => result.success)).toBe(true)
-    await expect(fs.stat(join(directories[0]!, '.mcp.json'))).rejects.toThrow()
+    await expect(fs.stat(join(first, '.mcp.json'))).rejects.toThrow()
     expect(await fs.readFile(join(last, '.mcp.json'), 'utf8')).toBe(original)
   })
 
@@ -145,7 +149,8 @@ describe('project MCP file mutation boundaries', () => {
     })
     try {
       await expect(withProjectMcpConfigLock(fixture, async (lockedPath, assertLockHeld) => {
-        compromise!()
+        if (!compromise) throw new Error('Expected the project lock to be acquired')
+        compromise()
         await writeMcpjsonFile({ mcpServers: { new: { command: 'node' } } }, lockedPath, { expectedRevision: revision, assertLockHeld })
       })).rejects.toThrow('Project MCP configuration lock was lost')
       expect(await fs.readFile(file, 'utf8')).toBe(original)
@@ -186,12 +191,17 @@ describe('project MCP file mutation boundaries', () => {
     await fs.mkdir(first)
     await fs.mkdir(second)
     const firstFile = join(first, '.mcp.json')
-    const raw = { type: 'stdio' as const, command: '${ISSUE1765_RAW_COMMAND}', args: ['${ISSUE1765_RAW_ARGUMENT}'], env: { PATH: '${ISSUE1765_RAW_PATH}' } }
+    const raw: McpStdioServerConfig = {
+      type: 'stdio',
+      command: '${ISSUE1765_RAW_COMMAND}',
+      args: ['${ISSUE1765_RAW_ARGUMENT}'],
+      env: { PATH: '${ISSUE1765_RAW_PATH}' },
+    }
     const original = JSON.stringify({ mcpServers: { shared: raw }, futureTop: true })
     await fs.writeFile(firstFile, original)
     const initial = readProjectMcpJsonSnapshot(firstFile)
-    const checked: Array<{ config: unknown; directory: string }> = []
-    const preflight = async (config: unknown, directory: string) => {
+    const checked: Array<{ config: McpServerConfig; directory: string }> = []
+    const preflight = async (config: McpServerConfig, directory: string) => {
       checked.push({ config, directory })
       return directory !== first
     }
@@ -207,8 +217,10 @@ describe('project MCP file mutation boundaries', () => {
     expect(checked).toEqual([{ config: raw, directory: first }, { config: raw, directory: second }])
     expect(JSON.parse(await fs.readFile(join(second, '.mcp.json'), 'utf8')).mcpServers.shared).toEqual(raw)
 
+    const revision = results[1]?.revision
+    if (!revision) throw new Error('Expected the second project to have a saved revision')
     const removed = await updateProjectMcpSelections('shared', raw, [
-      { projectPath: second, selected: false, expectedRevision: results[1]!.revision ?? null },
+      { projectPath: second, selected: false, expectedRevision: revision },
     ], undefined, raw, preflight)
     expect(removed[0]).toMatchObject({ success: true, configHash: null })
     expect(checked).toHaveLength(2)
@@ -239,14 +251,28 @@ describe('project MCP file mutation boundaries', () => {
     const right = await fs.stat(substitute)
     expect([left.dev, left.ino]).not.toEqual([right.dev, right.ino])
     const originalRealpath = nativeFs.realpathSync
-    const realpath = spyOn(nativeFs, 'realpathSync').mockImplementation(path => path === requested ? substitute : originalRealpath(path))
+    function resolveForFixture(path: nativeFs.PathLike, options: nativeFs.BufferEncodingOption): NonSharedBuffer
+    function resolveForFixture(path: nativeFs.PathLike, options?: nativeFs.EncodingOption): string
+    function resolveForFixture(path: nativeFs.PathLike, options?: nativeFs.EncodingOption | nativeFs.BufferEncodingOption) {
+      const target = path === requested ? substitute : path
+      const encoding = typeof options === 'object' ? options?.encoding : options
+      return encoding === 'buffer' ? originalRealpath(target, 'buffer') : originalRealpath(target, encoding)
+    }
+    const realpath = spyOn(nativeFs, 'realpathSync')
     try {
+      // Bun installs the spy itself on fs, so preserve .native on both functions.
+      const native = { native: originalRealpath.native }
+      Object.assign(realpath, native)
+      realpath.mockImplementation(Object.assign(resolveForFixture, native))
       expect(() => resolveProjectMcpDirectorySync(requested)).toThrow('Project directory identity could not be verified')
       // The async resolver's native realpath substitution is tested inside its
       // worker in projectDirectoryIo.test.ts; a main-thread spy cannot reach it.
       expect(findProjectMcpRegistryKey(substitute, { [requested]: { futureProject: true } })).toBeUndefined()
       expect(findProjectMcpRegistryKey(requested, { [requested]: { futureProject: true } })).toBeUndefined()
       expect(getProjectMcpDirectoryIdentity(resolveProjectMcpDirectorySync(substitute))).toBe(getProjectMcpDirectoryIdentity(substitute))
+      expect(nativeFs.realpathSync(substitute, 'buffer')).toEqual(originalRealpath(substitute, 'buffer'))
+      expect(nativeFs.realpathSync(substitute, { encoding: 'buffer' })).toEqual(originalRealpath(substitute, 'buffer'))
+      expect(nativeFs.realpathSync.native(substitute)).toBe(originalRealpath.native(substitute))
     } finally {
       realpath.mockRestore()
     }

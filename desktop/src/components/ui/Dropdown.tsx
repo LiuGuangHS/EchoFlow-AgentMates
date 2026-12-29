@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -17,6 +18,7 @@ import { Check } from 'lucide-react'
 
 import { useDismissable } from '@/hooks/useDismissable'
 import { cx } from '@/lib/cx'
+import { isImeComposing } from '@/lib/ime'
 
 type DropdownItem<T extends string> = {
   value: T
@@ -79,7 +81,15 @@ export function Dropdown<T extends string>({
   portal = false,
 }: DropdownProps<T>) {
   const [open, setOpen] = useState(false)
-  const [activeIndex, setActiveIndex] = useState(-1)
+  // A refresh may move the same value or put another option in its old slot.
+  // Home/End can focus disabled rows, but a change in availability retires the target.
+  const [activeItem, setActiveItem] = useState<{ value: T; disabled: boolean }>()
+  const activeIndex = activeItem
+    ? items.findIndex(item => item.value === activeItem.value && !!item.disabled === activeItem.disabled)
+    : -1
+  const highlight = (item: DropdownItem<T> | undefined) => {
+    setActiveItem(item && { value: item.value, disabled: !!item.disabled })
+  }
   const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
@@ -92,14 +102,21 @@ export function Dropdown<T extends string>({
     clampHeight: true,
   })
 
+  const triggerDisabled = () => triggerRef.current?.matches(':disabled, [aria-disabled="true"]')
+
   const close = useCallback(() => {
     setOpen(false)
-    setActiveIndex(-1)
+    setActiveItem(undefined)
     // Return focus to the trigger. Of the 28 hand-rolled dropdowns, exactly one
     // did this; everywhere else closing a menu dropped the keyboard user back
     // at the top of the document.
     triggerRef.current?.focus()
   }, [])
+
+  // A loading button or disabled fieldset can change the DOM state even for the same trigger.
+  useLayoutEffect(() => {
+    if (open && triggerDisabled()) close()
+  })
 
   useDismissable({
     open,
@@ -116,8 +133,7 @@ export function Dropdown<T extends string>({
   const listVisible = open && (!portal || anchored.ready)
   useEffect(() => {
     if (!listVisible) return
-    const selected = items.findIndex((item) => item.value === value)
-    setActiveIndex(selected >= 0 ? selected : 0)
+    highlight(items.find(item => item.value === value) ?? items[0])
     listRef.current?.focus()
     // Only on open: re-running on every `items` identity change would steal
     // focus back from a user who tabbed away.
@@ -138,23 +154,43 @@ export function Dropdown<T extends string>({
   }, [open])
 
   useEffect(() => {
-    if (!open || activeIndex < 0) return
+    if (!open || !activeItem) return
+    if (activeIndex < 0) {
+      // Its return alone is not fresh navigation.
+      setActiveItem(undefined)
+      return
+    }
     const options = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')
     // Optional call: scrollIntoView's options argument is not universally
     // supported, and jsdom omits the method entirely.
     options?.[activeIndex]?.scrollIntoView?.({ block: 'nearest' })
-  }, [open, activeIndex])
+  }, [open, activeItem, activeIndex])
 
   const step = (delta: number) => {
-    const enabled = items.map((item, index) => ({ item, index })).filter(({ item }) => !item.disabled)
+    const enabled = items.filter(item => !item.disabled)
     if (enabled.length === 0) return
-    const current = enabled.findIndex(({ index }) => index === activeIndex)
-    const next = enabled[(current + delta + enabled.length) % enabled.length]!
-    setActiveIndex(next.index)
+    const current = enabled.findIndex(item => item.value === activeItem?.value)
+    const start = current < 0 && delta < 0 ? 0 : current
+    highlight(enabled[(start + delta + enabled.length) % enabled.length])
+  }
+
+  const select = (item: DropdownItem<T> | undefined) => {
+    if (triggerDisabled()) {
+      close()
+      return
+    }
+    if (!listVisible || !item || item.disabled) return
+    onChange(item.value)
+    close()
   }
 
   const handleTriggerKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Tab' && portal && open) close()
+    if (isImeComposing(event.nativeEvent)) {
+      event.stopPropagation()
+      return
+    }
+    if (triggerDisabled()) return
+    if (event.key === 'Tab' && open) close()
     if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
       event.preventDefault()
       setOpen(true)
@@ -167,10 +203,15 @@ export function Dropdown<T extends string>({
   }
 
   const handleListKeyDown = (event: React.KeyboardEvent) => {
+    if (isImeComposing(event.nativeEvent)) {
+      // The surrounding dialog must leave the IME's Escape alone too.
+      event.stopPropagation()
+      return
+    }
     switch (event.key) {
       case 'Tab':
         // Continue the browser tab order from the trigger, not the body portal.
-        if (portal) close()
+        close()
         break
       case 'ArrowDown':
         event.preventDefault()
@@ -182,22 +223,17 @@ export function Dropdown<T extends string>({
         break
       case 'Home':
         event.preventDefault()
-        setActiveIndex(0)
+        highlight(items[0])
         break
       case 'End':
         event.preventDefault()
-        setActiveIndex(items.length - 1)
+        highlight(items[items.length - 1])
         break
       case 'Enter':
-      case ' ': {
+      case ' ':
         event.preventDefault()
-        const item = items[activeIndex]
-        if (item && !item.disabled) {
-          onChange(item.value)
-          close()
-        }
+        select(items[activeIndex])
         break
-      }
       default:
         break
     }
@@ -220,7 +256,10 @@ export function Dropdown<T extends string>({
       'aria-expanded': open,
       'aria-haspopup': 'listbox',
       'aria-controls': open ? listId : undefined,
-      onClick: () => (open ? close() : setOpen(true)),
+      onClick: () => {
+        if (open) close()
+        else if (!triggerDisabled()) setOpen(true)
+      },
       onKeyDown: handleTriggerKeyDown,
     },
   })
@@ -263,12 +302,11 @@ export function Dropdown<T extends string>({
           role="option"
           aria-selected={item.value === value}
           aria-disabled={item.disabled || undefined}
-          onClick={() => {
-            if (item.disabled) return
-            onChange(item.value)
-            close()
+          onClick={() => select(item)}
+          onPointerDown={event => {
+            if (event.isPrimary && event.button === 0) highlight(item)
           }}
-          onMouseEnter={() => setActiveIndex(index)}
+          onMouseEnter={() => highlight(item)}
           className={cx(
             'flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left transition-colors',
             item.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',

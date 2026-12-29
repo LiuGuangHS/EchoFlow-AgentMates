@@ -26,7 +26,7 @@ import { getSkillDirCommands } from '../../skills/loadSkillsDir.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { readMarketMeta } from '../services/market/marketService.js'
+import { inspectLocalInstallation, recoverMarketRemovals } from '../services/market/installationIdentity.js'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -611,6 +611,7 @@ export async function handleSkillsApi(
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 async function listSkills(url: URL): Promise<Response> {
+  await recoverMarketRemovals()
   const skills = await collectAllSkills(url.searchParams.get('cwd') || undefined)
   return Response.json({ skills })
 }
@@ -633,6 +634,7 @@ async function getSkillDetail(url: URL): Promise<Response> {
   }
 
   const cwd = getRequestedCwd(url)
+  if (source === 'user') await recoverMarketRemovals(name)
   const pluginLocations =
     source === 'plugin' ? await collectPluginSkillDirectories(url.searchParams.get('cwd') || undefined) : null
 
@@ -649,6 +651,7 @@ async function getSkillDetail(url: URL): Promise<Response> {
   }
 
   const { skillDir, rootFlavor } = resolved
+  const install = source === 'user' && rootFlavor === 'claude' ? await inspectLocalInstallation(name) : undefined
 
   const meta = await loadSkillMeta(
     skillDir,
@@ -662,11 +665,15 @@ async function getSkillDetail(url: URL): Promise<Response> {
   }
 
   const { tree, files } = await buildFileTree(skillDir)
-  const marketMeta = source === 'user'
-    ? await readMarketMeta(name) ?? undefined
-    : undefined
+  if (install) {
+    const current = await inspectLocalInstallation(name)
+    if (install.skillRoot !== skillDir || current?.marketUninstallToken !== install.marketUninstallToken ||
+        current.localUninstall.instanceId !== install.localUninstall.instanceId) {
+      throw ApiError.conflict('Local skill changed while loading its files')
+    }
+  }
 
   return Response.json({
-    detail: { meta, tree, files, skillRoot: skillDir, marketMeta },
+    detail: { meta, tree, files, skillRoot: skillDir, ...install },
   })
 }
