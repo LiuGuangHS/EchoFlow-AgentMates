@@ -382,7 +382,7 @@ export async function handleSessionsApi(
           { status: 405 }
         )
       }
-      return await rewindSession(req, sessionId)
+      return await rewindSession(req, sessionId, context)
     }
 
     if (subResource === 'branch') {
@@ -2056,7 +2056,9 @@ async function getGitInfo(sessionId: string, req: Request, context: ApiRequestCo
   }
 }
 
-async function rewindSession(req: Request, sessionId: string): Promise<Response> {
+async function rewindSession(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
+  const signal = context.deviceSignal ? AbortSignal.any([req.signal, context.deviceSignal]) : req.signal
+  if (signal.aborted) return new Response(null, { status: 499 })
   let body: RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   try {
     body = (await req.json()) as RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
@@ -2084,10 +2086,13 @@ async function rewindSession(req: Request, sessionId: string): Promise<Response>
     throw ApiError.badRequest('targetUserMessageId (string) or userMessageIndex (integer) is required')
   }
 
+  if (body.dryRun && body.previewToken !== undefined) {
+    throw ApiError.badRequest('A rewind preview token is only valid on confirmation.')
+  }
   const mode = parseSessionRewindMode(body.mode)
   const result = body.dryRun
-    ? await previewSessionRewind(sessionId, body)
-    : await executeSessionRewind(sessionId, body, mode)
+    ? await previewSessionRewind(sessionId, body, mode, signal)
+    : await executeSessionRewind(sessionId, body, mode, signal)
 
   return Response.json(result)
 }

@@ -1,8 +1,11 @@
 import { stripAgentTeamRequest, withAgentTeamRequest } from '@/lib/agentTeamRequest'
-import { splitSessionReferenceContext } from '@/lib/sessionReferences'
+import { normalizeSessionReferences, splitSessionReferenceContext } from '@/lib/sessionReferences'
+import { sessionSourceTitle } from '@/lib/sessionNavigation'
 import { parseUserMessageSegments } from '@/lib/userMessageCapabilities'
 import {
   findMentionRanges,
+  getSessionReferences,
+  insertMentionIntoText,
   mentionModelText,
   mentionToken,
   tokenOccurrences,
@@ -174,12 +177,72 @@ export function createUserMessageEditDraft(
   }
 }
 
+// The selection formatter fences each quoted message independently. Only
+// the user's text after those fences can hold live capability/session pills.
+function chatSelectionEnd(text: string): number {
+  const header = 'Referenced chat context:'
+  if (!text.startsWith(header)) return 0
+  const selection = /\n(?:Assistant|User) message:\n(`{3,})\n[\s\S]*?\n\1(?=\n|$)/y
+  selection.lastIndex = header.length
+  let end = 0
+  while (selection.test(text)) end = selection.lastIndex
+  return end
+}
+
+/** Put the recorded session IDs into the editable document, so removing a
+ * pill also removes its authority on the next send. Never infer an ID from text. */
+export function withSessionMentions(draft: UserMessageEditDraft): UserMessageEditDraft {
+  const references = normalizeSessionReferences(draft.sessionReferences)
+  if (!references.length) return draft
+  let text = draft.text
+  let mentions = draft.mentions ?? []
+  const bodyStart = chatSelectionEnd(text)
+  for (const { sessionId } of references) {
+    const ranges = findMentionRanges(text, mentions)
+    if (ranges.some(({ mention }) => mention.kind === 'session' && mention.id === sessionId)) continue
+    const mention: NewComposerMention = {
+      kind: 'session', id: sessionId, label: sessionSourceTitle(sessionId), path: '', isDirectory: false,
+    }
+    const token = mentionToken(mention)
+    const [start, duplicate] = tokenOccurrences(text, token).filter(position => position >= bodyStart)
+    // The transcript records IDs, not offsets. Only reuse a standalone,
+    // unambiguous label outside quoted context and other structured pills.
+    if (start !== undefined && duplicate === undefined) {
+      const end = start + token.length
+      const standalone = (!start || /\s/.test(text[start - 1]!)) && (end === text.length || /\s/.test(text[end]!))
+      if (standalone && !ranges.some(range => range.start < end && range.end > start)) {
+        mentions = insertMentionIntoText(text, mentions, start, end, mention).mentions
+        continue
+      }
+    }
+    const prefix = text && !/\s$/.test(text) ? text + ' ' : text
+    // This label came from metadata. It grants a removable reference without
+    // inserting new words into the original prompt on retry.
+    const inserted = insertMentionIntoText(prefix, mentions, prefix.length, prefix.length, { ...mention, modelText: '' })
+    text = inserted.text
+    mentions = inserted.mentions
+  }
+  return { ...draft, text, mentions, sessionReferences: [] }
+}
+
+/** Undo and a failed edit both restore the same editable prompt to the composer. */
+export function userMessageComposerPrefill(draft: UserMessageEditDraft) {
+  return {
+    text: draft.text,
+    attachments: draft.attachments.filter(attachment => attachment.sendable),
+    ...(draft.agentTeam && { agentTeam: true }),
+    ...(draft.sessionReferences.length > 0 && { sessionReferences: draft.sessionReferences }),
+    ...(draft.mentions?.length && { mentions: draft.mentions }),
+  }
+}
+
 /** Show skill/plugin sentences as the `@label` the user picked, remembering what each sends. */
 function projectCapabilityPills(body: string): { text: string, mentions: ComposerMention[] } {
   const catalog = useCapabilityCatalogStore.getState().entries
   const pending: Array<{ mention: NewComposerMention, start: number }> = []
-  let text = ''
-  for (const segment of parseUserMessageSegments(body)) {
+  const bodyStart = chatSelectionEnd(body)
+  let text = body.slice(0, bodyStart)
+  for (const segment of parseUserMessageSegments(body.slice(bodyStart))) {
     if (segment.type === 'text') {
       text += segment.text
     } else if (segment.type === 'command') {
@@ -211,11 +274,13 @@ function projectCapabilityPills(body: string): { text: string, mentions: Compose
 }
 
 /** Put back the model text of every pill still in the draft; a deleted pill sends nothing. */
-function expandCapabilityPills(text: string, mentions: ComposerMention[]): string {
+export function expandCapabilityPills(text: string, mentions: ComposerMention[]): string {
   let result = ''
   let cursor = 0
   for (const range of findMentionRanges(text, mentions)) {
-    result += text.slice(cursor, range.start) + mentionModelText(range.mention)
+    const { mention } = range
+    result += text.slice(cursor, range.start)
+    if (mention.kind !== 'session' || mention.modelText !== '') result += mentionModelText(mention)
     cursor = range.end
   }
   return result + text.slice(cursor)
@@ -263,16 +328,13 @@ export function buildUserMessageResendPayload(
 ): UserMessageResendPayload | null {
   const text = draft.text.trim()
   const sendable = draft.attachments.filter((attachment) => attachment.sendable)
-  if (!text && sendable.length === 0) return null
-
-  const referencePrompt = formatWorkspaceReferencePrompt(
-    sendable
-      .filter((attachment) => attachment.type === 'file' && attachment.path && hasReferenceContext(attachment))
-      .map(toWorkspaceReference),
-  )
-  const joined = [referencePrompt, expandCapabilityPills(text, draft.mentions ?? [])].filter(Boolean).join('\n\n')
-  // Same order as the composer: the team block wraps everything else.
-  const content = draft.agentTeam ? withAgentTeamRequest(joined) : joined
+  const context = userMessageEditContext(draft)
+  const prompt = expandCapabilityPills(text, draft.mentions ?? []).trim()
+  if (!prompt && sendable.length === 0) return null
+  const content = [context, prompt].filter(Boolean).join('\n\n')
+  const sessionReferences = draft.sessionReferences.length
+    ? draft.sessionReferences
+    : getSessionReferences(draft.text, draft.mentions ?? [])
 
   const attachments: AttachmentRef[] = sendable.map((attachment) =>
     attachment.type === 'image'
@@ -302,12 +364,20 @@ export function buildUserMessageResendPayload(
     content,
     attachments,
     options: {
-      ...(draft.sessionReferences.length > 0 ? { sessionReferences: draft.sessionReferences } : {}),
+      ...(sessionReferences.length > 0 ? { sessionReferences } : {}),
       displayContent: text || labels.contextReferencesOnly(sendable.length),
       displayAttachments,
     },
     droppedAttachmentCount: draft.attachments.length - sendable.length,
   }
+}
+
+/** The non-editable prefix is also needed if the user edits a paused recovery. */
+export function userMessageEditContext(draft: UserMessageEditDraft): string {
+  const prompt = formatWorkspaceReferencePrompt(draft.attachments
+    .filter(attachment => attachment.sendable && attachment.type === 'file' && attachment.path && hasReferenceContext(attachment))
+    .map(toWorkspaceReference))
+  return draft.agentTeam ? withAgentTeamRequest(prompt) : prompt
 }
 
 /** User turns after `messageId` that a rewind to it would delete. */

@@ -150,6 +150,10 @@ export type CreateRepositoryBranchResult = {
   context: RepositoryContextResult
 }
 export type SessionRewindResponse = {
+  /** Returned only by a dry run, absent on older hosts. */
+  previewToken?: string
+  /** The transcript tail selected by the dry run, including unanswered turns. */
+  lastUserMessageId?: string
   target: {
     targetUserMessageId: string
     userMessageIndex: number
@@ -789,7 +793,11 @@ export const sessionsApi = {
     targetUserMessageId?: string
     userMessageIndex?: number
     expectedContent?: string
+    expectedUserMessageCount?: number
+    expectedLastUserMessageId?: string
+    stoppedTurnId?: string
     dryRun?: boolean
+    previewToken?: string
     mode?: SessionRewindMode
   }) {
     return postForCurrentHost<SessionRewindResponse>(`/api/sessions/${sessionId}/rewind`, body, 60_000)

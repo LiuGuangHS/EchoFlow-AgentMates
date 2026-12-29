@@ -6651,6 +6651,42 @@ describe('chatStore history mapping', () => {
     }
   })
 
+  it.each(['turn-A', 'turn-B'])('matches a replay without a status to the pending Stop for %s', async turnId => {
+    const id = TEST_SESSION_ID
+    const store = useChatStore.getState()
+    useChatStore.setState({ sessions: { [id]: makeSession({ chatState: 'thinking', stopTurnId: 'turn-A' }) } })
+    expect(store.stopGeneration(id, { notifyOnFailure: false })).toBe(true)
+    const pending = store.getSession(id).pendingStop!
+    store.handleServerMessage(id, { type: 'user_message_replay', messageUuid: turnId, content: 'Prompt' })
+    store.handleServerMessage(id, { type: 'stop_accepted' })
+    expect(await pending.result).toBe(turnId === 'turn-A' ? undefined : t('chat.stopTargetChanged'))
+    expect(store.getSession(id).chatState).toBe(turnId === 'turn-A' ? 'idle' : 'thinking')
+  })
+
+  it('keeps replacement approvals on a late Stop receipt until a fresh Stop is accepted', async () => {
+    const id = TEST_SESSION_ID
+    const store = useChatStore.getState()
+    useChatStore.setState({ sessions: { [id]: makeSession({ chatState: 'thinking', stopTurnId: 'turn-A' }) } })
+    const approval = { type: 'permission_request', requestId: 'shared', toolName: 'Read', input: { path: 'a' } } as const
+    store.handleServerMessage(id, approval)
+    expect(store.stopGeneration(id, { notifyOnFailure: false })).toBe(true)
+    const pending = store.getSession(id).pendingStop!
+    store.handleServerMessage(id, { ...approval, input: { path: 'b' } })
+    store.handleServerMessage(id, {
+      type: 'computer_use_permission_request', requestId: 'computer',
+      request: { requestId: 'computer', reason: 'Check', apps: [], requestedFlags: {}, screenshotFiltering: 'none' },
+    })
+    store.handleServerMessage(id, { type: 'stop_accepted' })
+    expect(await pending.result).toBe(t('chat.stopTargetChanged'))
+    expect(store.getSession(id)).toMatchObject({
+      chatState: 'permission_pending', pendingPermission: { input: { path: 'b' } },
+      pendingComputerUsePermission: { requestId: 'computer' },
+    })
+    expect(store.stopGeneration(id)).toBe(true)
+    store.handleServerMessage(id, { type: 'stop_accepted' })
+    expect(store.getSession(id)).toMatchObject({ chatState: 'idle', pendingPermission: null, pendingComputerUsePermission: null })
+  })
+
   it('drops a pending stop on disconnect and uses the replacement snapshot only on a new click', () => {
     const store = useChatStore.getState()
     store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
@@ -18923,6 +18959,29 @@ describe('chatStore strict history reload', () => {
     await expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).resolves.toBeUndefined()
     expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([])
     expect(useChatStore.getState().sessions[sessionId]?.historyStatus).toBe('ready')
+  })
+
+  it('rejects a complete but stale rewind history from a host without removed ids', async () => {
+    vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+      messages: [{ id: 'rewound-user', type: 'user', content: 'Removed prompt', timestamp: '2026-10-03T00:00:00Z' }],
+    })
+    await expect(useChatStore.getState().reloadHistory(sessionId, {
+      messages: oldMessages, rewoundMessageId: 'rewound-user',
+    }, strict)).rejects.toThrow('History reload was not applied')
+    expect(useChatStore.getState().sessions[sessionId]?.messages).toBe(oldMessages)
+  })
+
+  it('does not erase a newly pending approval to make an edit appear safe to resend', async () => {
+    const permission = { requestId: 'request', toolName: 'Read', input: {} }
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce(async () => {
+      useChatStore.setState(state => ({ sessions: { [sessionId]: {
+        ...state.sessions[sessionId]!, pendingPermission: permission,
+      } } }))
+      return { messages: [] }
+    })
+    await expect(useChatStore.getState().reloadHistory(sessionId, { messages: oldMessages }, strict))
+      .rejects.toThrow('History reload was not applied')
+    expect(useChatStore.getState().sessions[sessionId]?.pendingPermission).toEqual(permission)
   })
 
   it('rejects a superseded response even when the transport ignores abort', async () => {

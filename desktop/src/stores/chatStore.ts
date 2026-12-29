@@ -359,10 +359,14 @@ export type PerSessionState = {
   pendingBackgroundTaskStopFailures?: Record<string, string>
   stopAllSubagentsRequested?: boolean
   stopTurnId?: string | null
+  /** A turn may start and stop before any replay changes the history. */
+  turnStartRevision?: number
   pendingStop?: StopTarget & {
     result: Promise<string | undefined>
     finish: (error?: string) => void
     notifyOnFailure: boolean
+    approvals: ReadonlySet<PendingPermission | PendingComputerUsePermission>
+    historyMutationEpoch: number
   }
   awaitingReconnectSync?: boolean
   /**
@@ -551,6 +555,15 @@ export function hasPendingPermissionRequests(session: PerSessionState): boolean 
     Object.keys(getPendingComputerUsePermissionRecord(session)).length > 0
 }
 
+function stopApprovals(session: PerSessionState) {
+  return [...listPendingPermissions(session), ...Object.values(getPendingComputerUsePermissionRecord(session))]
+}
+
+export function lastTranscriptUserMessageId(session: PerSessionState): string | undefined {
+  const last = session.messages.findLast(row => row.type === 'user_text' && !row.pending && !row.optimisticQueued)
+  return last?.type === 'user_text' ? last.transcriptMessageId : undefined
+}
+
 function getChatStateAfterPermissionResolution(
   session: PerSessionState,
   hasRemainingPermissions: boolean,
@@ -687,7 +700,12 @@ type ChatStore = {
   openAntigravity: (sessionId: string, modelId?: string) => void
   setAntigravityConfig: (sessionId: string, key: 'model' | 'effort', value: string) => void
   setSessionPermissionMode: (sessionId: string, mode: PermissionMode) => void
-  stopGeneration: (sessionId: string, options?: { notifyOnFailure?: boolean; turnId?: StopTarget['turnId']; team?: StopTarget['team'] }) => boolean
+  stopGeneration: (sessionId: string, options?: {
+    notifyOnFailure?: boolean
+    turnId?: StopTarget['turnId']
+    team?: StopTarget['team']
+    forRewind?: boolean
+  }) => boolean
   stopBackgroundTask: (sessionId: string, taskId: string) => boolean
   loadHistory: (
     sessionId: string,
@@ -700,6 +718,7 @@ type ChatStore = {
     guard?: {
       messages: UIMessage[]
       backgroundAgentTasks?: Record<string, BackgroundAgentTask>
+      rewoundMessageId?: string
     },
     /** Reject errors and skipped/incomplete reloads after a destructive rewind. */
     options?: { requireApplied?: boolean },
@@ -2957,7 +2976,7 @@ const terminalReconnectHistoryBoundaries = new Map<
   TerminalReconnectHistoryBoundary
 >()
 
-function currentHistoryLifecycle(sessionId: string): number {
+export function currentHistoryLifecycle(sessionId: string): number {
   return historyLifecycleGenerations.get(sessionId) ?? 0
 }
 
@@ -4394,12 +4413,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       return true
     }
     if (team || turnId) {
-      const target = { sessionId, turnId, team }
+      const target = { sessionId, turnId, team, ...(options?.forRewind && { forRewind: true }) }
       if (!sendStop(sessionId, { type: 'stop_generation', target }, options?.notifyOnFailure)) return false
       // Closing and rewinding depend on acceptance. A sent frame alone is insufficient.
       let finish!: (error?: string) => void
       const result = new Promise<string | undefined>(resolve => { finish = resolve })
-      const pendingStop = { ...target, result, finish, notifyOnFailure: options?.notifyOnFailure ?? true }
+      const pendingStop = {
+        ...target, result, finish, notifyOnFailure: options?.notifyOnFailure ?? true,
+        approvals: new Set(session ? stopApprovals(session) : []),
+        historyMutationEpoch: session?.historyMutationEpoch ?? 0,
+      }
       set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ pendingStop })) }))
       return true
     }
@@ -4905,6 +4928,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   reloadHistory: async (sessionId, guard, options) => {
+    const owner = connectionSignal()
     const skipReload = () => {
       if (options?.requireApplied) throw new Error('History reload was not applied')
     }
@@ -4963,6 +4987,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       // A partial reload merges existing rows. It cannot prove that a rewound
       // turn disappeared, so strict callers must keep their draft for retry.
       if (options?.requireApplied && !historyComplete) return skipReload()
+      const removed = guard?.rewoundMessageId
+      if (owner.aborted || (removed && uiMessages.some(message => message.type === 'user_text' &&
+          (message.transcriptMessageId === removed || message.id === removed)))) return skipReload()
       durableHistoryRows.set(sessionId, new WeakSet(uiMessages))
 
       if (
@@ -4975,6 +5002,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (
           !current ||
           current.chatState !== 'idle' ||
+          current.isPreparingTurn || current.pendingStop || hasPendingPermissionRequests(current) ||
+          (options?.requireApplied && (!approvalConnectionReady(current) || current.isSwitchingProject)) ||
+          current.turnStartRevision !== sessionAtReloadStart?.turnStartRevision ||
           (current.historyMutationEpoch ?? 0) !== requestedMutationEpoch
         ) {
           return skipReload()
@@ -5506,15 +5536,31 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
 
       case 'stop_accepted': {
-        const pending = get().sessions[sessionId]?.pendingStop
-        if (!pending) break
+        const session = get().sessions[sessionId]
+        const pending = session?.pendingStop
+        if (!session || !pending) break
+        // The receipt acknowledges the old target only. A replay from another
+        // client can arrive without this socket ever seeing its thinking status.
+        const replaced = pending.historyMutationEpoch !== (session.historyMutationEpoch ?? 0) &&
+          (!pending.turnId || lastTranscriptUserMessageId(session) !== pending.turnId)
+        if (pending.turnId !== (session.stopTurnId ?? null) || replaced ||
+            stopApprovals(session).some(request => !pending.approvals.has(request))) {
+          const message = t('chat.stopTargetChanged')
+          update(() => ({ pendingStop: undefined }))
+          pending.finish(message)
+          if (pending.notifyOnFailure) useUIStore.getState().addToast({ type: 'error', message })
+          break
+        }
         applyGenerationStop(sessionId)
         pending.finish()
         break
       }
 
       case 'session_state': {
-        update(() => ({ stopTurnId: msg.stopTurnId ?? null }))
+        update(session => ({
+          stopTurnId: msg.stopTurnId ?? null,
+          ...(msg.turnState === 'running' && { turnStartRevision: (session.turnStartRevision ?? 0) + 1 }),
+        }))
         let session = get().sessions[sessionId]
         if (!session) break
         const automaticReconnectSnapshot = session.awaitingReconnectSync === true
@@ -5796,6 +5842,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               runtimeStartChars: session.streamingResponseChars,
             }),
             stopTurnId: msg.state === 'idle' ? null : msg.stopTurnId ?? session.stopTurnId,
+            ...(msg.state !== 'idle' && (session.chatState === 'idle' || (msg.stopTurnId && msg.stopTurnId !== session.stopTurnId)) && {
+              turnStartRevision: (session.turnStartRevision ?? 0) + 1,
+            }),
             statusVerb: msg.state === 'idle'
               ? ''
               : msg.verb && msg.verb !== 'Thinking'

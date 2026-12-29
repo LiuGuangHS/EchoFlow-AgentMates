@@ -7,6 +7,8 @@ import * as fs from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
+import type { SkillSlashCommand } from '../api/skills.js'
+import type { SessionTurnCheckpointPreview } from '../services/sessionRewindService.js'
 import { SessionService, sessionService } from '../services/sessionService.js'
 import {
   createRepositoryBranch,
@@ -282,6 +284,7 @@ function makeToolResultUserEntry(
   uuid?: string,
   parentUuid?: string,
   sessionId = 'test-session',
+  resultFlags?: { is_error: boolean },
 ): Record<string, unknown> {
   return {
     parentUuid: parentUuid || null,
@@ -293,6 +296,7 @@ function makeToolResultUserEntry(
         type: 'tool_result',
         tool_use_id: toolUseId,
         content,
+        ...resultFlags,
       }],
     },
     uuid: uuid || crypto.randomUUID(),
@@ -5942,9 +5946,7 @@ describe('Sessions API', () => {
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/slash-commands`)
     expect(res.status).toBe(200)
 
-    const body = (await res.json()) as {
-      commands: Array<{ name: string; description: string; argumentHint?: string }>
-    }
+    const body: { commands: SkillSlashCommand[] } = await res.json()
 
     expect(body.commands).toContainEqual({
       name: 'builtin-probe',
@@ -7554,23 +7556,7 @@ describe('Sessions API', () => {
     const res = await fetch(`${baseUrl}/api/sessions/${fixture.sessionId}/turn-checkpoints`)
     expect(res.status).toBe(200)
 
-    const body = await res.json() as {
-      checkpoints: Array<{
-        target: {
-          targetUserMessageId: string
-          userMessageIndex: number
-          userMessageCount: number
-        }
-        conversation: { messagesRemoved: number }
-        code: {
-          available: boolean
-          filesChanged: string[]
-          insertions: number
-          deletions: number
-        }
-        workDir: string
-      }>
-    }
+    const body: { checkpoints: SessionTurnCheckpointPreview[] } = await res.json()
 
     expect(body.checkpoints).toHaveLength(3)
     // When each prompt was recorded: the client asks the disk for files written since.
@@ -10357,7 +10343,10 @@ describe('Sessions API', () => {
       }),
       { ...makeUserEntry('run a failing write', userId), cwd: workDir, sessionId },
       makeAssistantToolUseEntry([{ id: 'Bash:error-after-write', name: 'Bash', input: { command: 'write then fail' } }], userId),
-      makeToolResultUserEntry('Bash:error-after-write', 'failed after write', true, undefined, sessionId),
+      makeToolResultUserEntry(
+        'Bash:error-after-write', 'failed after write', undefined, undefined, sessionId,
+        { is_error: true },
+      ),
       makeAssistantEntry('Failed.', userId),
     ])
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/turn-checkpoints`)

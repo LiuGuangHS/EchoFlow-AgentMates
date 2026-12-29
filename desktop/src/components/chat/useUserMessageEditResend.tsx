@@ -1,17 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { sessionsApi, type SessionRewindMode, type SessionRewindResponse, type SessionTurnCheckpoint } from '../../api/sessions'
+import type { SessionRewindMode, SessionRewindResponse } from '../../api/sessions'
+import { wsManager } from '../../api/websocket'
 import type { ActionDialogAction } from '@/components/ui/ActionDialog'
 import type { TranslationKey } from '../../i18n/locales/en'
-import { useChatStore } from '../../stores/chatStore'
+import { approvalConnectionReady, hasPendingPermissionRequests, isEngineUnresolved, useChatStore, usesNativeAgent } from '../../stores/chatStore'
+import { useSessionStore } from '../../stores/sessionStore'
+import { isPendingRuntime, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { useSettingsStore } from '../../stores/settingsStore'
+import { hasSessionDraft } from '@/stores/hiddenSessionRelease'
 import { useUIStore } from '../../stores/uiStore'
+import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getSessionWorkspaceState } from '../../lib/sessionWorkspace'
 import { checkUserMessageBudget, userMessageFrame } from '../../lib/userMessageBudget'
 import type { UIMessage } from '../../types/chat'
-import { describeRewindResult, getApiErrorMessage, rewindToTurnCheckpoint } from './turnRewind'
+import type { RuntimeSelection } from '../../types/runtime'
+import {
+  captureRewindGuard, captureRewindState, describeRewindResult, getApiErrorMessage, isCurrentRewind,
+  isRewindHostCurrent, isRewindIdle, previewTurnRewind, reloadRewoundHistory, RewindTargetChangedError,
+  rewindToTurnCheckpoint, type RewindCheckpointTarget, type RewindGuard, type RewindState,
+} from './turnRewind'
 import type { UserMessageEditAction } from './UserMessage'
 import {
   buildUserMessageResendPayload,
   countLaterUserTurns,
   createUserMessageEditDraft,
+  userMessageEditContext,
+  withSessionMentions,
+  userMessageComposerPrefill,
   type UserMessageEditDraft,
   type UserMessageResendPayload,
 } from './userMessageEdit'
@@ -21,7 +37,8 @@ type Translate = (key: TranslationKey, params?: Record<string, string | number>)
 /** The slice of a turn card the edit flow needs: who to rewind, and how. */
 export type RewindableTurnCard = {
   target: { messageId: string; expectedContent: string }
-  checkpoint: { target: Pick<SessionTurnCheckpoint['target'], 'targetUserMessageId' | 'userMessageIndex'> }
+  checkpoint: { target: RewindCheckpointTarget; restoreAvailable?: boolean }
+  lastUserMessageId?: string
   /** Files are never offered back, whatever the dry run finds: only the conversation rewinds. */
   conversationOnly?: boolean
 }
@@ -37,14 +54,29 @@ export type UnconfirmedTurnCard = {
 
 export type EditableTurnCard = RewindableTurnCard | UnconfirmedTurnCard
 
-type EditContext = { sessionId: string | null | undefined; active: boolean }
+type EditContext = {
+  sessionId: string | null | undefined
+  active: boolean
+  rewinding?: boolean
+}
 
-type PendingConfirm = {
+type EditGuard = RewindGuard & {
+  runtime: RuntimeSelection | undefined
+}
+
+type EditRequest = {
   context: EditContext
+  guard: EditGuard
+  visibleLaterTurns: number
+  source: RewindState
   messageId: string
   card: RewindableTurnCard
   draft: UserMessageEditDraft
   payload: UserMessageResendPayload
+}
+
+type PendingConfirm = {
+  request: EditRequest
   preview: SessionRewindResponse
   laterTurns: number
   canRestoreCode: boolean
@@ -91,6 +123,106 @@ function isEditableUserMessage(message: UIMessage | undefined): message is Extra
   )
 }
 
+function captureEditGuard(sessionId: string): EditGuard {
+  return {
+    ...captureRewindGuard(sessionId),
+    runtime: useSessionRuntimeStore.getState().selections[sessionId],
+  }
+}
+
+function editBlocked(
+  sessionId: string,
+  draft: UserMessageEditDraft,
+  guard: EditGuard,
+  card?: EditableTurnCard,
+  laterTurns?: number,
+): TranslationKey | undefined {
+  const session = useChatStore.getState().sessions[sessionId]
+  const listed = useSessionStore.getState().sessions.find(row => row.id === sessionId)
+  if (draft.agentTeam && !useSettingsStore.getState().agentTeamsEnabled) return 'chat.capabilities.teamsDisabled'
+  if (!session || !approvalConnectionReady(session) || !wsManager.isConnected(sessionId) ||
+      !isCurrentRewind(sessionId, guard) ||
+      usesNativeAgent(session) || isEngineUnresolved(session) ||
+      session.antigravity?.state === 'active' || session.isSwitchingProject || (draft.agentTeam && listed?.agentProfile === 'lean') ||
+      getSessionWorkspaceState(listed) !== 'available' || isPendingRuntime(guard.runtime) ||
+      useSessionRuntimeStore.getState().selections[sessionId] !== guard.runtime) {
+    return 'chat.rewindTargetChanged'
+  }
+  if (session.chatState !== 'idle' || session.isPreparingTurn || session.streamingText.trim() ||
+      session.activeThinkingId || session.activeToolUseId || session.activeToolName || hasPendingPermissionRequests(session)) {
+    return 'chat.editMessageWaitForTurn'
+  }
+  if (hasRunningBackgroundTasks(session.backgroundAgentTasks)) return 'chat.editMessageWaitForBackgroundTasks'
+  if (!card) return
+  const message = session.messages.find(item => item.id === card.target.messageId)
+  if (!isEditableUserMessage(message) || (message.modelContent ?? message.content) !== card.target.expectedContent ||
+      (laterTurns !== undefined && countLaterUserTurns(session.messages, message.id) !== laterTurns) ||
+      ('checkpoint' in card && message.transcriptMessageId && message.transcriptMessageId !== card.checkpoint.target.targetUserMessageId)) {
+    return 'chat.rewindTargetChanged'
+  }
+}
+
+function fitsBudget(payload: UserMessageResendPayload) {
+  return checkUserMessageBudget(userMessageFrame(payload.content, payload.attachments, payload.options.sessionReferences))
+}
+
+// ChatInput saves its draft on tab changes. While mounted, ProseMirror's
+// empty state and the attachment tray can be newer than that saved snapshot.
+function composerOccupied(sessionId: string) {
+  const session = useChatStore.getState().sessions[sessionId]
+  if (hasSessionDraft(sessionId, session) || session?.composerInsertion) return true
+  if (typeof document === 'undefined') return false
+  for (const shell of document.querySelectorAll<HTMLElement>('[data-testid="chat-input-shell"][data-session-id]')) {
+    if (shell.dataset.sessionId !== sessionId) continue
+    if (!shell.querySelector('[data-composer-editor][data-empty]')) return true
+    if (shell.querySelector('[data-testid="composer-attachment-tray"], [data-testid="agent-team-chip"], [data-testid="voice-recording-bar"]')) return true
+  }
+  return false
+}
+
+/** An undo or refused edit may finish after the user started another draft.
+ * A paused row keeps the two documents separate until an explicit send. */
+export function restoreUserMessageDraft(
+  sessionId: string,
+  draft: UserMessageEditDraft,
+  t: Translate,
+  payload?: UserMessageResendPayload,
+) {
+  const store = useChatStore.getState()
+  if (composerOccupied(sessionId)) {
+    const editable = withSessionMentions(draft)
+    const pending = payload ?? buildUserMessageResendPayload(draft, {
+      contextReferencesOnly: count => t('chat.contextReferencesOnly', { count }),
+    })
+    if (pending) {
+      const context = userMessageEditContext(draft)
+      store.queueUserMessage(sessionId, {
+        paused: true, content: pending.content, attachments: pending.attachments, ...pending.options,
+        composer: { text: editable.text, mentions: editable.mentions ?? [], prefix: context ? context + '\n\n' : '' },
+      })
+    }
+    return false
+  }
+  const restored = userMessageComposerPrefill(draft)
+  const prefill = payload || restored.attachments.length ? restored : { ...restored, attachments: undefined }
+  if (payload || !store.sessions[sessionId]) {
+    store.queueComposerPrefill(sessionId, prefill, { restoreMissingSession: true })
+  } else {
+    store.queueComposerPrefill(sessionId, prefill)
+  }
+  return true
+}
+
+function sendEdit(sessionId: string, payload: UserMessageResendPayload, t: Translate, agentTeam?: boolean) {
+  try {
+    return useChatStore.getState().sendMessage(sessionId, payload.content, payload.attachments, payload.options) !== false
+  } catch {
+    // The transport can fail after writing. Only an explicit refusal is safe to offer again.
+    useUIStore.getState().addToast({ type: 'warning', message: t(agentTeam ? 'teams.memberDeliveryUnknown' : 'settings.runtime.native.unknown') })
+    return 'unknown'
+  }
+}
+
 /**
  * Edit a prompt in place, then rewind to before it and send the edit.
  *
@@ -113,9 +245,10 @@ export function useUserMessageEditResend({
   setRewindingTurnId,
   t,
 }: Options) {
-  const [editing, setEditing] = useState<{ sessionId: string; messageId: string } | null>(null)
-  const [submitting, setSubmitting] = useState<{ context: EditContext; messageId: string } | null>(null)
+  const [editing, setEditing] = useState<{ sessionId: string; messageId: string; guard: EditGuard } | null>(null)
+  const [submitting, setSubmitting] = useState<EditRequest | null>(null)
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null)
+  const pendingRequest = useRef<EditRequest | null>(null)
   const draftsRef = useRef(new Map<string, UserMessageEditDraft>())
   // A new identity also invalidates A → B → A requests and captured dialog actions.
   const contextRef = useRef<EditContext>({ sessionId, active: true })
@@ -130,7 +263,11 @@ export function useUserMessageEditResend({
     const current = contextRef.current
     current.active = true
     setRewindingTurnId(null)
-    return () => { current.active = false }
+    setConfirm(null)
+    return () => {
+      current.active = false
+      pendingRequest.current = null
+    }
   }, [sessionId, setRewindingTurnId])
 
   const messagesRef = useRef(messages)
@@ -164,79 +301,101 @@ export function useUserMessageEditResend({
     setEditing((current) => current?.sessionId === targetSessionId && current.messageId === messageId ? null : current)
   }, [])
 
-  const runResend = useCallback(async (
-    requestContext: EditContext,
-    messageId: string,
-    card: RewindableTurnCard,
-    draft: UserMessageEditDraft,
-    payload: UserMessageResendPayload,
-    mode: SessionRewindMode,
-  ) => {
+  const runResend = useCallback(async (confirmation: PendingConfirm, mode: SessionRewindMode) => {
+    const { request, preview } = confirmation
+    const { context: requestContext, source, messageId, card, draft, payload, guard } = request
     const targetSessionId = requestContext.sessionId
-    if (!targetSessionId || !isCurrentContext(requestContext)) return
+    if (!targetSessionId || !isCurrentContext(requestContext) || pendingRequest.current !== request) return
+    pendingRequest.current = null
     const addToast = useUIStore.getState().addToast
+    const reason = editBlocked(targetSessionId, draft, guard, card, request.visibleLaterTurns)
+    if (reason || !fitsBudget(payload)) {
+      if (reason) addToast({ type: 'warning', message: t(reason) })
+      setConfirm(null)
+      return
+    }
+    if (!isRewindIdle(source)) {
+      setConfirm(null)
+      addToast({ type: 'warning', message: t('chat.rewindStale') })
+      return
+    }
+    requestContext.rewinding = true
     setRewindingTurnId(messageId)
     let result: SessionRewindResponse
     try {
       result = await rewindToTurnCheckpoint(targetSessionId, {
-        checkpointTarget: card.checkpoint.target,
+        checkpointTarget: preview.target,
         expectedContent: card.target.expectedContent,
+        previewToken: preview.previewToken,
+        source,
       }, mode)
     } catch (error) {
-      // The server rewinds atomically: a failed rewind left the conversation
-      // and the files as they were, so the draft stays open for another try.
-      addToast({ type: 'error', message: t('chat.editResendFailed', { detail: getApiErrorMessage(error) }) })
+      requestContext.rewinding = false
       if (isCurrentContext(requestContext)) {
         setConfirm(null)
         setRewindingTurnId(null)
+        if (!isRewindHostCurrent(source)) return
+        const message = error instanceof RewindTargetChangedError
+          ? error.message
+          : t('chat.editResendFailed', { detail: getApiErrorMessage(error) })
+        addToast({ type: 'error', message })
       }
       return
     }
 
     // From here the old turn is gone. The edit must reach either the model or
     // the composer — never be dropped with the editor.
-    closeEditor(targetSessionId, messageId)
-    if (isCurrentContext(requestContext)) setConfirm(null)
-    const chatStore = useChatStore.getState()
-    let sent = false
-    try {
-      const session = chatStore.sessions[targetSessionId]
-      await chatStore.reloadHistory(targetSessionId, {
-        messages: session?.messages ?? [],
-        backgroundAgentTasks: session?.backgroundAgentTasks,
-      }, { requireApplied: true })
-      if (useChatStore.getState().sessions[targetSessionId]?.chatState === 'idle') {
-        useChatStore.getState().sendMessage(targetSessionId, payload.content, payload.attachments, payload.options)
-        sent = true
-      }
-    } catch {
-      sent = false
+    if (draftsRef.current.get(JSON.stringify([targetSessionId, messageId])) === draft) {
+      closeEditor(targetSessionId, messageId)
     }
-    if (!sent) {
-      useChatStore.getState().queueComposerPrefill(targetSessionId, {
-        text: draft.text,
-        attachments: draft.attachments.filter((attachment) => attachment.sendable),
-        ...(draft.sessionReferences.length > 0 ? { sessionReferences: draft.sessionReferences } : {}),
-        ...(draft.mentions?.length ? { mentions: draft.mentions } : {}),
-      }, { restoreMissingSession: true })
-      addToast({ type: 'warning', message: t('chat.editResendPrefilled') })
-    } else if (mode === 'both') {
+    if (isCurrentContext(requestContext)) setConfirm(null)
+    const refreshed = await reloadRewoundHistory(source, result.target.targetUserMessageId)
+    if (!isRewindHostCurrent(source)) {
+      requestContext.rewinding = false
+      if (isCurrentContext(requestContext)) setRewindingTurnId(null)
+      return
+    }
+    const current = useChatStore.getState().sessions[targetSessionId]
+    const removedId = result.conversation.removedMessageIds?.[0]
+    const stillPresent = removedId && current?.messages.some(message => message.type === 'user_text' &&
+      (message.transcriptMessageId === removedId || message.id === removedId || message.id === messageId))
+    const ready = refreshed && !stillPresent && isRewindIdle(source, { historyReplaced: true }) &&
+      !editBlocked(targetSessionId, draft, guard) && fitsBudget(payload)
+    const sent = ready && sendEdit(targetSessionId, payload, t, draft.agentTeam)
+    if (sent === false) {
+      const prefilled = restoreUserMessageDraft(targetSessionId, draft, t, payload)
+      addToast({ type: 'warning', message: t(prefilled ? 'chat.editResendPrefilled' : 'settings.runtime.native.not_sent') })
+    } else if (sent === true && mode === 'both') {
       addToast(describeRewindResult(result, mode, t))
     }
+    requestContext.rewinding = false
     if (isCurrentContext(requestContext)) setRewindingTurnId(null)
   }, [closeEditor, isCurrentContext, setRewindingTurnId, t])
 
   const submit = useCallback(async (messageId: string, draft: UserMessageEditDraft) => {
     const requestContext = context
-    if (!isCurrentContext(requestContext)) return
+    if (!isCurrentContext(requestContext) || requestContext.rewinding || pendingRequest.current) return
     const card = editableCards.get(messageId)
     if (!sessionId || !card || disabled || blockedReason || submittingMessageId || rewindingTurnId) return
     const payload = buildUserMessageResendPayload(draft, { contextReferencesOnly })
     if (!payload) return
     draftsRef.current.set(JSON.stringify([sessionId, messageId]), draft)
-    if (!checkUserMessageBudget(userMessageFrame(payload.content, payload.attachments, payload.options.sessionReferences))) return
+    const guard = editing?.sessionId === sessionId && editing.messageId === messageId
+      ? editing.guard
+      : captureEditGuard(sessionId)
+    const reason = editBlocked(sessionId, draft, guard, card)
+    if (reason) {
+      useUIStore.getState().addToast({ type: 'warning', message: t(reason) })
+      return
+    }
+    if (!fitsBudget(payload)) return
 
     if ('unconfirmed' in card) {
+      // A WebView may have handed this frame to the device before the socket gap.
+      if (getPhoneWorkspace() || !isRewindIdle(captureRewindState(sessionId))) {
+        useUIStore.getState().addToast({ type: 'warning', message: t('chat.rewindStale') })
+        return
+      }
       // Nothing was committed anywhere, so there is nothing to confirm: swap
       // the bubble for the edit. If the prompt got acknowledged meanwhile the
       // store refuses, and the editor stays open with the draft.
@@ -245,44 +404,66 @@ export function useUserMessageEditResend({
         return
       }
       closeEditor(sessionId, messageId)
-      useChatStore.getState().sendMessage(sessionId, payload.content, payload.attachments, payload.options)
+      if (sendEdit(sessionId, payload, t, draft.agentTeam) === false) {
+        restoreUserMessageDraft(sessionId, draft, t, payload)
+        useUIStore.getState().addToast({ type: 'warning', message: t('settings.runtime.native.not_sent') })
+      }
       return
     }
 
-    setSubmitting({ context: requestContext, messageId })
+    const source = captureRewindState(sessionId, card.lastUserMessageId)
+    if (!isRewindIdle(source)) {
+      useUIStore.getState().addToast({ type: 'warning', message: t('chat.rewindStale') })
+      return
+    }
+    const request = {
+      context: requestContext, messageId, card, draft, payload, guard, source,
+      visibleLaterTurns: countLaterUserTurns(messagesRef.current, messageId),
+    }
+    pendingRequest.current = request
+    setSubmitting(request)
     let preview: SessionRewindResponse
     try {
-      preview = await sessionsApi.rewind(sessionId, {
-        targetUserMessageId: card.checkpoint.target.targetUserMessageId,
-        userMessageIndex: card.checkpoint.target.userMessageIndex,
+      preview = await previewTurnRewind(sessionId, {
+        checkpointTarget: card.checkpoint.target,
+        source,
         expectedContent: card.target.expectedContent,
-        dryRun: true,
       })
     } catch (error) {
-      if (!isCurrentContext(requestContext)) return
-      useUIStore.getState().addToast({
-        type: 'error',
-        message: t('chat.editResendFailed', { detail: getApiErrorMessage(error) }),
-      })
+      if (!isCurrentContext(requestContext) || pendingRequest.current !== request) return
+      pendingRequest.current = null
       setSubmitting(null)
+      if (!isRewindHostCurrent(source)) return
+      useUIStore.getState().addToast(error instanceof RewindTargetChangedError
+        ? { type: 'warning', message: t('chat.rewindStale') }
+        : { type: 'error', message: t('chat.editResendFailed', { detail: getApiErrorMessage(error) }) })
       return
     }
-    if (!isCurrentContext(requestContext)) return
+    if (!isCurrentContext(requestContext) || pendingRequest.current !== request) return
     setSubmitting(null)
+    if (!isRewindIdle(source)) {
+      pendingRequest.current = null
+      useUIStore.getState().addToast({ type: 'warning', message: t('chat.rewindStale') })
+      return
+    }
 
-    const canRestoreCode = !card.conversationOnly &&
+    const canRestoreCode = !source.projectRoot && !card.conversationOnly && card.checkpoint.restoreAvailable !== false &&
       preview.code.available &&
       preview.code.filesChanged.length > 0 &&
       preview.restoreAvailable !== false
-    const laterTurns = countLaterUserTurns(messagesRef.current, messageId)
+    const laterTurns = Math.max(
+      request.visibleLaterTurns,
+      preview.target.userMessageCount - preview.target.userMessageIndex - 1,
+    )
+    const confirmation = { request, preview, laterTurns, canRestoreCode }
     // Nothing on disk to decide about and nothing beyond this turn to lose:
     // the edit is the whole consequence, so it goes straight through.
-    if (!canRestoreCode && preview.restoreAvailable !== false && laterTurns === 0) {
-      await runResend(requestContext, messageId, card, draft, payload, 'conversation')
+    if (!canRestoreCode && preview.restoreAvailable !== false && card.checkpoint.restoreAvailable !== false && laterTurns === 0) {
+      await runResend(confirmation, 'conversation')
       return
     }
-    setConfirm({ context: requestContext, messageId, card, draft, payload, preview, laterTurns, canRestoreCode })
-  }, [blockedReason, closeEditor, context, contextReferencesOnly, disabled, editableCards, isCurrentContext, rewindingTurnId, runResend, sessionId, submittingMessageId, t])
+    setConfirm(confirmation)
+  }, [blockedReason, closeEditor, context, contextReferencesOnly, disabled, editableCards, editing, isCurrentContext, rewindingTurnId, runResend, sessionId, submittingMessageId, t])
 
   const editActionByMessageId = useMemo(() => {
     const result = new Map<string, UserMessageEditAction>()
@@ -306,30 +487,45 @@ export function useUserMessageEditResend({
         disabled: disabled || !card || Boolean(unavailableReason) ||
           Boolean(rewindingTurnId && rewindingTurnId !== messageId),
         ...(unavailableReason ? { disabledReason: unavailableReason } : {}),
-        getDraft: () => draftsRef.current.get(JSON.stringify([sessionId, messageId])) ?? createUserMessageEditDraft(message),
+        getDraft: () => draftsRef.current.get(JSON.stringify([sessionId, messageId])) ?? withSessionMentions(createUserMessageEditDraft(message)),
         onStart: () => {
+          if (!isCurrentContext(context) || context.rewinding || pendingRequest.current) return
+          const guard = captureEditGuard(sessionId)
           setEditing((current) => {
             if (current && (current.sessionId !== sessionId || current.messageId !== messageId)) {
               draftsRef.current.delete(JSON.stringify([current.sessionId, current.messageId]))
             }
-            return { sessionId, messageId }
+            return { sessionId, messageId, guard }
           })
         },
-        onCancel: () => closeEditor(sessionId, messageId),
+        onCancel: () => {
+          if (!isCurrentContext(context) || context.rewinding) return
+          if (pendingRequest.current?.context === context && pendingRequest.current.messageId === messageId) {
+            pendingRequest.current = null
+            setSubmitting(null)
+            setConfirm(null)
+          }
+          closeEditor(sessionId, messageId)
+        },
         onDraftChange: (draft) => { draftsRef.current.set(JSON.stringify([sessionId, messageId]), draft) },
         onSubmit: (draft) => { void submit(messageId, draft) },
       })
     }
     return result
-  }, [blockedReason, closeEditor, completedMessageIds, disabled, editableCards, editingMessageId, messageById, pendingReason, rewindingTurnId, sessionId, submit, submittingMessageId, t])
+  }, [blockedReason, closeEditor, completedMessageIds, context, disabled, editableCards, editingMessageId, messageById, pendingReason, rewindingTurnId, sessionId, submit, submittingMessageId, t])
 
   const dialog = useMemo<UserMessageEditDialog>(() => {
     const busy = Boolean(rewindingTurnId)
-    const close = () => { if (!busy) setConfirm(null) }
-    if (!confirm || !isCurrentContext(confirm.context)) {
+    const close = () => {
+      if (busy || !confirm || pendingRequest.current !== confirm.request) return
+      pendingRequest.current = null
+      setConfirm(null)
+    }
+    if (!confirm || !isCurrentContext(confirm.request.context)) {
       return { open: false, title: '', body: null, actions: [], loading: false, onClose: close }
     }
     const { preview, laterTurns, canRestoreCode } = confirm
+    const incomplete = preview.restoreAvailable === false || confirm.request.card.checkpoint.restoreAvailable === false
     const unverified = preview.unverifiedChangeSources ?? []
     const lines = [
       laterTurns > 0
@@ -342,7 +538,7 @@ export function useUserMessageEditResend({
       if (unverified.length > 0) {
         caution = t('chat.turnChangesPartialCoverageConfirmBody', { sources: unverified.join(', ') })
       }
-    } else if (preview.restoreAvailable === false) {
+    } else if (incomplete) {
       caution = t('chat.turnChangesConversationOnlyConfirmBody')
     } else {
       lines.push(t('chat.editResendFilesUntouched'))
@@ -354,14 +550,14 @@ export function useUserMessageEditResend({
       </div>
     )
     const run = (mode: SessionRewindMode) => {
-      void runResend(confirm.context, confirm.messageId, confirm.card, confirm.draft, confirm.payload, mode)
+      void runResend(confirm, mode)
     }
     const actions: ActionDialogAction[] = [
       { label: t('common.cancel'), onClick: close, variant: 'secondary' },
       canRestoreCode
         ? { label: t('chat.editResendConversationOnly'), onClick: () => run('conversation'), variant: 'secondary', loading: busy }
         : {
-            label: preview.restoreAvailable === false
+            label: incomplete
               ? t('chat.editResendConversationOnly')
               : t('chat.editResendConversation'),
             onClick: () => run('conversation'),
