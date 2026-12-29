@@ -3,6 +3,7 @@ import { endConnection } from '../api/connectionLifetime'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   memberSessionId,
+  memberQuestionForTab,
   memberReplySettlement,
   mergeMemberTranscriptDelta,
   mergeMemberTranscriptMessages,
@@ -858,6 +859,47 @@ describe('teamStore incremental transcript polling', () => {
       getMemberTranscriptMock.mockResolvedValue({ messages: [] })
       const { tabs, activeTabId } = useTabStore.getState()
       return () => useTabStore.setState({ tabs, activeTabId })
+    })
+
+    it('matches member approvals by current execution and request owner through same-name collisions', () => {
+      const a = execution('cli-A')
+      const tab = {
+        type: 'team-member' as const, sessionId: tabId, teamMemberAgentId: agentId,
+        teamLeadSessionId: 'lead-session', teamIncarnationId: 'run',
+      }
+      const leader = { requestId: 'lead', toolName: 'AskUserQuestion', toolUseId: 'shared', displayName: 'worker', input: {} }
+      const mine = { ...leader, requestId: 'mine', agentId }
+      const other = { ...leader, requestId: 'other', agentId: 'other@team-workbench' }
+      const roster = { ...a.team, members: [...a.team.members, {
+        ...a.team.members[1]!, agentId: other.agentId, sessionId: 'cli-B',
+      }] }
+      useTeamStore.setState({ activeTeam: roster, memberTeamBySession: { [tabId]: a.team } })
+      const match = (requests = [other, mine]) =>
+        memberQuestionForTab(useTeamStore.getState(), tab, 'shared', requests)
+      expect(match()).toBe(mine)
+      expect(match([other])).toBeNull()
+      expect(match([mine, { ...mine, requestId: 'another' }])).toBeNull()
+      expect(memberQuestionForTab(useTeamStore.getState(), tab, 'shared', [leader])).toBeNull()
+      const runtime = { providerId: 'fixture', modelId: 'fixture' }
+      const worker = {
+        id: 'worker', name: 'worker', sessionId: 'cli-A', state: 'waiting_approval' as const,
+        selectable: false, runtime, requestIds: ['lead'],
+      }
+      const entry = {
+        plan: {
+          schemaVersion: 1 as const, planId: 'plan', sessionId: 'lead-session', teamName: roster.name,
+          incarnationId: 'run', revision: 1, state: 'running' as const, workDir: '/fixture',
+          members: [], tasks: [], leaderRuntime: runtime, createdAt: 1, updatedAt: 2,
+        },
+        control: { revision: 1, state: 'running' as const, members: [worker] },
+        loading: false, busy: false, conflict: false, error: null,
+      }
+      expect(memberQuestionForTab(useTeamStore.getState(), tab, 'shared', [leader], entry)).toBe(leader)
+      entry.control.members.push({ ...worker, sessionId: 'cli-B' })
+      expect(memberQuestionForTab(useTeamStore.getState(), tab, 'shared', [leader], entry)).toBeNull()
+      expect(memberQuestionForTab(useTeamStore.getState(), { ...tab, teamIncarnationId: 'elsewhere' }, 'shared', [mine])).toBeNull()
+      useTeamStore.setState({ activeTeam: execution('cli-next').team })
+      expect(match()).toBeNull()
     })
 
     it('pins history, paging and delayed responses to the selected member execution', async () => {

@@ -238,6 +238,7 @@ const PROMPT_CONTROL_PREFIX = 'prompt-optimize:'
 type TrackedPermissionRequest = {
   toolName: string
   agentId?: string
+  ambiguousOnLead?: boolean
   toolUseId?: string
   description?: string
   displayName?: string
@@ -377,6 +378,8 @@ type SessionProcess = {
   // A claimed ID with a pending request has unknown delivery. Once the request
   // closes, remember the ID until its owner retires to suppress late replays.
   permissionResponseRequestIds?: Set<string>
+  // A late lead decision can outlive the worker that first used this ID.
+  relayedPermissionIds?: Set<string>
   autoResolvedRequestIds?: Set<string>
   pendingControlRequests: Map<string, (reason: Error) => void>
   promptControl?: { id: string; receive: SessionOutputCallback; interrupt: (reason: Error) => void }
@@ -435,6 +438,7 @@ export type TeamRuntimeListener = {
 
 export type SessionStartOptions = RuntimeModes & {
   teamWorker?: TeamWorkerStart
+  startupSignal?: AbortSignal
   permissionMode?: string
   model?: string
   effort?: string
@@ -522,22 +526,34 @@ export class ConversationService {
     }
   }
 
+  private retirePermissionRequest(session: SessionProcess, requestId: string): boolean {
+    const pending = session.pendingPermissionRequests.get(requestId)
+    if (!pending) return false
+    session.pendingPermissionRequests.delete(requestId)
+    session.permissionResponseRequestIds ??= new Set()
+    session.permissionResponseRequestIds.add(requestId)
+    this.clearAutoAnswerWait(pending)
+    powerActivityClock.changed()
+    return true
+  }
+
   cancelAutoQuestionAnswer(sessionId: string, requestId: string): void {
-    // A team member's question reaches the desktop through its lead's session,
-    // so the user's activity arrives there too; it belongs to the member.
-    const child = [...this.sessions.entries()].find(([, entry]) => entry.teamWorker?.parentSessionId === sessionId && entry.pendingPermissionRequests.has(requestId))
-    if (child) return this.cancelAutoQuestionAnswer(child[0], requestId)
-    const session = this.sessions.get(sessionId)
-    const request = session?.pendingPermissionRequests.get(requestId)
+    const owner = this.pendingPermissionOwner(sessionId, requestId)
+    if (!owner) return
+    const request = owner.session.pendingPermissionRequests.get(requestId)
     if (request?.toolName !== 'AskUserQuestion' || request.autoAnswerCancelled) return
-    this.clearAutoAnswerWait(request)
-    request.autoAnswerTimer = undefined
-    request.autoAnswerAbortController = undefined
-    console.info(`[ConversationService] Automatic answer cancelled by user activity: session=${sessionId} request=${requestId}`)
+    console.info(`[ConversationService] Automatic answer cancelled by user activity: session=${owner.sessionId} request=${requestId}`)
+    this.cancelQuestionCountdown(request)
+    this.publishAutoQuestionDeadline(owner.sessionId, owner.session, requestId, request)
+  }
+
+  private cancelQuestionCountdown(request: TrackedPermissionRequest): void {
     request.autoAnswerCancelled = true
     request.autoAnswerGeneration = (request.autoAnswerGeneration ?? 0) + 1
     request.autoAnswerDeadline = null
-    if (session) this.publishAutoQuestionDeadline(sessionId, session, requestId, request)
+    this.clearAutoAnswerWait(request)
+    request.autoAnswerTimer = undefined
+    request.autoAnswerAbortController = undefined
   }
 
   private publishAutoQuestionDeadline(sessionId: string, session: SessionProcess, requestId: string, request: TrackedPermissionRequest): void {
@@ -546,6 +562,7 @@ export class ConversationService {
       request: {
         subtype: 'can_use_tool', tool_name: request.toolName, tool_use_id: request.toolUseId,
         input: request.input, description: request.description, display_name: request.displayName,
+        ...(request.agentId && { agent_id: request.agentId }),
         auto_answer_deadline: request.autoAnswerDeadline ?? null,
       },
     }
@@ -580,7 +597,7 @@ export class ConversationService {
     requestId: string,
     request: TrackedPermissionRequest,
   ): Promise<void> {
-    if (request.toolName !== 'AskUserQuestion' || session.permissionResponseRequestIds?.has(requestId)) return
+    if (request.toolName !== 'AskUserQuestion' || request.autoAnswerCancelled || session.permissionResponseRequestIds?.has(requestId)) return
     const generation = request.autoAnswerGeneration ?? 0
     try {
       const settings = normalizeAutoQuestionSettings(
@@ -666,10 +683,11 @@ export class ConversationService {
         session.pendingPermissionRequests.get(requestId) !== request) return
       if (!normalizeAutoQuestionSettings(
         (await new SettingsService().getUserSettings()).autoQuestion,
-      ).enabled || controller.signal.aborted) return
+      ).enabled || controller.signal.aborted || this.sessions.get(sessionId) !== session ||
+        session.pendingPermissionRequests.get(requestId) !== request) return
 
       const metadata = request.input.metadata
-      const resolved = this.respondToPermission(sessionId, requestId, true, undefined, {
+      const resolved = this.sendOwnedPermissionResponse(sessionId, requestId, true, undefined, {
         ...request.input,
         answers,
         metadata: {
@@ -677,7 +695,7 @@ export class ConversationService {
           autoAnswered: true,
         },
       }, undefined, undefined, true)
-      if (!resolved) return
+      if (!resolved || this.sessions.get(sessionId) !== session || session.pendingPermissionRequests.has(requestId)) return
       session.autoResolvedRequestIds ??= new Set()
       session.autoResolvedRequestIds.add(requestId)
       const receipt = {
@@ -794,6 +812,8 @@ export class ConversationService {
     options?: SessionStartOptions,
     resolvedRuntime?: ResolvedCliRuntime,
   ): Promise<void> {
+    const signal = options?.startupSignal
+    signal?.throwIfAborted()
     const revoked = this.revokedProviderSessions.get(sessionId)
     if (revoked && !await waitForMigrationExit(revoked.drained)) {
       throw new ConversationStartupError('The previous provider process has not exited.', 'CLI_SESSION_CONFLICT')
@@ -989,6 +1009,7 @@ export class ConversationService {
       }
       if (revoked) delete childEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
       migrationMaintenance.assertAvailable()
+      signal?.throwIfAborted()
     } catch (error) {
       providerCapture.binding?.controller.abort()
       throw error
@@ -1125,6 +1146,14 @@ export class ConversationService {
     })
 
     const STARTUP_GRACE_MS = 3000
+    const checkStartup = () => {
+      if (!signal?.aborted) return
+      if (this.sessions.get(sessionId) === session) this.stopSession(sessionId, { keepTeamWorkers: true })
+      signal.throwIfAborted()
+    }
+    const wakeStartup = () => session.resolveSdkAttached?.()
+    signal?.addEventListener('abort', wakeStartup, { once: true })
+    if (signal?.aborted) wakeStartup()
     let startupGraceTimer: ReturnType<typeof setTimeout> | undefined
     const earlyExitCode = await Promise.race([
       proc.exited,
@@ -1134,6 +1163,8 @@ export class ConversationService {
       ),
     ])
     if (startupGraceTimer) clearTimeout(startupGraceTimer)
+    signal?.removeEventListener('abort', wakeStartup)
+    checkStartup()
 
     const currentSession = this.sessions.get(sessionId)
     if (!currentSession && this.revokedProviderSessions.get(sessionId) !== revoked) {
@@ -1223,6 +1254,7 @@ export class ConversationService {
       }
     }
 
+    checkStartup()
     console.log(`[ConversationService] CLI started successfully for ${sessionId}`)
     for (const listener of this.teamRuntimeListeners) {
       try {
@@ -1438,8 +1470,26 @@ export class ConversationService {
     automaticQuestionAnswer = false,
     contentBlocks?: UserContentBlock[],
   ): boolean {
-    const child = [...this.sessions.entries()].find(([, entry]) => entry.teamWorker?.parentSessionId === sessionId && (entry.pendingPermissionRequests.has(requestId) || entry.permissionResponseRequestIds?.has(requestId)))
-    if (child) return this.respondToPermission(child[0], requestId, allowed, rule, updatedInput, denyMessage, permissionUpdates, automaticQuestionAnswer, contentBlocks)
+    // Legacy direct responses may carry explicit permission updates without a
+    // tracked prompt. A retired or ambiguous worker ID must never fall through.
+    const owner = this.pendingPermissionOwner(sessionId, requestId, true)
+    if (!owner) return false
+    return this.sendOwnedPermissionResponse(owner.sessionId, requestId, allowed, rule, updatedInput,
+      denyMessage, permissionUpdates, automaticQuestionAnswer, contentBlocks)
+  }
+
+  // Stop and the automatic timer already run on the exact SDK owner.
+  private sendOwnedPermissionResponse(
+    sessionId: string,
+    requestId: string,
+    allowed: boolean,
+    rule?: string,
+    updatedInput?: Record<string, unknown>,
+    denyMessage?: string,
+    permissionUpdates?: unknown[],
+    automaticQuestionAnswer = false,
+    contentBlocks?: UserContentBlock[],
+  ): boolean {
     const session = this.sessions.get(sessionId)
     if (!session || session.autoResolvedRequestIds?.has(requestId)) return false
     const pendingRequest = session.pendingPermissionRequests.get(requestId)
@@ -1491,15 +1541,32 @@ export class ConversationService {
     }
     session.permissionResponseRequestIds ??= new Set()
     session.permissionResponseRequestIds.add(requestId)
-    this.clearAutoAnswerWait(pendingRequest)
-    // A thrown send has unknown consumption and keeps the claim. Only a
-    // definitive refusal can leave this approval available for another answer.
-    if (!this.sendSdkMessage(sessionId, payload)) {
-      session.permissionResponseRequestIds.delete(requestId)
-      return false
+    const question = pendingRequest?.toolName === 'AskUserQuestion' ? pendingRequest : undefined
+    if (question) this.cancelQuestionCountdown(question)
+    else this.clearAutoAnswerWait(pendingRequest)
+    const stillCurrent = () => this.sessions.get(sessionId) === session &&
+      session.pendingPermissionRequests.get(requestId) === pendingRequest
+    try {
+      if (!stillCurrent()) return false
+      // A thrown send keeps the claim. A definitive refusal permits a manual
+      // retry, but must not restart the automatic countdown.
+      if (!this.sendSdkMessage(sessionId, payload)) {
+        // A terminal delivered inside send already retired this ID.
+        if (stillCurrent()) {
+          session.permissionResponseRequestIds.delete(requestId)
+        }
+        return false
+      }
+      // A synchronous SDK response or cancellation already notified the clients.
+      if (pendingRequest && !session.pendingPermissionRequests.has(requestId)) return false
+      if (stillCurrent() && session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
+      return true
+    } finally {
+      // A synchronous terminal or replacement during send wins over this update.
+      if (question && stillCurrent()) {
+        this.publishAutoQuestionDeadline(sessionId, session, requestId, question)
+      }
     }
-    if (session.pendingPermissionRequests.delete(requestId)) powerActivityClock.changed()
-    return true
   }
 
   async materializePermissionAttachments(
@@ -1589,9 +1656,58 @@ export class ConversationService {
     return true
   }
 
+  // Workers can outlive their lead and each other. A collision stays ambiguous
+  // on the lead even if just one of the original requests survives.
+  private recordPermissionOwner(sessionId: string, session: SessionProcess, requestId: string, request: TrackedPermissionRequest): void {
+    const leadId = session.teamWorker?.parentSessionId ?? sessionId
+    const lead = this.sessions.get(leadId)
+    if (session.teamWorker && lead) {
+      const relayed = lead.relayedPermissionIds ??= new Set()
+      if (relayed.has(requestId)) request.ambiguousOnLead = true
+      relayed.add(requestId)
+    }
+    for (const [id, peer] of this.sessions) {
+      if (peer === session || (id !== leadId && peer.teamWorker?.parentSessionId !== leadId)) continue
+      const other = peer.pendingPermissionRequests.get(requestId)
+      if (other) other.ambiguousOnLead = true
+      if (other || peer.permissionResponseRequestIds?.has(requestId)) request.ambiguousOnLead = true
+    }
+  }
+
+  // undefined means absent, null means the ID cannot safely identify a holder.
+  private pendingPermissionOwner(sessionId: string, requestId: string, allowUnregistered = false) {
+    const lead = this.sessions.get(sessionId)
+    const local = lead?.pendingPermissionRequests.get(requestId)
+    if (local?.ambiguousOnLead && !lead?.teamWorker) return null
+    let owner = lead && local ? { sessionId, session: lead } : undefined
+    let retired = !owner && lead?.permissionResponseRequestIds?.has(requestId)
+    for (const [id, child] of this.sessions) {
+      if (child.teamWorker?.parentSessionId !== sessionId) continue
+      const request = child.pendingPermissionRequests.get(requestId)
+      if (request) {
+        if (owner || request.ambiguousOnLead) return null
+        owner = { sessionId: id, session: child }
+      } else if (child.permissionResponseRequestIds?.has(requestId)) {
+        retired = true
+      }
+    }
+    if (!owner && allowUnregistered && lead) owner = { sessionId, session: lead }
+    if (!owner) return undefined
+    if (retired || (owner.session === lead && lead.relayedPermissionIds?.has(requestId))) return null
+    return owner
+  }
+
   getPendingPermissionToolName(sessionId: string, requestId: string): string | undefined {
-    return this.sessions.get(sessionId)?.pendingPermissionRequests.get(requestId)?.toolName
-      ?? [...this.sessions.values()].find(child => child.teamWorker?.parentSessionId === sessionId && child.pendingPermissionRequests.has(requestId))?.pendingPermissionRequests.get(requestId)?.toolName
+    return this.pendingPermissionOwner(sessionId, requestId)?.session.pendingPermissionRequests.get(requestId)?.toolName
+  }
+
+  hasPendingPermissionRequest(sessionId: string, requestId: string): boolean {
+    return this.pendingPermissionOwner(sessionId, requestId) !== undefined
+  }
+
+  isPermissionResponsePending(sessionId: string, requestId: string): boolean {
+    const owner = this.pendingPermissionOwner(sessionId, requestId)
+    return owner === null || owner?.session.permissionResponseRequestIds?.has(requestId) === true
   }
 
   /**
@@ -2216,7 +2332,7 @@ export class ConversationService {
           // Stop may win while a permission request is already queued on the
           // SDK transport. Reject it at the service boundary so it is neither
           // persisted as pending nor replayed to a reconnecting renderer.
-          this.respondToPermission(sessionId, msg.request_id, false)
+          this.sendOwnedPermissionResponse(sessionId, msg.request_id, false)
           continue
         }
         if (msg?.type === 'control_response') {
@@ -2288,22 +2404,31 @@ export class ConversationService {
               : undefined,
             autoAnswerCreatedAt: Date.now(),
           }
-          this.clearAutoAnswerWait(session.pendingPermissionRequests.get(msg.request_id))
+          const previous = session.pendingPermissionRequests.get(msg.request_id)
+          this.clearAutoAnswerWait(previous)
+          if (previous) request.ambiguousOnLead = previous.ambiguousOnLead
+          else this.recordPermissionOwner(sessionId, session, msg.request_id, request)
+          // Refresh the input (invalidating old attachments), but a replay of
+          // the same question cannot start another automatic submission.
+          if (previous?.autoAnswerCancelled && request.toolName === 'AskUserQuestion') {
+            request.autoAnswerCancelled = true
+            request.autoAnswerDeadline = null
+            msg.request.auto_answer_deadline = null
+          }
+          if (session.teamWorker) {
+            msg.request.agent_id = request.agentId
+            msg.request.display_name = request.displayName
+          }
           session.pendingPermissionRequests.set(msg.request_id, request)
           powerActivityClock.changed()
           void this.scheduleAutoQuestionAnswer(sessionId, session, msg.request_id, request)
+          this.notifyWorkerLead(session, msg)
         }
         if (msg?.type === 'control_cancel_request' || msg?.type === 'control_response') {
           const id = msg.type === 'control_response' && typeof msg.response?.request_id === 'string'
             ? msg.response.request_id : msg.request_id
           if (typeof id === 'string') {
-            const pending = session.pendingPermissionRequests.get(id)
-            if (pending) {
-              session.pendingPermissionRequests.delete(id)
-              session.permissionResponseRequestIds ??= new Set()
-              session.permissionResponseRequestIds.add(id)
-              this.clearAutoAnswerWait(pending)
-              powerActivityClock.changed()
+            if (this.retirePermissionRequest(session, id)) {
               // Only the decision belongs to the lead, never answer text or images.
               const behavior = msg.response?.response?.behavior
               this.notifyWorkerLead(session, msg.type === 'control_response' && (behavior === 'allow' || behavior === 'deny')
@@ -2315,11 +2440,6 @@ export class ConversationService {
               continue
             }
           }
-        }
-        if (session.teamWorker && msg?.type === 'control_request' && msg.request?.subtype === 'can_use_tool') {
-          this.notifyWorkerLead(session, {
-            ...msg, request: { ...msg.request, agent_id: `${session.teamWorker.name}@${session.teamWorker.teamName}`, display_name: session.teamWorker.name },
-          })
         }
         this.notifyOutputCallbacks(sessionId, session.outputCallbacks, msg)
       } catch {
@@ -2470,6 +2590,7 @@ export class ConversationService {
   ): void {
     if (session.teamWorker) {
       for (const requestId of session.pendingPermissionRequests.keys()) {
+        this.retirePermissionRequest(session, requestId)
         this.notifyWorkerLead(session, { type: 'control_cancel_request', request_id: requestId })
       }
     }

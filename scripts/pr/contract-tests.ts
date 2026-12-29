@@ -70,7 +70,7 @@ const providerTests: Record<string, string[]> = {
 }
 
 const chatTests: Record<string, string[]> = {
-  'scripts/pr/approval-handoff.test.ts': ['Read', 'AskUserQuestion'].flatMap(tool =>
+  'scripts/pr/approval-handoff.test.ts': ['Read', 'AskUserQuestion', 'ExitPlanMode'].flatMap(tool =>
     ['dropped', 'before receipt', 'after receipt'].map(outcome =>
       `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`)),
   'src/server/__tests__/websocket-handler.test.ts': [],

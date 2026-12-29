@@ -8,12 +8,12 @@ import { approvalSubject, approvalTitle } from '../decision/decisionCopy'
 import { fileChange } from '../decision/fileDiff'
 
 /** Render the server-projected input, with the actual effects offered by this runtime. */
-export function RuntimeToolDecision({ request, choices, ready, waiting, total, respond, onStop }: {
+export function RuntimeToolDecision({ request, choices, ready, waiting, position, respond, onStop }: {
   request: PermissionRequest
   choices?: RuntimeApproval
   ready: boolean
   waiting?: string
-  total: number
+  position?: { index: number; total: number }
   respond(action: 'allow' | 'deny' | 'always'): void
   onStop(): void
 }) {
@@ -29,7 +29,7 @@ export function RuntimeToolDecision({ request, choices, ready, waiting, total, r
     <Card style={{ paddingBottom: Math.max(16, insets.bottom), borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
         <Text accessibilityRole="header" style={{ flex: 1, color: colors.ink, fontSize: 16, fontWeight: '600' }}>
-          {title}{total > 1 ? ' · 1 / ' + total : ''}
+          {title}{position && position.total > 1 ? ` · ${position.index} / ${position.total}` : ''}
         </Text>
         <TextButton title="停止整个任务" onPress={onStop} />
       </View>

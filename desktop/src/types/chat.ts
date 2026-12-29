@@ -104,7 +104,7 @@ export type ServerMessage =
       event: AgentRunStreamMessage
     }
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; messageUuid?: string; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
-  | { type: 'content_delta'; text?: string; toolInput?: string }
+  | Extract<WireServerMessage, { type: 'content_delta' }>
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string }
   | Extract<WireServerMessage, { type: 'permission_request' }>
@@ -182,7 +182,7 @@ export type CompactProgress = {
 
 export type AgentRunStreamMessage =
   | { type: 'content_start'; blockType: 'text' | 'tool_use'; toolName?: string; toolUseId?: string; originalToolUseId?: string; parentToolUseId?: string }
-  | { type: 'content_delta'; text?: string; toolInput?: string }
+  | Extract<WireServerMessage, { type: 'content_delta' }>
   | { type: 'tool_use_complete'; toolName: string; toolUseId: string; originalToolUseId?: string; input: unknown; parentToolUseId?: string }
   | { type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; parentToolUseId?: string }
   | { type: 'thinking'; text: string; complete?: boolean }
@@ -374,6 +374,10 @@ export type UIMessage =
       type: 'tool_use'
       toolName: string
       toolUseId: string
+      /** A forwarded question can share a tool id with another worker. */
+      permissionRequestId?: string
+      agentId?: string
+      displayName?: string
       originalToolUseId?: string
       input: unknown
       timestamp: number
@@ -381,6 +385,8 @@ export type UIMessage =
       isPending?: boolean
       status?: 'stopped'
       partialInput?: string
+      /** Durable payload to restore if a result arrives before the complete input. */
+      inputBeforeStream?: unknown
     }
   | { id: string; type: 'tool_result'; toolUseId: string; originalToolUseId?: string; content: unknown; isError: boolean; timestamp: number; parentToolUseId?: string }
   | { id: string; type: 'background_task'; task: BackgroundAgentTask; timestamp: number }
@@ -432,6 +438,7 @@ export type UIMessage =
       id: string
       type: 'permission_request'
       requestId: string
+      agentId?: string
       toolName: string
       toolUseId?: string
       input: unknown

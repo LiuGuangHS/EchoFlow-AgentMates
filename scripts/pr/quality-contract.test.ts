@@ -2,7 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { buildChangePlan } from './change-policy'
 import { contractSuites, runContractTests } from './contract-tests'
+import { localCheckCommands } from './local-checks'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 const oauthFile = 'src/server/__tests__/echoflowsihub-app-oauth.test.ts'
@@ -18,6 +20,43 @@ test('the base contract exposes the required behaviors for the next change', () 
     'desktop consumes live and cold Read approvals after a phone write (after receipt)',
   )
 })
+
+test('ExitPlanMode changes select the cross-device approval contract with all three delivery outcomes', () => {
+  for (const file of [approvalFile, 'mobile/src/ui/approvalData.ts', 'src/server/ws/handler.ts', 'desktop/src/stores/chatStore.ts']) {
+    const { result, selectedBy } = buildChangePlan([file], [], { dependencyGraph: false })
+    expect(selectedBy.chatContract, file).toBe('path')
+    expect(localCheckCommands(result.checks), file).toContainEqual(['bun', 'run', 'check:chat-contract'])
+  }
+  for (const tool of ['Read', 'AskUserQuestion', 'ExitPlanMode']) {
+    for (const outcome of ['dropped', 'before receipt', 'after receipt']) {
+      expect(contractSuites.chat[approvalFile]).toContain(
+        `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`,
+      )
+    }
+  }
+})
+
+test.each(['dropped', 'before receipt', 'after receipt'])(
+  'passing neighbors cannot cover an unexecuted ExitPlanMode handoff (%s)', async outcome => {
+    const root = mkdtempSync(join(tmpdir(), 'plan-handoff-'))
+    try {
+      const path = join(root, approvalFile)
+      mkdirSync(dirname(path), { recursive: true })
+      const required = `desktop consumes live and cold ExitPlanMode approvals after a phone write (${outcome})`
+      const neighbors = contractSuites.chat[approvalFile].filter(name => name !== required)
+      for (const missing of ['', `test.skip(${JSON.stringify(required)}, () => {})`]) {
+        writeFileSync(path, `
+          import { test } from 'bun:test'
+          for (const name of ${JSON.stringify(neighbors)}) test(name, () => {})
+          ${missing}
+        `)
+        await expect(runContractTests(root, [approvalFile], 'bun')).rejects.toThrow(`${approvalFile}: ${required}`)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
 
 function runContractScript(root: string, lane: 'provider' | 'chat') {
   const result = Bun.spawnSync([process.execPath, '--no-env-file', `scripts/pr/run-${lane}-contract-tests.ts`], {
@@ -108,7 +147,7 @@ test('chat contracts require fresh results for every file and the first turn', (
     const handoff = `
       import { expect, test } from 'bun:test'
       import { resolve } from 'node:path'
-      for (const tool of ['Read', 'AskUserQuestion']) {
+      for (const tool of ['Read', 'AskUserQuestion', 'ExitPlanMode']) {
         test.each(['dropped', 'before receipt', 'after receipt'])(
           'desktop consumes live and cold ' + tool + ' approvals after a phone write (%s)',
           () => expect(import.meta.path).toBe(resolve('${approvalFile}')),
@@ -154,9 +193,10 @@ test('chat contracts require fresh results for every file and the first turn', (
     expect(run().code).toBe(0)
     const script = join(root, 'scripts/pr/run-chat-contract-tests.ts')
     const source = readFileSync(script, 'utf8')
-    const socketFile = 'src/server/__tests__/websocket-handler.test.ts'
-    writeFileSync(script, source.replace('suites.entries()', `suites.filter(s => !s.files.includes('${socketFile}')).entries()`))
-    expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing required chat contract suite: ${socketFile}`) })
+    for (const file of ['src/server/__tests__/websocket-handler.test.ts', approvalFile]) {
+      writeFileSync(script, source.replace('suites.entries()', `suites.filter(s => !s.files.includes('${file}')).entries()`))
+      expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing required chat contract suite: ${file}`) })
+    }
     writeFileSync(script, source)
     writeFileSync(approval, 'process.exit(0)')
     expect(run()).toMatchObject({ code: 1, output: expect.stringContaining(`Missing contract report for ${approvalFile}`) })

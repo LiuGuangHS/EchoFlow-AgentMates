@@ -278,6 +278,51 @@ describe('background session turn admission', () => {
     expect(getSessionTurnState(f.sessionId)).toBe('idle')
   })
 
+  it.each(['available', 'cancelled', 'waiting abort', 'host replacement', 'user stop'])('a scheduled turn losing the last worker slot waits before writing until %s', async outcome => {
+    const f = scheduledFixture()
+    const controller = new AbortController()
+    const capacity = new ApiError(409, 'No free worker', 'SESSION_WORKER_CAPACITY')
+    const firstAdmission = Promise.withResolvers<void>()
+    let attempts = 0
+    const replacement = mock(async () => ({ release: async () => {} }))
+    let releaseHost: (() => void) | undefined
+    const dispose = turnEvents.registerSessionTurnAdmissionGuard(async () => {
+      if (++attempts === 1) {
+        firstAdmission.resolve()
+        throw capacity
+      }
+      return { release: async () => {} }
+    })
+    try {
+      const submission = submitScheduledTaskTurn(f.sessionId, 'Check', {
+        serverHost: '127.0.0.1', serverPort: 1234, messageId: 'occurrence', signal: controller.signal,
+        scheduledTask: { taskId: 'task', runId: 'run', scheduledFor: '2026-10-26T01:00:00Z', taskName: 'Check' },
+      })
+      await firstAdmission.promise
+      expect(f.control).not.toHaveBeenCalled()
+      if (outcome !== 'available') {
+        if (outcome !== 'cancelled') await new Promise(resolve => setImmediate(resolve))
+        if (outcome === 'host replacement') releaseHost = turnEvents.registerSessionTurnAdmissionGuard(replacement)
+        else if (outcome === 'user stop') stopSessionTurn(f.sessionId)
+        else controller.abort()
+        await expect(submission).rejects.toThrow()
+        expect(attempts).toBe(1)
+        expect(replacement).not.toHaveBeenCalled()
+        expect(f.interrupt).not.toHaveBeenCalled()
+        expect(f.control).not.toHaveBeenCalled()
+        expect(getSessionTurnState(f.sessionId)).toBe('idle')
+      } else {
+        expect(await submission).toEqual({ status: 'queued' })
+        expect(attempts).toBe(2)
+        expect(f.control).toHaveBeenCalledTimes(1)
+      }
+    } finally {
+      releaseHost?.()
+      dispose()
+      f.drained.abort()
+    }
+  })
+
   it('uses the shared control turn without any renderer and observes completion', async () => {
     const callbacks = fixture()
     const control = spyOn(conversationService, 'requestControl').mockResolvedValue({ status: 'queued' })

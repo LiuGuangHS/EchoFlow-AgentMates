@@ -7,7 +7,7 @@ import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { createRuntimeHost } from '../runtime/controlPlane.js'
 import { conversationService } from '../services/conversationService.js'
 import { ProviderService } from '../services/providerService.js'
-import { sessionService } from '../services/sessionService.js'
+import { sessionService, type SessionLaunchInfo } from '../services/sessionService.js'
 import { SettingsService } from '../services/settingsService.js'
 import {
   __enqueueRuntimeTransitionForTests,
@@ -44,16 +44,12 @@ const providers = ['provider-a', 'provider-b'].map((id, index) => ({
   },
 }))
 
-type LaunchInfo = NonNullable<Awaited<ReturnType<typeof sessionService.getSessionLaunchInfo>>> & {
-  cliRuntimeId?: 'bundled' | 'installed'
-}
-
 // shortcut: the trusted executable fixture uses POSIX X_OK, add a native .exe fixture for Windows coverage.
 describe.skipIf(process.platform === 'win32')('WebSocket CLI runtime transitions', () => {
   let root: string
   let previousEnv: NodeJS.ProcessEnv
   let sessionId: string
-  let launchInfo: LaunchInfo
+  let launchInfo: SessionLaunchInfo
   let running: boolean
   let sent: Record<string, any>[]
   let ws: SessionConnection
@@ -219,14 +215,18 @@ describe.skipIf(process.platform === 'win32')('WebSocket CLI runtime transitions
     const firstSend = deferred()
     const nextSend = deferred()
     const stopFallbacks: Array<() => void> = []
-    const realSetTimeout = globalThis.setTimeout
-    spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
-      if (delay === 3_000) {
-        stopFallbacks.push(() => callback(...args))
-        return 1 as any
-      }
-      return realSetTimeout(callback, delay, ...args)
+    const controlledTimeout = new Proxy(globalThis.setTimeout, {
+      apply(schedule, _receiver, args: Parameters<typeof setTimeout>) {
+        const timer = schedule(...args)
+        const [callback, delay, ...params] = args
+        if (delay === 3_000) {
+          clearTimeout(timer)
+          stopFallbacks.push(() => callback(...params))
+        }
+        return timer
+      },
     })
+    spyOn(globalThis, 'setTimeout').mockImplementation(controlledTimeout)
     const sendMessage = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, content, _attachments, options) => {
       expect(options?.canSend?.()).toBe(true)
       options?.onCommitted?.()
@@ -478,7 +478,7 @@ describe.skipIf(process.platform === 'win32')('WebSocket CLI runtime transitions
   })
 
   it('preserves a rejected provider/model admission gate after a valid CLI selection', async () => {
-    launchInfo.cliRuntimeId = 'bundled'
+    launchInfo = { ...launchInfo, cliRuntimeId: 'bundled' }
     const sendMessage = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, _content, _attachments, options) => {
       options?.onCommitted?.()
       return true
@@ -511,7 +511,7 @@ describe.skipIf(process.platform === 'win32')('WebSocket CLI runtime transitions
   })
 
   it('defers a CLI switch while sendMessage is preparing input before commit and never replays that input', async () => {
-    launchInfo.cliRuntimeId = 'bundled'
+    launchInfo = { ...launchInfo, cliRuntimeId: 'bundled' }
     const preparing = deferred()
     const allowCommit = deferred()
     const firstCommitted = deferred()

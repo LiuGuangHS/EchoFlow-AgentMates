@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ScrollView, View, useWindowDimensions } from 'react-native'
 import type { PermissionRequest } from '../../core/types'
+import { approvalSource } from '../approvalData'
 import {
   Button,
   Checkbox,
@@ -70,6 +71,10 @@ export function ToolDecision({
   const toolName = request.toolName
   const locked = !ready || sent
   const change = isFileChange(toolName) ? fileChange(toolName, input) : null
+  const source = approvalSource(request)
+  const caption = source ? (
+    <Text numberOfLines={2} style={{ ...type.meta, color: colors.ink2 }}>{source}</Text>
+  ) : null
 
   const stop = onStop ? (
     <QuietButton title="停止整个任务" onPress={onStop} />
@@ -82,6 +87,7 @@ export function ToolDecision({
           <Text accessibilityRole="header" style={{ ...type.headline, color: colors.ink }}>
             {denyTitle(toolName)}
           </Text>
+          {caption}
           <Mono numberOfLines={1} style={{ ...type.meta, color: colors.ink3 }}>
             {denySummary(toolName, input)}
           </Mono>
@@ -156,10 +162,22 @@ export function ToolDecision({
     </View>
   )
 
+  const title = approvalTitle(toolName)
+  const header = (
+    <DecisionHeader
+      title={caption ? (
+        <>
+          <Text accessibilityRole="header" style={{ ...type.headline, color: colors.ink }}>{title}</Text>
+          {caption}
+        </>
+      ) : title}
+      position={position}
+    />
+  )
   if (change)
     return (
       <DecisionSurface label="审批" style={{ height: Math.max(360, height - 196) }}>
-        <DecisionHeader title={approvalTitle(toolName)} position={position} />
+        {header}
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           {/* 相对项目目录显示；仍放不下就从头部省略，文件名永远看得见。 */}
           <Mono
@@ -204,7 +222,7 @@ export function ToolDecision({
   const command = toolKind(toolName) === 'command'
   return (
     <DecisionSurface label="审批">
-      <DecisionHeader title={approvalTitle(toolName)} position={position} />
+      {header}
       {description ? (
         <Text style={{ ...type.sub, color: colors.ink2 }}>{description}</Text>
       ) : null}

@@ -1,4 +1,20 @@
-import type { RuntimeConfig } from '../core/types'
+import type { PermissionRequest, RuntimeConfig } from '../core/types'
+
+type ApprovalIdentity = Pick<PermissionRequest, 'requestId' | 'agentId' | 'displayName'>
+
+/** Old frames omit agentId. An explicitly invalid source cannot fall back to a legacy request. */
+export function validApprovalIdentity({ requestId, agentId }: ApprovalIdentity) {
+  return typeof requestId === 'string' && !!requestId.trim() &&
+    (agentId === undefined || (typeof agentId === 'string' && !!agentId && agentId === agentId.trim()))
+}
+
+/** The display name is only a caption. Keep same-name legacy requests distinguishable. */
+export function approvalSource(request: ApprovalIdentity) {
+  if (!validApprovalIdentity(request)) return
+  if (request.agentId) return request.agentId
+  const name = typeof request.displayName === 'string' && request.displayName.trim()
+  return name ? `${name} · 请求 ${request.requestId}` : undefined
+}
 
 export type Question = {
   question: string

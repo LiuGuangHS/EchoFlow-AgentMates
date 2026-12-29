@@ -7,6 +7,7 @@ import { type } from '../palette'
 import { Text } from '../Text'
 import { KeyboardViewport } from '../KeyboardViewport'
 import {
+  approvalSource,
   questionClock,
   questionOptionPresentation,
   readQuestions,
@@ -43,21 +44,26 @@ export function useQuestionClock(request: PermissionRequest) {
 /** 输入框位置的一行入口：“有 N 个问题等你回答 ›”，点按打开分步页。 */
 export function QuestionPrompt({
   count,
+  source,
   onOpen,
   sent,
   clock,
 }: {
   count: number
+  source?: string
   onOpen(): void
   sent?: boolean
   clock?: QuestionClock | null
 }) {
   const colors = useColors()
   const label = questionPromptLabel(count)
+  const countdown = !sent && clock?.state === 'counting' ? (
+    <Text style={{ fontSize: 13, color: colors.attn }}>{clock.label} 后 AI 代答</Text>
+  ) : null
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={sent ? `${label}，已提交` : label}
+      accessibilityLabel={[label, source, sent && '已提交'].filter(Boolean).join('，')}
       accessibilityHint="打开回答页"
       disabled={sent}
       onPress={onOpen}
@@ -70,16 +76,23 @@ export function QuestionPrompt({
         alignItems: 'center',
         gap: 10,
         paddingHorizontal: 14,
+        paddingVertical: source ? 8 : 0,
         opacity: pressed ? 0.75 : 1,
       })}
     >
       {sent ? <Spinner size={16} /> : <HaloDot size={9} />}
-      <Text numberOfLines={1} style={{ flex: 1, fontSize: 15, fontWeight: '600', color: colors.ink }}>
-        {sent ? '已提交，等待确认。' : label}
-      </Text>
-      {!sent && clock?.state === 'counting' ? (
-        <Text style={{ fontSize: 13, color: colors.attn }}>{clock.label} 后 AI 代答</Text>
-      ) : null}
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={source ? 2 : 1} style={{ fontSize: 15, fontWeight: '600', color: colors.ink }}>
+          {sent ? '已提交，等待确认。' : label}
+        </Text>
+        {source ? (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text numberOfLines={2} style={{ flex: 1, ...type.caption, color: colors.ink2 }}>{source}</Text>
+            {countdown}
+          </View>
+        ) : null}
+      </View>
+      {source ? null : countdown}
       {sent ? null : <Icon name="chevron-right" size={16} color={colors.ink3} strokeWidth={2.2} />}
     </Pressable>
   )
@@ -264,6 +277,7 @@ export type QuestionPageProps = {
 export function QuestionPage({
   visible,
   onClose,
+  request,
   input,
   ready,
   sent,
@@ -274,6 +288,7 @@ export function QuestionPage({
   onInteract,
 }: QuestionPageProps) {
   const colors = useColors()
+  const source = approvalSource(request)
   const questions = readQuestions(input)
   const [flow, setFlow] = useState(initialQuestionFlow)
   const change = (action: Parameters<typeof changeQuestionFlow>[2]) =>
@@ -377,6 +392,7 @@ export function QuestionPage({
               style={{ flex: 1 }}
               contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 22, paddingBottom: 24 }}
             >
+              {source ? <Text style={{ ...type.meta, color: colors.ink2 }}>{source}</Text> : null}
               {current ? (
                 <>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 28 }}>
@@ -556,6 +572,7 @@ export function QuestionPage({
             />
           }
         >
+          {source ? <Text style={{ ...type.meta, color: colors.ink2 }}>{source}</Text> : null}
           <Text style={{ ...type.sub, color: colors.ink2 }}>
             说明会发给当前任务，这一轮提问先不作答。
           </Text>
@@ -588,7 +605,8 @@ export function QuestionDecision(props: Omit<QuestionPageProps, 'visible' | 'onC
   return (
     <>
       <View style={{ backgroundColor: colors.bg, paddingHorizontal: 12, paddingTop: 8, paddingBottom: bottom }}>
-        <QuestionPrompt count={count} sent={props.sent} clock={clock} onOpen={() => setOpen(true)} />
+        <QuestionPrompt count={count} source={approvalSource(props.request)} sent={props.sent}
+          clock={clock} onOpen={() => setOpen(true)} />
       </View>
       <QuestionPage
         {...props}

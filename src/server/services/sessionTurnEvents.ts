@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { ApiError } from '../middleware/errorHandler.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import type { RuntimeEvent } from '../runtime/contract.js'
 import type { RuntimeTurnMessage } from '../ws/events.js'
@@ -92,15 +94,38 @@ export function observeSessionTurns(listener: (event: SessionTurnEvent) => void)
 
 export type SessionTurnAdmissionLease = { release(): Promise<void> }
 type AdmissionGuard = (sessionId: string, canAdmit: () => boolean) => Promise<SessionTurnAdmissionLease>
-let admissionGuard: AdmissionGuard | undefined
+type CapacityProbe = (sessionId: string) => Promise<boolean>
+let admissionGuard: { reserve: AdmissionGuard; hasCapacity?: CapacityProbe } | undefined
 
-export function registerSessionTurnAdmissionGuard(guard: AdmissionGuard): () => void {
+export function registerSessionTurnAdmissionGuard(reserve: AdmissionGuard, hasCapacity?: CapacityProbe): () => void {
+  const guard = { reserve, hasCapacity }
   admissionGuard = guard
   return () => { if (admissionGuard === guard) admissionGuard = undefined }
 }
 
-export async function admitSessionUserTurn(sessionId: string, canAdmit: () => boolean): Promise<SessionTurnAdmissionLease> {
+export async function hasSessionWorkerCapacity(sessionId: string): Promise<boolean> {
+  return admissionGuard?.hasCapacity?.(sessionId) ?? true
+}
+
+export async function admitSessionUserTurn(
+  sessionId: string,
+  canAdmit: () => boolean,
+  scheduledSignal?: AbortSignal,
+): Promise<SessionTurnAdmissionLease> {
   migrationMaintenance.assertAvailable()
-  if (admissionGuard) return admissionGuard(sessionId, canAdmit)
-  return { release: async () => {} }
+  const guard = admissionGuard
+  if (!guard) return { release: async () => {} }
+  for (;;) {
+    scheduledSignal?.throwIfAborted()
+    try {
+      return await guard.reserve(sessionId, canAdmit)
+    } catch (error) {
+      // A sibling can claim the last slot after the scheduler's preflight.
+      // Only this explicit pre-write refusal can wait under the same occurrence.
+      if (!scheduledSignal || !(error instanceof ApiError) || error.code !== 'SESSION_WORKER_CAPACITY') throw error
+      await delay(250, undefined, { signal: scheduledSignal })
+      migrationMaintenance.assertAvailable()
+      if (guard !== admissionGuard || !canAdmit()) throw error
+    }
+  }
 }

@@ -19,6 +19,7 @@ import { useChatStore, type PendingPermission } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { MobileApprovalDock } from './MobileApprovalDock'
+import { AskUserQuestion } from './AskUserQuestion'
 import { PermissionDialog } from './PermissionDialog'
 
 const SESSION = 'session-1'
@@ -66,6 +67,7 @@ function seed(pending: PendingPermission[], respond: typeof sendPermission = res
         messages: [],
         chatState: 'permission_pending',
         connectionState: 'connected',
+        connectionSnapshotReady: true,
         pendingPermission: pending[0] ?? null,
         pendingPermissions: Object.fromEntries(pending.map((request) => [request.requestId, request])),
       },
@@ -135,6 +137,99 @@ describe('MobileApprovalDock', () => {
     expect(within(sheet).getByRole('group', { name: /^Allow Reviewer to run this command/ })).toBeVisible()
     expect(within(sheet).getByText('Allow Reviewer to run this command?')).toBeVisible()
     expect(sheet).not.toHaveTextContent('EchoFlow AgentMates')
+  })
+
+  it('distinguishes same-name member approvals in the dock and its details', () => {
+    const first = { ...bash, displayName: 'Sam', agentId: 'alpha@team' }
+    const second = { ...first, requestId: 'other', agentId: 'beta@team' }
+    seed([first, second], sendPermission)
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('alpha@team')
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    const sheet = screen.getByTestId('mobile-approval-sheet')
+    expect(sheet).toHaveTextContent('alpha@team')
+    fireEvent.click(within(sheet).getByRole('button', { name: /^Allow: / }))
+    expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('beta@team')
+    fireEvent.click(screen.getByRole('button', { name: 'Deny' }))
+    expect(vi.mocked(wsManager.send).mock.calls.map(([, frame]) => frame)).toEqual([
+      { type: 'permission_response', requestId: first.requestId, allowed: true },
+      { type: 'permission_response', requestId: second.requestId, allowed: false },
+    ])
+  })
+
+  it('keeps same-tool member answers and attachments with their own submitting request', async () => {
+    const first = { ...question, displayName: 'Sam', agentId: 'alpha@team', attachmentAttemptId: null }
+    const second = { ...first, requestId: 'other', agentId: 'beta@team' }
+    seed([first, second], sendPermission)
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    const answer = () => fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+    answer()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'draft alpha' } })
+    const image = new File(['pixels'], 'alpha.png', { type: 'image/png' })
+    fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [image] } })
+    expect(await screen.findByAltText('alpha.png')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    answer()
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(screen.queryByAltText('alpha.png')).toBeNull()
+    expect(screen.getByTestId('mobile-approval-sheet')).toHaveTextContent('beta@team')
+    fireEvent.click(screen.getByRole('button', { name: 'Beta' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    const responses = vi.mocked(wsManager.send).mock.calls.flatMap(([, frame]) =>
+      frame.type === 'permission_response' ? [frame] : [])
+    expect(responses).toMatchObject([
+      { requestId: first.requestId, attachments: [{ name: 'alpha.png' }] },
+      { requestId: second.requestId, updatedInput: { answers: { 'Which channel should the release go to?': 'Beta' } } },
+    ])
+    expect(responses[1]).not.toHaveProperty('attachments')
+    expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('alpha@team')
+  })
+
+  it('shows the confirmed answer after the sheet advances to a different member', () => {
+    const first = { ...question, displayName: 'Sam', agentId: 'alpha@team' }
+    const next = { ...first, requestId: 'other', agentId: 'beta@team' }
+    seed([first, next], sendPermission)
+    render(<>
+      <AskUserQuestion sessionId={SESSION} requestId={first.requestId} agentId={first.agentId}
+        toolUseId={first.toolUseId!} input={first.input} markerWhenPending />
+      <MobileApprovalDock sessionId={SESSION} />
+    </>)
+    fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Stable' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('beta@team')
+    expect(screen.queryByText('Stable', { selector: 'strong' })).toBeNull()
+    const responses = vi.mocked(wsManager.send).mock.calls.filter(([, frame]) => frame.type === 'permission_response')
+    expect(responses).toMatchObject([[SESSION, {
+      type: 'permission_response', requestId: first.requestId, allowed: true,
+      updatedInput: { answers: { 'Which channel should the release go to?': 'Stable' } },
+    }]])
+    act(() => useChatStore.getState().handleServerMessage(SESSION, {
+      type: 'permission_resolved', requestId: first.requestId, permissionType: 'tool', allowed: true,
+    }))
+    expect(screen.getByText('Stable', { selector: 'strong' })).toBeVisible()
+    expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
+  it('keeps the active member draft when a transcript marker remounts behind the sheet', () => {
+    const request = { ...question, agentId: 'alpha@team', displayName: 'Sam' }
+    seed([request], sendPermission)
+    const view = (withMarker: boolean) => <>
+      {withMarker && <AskUserQuestion sessionId={SESSION} requestId={request.requestId}
+        toolUseId={request.toolUseId!} input={request.input} markerWhenPending />}
+      <MobileApprovalDock sessionId={SESSION} />
+    </>
+    const { rerender } = render(view(false))
+    fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'my unfinished answer' } })
+    rerender(view(true))
+    expect(vi.mocked(wsManager.send).mock.calls.filter(([, frame]) => frame.type === 'ask_user_question_activity')).toHaveLength(1)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'edited after hydration' } })
+    act(() => useChatStore.getState().handleServerMessage(SESSION, { type: 'permission_request', ...request }))
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+    expect(screen.getByRole('textbox')).toHaveValue('edited after hydration')
+    expect(vi.mocked(wsManager.send).mock.calls.filter(([, frame]) => frame.type === 'permission_response')).toEqual([])
   })
 
   it('disables every decision path while the tool request is submitting', () => {

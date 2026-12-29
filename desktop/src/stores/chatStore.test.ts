@@ -6297,6 +6297,238 @@ describe('chatStore history mapping', () => {
     vi.useRealTimers()
   })
 
+  describe('tool input routing', () => {
+    const send = (event: ServerMessage) => useChatStore.getState().handleServerMessage(TEST_SESSION_ID, event)
+    const start = (toolUseId: string) => send({ type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId })
+    const append = (toolUseId: string | undefined, toolInput: string) => send({ type: 'content_delta', toolUseId, toolInput })
+    const finish = (toolUseId: string) => send({ type: 'tool_use_complete', toolUseId, toolName: 'Write', input: { content: 'final' } })
+    const session = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    })
+
+    afterEach(() => {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    })
+
+    it('batches by call, ignores ambiguous legacy and unknown fragments, and settles just one owner', () => {
+      start('left/write')
+      append('left/write', '{"file_path":"a","content":"A')
+      start('right/write')
+      append('right/write', '{"file_path":"b","content":"B')
+      append('missing', 'other')
+      append(undefined, 'ambiguous')
+      append('left/write', '2')
+      vi.advanceTimersByTime(55)
+      expect(session().messages).toMatchObject([
+        { input: { file_path: 'a', content: 'A2' } },
+        { input: { file_path: 'b', content: 'B' } },
+      ])
+      append('right/write', '3')
+      finish('left/write')
+      append('left/write', 'late')
+      append('right/write', '4')
+      vi.advanceTimersByTime(55)
+      expect(session()).toMatchObject({ activeToolUseId: 'right/write', streamingToolInput: '{"file_path":"b","content":"B34' })
+      expect(session().messages).toMatchObject([
+        { isPending: false, input: { content: 'final' } },
+        { isPending: true, input: { content: 'B34' } },
+      ])
+    })
+
+    it('accepts a legacy fragment when the remaining call is unambiguous', () => {
+      start('a')
+      start('b')
+      finish('b')
+      append(undefined, '{"content":"left')
+      vi.advanceTimersByTime(55)
+      expect(session().activeToolUseId).toBe('a')
+      expect(session().messages[0]).toMatchObject({ input: { content: 'left' } })
+    })
+
+    it('does not infer a legacy owner from the most recent of two new starts', () => {
+      start('a')
+      start('b')
+      append(undefined, '{"content":"ambiguous')
+      vi.advanceTimersByTime(55)
+      expect(session().messages).toMatchObject([{ partialInput: '' }, { partialInput: '' }])
+    })
+
+    it('keeps a restored start with buffered input in the ambiguity check', () => {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+        messages: [
+          { type: 'tool_use', id: 'saved', toolUseId: 'a', toolName: 'Write', timestamp: 1, input: { content: 'saved' } },
+        ],
+      }) } })
+      start('a')
+      append('a', '{"content":"A')
+      start('b')
+      append(undefined, '{"content":"ambiguous')
+      vi.advanceTimersByTime(55)
+      expect(session().messages).toMatchObject([{ input: { content: 'A' } }, { partialInput: '' }])
+    })
+
+    it('keeps an anonymous completion separate from ambiguous new calls', () => {
+      start('a')
+      start('b')
+      finish('')
+      vi.advanceTimersByTime(55)
+      expect(session().messages).toMatchObject([
+        { toolUseId: 'a', isPending: true },
+        { toolUseId: 'b', isPending: true },
+        { toolUseId: '', isPending: false, input: { content: 'final' } },
+      ])
+    })
+
+    it.each([
+      { type: 'error', message: 'Disconnected', code: 'API_ERROR' },
+      { type: 'status', state: 'idle' },
+    ] as const)('keeps completed input intact when $type interrupts a sibling', event => {
+      start('a')
+      finish('a')
+      const completed = session().messages[0]
+      start('b')
+      send(event)
+      expect(session().messages[0]).toBe(completed)
+      expect(session().messages[1]).toMatchObject({ isPending: false, status: 'stopped' })
+    })
+
+    it('does not reopen a historical tool whose result is already present', () => {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+        messages: [
+          { type: 'tool_use', id: 'saved', toolUseId: 'a', toolName: 'Write', timestamp: 1, input: { content: 'saved' } },
+          { type: 'tool_result', id: 'done', toolUseId: 'a', timestamp: 2, isError: false, content: 'ok' },
+        ],
+      }) } })
+      start('a')
+      append('a', '{"content":"late')
+      vi.advanceTimersByTime(55)
+      expect(session().messages[0]).toMatchObject({ input: { content: 'saved' } })
+      expect(session().activeToolUseId).toBeNull()
+    })
+
+    it('discards the previous partial and its buffered suffix on restart', () => {
+      start('a')
+      append('a', '{"file_path":"stale","content":"old')
+      vi.advanceTimersByTime(55)
+      append('a', 'obsolete')
+      start('a')
+      append('a', '{"content":"fresh')
+      vi.advanceTimersByTime(55)
+      const row = session().messages[0]
+      expect(session().messages).toHaveLength(1)
+      expect(row?.type === 'tool_use' && row.input).toEqual({ content: 'fresh' })
+      expect(row).toMatchObject({ partialInput: '{"content":"fresh' })
+    })
+
+    it('keeps a settled tool closed if its start and fragments are replayed', () => {
+      start('a')
+      finish('a')
+      start('a')
+      append('a', '{"content":"stale')
+      vi.advanceTimersByTime(55)
+      expect(session().messages).toMatchObject([{ input: { content: 'final' }, isPending: false }])
+      expect(session().activeToolUseId).toBeNull()
+    })
+
+    it.each([true, false])('does not present a preview as final input when the result arrives first (saved=%s)', saved => {
+      const original = saved ? { file_path: 'saved.ts', content: 'saved' } : {}
+      if (saved) {
+        useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+          messages: [
+            { type: 'tool_use', id: 'saved', toolUseId: 'a', toolName: 'Write', timestamp: 1, input: original },
+          ],
+        }) } })
+      }
+      start('a')
+      append('a', '{"file_path":"draft.ts","content":"unfinished')
+      vi.advanceTimersByTime(55)
+      expect(session().messages[0]).toMatchObject({ input: { content: 'unfinished' } })
+      send({ type: 'tool_result', toolUseId: 'a', content: 'ok', isError: false })
+      append('a', 'late')
+      vi.advanceTimersByTime(55)
+      const row = session().messages[0]
+      expect(row?.type === 'tool_use' && row.input).toEqual(original)
+      expect(row).toMatchObject({ isPending: false })
+      finish('a')
+      expect(session().messages[0]).toMatchObject({ input: { content: 'final' }, isPending: false })
+    })
+
+    it.each([
+      { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 2 } },
+      { type: 'error', message: 'Disconnected', code: 'API_ERROR' },
+      { type: 'status', state: 'idle' },
+    ] as const)('does not revive a pending tool after $type', (event) => {
+      start('a')
+      append('a', '{"content":"old')
+      send(event)
+      append('a', 'after')
+      vi.advanceTimersByTime(55)
+      expect(session().messages[0]).toMatchObject({ isPending: false })
+      expect(session()).toMatchObject({ activeToolUseId: null, streamingToolInput: '', chatState: 'idle' })
+    })
+
+    it('maps the same child tool id into the owning run for starts and deltas', () => {
+      const runId = 'run-input'
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: session(), [runId]: makeSession() } })
+      const release = registerAgentRunSession(TEST_SESSION_ID, runId, ['worker'], { streamEventIdPrefix: 'runAgentId' })
+      const receive = (event: Extract<ServerMessage, { type: 'agent_run_event' }>['event']) =>
+        send({ type: 'agent_run_event', runAgentId: 'agent', streamId: 'stream', targetAgentId: 'worker', event })
+      try {
+        for (const toolUseId of ['x', 'y']) {
+          receive({ type: 'content_start', blockType: 'tool_use', toolUseId, toolName: 'Write' })
+        }
+        receive({ type: 'content_delta', toolUseId: 'x', toolInput: '{"content":"child' })
+        vi.advanceTimersByTime(55)
+        expect(useChatStore.getState().sessions[runId]?.messages).toMatchObject([
+          { toolUseId: 'agent/x', input: { content: 'child' } },
+          { toolUseId: 'agent/y', partialInput: '' },
+        ])
+        expect(session().messages).toHaveLength(0)
+      } finally {
+        release()
+      }
+    })
+  })
+
+  it('previews only top-level fields and replaces repeated fields as their type changes', () => {
+    vi.useFakeTimers()
+    try {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+      const { handleServerMessage } = useChatStore.getState()
+      const frame = (toolInput: string) => {
+        handleServerMessage(TEST_SESSION_ID, { type: 'content_delta', toolInput })
+        vi.advanceTimersByTime(55)
+        const message = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages[0]
+        return message?.type === 'tool_use' ? message.input : undefined
+      }
+      handleServerMessage(TEST_SESSION_ID, {
+        type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId: 'write-preview',
+      })
+      expect(frame('{"meta":[{"file_path":"nested","command":"no"}],"value":"path","other":"no",')).toEqual({})
+      expect(frame('"fil\\u0065_path":"a')).toEqual({})
+      expect(frame('.ts","description":"first"')).toEqual({ file_path: 'a.ts', description: 'first' })
+      expect(frame(',"description":{"description":"hidden"},"content":"line\\n\\ud83d')).toEqual({
+        file_path: 'a.ts', content: 'line\n',
+      })
+      expect(frame('\\ude00","file_path":null,')).toEqual({ content: 'line\n😀' })
+      expect(frame('"content":false,"count":2}')).toMatchObject({
+        content: false, count: 2, file_path: null, description: { description: 'hidden' },
+      })
+      handleServerMessage(TEST_SESSION_ID, {
+        type: 'tool_use_complete', toolName: 'Write', toolUseId: 'write-preview', input: { content: 'final' },
+      })
+      const message = useChatStore.getState().sessions[TEST_SESSION_ID]?.messages[0]
+      expect(message?.type === 'tool_use' && message.input).toEqual({ content: 'final' })
+      expect(message).not.toHaveProperty('partialInput')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('exposes complete nested tool input while the tool result is still pending', () => {
     vi.useFakeTimers()
 
@@ -7737,6 +7969,8 @@ describe('chatStore history mapping', () => {
       requestId: 'ask-permission',
       toolName: 'AskUserQuestion',
       toolUseId: 'ask-tool',
+      agentId: 'reviewer@team',
+      displayName: 'Reviewer',
       input: { questions: [{ question: 'live question' }] },
     })
 
@@ -7787,6 +8021,21 @@ describe('chatStore history mapping', () => {
       isPending: false,
       partialInput: undefined,
     }))
+    const questions = () => useChatStore.getState().sessions[TEST_SESSION_ID]?.messages.filter(
+      message => message.type === 'tool_use' && message.toolUseId === 'ask-tool',
+    )
+    expect(questions()).toMatchObject([{
+      id: 'l2-content-start-tool-block-2',
+      permissionRequestId: 'ask-permission',
+      agentId: 'reviewer@team',
+      displayName: 'Reviewer',
+    }])
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'tool_use_complete', toolName: 'AskUserQuestion', toolUseId: 'ask-tool', input: { question: 'late' },
+    })
+    expect(questions()).toMatchObject([{
+      permissionRequestId: 'ask-permission', input: { questions: [{ question: 'live question' }] },
+    }])
     if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
   })
 
@@ -11462,6 +11711,80 @@ describe('chatStore history mapping', () => {
     store.handleServerMessage(TEST_SESSION_ID, { type: 'permission_request', requestId: 'keep', toolName: 'Read', input: {} })
     store.handleServerMessage(TEST_SESSION_ID, { type: 'permission_requests_snapshot', computerUseRequestIds: [], turnActive: true } as ServerMessage)
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.pendingPermissions).toHaveProperty('keep')
+  })
+
+  it('keeps distinct member approval sources and questions across shared tool ids, stream and reconnect', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const store = useChatStore.getState()
+    const receive = (frame: ServerMessage) => store.handleServerMessage(TEST_SESSION_ID, frame)
+    const question = (requestId: string, agentId: string) => ({
+      type: 'permission_request', requestId, agentId, toolName: 'AskUserQuestion', toolUseId: 'shared',
+      displayName: 'Sam', input: { question: requestId }, autoAnswerDeadline: 300,
+    } as const)
+    const a = question('ask-a', 'alpha@team')
+    const b = question('ask-b', 'beta@team')
+    receive(a)
+    receive(b)
+    receive({ type: 'tool_use_complete', toolName: a.toolName, toolUseId: 'shared', input: { question: 'late' } })
+    receive({ ...b, autoAnswerDeadline: null })
+    receive({ ...a, agentId: undefined })
+    receive({ type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['ask-a', 'ask-b'] })
+    const session = store.getSession(TEST_SESSION_ID)
+    expect(session.pendingPermissions).toMatchObject({
+      'ask-a': { agentId: a.agentId, autoAnswerDeadline: 300 },
+      'ask-b': { agentId: b.agentId, autoAnswerDeadline: null },
+    })
+    expect(session.messages).toMatchObject([
+      { type: 'tool_use', permissionRequestId: 'ask-a', agentId: a.agentId, input: a.input },
+      { type: 'tool_use', permissionRequestId: 'ask-b', agentId: b.agentId, input: b.input },
+    ])
+    receive({ type: 'permission_resolved', requestId: 'ask-a', permissionType: 'tool', allowed: false })
+    expect(store.recordAskUserQuestionActivity(TEST_SESSION_ID, 'ask-a')).toBe(false)
+    expect(store.respondToPermission(TEST_SESSION_ID, 'ask-b', true)).toBe(true)
+    expect(store.recordAskUserQuestionActivity(TEST_SESSION_ID, 'ask-b')).toBe(false)
+    expect(sendMock.mock.calls).toEqual([[TEST_SESSION_ID, { type: 'permission_response', requestId: 'ask-b', allowed: true }]])
+  })
+
+  it('projects the trusted approval source on cold recovery and refreshes the same card', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const store = useChatStore.getState()
+    const request = {
+      type: 'permission_request', requestId: 'worker', toolName: 'Read', toolUseId: 'tool',
+      input: { file_path: 'first' }, displayName: 'Sam',
+    } as const
+    store.handleServerMessage(TEST_SESSION_ID, request)
+    store.handleServerMessage(TEST_SESSION_ID, {
+      ...request, agentId: 'alpha@team', input: { file_path: 'current' }, submitting: true,
+    })
+    const session = store.getSession(TEST_SESSION_ID)
+    expect(session.messages).toMatchObject([{
+      type: 'permission_request', requestId: 'worker', displayName: 'Sam', agentId: 'alpha@team', input: { file_path: 'current' },
+    }])
+    expect(session.pendingPermission).toMatchObject({ agentId: 'alpha@team', submitting: true })
+    expect(notifyDesktopMock).toHaveBeenLastCalledWith(expect.objectContaining({ body: expect.stringContaining('alpha@team') }))
+    expect(store.respondToPermission(TEST_SESSION_ID, 'worker', true)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it('locks a conflicting or invalid member approval source through replay and delayed rejection', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+    const store = useChatStore.getState()
+    const request = {
+      type: 'permission_request', requestId: 'shared', toolName: 'AskUserQuestion', toolUseId: 'tool',
+      input: { question: 'Review?' }, displayName: 'Sam', agentId: 'alpha@team',
+    } as const
+    store.handleServerMessage(TEST_SESSION_ID, request)
+    store.handleServerMessage(TEST_SESSION_ID, { ...request, agentId: 'beta@team', submitting: true })
+    store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'error', code: 'REJECTED', message: 'late', requestId: 'shared', permissionType: 'tool', approvalOutcome: 'rejected',
+    })
+    store.handleServerMessage(TEST_SESSION_ID, request)
+    store.handleServerMessage(TEST_SESSION_ID, { ...request, requestId: 'broken', agentId: ' ' })
+    for (const id of ['shared', 'broken']) {
+      expect(store.recordAskUserQuestionActivity(TEST_SESSION_ID, id)).toBe(false)
+      expect(store.respondToPermission(TEST_SESSION_ID, id, false)).toBe(false)
+    }
+    expect(sendMock.mock.calls.filter(([, frame]) => frame.type !== 'sync_state')).toEqual([])
   })
 
   it('keeps teammate displayName on the lead-session permission prompt', () => {
@@ -18375,6 +18698,15 @@ describe('chatStore AskUserQuestion drafts', () => {
     })
     expect(useChatStore.getState().askUserQuestionDrafts['session-drafts']?.['tool-2'])
       .toBeUndefined()
+  })
+
+  it('keeps a pending handoff even when the question had no answer or attachments', () => {
+    const store = useChatStore.getState()
+    const empty = { activeTab: 0, selections: {}, freeTexts: {} }
+    store.setAskUserQuestionDraft(TEST_SESSION_ID, 'question', { ...empty, pendingAction: 'handoff' })
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.question?.pendingAction).toBe('handoff')
+    store.setAskUserQuestionDraft(TEST_SESSION_ID, 'question', empty)
+    expect(useChatStore.getState().askUserQuestionDrafts[TEST_SESSION_ID]?.question).toBeUndefined()
   })
 
   it('drops a session\'s drafts when the session goes away', () => {

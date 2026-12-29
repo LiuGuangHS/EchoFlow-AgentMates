@@ -22,6 +22,7 @@ import type {
 } from '../types/chat'
 import {
   useChatStore,
+  type PendingPermission,
   extractVisibleTeammateMessages,
   mapHistoryMessagesToUiMessages,
   memberDeliveryRefusal,
@@ -29,7 +30,8 @@ import {
   reconstructRunActivityFromTranscript,
   settleAgentRunSession,
 } from './chatStore'
-import { useTabStore } from './tabStore'
+import { useTabStore, type Tab } from './tabStore'
+import type { TeamPlanEntry } from './teamPlanStore'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
 import { useActivityPanelStore } from './activityPanelStore'
 import type { MessageEntry } from '../types/session'
@@ -603,6 +605,37 @@ function currentMemberExecution(state: TeamStore, sessionId: string) {
   if (!member || other || member.status === 'completed') return null
   const key = memberIncarnationKey(team, member)
   return { team, member, snapshot, key, changed: key !== memberIncarnationKey(openedTeam, openedMember) }
+}
+
+/** The worker transcript has a tool id, but only its leader owns the request. */
+export function memberQuestionForTab(
+  state: TeamStore,
+  tab: Pick<Tab, 'type' | 'sessionId' | 'teamLeadSessionId' | 'teamIncarnationId' | 'teamMemberAgentId'>,
+  toolUseId: string,
+  requests: PendingPermission[],
+  entry?: TeamPlanEntry,
+): PendingPermission | null {
+  if (tab.type !== 'team-member' || !tab.teamLeadSessionId) return null
+  const execution = currentMemberExecution(state, tab.sessionId)
+  if (!execution || execution.changed) return null
+  const { team, member } = execution
+  if (!member.sessionId || team.leadSessionId !== tab.teamLeadSessionId ||
+      teamIdentityKey(team) !== tab.teamIncarnationId || member.agentId !== tab.teamMemberAgentId ||
+      team.members.some(other => other !== member && other.sessionId === member.sessionId) ||
+      member.activity === 'exited' || member.activity === 'stopped' || member.activity === 'restarting') return null
+  const plan = entry?.plan
+  if (plan && (plan.sessionId !== team.leadSessionId || plan.incarnationId !== team.incarnationId ||
+    plan.teamName !== team.name)) return null
+  const matches = requests.filter(request => {
+    if (request.toolName !== 'AskUserQuestion' || request.toolUseId !== toolUseId ||
+        request.requestId.startsWith('runtime:') || request.sourceConflict) return false
+    if (request.agentId !== undefined && request.agentId !== member.agentId) return false
+    if (!entry?.control) return request.agentId === member.agentId
+    const owners = entry.control.members.filter(row => row.requestIds.includes(request.requestId))
+    return !!plan && owners.length === 1 && owners[0]?.state === 'waiting_approval' &&
+      owners[0].sessionId === member.sessionId
+  })
+  return matches.length === 1 ? matches[0]! : null
 }
 
 function memberWriteTarget(state: TeamStore, sessionId: string) {

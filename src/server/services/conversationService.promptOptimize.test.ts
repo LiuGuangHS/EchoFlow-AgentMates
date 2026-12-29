@@ -88,7 +88,11 @@ test.each(['detach', 'replace'])('losing the original socket ends the draft as o
 test('the official launcher requires a managed login and ignores an inherited CLI override', async () => {
   const service = new ConversationService()
   const original = process.env.CLAUDE_CLI_PATH
-  const token = spyOn(hahaOAuthService, 'ensureFreshAccessToken').mockResolvedValueOnce(null).mockResolvedValue('fixture-token')
+  const previousGrant = hahaOAuthService['knownGrant']
+  const token = spyOn(hahaOAuthService, 'loadTokens').mockResolvedValueOnce(null).mockResolvedValue({
+    accessToken: 'fixture-token', refreshToken: null, expiresAt: null,
+    scopes: ['user:inference', 'user:profile'], subscriptionType: null,
+  })
   const account = spyOn(hahaOAuthService, 'getAccountUuid').mockResolvedValue('fixture-account')
   try {
     process.env.CLAUDE_CLI_PATH = '/tmp/unrelated.js'
@@ -97,6 +101,7 @@ test('the official launcher requires a managed login and ignores an inherited CL
     expect(launch.env).toMatchObject({
       CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_OAUTH_TOKEN: 'fixture-token',
       CLAUDE_CODE_ACCOUNT_UUID: 'fixture-account',
+      CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
     })
     expect(launch.command).not.toContain('/tmp/unrelated.js')
     expect(launch.command.join(' ')).not.toContain('fixture-token')
@@ -104,6 +109,7 @@ test('the official launcher requires a managed login and ignores an inherited CL
   } finally {
     token.mockRestore()
     account.mockRestore()
+    hahaOAuthService['knownGrant'] = previousGrant
     if (original === undefined) delete process.env.CLAUDE_CLI_PATH
     else process.env.CLAUDE_CLI_PATH = original
   }
