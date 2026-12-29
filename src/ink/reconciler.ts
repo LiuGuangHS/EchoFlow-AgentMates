@@ -1,6 +1,7 @@
 /* eslint-disable custom-rules/no-top-level-side-effects */
 
 import { appendFileSync } from 'fs'
+import { createContext, version as reactVersion } from 'react'
 import createReconciler from 'react-reconciler'
 import { getYogaCounters } from 'src/native-ts/yoga-layout/index.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
@@ -221,22 +222,41 @@ export function resetProfileCounters(): void {
 }
 // --- END ---
 
+// Ink paints synchronously. It has no host resources or browser view
+// transitions that could postpone a commit.
+const maySuspendCommit = () => false
+
 const reconciler = createReconciler<
   ElementNames,
   Props,
   DOMElement,
   DOMElement,
   TextNode,
-  DOMElement,
-  unknown,
-  unknown,
-  DOMElement,
+  never, // ActivityInstance
+  never, // SuspenseInstance
+  never, // HydratableInstance
+  never, // FormInstance
+  DOMElement | TextNode,
   HostContext,
-  null, // UpdatePayload - not used in React 19
+  never, // ChildSet
   NodeJS.Timeout,
   -1,
-  null
+  null, // TransitionStatus
+  null, // SuspendedState
+  null, // RendererInspectionConfig
+  never, // FormStateMarkerInstance
+  never, // HoistableRoot
+  never // Resource
 >({
+  rendererVersion: reactVersion,
+  rendererPackageName: 'ink',
+  extraDevToolsConfig: null,
+  bindToConsole(method, args, badge) {
+    const level = method === 'log' || method === 'warn' || method === 'info' || method === 'debug'
+      ? method
+      : 'error'
+    return () => console[level](`[${badge}]`, ...args)
+  },
   getRootHostContext: () => ({ isInsideText: false }),
   prepareForCommit: () => {
     if (COMMIT_LOG) _prepareAt = performance.now()
@@ -377,7 +397,7 @@ const reconciler = createReconciler<
   unhideTextInstance(node, text) {
     setTextNodeValue(node, text)
   },
-  getPublicInstance: (instance): DOMElement => instance as DOMElement,
+  getPublicInstance: instance => instance,
   hideInstance(node) {
     node.isHidden = true
     node.yogaNode?.setDisplay(LayoutDisplay.None)
@@ -469,22 +489,21 @@ const reconciler = createReconciler<
     }
   },
   // React 19 required methods
-  maySuspendCommit(): boolean {
-    return false
-  },
+  maySuspendCommit,
+  maySuspendCommitOnUpdate: maySuspendCommit,
+  maySuspendCommitInSyncRender: maySuspendCommit,
   preloadInstance(): boolean {
     return true
   },
-  startSuspendingCommit(): void {},
+  startSuspendingCommit: () => null,
+  suspendOnActiveViewTransition: maySuspendCommit,
+  getSuspendedCommitReason: () => null,
   suspendInstance(): void {},
   waitForCommitToBeReady(): null {
     return null
   },
   NotPendingTransition: null,
-  HostTransitionContext: {
-    $$typeof: Symbol.for('react.context'),
-    _currentValue: null,
-  } as never,
+  HostTransitionContext: createContext<null>(null),
   setCurrentUpdatePriority(newPriority: number): void {
     dispatcher.currentUpdatePriority = newPriority
   },

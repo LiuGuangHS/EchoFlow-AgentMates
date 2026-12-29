@@ -1,5 +1,5 @@
 import { coerce } from 'semver'
-import type { Writable } from 'stream'
+import type { Readable, Writable } from 'stream'
 import { env } from '../utils/env.js'
 import { gte } from '../utils/semver.js'
 import { getClearTerminalSequence } from './clearTerminal.js'
@@ -182,9 +182,24 @@ export function hasCursorUpViewportYankBug(): boolean {
 // Exported so callers can pass a sync-skip hint gated to specific modes.
 export const SYNC_OUTPUT_SUPPORTED = isSynchronizedOutputSupported()
 
+// Static exports and piped input use ordinary streams without a TTY.
+export type TerminalInput = Readable & {
+  isTTY?: boolean
+  isRaw?: boolean
+  setRawMode?(enabled: boolean): void
+  ref?(): void
+  unref?(): void
+}
+
+export type TerminalOutput = Writable & {
+  isTTY?: boolean
+  columns?: number
+  rows?: number
+}
+
 export type Terminal = {
-  stdout: Writable
-  stderr: Writable
+  stdout: TerminalOutput
+  stderr: TerminalOutput
 }
 
 export function writeDiffToTerminal(

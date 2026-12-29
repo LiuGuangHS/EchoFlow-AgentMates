@@ -6,6 +6,7 @@ import inkRender, {
   type RenderOptions,
   type Root,
 } from './ink/root.js'
+import type { TerminalOutput } from './ink/terminal.js'
 
 export type { RenderOptions, Instance, Root }
 
@@ -17,7 +18,7 @@ function withTheme(node: ReactNode): ReactNode {
 
 export async function render(
   node: ReactNode,
-  options?: NodeJS.WriteStream | RenderOptions,
+  options?: TerminalOutput | RenderOptions,
 ): Promise<Instance> {
   return inkRender(withTheme(node), options)
 }

@@ -4,6 +4,7 @@ import { Stream } from 'stream'
 import type { FrameEvent } from './frame.js'
 import Ink, { type Options as InkOptions } from './ink.js'
 import instances from './instances.js'
+import type { TerminalInput, TerminalOutput } from './terminal.js'
 
 export type RenderOptions = {
   /**
@@ -11,18 +12,18 @@ export type RenderOptions = {
    *
    * @default process.stdout
    */
-  stdout?: NodeJS.WriteStream
+  stdout?: TerminalOutput
   /**
    * Input stream where app will listen for input.
    *
    * @default process.stdin
    */
-  stdin?: NodeJS.ReadStream
+  stdin?: TerminalInput
   /**
    * Error stream.
    * @default process.stderr
    */
-  stderr?: NodeJS.WriteStream
+  stderr?: TerminalOutput
   /**
    * Configure whether Ink should listen to Ctrl+C keyboard input and exit the app. This is needed in case `process.stdin` is in raw mode, because then Ctrl+C is ignored by default and process is expected to handle it manually.
    *
@@ -75,7 +76,7 @@ export type Root = {
  */
 export const renderSync = (
   node: ReactNode,
-  options?: NodeJS.WriteStream | RenderOptions,
+  options?: TerminalOutput | RenderOptions,
 ): Instance => {
   const opts = getOptions(options)
   const inkOptions: InkOptions = {
@@ -106,7 +107,7 @@ export const renderSync = (
 
 const wrappedRender = async (
   node: ReactNode,
-  options?: NodeJS.WriteStream | RenderOptions,
+  options?: TerminalOutput | RenderOptions,
 ): Promise<Instance> => {
   // Preserve the microtask boundary that `await loadYoga()` used to provide.
   // Without it, the first render fires synchronously before async startup work
@@ -157,7 +158,7 @@ export async function createRoot({
 }
 
 const getOptions = (
-  stdout: NodeJS.WriteStream | RenderOptions | undefined = {},
+  stdout: TerminalOutput | RenderOptions | undefined = {},
 ): RenderOptions => {
   if (stdout instanceof Stream) {
     return {
@@ -170,7 +171,7 @@ const getOptions = (
 }
 
 const getInstance = (
-  stdout: NodeJS.WriteStream,
+  stdout: TerminalOutput,
   createInstance: () => Ink,
 ): Ink => {
   let instance = instances.get(stdout)

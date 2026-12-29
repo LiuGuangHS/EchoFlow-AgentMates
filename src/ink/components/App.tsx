@@ -11,7 +11,7 @@ import { TerminalFocusEvent } from '../events/terminal-focus-event.js';
 import { INITIAL_STATE, type ParsedInput, type ParsedKey, type ParsedMouse, parseMultipleKeypresses } from '../parse-keypress.js';
 import reconciler from '../reconciler.js';
 import { finishSelection, hasSelection, type SelectionState, startSelection } from '../selection.js';
-import { isXtermJs, setXtversionName, supportsExtendedKeys } from '../terminal.js';
+import { isXtermJs, setXtversionName, supportsExtendedKeys, type TerminalInput, type TerminalOutput } from '../terminal.js';
 import { getTerminalFocused, setTerminalFocused } from '../terminal-focus-state.js';
 import { TerminalQuerier, xtversion } from '../terminal-querier.js';
 import { DISABLE_KITTY_KEYBOARD, DISABLE_MODIFY_OTHER_KEYS, ENABLE_KITTY_KEYBOARD, ENABLE_MODIFY_OTHER_KEYS, FOCUS_IN, FOCUS_OUT } from '../termio/csi.js';
@@ -35,9 +35,9 @@ const SUPPORTS_SUSPEND = process.platform !== 'win32';
 const STDIN_RESUME_GAP_MS = 5000;
 type Props = {
   readonly children: ReactNode;
-  readonly stdin: NodeJS.ReadStream;
-  readonly stdout: NodeJS.WriteStream;
-  readonly stderr: NodeJS.WriteStream;
+  readonly stdin: TerminalInput;
+  readonly stdout: TerminalOutput;
+  readonly stderr: TerminalOutput;
   readonly exitOnCtrlC: boolean;
   readonly onExit: (error?: Error) => void;
   readonly terminalColumns: number;
@@ -95,6 +95,12 @@ type State = {
   readonly error?: Error;
 };
 
+// InputEvent decodes keyboard escape sequences. Inside bracketed paste
+// those same bytes are literal text for useInput.
+class PastedInputEvent extends InputEvent {
+  override readonly input = this.keypress.sequence ?? '';
+}
+
 // Root component for all Ink apps
 // It renders stdin and stdout contexts, so that children can access them if needed
 // It also handles Ctrl+C exiting and cursor visibility
@@ -149,7 +155,7 @@ export default class App extends PureComponent<Props, State> {
 
   // Determines if TTY is supported on the provided stdin
   isRawModeSupported(): boolean {
-    return this.props.stdin.isTTY;
+    return this.props.stdin.isTTY === true && typeof this.props.stdin.setRawMode === 'function';
   }
   override render() {
     return <TerminalSizeContext.Provider value={{
@@ -226,8 +232,8 @@ export default class App extends PureComponent<Props, State> {
         // coexist -- our handler would drain stdin before Ink's can see it.
         // The buffered text is preserved for REPL.tsx via consumeEarlyInput().
         stopCapturingEarlyInput();
-        stdin.ref();
-        stdin.setRawMode(true);
+        stdin.ref?.();
+        stdin.setRawMode?.(true);
         stdin.addListener('readable', this.handleReadable);
         // Enable bracketed paste mode
         this.props.stdout.write(EBP);
@@ -273,9 +279,9 @@ export default class App extends PureComponent<Props, State> {
       this.props.stdout.write(DFE);
       // Disable bracketed paste mode
       this.props.stdout.write(DBP);
-      stdin.setRawMode(false);
+      stdin.setRawMode?.(false);
       stdin.removeListener('readable', this.handleReadable);
-      stdin.unref();
+      stdin.unref?.();
     }
   };
 
@@ -466,16 +472,16 @@ function processKeysInBatch(app: App, items: ParsedInput[], _unused1: undefined,
       handleMouseEvent(app, item);
       continue;
     }
-    const sequence = item.sequence;
+    const controlSequence = item.isPasted ? undefined : item.sequence;
 
     // Handle terminal focus events (DECSET 1004)
-    if (sequence === FOCUS_IN) {
+    if (controlSequence === FOCUS_IN) {
       app.handleTerminalFocus(true);
       const event = new TerminalFocusEvent('terminalfocus');
       app.internal_eventEmitter.emit('terminalfocus', event);
       continue;
     }
-    if (sequence === FOCUS_OUT) {
+    if (controlSequence === FOCUS_OUT) {
       app.handleTerminalFocus(false);
       // Defensive: if we lost the release event (mouse released outside
       // terminal window — some emulators drop it rather than capturing the
@@ -502,8 +508,8 @@ function processKeysInBatch(app: App, items: ParsedInput[], _unused1: undefined,
       app.handleSuspend();
       continue;
     }
-    app.handleInput(sequence);
-    const event = new InputEvent(item);
+    app.handleInput(controlSequence);
+    const event = item.isPasted ? new PastedInputEvent(item) : new InputEvent(item);
     app.internal_eventEmitter.emit('input', event);
 
     // Also dispatch through the DOM tree so onKeyDown handlers fire.

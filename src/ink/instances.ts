@@ -5,6 +5,7 @@
 // but instance.js should delete itself from the map on unmount
 
 import type Ink from './ink.js'
+import type { TerminalOutput } from './terminal.js'
 
-const instances = new Map<NodeJS.WriteStream, Ink>()
+const instances = new Map<TerminalOutput, Ink>()
 export default instances

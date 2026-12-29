@@ -1,15 +1,34 @@
 import { expect, mock, spyOn, test } from 'bun:test'
-import { render } from 'ink'
-import { PassThrough } from 'node:stream'
+import { renderTestTerminal } from '../../tests/fixtures/terminal.js'
 import { setImmediate } from 'node:timers/promises'
 import React from 'react'
-import { useGetVoiceState, VoiceProvider } from '../context/voice.js'
+import { useGetVoiceState, useSetVoiceState, useVoiceState, VoiceProvider } from '../context/voice.js'
 import * as audio from '../services/voice.js'
 import * as terms from '../services/voiceKeyterms.js'
 import * as stream from '../services/voiceStreamSTT.js'
 import * as settings from '../utils/settings/settings.js'
 import { withTimeout } from '../utils/sleep.js'
 import { useVoice } from './useVoice.js'
+
+test('voice selectors redraw on transcript changes and ignore unrelated audio levels', async () => {
+  const transcripts: string[] = []
+  let update: ReturnType<typeof useSetVoiceState> | undefined
+  function Probe() {
+    update = useSetVoiceState()
+    const transcript = useVoiceState(state => state.voiceInterimTranscript)
+    transcripts.push(transcript)
+    return null
+  }
+  await using app = renderTestTerminal(<VoiceProvider><Probe /></VoiceProvider>)
+  await setImmediate()
+  if (!update) throw new Error('Expected a mounted voice provider')
+  update(state => ({ ...state, voiceAudioLevels: [0.25] }))
+  await setImmediate()
+  expect(transcripts).toEqual([''])
+  update(state => ({ ...state, voiceInterimTranscript: 'review' }))
+  await setImmediate()
+  expect(transcripts).toEqual(['', 'review'])
+})
 
 const microphoneError = 'No audio detected from microphone. Check that the correct input device is selected ' +
   'and that EchoFlow AgentMates has microphone access.'
@@ -58,17 +77,8 @@ test.each([
     spyOn(terms, 'getVoiceKeyterms').mockResolvedValue([]),
     spyOn(settings, 'getInitialSettings').mockReturnValue({ language: 'en-US' }),
   ]
-  const stdin = new PassThrough()
-  const stdout = new PassThrough()
-  const stderr = new PassThrough()
-  let app: ReturnType<typeof render> | undefined
   try {
-    app = render(<VoiceProvider><Probe /></VoiceProvider>, {
-      stdin: stdin as unknown as NodeJS.ReadStream,
-      stdout: stdout as unknown as NodeJS.WriteStream,
-      stderr: stderr as unknown as NodeJS.WriteStream,
-      exitOnCtrlC: false, patchConsole: false,
-    })
+    await using app = renderTestTerminal(<VoiceProvider><Probe /></VoiceProvider>)
     await setImmediate()
     press()
     await setImmediate()
@@ -114,12 +124,7 @@ test.each([
     expect(close).toHaveBeenCalledTimes(1)
     expect(connect).toHaveBeenCalledTimes(1)
   } finally {
-    app?.unmount()
-    app?.cleanup()
     await setImmediate()
     for (const spy of spies.reverse()) spy.mockRestore()
-    stdin.destroy()
-    stdout.destroy()
-    stderr.destroy()
   }
 })
