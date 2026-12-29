@@ -1,3 +1,4 @@
+import * as phone from '../lib/phoneWorkspace'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
@@ -259,6 +260,22 @@ describe('ActivitySettings', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('shows local totals without requesting a computer profile from the Android service', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/private/project'
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      render(<ActivitySettings browserMode />)
+      await flushActivityLoad()
+      expect(getStatsMock).toHaveBeenCalledWith('all')
+      expect(getPreferencesMock).not.toHaveBeenCalled()
+      expect(getProfileMock).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Edit profile' })).toBeNull()
+    } finally {
+      host.mockRestore()
+    }
   })
 
   it('shows who this is and the lifetime total in English units', async () => {

@@ -1,10 +1,16 @@
-import { act, fireEvent, render, renderHook } from '@testing-library/react'
+import { act, createEvent, fireEvent, render, renderHook } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../lib/terminalRuntime', () => ({ destroyTerminalRuntime: vi.fn() }))
+vi.mock('../api/terminal', () => ({ terminalApi: { kill: vi.fn(async () => {}) } }))
 vi.mock('../lib/workspace/browserHost', () => ({ releaseWorkspaceBrowserTab: vi.fn() }))
 
+import { terminalApi } from '../api/terminal'
+import { Modal } from '../components/ui/Modal'
+import { pickerInputHandlers } from '../lib/ime'
+import { destroyTerminalRuntime, getTerminalRuntime } from '../lib/terminalRuntime'
+import { releaseWorkspaceBrowserTab } from '../lib/workspace/browserHost'
+import type { WorkspaceShortcutAction } from '../lib/workspace/shortcuts'
 import { useTabStore } from '../stores/tabStore'
 import { useWorkspaceStore } from '../stores/workspaceStore'
 import { useWorkspaceShortcuts } from './useWorkspaceShortcuts'
@@ -15,11 +21,20 @@ function mount(enabled = true) {
   return renderHook(() => useWorkspaceShortcuts({ sessionId: SESSION, cwd: '/repo', enabled }))
 }
 
-function press(key: string, modifiers: Partial<KeyboardEventInit> = {}) {
-  fireEvent.keyDown(document, { key, ...modifiers })
+function press(key: string, modifiers: KeyboardEventInit = {}, target: Element | Document = document) {
+  const event = createEvent.keyDown(target, { key, ...modifiers })
+  fireEvent(target, event)
+  return event
+}
+
+function native(action: WorkspaceShortcutAction, tabId: string) {
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workspace-native-shortcut', { detail: { action, tabId } }))
+  })
 }
 
 beforeEach(() => {
+  vi.clearAllMocks()
   useWorkspaceStore.setState({ bySession: {} })
   useTabStore.setState({ tabs: [], activeTabId: SESSION })
   // The matcher reads the platform from the environment; jsdom reports a
@@ -44,9 +59,6 @@ it('handles native create/cycle/close with the current page owner and ignores la
   const first = store.openTarget(SESSION, { kind: 'browser', url: 'https://a.test/' })!
   const a = store.getTab(SESSION, first)!
   if (a.kind !== 'browser') throw new Error('expected browser')
-  const native = (action: string, tabId: string) => act(() => {
-    window.dispatchEvent(new CustomEvent('workspace-native-shortcut', { detail: { action, tabId } }))
-  })
   native('new-browser-tab', a.browserTabId)
   const second = store.getTabs(SESSION, 'side')[1]!
   if (second.kind !== 'browser') throw new Error('expected browser')
@@ -67,13 +79,13 @@ it('ignores native commands from another task or a hidden workspace', () => {
   const other = store.openTarget('other-session', { kind: 'browser' })!
   const tab = store.getTab('other-session', other)!
   if (tab.kind !== 'browser') throw new Error('expected browser')
-  act(() => { window.dispatchEvent(new CustomEvent('workspace-native-shortcut', { detail: { action: 'new-browser-tab', tabId: tab.browserTabId } })) })
+  native('new-browser-tab', tab.browserTabId)
   expect(store.getTabs(SESSION, 'side')).toHaveLength(0)
   const own = store.openTarget(SESSION, { kind: 'browser' })!
   const ownTab = store.getTab(SESSION, own)!
   if (ownTab.kind !== 'browser') throw new Error('expected browser')
   store.toggleWorkspace(SESSION)
-  act(() => { window.dispatchEvent(new CustomEvent('workspace-native-shortcut', { detail: { action: 'close-tab', tabId: ownTab.browserTabId } })) })
+  native('close-tab', ownTab.browserTabId)
   expect(store.getTabs(SESSION, 'side')).toHaveLength(1)
 })
 
@@ -81,12 +93,148 @@ it('honors an explicit native Close Tab menu action despite the last DOM termina
   mount()
   useWorkspaceStore.getState().openTarget(SESSION, { kind: 'browser' })
   const view = render(<div data-testid="workspace-terminal-host-menu"><input /></div>)
-  view.container.querySelector('input')!.focus()
+  const input = view.getByRole('textbox')
+  input.focus()
   // A keyboard W is reserved, but a menu selection is an explicit app action.
-  press('w', { ctrlKey: true })
+  expect(press('w', { ctrlKey: true }, input).defaultPrevented).toBe(false)
+  expect(press('j', { ctrlKey: true }, input).defaultPrevented).toBe(false)
+  expect(useWorkspaceStore.getState().getSession(SESSION).bottomOpen).toBe(false)
   expect(useWorkspaceStore.getState().getTabs(SESSION, 'side')).toHaveLength(1)
-  act(() => { window.dispatchEvent(new CustomEvent('workspace-native-shortcut', { detail: { action: 'close-tab', tabId: '' } })) })
+  native('close-tab', '')
   expect(useWorkspaceStore.getState().getTabs(SESSION, 'side')).toHaveLength(0)
+  expect(releaseWorkspaceBrowserTab).toHaveBeenCalledTimes(1)
+})
+
+describe('workspace shortcut ownership', () => {
+  const store = useWorkspaceStore.getState()
+
+  function openBrowser() {
+    const id = store.openTarget(SESSION, { kind: 'browser' })!
+    const tab = store.getTab(SESSION, id)
+    if (tab?.kind !== 'browser') throw new Error('expected browser')
+    return tab
+  }
+
+  it('leaves a hidden side terminal running until the user shows and closes it', () => {
+    mount()
+    const id = store.openTarget(SESSION, { kind: 'terminal', cwd: '/repo', dock: 'side' })!
+    const tab = store.getTab(SESSION, id)
+    if (tab?.kind !== 'terminal') throw new Error('expected terminal')
+    getTerminalRuntime(tab.runtimeId, 'running').nativeSessionId = 29
+    try {
+      store.toggleWorkspace(SESSION)
+      const chat = render(<textarea />).getByRole('textbox')
+      chat.focus()
+      const close = press('w', { ctrlKey: true }, chat)
+      expect(terminalApi.kill).not.toHaveBeenCalled()
+      expect(close.defaultPrevented).toBe(false)
+      expect(store.getTab(SESSION, id)).toBe(tab)
+      expect(press('b', { ctrlKey: true, shiftKey: true }, chat).defaultPrevented).toBe(true)
+      expect(press('w', { ctrlKey: true }, chat).defaultPrevented).toBe(true)
+      expect(vi.mocked(terminalApi.kill).mock.calls).toEqual([[29]])
+    } finally {
+      destroyTerminalRuntime(tab.runtimeId)
+    }
+  })
+
+  describe.each(['keyboard', 'guest', 'menu'])('hidden side dock via %s', (source) => {
+    it.each([
+      ['close-tab', 'w', false],
+      ['next-tab', 'Tab', false],
+      ['previous-tab', 'Tab', true],
+    ] as const)('ignores %s even with the bottom dock open', (action, key, shiftKey) => {
+      mount()
+      openBrowser()
+      const tab = openBrowser()
+      store.toggleWorkspace(SESSION)
+      store.toggleBottomPanel(SESSION, '/repo')
+      const hidden = store.getSession(SESSION)
+      expect(hidden).toMatchObject({ layout: 'hidden', bottomOpen: true, activeSideTabId: tab.id })
+      if (source === 'keyboard') {
+        expect(press(key, { ctrlKey: true, shiftKey }).defaultPrevented).toBe(false)
+      } else {
+        native(action, source === 'guest' ? tab.browserTabId : '')
+      }
+      expect(store.getSession(SESSION)).toEqual(hidden)
+      expect(releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    })
+  })
+
+  it('rejects late commands between switching tasks and rendering the new shortcut context', () => {
+    mount()
+    const tab = openBrowser()
+    useTabStore.setState({ activeTabId: 'other-session' })
+    native('close-tab', tab.browserTabId)
+    native('close-tab', '')
+    expect(press('w', { ctrlKey: true }).defaultPrevented).toBe(false)
+    expect(releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    expect(store.getTab(SESSION, tab.id)).toBe(tab)
+  })
+
+  it('keeps keyboard and native workspace actions behind an open modal until dismissal', () => {
+    mount()
+    openBrowser()
+    const tab = openBrowser()
+    const before = store.getSession(SESSION)
+    const modal = render(<Modal open onClose={vi.fn()}><input /></Modal>)
+    const input = modal.getByRole('textbox')
+    expect(input).toHaveFocus()
+    expect(press('t', { ctrlKey: true }, input).defaultPrevented).toBe(false)
+    expect(press('w', { ctrlKey: true }, input).defaultPrevented).toBe(false)
+    native('next-tab', tab.browserTabId)
+    native('close-tab', '')
+    expect(store.getSession(SESSION)).toEqual(before)
+    expect(releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    modal.unmount()
+    native('close-tab', tab.browserTabId)
+    expect(releaseWorkspaceBrowserTab).toHaveBeenCalledWith(tab.browserTabId)
+  })
+
+  it.each([{ isComposing: true }, { keyCode: 229 }])('leaves IME keydown %j unconsumed', (ime) => {
+    mount()
+    const tab = openBrowser()
+    const event = press('w', { ctrlKey: true, ...ime })
+    expect(releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    expect(store.getTab(SESSION, tab.id)).toBe(tab)
+    expect(event.defaultPrevented).toBe(false)
+  })
+
+  it('respects picker composition until compositionend', () => {
+    mount()
+    const tab = openBrowser()
+    const input = render(<input {...pickerInputHandlers({})} />).getByRole('textbox')
+    input.focus()
+    fireEvent.compositionStart(input)
+    expect(press('w', { ctrlKey: true }, input).defaultPrevented).toBe(false)
+    expect(releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(input)
+    expect(press('w', { ctrlKey: true }, input).defaultPrevented).toBe(true)
+    expect(releaseWorkspaceBrowserTab).toHaveBeenCalledWith(tab.browserTabId)
+  })
+
+  it('leaves a key already handled by an input alone', () => {
+    mount()
+    const tab = openBrowser()
+    const input = render(<input onKeyDown={event => event.preventDefault()} />).getByRole('textbox')
+    press('w', { ctrlKey: true }, input)
+    expect(releaseWorkspaceBrowserTab).not.toHaveBeenCalled()
+    expect(store.getTab(SESSION, tab.id)).toBe(tab)
+  })
+
+  it('closes just one visible tab on a held close key and allows explicit undo', () => {
+    mount()
+    const first = openBrowser()
+    const second = openBrowser()
+    store.setLayout(SESSION, 'full')
+    expect(press('w', { ctrlKey: true }).defaultPrevented).toBe(true)
+    const repeat = press('w', { ctrlKey: true, repeat: true })
+    expect(vi.mocked(releaseWorkspaceBrowserTab).mock.calls).toEqual([[second.browserTabId]])
+    expect(repeat.defaultPrevented).toBe(false)
+    expect(store.getSession(SESSION).activeSideTabId).toBe(first.id)
+    store.toggleWorkspace(SESSION)
+    expect(press('t', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true)
+    expect(store.getSession(SESSION)).toMatchObject({ layout: 'split', activeSideTabId: second.id })
+  })
 })
 
 describe('useWorkspaceShortcuts', () => {

@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
     navigate: ReturnType<typeof vi.fn>
     setBackEnabled: ReturnType<typeof vi.fn>
     onNativeMenuNavigate: ReturnType<typeof vi.fn>
+    onNativeTarget: ReturnType<typeof vi.fn>
+    getProjectDraft?: ReturnType<typeof vi.fn>
   },
   initializeDesktopServerUrl: vi.fn(),
   isTauriRuntime: false,
@@ -110,6 +112,7 @@ vi.mock('../../stores/tabStore', () => {
   }
   return {
     SETTINGS_TAB_ID: '__settings__',
+    SCHEDULED_TAB_ID: '__scheduled__',
     useTabStore,
   }
 })
@@ -259,6 +262,7 @@ describe('AppShell boot flow', () => {
     mocks.layout = 'phone'
     mocks.workspace = {
       name, navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeTarget: vi.fn(() => vi.fn()),
       onNativeMenuNavigate: vi.fn(() => vi.fn()),
     }
     mocks.tabState.tabs = [{ type: 'session', sessionId: 'one', title: 'First', status: 'idle' }]
@@ -290,6 +294,7 @@ describe('AppShell boot flow', () => {
     const unlisten = vi.fn()
     mocks.workspace = {
       name: '此手机', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeTarget: vi.fn(() => vi.fn()),
       onNativeMenuNavigate: vi.fn(handler => {
         navigate = handler
         return unlisten
@@ -306,6 +311,32 @@ describe('AppShell boot flow', () => {
     expect(mocks.workspace.navigate).not.toHaveBeenCalled()
     unmount()
     expect(unlisten).toHaveBeenCalledOnce()
+  })
+
+  it('opens native results in the restored desktop tabs and starts a draft without creating a session', async () => {
+    mocks.layout = 'phone'
+    const stop = vi.fn()
+    const onNativeTarget = vi.fn(() => stop)
+    mocks.workspace = {
+      name: 'Studio', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeTarget, getProjectDraft: vi.fn(), onNativeMenuNavigate: vi.fn(() => vi.fn()),
+    }
+    const { unmount } = render(<AppShell />)
+    await waitFor(() => expect(mocks.workspace!.startup).toHaveBeenCalledWith('ready'))
+    expect(mocks.restoreTabs).toHaveBeenCalledBefore(onNativeTarget)
+    const open = mocks.workspace.onNativeTarget.mock.calls[0]![0]
+    act(() => open({ type: 'session', sessionId: 'one', title: 'Review' }))
+    expect(mocks.openTab).toHaveBeenLastCalledWith('one', 'Review', 'session')
+    expect(mocks.connectToSession).toHaveBeenCalledWith('one')
+    act(() => open({ type: 'scheduled' }))
+    expect(mocks.openTab).toHaveBeenLastCalledWith('__scheduled__', expect.any(String), 'scheduled')
+    act(() => open({ type: 'new', workDir: '/repo' }))
+    expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/repo')
+    expect(mocks.setActiveTab).toHaveBeenLastCalledWith(null)
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(useUIStore.getState().sidebarOpen).toBe(false)
+    unmount()
+    expect(stop).toHaveBeenCalledOnce()
   })
 
   it('keeps the last real session as Settings project context', async () => {

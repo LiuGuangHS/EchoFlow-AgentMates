@@ -1296,14 +1296,12 @@ describe('Content-only pages render without errors', () => {
     const fetchTasks = vi.fn().mockResolvedValue(undefined)
     useTaskStore.setState({ tasks: [], isLoading: false, error: 'tasks unreachable', fetchTasks })
 
-    // `fetchTasks` resolves and flips `initialized` after mount; awaiting the
-    // render keeps that state update inside act().
     await act(async () => { render(<ScheduledTasks />) })
 
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('tasks unreachable')
     // The empty state invites creating a task; a failed load must not.
-    expect(screen.queryByText('No scheduled tasks yet.')).not.toBeInTheDocument()
+    expect(screen.queryByText(/No scheduled tasks yet/)).not.toBeInTheDocument()
 
     fetchTasks.mockClear()
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))

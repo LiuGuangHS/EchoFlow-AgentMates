@@ -49,9 +49,10 @@ describe('General settings automatic answers', () => {
 })
 
 describe('General settings in the phone workspace', () => {
-  function connect(local: boolean) {
+  function connect(local: boolean, remote = false) {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     if (local) workspace.projectRoot = '/phone/projects'
+    workspace.remote = remote
     vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
     vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
@@ -62,8 +63,11 @@ describe('General settings in the phone workspace', () => {
       '/api/effort': { level: 'low' },
       '/api/settings/user': { language: 'zh-CN', outputStyle: 'Custom voice' },
     }
-    return vi.spyOn(workspace, 'request').mockImplementation(async (method, path) =>
-      Response.json(method === 'GET' ? responses[path] ?? {} : { ok: true }))
+    return vi.spyOn(workspace, 'request').mockImplementation(async (method, path, _, body) => {
+      if (method === 'GET') return Response.json(responses[path] ?? {})
+      if (path === '/api/permissions/mode') return Response.json({ ok: true, ...(body as object) })
+      return Response.json({ ok: true })
+    })
   }
 
   beforeEach(() => {
@@ -94,10 +98,11 @@ describe('General settings in the phone workspace', () => {
     expect(screen.getByRole('radio', { name: '简体中文' })).toBeChecked()
     expect(screen.getByRole('switch', { name: '跟随系统' })).toBeVisible()
     expect(screen.queryByText(/保存在当前设备/)).not.toBeInTheDocument()
-    expect(screen.queryByRole('switch', { name: '启动时恢复上次打开的标签' })).not.toBeInTheDocument()
-    expect(screen.queryByLabelText('最多保留的会话标签')).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: '启动时恢复上次打开的标签' })).toBeVisible()
+    expect(screen.getByLabelText('最多保留的会话标签')).toBeVisible()
     expect(!!screen.queryByText(/这些默认设置与桌面共享/)).toBe(!local)
-    expect(screen.queryAllByText(/^(系统通知|默认会话权限|网络|输出截断后重试|启用自动做梦|输入建议)$/)).toHaveLength(0)
+    expect(screen.getByText('默认会话权限')).toBeVisible()
+    expect(screen.queryAllByText(/^(系统通知|网络|输出截断后重试|启用自动做梦|输入建议)$/)).toHaveLength(0)
     expect(screen.queryByTestId('auto-compact-percent')).toBeNull()
     expect(screen.queryByTestId('subagent-concurrency-setting')).toBeNull()
     request.mockClear()
@@ -135,6 +140,115 @@ describe('General settings in the phone workspace', () => {
       ['PUT', '/api/settings/user', { autoQuestion: { enabled: true, timeoutMinutes: 5 } }],
       ['PUT', '/api/settings/user', { autoQuestion: { enabled: true, timeoutMinutes: 10 } }],
     ]))
+  })
+
+  it.each([true, false])('confirms elevated defaults without writing desktop consent (local=%s)', async local => {
+    const request = connect(local)
+    useSettingsStore.setState({ permissionMode: 'default', autoModeOptInAccepted: false })
+    render(<GeneralSettings />)
+    for (const [current, option, confirm, mode] of [
+      ['询问权限', /自动模式/, '启用自动模式', 'auto'],
+      ['自动模式', /跳过权限/, '启用跳过', 'bypassPermissions'],
+    ] as const) {
+      request.mockClear()
+      for (const action of ['取消', confirm]) {
+        fireEvent.click(screen.getByRole('button', { name: current }))
+        fireEvent.click(screen.getByRole('menuitem', { name: option }))
+        expect(request).not.toHaveBeenCalled()
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: action }))
+        if (action === '取消') expect(request).not.toHaveBeenCalled()
+      }
+      await waitFor(() => expect(useSettingsStore.getState().permissionMode).toBe(mode))
+      expect(request.mock.calls.map(([method, path, , body]) => [method, path, body])).toEqual([
+        ['PUT', '/api/permissions/mode', { mode }],
+      ])
+      expect(useSettingsStore.getState().autoModeOptInAccepted).toBe(false)
+    }
+  })
+
+  it('keeps the last acknowledged mode on denial or a mismatched reply and permits retry', async () => {
+    const request = connect(false)
+    useSettingsStore.setState({ permissionMode: 'dontAsk' })
+    render(<GeneralSettings />)
+    const trigger = screen.getByRole('button', { name: '不询问' })
+    const choose = () => {
+      fireEvent.click(trigger)
+      expect(screen.queryByRole('menuitem', { name: /不询问/ })).toBeNull()
+      fireEvent.click(screen.getByRole('menuitem', { name: /询问权限/ }))
+    }
+    let finish!: (response: Response) => void
+    request.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    choose()
+    expect(trigger).toBeDisabled()
+    expect(useSettingsStore.getState().permissionMode).toBe('dontAsk')
+    await act(async () => finish(Response.json({ message: 'private detail' }, { status: 403 })))
+    expect(screen.getByRole('alert')).toHaveTextContent('操作失败，请重试。')
+    expect(trigger).toBeEnabled()
+    request.mockResolvedValueOnce(Response.json({ ok: true, mode: 'plan' }))
+    choose()
+    await waitFor(() => expect(trigger).toBeEnabled())
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(useSettingsStore.getState().permissionMode).toBe('dontAsk')
+    choose()
+    await waitFor(() => expect(trigger).toHaveAccessibleName('询问权限'))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(useSettingsStore.getState().permissionMode).toBe('default')
+    expect(request).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps public preferences and the read-only legacy mode visible when browser access is denied', async () => {
+    const request = connect(false, true)
+    request.mockResolvedValueOnce(new Response(null, { status: 403 }))
+    useSettingsStore.setState({ permissionMode: 'dontAsk' })
+    await act(async () => { render(<GeneralSettings />) })
+    expect(screen.getByText('只读')).toBeVisible()
+    expect(screen.getByText('不询问')).toBeVisible()
+    expect(screen.queryByRole('button', { name: '不询问' })).toBeNull()
+    expect(screen.queryByText('浏览器操作')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(request.mock.calls.map(([method, path]) => [method, path])).toEqual([['GET', '/api/browser-use']])
+  })
+
+  it('confirms the granted public browser switch and removes it on revocation without losing preferences', async () => {
+    const path = '/api/browser-use'
+    const status = { enabled: true, driver: 'system', revision: 3 }
+    const request = connect(false, true)
+      .mockResolvedValueOnce(Response.json(status))
+      .mockResolvedValueOnce(Response.json({ ...status, enabled: false, revision: 4 }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    render(<GeneralSettings />)
+    const toggle = await screen.findByRole('switch', { name: '允许操作浏览器' })
+    expect(toggle).toBeChecked()
+    expect(screen.queryByRole('radio', { name: '系统浏览器' })).toBeNull()
+    expect(screen.queryByPlaceholderText(/devtools\/browser/)).toBeNull()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).not.toBeChecked())
+    fireEvent.click(toggle)
+    expect(screen.getByRole('dialog')).toHaveTextContent('允许操作系统浏览器？')
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消' }))
+    expect(request).toHaveBeenCalledTimes(2)
+    fireEvent.click(toggle)
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '启用' }))
+    await waitFor(() => expect(toggle).not.toBeInTheDocument())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText('默认会话权限')).toBeVisible()
+    expect(request.mock.calls.map(([method, url, , body]) => [method, url, body])).toEqual([
+      ['GET', path, undefined],
+      ['PUT', path, { enabled: false, revision: 3, confirmed: false }],
+      ['PUT', path, { enabled: true, revision: 4, confirmed: true }],
+    ])
+  })
+
+  it('reports a rejected response-language edit and restores the host value', async () => {
+    const request = connect(true)
+    await useSettingsStore.getState().fetchAll()
+    request.mockResolvedValueOnce(Response.json({ message: 'private detail' }, { status: 403 }))
+    render(<GeneralSettings />)
+    const trigger = screen.getByRole('button', { name: '回复语言' })
+    fireEvent.click(trigger)
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '默认（英语）' })) })
+    expect(trigger).toHaveTextContent('zh-CN')
+    expect(useUIStore.getState().addToast).toHaveBeenCalledWith({ type: 'error', message: '操作失败，请重试。' })
   })
 
   it('locks the style picker until the phone host replies and restores the last style on failure', async () => {

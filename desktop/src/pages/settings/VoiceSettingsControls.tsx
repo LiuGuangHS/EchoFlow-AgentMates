@@ -1,5 +1,6 @@
-import type { ReactNode } from 'react'
+import { useLayoutEffect, useReducer, type ReactNode } from 'react'
 import { ChevronDown } from 'lucide-react'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { Button } from '@/components/ui/Button'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { SettingsRow } from '@/components/settings/SettingsSection'
@@ -31,12 +32,18 @@ export function VoicePicker<T extends string>({ label, value, items, onChange, d
   onChange: (value: T) => void
   disabled?: boolean
 }) {
+  const [connection, reset] = useReducer((version: number) => version + 1, 0)
+  useLayoutEffect(() => subscribeConnection(reset), [])
+  const owner = connectionSignal()
   const selected = items.find(item => item.value === value)
   return (
     <Dropdown<T>
+      key={connection}
       items={items}
       value={value}
-      onChange={onChange}
+      onChange={value => {
+        if (!owner.aborted) onChange(value)
+      }}
       label={label}
       width="100%"
       maxHeight={320}

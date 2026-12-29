@@ -32,6 +32,7 @@ import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { getSessionBrowsablePath } from '../../lib/sessionWorkspace'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { getProviderModelReasoningEfforts } from '../../lib/runtimeSelection'
 import { useUIStore } from '../../stores/uiStore'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
@@ -173,7 +174,9 @@ export function AgentManager() {
   const [overrideTarget, setOverrideTarget] = useState<AgentDefinition | null>(null)
 
   const activeSession = sessions.find((session) => session.id === activeSessionId)
-  const currentWorkDir = getSessionBrowsablePath(activeSession)
+  const workspace = getPhoneWorkspace()
+  const draftDir = useUIStore(state => workspace && state.newSessionDraft?.workDir)
+  const currentWorkDir = getSessionBrowsablePath(activeSession) || draftDir || workspace?.projectRoot
   const [agentContextPath, setAgentContextPath] = useState<string | undefined>(currentWorkDir)
   const contextSessionId = (
     activeSession && getSessionBrowsablePath(activeSession) === agentContextPath
@@ -232,6 +235,8 @@ export function AgentManager() {
       {selectedAgent ? (
         <AgentDetailView
           agent={selectedAgent}
+          readOnly={!!workspace}
+          projected={workspace?.remote}
           onBack={handleAgentBack}
           onEdit={() => setFormState({ mode: 'edit', agent: selectedAgent })}
           onDelete={() => setDeleteTarget(selectedAgent)}
@@ -241,8 +246,8 @@ export function AgentManager() {
         <>
           <SettingsPageHeader
             title={t('settings.tab.agents')}
-            description={t('settings.agents.description')}
-            action={(
+            description={workspace ? agentContextPath : t('settings.agents.description')}
+            action={!workspace && (
               <Button
                 variant="primary"
                 size="base"
@@ -272,7 +277,7 @@ export function AgentManager() {
               <EmptyState
                 icon={<Bot size={20} strokeWidth={1.75} />}
                 title={t('settings.agents.empty')}
-                description={t('settings.agents.emptyHint')}
+                description={workspace ? undefined : t('settings.agents.emptyHint')}
                 size="md"
               />
             </div>
@@ -335,22 +340,22 @@ export function AgentManager() {
                               <span className="mt-1 block break-words text-xs leading-[1.5] text-[var(--color-text-secondary)] [&_.prose]:text-xs [&_.prose]:leading-[1.5] [&_.prose]:text-[var(--color-text-secondary)]">
                                 <MarkdownRenderer content={agentDescription(agent, t)} />
                               </span>
-                              <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-text-tertiary)]">
+                              {!workspace?.remote && <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-text-tertiary)]">
                                 <span>{agent.tools === undefined
                                   ? t('settings.agents.noTools')
                                   : agent.tools.length === 0
                                     ? t('settings.agents.disabledTools')
                                     : t('settings.agents.toolCount', { count: String(agent.tools.length) })}</span>
                                 {(agent.target || agent.baseDir) && <span className="break-all font-mono">{agent.target || agent.baseDir}</span>}
-                              </span>
+                              </span>}
                             </span>
                           </button>
-                          <AgentRowActions
+                          {!workspace && <AgentRowActions
                             agent={agent}
                             onEdit={() => setFormState({ mode: 'edit', agent })}
                             onDelete={() => setDeleteTarget(agent)}
                             onOverride={() => setOverrideTarget(agent)}
-                          />
+                          />}
                         </div>
                       ))}
                     </SettingsGroup>
@@ -392,12 +397,16 @@ export function AgentManager() {
 
 function AgentDetailView({
   agent,
+  readOnly,
+  projected,
   onBack,
   onEdit,
   onDelete,
   onOverride,
 }: {
   agent: AgentDefinition
+  readOnly: boolean
+  projected?: boolean
   onBack: () => void
   onEdit: () => void
   onDelete: () => void
@@ -405,7 +414,7 @@ function AgentDetailView({
 }) {
   const t = useTranslation()
   const sourceLabel = t(`settings.agents.source.${agent.source}`)
-  const editable = isEditableAgent(agent)
+  const editable = !readOnly && isEditableAgent(agent)
   const inherited = t('settings.agents.detail.inherit')
 
   const toolSummary = agent.tools === undefined
@@ -431,7 +440,7 @@ function AgentDetailView({
           </div>
         ) : (
           <div className="flex items-center gap-2">
-            {agent.overridable && (
+            {!readOnly && agent.overridable && (
               <Button variant="secondary" size="base" icon={<Bolt size={14} strokeWidth={1.75} />} onClick={onOverride}>
                 {t('settings.agents.override')}
               </Button>
@@ -460,6 +469,7 @@ function AgentDetailView({
       />
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         <MetaPill>{sourceLabel}</MetaPill>
+        {projected && agent.modelDisplay && <MetaPill mono>{agent.modelDisplay}</MetaPill>}
         <Badge tone={agent.isActive ? 'success' : 'neutral'}>
           {agent.isActive ? t('settings.agents.status.active') : t('settings.agents.status.available')}
         </Badge>
@@ -471,7 +481,7 @@ function AgentDetailView({
         <MarkdownRenderer content={agentDescription(agent, t)} />
       </div>
 
-      <SettingsSection title={t('settings.agents.entryEyebrow')}>
+      {!projected && <SettingsSection title={t('settings.agents.entryEyebrow')}>
         <SettingsGroup>
           <SettingsRow title={t('settings.agents.detail.configuredModel')} layout="inline">
             <span className="break-all font-mono text-xs text-[var(--color-text-secondary)]">
@@ -508,9 +518,9 @@ function AgentDetailView({
             <span className="text-xs text-[var(--color-text-secondary)]">{toolSummary}</span>
           </SettingsRow>
         </SettingsGroup>
-      </SettingsSection>
+      </SettingsSection>}
 
-      <SettingsSection title={t('settings.agents.systemPrompt')} description={t('settings.agents.promptHint')}>
+      {!projected && <SettingsSection title={t('settings.agents.systemPrompt')} description={t('settings.agents.promptHint')}>
         <div className="min-w-0 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
           <div className="flex min-h-9 items-center border-b border-[var(--color-border)] px-4 py-2">
             <span className="min-w-0 break-all font-mono text-[11px] text-[var(--color-text-tertiary)]">
@@ -525,7 +535,7 @@ function AgentDetailView({
             <div className="px-6 py-10 text-center text-[13px] text-[var(--color-text-tertiary)]">{t('settings.agents.noSystemPrompt')}</div>
           )}
         </div>
-      </SettingsSection>
+      </SettingsSection>}
     </div>
   )
 }

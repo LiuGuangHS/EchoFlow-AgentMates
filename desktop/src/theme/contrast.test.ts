@@ -127,6 +127,50 @@ const AA_SMALL_TEXT = 4.5
 /** WCAG 1.4.11 for non-text UI boundaries (checkbox outlines and the like). */
 const AA_CONTROL_BOUNDARY = 3.0
 
+describe('diff line numbers and totals', () => {
+  for (const [theme, selectors] of Object.entries(THEME_BLOCKS)) {
+    for (const kind of ['added', 'removed']) {
+      it(`keeps ${theme} ${kind} text readable on the line, gutter and header`, () => {
+        const text = parseColor(resolve(`--color-diff-${kind}-text`, selectors))
+        const grounds = [
+          '--color-surface-container-lowest', '--color-surface-container', '--color-surface-hover',
+          `--color-diff-${kind}-bg`, `--color-diff-${kind}-gutter`,
+        ]
+        for (const ground of grounds) {
+          const fill = parseColor(resolve(ground, selectors))
+          expect(contrast(text, fill), ground).toBeGreaterThanOrEqual(AA_SMALL_TEXT)
+        }
+      })
+    }
+  }
+})
+
+describe('code and diff syntax', () => {
+  const tokens = [
+    'code-fg', 'code-comment', 'code-string', 'code-number', 'code-keyword', 'code-function',
+    'code-property', 'code-type', 'code-parameter', 'code-punctuation', 'code-inserted', 'code-deleted',
+    'diff-syntax-foreground', 'diff-syntax-comment', 'diff-syntax-string', 'diff-syntax-number',
+    'diff-syntax-regexp', 'diff-syntax-keyword', 'diff-syntax-variable', 'diff-syntax-parameter',
+    'diff-syntax-property', 'diff-syntax-function', 'diff-syntax-type', 'diff-syntax-punctuation',
+  ]
+  const backgrounds = [
+    'code-bg', 'surface-container-lowest', 'diff-added-bg', 'diff-removed-bg',
+    'diff-added-word', 'diff-removed-word', 'diff-highlight-bg',
+  ]
+
+  for (const [theme, selectors] of Object.entries(THEME_BLOCKS)) {
+    it(`keeps ${theme} tokens readable even within a changed word`, () => {
+      const fills = backgrounds.map(name => parseColor(resolve(`--color-${name}`, selectors)))
+      for (const token of tokens) {
+        const ink = parseColor(resolve(`--color-${token}`, selectors))
+        for (const [index, fill] of fills.entries()) {
+          expect(contrast(ink, fill), `${token} on ${backgrounds[index]}`).toBeGreaterThanOrEqual(AA_SMALL_TEXT)
+        }
+      }
+    })
+  }
+})
+
 describe('default theme reading contrast', () => {
   // These are the actual semantic grounds used by settings rows, sidebar
   // titles, chat prose/user messages, hovered rows, and raised controls.

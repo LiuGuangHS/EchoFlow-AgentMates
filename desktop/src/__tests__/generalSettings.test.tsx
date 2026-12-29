@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
@@ -11,6 +11,7 @@ import type { ProviderPreset } from '../types/providerPreset'
 import type { ChatSendBehavior, PermissionMode, ThemeMode, UpdateProxySettings } from '../types/settings'
 import { browserHost } from '../lib/desktopHost/browserHost'
 import { settingsApi } from '../api/settings'
+import { endConnection } from '../api/connectionLifetime'
 
 // Hoisted like the other mocks: a store that imports the providers API at load
 // time runs the module factory below before plain top-level consts exist.
@@ -81,7 +82,10 @@ vi.mock('../api/agents', () => ({
 }))
 
 vi.mock('../stores/providerStore', () => ({
-  useProviderStore: Object.assign(() => providerStoreState, { getState: () => providerStoreState }),
+  useProviderStore: Object.assign(() => providerStoreState, {
+    getState: () => providerStoreState,
+    subscribe: () => () => {},
+  }),
 }))
 
 vi.mock('../api/providers', () => ({
@@ -1488,10 +1492,10 @@ describe('Settings > General tab', () => {
     expect(screen.queryByText(/trace list/i)).not.toBeInTheDocument()
   })
 
-  it('uses the shared dropdown for response language', () => {
+  it('uses the shared dropdown for response language', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     expect(screen.queryByRole('combobox', { name: 'Response Language' })).not.toBeInTheDocument()
     expect(screen.queryByRole('radiogroup', { name: 'Response Language' })).not.toBeInTheDocument()
@@ -1504,14 +1508,155 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().setResponseLanguage).toHaveBeenCalledWith('chinese')
   })
 
-  it('lets the user disable desktop system notifications', () => {
+  describe('notification permission ownership', () => {
+    const { requestDesktopNotificationPermission: request, notifyDesktop, openDesktopNotificationSettings: open } = desktopNotificationsMock
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(done => { resolve = done })
+      return { promise, resolve }
+    }
+
+    beforeEach(() => {
+      vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+      useSettingsStore.setState({
+        desktopNotificationsEnabled: false,
+        setDesktopNotificationsEnabled: useSettingsStore.getInitialState().setDesktopNotificationsEnabled,
+      })
+      useUIStore.setState({ activeSettingsTab: 'general' })
+    })
+
+    afterEach(() => {
+      cleanup()
+      vi.mocked(settingsApi.updateUser).mockRestore()
+      endConnection()
+    })
+
+    async function toggle() {
+      await act(async () => { fireEvent.click(screen.getByLabelText('Enable system notifications')) })
+    }
+
+    it('skips a failed enable, then lets an explicit retry request permission once', async () => {
+      vi.mocked(settingsApi.updateUser).mockRejectedValueOnce(new Error('disk full'))
+      render(<Settings />)
+      await toggle()
+      expect(screen.getByLabelText('Enable system notifications')).not.toBeChecked()
+      expect(request).not.toHaveBeenCalled()
+      await toggle()
+      expect(request).toHaveBeenCalledOnce()
+      expect(notifyDesktop).toHaveBeenCalledOnce()
+    })
+
+    it.each(['host', 'off', 'off-on', 'off-on-failed', 'unmount'])('checks the latest intent after a slow save and %s', async change => {
+      const save = deferred<{ ok: true }>()
+      const write = vi.mocked(settingsApi.updateUser).mockReturnValueOnce(save.promise)
+      if (change === 'off-on-failed') write.mockRejectedValueOnce(new Error('last write failed'))
+      const view = render(<Settings />)
+      await toggle()
+      expect(write).toHaveBeenCalledOnce()
+      const authorize = screen.getByRole('button', { name: 'Authorize' })
+      const disabled = authorize.hasAttribute('disabled')
+      if (change === 'host') {
+        act(() => {
+          endConnection()
+          useSettingsStore.setState({ desktopNotificationsEnabled: true })
+        })
+      }
+      if (change.startsWith('off')) await toggle()
+      if (change.startsWith('off-on')) await toggle()
+      if (change === 'unmount') view.unmount()
+      await act(async () => save.resolve({ ok: true }))
+      const count = change === 'off-on' ? 1 : 0
+      expect(request).toHaveBeenCalledTimes(count)
+      expect(notifyDesktop).toHaveBeenCalledTimes(count)
+      expect(open).not.toHaveBeenCalled()
+      expect(disabled).toBe(true)
+    })
+
+    it.each(['granted', 'denied', 'unsupported'])('respects an existing %s permission without asking again', async permission => {
+      desktopNotificationsMock.getDesktopNotificationPermission.mockResolvedValue(permission)
+      render(<Settings />)
+      await toggle()
+      expect(request).not.toHaveBeenCalled()
+      expect(open).not.toHaveBeenCalled()
+      expect(notifyDesktop).toHaveBeenCalledTimes(permission === 'granted' ? 1 : 0)
+    })
+
+    it.each(['host', 'off-on', 'manual-denied', 'remount'])('retires an already dispatched permission request after %s', async change => {
+      const permission = deferred<string>()
+      request.mockReturnValueOnce(permission.promise)
+      const manual = change === 'manual-denied'
+      useSettingsStore.setState({ desktopNotificationsEnabled: manual })
+      const view = render(<Settings />)
+      if (manual) {
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Authorize' })) })
+      } else {
+        await toggle()
+      }
+      expect(request).toHaveBeenCalledOnce()
+      if (change === 'off-on') {
+        await toggle()
+        await toggle()
+      } else if (change === 'remount') {
+        view.unmount()
+        render(<Settings />)
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Authorize' })) })
+      } else {
+        act(() => {
+          endConnection()
+          useSettingsStore.setState({ desktopNotificationsEnabled: true })
+        })
+      }
+      await act(async () => permission.resolve(manual ? 'denied' : 'granted'))
+      expect(request).toHaveBeenCalledOnce()
+      expect(notifyDesktop).not.toHaveBeenCalled()
+      expect(open).not.toHaveBeenCalled()
+    })
+
+    it.each(['default', 'granted'])('does not replay a prompt that returned %s during the next save', async status => {
+      const permission = deferred<string>()
+      const save = deferred<{ ok: true }>()
+      request.mockReturnValueOnce(permission.promise)
+      render(<Settings />)
+      await toggle()
+      await toggle()
+      vi.mocked(settingsApi.updateUser).mockReturnValueOnce(save.promise)
+      await toggle()
+      desktopNotificationsMock.getDesktopNotificationPermission.mockResolvedValue(status)
+      await act(async () => permission.resolve(status))
+      await act(async () => save.resolve({ ok: true }))
+      expect(request).toHaveBeenCalledOnce()
+      expect(notifyDesktop).not.toHaveBeenCalled()
+      expect(open).not.toHaveBeenCalled()
+    })
+
+    it('keeps the granted status if delivery fails after an OS permission request', async () => {
+      notifyDesktop.mockRejectedValueOnce(new Error('delivery unknown'))
+      render(<Settings />)
+      await toggle()
+      expect(request).toHaveBeenCalledOnce()
+      expect(notifyDesktop).toHaveBeenCalledOnce()
+      expect(screen.getByText('Permission: Granted')).toBeInTheDocument()
+    })
+
+    it('keeps a newer grant when the opening permission read finishes last', async () => {
+      const initial = deferred<string>()
+      desktopNotificationsMock.getDesktopNotificationPermission.mockReturnValueOnce(initial.promise)
+      render(<Settings />)
+      await toggle()
+      await act(async () => initial.resolve('default'))
+      expect(screen.getByText('Permission: Granted')).toBeInTheDocument()
+    })
+  })
+
+  it('lets the user disable desktop system notifications', async () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
 
     const toggle = screen.getByLabelText('Enable system notifications')
     expect(toggle).toBeChecked()
-    fireEvent.click(toggle)
+    await act(async () => { fireEvent.click(toggle) })
 
     expect(useSettingsStore.getState().setDesktopNotificationsEnabled).toHaveBeenCalledWith(false)
     expect(desktopNotificationsMock.requestDesktopNotificationPermission).not.toHaveBeenCalled()

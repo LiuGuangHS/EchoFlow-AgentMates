@@ -1,17 +1,24 @@
-import { useEffect, useMemo } from 'react'
-import { Brain, ChevronDown, Paintbrush } from 'lucide-react'
-import { Button } from '@/components/ui/Button'
-import { Card } from '@/components/ui/Card'
+import { forwardRef, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
+import { Brain, ChevronDown } from 'lucide-react'
+import { settingsApi } from '@/api/settings'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { Badge } from '@/components/ui/Badge'
+import { Button, type ButtonProps } from '@/components/ui/Button'
 import { Checkbox } from '@/components/ui/Checkbox'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { PermissionModeSelector } from '@/components/controls/PermissionModeSelector'
+import { PERMISSION_MODE_LABEL_KEYS } from '@/components/controls/permissionModeState'
 import { ReasoningEffortPopover } from '@/components/controls/ReasoningEffortPopover'
+import { SettingsGroup, SettingsRow, SettingsSection, SettingsSwitchRow } from '@/components/settings/SettingsSection'
 import { useTranslation, type TranslationKey } from '@/i18n'
-import { useSessionStore } from '../../stores/sessionStore'
-import { useSettingsStore } from '../../stores/settingsStore'
-import { useUIStore } from '../../stores/uiStore'
-import type { OutputStyleSource, ReasoningEffortLevel } from '../../types/settings'
+import { cx } from '@/lib/cx'
+import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
+import { useSessionStore } from '@/stores/sessionStore'
+import { PHONE_OUTPUT_STYLE_OPTIONS, useSettingsStore } from '@/stores/settingsStore'
+import { useUIStore } from '@/stores/uiStore'
+import type { OutputStyleOption, OutputStyleSource, PermissionMode, ReasoningEffortLevel } from '@/types/settings'
 import { MODEL_REASONING_EFFORTS } from '../../../../src/shared/modelReasoning'
+import { SettingsHelpTopic } from './SettingsHelpTopic'
 
 const BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS = {
   default: {
@@ -28,57 +35,259 @@ const BUILT_IN_OUTPUT_STYLE_TRANSLATION_KEYS = {
   },
 } satisfies Record<string, { label: TranslationKey; description: TranslationKey }>
 
-export function RuntimeBehaviorSettings() {
-  const {
-    currentModel,
-    effortLevel,
-    setEffort,
-    thinkingEnabled,
-    setThinkingEnabled,
-    permissionMode,
-    setPermissionMode,
-    outputStyle,
-    outputStyles,
-    outputStyleScope,
-    outputStylesLoading,
-    outputStyleError,
-    fetchOutputStyles,
-    setOutputStyle,
-  } = useSettingsStore()
-  const sessions = useSessionStore((state) => state.sessions)
-  const activeSessionId = useSessionStore((state) => state.activeSessionId)
+/**
+ * The secondary button a `Dropdown` opens from: current value, then a chevron.
+ * Forwards its ref and props because `Dropdown` clones its trigger to attach both.
+ */
+export const PickerButton = forwardRef<HTMLButtonElement, ButtonProps & { children: ReactNode }>(
+  function PickerButton({ children, className, ...props }, ref) {
+    return (
+      <Button
+        ref={ref}
+        variant="secondary"
+        size="base"
+        className={cx('max-w-[min(240px,100%)] gap-2', className)}
+        {...props}
+      >
+        <span className="min-w-0 truncate">{children}</span>
+        <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+      </Button>
+    )
+  },
+)
+
+export function AgentPreferences({ children }: { children: ReactNode }) {
   const t = useTranslation()
-  const addToast = useUIStore((state) => state.addToast)
-  const activeSession = useMemo(
-    () => sessions.find((session) => session.id === activeSessionId),
-    [activeSessionId, sessions],
+  const workspace = getPhoneWorkspace()
+  return (
+    <SettingsSection
+      title={t('h5Settings.agentPreferences')}
+      description={workspace && !workspace.projectRoot ? t('h5Settings.agentPreferencesHint') : undefined}
+    >
+      <SettingsGroup>{children}</SettingsGroup>
+    </SettingsSection>
   )
-  const outputStyleWorkDir = activeSession?.workDirExists === false
-    ? null
-    : activeSession?.workDir ?? activeSession?.projectRoot ?? null
+}
 
+function outputStyleDirectory({ sessions, activeSessionId }: ReturnType<typeof useSessionStore.getState>) {
+  const session = sessions.find(item => item.id === activeSessionId)
+  const workDir = session?.workDir ?? session?.projectRoot
+  return session?.workDirExists === false || !workDir?.trim() ? null : workDir
+}
+
+export function useSettingsConnection() {
+  const [connection, reset] = useReducer((version: number) => version + 1, 0)
+  useLayoutEffect(() => subscribeConnection(reset), [])
+  return { connection, owner: connectionSignal() }
+}
+
+// The store returns void. If two reads settle together, both continuations can
+// see the same list. The last completion identifies the connection that supplied it.
+const styleOwners = new WeakMap<OutputStyleOption[], AbortSignal>()
+
+function useOutputStylePicker(settings: ReturnType<typeof useSettingsStore.getState>, phone: boolean) {
+  const { fetchOutputStyles, setOutputStyle, outputStyles, outputStyleWorkDir } = settings
+  const { connection, owner } = useSettingsConnection()
+  const directory = useSessionStore(outputStyleDirectory)
+  const workDir = phone ? null : directory
+  const t = useTranslation()
+  const addToast = useUIStore(state => state.addToast)
+
+  // Both panels read one store slot. An older request can clear its loading flag
+  // or replace the list after our request, even at the same path on another host.
+  const target = useMemo(() => ({ owner, workDir }), [owner, workDir])
+  const [loaded, setLoaded] = useState<{ target: typeof target; styles: OutputStyleOption[] }>()
+  const finished = loaded?.target === target
+  const ready = phone || (finished && outputStyleWorkDir === workDir
+    && loaded.styles === outputStyles && styleOwners.get(outputStyles) === owner)
   useEffect(() => {
-    void fetchOutputStyles(outputStyleWorkDir)
-  }, [fetchOutputStyles, outputStyleWorkDir])
+    if (ready) return
+    let active = true
+    void fetchOutputStyles(target.workDir).then(() => {
+      if (target.owner.aborted) return
+      const styles = useSettingsStore.getState().outputStyles
+      styleOwners.set(styles, target.owner)
+      if (active) setLoaded({ target, styles })
+    }, () => {
+      // The store exposes the load error. Keep the previous list unavailable.
+    })
+    return () => { active = false }
+  }, [fetchOutputStyles, target, ready, finished])
 
+  const isCurrent = () => !owner.aborted && (phone || outputStyleDirectory(useSessionStore.getState()) === workDir)
+  const handleOutputStyleChange = async (value: string) => {
+    const current = useSettingsStore.getState()
+    if (!isCurrent() || !ready || current.outputStylesLoading) return
+    if (!phone && (current.outputStyleWorkDir !== workDir || current.outputStyles !== outputStyles)) return
+    try {
+      await setOutputStyle(value, workDir)
+      if (isCurrent()) addToast({ type: 'success', message: t('settings.general.outputStyleSaved') })
+    } catch {
+      // The store exposes outputStyleError below.
+    }
+  }
+
+  return {
+    outputStyleKey: JSON.stringify([connection, workDir]),
+    outputStyles: ready ? outputStyles : [],
+    outputStylesDisabled: settings.outputStylesLoading || !ready,
+    outputStylePlaceholder: settings.outputStyleError ? t('common.error') : t('settings.general.outputStyleLoading'),
+    handleOutputStyleChange,
+  }
+}
+
+function OutputStyleRow({ detailed }: { detailed: boolean }) {
+  const workspace = getPhoneWorkspace()
+  const t = useTranslation()
+  const settings = useSettingsStore()
+  const { outputStyle, outputStyleScope, outputStyleError } = settings
+  const {
+    outputStyleKey, outputStyles: desktopOutputStyles, outputStylesDisabled,
+    outputStylePlaceholder, handleOutputStyleChange,
+  } = useOutputStylePicker(settings, !!workspace)
+  const outputStyles = workspace ? PHONE_OUTPUT_STYLE_OPTIONS : desktopOutputStyles
   const outputStyleItems = outputStyles.map((style) => ({
     value: style.value,
     label: getOutputStyleLabel(style, t),
     description: `${getOutputStyleDescription(style, t)} · ${getOutputStyleSourceLabel(style.source, t)}`,
   }))
-  const selectedOutputStyle = outputStyles.find((style) => style.value === outputStyle) ?? outputStyles[0]
+  const selectedOutputStyle =
+    outputStyles.find((style) => style.value === outputStyle) ?? (workspace ? undefined : outputStyles[0])
   const selectedOutputStyleLabel = selectedOutputStyle
     ? getOutputStyleLabel(selectedOutputStyle, t)
     : outputStyle
   const selectedOutputStyleDescription = selectedOutputStyle
     ? getOutputStyleDescription(selectedOutputStyle, t)
     : ''
-  const outputStyleScopeLabel = outputStyleScope === 'localSettings'
+  const outputStyleScopeLabel = !workspace && outputStyleScope === 'localSettings'
     ? t('settings.general.outputStyleScopeLocal')
     : t('settings.general.outputStyleScopeUser')
   const outputStyleScopeHint = outputStyleScope === 'localSettings'
     ? t('settings.general.outputStyleScopeLocalHint')
     : t('settings.general.outputStyleScopeUserHint')
+
+  return (
+    <SettingsRow
+      title={t(detailed ? 'settings.general.outputStyleSelectLabel' : 'settings.general.outputStyleTitle')}
+      description={selectedOutputStyleDescription || t('settings.general.outputStyleDescription')}
+      footer={(
+        <div className="space-y-1.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge size="sm">{outputStyleScopeLabel}</Badge>
+            {selectedOutputStyle && (
+              <Badge size="sm">{getOutputStyleSourceLabel(selectedOutputStyle.source, t)}</Badge>
+            )}
+            {!workspace && <span className="min-w-0">{outputStyleScopeHint}</span>}
+          </div>
+          <p>{t('settings.general.outputStyleRestartHint')}</p>
+          {outputStyleError && <p role="alert" className="text-[var(--color-error)]">
+            {workspace ? t('publicAccess.genericError') : outputStyleError}
+          </p>}
+        </div>
+      )}
+    >
+      <Dropdown<string>
+        key={outputStyleKey}
+        items={outputStyleItems}
+        value={outputStyle}
+        onChange={(value) => void handleOutputStyleChange(value)}
+        portal={!!workspace}
+        className="max-w-full"
+        width="min(360px, calc(100vw - 16px))"
+        maxHeight={360}
+        align="right"
+        trigger={
+          <PickerButton
+            aria-label={t('settings.general.outputStyleSelectLabel')}
+            disabled={outputStylesDisabled}
+          >
+            {outputStylesDisabled && !workspace
+              ? outputStylePlaceholder
+              : selectedOutputStyleLabel}
+          </PickerButton>
+        }
+      />
+    </SettingsRow>
+  )
+}
+
+// General and Runtime remount the row independently while the same host may
+// still be acknowledging a change. Only the in-flight request is shared.
+const pendingPermissions = new WeakMap<PhoneWorkspace, Promise<boolean>>()
+
+async function saveDefaultPermission(workspace: PhoneWorkspace | null, mode: PermissionMode) {
+  try {
+    if (!workspace) {
+      await useSettingsStore.getState().setPermissionMode(mode)
+      return useSettingsStore.getState().permissionMode === mode
+    }
+    // The desktop setter updates optimistically. Keep a phone's default at the
+    // last acknowledged mode until this exact change has been confirmed.
+    const reply = await settingsApi.setPermissionMode(mode)
+    if (reply?.ok !== true || reply.mode !== mode) return false
+    useSettingsStore.setState({ permissionMode: mode })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
+  const t = useTranslation()
+  const workspace = getPhoneWorkspace()
+  const permissionMode = useSettingsStore(state => state.permissionMode)
+  const [pending, setPending] = useState(() => workspace && pendingPermissions.get(workspace))
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    if (!pending) return
+    void pending.then(saved => {
+      setFailed(!saved)
+      setPending(null)
+    })
+  }, [pending])
+
+  function save(mode: PermissionMode) {
+    if (workspace?.remote || pending || mode === permissionMode) return
+    const request = saveDefaultPermission(workspace, mode)
+    if (workspace) {
+      pendingPermissions.set(workspace, request)
+      void request.then(() => pendingPermissions.delete(workspace))
+    }
+    setFailed(false)
+    setPending(request)
+  }
+
+  const title = t(detailed ? 'settings.general.defaultPermissionLabel' : 'settings.general.defaultPermissionTitle')
+  return (
+    <SettingsRow
+      title={title}
+      description={t('settings.general.defaultPermissionHint')}
+      footer={failed && <p role="alert" className="text-xs text-[var(--color-error)]">{t('publicAccess.genericError')}</p>}
+    >
+      {workspace?.remote ? (
+        <output tabIndex={-1} aria-label={title} className="flex items-center gap-2 text-sm">
+          <span>{t(PERMISSION_MODE_LABEL_KEYS[permissionMode])}</span>
+          <Badge size="sm">{t('settings.agents.readOnly')}</Badge>
+        </output>
+      ) : (
+        <PermissionModeSelector
+          value={permissionMode}
+          disabled={!!pending}
+          onChange={save}
+          workDir={t('settings.general.defaultPermissionScope')}
+          menuPlacement="bottom"
+          menuAlign="right"
+        />
+      )}
+    </SettingsRow>
+  )
+}
+
+function EffortRow() {
+  const t = useTranslation()
+  const { currentModel, effortLevel, setEffort } = useSettingsStore()
+  const latest = useRef<Promise<void>>()
   const effortLabels: Record<ReasoningEffortLevel, string> = {
     low: t('settings.general.effort.low'),
     medium: t('settings.general.effort.medium'),
@@ -90,6 +299,9 @@ export function RuntimeBehaviorSettings() {
   const effortOptions = !currentModel
     ? []
     : supportedReasoningEfforts === undefined
+      // Match the new-session selector's compatibility fallback for models
+      // that predate explicit capability metadata. xhigh is opt-in; the other
+      // Claude Code levels remain available until the provider declares it.
       ? MODEL_REASONING_EFFORTS.filter((level) => level !== 'xhigh')
       : MODEL_REASONING_EFFORTS.filter((level) => supportedReasoningEfforts.includes(level))
   const modelDefaultEffort = currentModel?.defaultReasoningEffort
@@ -99,135 +311,103 @@ export function RuntimeBehaviorSettings() {
       ? modelDefaultEffort
       : effortOptions[0]
 
-  const handleOutputStyleChange = async (value: string) => {
-    try {
-      await setOutputStyle(value, outputStyleWorkDir)
-      addToast({
-        type: 'success',
-        message: t('settings.general.outputStyleSaved'),
-      })
-    } catch {
-      // The store exposes outputStyleError below; keep the interaction local.
+  async function saveEffort(level: ReasoningEffortLevel) {
+    const save = setEffort(level)
+    latest.current = save
+    await save
+    if (latest.current === save && useSettingsStore.getState().effortLevel !== level) {
+      useUIStore.getState().addToast({ type: 'error', message: t('publicAccess.genericError') })
     }
   }
 
   return (
+    <SettingsRow
+      title={t('settings.general.effortDefaultLabel')}
+      description={currentModel
+        ? t('settings.general.effortModelHint', { model: currentModel.name || currentModel.id })
+        : t('settings.general.effortNoModelHint')}
+    >
+      <ReasoningEffortPopover
+        options={effortOptions}
+        value={selectedEffort ?? null}
+        labels={effortLabels}
+        ariaLabel={t('settings.general.effortDefaultLabel')}
+        onChange={(level) => void saveEffort(level)}
+      >
+        <Button
+          variant="secondary"
+          size="base"
+          disabled={!selectedEffort}
+          aria-label={selectedEffort
+            ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] })
+            : t('settings.general.effortUnavailable')}
+          icon={<Brain size={14} strokeWidth={1.75} aria-hidden="true" />}
+          iconPosition="start"
+        >
+          {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
+          <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
+        </Button>
+      </ReasoningEffortPopover>
+    </SettingsRow>
+  )
+}
+
+export function RuntimeBehaviorSettings({ inline = false, children }: { inline?: boolean; children?: ReactNode }) {
+  const t = useTranslation()
+  const thinkingEnabled = useSettingsStore(state => state.thinkingEnabled)
+  const setThinkingEnabled = useSettingsStore(state => state.setThinkingEnabled)
+  const [saving, setSaving] = useState(false)
+
+  async function saveThinking(enabled: boolean) {
+    if (!getPhoneWorkspace()) return setThinkingEnabled(enabled)
+    setSaving(true)
+    await setThinkingEnabled(enabled)
+    setSaving(false)
+    if (useSettingsStore.getState().thinkingEnabled !== enabled) {
+      useUIStore.getState().addToast({ type: 'error', message: t('publicAccess.genericError') })
+    }
+  }
+
+  if (inline) return (
     <>
-      <div>
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.outputStyleTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.outputStyleDescription')}</p>
-        <Card radius="xl" surface="low" padding="none" className="mb-8 px-4 py-4">
-          <Dropdown<string>
-            items={outputStyleItems}
-            value={outputStyle}
-            onChange={(value) => void handleOutputStyleChange(value)}
-            width="100%"
-            maxHeight={360}
-            className="block w-full"
-            trigger={(
-              <Button
-                variant="secondary"
-                size="md"
-                block
-                className="h-auto min-h-10 gap-3 py-2"
-                aria-label={t('settings.general.outputStyleSelectLabel')}
-                disabled={outputStylesLoading}
-                icon={<Paintbrush size={18} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-secondary)]" aria-hidden="true" />}
-              >
-                <span className="min-w-0 flex-1 text-left">
-                  <span className="block truncate font-medium">
-                    {outputStylesLoading ? t('settings.general.outputStyleLoading') : selectedOutputStyleLabel}
-                  </span>
-                  {selectedOutputStyleDescription && (
-                    <span className="mt-0.5 block truncate text-xs text-[var(--color-text-tertiary)]">
-                      {selectedOutputStyleDescription}
-                    </span>
-                  )}
-                </span>
-                <ChevronDown size={18} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-secondary)]" aria-hidden="true" />
-              </Button>
-            )}
+      <DefaultPermissionRow detailed={false} />
+      <EffortRow />
+      <SettingsSwitchRow
+        title={t('settings.general.thinkingEnabled')}
+        description={t('settings.general.thinkingDescription')}
+        help={<SettingsHelpTopic topic="thinking" />}
+        checked={thinkingEnabled}
+        disabled={saving}
+        onChange={enabled => void saveThinking(enabled)}
+      />
+      {children}
+      <OutputStyleRow detailed={false} />
+    </>
+  )
+
+  return (
+    <>
+      <SettingsSection title={t('settings.general.outputStyleTitle')} description={t('settings.general.outputStyleDescription')}>
+        <SettingsGroup><OutputStyleRow detailed /></SettingsGroup>
+      </SettingsSection>
+      <SettingsSection title={t('settings.general.defaultPermissionTitle')} description={t('settings.general.defaultPermissionDescription')}>
+        <SettingsGroup><DefaultPermissionRow detailed /></SettingsGroup>
+      </SettingsSection>
+      <SettingsSection title={t('settings.general.effortTitle')} description={t('settings.general.effortDescription')}>
+        <SettingsGroup><EffortRow /></SettingsGroup>
+      </SettingsSection>
+      <SettingsSection title={t('settings.general.thinkingTitle')} description={t('settings.general.thinkingDescription')}>
+        <div data-setting-title={t('settings.general.thinkingEnabled')}>
+          <Checkbox
+            label={t('settings.general.thinkingEnabled')}
+            description={t('settings.general.thinkingHint')}
+            checked={thinkingEnabled}
+            disabled={saving}
+            onChange={event => void saveThinking(event.target.checked)}
+            containerClassName="rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 hover:border-[var(--color-border-focus)] transition-colors"
           />
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
-            <span className="inline-flex items-center rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 font-medium text-[var(--color-text-secondary)]">
-              {outputStyleScopeLabel}
-            </span>
-            {selectedOutputStyle && (
-              <span className="inline-flex items-center rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1">
-                {getOutputStyleSourceLabel(selectedOutputStyle.source, t)}
-              </span>
-            )}
-            <span className="min-w-0 flex-1 leading-5">{outputStyleScopeHint}</span>
-          </div>
-          <p className="mt-2 text-xs leading-5 text-[var(--color-text-tertiary)]">{t('settings.general.outputStyleRestartHint')}</p>
-          {outputStyleError && <p className="mt-2 text-xs leading-5 text-[var(--color-error)]">{outputStyleError}</p>}
-        </Card>
-      </div>
-
-      <div className="mt-8">
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.defaultPermissionTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.defaultPermissionDescription')}</p>
-        <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-sm font-medium text-[var(--color-text-primary)]">{t('settings.general.defaultPermissionLabel')}</div>
-              <div className="mt-1 text-xs leading-5 text-[var(--color-text-tertiary)]">{t('settings.general.defaultPermissionHint')}</div>
-            </div>
-            <PermissionModeSelector
-              value={permissionMode}
-              onChange={(mode) => void setPermissionMode(mode)}
-              workDir={t('settings.general.defaultPermissionScope')}
-              menuPlacement="bottom"
-            />
-          </div>
-        </Card>
-      </div>
-
-      <div className="mt-8">
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.effortTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.effortDescription')}</p>
-        <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium text-[var(--color-text-primary)]">{t('settings.general.effortDefaultLabel')}</div>
-              <div className="mt-1 text-xs leading-5 text-[var(--color-text-tertiary)]">
-                {currentModel ? t('settings.general.effortModelHint', { model: currentModel.name || currentModel.id }) : t('settings.general.effortNoModelHint')}
-              </div>
-            </div>
-            <ReasoningEffortPopover
-              options={effortOptions}
-              value={selectedEffort ?? null}
-              labels={effortLabels}
-              ariaLabel={t('settings.general.effortDefaultLabel')}
-              onChange={(level) => void setEffort(level)}
-            >
-              <Button
-                variant="secondary"
-                size="base"
-                disabled={!selectedEffort}
-                aria-label={selectedEffort ? t('settings.general.effortSelectLabel', { level: effortLabels[selectedEffort] }) : t('settings.general.effortUnavailable')}
-                icon={<Brain size={16} strokeWidth={1.75} aria-hidden="true" />}
-                iconPosition="start"
-              >
-                {selectedEffort ? effortLabels[selectedEffort] : t('settings.general.effortUnavailable')}
-                <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
-              </Button>
-            </ReasoningEffortPopover>
-          </div>
-        </Card>
-      </div>
-
-      <div className="mt-8">
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.thinkingTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.thinkingDescription')}</p>
-        <Checkbox
-          label={t('settings.general.thinkingEnabled')}
-          description={t('settings.general.thinkingHint')}
-          checked={thinkingEnabled}
-          onChange={(event) => void setThinkingEnabled(event.target.checked)}
-          containerClassName="rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 hover:border-[var(--color-border-focus)] transition-colors"
-        />
-      </div>
+        </div>
+      </SettingsSection>
     </>
   )
 }

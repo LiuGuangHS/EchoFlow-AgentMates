@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LEGACY_DESKTOP_KEYS_BY_SUFFIX } from '../../../../src/shared/brandCompatibility'
 import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '@/lib/persistenceMigrations'
 import { DEFAULT_TAB_BEHAVIOR, TAB_BEHAVIOR_STORAGE_KEY, readTabBehavior } from '@/lib/tabBehavior'
+import * as phone from '@/lib/phoneWorkspace'
 import { useOpenTargetStore } from '@/stores/openTargetStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabBehaviorStore } from '@/stores/tabBehaviorStore'
@@ -43,6 +44,23 @@ describe('tab settings in General', () => {
       restore: screen.getByRole('switch', { name: '启动时恢复上次打开的标签' }),
     }
   }
+
+  it('edits the restored tab settings in the touch workspace through the same controls', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    document.documentElement.setAttribute('data-touch-h5', '')
+    try {
+      useTabBehaviorStore.setState({ behavior: { ...DEFAULT_TAB_BEHAVIOR, sessionTabLimit: 8 } })
+      render(<GeneralSettings />)
+      const limit = screen.getByLabelText('最多保留的会话标签')
+      expect(limit).toHaveValue('8')
+      fireEvent.change(limit, { target: { value: 'unlimited' } })
+      fireEvent.click(screen.getByRole('switch', { name: '启动时恢复上次打开的标签' }))
+      expect(useTabBehaviorStore.getState().behavior).toMatchObject({ sessionTabLimit: null, restoreOnLaunch: false })
+    } finally {
+      document.documentElement.removeAttribute('data-touch-h5')
+    }
+  })
 
   it('retains a migrated limit and extensions across an edit and restart', () => {
     const key = LEGACY_DESKTOP_KEYS_BY_SUFFIX['tab-behavior']!

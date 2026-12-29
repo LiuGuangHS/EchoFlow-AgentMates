@@ -25,11 +25,13 @@ import { useCLITaskStore } from '../../stores/cliTaskStore'
 import { teamTaskWindowsForSnapshot, useTeamStore } from '../../stores/teamStore'
 import { StatusDot } from '@/components/ui/Badge'
 import { IconButton } from '@/components/ui/IconButton'
-import { tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
+import { TAB_CHIP_ACTIVE, TAB_CHIP_IDLE, tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { openPhoneWorkspaceFiles } from '../../lib/systemFileOpen'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { useTeamRunningSessionIds } from '../../hooks/useTeamRunningSessionIds'
 import { collectAttentionIds, nextAttentionSessionId } from '../../lib/sessionAttention'
@@ -117,6 +119,7 @@ type PendingCloseRequest = {
 
 export function TabBar() {
   const workspace = getPhoneWorkspace()
+  const touch = isTouchH5Document()
   const right = useWorkbenchPreferences(state => state.sidebarPosition === 'right')
   const sidebarOpen = useUIStore(state => state.sidebarOpen)
   const pan = useRef<{ x: number; left: number } | null>(null)
@@ -168,7 +171,7 @@ export function TabBar() {
   )
   const isWorkbenchOpen = workspaceLayout !== 'hidden'
   const workspaceHeader = useWorkspaceHeaderHost(isActiveSessionTab ? activeTabId : null)
-  const hasWorkspaceHeader = workspaceHeader.available && isWorkbenchOpen
+  const hasWorkspaceHeader = !workspace && workspaceHeader.available && isWorkbenchOpen
   const isTerminalPanelOpen = useWorkspaceStore((state) =>
     activeTabId && isActiveSessionTab ? state.bySession[activeTabId]?.bottomOpen ?? false : false,
   )
@@ -435,9 +438,7 @@ export function TabBar() {
     const el = scrollRef.current
     if (!el) return
     const step = el.clientWidth * SCROLL_STEP_RATIO
-    // The chevrons are the only way to drive the strip by hand — it is
-    // `overflow-x-hidden`, so wheel and trackpad do not reach it — which makes
-    // this the one place that has to hand the position over to the user.
+    // Keep resize alignment from undoing a manual scroll.
     userScrolledRef.current = true
     el.scrollBy({ left: direction === 'left' ? -step : step, behavior: 'smooth' })
   }
@@ -632,8 +633,9 @@ export function TabBar() {
     </>
   ) : null
 
+  const scrollButtonClass = `relative flex h-[52px] ${touch ? 'w-11' : 'w-7'} flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]`
   const rightScrollControl = canScrollRight && (
-        <button type="button" onClick={() => scroll('right')} aria-label={t('tabs.scrollRight')} aria-describedby={attentionOffscreen.right ? `${attentionHintId}-right` : undefined} title={attentionOffscreen.right ? t('sidebar.sessionNeedsAttention') : undefined} className="relative flex h-[52px] w-7 flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]">
+        <button type="button" onClick={() => scroll('right')} aria-label={t('tabs.scrollRight')} aria-describedby={attentionOffscreen.right ? `${attentionHintId}-right` : undefined} title={attentionOffscreen.right ? t('sidebar.sessionNeedsAttention') : undefined} className={scrollButtonClass}>
           <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
           {attentionHint('right')}
         </button>
@@ -668,7 +670,7 @@ export function TabBar() {
 
       <div data-testid="workspace-session-header" className={hasWorkspaceHeader ? 'flex min-w-0 flex-1 overflow-hidden' : 'contents'}>
       {canScrollLeft && (
-        <button type="button" onClick={() => scroll('left')} aria-label={t('tabs.scrollLeft')} aria-describedby={attentionOffscreen.left ? `${attentionHintId}-left` : undefined} title={attentionOffscreen.left ? t('sidebar.sessionNeedsAttention') : undefined} className="relative flex h-[52px] w-7 flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]">
+        <button type="button" onClick={() => scroll('left')} aria-label={t('tabs.scrollLeft')} aria-describedby={attentionOffscreen.left ? `${attentionHintId}-left` : undefined} title={attentionOffscreen.left ? t('sidebar.sessionNeedsAttention') : undefined} className={scrollButtonClass}>
           <ChevronLeft size={16} strokeWidth={1.75} aria-hidden="true" />
           {attentionHint('left')}
         </button>
@@ -701,7 +703,8 @@ export function TabBar() {
           resource tabs do. The space around them stays inside the scroll
           region, which carries the window drag region; the chips do not.
         */
-        className="tab-strip-scroll flex flex-1 items-center gap-1.5 overflow-x-hidden px-2.5"
+        className={`tab-strip-scroll flex min-w-0 flex-1 items-center gap-1.5 ${touch ? 'overflow-x-auto overflow-y-hidden px-1' : 'overflow-x-hidden px-2.5'}`}
+        onTouchMove={touch ? () => { userScrolledRef.current = true } : undefined}
         onDragOver={(e) => e.preventDefault()}
       >
         {tabs.map((tab, index) => {
@@ -713,6 +716,7 @@ export function TabBar() {
               key={tab.sessionId}
               ref={(node) => { tabRefs.current.set(tab.sessionId, node) }}
               tab={tab}
+              touch={touch}
               displayTitle={displayTitle}
               closeLabel={t('tabs.closeTab', { title: displayTitle })}
               isRunning={runningSessionIds.has(tab.sessionId)}
@@ -803,10 +807,10 @@ export function TabBar() {
           <OpenProjectMenu path={openProjectPath} />
         )}
         {workspace ? (
-          isActiveSessionTab && activeTabId && (
+          isSessionTab(activeTab) && activeTabId && (
             <IconButton size="2xl" tone="secondary" label={t('workspace.launcher.files')}
               icon={<Folder size={20} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => workspace.openFiles(activeTabId)} />
+              onClick={() => openPhoneWorkspaceFiles(activeTabId)} />
           )
         ) : isActiveSessionTab && activeTabId ? (
           <WorkspaceLayoutControls
@@ -923,6 +927,7 @@ export function TabBar() {
 
 const TabItem = forwardRef<HTMLDivElement, {
   tab: Tab
+  touch: boolean
   displayTitle: string
   closeLabel: string
   isRunning: boolean
@@ -937,7 +942,7 @@ const TabItem = forwardRef<HTMLDivElement, {
   onClose: () => void
   onContextMenu: (e: React.MouseEvent) => void
   onMouseDown: (event: React.MouseEvent) => void
-}>(({ tab, displayTitle, closeLabel, isRunning, needsAttention, isActive, isDragOver, isDragging, dragOffsetX, runningLabel, attentionLabel, onClick, onClose, onContextMenu, onMouseDown }, ref) => {
+}>(({ tab, touch, displayTitle, closeLabel, isRunning, needsAttention, isActive, isDragOver, isDragging, dragOffsetX, runningLabel, attentionLabel, onClick, onClose, onContextMenu, onMouseDown }, ref) => {
   // Chat tabs carry no glyph at all; the dot only appears when there is
   // something to say. Everything else identifies its section with one.
   //
@@ -956,28 +961,8 @@ const TabItem = forwardRef<HTMLDivElement, {
           : null)
     : <TabTypeIcon type={tab.type} />
 
-  return (
-    <div
-      ref={ref}
-      data-session-tab={tab.sessionId}
-      data-dragging={isDragging ? 'true' : 'false'}
-      data-active={isActive ? 'true' : 'false'}
-      data-attention={needsAttention ? 'true' : 'false'}
-      onClick={onClick}
-      onMouseDown={onMouseDown}
-      onContextMenu={onContextMenu}
-      // The same chip as the workspace's resource tabs (`ui/tabChip`): one tab
-      // style for both strips. The tiers and why hover shares paper with the
-      // active tab are documented there.
-      className={`
-        ${tabChipClass(isActive || isDragging)} tab-strip-item
-        ${isDragging ? 'z-[var(--z-sticky)] cursor-grabbing opacity-95' : 'cursor-grab'}
-        ${isDragOver ? 'before:absolute before:-left-[3px] before:top-[4px] before:bottom-[4px] before:w-[2px] before:bg-[var(--color-brand)] before:rounded-full' : ''}
-      `}
-      style={{
-        transform: isDragging ? `translateX(${dragOffsetX}px) scale(1.02)` : undefined,
-      }}
-    >
+  const content = (
+    <>
       {/*
         One slot, not a run of conditional siblings, and it animates its own
         width rather than appearing. The status dot used to be *inserted* ahead
@@ -997,6 +982,43 @@ const TabItem = forwardRef<HTMLDivElement, {
       <span className={tabChipLabelClass(isActive)}>
         {displayTitle}
       </span>
+    </>
+  )
+
+  // The touch chip fits the available strip width and has two independent targets.
+  const chipClass = touch
+    ? `tab-bar-interactive group relative flex h-11 min-w-[112px] max-w-[min(100%,200px)] shrink-0 items-center rounded-[var(--radius-md)] ${isActive ? TAB_CHIP_ACTIVE : TAB_CHIP_IDLE}`
+    : tabChipClass(isActive || isDragging)
+
+  return (
+    <div
+      ref={ref}
+      data-session-tab={tab.sessionId}
+      data-dragging={isDragging ? 'true' : 'false'}
+      data-active={isActive ? 'true' : 'false'}
+      data-attention={needsAttention ? 'true' : 'false'}
+      onClick={touch ? undefined : onClick}
+      onMouseDown={touch ? undefined : onMouseDown}
+      onContextMenu={onContextMenu}
+      className={`
+        ${chipClass} tab-strip-item
+        ${touch ? '' : isDragging ? 'z-[var(--z-sticky)] cursor-grabbing opacity-95' : 'cursor-grab'}
+        ${isDragOver ? 'before:absolute before:-left-[3px] before:top-[4px] before:bottom-[4px] before:w-[2px] before:bg-[var(--color-brand)] before:rounded-full' : ''}
+      `}
+      style={{
+        transform: isDragging ? `translateX(${dragOffsetX}px) scale(1.02)` : undefined,
+      }}
+    >
+      {touch ? (
+        <button
+          type="button"
+          aria-pressed={isActive}
+          onClick={onClick}
+          className="flex h-11 min-w-11 flex-1 items-center rounded-[var(--radius-md)] pl-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+        >
+          {content}
+        </button>
+      ) : content}
 
       {/*
         The fade lives on the wrapper, not on the button: `IconButton` pins
@@ -1005,13 +1027,13 @@ const TabItem = forwardRef<HTMLDivElement, {
       */}
       {/* The active tab keeps its close button in sight, as Chrome does; the
           rest reveal it on hover so an idle row stays all title. */}
-      <span className={`ml-1.5 flex-shrink-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100 ${isActive ? 'opacity-100' : 'opacity-0'}`}>
+      <span className={touch ? 'flex shrink-0' : `ml-1.5 flex-shrink-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100 ${isActive ? 'opacity-100' : 'opacity-0'}`}>
         <IconButton
-          icon={<X size={12} strokeWidth={2} aria-hidden="true" />}
+          icon={<X size={touch ? 16 : 12} strokeWidth={2} aria-hidden="true" />}
           label={closeLabel}
           onMouseDown={(e) => { e.stopPropagation() }}
           onClick={(e) => { e.stopPropagation(); onClose() }}
-          size="2xs"
+          size={touch ? '2xl' : '2xs'}
           tone="muted"
           showTooltip={false}
         />
