@@ -1,4 +1,5 @@
 import { open } from 'fs/promises'
+import { randomUUID } from 'node:crypto'
 import * as path from 'path'
 import { pathToFileURL } from 'url'
 import type {
@@ -23,7 +24,7 @@ import { buildTool, type ToolDef } from '../../Tool.js'
 import { uniq } from '../../utils/array.js'
 import { getCwd } from '../../utils/cwd.js'
 import { logForDebugging } from '../../utils/debug.js'
-import { isENOENT, toError } from '../../utils/errors.js'
+import { AbortError, isENOENT, toError } from '../../utils/errors.js'
 import { execFileNoThrowWithCwd } from '../../utils/execFileNoThrow.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
 import { lazySchema } from '../../utils/lazySchema.js'
@@ -221,7 +222,9 @@ export const LSPTool = buildTool({
   renderToolUseMessage,
   renderToolUseErrorMessage,
   renderToolResultMessage,
-  async call(input: Input, _context) {
+  async call(input: Input, context) {
+    const { signal } = context.abortController
+    if (signal.aborted) throw new AbortError()
     const absolutePath = expandPath(input.filePath)
     const cwd = getCwd()
 
@@ -229,7 +232,7 @@ export const LSPTool = buildTool({
     // This prevents returning "no server available" before init completes
     const status = getInitializationStatus()
     if (status.status === 'pending') {
-      await waitForInitialization()
+      await waitForInitialization(signal)
     }
 
     // Get the LSP server manager
@@ -253,6 +256,8 @@ export const LSPTool = buildTool({
 
     // Map operation to LSP method and prepare params
     const { method, params } = getMethodAndParams(input, absolutePath)
+    const request = (method: string, params: object) =>
+      manager.sendRequest(absolutePath, method, { ...params, workDoneToken: randomUUID() }, signal)
 
     try {
       // Ensure file is open in LSP server before making requests
@@ -270,15 +275,15 @@ export const LSPTool = buildTool({
             }
             return { data: output }
           }
-          const fileContent = await handle.readFile({ encoding: 'utf-8' })
-          await manager.openFile(absolutePath, fileContent)
+          const fileContent = await handle.readFile({ encoding: 'utf-8', signal })
+          await manager.openFile(absolutePath, fileContent, signal)
         } finally {
           await handle.close()
         }
       }
 
       // Send request to LSP server
-      let result = await manager.sendRequest(absolutePath, method, params)
+      let result = await request(method, params)
 
       if (result === undefined) {
         // Log for diagnostic purposes - helps track usage patterns and potential bugs
@@ -321,7 +326,7 @@ export const LSPTool = buildTool({
             ? 'callHierarchy/incomingCalls'
             : 'callHierarchy/outgoingCalls'
 
-        result = await manager.sendRequest(absolutePath, callMethod, {
+        result = await request(callMethod, {
           item: callItems[0],
         })
 
@@ -351,6 +356,7 @@ export const LSPTool = buildTool({
           const filteredLocations = await filterGitIgnoredLocations(
             locations,
             cwd,
+            signal,
           )
           const filteredUris = new Set(filteredLocations.map(l => l.uri))
           result = symbols.filter(
@@ -364,6 +370,7 @@ export const LSPTool = buildTool({
           const filteredLocations = await filterGitIgnoredLocations(
             locations,
             cwd,
+            signal,
           )
           const filteredUris = new Set(filteredLocations.map(l => l.uri))
           result = (result as (Location | LocationLink)[]).filter(item => {
@@ -392,6 +399,7 @@ export const LSPTool = buildTool({
         data: output,
       }
     } catch (error) {
+      if (signal.aborted) throw new AbortError()
       const err = toError(error)
       const errorMessage = err.message
 
@@ -427,7 +435,7 @@ export const LSPTool = buildTool({
 function getMethodAndParams(
   input: Input,
   absolutePath: string,
-): { method: string; params: unknown } {
+): { method: string; params: object } {
   const uri = pathToFileURL(absolutePath).href
   // Convert from 1-based (user-friendly) to 0-based (LSP protocol)
   const position = {
@@ -556,6 +564,7 @@ function uriToFilePath(uri: string): string {
 async function filterGitIgnoredLocations<T extends Location>(
   locations: T[],
   cwd: string,
+  signal: AbortSignal,
 ): Promise<T[]> {
   if (locations.length === 0) {
     return locations
@@ -585,10 +594,12 @@ async function filterGitIgnoredLocations<T extends Location>(
       ['check-ignore', ...batch],
       {
         cwd,
+        abortSignal: signal,
         preserveOutputOnError: false,
         timeout: 5_000,
       },
     )
+    if (signal.aborted) throw new AbortError()
 
     if (result.code === 0 && result.stdout) {
       for (const line of result.stdout.split('\n')) {

@@ -5,6 +5,7 @@ import { logError } from '../../utils/log.js'
 import {
   createLSPServerManager,
   type LSPServerManager,
+  waitForLsp,
 } from './LSPServerManager.js'
 import { registerLSPNotificationHandlers } from './passiveFeedback.js'
 
@@ -18,6 +19,9 @@ type InitializationState = 'not-started' | 'pending' | 'success' | 'failed'
  * Initialized during Claude Code startup.
  */
 let lspManagerInstance: LSPServerManager | undefined
+// Plugin refresh can retire several managers before CLI cleanup begins.
+const pendingShutdowns = new Set<Promise<void>>()
+let shutdownPromise: Promise<void> | undefined
 
 /**
  * Current initialization state
@@ -46,6 +50,10 @@ let initializationPromise: Promise<void> | undefined
  * tests on the same shard.
  */
 export function _resetLspManagerForTesting(): void {
+  resetInitialization()
+}
+
+function resetInitialization(): void {
   initializationState = 'not-started'
   initializationError = undefined
   initializationPromise = undefined
@@ -94,7 +102,7 @@ export function getInitializationStatus():
 }
 
 /**
- * Check whether at least one language server is connected and healthy.
+ * Keep lazy and recoverable servers reachable through the tool picker.
  * Backs LSPTool.isEnabled().
  */
 export function isLspConnected(): boolean {
@@ -104,7 +112,7 @@ export function isLspConnected(): boolean {
   const servers = manager.getAllServers()
   if (servers.size === 0) return false
   for (const server of servers.values()) {
-    if (server.state !== 'error') return true
+    if (server.canStart()) return true
   }
   return false
 }
@@ -118,7 +126,7 @@ export function isLspConnected(): boolean {
  *
  * @returns Promise that resolves when initialization is complete
  */
-export async function waitForInitialization(): Promise<void> {
+export async function waitForInitialization(signal?: AbortSignal): Promise<void> {
   // If already initialized or failed, return immediately
   if (initializationState === 'success' || initializationState === 'failed') {
     return
@@ -126,7 +134,7 @@ export async function waitForInitialization(): Promise<void> {
 
   // If pending and we have a promise, wait for it
   if (initializationState === 'pending' && initializationPromise) {
-    await initializationPromise
+    await waitForLsp(initializationPromise, signal)
   }
 
   // If not started, return immediately (nothing to wait for)
@@ -145,7 +153,7 @@ export async function waitForInitialization(): Promise<void> {
 export function initializeLspServerManager(): void {
   // --bare / SIMPLE: no LSP. LSP is for editor integration (diagnostics,
   // hover, go-to-def in the REPL). Scripted -p calls have no use for it.
-  if (isBareMode()) {
+  if (shutdownPromise || isBareMode()) {
     return
   }
   logForDebugging('[LSP MANAGER] initializeLspServerManager() called')
@@ -232,24 +240,27 @@ export function reinitializeLspServerManager(): void {
 
   logForDebugging('[LSP MANAGER] reinitializeLspServerManager() called')
 
-  // Best-effort shutdown of any running servers on the old instance so
-  // /reload-plugins doesn't leak child processes. Fire-and-forget: the
-  // primary use case (issue #15521) has 0 servers so this is usually a no-op.
-  if (lspManagerInstance) {
-    void lspManagerInstance.shutdown().catch(err => {
-      logForDebugging(
-        `[LSP MANAGER] old instance shutdown during reinit failed: ${errorMessage(err)}`,
-      )
-    })
-  }
-
-  // Force the idempotence check in initializeLspServerManager() to fall
-  // through. Generation counter handles invalidating any in-flight init.
-  lspManagerInstance = undefined
-  initializationState = 'not-started'
-  initializationError = undefined
-
+  retireCurrentManager()
   initializeLspServerManager()
+}
+
+function retireCurrentManager(): void {
+  // Detach before awaiting any child. A late completion must never clear a
+  // replacement, and refresh must see 'not-started' during global shutdown.
+  const manager = lspManagerInstance
+  lspManagerInstance = undefined
+  resetInitialization()
+  if (!manager) return
+
+  const stopped = manager.shutdown()
+    .catch((error: unknown) => {
+      logError(error)
+      logForDebugging(`Failed to shut down LSP server manager: ${errorMessage(error)}`)
+    })
+    .finally(() => {
+      pendingShutdowns.delete(stopped)
+    })
+  pendingShutdowns.add(stopped)
 }
 
 /**
@@ -264,26 +275,14 @@ export function reinitializeLspServerManager(): void {
  *
  * @returns Promise that resolves when shutdown completes (errors are swallowed)
  */
-export async function shutdownLspServerManager(): Promise<void> {
-  if (lspManagerInstance === undefined) {
-    return
-  }
+export function shutdownLspServerManager(): Promise<void> {
+  if (shutdownPromise) return shutdownPromise
+  retireCurrentManager()
+  if (pendingShutdowns.size === 0) return Promise.resolve()
 
-  try {
-    await lspManagerInstance.shutdown()
-    logForDebugging('LSP server manager shut down successfully')
-  } catch (error: unknown) {
-    logError(error as Error)
-    logForDebugging(
-      `Failed to shutdown LSP server manager: ${errorMessage(error)}`,
-    )
-  } finally {
-    // Always clear state even if shutdown failed
-    lspManagerInstance = undefined
-    initializationState = 'not-started'
-    initializationError = undefined
-    initializationPromise = undefined
-    // Increment generation to invalidate any pending initializations
-    initializationGeneration++
-  }
+  // Join ongoing teardowns in parallel within the same CLI cleanup budget.
+  shutdownPromise = Promise.all(pendingShutdowns).then(() => {
+    shutdownPromise = undefined
+  })
+  return shutdownPromise
 }
