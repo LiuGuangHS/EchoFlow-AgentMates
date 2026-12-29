@@ -124,10 +124,14 @@ export async function handleScheduledTasksApi(
 
     // ── POST /api/scheduled-tasks ─────────────────────────────────────────
     if (method === 'POST' && !taskId) {
+      const ids = _url.searchParams.getAll('requestId')
+      if (ids.length > 1 || (ids.length === 1 && !validateUuid(ids[0]))) {
+        throw ApiError.badRequest('Expected a single UUID for requestId')
+      }
       const { expectedRevision: _revision, ...body } = await parseJsonBody(req)
       if (!body.prompt) throw ApiError.badRequest('prompt is required')
       if (isMobileSidecar()) await validateMobileTask(body)
-      const task = await cronService.createTask({ ...body, prompt: body.prompt })
+      const task = await cronService.createTask({ ...body, prompt: body.prompt }, { requestId: ids[0] })
       if (isMobileSidecar()) cronScheduler.start()
       return Response.json({ task }, { status: 201 })
     }

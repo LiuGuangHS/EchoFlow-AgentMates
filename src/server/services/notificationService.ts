@@ -1,13 +1,14 @@
 /**
  * NotificationService — 定时任务完成后通过 IM 渠道推送通知
  *
- * 直接调用 Telegram Bot API / 飞书 Open API（HTTP），不依赖 adapter sidecar
+ * 直接调用 Telegram Bot API / 飞书与 Lark Open API（HTTP），不依赖 adapter sidecar
  * 或第三方 SDK，确保即使 adapter 进程未运行也能推送。
  */
 
 import { adapterService, type AdapterFileConfig } from './adapterService.js'
 import type { TaskRun } from './cronScheduler.js'
 import type { TaskNotificationConfig } from './cronService.js'
+import { feishuNotificationTarget, telegramNotificationTarget } from './scheduledTaskNotificationCapabilities.js'
 
 // ─── Message formatting ──────────────────────────────────────────────────────
 
@@ -36,10 +37,6 @@ function statusText(status: TaskRun['status']): string {
   }
 }
 
-/**
- * Build the markdown notification body.
- * Shared between Telegram and Feishu — both support markdown.
- */
 function buildMarkdown(run: TaskRun): string {
   const emoji = statusEmoji(run.status)
   const lines: string[] = []
@@ -68,98 +65,93 @@ function buildMarkdown(run: TaskRun): string {
   return lines.join('\n')
 }
 
+// A lost acknowledgement may follow a successful delivery. Log only the
+// platform, recipient ordinal and outcome, and never replay the request.
+async function postJson(
+  label: string,
+  url: string,
+  body: Record<string, unknown>,
+  bearer?: string,
+): Promise<Record<string, unknown> | undefined> {
+  let signal: AbortSignal | undefined
+  try {
+    signal = AbortSignal.timeout(10_000)
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (bearer) headers.Authorization = `Bearer ${bearer}`
+    const response = await fetch(url, {
+      method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal,
+    })
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
+      const rejected = response.status >= 400 && response.status < 500 && response.status !== 408
+      console.error(`${label} ${rejected ? 'rejected' : 'unknown'} (HTTP ${response.status})`)
+      return
+    }
+    const data = await response.json()
+    if (data && typeof data === 'object') return data as Record<string, unknown>
+    console.error(`${label} unknown (invalid response)`)
+  } catch {
+    console.error(`${label} unknown (${signal?.aborted ? 'timeout' : 'request or response error'})`)
+  }
+}
+
+type NotificationSettings = NonNullable<AdapterFileConfig['telegram' | 'feishu']>
+
+// Start from the validated, deduplicated recipients. Only a current allow-list
+// entry or the original pairing can authorize a delivery still in flight.
+function stillAuthorized(original: NotificationSettings, current: NotificationSettings, userId: string | number): boolean {
+  const key = String(userId)
+  const matches = (id: unknown) => id === key ||
+    (typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && String(id) === key)
+  if (Array.isArray(current.allowedUsers) && current.allowedUsers.some(matches)) return true
+  if (!Array.isArray(original.pairedUsers) || !Array.isArray(current.pairedUsers)) return false
+  const paired = original.pairedUsers.find(user => matches(user?.userId))
+  return !!paired && current.pairedUsers.some(user =>
+    matches(user?.userId) && user.pairedAt === paired.pairedAt,
+  )
+}
+
 // ─── Telegram ─────────────────────────────────────────────────────────────────
 
 const TELEGRAM_API = 'https://api.telegram.org'
 const TELEGRAM_TEXT_LIMIT = 4000
 
-async function sendTelegram(
-  botToken: string,
-  chatId: number | string,
-  text: string,
-): Promise<void> {
+async function sendTelegram(config: AdapterFileConfig['telegram'], run: TaskRun): Promise<void> {
+  const target = telegramNotificationTarget(config)
+  if (!config || !target) {
+    console.warn('[Notification] Telegram unavailable, skipping')
+    return
+  }
+  const { botToken, recipients } = target
   // Telegram message limit ~4096 chars; trim with margin
+  const text = buildMarkdown(run)
   const trimmed = text.length > TELEGRAM_TEXT_LIMIT
     ? text.slice(0, TELEGRAM_TEXT_LIMIT) + '…'
     : text
 
-  const resp = await fetch(`${TELEGRAM_API}/bot${botToken}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: trimmed,
-      parse_mode: 'Markdown',
-    }),
-  })
-
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => '')
-    console.error(`[Notification] Telegram send failed (${resp.status}):`, body)
+  const url = `${TELEGRAM_API}/bot${botToken}/sendMessage`
+  for (const [index, chatId] of recipients.entries()) {
+    const current = (await adapterService.getRawConfig())?.telegram
+    if (!current || current.botToken !== config.botToken) break
+    if (!stillAuthorized(config, current, chatId)) continue
+    const label = `[Notification] Telegram recipient #${index + 1}`
+    const data = await postJson(label, url, { chat_id: chatId, text: trimmed, parse_mode: 'Markdown' })
+    if (!data) continue
+    if (data.ok === true) console.debug(`${label} accepted`)
+    else console.error(`${label} ${data.ok === false ? 'rejected' : 'unknown'}`)
   }
 }
 
-// ─── Feishu ───────────────────────────────────────────────────────────────────
+// ─── Feishu / Lark ────────────────────────────────────────────────────────────
 
-const FEISHU_API = 'https://open.feishu.cn/open-apis'
-
-async function getFeishuTenantToken(appId: string, appSecret: string): Promise<string | null> {
-  try {
-    const resp = await fetch(`${FEISHU_API}/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-    })
-    const data = await resp.json() as { tenant_access_token?: string; code?: number }
-    if (data.code === 0 && data.tenant_access_token) {
-      return data.tenant_access_token
-    }
-    console.error('[Notification] Feishu token failed:', data)
-    return null
-  } catch (err) {
-    console.error('[Notification] Feishu token error:', err)
-    return null
-  }
+async function postFeishu(label: string, url: string, body: Record<string, unknown>, token?: string) {
+  const data = await postJson(label, url, body, token)
+  if (!data || data.code === 0) return data
+  if (Number.isSafeInteger(data.code)) console.error(`${label} rejected (code ${data.code})`)
+  else console.error(`${label} unknown (invalid response)`)
 }
 
-/**
- * Get or create a P2P chat with a user (needed because Feishu send-message
- * requires a chat_id, and pairedUsers stores open_id).
- */
-async function getFeishuChatId(
-  token: string,
-  userId: string,
-): Promise<string | null> {
-  try {
-    const resp = await fetch(`${FEISHU_API}/im/v1/chats?user_id_type=open_id`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        chat_mode: 'p2p',
-        user_id_type: 'open_id',
-        user_id_list: [userId],
-      }),
-    })
-    const data = await resp.json() as { code?: number; data?: { chat_id?: string } }
-    if (data.code === 0 && data.data?.chat_id) {
-      return data.data.chat_id
-    }
-    // Fallback: try sending with open_id directly using receive_id_type=open_id
-    return null
-  } catch (err) {
-    console.error('[Notification] Feishu get chat_id error:', err)
-    return null
-  }
-}
-
-async function sendFeishu(
-  token: string,
-  userId: string,
-  run: TaskRun,
-): Promise<void> {
+function buildFeishuCard(run: TaskRun): string {
   const emoji = statusEmoji(run.status)
   const headerTemplate = run.status === 'completed' ? 'green' : 'red'
   const headerTitle = `${emoji} ${run.taskName}`
@@ -199,22 +191,44 @@ async function sendFeishu(
     body: { elements },
   }
 
-  const resp = await fetch(`${FEISHU_API}/im/v1/messages?receive_id_type=open_id`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({
-      receive_id: userId,
-      msg_type: 'interactive',
-      content: JSON.stringify(card),
-    }),
-  })
+  return JSON.stringify(card)
+}
 
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => '')
-    console.error(`[Notification] Feishu send failed (${resp.status}):`, body)
+async function currentFeishuBot(original: NonNullable<AdapterFileConfig['feishu']>) {
+  const current = (await adapterService.getRawConfig())?.feishu
+  if (current && current.appId === original.appId && current.appSecret === original.appSecret &&
+      current.domain === original.domain) return current
+}
+
+async function sendFeishu(config: AdapterFileConfig['feishu'], run: TaskRun): Promise<void> {
+  const target = feishuNotificationTarget(config)
+  if (!config || !target) {
+    console.warn('[Notification] Feishu/Lark unavailable, skipping')
+    return
+  }
+  // Another channel may have been delivering while this bot was replaced.
+  if (!await currentFeishuBot(config)) return
+  const { api, appId, appSecret, recipients } = target
+  const tokenLabel = `[Notification] ${api.name} token`
+  const data = await postFeishu(tokenLabel, `${api.base}/auth/v3/tenant_access_token/internal`, {
+    app_id: appId, app_secret: appSecret,
+  })
+  if (!data) return
+  const token = data.tenant_access_token
+  // Validate once before putting a tenant token into every recipient's Authorization header.
+  if (typeof token !== 'string' || !/^[\x21-\x7e]+$/.test(token)) {
+    console.error(`${tokenLabel} unknown (invalid token)`)
+    return
+  }
+  const content = buildFeishuCard(run)
+  const url = `${api.base}/im/v1/messages?receive_id_type=open_id`
+  for (const [index, userId] of recipients.entries()) {
+    const current = await currentFeishuBot(config)
+    if (!current) break
+    if (!stillAuthorized(config, current, userId)) continue
+    const label = `[Notification] ${api.name} recipient #${index + 1}`
+    const receipt = await postFeishu(label, url, { receive_id: userId, msg_type: 'interactive', content }, token)
+    if (receipt) console.debug(`${label} accepted`)
   }
 }
 
@@ -224,58 +238,27 @@ export async function sendTaskNotification(
   run: TaskRun,
   notification: TaskNotificationConfig,
 ): Promise<void> {
-  const imChannels = notification.channels.filter((channel): channel is 'telegram' | 'feishu' =>
-    channel === 'telegram' || channel === 'feishu',
-  )
-  if (!notification.enabled || imChannels.length === 0) return
+  if (!notification.enabled) return
+  const imChannels = notification.channels.filter(channel => channel === 'telegram' || channel === 'feishu')
+  if (!imChannels.length) return
 
   let config: AdapterFileConfig
   try {
     config = await adapterService.getRawConfig()
-  } catch (err) {
-    console.error('[Notification] Failed to read adapter config:', err)
+  } catch {
+    console.error('[Notification] Failed to read adapter config')
     return
   }
 
-  const markdown = buildMarkdown(run)
-
-  for (const channel of imChannels) {
+  for (const channel of new Set(imChannels)) {
     try {
       if (channel === 'telegram') {
-        const botToken = config.telegram?.botToken
-        if (!botToken) {
-          console.warn('[Notification] Telegram botToken not configured, skipping')
-          continue
-        }
-        const users = [
-          ...(config.telegram?.pairedUsers ?? []),
-          ...(config.telegram?.allowedUsers ?? []).map((id) => ({ userId: id })),
-        ]
-        for (const user of users) {
-          await sendTelegram(botToken, user.userId, markdown)
-        }
+        await sendTelegram(config?.telegram, run)
+      } else {
+        await sendFeishu(config?.feishu, run)
       }
-
-      if (channel === 'feishu') {
-        const appId = config.feishu?.appId
-        const appSecret = config.feishu?.appSecret
-        if (!appId || !appSecret) {
-          console.warn('[Notification] Feishu credentials not configured, skipping')
-          continue
-        }
-        const token = await getFeishuTenantToken(appId, appSecret)
-        if (!token) continue
-
-        const users = [
-          ...(config.feishu?.pairedUsers ?? []),
-          ...(config.feishu?.allowedUsers ?? []).map((id) => ({ userId: id })),
-        ]
-        for (const user of users) {
-          await sendFeishu(token, String(user.userId), run)
-        }
-      }
-    } catch (err) {
-      console.error(`[Notification] ${channel} notification error:`, err)
+    } catch {
+      console.error(`[Notification] ${channel} notification error`)
     }
   }
 }

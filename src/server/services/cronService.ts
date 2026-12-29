@@ -1,21 +1,24 @@
 /**
  * CronService — 管理定时任务的增删改查
  *
- * 任务持久化到 ~/.claude/scheduled_tasks.json（JSON 文件）。
+ * 任务持久化到产品数据目录中的 scheduled_tasks.json。
  * 文件格式: { "tasks": [ CronTask, ... ] }
  */
 
 import * as fs from 'fs/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { replaceLockedFile } from '../../utils/lockfile.js'
 import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from './echoFlowConfigRoot.js'
 import * as crypto from 'crypto'
-import { stripBOM } from '../../utils/jsonRead.js'
+import { decodeJsonText } from '../../utils/jsonRead.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { isBlankFileContent } from './blankFileContent.js'
 import { parseCronExpression } from '../../utils/cron.js'
+import { withScheduledTaskExecution } from './scheduledTaskExecution.js'
 import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
+import { scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
 import { nextScheduledTime, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
 
 export type TaskNotificationConfig = {
@@ -62,6 +65,33 @@ export type CreateCronTaskInput = Omit<CronTask, 'id' | 'createdAt' | 'cron'> & 
 
 const TASKS_FILE_WRITE_ATTEMPTS = 2
 
+function sameOnceInstant(a?: TaskSchedule, b?: TaskSchedule): boolean {
+  return a?.kind === 'once' && b?.kind === 'once' && Date.parse(a.runAt) === Date.parse(b.runAt)
+}
+
+function sameCronMirror(saved: string, submitted: string): boolean {
+  if (saved === submitted) return true
+  if (typeof saved !== 'string' || typeof submitted !== 'string') return false
+  const fields = parseCronExpression(submitted)
+  return fields !== null && isDeepStrictEqual(fields, parseCronExpression(saved))
+}
+
+function onceAlreadyClaimed(task: CronTask): boolean {
+  return task.schedule?.kind === 'once' && !!task.lastFiredAt &&
+    Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
+}
+
+function canCompleteSchedule(current: CronTask, expected: CronTask): boolean {
+  if (current.createdAt !== expected.createdAt || current.scheduleAnchorAt !== expected.scheduleAnchorAt) return false
+  if (sameOnceInstant(current.schedule, expected.schedule)) {
+    // A pause after admission cannot undo a delivery. A manual run started
+    // while already paused must leave the original pause intact.
+    return expected.enabled !== false && (current.enabled !== false || (!!current.lastFiredAt && !current.completedAt))
+  }
+  return current.enabled !== false && current.cron === expected.cron &&
+    !!current.recurring === !!expected.recurring && JSON.stringify(current.schedule) === JSON.stringify(expected.schedule)
+}
+
 export class CronService {
   /** 任务文件路径 */
   private getTasksFilePath(): string {
@@ -92,9 +122,17 @@ export class CronService {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
       const data = await this.readTasksFile(file)
       const creationKey = options?.requestId ? `${options.sourceSessionId ?? task.sourceSessionId ?? ''}:${options.requestId}` : undefined
+      // JSON drops named properties on arrays, which would lose the receipt on restart.
+      if (creationKey && data.creations !== undefined &&
+          (!data.creations || typeof data.creations !== 'object' || Array.isArray(data.creations))) {
+        throw ApiError.internal('Invalid scheduled task creation receipts')
+      }
       const input = JSON.stringify(task)
       const previous = creationKey ? data.creations?.[creationKey] : undefined
-      if (previous) {
+      if (previous !== undefined) {
+        if (!previous || typeof previous.input !== 'string' || typeof previous.taskId !== 'string') {
+          throw ApiError.internal('Invalid scheduled task creation receipt')
+        }
         if (previous.input !== input) throw ApiError.conflict('Request ID was already used with different task input')
         const existing = data.tasks.find(item => item.id === previous.taskId)
         if (!existing) throw ApiError.conflict('The task created by this request was deleted')
@@ -131,20 +169,40 @@ export class CronService {
       // A rename may race completion. Only retire the schedule that actually ran.
       const expected = options?.expectedSchedule
       const current = data.tasks[index]
-      if (expected && (current.enabled === false || current.createdAt !== expected.createdAt ||
-        current.scheduleAnchorAt !== expected.scheduleAnchorAt || current.cron !== expected.cron ||
-        !!current.recurring !== !!expected.recurring || JSON.stringify(current.schedule) !== JSON.stringify(expected.schedule))) {
+      if (expected && !canCompleteSchedule(current, expected)) {
         throw ApiError.conflict('Task schedule changed before completion')
       }
-      this.validateTask({ ...current, ...updates })
-      const onceSchedule = updates.schedule ?? data.tasks[index].schedule
-      if ((updates.schedule || updates.enabled === true) && onceSchedule?.kind === 'once' && Date.parse(onceSchedule.runAt) <= Date.now()) throw ApiError.badRequest('One-time task must be scheduled in the future')
       // 不允许修改 id 和 createdAt
       const { id: _id, createdAt: _ca, revision: _revision, nextRunAt: _next, scheduleState: _state, ...safeUpdates } = updates
+      if (current.schedule && safeUpdates.schedule === undefined) {
+        // Older forms echo normalized cron text on rename. Keep the saved
+        // mirrors, including historical discrepancies, until an explicit replan.
+        const { cron, recurring } = safeUpdates
+        if ((cron !== undefined && !sameCronMirror(current.cron, cron)) ||
+            (recurring !== undefined && recurring !== !!current.recurring)) {
+          throw ApiError.badRequest('Provide "schedule" to change cron or recurring on a structured task')
+        }
+        delete safeUpdates.schedule
+        delete safeUpdates.cron
+        delete safeUpdates.recurring
+      }
+      this.validateTask({ ...current, ...safeUpdates })
+      const schedule = updates.schedule ?? current.schedule
+      const newSchedule = !!updates.schedule && !sameOnceInstant(current.schedule, updates.schedule)
+      const resume = updates.enabled === true && current.enabled === false
+      if (resume && !newSchedule && schedule?.kind === 'once' && current.completedAt) {
+        throw ApiError.badRequest('Choose a new schedule before enabling a completed one-time task')
+      }
+      if ((newSchedule || updates.enabled === true) && schedule?.kind === 'once' && Date.parse(schedule.runAt) <= Date.now()) {
+        throw ApiError.badRequest('One-time task must be scheduled in the future')
+      }
       // A legacy cron edit has no schedule object to advance its one-shot anchor.
       const rearmLegacy = !current.execution && !current.schedule && !(safeUpdates.recurring ?? current.recurring)
         && (current.recurring || (safeUpdates.cron !== undefined && safeUpdates.cron !== current.cron))
-      const rearm = safeUpdates.schedule || rearmLegacy || (safeUpdates.enabled === true && current.enabled === false)
+      // A pending one-shot already has an anchor, possibly 1 ms ahead of the
+      // wall clock after a replan. Moving it on resume can fence out completion.
+      const resumeClaimedOnce = resume && !newSchedule && onceAlreadyClaimed(current)
+      const rearm = newSchedule || rearmLegacy || resumeClaimedOnce || (resume && schedule?.kind !== 'once')
       data.tasks[index] = {
         ...data.tasks[index],
         ...safeUpdates,
@@ -153,7 +211,13 @@ export class CronService {
         ...(rearm ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), current.lastFiredAt ? Date.parse(current.lastFiredAt) + 1 : 0) } : {}),
         revision: (data.tasks[index].revision ?? 1) + 1,
       }
-      await this.writeTasksFile(file, data)
+      if (resumeClaimedOnce) {
+        // A paused task may also have a previous manual run. Only an in-flight
+        // owner should block resume here. The task lease fails fast if busy.
+        await withScheduledTaskExecution(scheduledTaskReceiptsDir(), { id }, () => this.writeTasksFile(file, data))
+      } else {
+        await this.writeTasksFile(file, data)
+      }
       return this.snapshot(data.tasks[index])
     })
   }
@@ -227,8 +291,7 @@ export class CronService {
   }
 
   private snapshot(task: CronTask): CronTask {
-    const onceAlreadyClaimed = task.schedule?.kind === 'once' && !!task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
-    const next = task.enabled !== false && task.schedule && !onceAlreadyClaimed
+    const next = task.enabled !== false && task.schedule && !onceAlreadyClaimed(task)
       ? nextScheduledTime(task.schedule, Math.max(task.scheduleAnchorAt ?? task.createdAt, task.lastFiredAt ? Date.parse(task.lastFiredAt) : 0))
       : null
     return {
@@ -250,17 +313,12 @@ export class CronService {
    */
   private async readTasksFile(file = this.getTasksFilePath()): Promise<TasksFile> {
     try {
-      const raw = await fs.readFile(file, 'utf-8')
+      const raw = decodeJsonText(await fs.readFile(file))
       if (isBlankFileContent(raw)) {
         return { tasks: [] }
       }
-      const parsed = JSON.parse(stripBOM(raw)) as TasksFile
-      // 兼容异常格式
-      if (!Array.isArray(parsed.tasks)) {
-        return { tasks: [] }
-      }
-      // Additive v1 migration: preserve legacy execution/time semantics and unknown fields.
-      return migrateScheduledTasks(parsed) as TasksFile
+      // A future version may store tasks in a different shape. Validate before any write.
+      return migrateScheduledTasks(JSON.parse(raw)) as TasksFile
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return { tasks: [] }

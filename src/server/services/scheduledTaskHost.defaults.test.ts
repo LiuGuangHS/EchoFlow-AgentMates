@@ -17,6 +17,7 @@ import type { SavedProvider } from '../types/provider.js'
 let directory: string
 const provider = (id: string): SavedProvider => ({
   id, name: id, presetId: 'custom', apiFormat: 'anthropic', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:1',
+  runtimeKind: 'anthropic_compatible',
   models: { main: 'fixture-model', opus: 'fixture-model', sonnet: 'fixture-model', haiku: 'fixture-model' },
 })
 beforeEach(async () => {
