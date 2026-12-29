@@ -109,13 +109,13 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **扫码失败或一直等待确认**：重新点「扫码绑定」生成新二维码；仍然不行就手动填 `Client ID` 和 `Client Secret`。
 
-**adapter 启动时报缺少 clientId/clientSecret**：环境变量和 `~/.claude/adapters.json` 里的 `dingtalk.clientId`/`dingtalk.clientSecret` 都没生效，先在设置页完成扫码或手动填写。
+**adapter 启动时报缺少 clientId/clientSecret**：环境变量和 当前数据目录中的 `adapters.json` 里的 `dingtalk.clientId`/`dingtalk.clientSecret` 都没生效，先在设置页完成扫码或手动填写。
 
 **权限卡片没出现**：确认模板 ID 填的是已发布的模板、模板支持 adapter 用的回调路由、机器人已发布新版本。卡片不可见时用 `/allow`、`/always`、`/deny` 照样能批。
 
-**收不到回复**：依次确认桌面端在运行、Tab 里显示已绑定、当前用户已配对或在「允许的用户」里、`~/.claude/adapters.json` 能正常写入；源码运行时还要确认 `ADAPTER_SERVER_URL` 指向正在跑的桌面服务。
+**收不到回复**：依次确认桌面端在运行、Tab 里显示已绑定、当前用户已配对或在「允许的用户」里、当前数据目录中的 `adapters.json` 能正常写入；源码运行时还要确认 `ADAPTER_SERVER_URL` 指向正在跑的桌面服务。
 
-**重启后会话没接回来**：检查 `~/.claude/adapter-sessions.json` 能否正常写入，以及桌面端里那条会话是否还在。
+**重启后会话没接回来**：确认原会话仍存在，主机使用相同的数据目录且能读写其中的 `adapter-sessions.json`。升级后若提示重新选择，发 `/sessions` 查看历史，再发 `/resume <编号>`。
 
 ## 源码入口
 

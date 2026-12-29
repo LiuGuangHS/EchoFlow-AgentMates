@@ -58,7 +58,7 @@ order: 8
 
 回复先发一条消息，随后原地编辑同一条：编辑按每秒一次左右节流，避免撞上 Slack 的 `chat.update` 限流。正文超过单条长度上限时，前面的部分定稿，剩下的接在新消息里继续更新。
 
-你发来的附件会用 Bot Token 从 `files.slack.com` 下载（只认这个域名），图片直接进 Agent，其他文件落到 `~/.claude/im-downloads/slack/`。Agent 输出里引用的本地图片（限当前会话工作目录内）会通过 Slack 的外部上传接口发回私信。
+你发来的附件会用 Bot Token 从 `files.slack.com` 下载（只认这个域名），图片直接进 Agent，其他文件落到 当前数据目录下的 `im-downloads/slack/`。Agent 输出里引用的本地图片（限当前会话工作目录内）会通过 Slack 的外部上传接口发回私信。
 
 ## Agent 能力与边界
 

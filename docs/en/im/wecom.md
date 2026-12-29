@@ -16,7 +16,7 @@ Limits: private chats only, no group chats; permission approval is a text reply,
 1. Open **Settings → IM Adapters** and switch to the **WeCom** tab.
 2. Select **Scan to Bind**. A QR code appears.
 3. Scan it with Enterprise WeChat and confirm creating the AI bot.
-4. On success the Bot ID and Secret are written to `~/.claude/adapters.json` and the adapter restarts.
+4. On success the Bot ID and Secret are written to `adapters.json` in the host's active data directory and the adapter restarts.
 
 The code expires after five minutes; **Scan Again** issues a new one. Once bound, the button becomes **Scan Again** and an **Unbind bot account** button appears next to it.
 
@@ -46,7 +46,7 @@ A code is valid for 60 minutes, works once, and is invalidated the moment a new 
 
 Replies use WeCom stream messages: one bubble refreshes in place as the answer is generated, then settles. A single stream message caps at 20 KB, so anything beyond that continues as follow-up messages rather than being truncated.
 
-Inbound images and files are decrypted into `~/.claude/im-downloads/wecom/` and forwarded to the Agent as attachments. Voice notes arrive already transcribed by WeCom and are handled as plain text. Local images referenced in the Agent's output (restricted to the current session's working directory) are uploaded and sent as separate image messages.
+Inbound images and files are decrypted into the host's data directory under `im-downloads/wecom/` and forwarded to the Agent as attachments. Voice notes arrive already transcribed by WeCom and are handled as plain text. Local images referenced in the Agent's output (restricted to the current session's working directory) are uploaded and sent as separate image messages.
 
 ## Agent capability and boundaries
 

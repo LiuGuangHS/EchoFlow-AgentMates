@@ -28,7 +28,7 @@ order: 5
 绑定成功后登录状态会保存到本机并自动重启 adapter，不需要再点「保存」。默认目录：
 
 ```text
-~/.claude/whatsapp-auth/default
+<当前数据目录>/whatsapp-auth/default
 ```
 
 这个目录等同于一份可直接收发消息的登录凭据，不要外传、不要提交进仓库。
@@ -82,10 +82,9 @@ bun install
 bun run whatsapp
 ```
 
-可选的环境变量覆盖：
+默认使用当前数据目录下的登录状态。自定义 `WHATSAPP_AUTH_DIR` 时，请指定此数据目录内的完整账号目录。以下环境变量可按需覆盖。
 
 ```bash
-export WHATSAPP_AUTH_DIR="$HOME/.claude/whatsapp-auth/default"
 export WHATSAPP_ACCOUNT_JID="15551234567@s.whatsapp.net"
 export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 ```
