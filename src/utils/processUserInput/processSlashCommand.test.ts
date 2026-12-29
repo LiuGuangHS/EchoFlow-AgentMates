@@ -1,24 +1,29 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import agentCommand from '../../commands/agent.js'
 import teamCommand from '../../commands/team.js'
 import type { Command } from '../../commands.js'
-import type { ToolUseContext } from '../../Tool.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { AgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import { createAssistantMessage } from '../messages.js'
+import type { ProcessUserInputContext } from './processUserInput.js'
 
-process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY ?? 'test-key'
+const savedApiKey = process.env.ANTHROPIC_API_KEY
+process.env.ANTHROPIC_API_KEY = 'test-key'
+afterAll(() => {
+  if (savedApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
+  else process.env.ANTHROPIC_API_KEY = savedApiKey
+})
 
-const runAgentMock = mock(() =>
-  (async function* () {
-    yield createAssistantMessage({ content: 'debugger result' })
-  })(),
-)
-
-mock.module('../../tools/AgentTool/runAgent.js', () => ({
-  runAgent: runAgentMock,
-}))
-
+const agentRuntime = await import('../../tools/AgentTool/runAgent.js')
 const { processSlashCommand } = await import('./processSlashCommand.js')
+
+beforeEach(() => {
+  spyOn(agentRuntime, 'runAgent').mockImplementation(async function* () {
+    yield createAssistantMessage({ content: 'debugger result' })
+  })
+})
+afterEach(() => mock.restore())
 
 const makeAgent = (agentType: string): AgentDefinition => ({
   agentType,
@@ -31,24 +36,18 @@ const makeAgent = (agentType: string): AgentDefinition => ({
 function makeContext(
   activeAgents: AgentDefinition[],
   commands: Command[] = [agentCommand],
-): ToolUseContext {
-  return {
-    abortController: new AbortController(),
-    messages: [],
-    getAppState: () => ({
-      kairosEnabled: false,
-      mcp: { clients: [] },
-      toolPermissionContext: {
-        alwaysAllowRules: { command: [] },
-      },
-    }),
-    setResponseLength: () => {},
-    options: {
-      commands,
-      tools: [],
-      agentDefinitions: { activeAgents },
-    },
-  } as unknown as ToolUseContext
+): ProcessUserInputContext {
+  const toolContext = createToolUseContext({
+    ...getDefaultAppState(),
+    agentDefinitions: { activeAgents, allAgents: activeAgents },
+  }, { commands })
+  const context: ProcessUserInputContext = {
+    ...toolContext,
+    options: { ...toolContext.options, theme: 'dark', ideInstallationStatus: null },
+    setMessages: update => { context.messages = update(context.messages) },
+    onChangeAPIKey: mock(),
+  }
+  return context
 }
 
 function metaPromptText(result: Awaited<ReturnType<typeof processSlashCommand>>): string {
@@ -64,10 +63,6 @@ function metaPromptText(result: Awaited<ReturnType<typeof processSlashCommand>>)
 }
 
 describe('/agent slash command processing', () => {
-  beforeEach(() => {
-    runAgentMock.mockClear()
-  })
-
   test('routes the selected agent through the normal chat loop', async () => {
     const result = await processSlashCommand(
       '/agent debugger fix failing tests',
@@ -79,7 +74,7 @@ describe('/agent slash command processing', () => {
     )
 
     expect(result.shouldQuery).toBe(true)
-    expect(runAgentMock.mock.calls.length).toBe(0)
+    expect(agentRuntime.runAgent).not.toHaveBeenCalled()
 
     expect(
       result.messages.some(
@@ -106,14 +101,13 @@ describe('/agent slash command processing', () => {
     )
 
     expect(result.shouldQuery).toBe(false)
-    expect(runAgentMock.mock.calls.length).toBe(0)
+    expect(agentRuntime.runAgent).not.toHaveBeenCalled()
     expect(
       result.messages.some(
         message => message.type === 'user' && message.message.content === 'Usage: /agent <agent> <prompt>',
       ),
     ).toBe(true)
   })
-
 })
 
 describe('/team slash command processing', () => {

@@ -84,12 +84,20 @@ const MANUAL_COMPACT_BUFFER_NAME = 'Compact buffer'
 export const TOOL_TOKEN_COUNT_OVERHEAD = 500
 
 async function countTokensWithFallback(
-  messages: Anthropic.Beta.Messages.BetaMessageParam[],
+  messages: Array<
+    UserMessage['message'] | Pick<AssistantMessage['message'], 'role' | 'content'>
+  >,
   tools: Anthropic.Beta.Messages.BetaToolUnion[],
   estimateOnly = false,
 ): Promise<number | null> {
   if (estimateOnly) {
-    return roughTokenCountEstimationForAPIRequest(messages, tools)
+    // Normalized assistant replies can contain beta-only blocks, e.g. mcp_tool_use.
+    let total = roughTokenCountEstimationForAPIRequest([], tools)
+    for (const { role, content } of messages) {
+      total += roughTokenCountEstimation(role ?? '')
+      total += roughTokenCountEstimationForContent(content)
+    }
+    return total
   }
 
   try {
@@ -939,7 +947,7 @@ async function approximateMessageTokens(
       if (_.type === 'assistant') {
         return {
           // Important: strip out fields like id, etc. -- the counting API errors if they're present
-          role: 'assistant',
+          role: _.type,
           content: _.message.content,
         }
       }
@@ -1216,10 +1224,15 @@ export async function analyzeContextUsage(
   }
   if (feature('CONTEXT_COLLAPSE')) {
     /* eslint-disable @typescript-eslint/no-require-imports */
-    const { isContextCollapseEnabled } =
-      require('../services/contextCollapse/index.js') as typeof import('../services/contextCollapse/index.js')
+    const collapse: typeof import('../services/contextCollapse/index.js') =
+      require('../services/contextCollapse/index.js')
     /* eslint-enable @typescript-eslint/no-require-imports */
-    if (isContextCollapseEnabled()) {
+    if (
+      !Object.hasOwn(collapse, '__stubMissing') &&
+      'isContextCollapseEnabled' in collapse &&
+      typeof collapse.isContextCollapseEnabled === 'function' &&
+      collapse.isContextCollapseEnabled() === true
+    ) {
       skipReservedBuffer = true
     }
   }

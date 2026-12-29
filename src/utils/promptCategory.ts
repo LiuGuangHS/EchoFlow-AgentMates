@@ -17,21 +17,15 @@ export function getQuerySourceForAgent(
   agentType: string | undefined,
   isBuiltInAgent: boolean,
 ): QuerySource {
-  if (isBuiltInAgent) {
-    // TODO: avoid this cast
-    return agentType
-      ? (`agent:builtin:${agentType}` as QuerySource)
-      : 'agent:default'
-  } else {
-    return 'agent:custom'
-  }
+  if (!isBuiltInAgent) return 'agent:custom'
+  return agentType ? `agent:builtin:${agentType}` : 'agent:default'
 }
 
 /**
  * Determines the prompt category based on output style settings.
  * Used for analytics to track different output style usage.
  *
- * @returns The prompt category string or undefined for default
+ * @returns The main thread source, qualified for non-default styles
  */
 export function getQuerySourceForREPL(): QuerySource {
   const settings = getSettings_DEPRECATED()
@@ -42,8 +36,7 @@ export function getQuerySourceForREPL(): QuerySource {
   }
 
   // All styles in OUTPUT_STYLE_CONFIG are built-in
-  const isBuiltIn = style in OUTPUT_STYLE_CONFIG
-  return isBuiltIn
-    ? (`repl_main_thread:outputStyle:${style}` as QuerySource)
+  return Object.hasOwn(OUTPUT_STYLE_CONFIG, style)
+    ? `repl_main_thread:outputStyle:${style}`
     : 'repl_main_thread:outputStyle:custom'
 }

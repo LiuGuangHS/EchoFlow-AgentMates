@@ -11,7 +11,9 @@
  * directly — there is no terminal attached.
  */
 
+import { createRequire } from 'node:module'
 import { homedir } from 'os'
+import { isBundledWorkerHost } from '../bundledMode.js'
 import { logForDebugging } from '../debug.js'
 import {
   filterExistingPaths,
@@ -92,11 +94,15 @@ export async function handleUrlSchemeLaunch(): Promise<number | null> {
   }
 
   try {
-    const { waitForUrlEvent } = await import('url-handler-napi')
-    const url = waitForUrlEvent(5000)
-    if (!url) {
-      return null
-    }
+    // Bun's bundled external imports can resolve from the caller's project.
+    const installed = createRequire(isBundledWorkerHost() ? process.execPath : import.meta.url)
+    const plugin: unknown = installed('url-handler-napi')
+    if (!plugin || typeof plugin !== 'object') return null
+    const handler = 'default' in plugin && !('waitForUrlEvent' in plugin) ? plugin.default : plugin
+    if (!handler || typeof handler !== 'object' ||
+        !('waitForUrlEvent' in handler) || typeof handler.waitForUrlEvent !== 'function') return null
+    const url: unknown = handler.waitForUrlEvent(5000)
+    if (typeof url !== 'string' || !url) return null
     return await handleDeepLinkUri(url)
   } catch {
     // NAPI module not available, or handleDeepLinkUri rejected — not a URL launch

@@ -8,6 +8,7 @@ import {
   type ProviderUsageTrust,
 } from './contextBudget.js'
 import { isEnvTruthy } from './envUtils.js'
+import { resolveAntModel } from './model/antModels.js'
 import { getCanonicalName } from './model/model.js'
 import { getModelCapability } from './model/modelCapabilities.js'
 import {

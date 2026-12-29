@@ -86,9 +86,9 @@ function terminal() {
   }
   function render(node: React.ReactNode) {
     app = renderSync(<AppStoreContext.Provider value={store}>{node}</AppStoreContext.Provider>, {
-      stdin: input as unknown as NodeJS.ReadStream,
-      stdout: output as unknown as NodeJS.WriteStream,
-      stderr: output as unknown as NodeJS.WriteStream,
+      stdin: input,
+      stdout: output,
+      stderr: output,
       exitOnCtrlC: false,
       patchConsole: false,
     })

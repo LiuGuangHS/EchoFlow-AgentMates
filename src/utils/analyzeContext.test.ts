@@ -2,6 +2,12 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
+import { normalizeUsage } from '../services/api/emptyUsage.js'
+import { getEmptyToolPermissionContext } from '../Tool.js'
+
+async function getToolPermissionContext() {
+  return getEmptyToolPermissionContext()
+}
 
 let configDir: string
 const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -46,7 +52,7 @@ describe('analyzeContextUsage', () => {
         },
       ],
       'claude-sonnet-4-20250514',
-      async () => ({ mode: 'default' }),
+      getToolPermissionContext,
       [],
       { activeAgents: [], allAgents: [] },
       undefined,
@@ -62,56 +68,70 @@ describe('analyzeContextUsage', () => {
     ])
   })
 
+  test('estimates user images and beta assistant blocks with a normal compaction reserve', async () => {
+    const { analyzeContextUsage } = await import('./analyzeContext.js')
+    const { createAssistantMessage, createUserMessage } = await import('./messages.js')
+    const { roughTokenCountEstimationForContent } = await import('../services/tokenEstimation.js')
+    const user = createUserMessage({
+      content: [{
+        type: 'image',
+        source: { type: 'base64', media_type: 'image/png', data: 'AQID' },
+      }],
+    })
+    const assistant = createAssistantMessage({
+      content: [{
+        type: 'mcp_tool_use', id: 'mcp_1', name: 'lookup',
+        input: { query: '示例' }, server_name: 'fixture',
+      }],
+    })
+    const result = await analyzeContextUsage(
+      [user, assistant], 'claude-sonnet-4-20250514', getToolPermissionContext, [],
+      { activeAgents: [], allAgents: [] }, undefined, undefined, undefined, undefined,
+      { estimateOnly: true, messagesAlreadyMicrocompacted: true },
+    )
+    const assistantTokens = roughTokenCountEstimationForContent(assistant.message.content)
+    expect(assistantTokens).toBeGreaterThan(0)
+    expect(result.messageBreakdown?.assistantMessageTokens).toBe(assistantTokens)
+    expect(result.messageBreakdown?.userMessageTokens).toBe(2_000)
+    // One user role token and two assistant role tokens.
+    expect(result.categories.find(category => category.name === 'Messages')?.tokens)
+      .toBe(2_000 + assistantTokens + 3)
+    expect(result.categories.find(category => category.name === 'Autocompact buffer' ||
+      category.name === 'Compact buffer')?.tokens).toBeGreaterThan(0)
+  })
+
   test('keeps OpenAI encrypted reasoning aligned with canonical provider usage', async () => {
     const { analyzeContextUsage } = await import('./analyzeContext.js')
-    const responseId = 'msg_openai_reasoning'
-    const zeroUsage = {
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_creation_input_tokens: 0,
-      cache_read_input_tokens: 0,
-    }
+    const { createAssistantMessage } = await import('./messages.js')
     const messages = [
-      {
-        type: 'assistant',
-        message: {
-          id: responseId,
-          role: 'assistant',
-          model: 'gpt-5.6-terra',
-          content: [
-            {
-              type: 'redacted_thinking',
-              data: `cc-haha:openai-reasoning:v1:${JSON.stringify({
-                id: 'rs_test',
-                summary: [],
-                encrypted_content: 'x'.repeat(400_000),
-              })}`,
-            },
-          ],
-          usage: zeroUsage,
-        },
-      },
-      {
-        type: 'assistant',
-        message: {
-          id: responseId,
-          role: 'assistant',
-          model: 'gpt-5.6-terra',
-          content: [{ type: 'text', text: 'done' }],
-          usage: {
-            input_tokens: 8_000,
-            output_tokens: 1_000,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 292_000,
-          },
-        },
-      },
-    ] as never
+      createAssistantMessage({
+        content: [{
+          type: 'redacted_thinking',
+          data: `cc-haha:openai-reasoning:v1:${JSON.stringify({
+            id: 'rs_test',
+            summary: [],
+            encrypted_content: 'x'.repeat(400_000),
+          })}`,
+        }],
+        usage: normalizeUsage({}),
+      }),
+      createAssistantMessage({
+        content: 'done',
+        usage: normalizeUsage({
+          input_tokens: 8_000,
+          output_tokens: 1_000,
+          cache_read_input_tokens: 292_000,
+        }),
+      }),
+    ].map(part => ({
+      ...part,
+      message: { ...part.message, id: 'msg_openai_reasoning', model: 'gpt-5.6-terra' },
+    }))
 
     const result = await analyzeContextUsage(
       messages,
       'gpt-5.6-terra',
-      async () => ({ mode: 'default' }),
+      getToolPermissionContext,
       [],
       { activeAgents: [], allAgents: [] },
       undefined,
@@ -150,7 +170,7 @@ describe('analyzeContextUsage', () => {
     const settingsPath = join(configDir, 'settings.json')
     async function inspect(model: string) {
       const result = await analyzeContextUsage(
-        [], model, async () => ({ mode: 'default' }), [],
+        [], model, getToolPermissionContext, [],
         { activeAgents: [], allAgents: [] }, undefined, undefined, undefined, undefined,
         { estimateOnly: true },
       )
@@ -190,7 +210,7 @@ describe('analyzeContextUsage', () => {
     const run = () => analyzeContextUsage(
       [],
       'deepseek-v4-flash',
-      async () => ({ mode: 'default' }),
+      getToolPermissionContext,
       [],
       { activeAgents: [], allAgents: [] },
       undefined,

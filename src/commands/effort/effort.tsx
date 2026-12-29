@@ -25,7 +25,7 @@ type EffortCommandResult = {
  */
 function setUltracode(model: string): EffortCommandResult {
   const allowed = canEnableUltracode(model);
-  if (!allowed.ok) {
+  if (allowed.ok !== true) {
     return {
       message: `${describeUltracodeRefusal(allowed.reason, model)} Valid options are: low, medium, high, xhigh, max, ultracode, auto`
     };

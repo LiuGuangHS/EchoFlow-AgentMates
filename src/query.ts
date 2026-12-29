@@ -69,6 +69,7 @@ import {
   stripSignatureBlocks,
 } from './utils/messages.js'
 import { generateToolUseSummary } from './services/toolUseSummary/toolUseSummaryGenerator.js'
+import { getAgentContext } from './utils/agentContext.js'
 import { prependUserContext, appendSystemContext } from './utils/api.js'
 import { recordUserContextSnapshot } from './services/api/promptSnapshot.js'
 import {
@@ -710,9 +711,10 @@ async function* queryLoop(
 
     let attemptWithFallback = true
 
-    // Desktop-only prompt snapshot of the user context prepended below
-    // (CLAUDE.md, currentDate, ...). Fire-and-forget; deduped per scope.
-    recordUserContextSnapshot({ userContext, agentId: toolUseContext.agentId })
+    // Ctrl+B sessions carry their owner in async context. Match the request
+    // snapshot's scope without assigning that identity to tool permissions.
+    const turnAgentId = toolUseContext.agentId ?? getAgentContext()?.agentId
+    recordUserContextSnapshot({ userContext, agentId: turnAgentId })
 
     queryCheckpoint('query_api_loop_start')
     try {
@@ -1108,7 +1110,7 @@ async function* queryLoop(
       // chicago MCP: auto-unhide + lock release on interrupt. Same cleanup
       // as the natural turn-end path in stopHooks.ts. Main thread only —
       // see stopHooks.ts for the subagent-releasing-main's-lock rationale.
-      if (!toolUseContext.agentId) {
+      if (turnAgentId === undefined) {
         try {
           const { cleanupComputerUseAfterTurn } = await import(
             './utils/computerUse/cleanup.js'
@@ -1635,7 +1637,7 @@ async function* queryLoop(
       // chicago MCP: auto-unhide + lock release when aborted mid-tool-call.
       // This is the most likely Ctrl+C path for CU (e.g. slow screenshot).
       // Main thread only — see stopHooks.ts for the subagent rationale.
-      if (!toolUseContext.agentId) {
+      if (turnAgentId === undefined) {
         try {
           const { cleanupComputerUseAfterTurn } = await import(
             './utils/computerUse/cleanup.js'

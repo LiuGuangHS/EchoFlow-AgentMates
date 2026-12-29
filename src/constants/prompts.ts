@@ -60,6 +60,7 @@ import {
 } from './systemPromptSections.js'
 import { SLEEP_TOOL_NAME } from '../tools/SleepTool/prompt.js'
 import { TICK_TAG } from './xml.js'
+import { proactiveModule } from '../proactive/runtime.js'
 import { logForDebugging } from '../utils/debug.js'
 import { loadMemoryPrompt } from '../memdir/memdir.js'
 import { isUndercover } from '../utils/undercover.js'
@@ -67,16 +68,6 @@ import { isMcpInstructionsDeltaEnabled } from '../utils/mcpInstructionsDelta.js'
 
 // Dead code elimination: conditional imports for feature-gated modules
 /* eslint-disable @typescript-eslint/no-require-imports */
-const getCachedMCConfigForFRC = feature('CACHED_MICROCOMPACT')
-  ? (
-      require('../services/compact/cachedMCConfig.js') as typeof import('../services/compact/cachedMCConfig.js')
-    ).getCachedMCConfig
-  : null
-
-const proactiveModule =
-  feature('PROACTIVE') || feature('KAIROS')
-    ? require('../proactive/index.js')
-    : null
 const BRIEF_PROACTIVE_SECTION: string | null =
   feature('KAIROS') || feature('KAIROS_BRIEF')
     ? (
@@ -503,7 +494,7 @@ ${CYBER_RISK_INSTRUCTION}`,
         ? null
         : getMcpInstructionsSection(mcpClients),
       getScratchpadInstructions(),
-      getFunctionResultClearingSection(model),
+      await getFunctionResultClearingSection(model),
       SUMMARIZE_TOOL_RESULTS_SECTION,
       getProactiveSection(),
     ].filter(s => s !== null)
@@ -856,18 +847,19 @@ Only use \`/tmp\` if the user explicitly requests it.
 The scratchpad directory is session-specific, isolated from the user's project, and can be used freely without permission prompts.`
 }
 
-function getFunctionResultClearingSection(model: string): string | null {
-  if (!feature('CACHED_MICROCOMPACT') || !getCachedMCConfigForFRC) {
-    return null
-  }
-  const config = getCachedMCConfigForFRC()
-  const isModelSupported = config.supportedModels?.some(pattern =>
-    model.includes(pattern),
-  )
+async function getFunctionResultClearingSection(model: string): Promise<string | null> {
+  if (!feature('CACHED_MICROCOMPACT')) return null
+  const { getCachedMC } = await import('../services/compact/microCompact.js')
+  const runtime = await getCachedMC()
+  if (!runtime) return null
+  const { cache } = runtime
+  const config = cache.getCachedMCConfig()
   if (
     !config.enabled ||
     !config.systemPromptSuggestSummaries ||
-    !isModelSupported
+    !config.supportedModels?.some(pattern => model.includes(pattern)) ||
+    !cache.isCachedMicrocompactEnabled() ||
+    !cache.isModelSupportedForCacheEditing(model)
   ) {
     return null
   }
