@@ -1,25 +1,12 @@
 /**
- * scan-missing-imports.ts
- *
- * 在编译 sidecar 之前，扫描 src/ 里所有相对路径的 import / require / 类型 import
- * specifier，找出磁盘上不存在的目标，给它们生成最小 stub 文件。
- *
- * 为什么需要：本 fork 的 src/ 大量使用 ant-internal 的 feature() macro 配
- * dynamic require/import，gating 一堆只在 Anthropic 内部 build 才存在的源文件。
- * bun build --compile 在 DCE 之前必须先把所有 import specifier 都 resolve 到
- * 实际文件，找不到就直接 fail。
- *
- * Stub 文件内容是一个 Proxy，任何属性读、函数调用、构造调用都返回安全 noop。
- * 由于这些代码路径都被 feature(...) === false 的 DCE 干掉了，stub 在运行时
- * 永远不会真的被求值 —— 它只是给 resolver 的"占位符"。
- *
- * 生成的 stub 标记 `// @generated stub from scan-missing-imports` 让脚本可以
- * 安全地覆写它们而不会动到真实代码。
+ * Sidecar 打包使用 --check，只读检查 src/ 和 adapters/ 的相对导入。
+ * 无参数入口仅供历史源码恢复，保留旧版占位生成行为。
  */
 
-import { readdir, stat, readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readdir, readFile, writeFile, mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
+import { parseSync, Visitor } from 'vite'
 
 const repoRoot = path.resolve(import.meta.dir, '../..')
 const srcRoot = path.join(repoRoot, 'src')
@@ -76,18 +63,33 @@ const JSON_STUB_CONTENT = `{"__stubMissing": true}\n`
 const TEXT_EXTS = new Set(['.md', '.markdown', '.txt'])
 const JSON_EXTS = new Set(['.json', '.json5'])
 
-const IMPORT_PATTERNS = [
-  // import X from './foo'
-  /from\s+['"](\.[^'"]+)['"]/g,
-  // import('./foo')
-  /import\s*\(\s*['"](\.[^'"]+)['"]/g,
-  // require('./foo')
-  /require\s*\(\s*['"](\.[^'"]+)['"]/g,
-  // import './foo' (side-effect only)
-  /import\s+['"](\.[^'"]+)['"]/g,
-  // typeof import('./foo')
-  /typeof\s+import\s*\(\s*['"](\.[^'"]+)['"]/g,
-]
+const parsers = {
+  ts: new Bun.Transpiler({ loader: 'ts' }),
+  tsx: new Bun.Transpiler({ loader: 'tsx' }),
+}
+
+function relativeImports(file: string, contents: string) {
+  const loader = file.endsWith('x') ? 'tsx' : 'ts'
+  const imports = new Set(parsers[loader].scanImports(contents).map(entry => entry.path))
+
+  // Bun erases type-only edges. Read their syntax before resolving them with Bun.
+  if (contents.includes('import') || contents.includes('export')) {
+    const parsed = parseSync(file, contents, { lang: loader })
+    const [error] = parsed.errors
+    if (error) throw new Error(`[scan] ${path.relative(repoRoot, file)}: ${error.message}`)
+    const visitor = new Visitor({
+      ImportDeclaration(node) { imports.add(node.source.value) },
+      ExportAllDeclaration(node) { imports.add(node.source.value) },
+      ExportNamedDeclaration(node) {
+        if (node.source) imports.add(node.source.value)
+      },
+      TSImportType(node) { imports.add(node.source.value) },
+      TSExternalModuleReference(node) { imports.add(node.expression.value) },
+    })
+    visitor.visit(parsed.program)
+  }
+  return [...imports].filter(spec => spec.startsWith('./') || spec.startsWith('../'))
+}
 
 const SOURCE_EXT = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'])
 // 测试文件不会被编进 sidecar；它们还会在子进程源码字符串里写相对仓库根的
@@ -111,27 +113,6 @@ async function* walk(dir: string): AsyncGenerator<string> {
       yield full
     }
   }
-}
-
-function resolveCandidates(importer: string, spec: string): string[] {
-  const importerDir = path.dirname(importer)
-  const base = path.resolve(importerDir, spec)
-  return [
-    base,
-    base + '.ts',
-    base + '.tsx',
-    base + '.mts',
-    base + '.cts',
-    base + '.js',
-    base + '.jsx',
-    base + '.mjs',
-    base + '.cjs',
-    base.replace(/\.(m|c)?js$/, '.ts'),
-    base.replace(/\.(m|c)?js$/, '.tsx'),
-    path.join(base, 'index.ts'),
-    path.join(base, 'index.tsx'),
-    path.join(base, 'index.js'),
-  ]
 }
 
 function pickStubPath(importer: string, spec: string): string {
@@ -163,41 +144,36 @@ async function* walkRoots(roots: string[]): AsyncGenerator<string> {
 }
 
 async function main() {
-  const missing = new Map<string, Set<string>>() // stubPath → set of importers
+  const args = process.argv.slice(2)
+  const check = args.length === 1 && args[0] === '--check'
+  if (args.length && !check) throw new Error('Usage: scan-missing-imports.ts [--check]')
+  const missing = new Map<string, Set<string>>()
   let scannedFiles = 0
 
   for await (const file of walkRoots([srcRoot, adaptersRoot])) {
     scannedFiles++
-    let contents: string
-    try {
-      contents = await readFile(file, 'utf8')
-    } catch {
-      continue
-    }
-
-    for (const pattern of IMPORT_PATTERNS) {
-      pattern.lastIndex = 0
-      let match: RegExpExecArray | null
-      while ((match = pattern.exec(contents)) !== null) {
-        const spec = match[1]!
-        if (!spec.startsWith('.')) continue
-        const candidates = resolveCandidates(file, spec)
-        let exists = false
-        for (const c of candidates) {
-          if (existsSync(c)) {
-            exists = true
-            break
-          }
-        }
-        if (exists) continue
-        const stubPath = pickStubPath(file, spec)
-        if (!missing.has(stubPath)) missing.set(stubPath, new Set())
-        missing.get(stubPath)!.add(path.relative(repoRoot, file))
+    const contents = await readFile(file, 'utf8')
+    for (const spec of relativeImports(file, contents)) {
+      try {
+        Bun.resolveSync(spec, path.dirname(file))
+        continue
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND')) throw error
       }
+      const importer = path.relative(repoRoot, file)
+      if (check) console.error(`[scan] missing import: ${importer} -> ${spec}`)
+      const stubPath = pickStubPath(file, spec)
+      const importers = missing.get(stubPath) ?? new Set<string>()
+      importers.add(importer)
+      missing.set(stubPath, importers)
     }
   }
 
   console.log(`[scan] scanned ${scannedFiles} source files`)
+  if (check) {
+    if (missing.size) process.exitCode = 1
+    return
+  }
   console.log(`[scan] missing ${missing.size} stub targets`)
 
   let createdCount = 0

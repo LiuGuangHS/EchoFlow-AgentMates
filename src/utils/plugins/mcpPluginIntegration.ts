@@ -3,6 +3,7 @@ import { expandEnvVarsInString } from '../../services/mcp/envExpansion.js'
 import {
   type McpServerConfig,
   McpServerConfigSchema,
+  McpStdioServerConfigSchema,
   type ScopedMcpServerConfig,
 } from '../../services/mcp/types.js'
 import type { LoadedPlugin, PluginError } from '../../types/plugin.js'
@@ -14,7 +15,6 @@ import {
   isMcpbSource,
   loadMcpbFile,
   loadMcpServerUserConfig,
-  type McpbLoadResult,
   type UserConfigSchema,
   type UserConfigValues,
   validateUserConfig,
@@ -26,6 +26,10 @@ import {
   substitutePluginVariables,
   substituteUserConfigVariables,
 } from './pluginOptionsStorage.js'
+
+// Tied to the actual template, so a later JSON or inline override with the
+// same server name cannot inherit a bundle's saved settings.
+const bundleOptions = new WeakMap<McpServerConfig, UserConfigSchema>()
 
 /**
  * Load MCP servers from an MCPB file
@@ -39,20 +43,17 @@ async function loadMcpServersFromMcpb(
   try {
     logForDebugging(`Loading MCP servers from MCPB: ${mcpbPath}`)
 
-    // Use plugin.repository directly - it's already in "plugin@marketplace" format
-    const pluginId = plugin.repository
-
     const result = await loadMcpbFile(
       mcpbPath,
       plugin.path,
-      pluginId,
+      getPluginStorageId(plugin),
       status => {
         logForDebugging(`MCPB [${plugin.name}]: ${status}`)
       },
     )
 
     // Check if MCPB needs user configuration
-    if ('status' in result && result.status === 'needs-config') {
+    if ('status' in result) {
       // User config needed - this is normal for unconfigured plugins
       // Don't load the MCP server yet - user can configure via /plugin menu
       logForDebugging(
@@ -63,27 +64,26 @@ async function loadMcpServersFromMcpb(
       return null
     }
 
-    // Type guard passed - result is success type
-    const successResult = result as McpbLoadResult
-
     // Use the DXT manifest name as the server name
-    const serverName = successResult.manifest.name
+    const serverName = result.manifest.name
+    if (result.manifest.user_config) {
+      bundleOptions.set(result.mcpConfig, result.manifest.user_config)
+    }
 
     // Check for server name conflicts with existing servers
     // This will be checked later when merging all servers, but we log here for debugging
     logForDebugging(
-      `Loaded MCP server "${serverName}" from MCPB (extracted to ${successResult.extractedPath})`,
+      `Loaded MCP server "${serverName}" from MCPB (extracted to ${result.extractedPath})`,
     )
 
-    return { [serverName]: successResult.mcpConfig }
+    return { [serverName]: result.mcpConfig }
   } catch (error) {
     const errorMsg = errorMessage(error)
     logForDebugging(`Failed to load MCPB ${mcpbPath}: ${errorMsg}`, {
       level: 'error',
     })
 
-    // Use plugin@repository as source (consistent with other plugin errors)
-    const source = `${plugin.name}@${plugin.repository}`
+    const source = plugin.source
 
     // Determine error type based on error message
     const isUrl = mcpbPath.startsWith('http')
@@ -295,9 +295,7 @@ export function getUnconfiguredChannels(
     return []
   }
 
-  // plugin.repository is already in "plugin@marketplace" format — same key
-  // loadMcpServerUserConfig / saveMcpServerUserConfig use.
-  const pluginId = plugin.repository
+  const pluginId = getPluginStorageId(plugin)
 
   const unconfigured: UnconfiguredChannel[] = []
   for (const channel of channels) {
@@ -318,20 +316,24 @@ export function getUnconfiguredChannels(
 }
 
 /**
- * Look up saved user config for a server, if this server is declared as a
- * channel in the plugin's manifest. Returns undefined for non-channel servers
- * or channels without a userConfig schema — resolvePluginMcpEnvironment will
- * then skip ${user_config.X} substitution for that server.
+ * Channels and bundles store server-specific settings in the same slot.
  */
-function loadChannelUserConfig(
+function loadServerUserConfig(
   plugin: LoadedPlugin,
   serverName: string,
+  bundle: UserConfigSchema | undefined,
 ): UserConfigValues | undefined {
   const channel = plugin.manifest.channels?.find(c => c.server === serverName)
-  if (!channel?.userConfig) {
-    return undefined
-  }
-  return loadMcpServerUserConfig(plugin.repository, serverName) ?? undefined
+  if (!channel?.userConfig && !bundle) return undefined
+
+  const saved = loadMcpServerUserConfig(getPluginStorageId(plugin), serverName, bundle)
+  if (!bundle) return saved ?? undefined
+
+  const validation = validateUserConfig(saved ?? {}, bundle)
+  if (!validation.valid) throw new Error(validation.errors.join(', '))
+  return Object.fromEntries(Object.entries(saved ?? {}).filter(([key]) =>
+    Object.hasOwn(bundle, key) || (channel?.userConfig && Object.hasOwn(channel.userConfig, key)),
+  ))
 }
 
 /**
@@ -376,33 +378,6 @@ export async function extractMcpServersFromPlugins(
       const servers = await loadPluginMcpServers(plugin, errors)
       if (!servers) return null
 
-      // Resolve environment variables before scoping. When a saved channel
-      // config is missing a key (plugin update added a required field, or a
-      // hand-edited settings.json), substituteUserConfigVariables throws
-      // inside resolvePluginMcpEnvironment — catch per-server so one bad
-      // config doesn't crash the whole plugin load via Promise.all.
-      const resolvedServers: Record<string, McpServerConfig> = {}
-      for (const [name, config] of Object.entries(servers)) {
-        const userConfig = buildMcpUserConfig(plugin, name)
-        try {
-          resolvedServers[name] = resolvePluginMcpEnvironment(
-            config,
-            plugin,
-            userConfig,
-            errors,
-            plugin.name,
-            name,
-          )
-        } catch (err) {
-          errors?.push({
-            type: 'generic-error',
-            source: name,
-            plugin: plugin.name,
-            error: errorMessage(err),
-          })
-        }
-      }
-
       // Store the UNRESOLVED servers on the plugin for caching
       // (Environment variables will be resolved fresh each time they're needed)
       plugin.mcpServers = servers
@@ -411,11 +386,7 @@ export async function extractMcpServersFromPlugins(
         `Loaded ${Object.keys(servers).length} MCP servers from plugin ${plugin.name}`,
       )
 
-      return addPluginScopeToServers(
-        resolvedServers,
-        plugin.name,
-        plugin.source,
-      )
+      return resolvePluginServers(plugin, servers, errors)
     }),
   )
 
@@ -430,8 +401,8 @@ export async function extractMcpServersFromPlugins(
 
 /**
  * Build the userConfig map for a single MCP server by merging the plugin's
- * top-level manifest.userConfig values with the channel-specific per-server
- * config (assistant-mode channels). Channel-specific wins on collision so
+ * top-level manifest.userConfig values with the per-server configuration
+ * from channels or bundles. Server-specific settings win on collision so
  * plugins that declare the same key at both levels get the more specific value.
  *
  * Returns undefined when neither source has anything — resolvePluginMcpEnvironment
@@ -440,6 +411,7 @@ export async function extractMcpServersFromPlugins(
 function buildMcpUserConfig(
   plugin: LoadedPlugin,
   serverName: string,
+  config: McpServerConfig,
 ): UserConfigValues | undefined {
   // Gate on manifest.userConfig. loadPluginOptions always returns at least {}
   // (it spreads two `?? {}` fallbacks), so without this guard topLevel is never
@@ -451,10 +423,19 @@ function buildMcpUserConfig(
   const topLevel = plugin.manifest.userConfig
     ? loadPluginOptions(getPluginStorageId(plugin))
     : undefined
-  const channelSpecific = loadChannelUserConfig(plugin, serverName)
+  const bundle = bundleOptions.get(config)
+  const serverSpecific = loadServerUserConfig(plugin, serverName, bundle)
 
-  if (!topLevel && !channelSpecific) return undefined
-  return { ...topLevel, ...channelSpecific }
+  if (!topLevel && !serverSpecific) return undefined
+  const values = { ...topLevel, ...serverSpecific }
+  // MCPB leaves unsupplied placeholders in the template. Fill only declared
+  // optional fields after both lookups, so undeclared references still fail.
+  if (bundle) {
+    for (const [key, field] of Object.entries(bundle)) {
+      if (!field.required && values[key] === undefined) values[key] = field.default ?? ''
+    }
+  }
+  return values
 }
 
 /**
@@ -473,17 +454,15 @@ export function resolvePluginMcpEnvironment(
   const allMissingVars: string[] = []
 
   const resolveValue = (value: string): string => {
-    // First substitute plugin-specific variables
-    let resolved = substitutePluginVariables(value, plugin)
-
-    // Then substitute user config variables if provided
-    if (userConfig) {
-      resolved = substituteUserConfigVariables(resolved, userConfig)
-    }
-
-    // Finally expand general environment variables
-    // This is done last so plugin-specific and user config vars take precedence
-    const { expanded, missingVars } = expandEnvVarsInString(resolved)
+    const { expanded, missingVars } = expandEnvVarsInString(value, placeholder => {
+      if (userConfig && placeholder.startsWith('${user_config.')) {
+        return substituteUserConfigVariables(placeholder, userConfig)
+      }
+      if (placeholder === '${CLAUDE_PLUGIN_ROOT}' || placeholder === '${CLAUDE_PLUGIN_DATA}') {
+        return substitutePluginVariables(placeholder, plugin)
+      }
+      return undefined
+    })
     allMissingVars.push(...missingVars)
 
     return expanded
@@ -520,7 +499,10 @@ export function resolvePluginMcpEnvironment(
       }
       stdioConfig.env = resolvedEnv
 
-      resolved = stdioConfig
+      // Substitution can empty a command that was nonempty in the template.
+      resolved = bundleOptions.has(config)
+        ? McpStdioServerConfigSchema().parse(stdioConfig)
+        : stdioConfig
       break
     }
 
@@ -601,16 +583,19 @@ export async function getPluginMcpServers(
     return undefined
   }
 
-  // Resolve environment variables. Same per-server try/catch as
-  // extractMcpServersFromPlugins above: a partial saved channel config
-  // (plugin update added a required field) would make
-  // substituteUserConfigVariables throw inside resolvePluginMcpEnvironment,
-  // and this function runs inside Promise.all at config.ts:911 — one
-  // uncaught throw crashes all plugin MCP loading.
+  return resolvePluginServers(plugin, servers, errors)
+}
+
+function resolvePluginServers(
+  plugin: LoadedPlugin,
+  servers: Record<string, McpServerConfig>,
+  errors: PluginError[],
+): Record<string, ScopedMcpServerConfig> {
+  // A stale or incomplete configuration must only affect its own server.
   const resolvedServers: Record<string, McpServerConfig> = {}
   for (const [name, config] of Object.entries(servers)) {
-    const userConfig = buildMcpUserConfig(plugin, name)
     try {
+      const userConfig = buildMcpUserConfig(plugin, name, config)
       resolvedServers[name] = resolvePluginMcpEnvironment(
         config,
         plugin,
@@ -620,7 +605,7 @@ export async function getPluginMcpServers(
         name,
       )
     } catch (err) {
-      errors?.push({
+      errors.push({
         type: 'generic-error',
         source: name,
         plugin: plugin.name,

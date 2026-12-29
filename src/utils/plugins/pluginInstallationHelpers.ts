@@ -6,7 +6,7 @@
  */
 
 import { randomBytes } from 'crypto'
-import { rename, rm } from 'fs/promises'
+import { rename, rm, stat } from 'fs/promises'
 import { dirname, join, resolve, sep } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -74,6 +74,14 @@ export function getCurrentTimestamp(): string {
   return new Date().toISOString()
 }
 
+/** A marketplace can be a checkout or a standalone manifest file. */
+export async function getMarketplaceDirectory(installLocation: string): Promise<string> {
+  const status = await stat(installLocation)
+  if (status.isDirectory()) return installLocation
+  if (status.isFile()) return dirname(installLocation)
+  throw new Error(`Marketplace location is not a file or directory: ${installLocation}`)
+}
+
 /**
  * Validate that a resolved path stays within a base directory.
  * Prevents path traversal attacks where malicious paths like './../../../etc/passwd'
@@ -132,16 +140,12 @@ export async function cacheAndRegisterPlugin(
   projectPath?: string,
   localSourcePath?: string,
 ): Promise<string> {
-  // For local plugins, we need the resolved absolute path
-  // Cast to PluginSource since cachePlugin handles any string path at runtime
   const source: PluginSource =
     typeof entry.source === 'string' && localSourcePath
-      ? (localSourcePath as PluginSource)
+      ? localSourcePath
       : entry.source
 
-  const cacheResult = await cachePlugin(source, {
-    manifest: entry as PluginMarketplaceEntry,
-  })
+  const cacheResult = await cachePlugin(source, { manifest: entry })
 
   // For local plugins, use the original source path for Git SHA calculation
   // because the cached temp directory doesn't have .git (it's copied from a
@@ -318,6 +322,9 @@ export function formatResolutionError(
       return `Dependency "${r.dependency}" (required by ${r.requiredBy}) is in ${where}, which is not in the allowlist — cross-marketplace dependencies are blocked by default. Install it manually first.${hint}`
     }
     case 'not-found': {
+      if (r.missing === r.requiredBy) {
+        return `Plugin "${r.missing}" not found in any configured marketplace`
+      }
       const { marketplace: depMkt } = parsePluginIdentifier(r.missing)
       return depMkt
         ? `Dependency "${r.missing}" (required by ${r.requiredBy}) not found. Is the "${depMkt}" marketplace added?`
@@ -367,16 +374,12 @@ export async function installResolvedPlugin({
   }
 
   // ── Resolve dependency closure ──
-  // depInfo caches marketplace lookups so the materialize loop doesn't
-  // re-fetch. Seed the root if the caller gave us its install location.
+  // Resolve the root before writing enabledPlugins. A stale discovery result
+  // must not leave an enabled entry when its marketplace is no longer available.
   const depInfo = new Map<
     string,
     { entry: PluginMarketplaceEntry; marketplaceInstallLocation: string }
   >()
-  // Without this guard, a local-source root with undefined
-  // marketplaceInstallLocation falls through: depInfo isn't seeded, the
-  // materialize loop's `if (!info) continue` skips the root, and the user
-  // sees "Successfully installed" while nothing is cached.
   if (isLocalPluginSource(entry.source) && !marketplaceInstallLocation) {
     return {
       ok: false,
@@ -384,8 +387,11 @@ export async function installResolvedPlugin({
       pluginName: entry.name,
     }
   }
-  if (marketplaceInstallLocation) {
-    depInfo.set(pluginId, { entry, marketplaceInstallLocation })
+  const rootLocation =
+    marketplaceInstallLocation ??
+    (await getPluginById(pluginId))?.marketplaceInstallLocation
+  if (rootLocation) {
+    depInfo.set(pluginId, { entry, marketplaceInstallLocation: rootLocation })
   }
 
   const rootMarketplace = parsePluginIdentifier(pluginId).marketplace
@@ -398,8 +404,7 @@ export async function installResolvedPlugin({
   const resolution = await resolveDependencyClosure(
     pluginId,
     async id => {
-      if (depInfo.has(id)) return depInfo.get(id)!.entry
-      if (id === pluginId) return entry
+      if (id === pluginId) return depInfo.get(id)?.entry ?? null
       const info = await getPluginById(id)
       if (info) depInfo.set(id, info)
       return info?.entry ?? null
@@ -407,7 +412,7 @@ export async function installResolvedPlugin({
     getEnabledPluginIdsForScope(settingSource),
     allowedCrossMarketplaces,
   )
-  if (!resolution.ok) {
+  if (resolution.ok === false) {
     return { ok: false, reason: 'resolution-failed', resolution }
   }
 
@@ -446,20 +451,14 @@ export async function installResolvedPlugin({
   // ── Materialize: cache each closure member ──
   const projectPath = scope !== 'user' ? getCwd() : undefined
   for (const id of resolution.closure) {
-    let info = depInfo.get(id)
-    // Root wasn't pre-seeded (caller didn't pass marketplaceInstallLocation
-    // for a non-local source). Fetch now; it's needed for the cache write.
-    if (!info && id === pluginId) {
-      const mktLocation = (await getPluginById(id))?.marketplaceInstallLocation
-      if (mktLocation) info = { entry, marketplaceInstallLocation: mktLocation }
-    }
-    if (!info) continue
+    const info = depInfo.get(id)
+    if (!info) throw new Error(`Missing resolved marketplace entry for "${id}"`)
 
     let localSourcePath: string | undefined
     const { source } = info.entry
     if (isLocalPluginSource(source)) {
       localSourcePath = validatePathWithinBase(
-        info.marketplaceInstallLocation,
+        await getMarketplaceDirectory(info.marketplaceInstallLocation),
         source,
       )
     }
@@ -514,8 +513,9 @@ export async function installPluginFromMarketplace({
     // Look up the marketplace install location for local-source plugins.
     // Without this, plugins with relative-path sources fail from the
     // interactive UI path (/plugin install) even though the CLI path works.
-    const pluginInfo = await getPluginById(pluginId)
-    const marketplaceInstallLocation = pluginInfo?.marketplaceInstallLocation
+    const marketplaceInstallLocation = isLocalPluginSource(entry.source)
+      ? (await getPluginById(pluginId))?.marketplaceInstallLocation
+      : undefined
 
     const result = await installResolvedPlugin({
       pluginId,
@@ -524,7 +524,7 @@ export async function installPluginFromMarketplace({
       marketplaceInstallLocation,
     })
 
-    if (!result.ok) {
+    if (result.ok === false) {
       switch (result.reason) {
         case 'local-source-no-location':
           return {

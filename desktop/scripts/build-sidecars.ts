@@ -46,11 +46,10 @@ const bunTarget = mapTargetTripleToBun(targetTriple)
 // Required native checks must never fetch executables from the public network.
 await assertPreparedCloudflared({ desktopRoot, targetTriple })
 
-// 编译前先扫一遍 src/ 把所有缺失的 ant-internal 模块在磁盘上 stub 出来。
-// 见 desktop/scripts/scan-missing-imports.ts。
+// Keep packaging read-only with respect to source files, including gated imports.
 console.log('[build-sidecars] scanning for missing imports...')
 const scanProc = Bun.spawn(
-  ['bun', 'run', path.join(desktopRoot, 'scripts/scan-missing-imports.ts')],
+  ['bun', 'run', path.join(desktopRoot, 'scripts/scan-missing-imports.ts'), '--check'],
   { cwd: repoRoot, stdout: 'inherit', stderr: 'inherit' },
 )
 const scanExit = await scanProc.exited
@@ -248,7 +247,6 @@ async function compileExecutable({
       '@anthropic-ai/vertex-sdk',
       '@azure/identity',
       // ant-internal / 可选工具
-      '@anthropic-ai/mcpb',
       'sharp',
       'react-devtools-core',
     ],

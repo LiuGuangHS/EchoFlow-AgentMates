@@ -872,7 +872,7 @@ describe.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'darwin')('
  * app while every other check stayed green — so this exercises the real binary.
  */
 describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar adapters mode', () => {
-  async function runAdaptersMode(args: string[], expectedCode: 1 | 2): Promise<string> {
+  async function runAdaptersMode(args: string[], expectedCode: 1 | 2, forceNoSimd = false): Promise<string> {
     const desktopRoot = path.resolve(import.meta.dirname, '..')
     const repoRoot = path.resolve(import.meta.dirname, '../..')
     const executable = resolveSidecarExecutable(desktopRoot, resolveHostTriple())
@@ -884,7 +884,10 @@ describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar adapters mode', 
     const configDir = joinPath(rootDir, 'storage')
     try {
       const child = spawn(executable, ['adapters', '--app-root', repoRoot, ...args], {
-        env: controlledSidecarEnvironment(rootDir, configDir, 'compiled-adapter-fixture-token'),
+        env: {
+          ...controlledSidecarEnvironment(rootDir, configDir, 'compiled-adapter-fixture-token'),
+          ...(forceNoSimd && { BAILEYS_CORE_FORCE_NOSIMD: '1' }),
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
       }) as ChildProcessWithoutNullStreams
 
@@ -917,6 +920,11 @@ describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar adapters mode', 
     }
     expect(output).not.toContain('ignoring unknown arg')
     expect(output).toContain('no adapter could be started')
+  }, 60_000)
+
+  it('loads the embedded WhatsApp runtime on hosts without SIMD', async () => {
+    const output = await runAdaptersMode(['--whatsapp'], 1, true)
+    expect(output).toContain('--whatsapp requested but no QR-linked WhatsApp account found')
   }, 60_000)
 
   it('rejects an invocation with no adapter flag at all', async () => {

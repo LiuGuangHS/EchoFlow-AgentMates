@@ -3,7 +3,10 @@ import { mkdtemp, mkdir, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { setInlinePlugins } from '../../bootstrap/state.js'
+import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
+import { getEmptyToolPermissionContext, type ToolUseContext } from '../../Tool.js'
 import { getCommandName } from '../../types/command.js'
+import { createFileStateCacheWithSizeLimit } from '../fileStateCache.js'
 import { clearPluginCache } from './pluginLoader.js'
 import { getPluginSkills } from './loadPluginCommands.js'
 
@@ -94,7 +97,6 @@ test('lean plugin skills cannot grant shell interpolation permissions', async ()
   const { spyOn } = await import('bun:test')
   const shell = await import('../promptShellExecution.js')
   const { setAgentProfile } = await import('../agentProfile.js')
-  const { getEmptyToolPermissionContext } = await import('../../Tool.js')
   const captured: unknown[] = []
   const execute = spyOn(shell, 'executeShellCommandsInPrompt').mockImplementation(async (text, context) => {
     captured.push(context.getAppState().toolPermissionContext.alwaysAllowRules.command)
@@ -111,14 +113,33 @@ test('lean plugin skills cannot grant shell interpolation permissions', async ()
     getPluginSkills.cache?.clear?.()
     const skill = (await getPluginSkills()).find(command => command.name === 'lean-fixture:fixture')
     if (skill?.type !== 'prompt') throw new Error('missing fixture skill')
-    const permissions = getEmptyToolPermissionContext()
-    permissions.alwaysAllowRules.command = ['Read']
-    const context = { getAppState: () => ({ toolPermissionContext: permissions }) } as import('../../Tool.js').ToolUseContext
+    const permissions = {
+      ...getEmptyToolPermissionContext(),
+      alwaysAllowRules: { command: ['Read'] },
+    }
+    let state: AppState = { ...getDefaultAppState(), toolPermissionContext: permissions }
+    const context: ToolUseContext = {
+      options: {
+        mainLoopModel: 'test-model', agentDefinitions: state.agentDefinitions,
+        commands: [skill], tools: [], mcpClients: [], mcpResources: {},
+        thinkingConfig: { type: 'disabled' }, isNonInteractiveSession: true, debug: false, verbose: false,
+      },
+      getAppState: () => state,
+      setAppState: update => { state = update(state) },
+      abortController: new AbortController(),
+      readFileState: createFileStateCacheWithSizeLimit(),
+      messages: [],
+      setInProgressToolUseIDs: () => {},
+      setResponseLength: () => {},
+      updateFileHistoryState: () => {},
+      updateAttributionState: () => {},
+    }
     setAgentProfile('lean')
     await skill.getPromptForCommand('', context)
     setAgentProfile('standard')
     await skill.getPromptForCommand('', context)
     expect(captured).toEqual([['Read'], ['Bash(*)']])
+    expect(permissions.alwaysAllowRules.command).toEqual(['Read'])
   } finally {
     setAgentProfile('standard')
     execute.mockRestore()

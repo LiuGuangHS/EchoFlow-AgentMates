@@ -1,8 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import { DesktopSettings as Settings } from '../pages/Settings'
+import { ApiError } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
+import { pluginsApi } from '../api/plugins'
+import { PluginList } from '../components/plugins/PluginList'
+import type { PluginSummary } from '../types/plugin'
 import { usePluginStore } from '../stores/pluginStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -130,6 +135,286 @@ const noop = vi.fn()
 function switchToPluginsTab() {
   fireEvent.click(screen.getByText('Plugins'))
 }
+
+describe('PluginList batch actions', () => {
+  const cwd = '/workspace/project'
+  const session = {
+    id: 'session-1', title: 'Fixture', projectPath: cwd, workDir: cwd, workDirExists: true,
+    createdAt: '2026-04-20T00:00:00.000Z', modifiedAt: '2026-04-20T00:00:00.000Z', messageCount: 1,
+  }
+  const toast = vi.fn()
+  const originalToast = useUIStore.getState().addToast
+  let rows: PluginSummary[]
+
+  function plugin(name: string, overrides: Partial<PluginSummary> = {}): PluginSummary {
+    return {
+      name, id: name + '@fixture', marketplace: 'fixture', scope: 'project',
+      enabled: false, hasErrors: false, isBuiltin: false, errors: [],
+      componentCounts: { commands: 0, agents: 0, skills: 0, hooks: 0, mcpServers: 0, lspServers: 0 },
+      ...overrides,
+    }
+  }
+
+  function list() {
+    return {
+      plugins: rows, marketplaces: [],
+      summary: { total: rows.length, enabled: rows.filter(row => row.enabled).length, errorCount: 0, marketplaceCount: 0 },
+    }
+  }
+
+  const applied = {
+    ok: true as const,
+    summary: { enabled: 1, disabled: 0, skills: 1, agents: 0, hooks: 0, mcpServers: 0, lspServers: 0, errors: 0 },
+    session: { applied: true, commands: 1, agents: 0, plugins: 1, mcpServers: 0, errors: 0 },
+  }
+
+  beforeEach(() => {
+    rows = [plugin('x'), plugin('y')]
+    toast.mockClear()
+    useSettingsStore.setState({ locale: 'en' })
+    useUIStore.setState({ addToast: toast })
+    useSessionStore.setState({ activeSessionId: session.id, sessions: [session, { ...session, id: 'session-2' }] })
+    usePluginStore.setState(usePluginStore.getInitialState(), true)
+    vi.spyOn(pluginsApi, 'list').mockImplementation(async () => list())
+    vi.spyOn(pluginsApi, 'enable').mockResolvedValue({ ok: true, message: 'enabled' })
+    vi.spyOn(pluginsApi, 'disable').mockResolvedValue({ ok: true, message: 'disabled' })
+    vi.spyOn(pluginsApi, 'reload').mockResolvedValue(applied)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    useUIStore.setState({ addToast: originalToast })
+    usePluginStore.setState(usePluginStore.getInitialState(), true)
+    useSessionStore.setState({ activeSessionId: null, sessions: [] })
+  })
+
+  async function confirmSelection(action: 'Enable' | 'Disable' = 'Enable') {
+    render(<PluginList />)
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Select x' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select y' }))
+    fireEvent.click(screen.getByRole('button', { name: action + ' selected' }))
+    return screen.getByRole('button', { name: action })
+  }
+
+  it.each(['scope', 'missing', 'enabled', 'installation', 'project', 'session', 'session round trip', 'connection'])(
+    'invalidates the whole confirmation after a change of %s',
+    async change => {
+      const original = await confirmSelection()
+      await act(async () => {
+        if (change === 'connection') {
+          endConnection()
+        } else if (change === 'project') {
+          useSessionStore.setState({ sessions: [{ ...session, workDir: '/other' }] })
+        } else if (change.startsWith('session')) {
+          useSessionStore.setState({ activeSessionId: 'session-2' })
+          if (change === 'session round trip') useSessionStore.setState({ activeSessionId: session.id })
+        } else {
+          if (change === 'scope') rows = [plugin('x', { scope: 'user' }), plugin('y')]
+          if (change === 'missing') rows = [plugin('y')]
+          if (change === 'enabled') rows = [plugin('x', { enabled: true }), plugin('y')]
+          if (change === 'installation') rows = [plugin('x', { installPath: '/other-copy' }), plugin('y')]
+          await usePluginStore.getState().fetchPlugins(cwd)
+        }
+      })
+      const confirm = screen.queryByRole('button', { name: 'Enable' })
+      await act(async () => { fireEvent.click(confirm ?? original) })
+      expect(pluginsApi.enable).not.toHaveBeenCalled()
+      expect(pluginsApi.disable).not.toHaveBeenCalled()
+      expect(pluginsApi.reload).not.toHaveBeenCalled()
+      expect(confirm).toBeNull()
+      if (change !== 'missing') expect(screen.getByRole('checkbox', { name: 'Select x' })).not.toBeChecked()
+    },
+  )
+
+  it('never selects read-only scopes or builtin plugins returned with a user scope', async () => {
+    rows = [plugin('x'), plugin('managed', { scope: 'managed' }), plugin('builtin', { scope: 'builtin' }),
+      plugin('legacy', { isBuiltin: true, scope: 'user' })]
+    render(<PluginList />)
+    expect(await screen.findAllByRole('checkbox')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Enable selected' })).toBeDisabled()
+  })
+
+  it('does not resurrect confirmation when a project installation changes scope and back in one render', async () => {
+    await confirmSelection()
+    act(() => {
+      usePluginStore.setState({ plugins: [plugin('x', { scope: 'user' }), plugin('y')] })
+      usePluginStore.setState({ plugins: rows })
+    })
+    expect(screen.queryByRole('button', { name: 'Enable' })).toBeNull()
+    expect(screen.getByRole('checkbox', { name: 'Select x' })).not.toBeChecked()
+    expect(pluginsApi.enable).not.toHaveBeenCalled()
+  })
+
+  async function submit(button: HTMLElement) {
+    await act(async () => { fireEvent.click(button) })
+    await waitFor(() => expect(usePluginStore.getState().isApplying).toBe(false))
+  }
+
+  it('requires a fresh confirmation after recovering from a failed list refresh', async () => {
+    await confirmSelection()
+    vi.mocked(pluginsApi.list).mockRejectedValueOnce(new Error('list offline'))
+    await act(() => usePluginStore.getState().fetchPlugins(cwd))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByRole('checkbox', { name: 'Select x' })).toBeChecked()
+    expect(screen.queryByRole('button', { name: 'Enable' })).toBeNull()
+    expect(pluginsApi.enable).not.toHaveBeenCalled()
+    expect(pluginsApi.reload).not.toHaveBeenCalled()
+  })
+
+  it('keeps the refused item after a failed refresh and never resubmits the accepted prefix', async () => {
+    const button = await confirmSelection()
+    vi.mocked(pluginsApi.enable).mockResolvedValueOnce({ ok: true, message: 'saved' })
+      .mockRejectedValueOnce(new ApiError(400, { message: 'refused y' }))
+    vi.mocked(pluginsApi.list).mockRejectedValueOnce(new Error('list offline'))
+    await submit(button)
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByRole('checkbox', { name: 'Select x' })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Select y' })).toBeChecked()
+    expect(pluginsApi.enable).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Enable selected' }))
+    await submit(screen.getByRole('button', { name: 'Enable' }))
+    expect(vi.mocked(pluginsApi.enable).mock.calls.map(([target]) => target.id)).toEqual(['x@fixture', 'y@fixture', 'y@fixture'])
+  })
+
+  it.each(['Enable', 'Disable'] as const)('%s retries only the rejected target after a failed reload', async action => {
+    const enabled = action === 'Disable'
+    rows = [plugin('x', { enabled, scope: 'user' }), plugin('y', { enabled, scope: 'local' })]
+    const write = vi.mocked(enabled ? pluginsApi.disable : pluginsApi.enable)
+    write.mockResolvedValueOnce({ ok: true, message: 'saved' })
+      .mockRejectedValueOnce(new ApiError(400, { message: 'refused y' }))
+    vi.mocked(pluginsApi.reload).mockRejectedValueOnce(new Error('runtime offline'))
+    await submit(await confirmSelection(action))
+
+    expect(write.mock.calls.map(([target]) => target.id)).toEqual(['x@fixture', 'y@fixture'])
+    expect(screen.getByRole('checkbox', { name: 'Select x' })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Select y' })).toBeChecked()
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', message: expect.stringContaining('refused y') }))
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'warning', message: expect.stringContaining('runtime offline') }))
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }))
+
+    fireEvent.click(screen.getByRole('button', { name: action + ' selected' }))
+    await submit(screen.getByRole('button', { name: action }))
+    expect(write.mock.calls.map(([target]) => target)).toEqual([
+      { id: 'x@fixture', scope: 'user', cwd: undefined },
+      { id: 'y@fixture', scope: 'local', cwd },
+      { id: 'y@fixture', scope: 'local', cwd },
+    ])
+    expect(pluginsApi.reload).toHaveBeenCalledTimes(2)
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'success' }))
+  })
+
+  it.each(['Enable', 'Disable'] as const)('%s reads back a lost response and keeps only unsent items selected', async action => {
+    const enabled = action === 'Disable'
+    rows = [plugin('x', { enabled }), plugin('y', { enabled })]
+    const write = vi.mocked(enabled ? pluginsApi.disable : pluginsApi.enable)
+    write.mockImplementationOnce(async () => {
+      rows = [plugin('x', { enabled: !enabled }), plugin('y', { enabled })]
+      throw new TypeError('lost response')
+    })
+    await submit(await confirmSelection(action))
+    expect(pluginsApi.list).toHaveBeenCalledTimes(2)
+    expect(usePluginStore.getState().plugins[0]?.enabled).toBe(!enabled)
+    expect(screen.getByRole('checkbox', { name: 'Select x' })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Select y' })).toBeChecked()
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'warning' }))
+    fireEvent.click(screen.getByRole('button', { name: action + ' selected' }))
+    await submit(screen.getByRole('button', { name: action }))
+    expect(write.mock.calls.map(([target]) => target.id)).toEqual(['x@fixture', 'y@fixture'])
+  })
+
+  it('never includes an unknown result in a retry even if the list still shows the old state', async () => {
+    vi.mocked(pluginsApi.enable).mockRejectedValueOnce(new Error('Request timed out'))
+    await submit(await confirmSelection())
+    expect(screen.getByRole('checkbox', { name: 'Select x' })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Select y' })).toBeChecked()
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'warning' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Enable selected' }))
+    await submit(screen.getByRole('button', { name: 'Enable' }))
+    expect(vi.mocked(pluginsApi.enable).mock.calls.map(([target]) => target.id)).toEqual(['x@fixture', 'y@fixture'])
+  })
+
+  it('reads after a lost second response and a failed reload without offering either item for retry', async () => {
+    vi.mocked(pluginsApi.enable).mockResolvedValueOnce({ ok: true, message: 'saved' })
+      .mockRejectedValueOnce(new ApiError(502, 'gateway closed'))
+    vi.mocked(pluginsApi.reload).mockRejectedValueOnce(new Error('reload offline'))
+    await submit(await confirmSelection())
+    expect(pluginsApi.list).toHaveBeenCalledTimes(2)
+    expect(pluginsApi.reload).toHaveBeenCalledTimes(1)
+    expect(pluginsApi.enable).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('button', { name: 'Enable selected' })).toBeDisabled()
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'warning', message: expect.stringContaining('y@fixture') }))
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'warning', message: expect.stringContaining('reload offline') }))
+  })
+
+  it('checks the session receipt when explicitly applying changes without replaying a configuration write', async () => {
+    vi.mocked(pluginsApi.reload).mockResolvedValueOnce({
+      ...applied, session: { ...applied.session, applied: false, reason: 'failed', error: 'chat offline' },
+    })
+    render(<PluginList />)
+    await submit(await screen.findByRole('button', { name: 'Apply changes' }))
+    expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'warning', message: expect.stringContaining('chat offline') }))
+    expect(pluginsApi.enable).not.toHaveBeenCalled()
+    expect(pluginsApi.disable).not.toHaveBeenCalled()
+    expect(pluginsApi.reload).toHaveBeenCalledExactlyOnceWith(cwd, session.id)
+  })
+
+  it.each(['reload', 'invalid receipt', 'session', 'not running', 'missing receipt', 'plugin errors', 'session errors', 'list'])(
+    'warns after a saved batch with a failed or incomplete %s',
+    async kind => {
+      const button = await confirmSelection()
+      const reload = vi.mocked(pluginsApi.reload)
+      if (kind === 'reload') reload.mockRejectedValueOnce(new Error('runtime offline'))
+      if (kind === 'invalid receipt') reload.mockResolvedValueOnce({ ...applied, ok: false } as unknown as typeof applied)
+      if (kind === 'list') vi.mocked(pluginsApi.list).mockRejectedValueOnce(new Error('list offline'))
+      if (kind === 'session') reload.mockResolvedValueOnce({
+        ...applied, session: { ...applied.session, applied: false, reason: 'failed', error: 'session refused' },
+      })
+      if (kind === 'not running') reload.mockResolvedValueOnce({
+        ...applied, session: { ...applied.session, applied: false, reason: 'not_running' },
+      })
+      if (kind === 'missing receipt') reload.mockResolvedValueOnce({ ok: true, summary: applied.summary })
+      if (kind === 'plugin errors') reload.mockResolvedValueOnce({ ...applied, summary: { ...applied.summary, errors: 1 } })
+      if (kind === 'session errors') reload.mockResolvedValueOnce({ ...applied, session: { ...applied.session, errors: 1 } })
+      await submit(button)
+      expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'success' }))
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'warning', message: expect.stringContaining('Enabled') }))
+      if (kind === 'list') {
+        fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+        await screen.findByRole('checkbox', { name: 'Select x' })
+      }
+      expect(screen.getByRole('button', { name: 'Enable selected' })).toBeDisabled()
+      expect(pluginsApi.enable).toHaveBeenCalledTimes(2)
+      expect(reload).toHaveBeenCalledTimes(1)
+      expect(reload).toHaveBeenCalledWith(cwd, session.id)
+    },
+  )
+
+  it('permits a clean reload without a session receipt when no chat is selected', async () => {
+    useSessionStore.setState({ activeSessionId: null })
+    rows = [plugin('x', { scope: 'user' }), plugin('y', { scope: 'user' })]
+    vi.mocked(pluginsApi.reload).mockResolvedValueOnce({ ok: true, summary: applied.summary })
+    await submit(await confirmSelection())
+    expect(pluginsApi.reload).toHaveBeenCalledWith(undefined, undefined)
+    expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'success' }))
+  })
+
+  it('keeps the accepted session target and drops a late toast after switching chats', async () => {
+    let finish!: () => void
+    vi.mocked(pluginsApi.enable).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ ok: true, message: 'saved' })
+    }))
+    fireEvent.click(await confirmSelection())
+    await waitFor(() => expect(pluginsApi.enable).toHaveBeenCalledTimes(1))
+    await act(async () => {
+      useSessionStore.setState({ activeSessionId: 'session-2' })
+      finish()
+    })
+    await waitFor(() => expect(usePluginStore.getState().isApplying).toBe(false))
+    expect(pluginsApi.reload).toHaveBeenCalledExactlyOnceWith(cwd, session.id)
+    expect(toast).not.toHaveBeenCalled()
+  })
+})
 
 describe('Settings > Plugins tab', () => {
   beforeEach(() => {

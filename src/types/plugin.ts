@@ -77,6 +77,7 @@ export type PluginComponent =
   | 'skills'
   | 'hooks'
   | 'output-styles'
+  | 'workflows'
 
 /**
  * Discriminated union of plugin error types.

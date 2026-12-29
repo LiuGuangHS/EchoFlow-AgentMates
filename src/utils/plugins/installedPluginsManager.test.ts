@@ -12,6 +12,7 @@ import {
   migrateToSinglePluginFile,
   resetMigrationState,
 } from './installedPluginsManager.js'
+import type { InstalledPluginsFileV2 } from './schemas.js'
 
 describe('deletePluginCache', () => {
   let tempDir: string
@@ -118,8 +119,15 @@ describe('deletePluginCache', () => {
     const pluginsDir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'plugins')
     const registry = path.join(pluginsDir, 'installed_plugins.json')
     const pluginId = 'versionless-plugin@preserved-market'
-    const entry = { scope: 'user', installPath: path.join(tempDir, 'existing'), futureInstallation: { keep: true } }
-    const data = { version: 2, plugins: { [pluginId]: [entry] } }
+    const data: InstalledPluginsFileV2 = {
+      version: 2,
+      futureRegistry: { keep: true },
+      plugins: {
+        [pluginId]: [{
+          scope: 'user', installPath: path.join(tempDir, 'existing'), futureInstallation: { keep: true },
+        }],
+      },
+    }
     await fs.mkdir(pluginsDir, { recursive: true })
     const contents = JSON.stringify(data)
     await fs.writeFile(registry, contents)

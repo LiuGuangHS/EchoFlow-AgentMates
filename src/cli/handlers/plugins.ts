@@ -215,28 +215,16 @@ export async function pluginListHandler(options: {
 
       // Find loading errors for this plugin
       const pluginName = parsePluginIdentifier(pluginId).name
-      const pluginErrors = loadErrors
-        .filter(
-          e =>
-            e.source === pluginId || ('plugin' in e && e.plugin === pluginName),
-        )
-        .map(getPluginErrorMessage)
+      const pluginErrors = loadErrors.filter(
+        e => e.source === pluginId || ('plugin' in e && e.plugin === pluginName),
+      )
+      const loadedPlugin = loadedPluginMap.get(pluginId)
+      const servers = loadedPlugin && (
+        loadedPlugin.mcpServers ?? await loadPluginMcpServers(loadedPlugin, pluginErrors)
+      )
+      const messages = pluginErrors.map(getPluginErrorMessage)
 
       for (const installation of installations) {
-        // Try to find the loaded plugin to get MCP servers
-        const loadedPlugin = loadedPluginMap.get(pluginId)
-        let mcpServers: Record<string, unknown> | undefined
-
-        if (loadedPlugin) {
-          // Load MCP servers if not already cached
-          const servers =
-            loadedPlugin.mcpServers ||
-            (await loadPluginMcpServers(loadedPlugin))
-          if (servers && Object.keys(servers).length > 0) {
-            mcpServers = servers
-          }
-        }
-
         plugins.push({
           id: pluginId,
           version: installation.version || 'unknown',
@@ -246,8 +234,8 @@ export async function pluginListHandler(options: {
           installedAt: installation.installedAt,
           lastUpdated: installation.lastUpdated,
           projectPath: installation.projectPath,
-          mcpServers,
-          errors: pluginErrors.length > 0 ? pluginErrors : undefined,
+          mcpServers: servers && Object.keys(servers).length > 0 ? servers : undefined,
+          errors: messages.length > 0 ? messages : undefined,
         })
       }
     }
@@ -261,12 +249,10 @@ export async function pluginListHandler(options: {
     // (pluginLoader.ts loadInlinePlugins), so e.source !== p.source when
     // a dev checkout dir like ~/code/my-fork/ has manifest name 'cool-plugin'.
     for (const p of inlinePlugins) {
-      const servers = p.mcpServers || (await loadPluginMcpServers(p))
-      const pErrors = inlineLoadErrors
-        .filter(
-          e => e.source === p.source || ('plugin' in e && e.plugin === p.name),
-        )
-        .map(getPluginErrorMessage)
+      const pErrors = inlineLoadErrors.filter(
+        e => e.source === p.source || ('plugin' in e && e.plugin === p.name),
+      )
+      const servers = p.mcpServers ?? await loadPluginMcpServers(p, pErrors)
       plugins.push({
         id: p.source,
         version: p.manifest.version ?? 'unknown',
@@ -275,7 +261,7 @@ export async function pluginListHandler(options: {
         installPath: p.path,
         mcpServers:
           servers && Object.keys(servers).length > 0 ? servers : undefined,
-        errors: pErrors.length > 0 ? pErrors : undefined,
+        errors: pErrors.length > 0 ? pErrors.map(getPluginErrorMessage) : undefined,
       })
     }
     // Path-level inline failures (--plugin-dir /nonexistent): no LoadedPlugin
