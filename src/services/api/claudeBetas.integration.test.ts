@@ -173,7 +173,7 @@ for (const { enabled, disableBetas } of [
       apiFormat: 'anthropic',
       runtimeKind: 'anthropic_compatible',
       models: { main: model, haiku: model, sonnet: model, opus: model },
-      model1mSupport: { main: enabled, haiku: enabled, sonnet: enabled, opus: enabled },
+      model1mSupport: { main: enabled, fable: false, haiku: enabled, sonnet: enabled, opus: enabled },
       modelContextWindows: { [model]: 1_000_000 },
       disableExperimentalBetas: disableBetas,
     }

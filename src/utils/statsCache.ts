@@ -19,7 +19,8 @@ import type {
 
 // v9 deduplicates usage copied between a parent and its workers. Earlier
 // aggregate-only caches lack request identities and must be rebuilt from transcripts.
-export const STATS_CACHE_VERSION = 10
+// v11 recovers provider cache-write totals masked by empty duration buckets.
+export const STATS_CACHE_VERSION = 11
 const STATS_CACHE_FILENAME = 'stats-cache.json'
 
 /**

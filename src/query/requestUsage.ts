@@ -1,5 +1,6 @@
 import type { query } from '../query.js'
 import { accumulateUsage, updateUsage } from '../services/api/claude.js'
+import { cacheCreationTokens } from '../services/api/emptyUsage.js'
 import { EMPTY_USAGE, normalizeUsage, type NonNullableUsage } from '../services/api/logging.js'
 import { SYNTHETIC_MODEL } from '../utils/messages.js'
 
@@ -19,7 +20,13 @@ export class QueryUsage {
   constructor(private readonly source: 'sdk' | 'fork') {}
 
   get total(): NonNullableUsage {
-    return this.pending ? accumulateUsage(this.completed, this.pending) : this.completed
+    if (!this.pending) return this.completed
+    // Reconcile each request before adding it to the previous ones. Keep the
+    // stream raw so a later duration update can replace an earlier estimate.
+    return accumulateUsage(this.completed, {
+      ...this.pending,
+      cache_creation_input_tokens: cacheCreationTokens(this.pending),
+    })
   }
 
   // A truncated tool-only fallback can be filtered before any assistant

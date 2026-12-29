@@ -32,6 +32,7 @@ import {
   setHasUnknownModelCost,
 } from './bootstrap/state.js'
 import type { ModelUsage } from './entrypoints/agentSdkTypes.js'
+import { cacheCreationTokens } from './services/api/emptyUsage.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -350,7 +351,7 @@ function addToTotalModelUsage(
   modelUsage.inputTokens += usage.input_tokens
   modelUsage.outputTokens += usage.output_tokens
   modelUsage.cacheReadInputTokens += usage.cache_read_input_tokens ?? 0
-  modelUsage.cacheCreationInputTokens += usage.cache_creation_input_tokens ?? 0
+  modelUsage.cacheCreationInputTokens += cacheCreationTokens(usage)
   modelUsage.webSearchRequests +=
     usage.server_tool_use?.web_search_requests ?? 0
   modelUsage.costUSD += cost
@@ -379,7 +380,7 @@ export function addToTotalSessionCost(
     ...attrs,
     type: 'cacheRead',
   })
-  getTokenCounter()?.add(usage.cache_creation_input_tokens ?? 0, {
+  getTokenCounter()?.add(cacheCreationTokens(usage), {
     ...attrs,
     type: 'cacheCreation',
   })
@@ -393,8 +394,7 @@ export function addToTotalSessionCost(
       input_tokens: advisorUsage.input_tokens,
       output_tokens: advisorUsage.output_tokens,
       cache_read_input_tokens: advisorUsage.cache_read_input_tokens ?? 0,
-      cache_creation_input_tokens:
-        advisorUsage.cache_creation_input_tokens ?? 0,
+      cache_creation_input_tokens: cacheCreationTokens(advisorUsage),
       cost_usd_micros: Math.round(advisorCost * 1_000_000),
     })
     totalCost += addToTotalSessionCost(

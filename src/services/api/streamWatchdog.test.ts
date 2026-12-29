@@ -1,10 +1,34 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  type ConnectorTextBlock,
+  type ConnectorTextDelta,
+  isConnectorTextBlock,
+  readConnectorText,
+  readConnectorTextDelta,
+} from '../../types/connectorText.js'
+import {
   StreamWatchdogTimeoutError,
   createStreamWatchdogState,
 } from './streamWatchdog.js'
 
 describe('stream watchdog state', () => {
+  test('connector text uses the wire field for streaming, including an empty initial block', () => {
+    const state = createStreamWatchdogState()
+    const initial: ConnectorTextBlock = { type: 'connector_text', connector_text: '' }
+    const delta: ConnectorTextDelta = { type: 'connector_text_delta', connector_text: 'ready' }
+    expect(readConnectorText(initial)).toBe('')
+    expect(readConnectorText({ type: 'connector_text', text: 'historical' })).toBe('historical')
+    expect(isConnectorTextBlock({ type: 'connector_text', signature: 'opaque' })).toBe(true)
+    expect(readConnectorText({ type: 'connector_text', connector_text: [] })).toBeUndefined()
+    expect(readConnectorText({ type: 'text', text: 'plain' })).toBeUndefined()
+    expect(readConnectorTextDelta(delta)).toBe('ready')
+    expect(readConnectorTextDelta({ type: 'text_delta' })).toBeUndefined()
+    expect(() => readConnectorTextDelta({ type: 'connector_text_delta' })).toThrow('Invalid connector_text delta')
+    expect(state.recordEvent({ type: 'content_block_start', index: 0, content_block: initial })).toBe(false)
+    expect(state.recordEvent({ type: 'content_block_delta', index: 0, delta })).toBe(true)
+    expect(state.snapshot()).toMatchObject({ textDeltaCount: 1, contentDeltaCount: 1 })
+  })
+
   test('keeps the first-token budget until content deltas arrive', () => {
     const state = createStreamWatchdogState()
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import type { AnthropicRequest } from '../proxy/transform/types.js'
+import type { AnthropicDocumentContentTextBlock, AnthropicRequest } from '../proxy/transform/types.js'
 import { hoistToolResultMediaForCompatibility } from '../proxy/transform/anthropicMediaHoist.js'
 
 function makeRequest(messages: AnthropicRequest['messages']): AnthropicRequest {
@@ -594,21 +594,22 @@ describe('hoistToolResultMediaForCompatibility', () => {
           ],
         },
       ],
-    }] as unknown as Parameters<typeof makeRequest>[0])
+    }])
 
     const result = hoistToolResultMediaForCompatibility(body)
 
+    const expectedContent: AnthropicDocumentContentTextBlock[] = [
+      { type: 'text', text: '[Document: spec]' },
+      { type: 'text', text: 'cached chunk', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'cited chunk', citations: [{ type: 'char_location', cited_text: 'x' }] },
+    ]
     expect(result.messages[0]).toEqual({
       role: 'user',
       content: [
         {
           type: 'tool_result',
           tool_use_id: 'tool-nested',
-          content: [
-            { type: 'text', text: '[Document: spec]' },
-            { type: 'text', text: 'cached chunk', cache_control: { type: 'ephemeral' } },
-            { type: 'text', text: 'cited chunk', citations: [{ type: 'char_location', cited_text: 'x' }] },
-          ],
+          content: expectedContent,
         },
       ],
     })

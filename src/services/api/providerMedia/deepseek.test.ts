@@ -1,15 +1,33 @@
+import type { BetaImageBlockParam } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { describe, expect, test } from 'bun:test'
+import type {
+  OpenAIChatContentPart,
+  OpenAIResponsesInputContentPart,
+} from '../../../server/proxy/transform/types.js'
 import { resolveDeepSeekMediaEndpoint } from './deepseek.js'
+
+// The adapter rewrites the same block in place, including for tool output.
+type ChatImage =
+  | Extract<OpenAIChatContentPart, { type: 'image_url' }>
+  | { type: 'file'; file_id: string }
+type ResponsesImage =
+  | (Extract<OpenAIResponsesInputContentPart, { type: 'input_image' }> & { file_id?: never })
+  | { type: 'input_image'; file_id: string; image_url?: never }
 
 const DATA = 'aW1hZ2U='
 const DATA_URL = `data:image/png;base64,${DATA}`
-const anthropicImage = () => ({
+const anthropicImage = (): BetaImageBlockParam => ({
   type: 'image',
   source: { type: 'base64', media_type: 'image/png', data: DATA },
 })
-const chatImage = () => ({ type: 'image_url', image_url: { url: DATA_URL } })
-const responsesImage = () => ({ type: 'input_image', image_url: DATA_URL })
-const endpoint = (path: string) => resolveDeepSeekMediaEndpoint(new URL(`https://api.deepseek.com${path}`))!
+const chatImage = (): ChatImage => ({ type: 'image_url', image_url: { url: DATA_URL } })
+const responsesImage = (): ResponsesImage => ({ type: 'input_image', image_url: DATA_URL })
+
+function endpoint(path: string) {
+  const resolved = resolveDeepSeekMediaEndpoint(new URL(`https://api.deepseek.com${path}`))
+  if (!resolved) throw new Error(`Expected a DeepSeek media endpoint for ${path}`)
+  return resolved
+}
 
 describe('DeepSeek media endpoint capabilities', () => {
   test.each([
@@ -63,7 +81,7 @@ describe('DeepSeek media endpoint capabilities', () => {
 
 describe('DeepSeek wire image conversion', () => {
   test('converts Anthropic user and tool-result images without rewriting text, tools, or cache metadata', () => {
-    const first = { ...anthropicImage(), cache_control: { type: 'ephemeral' } }
+    const first: BetaImageBlockParam = { ...anthropicImage(), cache_control: { type: 'ephemeral' } }
     const toolImage = anthropicImage()
     const fileImage = { type: 'image', source: { type: 'file', file_id: 'file-existing' } }
     const remoteImage = { type: 'image', source: { type: 'url', url: 'https://example.com/image.png' } }
@@ -82,12 +100,14 @@ describe('DeepSeek wire image conversion', () => {
       { data: DATA, mediaType: 'image/png' }, { data: DATA, mediaType: 'image/png' },
     ])
     expect(body).toEqual(before)
-    images[0]!.replace('file-user')
-    images[1]!.replace('file-tool')
+    const [user, tool] = images
+    if (!user || !tool) throw new Error('Expected both user and tool-result images')
+    user.replace('file-user')
+    tool.replace('file-tool')
     expect(first).toEqual({ type: 'image', source: { type: 'file', file_id: 'file-user' }, cache_control: { type: 'ephemeral' } })
     expect(toolImage).toEqual({ type: 'image', source: { type: 'file', file_id: 'file-tool' } })
     expect(body.messages.slice(1)).toEqual(before.messages.slice(1))
-    expect(body.messages[0]!.content.slice(2)).toEqual(before.messages[0]!.content.slice(2))
+    expect(body.messages[0].content.slice(2)).toEqual(before.messages[0].content.slice(2))
     expect(body.tools).toEqual(before.tools)
     expect(endpoint('/anthropic/v1/messages').collectImages(body)).toEqual([])
   })
@@ -105,9 +125,11 @@ describe('DeepSeek wire image conversion', () => {
     const before = structuredClone(body)
     const images = endpoint('/v1/chat/completions').collectImages(body)
     expect(images).toHaveLength(1)
-    images[0]!.replace('file-new')
+    const [candidate] = images
+    if (!candidate) throw new Error('Expected a chat image')
+    candidate.replace('file-new')
     expect(image).toEqual({ type: 'file', file_id: 'file-new' })
-    expect(body.messages[0]!.content.slice(1)).toEqual(before.messages[0]!.content.slice(1))
+    expect(body.messages[0].content.slice(1)).toEqual(before.messages[0].content.slice(1))
     expect(body.messages.slice(1)).toEqual(before.messages.slice(1))
   })
 
@@ -137,7 +159,7 @@ describe('DeepSeek wire image conversion', () => {
     expect(developerImage).toEqual({ type: 'input_image', file_id: 'file-1' })
     expect(functionImage).toEqual({ type: 'input_image', file_id: 'file-2' })
     expect(customImage).toEqual({ type: 'input_image', file_id: 'file-3' })
-    expect(body.input[0]!.content![1]).toEqual({ type: 'input_image', file_id: 'file-existing' })
+    expect(body.input[0]?.content?.[1]).toEqual({ type: 'input_image', file_id: 'file-existing' })
     expect(body.input.slice(4)).toEqual(before.input.slice(4))
     expect(endpoint('/responses').collectImages(body)).toEqual([])
   })
@@ -185,7 +207,8 @@ describe('DeepSeek wire image conversion', () => {
     const body = { model: 'deepseek-flash', ...(path === '/responses' ? { input: [message] } : { messages: [message] }) }
     const beforeBytes = Buffer.byteLength(JSON.stringify(body))
     const [candidate] = endpoint(path).collectImages(body)
-    const reduction = candidate!.replace('file-\"escaped\"-图片')
+    if (!candidate) throw new Error(`Expected an inline image for ${path}`)
+    const reduction = candidate.replace('file-\"escaped\"-图片')
     expect(reduction).toBe(beforeBytes - Buffer.byteLength(JSON.stringify(body)))
     expect(block.extra).toBe('保留元数据🌍')
     expect(block.cache_control).toEqual({ type: 'ephemeral' })
@@ -193,6 +216,13 @@ describe('DeepSeek wire image conversion', () => {
 })
 
 describe('DeepSeek Files API contract', () => {
+  function multipartImage(body: BodyInit) {
+    if (!(body instanceof FormData)) throw new Error('Expected a multipart upload')
+    const file = body.get('file')
+    if (!(file instanceof File)) throw new Error('Expected an image file')
+    return { body, file }
+  }
+
   test('partitions cached files by all supplied credentials without depending on inference headers', () => {
     const adapter = endpoint('/anthropic/v1/messages')
     expect(adapter.credentialScope(new Headers())).toBeUndefined()
@@ -221,15 +251,25 @@ describe('DeepSeek Files API contract', () => {
     expect([...input.entries()]).toEqual(before)
   })
 
+  test.each([false, true])('snapshots only the selected upload bytes, shared backing = %s', async shared => {
+    const storage = shared ? new SharedArrayBuffer(6) : new ArrayBuffer(6)
+    const bytes = new Uint8Array(storage)
+    bytes.set([99, 0, 1, 128, 255, 98])
+    const view = bytes.subarray(1, 5)
+    const upload = endpoint('/responses').createUpload(view, 'image/png', new Headers())
+    view.fill(42)
+    const { file } = multipartImage(upload.body)
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(Uint8Array.of(0, 1, 128, 255))
+  })
+
   test.each(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])('uploads original %s bytes with explicit one-day expiry', async mediaType => {
     const bytes = Uint8Array.from([0, 1, 2, 127, 128, 255])
     const upload = endpoint('/chat/completions').createUpload(bytes, mediaType, new Headers({ authorization: 'Bearer fake-token' }))
     expect(upload.body).toBeInstanceOf(FormData)
-    const body = upload.body as FormData
+    const { body, file } = multipartImage(upload.body)
     expect(body.get('purpose')).toBe('user_data')
     expect(body.get('expires_after[anchor]')).toBe('created_at')
     expect(body.get('expires_after[seconds]')).toBe('86400')
-    const file = body.get('file') as File
     expect(file.name).toBe(`image.${mediaType.slice('image/'.length)}`)
     expect(file.type).toBe(mediaType)
     expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes)

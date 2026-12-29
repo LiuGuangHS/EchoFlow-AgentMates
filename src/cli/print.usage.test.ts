@@ -16,9 +16,11 @@ const header = {
 }
 const answer = { type: 'text', text: 'fixture-answer' }
 
-function streamReply(stops: number) {
+function streamReply(stops: number, splitOnly: boolean) {
   const events = [
-    { type: 'message_start', message: header },
+    { type: 'message_start', message: splitOnly
+      ? { ...header, usage: { ...initial, cache_creation_input_tokens: undefined } }
+      : header },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
     { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: answer.text } },
     { type: 'content_block_stop', index: 0 },
@@ -33,6 +35,7 @@ function streamReply(stops: number) {
 
 test.each([
   ['normal', 1],
+  ['only cache durations', 1],
   ['duplicate stop', 2],
   ['terminal EOF', 0],
   ['fallback', null],
@@ -49,7 +52,7 @@ test.each([
         if (!new URL(request.url).pathname.endsWith('/messages')) return new Response(null, { status: 404 })
         const body = await request.json() as { stream?: boolean }
         streams.push(Boolean(body.stream))
-        if (stops !== null) return streamReply(stops)
+        if (stops !== null) return streamReply(stops, scenario === 'only cache durations')
         if (body.stream) {
           return Response.json({ type: 'error', error: { type: 'not_found_error', message: 'No stream' } }, { status: 404 })
         }

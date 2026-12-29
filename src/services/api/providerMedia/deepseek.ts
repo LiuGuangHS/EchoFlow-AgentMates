@@ -146,7 +146,11 @@ function createUpload(data: Uint8Array, mediaType: string, headers: Headers): { 
   body.set('purpose', 'user_data')
   body.set('expires_after[anchor]', 'created_at')
   body.set('expires_after[seconds]', String(EXPIRES_AFTER_SECONDS))
-  body.set('file', new Blob([data], { type: mediaType }), `image.${mediaType.slice('image/'.length)}`)
+  // Preserve the exact Buffer view and copy only shared backing storage for Blob.
+  const bytes = data.buffer instanceof ArrayBuffer
+    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+    : new Uint8Array(data)
+  body.set('file', new Blob([bytes], { type: mediaType }), `image.${mediaType.slice('image/'.length)}`)
 
   // The upload uses the same account, with only the credentials required by its
   // API family. Inference content headers and signatures must not be forwarded.

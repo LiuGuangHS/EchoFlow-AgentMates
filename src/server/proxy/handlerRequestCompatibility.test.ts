@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,7 +32,8 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
         requestCompatibility: { maxOutputTokens: 96_000, outputTokenLimit: 64_000, outputTokenField: 'max_completion_tokens' },
       })
       const calls: Array<{ body: Record<string, unknown>; headers: Headers }> = []
-      const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const originalFetch = globalThis.fetch
+      globalThis.fetch = offlineFetch(async (_input, init) => {
         calls.push({ body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) })
         return apiFormat === 'openai_chat'
           ? Response.json({ id: 'fixture', choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
@@ -50,7 +52,7 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
         expect(calls.map(call => call.body[field])).toEqual([64_000, 64, 64])
         expect(calls.every(call => !call.headers.has(OUTPUT_BUDGET_SOURCE_HEADER))).toBe(true)
       } finally {
-        fetchMock.mockRestore()
+        globalThis.fetch = originalFetch
       }
     })
   }
@@ -61,8 +63,11 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
       models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
       requestCompatibility: { outputTokenField: 'omit' },
     })
-    const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(async () => { throw new Error('must not call upstream') })
+    const originalFetch = globalThis.fetch
+    const fetchMock = mock(async () => { throw new Error('must not call upstream') })
+    globalThis.fetch = offlineFetch(fetchMock)
     try {
+      expect(globalThis.fetch.preconnect).toBeFunction()
       const req = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
         method: 'POST', body: JSON.stringify({ model: 'fixture', max_tokens: 64, messages: [{ role: 'user', content: 'fixture' }] }),
       })
@@ -71,7 +76,7 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
       expect(await response.json()).toMatchObject({ error: { type: 'invalid_request_error' } })
       expect(fetchMock).not.toHaveBeenCalled()
     } finally {
-      fetchMock.mockRestore()
+      globalThis.fetch = originalFetch
     }
   })
 })

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { resolveProviderMediaEndpoint } from './providers.js'
 import type { InlineImage, MediaEndpointResolver } from './types.js'
 
+type MediaFetch = (input: RequestInfo | URL, init?: BunFetchRequestInit) => Promise<Response>
 type CachedFile = { id: string; expiresAt: number }
 
 /** Metadata only, bounded and credential-scoped. Original images stay in the transcript. */
@@ -99,18 +100,18 @@ async function isMissingFile(response: Response, ids: string[], compressed: bool
  * from model output. Unknown endpoints pass through untouched.
  */
 export function buildProviderMediaFetch(
-  inner: typeof fetch,
+  inner: MediaFetch,
   options: {
     resolveEndpoint?: MediaEndpointResolver
     cache?: MediaFileCache
     now?: () => number
   } = {},
-): typeof fetch {
+): MediaFetch {
   const resolveEndpoint = options.resolveEndpoint ?? resolveProviderMediaEndpoint
   const cache = options.cache ?? sharedCache
   const now = options.now ?? Date.now
 
-  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+  return async (input, init) => {
     const request = input instanceof Request ? input : null
     const url = new URL(request?.url ?? String(input))
     const endpoint = resolveEndpoint(url)
@@ -177,7 +178,7 @@ export function buildProviderMediaFetch(
         try {
           const startedAt = now()
           const upload = endpoint!.createUpload(buffer, image.mediaType, headers)
-          const uploadInit: RequestInit & { decompress: boolean } = {
+          const uploadInit: BunFetchRequestInit = {
             ...init,
             method: 'POST',
             ...upload,
@@ -234,7 +235,7 @@ export function buildProviderMediaFetch(
     if (endpoint.collectImages(original).length === 0) return inner(input, init)
     const prepared = await prepare(false)
     const response = await send(prepared)
-    const stale = await isMissingFile(response, [...used.values()], (init as { decompress?: boolean } | undefined)?.decompress === false)
+    const stale = await isMissingFile(response, [...used.values()], init?.decompress === false)
     if (stale) {
       // Even when another image's upload failed, never keep a known-bad ID.
       for (const key of used.keys()) cache.delete(key)
@@ -246,5 +247,5 @@ export function buildProviderMediaFetch(
     void response.body?.cancel().catch(() => {})
     // Exactly one recovery attempt. The SDK owns any remaining error handling.
     return send(retry)
-  }) as typeof fetch
+  }
 }

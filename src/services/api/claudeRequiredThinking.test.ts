@@ -460,6 +460,7 @@ async function captureQueryRequest({
       }
     } else {
       result = await queryWithModel({
+        systemPrompt: asSystemPrompt([]),
         userPrompt: 'Reply exactly OK',
         signal: new AbortController().signal,
         options,
@@ -528,6 +529,7 @@ for (const slot of ['sonnet', 'opus'] as const) {
       model,
       provider: {
         id: 'openrouter-request-fixture', presetId: preset.id, name: preset.name,
+        runtimeKind: 'anthropic_compatible',
         baseUrl: preset.baseUrl, apiFormat: preset.apiFormat, authStrategy: preset.authStrategy,
         apiKey: 'fake-openrouter-key', models: preset.defaultModels,
       },
@@ -553,6 +555,7 @@ for (const effortValue of ['xhigh', 'max'] as const) {
       model,
       provider: {
         id: 'openrouter-haiku-fixture', presetId: preset.id, name: preset.name,
+        runtimeKind: 'anthropic_compatible',
         baseUrl: preset.baseUrl, apiFormat: preset.apiFormat, authStrategy: preset.authStrategy,
         apiKey: 'fake-openrouter-key', models: preset.defaultModels,
       },

@@ -66,6 +66,22 @@ test('skips oversized JSONL records before parse and keeps raw bytes available',
   } finally { parseSpy.mockRestore() }
 }))
 
+test('an exact record limit at EOF keeps the revision and reuses the indexed tail', () => fixture(async filePath => {
+  const raw = '\n'.repeat(TRACE_WINDOW_RECORD_LIMIT - 1) + callLine('last', '图'.repeat(25_000))
+  await fs.writeFile(filePath, raw)
+  const first = await traceCaptureService.getSessionTraceOverview('fixture')
+  expect(first.calls.map(call => call.id)).toEqual(['last'])
+  expect(first.window).toMatchObject({ state: 'ready', scannedBytes: Buffer.byteLength(raw) })
+  expect(first.window?.revisionToken).toBeString()
+  expect(JSON.stringify(first)).not.toContain('图')
+  const before = getTraceCaptureDiagnosticsForTests()
+  const next = await traceCaptureService.getSessionTraceOverview('fixture', {
+    revisionToken: first.window?.revisionToken,
+  })
+  expect(next.window?.revisionToken).toBe(first.window?.revisionToken)
+  expect(getTraceCaptureDiagnosticsForTests().fullJsonlBytesRead).toBe(before.fullJsonlBytesRead)
+}))
+
 test('pages stable bounded rows and continues beyond the first index window', () => fixture(async filePath => {
   const handle = await fs.open(filePath, 'w')
   for (let i = 0; i < TRACE_WINDOW_RECORD_LIMIT + 20; i++) await handle.write(callLine(`call-${i}`))
