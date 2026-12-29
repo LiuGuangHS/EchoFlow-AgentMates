@@ -12,7 +12,7 @@ const source = (await readFile(new URL('./docs.js', import.meta.url), 'utf8'))
   .replace("'react'", JSON.stringify(import.meta.resolve('react')))
   .replace("'react-dom/server'", JSON.stringify(import.meta.resolve('react-dom/server')))
   .replace("'lucide-react'", JSON.stringify(import.meta.resolve('lucide-react')))
-const { findDoc, isDocRoute, renderMarkdown, toSiteHref } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+const { findDoc, isDocRoute, renderMarkdown, slugifyHeading, toSiteHref } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
 
 const publishedAnchors = {
   zh: [
@@ -148,6 +148,43 @@ for (const locale of ['zh', 'en']) {
     assert.doesNotMatch(markdown, /\]\([^)]*_internal/)
   })
 }
+
+test('document headings preserve literal code and comparisons in the table of contents', () => {
+  const doc = { locale: 'zh', sourcePath: 'docs/start/index.md', path: '/start' }
+  const title = '[**配置**](./models.md) `Map<Key_Value>` & Setup'
+  const { html, tableOfContents } = renderMarkdown(doc, `## ${title}\n\n### 1 < count and total > 2`)
+  assert.deepEqual(tableOfContents, [
+    { depth: 2, id: '配置-mapkeyvalue-setup', text: '配置 Map<Key_Value> & Setup' },
+    { depth: 3, id: '1-count-and-total-2', text: '1 < count and total > 2' },
+  ])
+  assert.equal(slugifyHeading(title), tableOfContents[0].id)
+  assert.ok(html.includes('aria-label="配置 Map&lt;Key_Value&gt; &amp; Setup"'))
+})
+
+test('published inline-code anchors still reach the same headings as the new table of contents', () => {
+  const doc = { locale: 'zh', sourcePath: 'docs/cli/env.md', path: '/cli/env' }
+  const { html, tableOfContents } = renderMarkdown(doc, '### `.env` 文件')
+  assert.deepEqual(tableOfContents, [{ depth: 3, id: 'env-文件', text: '.env 文件' }])
+  assert.ok(html.includes('id="env文件"'))
+  assert.ok(html.includes('href="#env-文件"'))
+})
+
+test('the Plugins heading avoids the reserved document property in links and navigation', () => {
+  const doc = { locale: 'en', sourcePath: 'docs/en/desktop/settings.md', path: '/en/desktop/settings' }
+  const { html, tableOfContents } = renderMarkdown(doc, '## Plugins\n\n### Plugins')
+  assert.deepEqual(tableOfContents.map(heading => heading.id), ['section-plugins', 'section-plugins-1'])
+  assert.equal(slugifyHeading('Plugins'), 'section-plugins')
+  assert.ok(html.includes('<h2 id="section-plugins">Plugins'))
+  assert.ok(html.includes('href="#section-plugins"'))
+})
+
+test('legacy anchors keep duplicate suffixes and yield to a later heading with the same ID', () => {
+  const doc = { locale: 'en', sourcePath: 'docs/en/cli/env.md', path: '/en/cli/env' }
+  const { html } = renderMarkdown(doc, '### Repository `.env`\n\n### Repository `.env`\n\n### RepositoryEnv')
+  assert.ok(html.includes('<h3 id="repositoryenv"><span id="repositoryenv-2"></span>RepositoryEnv'))
+  assert.equal(html.match(/id="repositoryenv"/g)?.length, 1)
+  assert.ok(html.includes('id="repositoryenv-1"'))
+})
 
 test('document directives render shared steps, cards and callouts', () => {
   const doc = { locale: 'zh', sourcePath: 'docs/start/index.md', path: '/start' }

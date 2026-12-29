@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { CircleAlert, Info, Lightbulb, TriangleAlert } from 'lucide-react'
-import { Marked, Renderer } from 'marked'
+import { Lexer, Marked, Renderer } from 'marked'
 import DOMPurify from 'dompurify'
 import { docsContent, docsIndex, imageSizes, navigationGroups } from '../generated/docs-index'
 
@@ -272,29 +272,35 @@ export function resolveDocAsset(doc, href) {
   return `${toSiteHref(`/${reference.sourcePath}`)}${reference.suffix}`
 }
 
-function plainText(value) {
-  return value
-    .replace(/<[^>]*>/g, '')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/[*_`~]/g, '')
-    .trim()
-}
-
-function textFromTokens(tokens = []) {
-  return tokens.map((token) => {
-    if (typeof token.text === 'string') return plainText(token.text)
-    if (Array.isArray(token.tokens)) return textFromTokens(token.tokens)
-    return ''
-  }).join('')
+function textFromToken(token) {
+  if (token.type === 'html') return ''
+  if (Array.isArray(token.tokens)) return token.tokens.map(textFromToken).join('')
+  return token.text ?? ''
 }
 
 export function slugifyHeading(value) {
-  return plainText(value)
+  return slugFromText(Lexer.lexInline(value).map(textFromToken).join(''))
+}
+
+export function resolveHeadingId(fragment) {
+  return fragment === 'plugins' ? 'section-plugins' : fragment
+}
+
+function slugFromText(text) {
+  const slug = text
+    .replace(/[*_`~]/g, '')
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '')
     .trim()
     .replace(/\s+/g, '-')
+  return resolveHeadingId(slug)
+}
+
+function nextHeadingId(text, counts) {
+  const base = slugFromText(text) || 'section'
+  const count = counts.get(base) || 0
+  counts.set(base, count + 1)
+  return count ? `${base}-${count}` : base
 }
 
 function escapeAttribute(value) {
@@ -431,16 +437,24 @@ export function ensureHighlighter() {
 export function renderMarkdown(doc, markdown) {
   const renderer = new Renderer()
   const headingCounts = new Map()
+  const legacyCounts = new Map()
+  const headingIds = new Set()
   const tableOfContents = []
   const hljs = highlighter
 
-  renderer.heading = function heading({ tokens, depth }) {
+  function indexHeading(token) {
+    if (token.type !== 'heading') return
+    const parts = token.tokens.map(textFromToken)
+    token.label = parts.join('').trim()
+    token.id = nextHeadingId(token.label, headingCounts)
+    token.legacyId = nextHeadingId(parts.map(part => part.trim()).join(''), legacyCounts)
+    headingIds.add(token.id)
+  }
+
+  renderer.heading = function heading({ tokens, depth, label: text, id, legacyId }) {
     const content = this.parser.parseInline(tokens)
-    const text = textFromTokens(tokens) || plainText(content)
-    const baseSlug = slugifyHeading(text) || 'section'
-    const count = headingCounts.get(baseSlug) || 0
-    const id = count === 0 ? baseSlug : `${baseSlug}-${count}`
-    headingCounts.set(baseSlug, count + 1)
+    const alias = headingIds.has(legacyId) ? '' : `<span id="${escapeAttribute(legacyId)}"></span>`
+    headingIds.add(legacyId)
 
     if (depth >= 2 && depth <= 3) tableOfContents.push({ depth, id, text })
 
@@ -448,7 +462,7 @@ export function renderMarkdown(doc, markdown) {
       ? `<a class="doc-anchor" href="#${escapeAttribute(id)}" aria-label="${escapeAttribute(text)}">#</a>`
       : ''
 
-    return `<h${depth} id="${escapeAttribute(id)}">${content}${anchor}</h${depth}>`
+    return `<h${depth} id="${escapeAttribute(id)}">${alias}${content}${anchor}</h${depth}>`
   }
 
   renderer.link = function link({ href, title, tokens }) {
@@ -512,7 +526,7 @@ export function renderMarkdown(doc, markdown) {
     return `<pre data-language="${escapeAttribute(language || 'text')}"><code${className}>${markup}</code></pre>`
   }
 
-  const parser = new Marked({ gfm: true, renderer })
+  const parser = new Marked({ gfm: true, renderer, walkTokens: indexHeading })
   const html = DOMPurify.sanitize(parser.parse(preprocessDirectives(markdown, doc?.locale)), {
     ADD_ATTR: [
       'aria-label',

@@ -9,6 +9,7 @@ import {
   getHighlighter,
   loadDocContent,
   renderMarkdown,
+  resolveHeadingId,
   toSiteHref
 } from '../content/docs'
 import { DocPager } from './DocPager'
@@ -58,7 +59,7 @@ async function scrollToDocHeading(id) {
   }))
 
   await new Promise((resolve) => requestAnimationFrame(resolve))
-  document.getElementById(id)?.scrollIntoView()
+  document.getElementById(resolveHeadingId(id))?.scrollIntoView()
 }
 
 export function DocPage({ onNavigate = defaultNavigate, onNotFound, path, pathname = path || window.location.pathname }) {

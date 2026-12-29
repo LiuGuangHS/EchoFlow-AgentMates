@@ -20,11 +20,17 @@ export function renderStaticDoc(record, records) {
     renderer: {
       heading({ tokens, depth }) {
         const content = this.parser.parseInline(tokens)
-        const base = content.replace(/<[^>]*>/g, '').replace(/[*_`~]/g, '').toLowerCase()
+        let text = ''
+        parser.walkTokens(tokens, (token) => {
+          if (token.type !== 'html' && !token.tokens) text += token.text ?? ''
+        })
+        const slug = text.replace(/[*_`~]/g, '').toLowerCase()
           .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '').trim().replace(/\s+/g, '-') || 'section'
+        const base = slug === 'plugins' ? 'section-plugins' : slug
         const count = headingCounts.get(base) || 0
         headingCounts.set(base, count + 1)
-        return `<h${depth} id="${escapeHtml(count ? `${base}-${count}` : base)}">${content}</h${depth}>`
+        const alias = slug !== base && !count ? '<span id="plugins"></span>' : ''
+        return `<h${depth} id="${escapeHtml(count ? `${base}-${count}` : base)}">${alias}${content}</h${depth}>`
       },
       html: ({ text }) => escapeHtml(text),
       link({ href, tokens }) {

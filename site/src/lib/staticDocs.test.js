@@ -18,6 +18,18 @@ test('static Markdown exposes prose, resolves source-relative links and images, 
   assert.match(html, /&lt;script&gt;/)
 })
 
+test('static headings preserve literal code and comparisons without entity names in anchors', () => {
+  const body = '## [**配置**](../desktop/index.md) `Map<Key_Value>` & Setup\n\n### 1 < count and total > 2'
+  const html = renderStaticDoc({ ...records[0], body }, records)
+  assert.ok(html.includes('<h2 id="配置-mapkeyvalue-setup"><a href="/en/desktop"><strong>配置</strong></a> <code>Map&lt;Key_Value&gt;</code> &amp; Setup</h2>'))
+  assert.ok(html.includes('<h3 id="1-count-and-total-2">1 &lt; count and total &gt; 2</h3>'))
+})
+
+test('static Plugins anchors match the interactive navigation and preserve the earlier fragment', () => {
+  const html = renderStaticDoc({ ...records[0], body: '## Plugins' }, records)
+  assert.ok(html.includes('<h2 id="section-plugins"><span id="plugins"></span>Plugins</h2>'))
+})
+
 test('English docs resolve a shared diagram outside their locale directory', () => {
   const html = renderStaticDoc({
     ...records[0],
