@@ -71,6 +71,55 @@ test('a terminal history result beats stale progress without reviving a previous
   expect(mergeWorkflowHistory(ended, saved)).toMatchObject([{ taskId: 't2', status: 'stopped', error: 'Cancelled' }])
 })
 
+test('recovers a missed workflow start from ordered launch times, never from receipt order', () => {
+  const event = (task_id: string, started_at?: number) => ({ task_id, workflow_run_id: 'wf', started_at })
+  let runs = workflowEvent([], 'task_started', event('old', 100))
+  expect(workflowEvent(runs, 'task_notification', { ...event('unknown'), status: 'completed' })).toBe(runs)
+  runs = workflowEvent(runs, 'task_notification', { ...event('new', 200), status: 'failed', summary: 'current' })
+  runs = workflowEvent(runs, 'task_started', event('late', 50))
+  runs = workflowEvent(runs, 'task_progress', event('unverified'))
+  runs = workflowEvent(runs, 'task_started', event('old', 100))
+  expect(runs).toMatchObject([{ taskId: 'new', startedAt: 200, status: 'failed', error: 'current' }])
+})
+
+test('keeps stale workflow notifications from winning a sync and resolves a delayed matching history', () => {
+  const start = chatReducer(createChatState('session'), {
+    type: 'system_notification', subtype: 'task_started', data: { task_id: 'old', workflow_run_id: 'wf_1' },
+  })
+  const connected = chatReducer(start, { type: 'connected', sessionId: 'session' })
+  const synced = chatReducer(connected, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['new'] })
+  const notices = workflowNotifications([{ taskId: 'old', workflowRunId: 'wf_1', status: 'failed' }])
+  const current = synced.workflowRuns!
+  expect(mergeWorkflowHistory(current, mergeWorkflowHistory([], notices))).toEqual([])
+  const unrelated = parseWorkflowHistory({ runs: [{ ...first, taskId: 'other', status: 'running' }] })
+  expect(mergeWorkflowHistory(current, unrelated)).toEqual([])
+  const history = parseWorkflowHistory({ runs: [{ ...first, taskId: 'new', status: 'running' }] })
+  const visible = mergeWorkflowHistory(current, mergeWorkflowHistory(history, notices))
+  expect(visible).toMatchObject([{ taskId: 'new', status: 'running', previousTasks: ['old'] }])
+  expect(mergeWorkflowHistory(visible, notices)).toMatchObject([{ taskId: 'new', status: 'running' }])
+})
+
+test('history cannot invent root ownership for an ambiguous child receipt or lend it to another run', () => {
+  const child = workflowEvent([], 'task_started', { task_id: 't1', workflow_run_id: 'wf_1', owner_agent_id: 'worker' })
+  const notices = workflowNotifications([{ taskId: 't1', workflowRunId: 'wf_1', status: 'completed' }])
+  expect(mergeWorkflowHistory(child, notices)).toEqual(child)
+  const root = workflowEvent(child, 'task_started', { task_id: 't1', workflow_run_id: 'wf_1' })
+  expect(mergeWorkflowHistory(root, notices)).toMatchObject([
+    { status: 'completed' }, { ownerAgentId: 'worker', status: 'running' },
+  ])
+  const prior = parseWorkflowHistory({ runs: [{ ...first, runId: 'conflict' }] })
+  expect(mergeWorkflowHistory(root, prior)).toEqual(root)
+})
+
+test('a reconnect cannot replace a newer workflow with an older or undated receipt', () => {
+  const current = workflowEvent([], 'task_started', { task_id: 'current', workflow_run_id: 'wf_1', startedAt: 250 })
+  const live = [{ ...current[0]!, beforeSync: true }]
+  const cached = workflowNotifications([{ taskId: 'old', workflowRunId: 'wf_1', status: 'completed' }])
+  for (const history of [cached, parseWorkflowHistory({ runs: [first] })]) {
+    expect(mergeWorkflowHistory(live, history)).toMatchObject([{ taskId: 'current', status: 'running' }])
+  }
+})
+
 test('after a disconnected resume a newer reconstructed attempt replaces the previous terminal', () => {
   const prior = parseWorkflowHistory({ runs: [first] })
   const restored = parseWorkflowHistory({ runs: [{ ...first, taskId: 't2', startedAt: 456, status: 'running' }] })

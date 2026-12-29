@@ -42,7 +42,7 @@ Common single-phase workflows you can chain across turns:
 
 For larger work, run several in sequence — read each result before deciding the next phase. You stay in the loop; each workflow is one well-scoped fan-out.
 
-Pass the script inline via \`script\` — do not Write it to a file first. Every invocation automatically persists its script to a file under the session directory and returns the path in the tool result. To iterate on a workflow, edit that file with Write/Edit and re-invoke Workflow with \`{scriptPath: "<path>"}\` instead of resending the full script.
+Pass the script inline via \`script\` — do not Write it to a file first. The tool returns the session script path. To edit a run, use Write/Edit on its saved script and pass both \`scriptPath\` and \`resumeFromRunId\` as described under Resume. Passing only \`scriptPath\` starts a new run.
 
 Every script must begin with \`export const meta = {...}\`:
   export const meta = {
@@ -153,7 +153,9 @@ Use this tool for multi-step orchestration where control flow should be determin
 
 ## Resume
 
-The tool result includes a runId. To resume after a pause, kill, or script edit, relaunch with Workflow({scriptPath, resumeFromRunId}) — the longest unchanged prefix of agent() calls returns cached results instantly; the first edited/new call and everything after it runs live. Same script + same args → 100% cache hit. Before diagnosing why a completed workflow returned an empty or unexpected result, Read <transcriptDir>/journal.jsonl — it records each agent's actual return value.
+To resume after a pause, stop or edit, use Workflow({scriptPath, resumeFromRunId, args}) with the original runId and args. Only the verified prefix of unchanged agent() calls replays from cache. New or edited steps can run live. A later attempt supersedes older results for that step and its dependents.
+
+Check <transcriptDir>/journal.jsonl before diagnosing an empty or unexpected result. Match each started entry to a result with the same key and agentId. A missing result can mean work already happened. If recovery cannot verify a step or nested call, check the agent transcripts and reconcile any effects before retrying. Never start a fresh run to bypass a recovery error.
 
 Concurrent agent() calls are capped at ${getWorkflowConcurrency()} per workflow — excess calls queue and run as slots free up. Total agent count across a workflow's lifetime is capped at ${WORKFLOW_MAX_AGENTS}. A single parallel()/pipeline() call accepts at most ${WORKFLOW_MAX_FANOUT} items.
 

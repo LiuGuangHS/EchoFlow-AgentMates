@@ -1,3 +1,4 @@
+import type { Dirent } from 'fs'
 import { readdir, readFile, stat } from 'fs/promises'
 import { join } from 'path'
 import { getOriginalCwd } from '../../bootstrap/state.js'
@@ -66,7 +67,7 @@ export async function loadWorkflowsFromDir(
   source: WorkflowSource,
   namePrefix?: string,
 ): Promise<WorkflowDefinition[]> {
-  let entries: Awaited<ReturnType<typeof readdir>>
+  let entries: Dirent[]
   try {
     entries = await readdir(dir, { withFileTypes: true })
   } catch {
@@ -74,45 +75,51 @@ export async function loadWorkflowsFromDir(
   }
 
   const loaded = await Promise.all(
-    entries.map(async entry => {
-      if (!entry.isFile() && !entry.isSymbolicLink()) return null
-      if (!entry.name.endsWith('.js')) return null
-      const filePath = join(dir, entry.name)
-      try {
-        const stats = await stat(filePath)
-        if (stats.size > WORKFLOW_SCRIPT_MAX_BYTES) {
-          logForDebugging(
-            `Workflow ${filePath} exceeds ${WORKFLOW_SCRIPT_MAX_BYTES} bytes — skipping`,
-          )
-          return null
-        }
-        const script = await readFile(filePath, 'utf8')
-        const parsed = parseWorkflowScript(script)
-        if ('error' in parsed) {
-          logForDebugging(
-            `Workflow ${filePath} has invalid meta: ${parsed.error} — skipping`,
-          )
-          return null
-        }
-        return {
-          source,
-          name: namePrefix ? `${namePrefix}:${parsed.meta.name}` : parsed.meta.name,
-          description: parsed.meta.description,
-          whenToUse: parsed.meta.whenToUse,
-          phases: parsed.meta.phases,
-          script,
-          filePath,
-        } satisfies WorkflowDefinition
-      } catch (error) {
-        logForDebugging(
-          `Workflow ${filePath} could not be read: ${error instanceof Error ? error.message : String(error)}`,
-        )
-        return null
-      }
-    }),
+    entries
+      .filter(entry => entry.isFile() || entry.isSymbolicLink())
+      .map(entry => loadWorkflowFromFile(join(dir, entry.name), source, namePrefix)),
   )
-
   return loaded.filter((entry): entry is WorkflowDefinition => entry !== null)
+}
+
+export async function loadWorkflowFromFile(
+  filePath: string,
+  source: WorkflowSource,
+  namePrefix?: string,
+): Promise<WorkflowDefinition | null> {
+  if (!filePath.endsWith('.js')) return null
+  try {
+    const stats = await stat(filePath)
+    if (!stats.isFile()) return null
+    if (stats.size > WORKFLOW_SCRIPT_MAX_BYTES) {
+      logForDebugging(
+        `Workflow ${filePath} exceeds ${WORKFLOW_SCRIPT_MAX_BYTES} bytes — skipping`,
+      )
+      return null
+    }
+    const script = await readFile(filePath, 'utf8')
+    const parsed = parseWorkflowScript(script)
+    if ('error' in parsed) {
+      logForDebugging(
+        `Workflow ${filePath} has invalid meta: ${parsed.error} — skipping`,
+      )
+      return null
+    }
+    return {
+      source,
+      name: namePrefix ? `${namePrefix}:${parsed.meta.name}` : parsed.meta.name,
+      description: parsed.meta.description,
+      whenToUse: parsed.meta.whenToUse,
+      phases: parsed.meta.phases,
+      script,
+      filePath,
+    }
+  } catch (error) {
+    logForDebugging(
+      `Workflow ${filePath} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return null
+  }
 }
 
 function safeProjectDirs(cwd: string): string[] {

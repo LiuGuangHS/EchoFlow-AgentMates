@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { getInlinePlugins, setInlinePlugins } from '../../bootstrap/state.js'
+import { clearPluginCache } from '../plugins/pluginLoader.js'
 import { loadWorkflows } from './discovery.js'
 import { getUserWorkflowsDir } from './paths.js'
 
@@ -36,6 +38,32 @@ describe('loadWorkflows', () => {
 
   test('resolves the personal workflows dir under CLAUDE_CONFIG_DIR', () => {
     expect(getUserWorkflowsDir()).toBe(join(configDir, 'workflows'))
+  })
+
+  test('enabled plugins expose default workflows and only the extra file declared in the manifest', async () => {
+    const plugin = join(root, 'plugin')
+    const extra = join(plugin, 'extra')
+    await mkdir(join(plugin, '.claude-plugin'), { recursive: true })
+    await mkdir(join(plugin, 'workflows'))
+    await mkdir(extra)
+    await writeFile(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({
+      name: 'checks', version: '1.0.0', workflows: './extra/audit.js',
+    }))
+    await writeFile(join(plugin, 'workflows', 'lint.js'), script('lint', 'Default'))
+    await writeFile(join(extra, 'audit.js'), script('audit', 'Explicit'))
+    await writeFile(join(extra, 'other.js'), script('other', 'Undeclared'))
+    const previous = getInlinePlugins()
+    try {
+      setInlinePlugins([plugin])
+      clearPluginCache()
+      const workflows = await loadWorkflows(projectDir)
+      expect(workflows.filter(w => w.source === 'plugin').map(w => w.name)).toEqual([
+        'checks:audit', 'checks:lint',
+      ])
+    } finally {
+      setInlinePlugins(previous)
+      clearPluginCache()
+    }
   })
 
   test('includes bundled, personal, and project workflows', async () => {

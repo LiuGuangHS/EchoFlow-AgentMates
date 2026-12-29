@@ -27,7 +27,7 @@ import { useTeamPlanStore } from './teamPlanStore'
 import { reconcileMemberReplies, useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
 import { useCLITaskStore, type CLITaskSnapshot } from './cliTaskStore'
-import { useWorkflowStore } from './workflowStore'
+import { rootWorkflowTaskFilter, useWorkflowStore } from './workflowStore'
 import { isPendingRuntime, useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
 import type { ClaudeCodeRuntimeId } from '../lib/desktopHost'
@@ -2871,7 +2871,7 @@ async function fetchAndMapSessionHistory(
   const rootRunMessages = messages.filter((message) => !message.parentToolUseId)
   const rootToolUseIds = transcriptToolUseIds(rootRunMessages)
   const rootShellTasks = reconstructBackgroundShellTasks(rootRunMessages)
-  const rootRunNotifications = (taskNotifications ?? []).map((notification) => {
+  const rootRunNotifications = (taskNotifications ?? []).filter(rootWorkflowTaskFilter(sessionId)).map((notification) => {
     // After a server restart, a late Stop can only persist the task ID as its
     // tool anchor. Recover the real anchor from this root run's Bash result so
     // the terminal survives cold history loading and links to the right tool.
@@ -2945,7 +2945,8 @@ async function recoverSessionHistory(sessionId: string, sourceVersion: string): 
     const complete = recovery.completeness ?? { goal: recovery.status === 'ready', todos: recovery.status === 'ready', activity: recovery.status === 'ready', usage: recovery.status === 'ready' }
     const rootMessages = recovery.messages.filter((message) => !message.parentToolUseId)
     const goal = deriveActiveGoalStateFromMessages(mapHistoryMessagesToUiMessages(rootMessages))
-    const activity = reconstructRunActivityFromTranscript(rootMessages, (recovery.taskNotifications ?? []).filter((item) => !item.ownerAgentId))
+    const rootNotifications = (recovery.taskNotifications ?? []).filter(item => !item.ownerAgentId).filter(rootWorkflowTaskFilter(sessionId))
+    const activity = reconstructRunActivityFromTranscript(rootMessages, rootNotifications)
     useChatStore.getState().applyBoundedUpdate((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, (current) => ({
       historyRecoveryStatus: recovery.status,
       activeGoal: complete.goal && current.activeGoalRevision === baseline.activeGoalRevision ? goal.activeGoal : current.activeGoal,
@@ -3071,7 +3072,7 @@ function liveBackgroundTasksAfterBoundary(
       )
     const wasSettledBySnapshot =
       boundary.snapshotSettledBackgroundAgentTasks[key] === task
-    return confirmedActive || (
+    return confirmedActive || (task.workflowRunId && task.status !== 'running' && !wasSettledBySnapshot) || (
       !wasSettledBySnapshot && boundary.baselineBackgroundAgentTasks[key] !== task
     )
   }))
@@ -3082,7 +3083,7 @@ function liveAgentTaskNotificationsAfterBoundary(
   boundary: TerminalReconnectHistoryBoundary,
 ): Record<string, AgentTaskNotification> {
   return Object.fromEntries(Object.entries(current).filter(([toolUseId, notification]) =>
-    boundary.baselineAgentTaskNotifications[toolUseId] !== notification))
+    notification.workflowRunId || boundary.baselineAgentTaskNotifications[toolUseId] !== notification))
 }
 
 function restoredAgentTaskNotificationsAfterBoundary(
@@ -3126,6 +3127,23 @@ function restartBackgroundTaskFromSnapshot(
   }
 }
 
+// The transcript and workflow sidecars can finish loading in either order.
+// Keep the raw attempt in workflowStore while the active id is unresolved,
+// but don't leave its old stop target, output or inline row in Activity.
+function pruneWorkflowActivity(sessionId: string, session: PerSessionState) {
+  const keep = rootWorkflowTaskFilter(sessionId)
+  const tasks = Object.entries(session.backgroundAgentTasks ?? {})
+  const stale = new Set(tasks.filter(([, task]) => !keep(task)).map(([, task]) => task.taskId))
+  if (!stale.size) return
+  return {
+    backgroundAgentTasks: Object.fromEntries(tasks.filter(([, task]) => !stale.has(task.taskId))),
+    agentTaskNotifications: Object.fromEntries(Object.entries(session.agentTaskNotifications)
+      .filter(([, task]) => !stale.has(task.taskId))),
+    messages: session.messages.filter(row => row.type !== 'background_task' || !stale.has(row.task.taskId)),
+    pendingBackgroundContinue: session.pendingBackgroundContinue?.filter(task => !stale.has(task.taskId)),
+  }
+}
+
 function applyReconnectActiveTaskSnapshot(
   tasks: Record<string, BackgroundAgentTask>,
   activeTaskIds: Set<string> | null,
@@ -3136,7 +3154,7 @@ function applyReconnectActiveTaskSnapshot(
     const isActive = activeTaskIds.has(task.taskId) ||
       Boolean(task.toolUseId && activeTaskIds.has(task.toolUseId))
     if (isActive) {
-      if (task.status === 'running') return [key, task]
+      if (task.status === 'running' || task.workflowRunId) return [key, task]
       changed = true
       return [key, restartBackgroundTaskFromSnapshot(task, Date.now())]
     }
@@ -4560,7 +4578,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     // Workflow runs are rebuilt from disk alongside the transcript. Without
     // this, reopening a session that ran a workflow showed no trace of it —
     // the progress stream that populates the panel is live-only.
-    void useWorkflowStore.getState().hydrateSession(sessionId)
+    void useWorkflowStore.getState().hydrateSession(sessionId).then(() => {
+      if (!isCurrentHistoryLifecycle(sessionId, lifecycleGeneration)) return
+      const session = get().sessions[sessionId]
+      const activity = session && pruneWorkflowActivity(sessionId, session)
+      if (activity) set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => activity) }))
+    })
 
     const sessionAtLoadStart = get().sessions[sessionId]
     const taskStoreAtLoadStart = useCLITaskStore.getState()
@@ -5724,28 +5747,32 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
         let reconciledBackgroundTaskSnapshot = false
         if (msg.activeBackgroundTaskIds !== undefined) {
+          const activeTaskIds = useWorkflowStore.getState().syncActiveTasks(sessionId, msg.activeBackgroundTaskIds)
+          const activity = pruneWorkflowActivity(sessionId, session)
+          if (activity) session = { ...session, ...activity }
           const reconciled = reconcileBackgroundAgentTasksWithActiveSnapshot(
             session.backgroundAgentTasks ?? {},
-            msg.activeBackgroundTaskIds,
+            activeTaskIds,
             Date.now(),
           )
           const reconciledNotifications =
             clearAgentTaskNotificationsForActiveSnapshot(
               session.agentTaskNotifications,
-              msg.activeBackgroundTaskIds,
+              activeTaskIds,
             )
-          reconciledBackgroundTaskSnapshot = reconciled.changed
+          reconciledBackgroundTaskSnapshot = !!activity || reconciled.changed
           recordReconnectBackgroundTaskSnapshot(
             sessionId,
             session.backgroundAgentTasks ?? {},
             reconciled.tasks,
-            msg.activeBackgroundTaskIds,
+            activeTaskIds,
           )
           if (
-            reconciled.changed ||
+            reconciledBackgroundTaskSnapshot ||
             reconciledNotifications !== session.agentTaskNotifications
           ) {
             update(() => ({
+              ...activity,
               backgroundAgentTasks: reconciled.tasks,
               agentTaskNotifications: reconciledNotifications,
             }))
@@ -7417,7 +7444,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // session on the run and let the owner selector project it into the
           // detail page; background-task rows below still need the explicit
           // source-owner-to-synthetic join.
-          useWorkflowStore.getState().handleTaskEvent(sessionId, msg.subtype, data)
+          const workflow = useWorkflowStore.getState().handleTaskEvent(sessionId, msg.subtype, data)
+          if (workflow === false) break
           const targets = taskEventTargets(sessionId, data)
           if (targets.length === 0) {
             bufferUnroutedOwnedTaskEvent(sessionId, msg.subtype, data)
@@ -7429,6 +7457,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               msg.subtype,
             )
             if (!taskEvent || !get().sessions[targetSessionId]) continue
+            if (workflow) taskEvent.workflowRunId = workflow.runId
             const now = Date.now()
             let shouldUpdateIdleTabStatus = false
             let hasRunningBackgroundAgentsAfterUpdate = false
@@ -7438,13 +7467,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 targetSession.backgroundAgentTasks ?? {},
                 taskEvent,
                 now,
-                { workflowAttemptBoundary: msg.subtype === 'task_started' },
+                { workflowAttemptBoundary: !!workflow || msg.subtype === 'task_started' },
               )
               shouldUpdateIdleTabStatus = targetSession.chatState === 'idle'
               hasRunningBackgroundAgentsAfterUpdate = hasRunningBackgroundTasks(backgroundAgentTasks)
               const task = backgroundAgentTasks[taskEvent.taskId]
               const agentTaskNotifications = { ...targetSession.agentTaskNotifications }
-              if (msg.subtype === 'task_started') {
+              if (msg.subtype === 'task_started' || workflow?.runId) {
                 if (taskEvent.toolUseId) {
                   // A resumed task reuses its original tool id. Its previous
                   // terminal notification must not keep the new lifecycle
@@ -7470,6 +7499,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               }
               return {
                 ...buildBackgroundTaskSessionUpdate(targetSession, backgroundAgentTasks, task, now),
+                ...(workflow?.runId && {
+                  pendingBackgroundContinue: pendingAfterWorkflowUpdate(targetSession, taskEvent.workflowRunId, taskEvent.taskId),
+                }),
                 agentTaskNotifications,
                 stoppingBackgroundTaskIds,
                 historyMutationEpoch: (targetSession.historyMutationEpoch ?? 0) + 1,
@@ -7490,7 +7522,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           typeof msg.data === 'object'
         ) {
           const data = msg.data as Record<string, unknown>
-          useWorkflowStore.getState().handleTaskEvent(sessionId, 'task_notification', data)
+          const workflow = useWorkflowStore.getState().handleTaskEvent(sessionId, 'task_notification', data)
+          if (workflow === false) break
           const ownedBySubagent = Boolean(readNonEmptyString(data, 'owner_agent_id', 'ownerAgentId'))
           const targets = taskEventTargets(sessionId, data)
           if (targets.length === 0) {
@@ -7506,6 +7539,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             const toolUseId = readNonEmptyString(projectedData, 'tool_use_id', 'toolUseId')
             const taskResult = readNonEmptyString(projectedData, 'result')
             if (!taskEvent || !get().sessions[targetSessionId]) continue
+            if (workflow) {
+              taskEvent.workflowRunId = workflow.runId
+              taskEvent.status = workflow.status
+              const current = get().sessions[targetSessionId]?.backgroundAgentTasks?.[taskEvent.taskId]
+              // An owner page may be receiving a buffered receipt for the
+              // first time even when the source already knows the terminal.
+              if (current?.status === workflow.status && current.status !== 'running') continue
+            }
             const now = Date.now()
             let shouldUpdateIdleTabStatus = false
             let hasRunningBackgroundAgentsAfterUpdate = false
@@ -7515,6 +7556,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 session.backgroundAgentTasks ?? {},
                 taskEvent,
                 now,
+                { workflowAttemptBoundary: !!workflow },
               )
               shouldUpdateIdleTabStatus = session.chatState === 'idle'
               hasRunningBackgroundAgentsAfterUpdate = hasRunningBackgroundTasks(backgroundAgentTasks)
@@ -7530,15 +7572,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 ...(continuesModel
                   ? {
                       pendingBackgroundContinue: [
-                        ...(session.pendingBackgroundContinue ?? [])
-                          .filter((pending) => pending.taskId !== task.taskId),
+                        ...(pendingAfterWorkflowUpdate(session, task.workflowRunId, task.taskId) ?? []),
                         { taskId: task.taskId, summary: taskEvent.summary ?? task.description ?? '' },
                       ],
                     }
                   : {}),
                 stoppingBackgroundTaskIds,
                 agentTaskNotifications: {
-                  ...session.agentTaskNotifications,
+                  ...(workflow?.runId
+                    ? mergeAgentTaskNotificationRecords(session.agentTaskNotifications, {}, backgroundAgentTasks)
+                    : session.agentTaskNotifications),
                   ...(accepted &&
                   toolUseId &&
                   (taskEvent.status === 'completed' ||
@@ -7862,6 +7905,11 @@ function shouldHideCommandMetadataContent(content: unknown): boolean {
 
 type BackgroundContinueTask = { taskId: string; summary: string }
 
+function pendingAfterWorkflowUpdate(session: PerSessionState, runId: string | undefined, taskId: string) {
+  return session.pendingBackgroundContinue?.filter(pending =>
+    pending.taskId !== taskId && (!runId || session.backgroundAgentTasks?.[pending.taskId]?.workflowRunId !== runId))
+}
+
 const BACKGROUND_CONTINUE_SUMMARY_LIMIT = 160
 
 /**
@@ -8075,15 +8123,8 @@ function upsertBackgroundAgentTask(
     workflowRunMatchKey && workflowRunMatchKey !== event.taskId,
   )
 
-  if (replacesWorkflowAttempt) {
-    // task_started is the authoritative boundary between attempts of the same
-    // logical workflow. Progress can recover that boundary after reconnect
-    // once the known attempt has settled. Everything else is stale activity
-    // from the task id that the resume superseded.
-    const canReplace =
-      event.status === 'running' &&
-      (options?.workflowAttemptBoundary || workflowRunMatch?.status !== 'running')
-    if (!canReplace) return current
+  if (replacesWorkflowAttempt && !options?.workflowAttemptBoundary) {
+    if (event.status !== 'running' || workflowRunMatch?.status === 'running') return current
   }
 
   const toolUseMatchKey = !directExisting && !workflowRunMatchKey && event.toolUseId
@@ -8146,7 +8187,7 @@ function reconcileBackgroundAgentTasksWithActiveSnapshot(
       const remainsActive = active.has(task.taskId) ||
         Boolean(task.toolUseId && active.has(task.toolUseId))
       if (remainsActive) {
-        if (task.status === 'running') return [key, task]
+        if (task.status === 'running' || task.workflowRunId) return [key, task]
         changed = true
         return [key, restartBackgroundTaskFromSnapshot(task, now)]
       }
@@ -8168,6 +8209,7 @@ function clearAgentTaskNotificationsForActiveSnapshot(
   let changed = false
   const notifications = Object.fromEntries(
     Object.entries(current).filter(([toolUseId, notification]) => {
+      if (notification.workflowRunId) return true
       const keep = !active.has(toolUseId) &&
         !active.has(notification.toolUseId) &&
         !active.has(notification.taskId)

@@ -279,6 +279,14 @@ describe('buildWorkflowNotification', () => {
     })
     expect(message).toContain('args: ["a.ts","b.ts"]')
   })
+
+  test.each(['completed', 'failed', 'killed'] as const)('a %s notification explains resume limits', status => {
+    const message = buildWorkflowNotification({ ...base, status })
+    expect(message).toContain('resumeFromRunId')
+    expect(message).toContain('verified prefix')
+    expect(message).toContain('transcripts')
+    expect(message).not.toContain('agents whose (prompt, opts) are unchanged replay')
+  })
 })
 
 describe('buildResumePrompt', () => {
@@ -290,5 +298,8 @@ describe('buildResumePrompt', () => {
     expect(prompt).toContain("scriptPath: '/tmp/demo.wf_abc12345-def.js'")
     expect(prompt).toContain("resumeFromRunId: 'wf_abc12345-def'")
     expect(prompt).toContain('args: {"q":1}')
+    expect(prompt).toContain('verified prefix')
+    expect(prompt).toContain('transcripts')
+    expect(prompt).not.toContain('completed agents return cached results')
   })
 })

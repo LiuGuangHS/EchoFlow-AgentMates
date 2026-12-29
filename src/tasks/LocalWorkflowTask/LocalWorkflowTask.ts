@@ -285,7 +285,7 @@ export function failWorkflowTask(
   )
 }
 
-/** Stop the run but keep it resumable: the journal on disk is still valid. */
+/** Pause the run. A later resume verifies the recorded attempts before dispatch. */
 export function pauseWorkflowTask(
   taskId: string,
   setAppState: SetAppState,
@@ -356,13 +356,17 @@ export function retryWorkflowAgent(
   return abortWorkflowAgent(taskId, agentKey, 'user-retry', setAppState)
 }
 
+const resumeGuidance =
+  'Only the verified prefix of unchanged calls replays from cache. ' +
+  'If a step is unresolved, check the agent transcripts for effects before retrying.'
+
 /** The `Workflow(...)` call that picks a stopped run back up. */
 export function buildResumePrompt(task: LocalWorkflowTaskState): string {
   const argsPart =
     task.args !== undefined ? `, args: ${JSON.stringify(task.args)}` : ''
   return (
     `Resume the paused workflow by calling: Workflow({scriptPath: '${task.scriptPath}', ` +
-    `resumeFromRunId: '${task.workflowRunId}'${argsPart}}) — completed agents return cached results.`
+    `resumeFromRunId: '${task.workflowRunId}'${argsPart}}). ${resumeGuidance}`
   )
 }
 
@@ -488,7 +492,7 @@ export function buildWorkflowNotification(params: {
   if (status !== 'completed') {
     const recovery: string[] = []
     if (resumeCall) {
-      recovery.push(`To resume after editing the script, call: ${resumeCall}`)
+      recovery.push(`${resumeGuidance} To resume, call ${resumeCall}`)
     }
     if (transcriptDir) recovery.push(`Agent transcripts: ${transcriptDir}`)
     if (recovery.length > 0) {
@@ -496,12 +500,12 @@ export function buildWorkflowNotification(params: {
     }
   } else if (transcriptDir) {
     const notes = [
-      `Per-agent results: ${transcriptDir}/journal.jsonl — one {"type":"result",...} line per completed agent with its full return value.`,
+      `Per-agent results: ${transcriptDir}/journal.jsonl — match results to the latest start for each key by agentId.`,
       'If the result above is empty or unexpected, Read this file BEFORE diagnosing — do not assume agents returned non-empty results.',
     ]
     if (resumeCall) {
       notes.push(
-        `To re-run with edited post-processing: ${resumeCall} — agents whose (prompt, opts) are unchanged replay from cache.`,
+        `To resume with edited post-processing, call ${resumeCall}. ${resumeGuidance}`,
       )
     }
     sections.push(`\n<transcripts>\n${notes.join('\n')}\n</transcripts>`)

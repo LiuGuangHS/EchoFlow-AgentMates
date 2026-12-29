@@ -3,7 +3,7 @@ import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { findWorkflowByName } from '../../utils/workflows/discovery.js'
 import type { WorkflowSharedCounters } from '../../utils/workflows/harness.js'
-import type { WorkflowJournal } from '../../utils/workflows/journal.js'
+import type { WorkflowJournal, WorkflowJournalSnapshot } from '../../utils/workflows/journal.js'
 import {
   executeWorkflowScript,
   prepareWorkflowScript,
@@ -19,6 +19,7 @@ export type NestedWorkflowDeps = {
   runId: string
   tokenBudget?: WorkflowTokenBudget
   journal?: WorkflowJournal
+  journalSnapshot?: WorkflowJournalSnapshot
   shared: WorkflowSharedCounters
   onProgress: (event: WorkflowProgressEvent) => void
   onAgentController: (
@@ -44,7 +45,7 @@ export function createNestedWorkflowRunner(
     const script = await resolveNestedScript(nameOrRef)
     parent?.signal.throwIfAborted()
     const prepared = prepareWorkflowScript(script)
-    if (!prepared.ok) {
+    if (prepared.ok === false) {
       throw new Error(`workflow(): ${prepared.error}`)
     }
 
@@ -63,6 +64,7 @@ export function createNestedWorkflowRunner(
       seedPhaseTitles: prepared.meta.phases?.map(phase => phase.title),
       tokenBudget: deps.tokenBudget,
       journal: deps.journal,
+      journalSnapshot: deps.journalSnapshot,
       onProgress: deps.onProgress,
       onAgentController: deps.onAgentController,
       shared: deps.shared,
@@ -70,7 +72,7 @@ export function createNestedWorkflowRunner(
       runNestedWorkflow: undefined,
     })
 
-    if (outcome.error) {
+    if (outcome.error !== undefined) {
       throw new Error(`workflow(${prepared.meta.name}): ${outcome.error}`)
     }
     return outcome.result
@@ -83,8 +85,8 @@ async function resolveNestedScript(nameOrRef: unknown): Promise<string> {
     if (!workflow) throw new Error(`workflow(): unknown workflow '${nameOrRef}'`)
     return workflow.script
   }
-  if (nameOrRef !== null && typeof nameOrRef === 'object') {
-    const scriptPath = (nameOrRef as { scriptPath?: unknown }).scriptPath
+  if (nameOrRef !== null && typeof nameOrRef === 'object' && 'scriptPath' in nameOrRef) {
+    const { scriptPath } = nameOrRef
     if (typeof scriptPath === 'string') {
       try {
         return await readFile(scriptPath, 'utf8')

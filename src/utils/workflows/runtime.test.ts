@@ -1,14 +1,20 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import { getEventListeners } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { ToolUseContext } from '../../Tool.js'
-import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
+import { hasPermissionsToUseTool } from '../permissions/permissions.js'
+import { createAgentId } from '../uuid.js'
 import { executeWorkflowScript, prepareWorkflowScript } from './runtime.js'
 import type {
   WorkflowAgentRunParams,
   WorkflowAgentRunResult,
 } from './runWorkflowAgent.js'
 import type { WorkflowProgressEvent } from './types.js'
-import type { WorkflowJournal } from './journal.js'
+import { WorkflowJournal } from './journal.js'
 
 /**
  * Drive a whole script through the real VM sandbox with a scripted stand-in
@@ -27,20 +33,20 @@ async function run(
   } = {},
 ) {
   const prepared = prepareWorkflowScript(script)
-  if (!prepared.ok) throw new Error(prepared.error)
+  if (prepared.ok === false) throw new Error(prepared.error)
 
   const events: WorkflowProgressEvent[] = []
-  const abortController = options.abortController ?? new AbortController()
+  const context = createToolUseContext(getDefaultAppState(), { mainLoopModel: 'test-model' })
   let seq = 0
 
   const outcome = await executeWorkflowScript({
     vmScript: prepared.vmScript,
     toolUseContext: {
+      ...context,
       agentId: options.ownerAgentId,
-      abortController,
-      options: { mainLoopModel: 'test-model' },
-    } as unknown as ToolUseContext,
-    canUseTool: (() => {}) as unknown as CanUseToolFn,
+      abortController: options.abortController ?? context.abortController,
+    },
+    canUseTool: hasPermissionsToUseTool,
     runId: 'wf_test0000-abc',
     workflowName: prepared.meta.name,
     args: options.args,
@@ -90,7 +96,9 @@ describe('executeWorkflowScript', () => {
       const abortController = new AbortController()
       const ready = Promise.withResolvers<WorkflowAgentRunParams>()
       const late = Promise.withResolvers<void>()
-      const journalRows: unknown[] = []
+      const dir = await mkdtemp(join(tmpdir(), 'workflow-cancel-'))
+      const journal = new WorkflowJournal(join(dir, 'journal.jsonl'))
+      using append = spyOn(journal, 'append')
       const active = new Set<string>()
       const intervals = spyOn(globalThis, 'setInterval')
       const cleared = spyOn(globalThis, 'clearInterval')
@@ -98,10 +106,7 @@ describe('executeWorkflowScript', () => {
         const body = stop === 'abort' ? "await agent('first'); await agent('second')" : "void agent('first'); return 'done'"
         const running = run(META + body, {
           abortController,
-          journal: {
-            append: async (row: unknown) => { journalRows.push(row) },
-            flush: async () => {},
-          } as unknown as WorkflowJournal,
+          journal,
           agent: async params => { ready.resolve(params); await late.promise; return 'late' },
           onController: (key, controller) => {
             if (controller) active.add(key)
@@ -121,7 +126,7 @@ describe('executeWorkflowScript', () => {
         await Bun.sleep(5)
         expect(outcome.error).toBe(stop === 'abort' ? 'Workflow aborted' : undefined)
         expect(events).toEqual(before)
-        expect(journalRows).toEqual([])
+        expect(append).not.toHaveBeenCalled()
         expect(worker.abortController.signal.aborted).toBe(true)
         expect(registered).toBe(0)
         expect(released).toBe(true)
@@ -129,6 +134,7 @@ describe('executeWorkflowScript', () => {
         late.resolve()
         intervals.mockRestore()
         cleared.mockRestore()
+        await rm(dir, { recursive: true, force: true })
       }
     })
   }
@@ -299,14 +305,12 @@ describe('executeWorkflowScript', () => {
   test('a synchronous infinite loop is cut off by the sync timeout', async () => {
     const prepared = prepareWorkflowScript(`${META}
       while (true) {}`)
-    if (!prepared.ok) throw new Error(prepared.error)
+    if (prepared.ok === false) throw new Error(prepared.error)
     const outcome = await executeWorkflowScript({
       vmScript: prepared.vmScript,
-      toolUseContext: {
-        abortController: new AbortController(),
-        options: { mainLoopModel: 'test-model' },
-      } as unknown as ToolUseContext,
-      canUseTool: (() => {}) as unknown as CanUseToolFn,
+      workflowName: prepared.meta.name,
+      toolUseContext: createToolUseContext(getDefaultAppState()),
+      canUseTool: hasPermissionsToUseTool,
       runId: 'wf_test0000-abc',
       onAgentController: () => {},
       syncTimeoutMs: 200,
@@ -324,10 +328,11 @@ describe('executeWorkflowScript', () => {
 describe('workflow agent provenance', () => {
   test('forwards a nested workflow owner to every worker run', async () => {
     const owners: Array<string | undefined> = []
+    const ownerAgentId = createAgentId('parent')
     await run(
       `${META}await agent('owned worker')`,
       {
-        ownerAgentId: 'parent-agent' as ToolUseContext['agentId'],
+        ownerAgentId,
         agent: async (params) => {
           owners.push(params.ownerAgentId)
           return 'ok'
@@ -335,7 +340,7 @@ describe('workflow agent provenance', () => {
       },
     )
 
-    expect(owners).toEqual(['parent-agent'])
+    expect(owners).toEqual([ownerAgentId])
   })
 
   test('stamps every agent with the run, name and phase it belongs to', async () => {

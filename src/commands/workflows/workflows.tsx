@@ -8,19 +8,22 @@ import {
   getTaskStatusColor,
   getTaskStatusIcon,
 } from '../../components/tasks/taskStatusUtils.js'
-import { WorkflowDetailDialog } from '../../components/tasks/WorkflowDetailDialog.js'
+import {
+  matchesWorkflow,
+  WorkflowDetailDialog,
+  workflowTarget,
+} from '../../components/tasks/WorkflowDetailDialog.js'
 import type { KeyboardEvent } from '../../ink/events/keyboard-event.js'
 import { Box, Text } from '../../ink.js'
+import { useAppStateMaybeOutsideOfProvider } from '../../state/AppState.js'
 import {
   buildResumePrompt,
   killWorkflowTask,
   pauseWorkflowTask,
   retryWorkflowAgent,
   skipWorkflowAgent,
-  type LocalWorkflowTaskState,
 } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import type { LocalJSXCommandOnDone } from '../../types/command.js'
-import type { DeepImmutable } from '../../types/utils.js'
 import { saveWorkflowScript } from '../../utils/workflows/save.js'
 
 /**
@@ -45,24 +48,28 @@ function WorkflowsDialog({
   onDone: LocalJSXCommandOnDone
 }): React.ReactNode {
   const appState = toolUseContext.getAppState()
+  const tasks = useAppStateMaybeOutsideOfProvider(state => state.tasks) ?? appState.tasks
   const setAppState = toolUseContext.setAppState
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [cursor, setCursor] = useState(0)
+  const [showDetail, setShowDetail] = useState(false)
   const [saveScope, setSaveScope] = useState<'user' | 'project' | null>(null)
 
   const runs = useMemo(() => {
-    const all = Object.values(appState.tasks ?? {}).filter(
-      (task): task is DeepImmutable<LocalWorkflowTaskState> =>
-        task.type === 'local_workflow',
+    const all = Object.values(tasks ?? {}).filter(
+      task => task.type === 'local_workflow',
     )
     // Newest first: during a long session the run you just started is the one
     // you came here to watch.
     return [...all].sort((a, b) => b.startTime - a.startTime)
-  }, [appState.tasks])
+  }, [tasks])
 
-  const selected = selectedId
-    ? (runs.find(run => run.id === selectedId) ?? null)
-    : null
+  const [focus, setFocus] = useState(() => runs[0] && workflowTarget(runs[0]))
+  const cursor = focus ? runs.findIndex(run => matchesWorkflow(run, focus)) : -1
+  const focused = runs[cursor]
+  const selected = showDetail && focused
+  if (focus && !focused) {
+    setFocus(undefined)
+    setShowDetail(false)
+  }
 
   const close = useCallback(() => onDone(), [onDone])
 
@@ -70,26 +77,28 @@ function WorkflowsDialog({
     (event: KeyboardEvent) => {
       if (selected) return
       const key = event.key
-      if (key === 'up') {
+      if (key === 'up' || key === 'down') {
         event.preventDefault()
-        setCursor(prev => Math.max(0, prev - 1))
-        return
-      }
-      if (key === 'down') {
-        event.preventDefault()
-        setCursor(prev => Math.min(Math.max(0, runs.length - 1), prev + 1))
+        const next = key === 'up' ? Math.max(0, cursor - 1) : Math.min(runs.length - 1, cursor + 1)
+        const run = runs[next]
+        if (run) setFocus(workflowTarget(run))
         return
       }
       if (key === 'return' || key === 'right') {
         event.preventDefault()
-        const run = runs[cursor]
-        if (run) setSelectedId(run.id)
+        if (focused) setShowDetail(true)
         return
       }
-      if (key === 'x') {
+      if (!focused && (key === 'x' || key === 'r')) {
         event.preventDefault()
-        const run = runs[cursor]
-        if (run && run.status === 'running') killWorkflowTask(run.id, setAppState)
+        return
+      }
+      if (key === 'x' && focused?.status === 'running') {
+        event.preventDefault()
+        const current = toolUseContext.getAppState().tasks[focused.id]
+        if (matchesWorkflow(current, focused) && current.status === 'running') {
+          killWorkflowTask(focused.id, setAppState)
+        }
         return
       }
       if (key === 'escape' || key === 'left' || key === ' ') {
@@ -97,15 +106,16 @@ function WorkflowsDialog({
         close()
       }
     },
-    [close, cursor, runs, selected, setAppState],
+    [close, cursor, focused, runs, selected, setAppState, toolUseContext],
   )
 
   if (selected) {
     return (
       <WorkflowDetailDialog
         workflow={selected}
+        getAppState={toolUseContext.getAppState}
         onDone={close}
-        onBack={() => setSelectedId(null)}
+        onBack={() => setShowDetail(false)}
         onKill={
           selected.status === 'running'
             ? () => killWorkflowTask(selected.id, setAppState)
@@ -115,7 +125,7 @@ function WorkflowsDialog({
           selected.status === 'running'
             ? () => {
                 if (pauseWorkflowTask(selected.id, setAppState)) {
-                  onDone(buildResumePrompt(selected as LocalWorkflowTaskState), {
+                  onDone(buildResumePrompt(selected), {
                     display: 'system',
                   })
                 }
@@ -193,7 +203,9 @@ function WorkflowsDialog({
       <Byline>
         <KeyboardShortcutHint shortcut="↑/↓" action="select" />
         <KeyboardShortcutHint shortcut="Enter" action="open" />
-        <KeyboardShortcutHint shortcut="x" action="stop" />
+        {focused?.status === 'running' ? (
+          <KeyboardShortcutHint shortcut="x" action="stop" />
+        ) : null}
         <KeyboardShortcutHint shortcut="Esc" action="close" />
       </Byline>
     </Box>

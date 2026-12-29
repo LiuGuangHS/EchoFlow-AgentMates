@@ -197,6 +197,7 @@ vi.mock('./cliTaskStore', () => ({
 }))
 
 import { sessionsApi } from '../api/sessions'
+import { workflowsApi } from '../api/workflows'
 import { ApiResponseParseError } from '../api/client'
 import { t } from '../i18n'
 import { useSettingsStore } from './settingsStore'
@@ -12469,6 +12470,150 @@ describe('chatStore history mapping', () => {
 
     expect(updateSessionPermissionModeMock).toHaveBeenCalledWith(TEST_SESSION_ID, 'auto')
     expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['old first', 'new first'])('recovers a missed workflow start across Activity after sync (%s)', order => {
+    useChatStore.setState({ sessions: {
+      [TEST_SESSION_ID]: makeSession({ chatState: 'idle', historyBootstrapDisabled: true }),
+    } })
+    const receive = useChatStore.getState().handleServerMessage
+    const task = (taskId: string, status?: string) => receive(TEST_SESSION_ID, {
+      type: 'system_notification', subtype: status ? 'task_notification' : 'task_started',
+      data: {
+        task_id: taskId, workflow_run_id: 'wf', tool_use_id: 'tool-' + taskId,
+        ...(status ? { status, output_file: '/fixture/' + taskId } : { task_type: 'local_workflow' }),
+      },
+    })
+    const sync = () => receive(TEST_SESSION_ID, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['new'] })
+    task('old')
+    sync()
+    sync()
+    if (order === 'old first') task('old', 'failed')
+    task('new', 'completed')
+    if (order === 'new first') task('old', 'failed')
+    task('old')
+    sync()
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(runsForSession(useWorkflowStore.getState(), TEST_SESSION_ID)).toMatchObject([{ taskId: 'new', status: 'completed' }])
+    expect(Object.values(session.backgroundAgentTasks!)).toMatchObject([{ taskId: 'new', status: 'completed' }])
+    expect(Object.values(session.agentTaskNotifications)).toMatchObject([{ taskId: 'new', outputFile: '/fixture/new' }])
+    expect(session.messages.filter(message => message.type === 'background_task'))
+      .toMatchObject([{ task: { taskId: 'new', status: 'completed' } }])
+    expect(session.pendingBackgroundContinue).toMatchObject([{ taskId: 'new' }])
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps the first confirmed workflow receipt through a stale duplicate and a repeated snapshot', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle', historyBootstrapDisabled: true }) } })
+    const receive = useChatStore.getState().handleServerMessage
+    const data = { task_id: 'same', workflow_run_id: 'wf', tool_use_id: 'same-tool' }
+    receive(TEST_SESSION_ID, { type: 'system_notification', subtype: 'task_started', data })
+    for (const result of ['confirmed', 'stale']) {
+      receive(TEST_SESSION_ID, {
+        type: 'system_notification', subtype: 'task_notification', data: { ...data, status: 'completed', result },
+      })
+    }
+    receive(TEST_SESSION_ID, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['same'] })
+    const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+    expect(session.backgroundAgentTasks?.same).toMatchObject({ status: 'completed', result: 'confirmed' })
+    expect(session.agentTaskNotifications['same-tool']).toMatchObject({ result: 'confirmed' })
+  })
+
+  it('waits for a matching workflow history on reconnect without exposing the old task or its output', async () => {
+    const store = useChatStore.getState()
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle', historyHydrated: true }) } })
+    const data = { task_id: 'old', workflow_run_id: 'wf', tool_use_id: 'old-tool' }
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'system_notification', subtype: 'task_started', data })
+    store.handleServerMessage(TEST_SESSION_ID, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['new'] })
+    const visible = () => runsForSession(useWorkflowStore.getState(), TEST_SESSION_ID)
+    expect(visible()).toEqual([])
+    const history = vi.spyOn(workflowsApi, 'sessionRuns').mockResolvedValueOnce({ runs: [{
+      runId: 'wf', taskId: 'new', workflowName: 'Review', status: 'running', startedAt: 123, updatedAt: 125, agents: [],
+    }] })
+    try {
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [], taskNotifications: [{
+        taskId: 'old', toolUseId: 'old-tool', workflowRunId: 'wf', status: 'completed',
+        outputFile: '/fixture/old', timestamp: '2026-01-01T00:00:00Z',
+      }] })
+      await store.loadHistory(TEST_SESSION_ID)
+      expect(visible()).toMatchObject([{ taskId: 'new', status: 'running' }])
+      const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+      expect(session.backgroundAgentTasks?.old).toBeUndefined()
+      expect(session.agentTaskNotifications['old-tool']).toBeUndefined()
+      expect(session.messages.some(row => row.type === 'background_task' && row.task.taskId === 'old')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    } finally {
+      history.mockRestore()
+    }
+  })
+
+  it('waits for matching workflow progress before using a new active id and keeps the exact owner', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle', historyBootstrapDisabled: true }) } })
+    const receive = useChatStore.getState().handleServerMessage
+    const task = (taskId: string, subtype: string, extra = {}) => receive(TEST_SESSION_ID, {
+      type: 'system_notification', subtype, data: { taskId, workflowRunId: 'wf', ...extra },
+    })
+    task('old', 'task_started')
+    task('same', 'task_started', { ownerAgentId: 'child' })
+    receive(TEST_SESSION_ID, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['same', 'new'] })
+    task('same', 'task_notification', { status: 'failed' })
+    task('old', 'task_started')
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.backgroundAgentTasks?.old).toBeUndefined()
+    task('new', 'task_progress', { workflowProgress: [{ type: 'workflow_phase', index: 2, title: 'Check' }] })
+    task('new', 'task_notification', { sessionId: 'elsewhere', status: 'completed' })
+    const runs = useWorkflowStore.getState()
+    expect(runsForSession(runs, TEST_SESSION_ID)).toMatchObject([
+      { taskId: 'new', status: 'running', progress: [{ title: 'Check' }] },
+    ])
+    expect(runsForOwner(runs, TEST_SESSION_ID, ['child'])).toMatchObject([{ taskId: 'same', status: 'running' }])
+    expect(Object.values(useChatStore.getState().sessions[TEST_SESSION_ID]!.backgroundAgentTasks!))
+      .toMatchObject([{ taskId: 'new', status: 'running' }])
+  })
+
+  it('keeps a current workflow active on rejected late progress and a conflicting task id', () => {
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle', historyBootstrapDisabled: true }) } })
+    const task = (subtype: string, data: Record<string, unknown>) => {
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, { type: 'system_notification', subtype, data })
+    }
+    task('task_started', { task_id: 'old', workflow_run_id: 'wf' })
+    task('task_started', { task_id: 'new', workflow_run_id: 'wf' })
+    task('task_notification', { task_id: 'new', workflow_run_id: 'other', status: 'failed' })
+    task('task_progress', { task_id: 'old', workflow_progress: [{ type: 'workflow_phase', title: 'Late', index: 1 }] })
+    useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['old'],
+    })
+    expect(runsForSession(useWorkflowStore.getState(), TEST_SESSION_ID)).toMatchObject([{ taskId: 'new', status: 'running' }])
+    expect(Object.values(useChatStore.getState().sessions[TEST_SESSION_ID]!.backgroundAgentTasks!))
+      .toMatchObject([{ taskId: 'new', workflowRunId: 'wf', status: 'running' }])
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps a confirmed workflow terminal when automatic reconnect replays a conflicting transcript', async () => {
+    const receive = useChatStore.getState().handleServerMessage
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+      chatState: 'idle', awaitingReconnectSync: true, historyHydrated: true,
+    }) } })
+    const data = { task_id: 'new', workflow_run_id: 'wf', tool_use_id: 'tool' }
+    receive(TEST_SESSION_ID, { type: 'system_notification', subtype: 'task_started', data })
+    receive(TEST_SESSION_ID, {
+      type: 'system_notification', subtype: 'task_notification',
+      data: { ...data, status: 'completed', output_file: '/fixture/new' },
+    })
+    const history = vi.spyOn(workflowsApi, 'sessionRuns').mockResolvedValueOnce({ runs: [] })
+    try {
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [], taskNotifications: [{
+        taskId: 'new', toolUseId: 'tool', workflowRunId: 'wf', status: 'failed',
+        timestamp: '2026-01-01T00:00:00Z',
+      }] })
+      receive(TEST_SESSION_ID, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['new'] })
+      await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+      const session = useChatStore.getState().sessions[TEST_SESSION_ID]!
+      expect(session.backgroundAgentTasks?.new).toMatchObject({ status: 'completed', outputFile: '/fixture/new' })
+      expect(session.agentTaskNotifications.tool).toMatchObject({ status: 'completed', outputFile: '/fixture/new' })
+      expect(sendMock).not.toHaveBeenCalled()
+    } finally {
+      history.mockRestore()
+    }
   })
 
   it('replaces a resumed workflow across the Activity stores by stable run id', () => {

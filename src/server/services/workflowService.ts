@@ -19,6 +19,7 @@ import { getClaudeTempDir } from '../../utils/permissions/filesystem.js'
 import { loadWorkflows } from '../../utils/workflows/discovery.js'
 import { areWorkflowsEnabled } from '../../utils/workflows/enabled.js'
 import { WORKFLOW_MAX_PROGRESS_ROWS } from '../../utils/workflows/constants.js'
+import { WorkflowJournalReducer } from '../../utils/workflows/journal.js'
 import {
   parseWorkflowScript,
   renameWorkflowScript,
@@ -37,6 +38,7 @@ import type {
   WorkflowProgressEvent,
 } from '../../utils/workflows/types.js'
 import { readWorkflowTranscriptProjection } from './workflowTranscriptProjection.js'
+import { HISTORY_RECORD_BYTES } from './boundedSessionHistory.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
 export type WorkflowDefinitionSummary = {
@@ -140,18 +142,27 @@ type PersistedWorkflowTerminal = {
 type PersistedWorkflowLifecycle = {
   launchesByRunId: Map<string, PersistedWorkflowLaunch>
   terminals: PersistedWorkflowTerminal[]
+  partialTail?: boolean
 }
 
 type SessionDir = { sessionId: string; dir: string }
 
 type WorkflowJournalState = {
   results: Map<string, WorkflowRunDetail['agents'][number]>
-  resultAgentIds: Set<string>
-  startedAgentIds: Set<string>
+  agents: Map<string, 'retired' | 'progress' | 'done'>
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+// Only the incremental reader can attest to a clean prefix. Missing scan
+// metadata, malformed complete records and over-budget tails stay strict.
+function hasBoundedPartialTail(projection: Record<string, unknown>): boolean {
+  const { completeRecords, size, indexedBytes } = projection
+  return completeRecords === true &&
+    typeof size === 'number' && typeof indexedBytes === 'number' &&
+    size > indexedBytes && size - indexedBytes <= HISTORY_RECORD_BYTES
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -458,12 +469,20 @@ class WorkflowService {
     }
     if (byRunId.size === 0) return []
 
+    // A stale sidecar can be touched after the replacement. Exclude it
+    // before it can claim an owner or win a same-index mtime comparison.
+    const journalAgents = new Map<string, WorkflowJournalState['agents']>()
+    for (const run of [...runs, ...lifecycle.launchesByRunId.values()]) {
+      if (journalAgents.has(run.runId)) continue
+      journalAgents.set(run.runId, (await this.readJournal(sessionDirs, run)).agents)
+    }
     const sidecarModifiedAtByAgent = new Map<string, number>()
     for (const { dir } of sessionDirs) {
       const subagentsDir = path.join(dir, 'subagents')
       await this.collectRunAgents(
         subagentsDir,
         byRunId,
+        journalAgents,
         sidecarModifiedAtByAgent,
       )
 
@@ -483,6 +502,7 @@ class WorkflowService {
         await this.collectRunAgents(
           path.join(legacyRoot, legacyRunId),
           byRunId,
+          journalAgents,
           sidecarModifiedAtByAgent,
           legacyRunId,
         )
@@ -540,14 +560,15 @@ class WorkflowService {
         }
       }
 
-      const journal = await this.readJournal(sessionDirs, run.runId)
+      const journal = journalAgents.get(run.runId)!
       for (const agent of run.agents) {
-        if (journal.resultAgentIds.has(agent.agentId)) {
+        const state = journal.get(agent.agentId)
+        if (state === 'done') {
           agent.state = 'done'
           continue
         }
         if (run.status === 'running') {
-          agent.state = journal.startedAgentIds.has(agent.agentId) ? 'progress' : 'start'
+          agent.state = state === 'progress' ? 'progress' : 'start'
           continue
         }
         if (run.status === 'completed') {
@@ -641,6 +662,7 @@ class WorkflowService {
   private async collectRunAgents(
     dir: string,
     byRunId: Map<string, ReconstructedRun>,
+    journalAgents: Map<string, WorkflowJournalState['agents']>,
     sidecarModifiedAtByAgent: Map<string, number>,
     fallbackRunId?: string,
   ): Promise<void> {
@@ -681,11 +703,12 @@ class WorkflowService {
       if (!runId) continue
       const run = byRunId.get(runId)
       if (!run) continue
+      const agentId = entry.replace(/^agent-/, '').replace(/\.meta\.json$/, '')
+      if (journalAgents.get(runId)?.get(agentId) === 'retired') continue
       if (meta.ownerAgentId && run.ownerAgentId && run.ownerAgentId !== meta.ownerAgentId) continue
       if (meta.ownerAgentId && !run.ownerAgentId) {
         run.ownerAgentId = meta.ownerAgentId
       }
-      const agentId = entry.replace(/^agent-/, '').replace(/\.meta\.json$/, '')
       if (run.agents.some(agent => agent.agentId === agentId)) continue
       fallbackIndex += 1
       const agentIndex = safeInteger(meta.workflow?.agentIndex) ?? fallbackIndex
@@ -783,7 +806,7 @@ class WorkflowService {
       for (const run of runs.filter(candidate => candidate.sessionId === sessionId)) {
         signal?.throwIfAborted()
         if (terminals) run.status = terminals.get(run.runId)?.status ?? 'running'
-        run.completedAgents = (await this.readJournal(dirs, run.runId, false, signal)).results.size
+        run.completedAgents = (await this.readJournal(dirs, run, false, signal)).results.size
       }
     }
     signal?.throwIfAborted()
@@ -800,9 +823,13 @@ class WorkflowService {
     const script = await fs.readFile(summary.scriptPath, 'utf8')
     const parsed = parseWorkflowScript(script)
     const lifecycle = await this.readSessionWorkflowLifecycle(sessionId, dirs)
-    summary.status = resolveWorkflowTerminals(lifecycle).get(runId)?.status ?? 'running'
-    const journal = await this.readJournal(dirs, runId, true)
+    const journal = await this.readJournal(dirs, summary, true)
     const agents = [...journal.results.values()]
+    // A pending transcript line can change the run status, but cannot
+    // invalidate a result already confirmed by this run's own journal.
+    summary.status = lifecycle.partialTail && agents.some(agent => agent.result !== undefined)
+      ? 'unknown'
+      : resolveWorkflowTerminals(lifecycle).get(runId)?.status ?? 'running'
     summary.completedAgents = agents.length
 
     return {
@@ -908,7 +935,10 @@ class WorkflowService {
         throw error
       }
       if (!projection.complete) {
-        throw new ApiError(503, 'Workflow history exceeds the bounded reconstruction budget', 'WORKFLOW_HISTORY_INCOMPLETE')
+        if (!hasBoundedPartialTail(projection)) {
+          throw new ApiError(503, 'Workflow history exceeds the bounded reconstruction budget', 'WORKFLOW_HISTORY_INCOMPLETE')
+        }
+        lifecycle.partialTail = true
       }
       for (const entry of projection.messages) {
         evidenceBytes += Buffer.byteLength(JSON.stringify(entry))
@@ -1021,16 +1051,25 @@ class WorkflowService {
 
   private async readJournal(
     sessions: SessionDir[],
-    runId: string,
+    { runId, scriptPath }: { runId: string; scriptPath?: string },
     includeValues = false,
     signal?: AbortSignal,
   ): Promise<WorkflowJournalState> {
     const state: WorkflowJournalState = {
       results: new Map(),
-      resultAgentIds: new Set(),
-      startedAgentIds: new Set(),
+      agents: new Map(),
     }
-    for (const session of sessions) {
+    // Fold the stream with the execution reader's attempt and suffix rules.
+    // Only digests, agent ids and explicitly requested values reach the caller.
+    const reducer = new WorkflowJournalReducer(key => createHash('sha256').update(key).digest('hex'))
+    // Append order is local to one file. Prefer the selected script's
+    // directory and look for a relocated journal only if the file is absent.
+    const scriptDir = scriptPath && path.dirname(path.dirname(scriptPath))
+    const origin = sessions.find(session => session.dir === scriptDir)
+    const candidates = origin && sessions.length > 1
+      ? [origin, ...sessions.filter(session => session !== origin)]
+      : sessions
+    for (const session of candidates) {
       const journalPath = path.join(session.dir, 'subagents', 'workflows', runId, 'journal.jsonl')
       signal?.throwIfAborted()
       const stream = createReadStream(journalPath, { encoding: 'utf8', signal })
@@ -1046,19 +1085,21 @@ class WorkflowService {
             continue
           }
           if (!isObjectRecord(entry) || typeof entry.agentId !== 'string') continue
-          if (entry.type === 'started') state.startedAgentIds.add(entry.agentId)
-          if (entry.type !== 'result') continue
-          state.resultAgentIds.add(entry.agentId)
-          if (typeof entry.key !== 'string') continue
-          // Match WorkflowJournal.load(): a later result replaces the same
-          // chained key. Do not retain raw prompts or unrequested values.
-          const digest = createHash('sha256').update(entry.key).digest('hex')
-          state.results.set(digest, {
-            key: digest.slice(0, 12),
-            agentId: entry.agentId,
-            result: includeValues ? entry.result : undefined,
-          })
+          if (entry.type !== 'started' && entry.type !== 'result') continue
+          const { type, key, agentId } = entry
+          if (typeof key !== 'string') {
+            // Early sidecars can have an id-only receipt and no cache key.
+            if (state.agents.get(agentId) === 'retired') continue
+            if (type === 'result') state.agents.set(agentId, 'done')
+            else if (!state.agents.has(agentId)) state.agents.set(agentId, 'progress')
+            continue
+          }
+          state.agents.set(agentId, 'retired')
+          reducer.add(type === 'started'
+            ? { type, key, agentId }
+            : { type, key, agentId, result: includeValues ? entry.result : undefined })
         }
+        break
       } catch (error) {
         signal?.throwIfAborted()
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
@@ -1066,6 +1107,19 @@ class WorkflowService {
         lines.close()
         stream.destroy()
       }
+    }
+    signal?.throwIfAborted()
+    const { chain, results, started, invalidated } = reducer.snapshot()
+    for (const [key, ids] of started) {
+      if (invalidated?.has(key)) continue
+      for (const id of ids) state.agents.set(id, 'progress')
+    }
+    // Opaque legacy keys have no chain and keep their original display order.
+    for (const digest of new Set([...(chain ?? []), ...results.keys()])) {
+      const current = results.get(digest)
+      if (!current) continue
+      state.agents.set(current.agentId, 'done')
+      state.results.set(digest, { key: digest.slice(0, 12), ...current })
     }
     return state
   }
@@ -1098,6 +1152,9 @@ class WorkflowService {
 // Match the launch and terminal from the same bounded transcript projection.
 // An older attempt may finish after its replacement already started.
 function resolveWorkflowTerminals(lifecycle: PersistedWorkflowLifecycle): Map<string, PersistedWorkflowTerminal> {
+  if (lifecycle.partialTail) {
+    throw new ApiError(503, 'Workflow history has an unfinished record', 'WORKFLOW_HISTORY_INCOMPLETE')
+  }
   const byTask = new Map<string, PersistedWorkflowLaunch[]>()
   const taskKey = (item: { taskId: string; ownerAgentId?: string }) =>
     JSON.stringify([item.ownerAgentId ?? null, item.taskId])
