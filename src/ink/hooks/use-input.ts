@@ -1,5 +1,4 @@
-import { useEffect, useLayoutEffect } from 'react'
-import { useEventCallback } from 'usehooks-ts'
+import { useEffect, useEffectEvent, useLayoutEffect } from 'react'
 import type { InputEvent, Key } from '../events/input-event.js'
 import useStdin from './use-stdin.js'
 
@@ -63,10 +62,8 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
   // listener array is stable. If isActive were in the effect's deps, the
   // listener would re-append on false→true, moving it behind listeners
   // that registered while it was inactive — breaking
-  // stopImmediatePropagation() ordering. useEventCallback keeps the
-  // reference stable while reading latest isActive/inputHandler from
-  // closure (it syncs via useLayoutEffect, so it's compiler-safe).
-  const handleData = useEventCallback((event: InputEvent) => {
+  // stopImmediatePropagation() ordering.
+  const onInput = useEffectEvent((event: InputEvent) => {
     if (options.isActive === false) {
       return
     }
@@ -81,12 +78,13 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
   })
 
   useEffect(() => {
+    const handleData = (event: InputEvent) => onInput(event)
     internal_eventEmitter?.on('input', handleData)
 
     return () => {
       internal_eventEmitter?.removeListener('input', handleData)
     }
-  }, [internal_eventEmitter, handleData])
+  }, [internal_eventEmitter])
 }
 
 export default useInput
