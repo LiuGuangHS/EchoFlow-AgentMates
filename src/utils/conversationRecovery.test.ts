@@ -2,11 +2,13 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { getSessionId, getSessionProjectDir, switchSession } from '../bootstrap/state.js'
 import {
   PLAN_EXECUTION_CONTINUE_MESSAGE,
   PLAN_REJECTION_MESSAGE,
   PLAN_REJECTION_WITH_REASON_PREFIX,
 } from '../constants/messages.js'
+import { asSessionId } from '../types/ids.js'
 import type { Message } from '../types/message.js'
 import {
   deserializeMessages,
@@ -22,6 +24,15 @@ import {
   NO_RESPONSE_REQUESTED,
   normalizeMessagesForAPI,
 } from './messages.js'
+import {
+  clearSessionMessagesCache,
+  getSessionFilesLite,
+  loadAllLogsFromSessionFile,
+  loadFullLog,
+  loadTranscriptFile,
+} from './sessionStorage.js'
+import { SKIP_PRECOMPACT_THRESHOLD } from './sessionStoragePortable.js'
+import { parseSessionIdentifier } from './sessionUrl.js'
 
 describe('plan execution recovery', () => {
   const request = createUserMessage({ content: 'Plan this change.' })
@@ -395,6 +406,91 @@ describe('loadConversationForResume resumeSessionAt', () => {
 
   const load = (resumeSessionAt?: string) =>
     loadConversationForResume(sessionId, transcript, { resumeSessionAt })
+
+  test.each([
+    { modes: ['coordinator', 'normal'], expected: 'normal' },
+    { modes: ['normal', 'coordinator'], expected: 'coordinator' },
+    { modes: ['coordinator', 'future-mode'], expected: undefined },
+    { modes: [], expected: undefined },
+  ] as const)('restores the last mode of the main fork by path, ID and picker %j', async ({ modes, expected }) => {
+    const forkId = crypto.randomUUID()
+    const workerId = crypto.randomUUID()
+    const path = join(dir, `${forkId}.jsonl`)
+    const root = createUserMessage({ content: 'inherited prompt' })
+    const leaf = createAssistantMessage({ content: 'fork reply' })
+    const worker = createUserMessage({ content: 'worker prompt' })
+    const otherMode = expected === 'coordinator' ? 'normal' : 'coordinator'
+    const timestamp = '2026-01-01T00:00:00.000Z'
+    const rows = [
+      { ...root, sessionId, parentUuid: null, timestamp },
+      { ...leaf, sessionId: forkId, parentUuid: root.uuid, timestamp },
+      { ...worker, sessionId: workerId, parentUuid: leaf.uuid, isSidechain: true, timestamp: '2026-01-01T00:00:01.000Z' },
+      ...modes.map(mode => ({ type: 'mode', sessionId: forkId, mode })),
+      { type: 'mode', sessionId, mode: otherMode },
+      { type: 'mode', sessionId: workerId, mode: otherMode },
+      { type: 'mode', sessionId: forkId, isSidechain: true, mode: otherMode },
+    ]
+    const bytes = rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+    await writeFile(path, bytes)
+    const previous = getSessionId()
+    const previousDir = getSessionProjectDir()
+    try {
+      switchSession(asSessionId(forkId), dir)
+      const parsed = parseSessionIdentifier(path)!
+      const raw = await loadMessagesFromJsonlPath(path)
+      const byPath = await loadConversationForResume(parsed.sessionId, parsed.jsonlFile!)
+      const byId = await loadConversationForResume(forkId, undefined)
+      const lite = (await getSessionFilesLite(dir)).find(log => log.sessionId === forkId)!
+      const picker = await loadFullLog(lite)
+      const branch = (await loadAllLogsFromSessionFile(path)).find(log => log.leafUuid === leaf.uuid)
+      for (const [entry, log] of Object.entries({ raw, byPath, byId, picker, branch })) {
+        expect(log?.sessionId, entry).toBe(forkId)
+        expect(log?.messages.map(message => message.uuid), entry).toEqual([root.uuid, leaf.uuid])
+        expect(log?.mode, entry).toBe(expected)
+      }
+      expect((await loadTranscriptFile(path)).modes.get(forkId)).toBe(modes.at(-1))
+      expect(await readFile(path, 'utf8')).toBe(bytes)
+    } finally {
+      clearSessionMessagesCache()
+      switchSession(previous, previousDir)
+    }
+  })
+
+  test('ignores sidechain mode changes before the last compact boundary', async () => {
+    const path = join(dir, 'compact-mode.jsonl')
+    const boundary = crypto.randomUUID()
+    const rows = [
+      { type: 'mode', sessionId, mode: 'normal' },
+      { type: 'mode', sessionId, isSidechain: true, mode: 'coordinator' },
+      { ...createUserMessage({ content: 'x'.repeat(SKIP_PRECOMPACT_THRESHOLD) }), sessionId, parentUuid: null },
+      { type: 'system', subtype: 'compact_boundary', uuid: boundary, sessionId, parentUuid: null },
+      { ...createAssistantMessage({ content: 'main chain' }), sessionId, parentUuid: boundary },
+    ]
+    await writeFile(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+    const restored = await loadMessagesFromJsonlPath(path)
+    expect(restored.messages[0]?.uuid).toBe(boundary)
+    expect(restored.mode).toBe('normal')
+  })
+
+  test('legacy progress and a leaf without an ID do not inherit the parent mode', async () => {
+    const path = join(dir, 'legacy-mode.jsonl')
+    const root = createUserMessage({ content: 'legacy prompt', permissionMode: 'plan' })
+    const progress = { type: 'progress', uuid: crypto.randomUUID(), parentUuid: root.uuid }
+    const leaf = createAssistantMessage({ content: 'legacy reply' })
+    const rows = [
+      { ...root, sessionId, parentUuid: null },
+      progress,
+      { ...leaf, parentUuid: progress.uuid },
+      { type: 'mode', sessionId, mode: 'coordinator' },
+    ]
+    const bytes = rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+    await writeFile(path, bytes)
+    const restored = await loadConversationForResume(sessionId, path)
+    expect(restored?.messages.map(message => message.uuid)).toEqual([root.uuid, leaf.uuid])
+    expect(restored?.sessionId).toBeUndefined()
+    expect(restored?.mode).toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(bytes)
+  })
 
   test.each([false, true])('rejects a main reply rooted in a sidechain on JSONL resume (prune=%p)', async prune => {
     const flags = await import('../services/analytics/growthbook.js')

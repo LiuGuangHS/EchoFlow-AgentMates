@@ -3578,6 +3578,12 @@ export function isLiteLog(log: LogOption): boolean {
   return log.messages.length === 0 && log.sessionId !== undefined
 }
 
+// Validate the last entry at readout. An unknown mode supersedes older
+// settings but must not cause a mode switch in this build.
+export function parseSessionMode(value: unknown): LogOption['mode'] {
+  return value === 'coordinator' || value === 'normal' ? value : undefined
+}
+
 /**
  * Loads full messages for a lite log by reading its JSONL file.
  * Returns a new LogOption with populated messages array.
@@ -3643,7 +3649,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       agentName: sessionId ? agentNames.get(sessionId) : log.agentName,
       agentColor: sessionId ? agentColors.get(sessionId) : log.agentColor,
       agentSetting: sessionId ? agentSettings.get(sessionId) : log.agentSetting,
-      mode: sessionId ? (modes.get(sessionId) as LogOption['mode']) : log.mode,
+      mode: parseSessionMode(sessionId ? modes.get(sessionId) : log.mode),
       worktreeSession:
         sessionId && worktreeStates.has(sessionId)
           ? worktreeStates.get(sessionId)
@@ -4202,6 +4208,12 @@ export async function loadTranscriptFile(
   const prUrls = new Map<UUID, string>()
   const prRepositories = new Map<UUID, string>()
   const modes = new Map<UUID, string>()
+  // Older worker records may share the main session ID, even before compaction.
+  function rememberMode(entry: Extract<Entry, { type: 'mode' }>) {
+    if (entry.sessionId && !('isSidechain' in entry && entry.isSidechain)) {
+      modes.set(entry.sessionId, entry.mode)
+    }
+  }
   const worktreeStates = new Map<UUID, PersistedWorktreeSession | null>()
   const fileHistorySnapshots = new Map<UUID, FileHistorySnapshotMessage>()
   const attributionSnapshots = new Map<UUID, AttributionSnapshotMessage>()
@@ -4297,8 +4309,8 @@ export async function loadTranscriptFile(
           agentColors.set(entry.sessionId, entry.agentColor)
         } else if (entry.type === 'agent-setting' && entry.sessionId) {
           agentSettings.set(entry.sessionId, entry.agentSetting)
-        } else if (entry.type === 'mode' && entry.sessionId) {
-          modes.set(entry.sessionId, entry.mode)
+        } else if (entry.type === 'mode') {
+          rememberMode(entry)
         } else if (entry.type === 'worktree-state' && entry.sessionId) {
           worktreeStates.set(entry.sessionId, entry.worktreeSession)
         } else if (entry.type === 'pr-link' && entry.sessionId) {
@@ -4363,8 +4375,8 @@ export async function loadTranscriptFile(
         agentColors.set(entry.sessionId, entry.agentColor)
       } else if (entry.type === 'agent-setting' && entry.sessionId) {
         agentSettings.set(entry.sessionId, entry.agentSetting)
-      } else if (entry.type === 'mode' && entry.sessionId) {
-        modes.set(entry.sessionId, entry.mode)
+      } else if (entry.type === 'mode') {
+        rememberMode(entry)
       } else if (entry.type === 'worktree-state' && entry.sessionId) {
         worktreeStates.set(entry.sessionId, entry.worktreeSession)
       } else if (entry.type === 'pr-link' && entry.sessionId) {
@@ -4473,6 +4485,7 @@ async function loadSessionFile(sessionId: UUID): Promise<{
   customTitles: Map<UUID, string>
   tags: Map<UUID, string>
   agentSettings: Map<UUID, string>
+  modes: Map<UUID, string>
   worktreeStates: Map<UUID, PersistedWorktreeSession | null>
   fileHistorySnapshots: Map<UUID, FileHistorySnapshotMessage>
   attributionSnapshots: Map<UUID, AttributionSnapshotMessage>
@@ -4580,6 +4593,7 @@ export async function getLastSessionLog(
     customTitles,
     tags,
     agentSettings,
+    modes,
     worktreeStates,
     fileHistorySnapshots,
     attributionSnapshots,
@@ -4627,6 +4641,7 @@ export async function getLastSessionLog(
       agentSetting,
       contentReplacements.get(sessionId) ?? [],
     ),
+    mode: parseSessionMode(modes.get(sessionId)),
     worktreeSession: worktreeStates.get(sessionId),
     contextCollapseCommits: contextCollapseCommits.filter(
       e => e.sessionId === sessionId,
@@ -5392,7 +5407,7 @@ export async function loadAllLogsFromSessionFile(
       agentName: agentNames.get(sessionId),
       agentColor: agentColors.get(sessionId),
       agentSetting: agentSettings.get(sessionId),
-      mode: modes.get(sessionId) as LogOption['mode'],
+      mode: parseSessionMode(modes.get(sessionId)),
       prNumber: prNumbers.get(sessionId),
       prUrl: prUrls.get(sessionId),
       prRepository: prRepositories.get(sessionId),

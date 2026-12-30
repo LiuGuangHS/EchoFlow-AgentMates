@@ -1,4 +1,4 @@
-import { assertSessionAgentProfile, validateAgentProfileOptions } from './agentProfile.js'
+import { assertSessionAgentProfile, getAgentProfile, validateAgentProfileOptions } from './agentProfile.js'
 import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import { relative } from 'path'
@@ -58,6 +58,7 @@ import {
   loadFullLog,
   loadMessageLogs,
   loadTranscriptFile,
+  parseSessionMode,
   removeExtraFields,
 } from './sessionStorage.js'
 import type { ContentReplacementRecord } from './toolResultStorage.js'
@@ -618,9 +619,10 @@ function hasAmbiguousWorkerBranches(
 export async function loadMessagesFromJsonlPath(path: string): Promise<{
   messages: SerializedMessage[]
   sessionId: UUID | undefined
+  mode?: LogOption['mode']
 }> {
   // The large-file single-chain filter would discard competing worker branches.
-  const { messages: byUuid, leafUuids } = await loadTranscriptFile(path, { keepAllLeaves: true })
+  const { messages: byUuid, leafUuids, modes } = await loadTranscriptFile(path, { keepAllLeaves: true })
   const tip = findLatestTranscriptLeaf(byUuid, leafUuids)
   if (!tip || hasAmbiguousWorkerBranches(byUuid, leafUuids)) {
     return { messages: [], sessionId: undefined }
@@ -628,12 +630,12 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
   const chain = buildConversationChain(byUuid, tip)
   // removeExtraFields would turn a worker ancestor into a main-thread message.
   if (chain.some(row => row.isSidechain)) return { messages: [], sessionId: undefined }
+  // Inherited messages can still carry the parent session's ID.
+  const sessionId = tip.sessionId as UUID | undefined
   return {
     messages: removeExtraFields(chain),
-    // Leaf's sessionId — forked sessions copy chain[0] from the source
-    // transcript, so the root retains the source session's ID. Matches
-    // loadFullLog's mostRecentLeaf.sessionId.
-    sessionId: tip.sessionId as UUID | undefined,
+    sessionId,
+    mode: sessionId ? parseSessionMode(modes.get(sessionId)) : undefined,
   }
 }
 
@@ -700,7 +702,7 @@ export async function loadConversationForResume(
   agentSetting?: string
   customTitle?: string
   tag?: string
-  mode?: 'coordinator' | 'normal'
+  mode?: LogOption['mode']
   worktreeSession?: PersistedWorktreeSession | null
   prNumber?: number
   prUrl?: string
@@ -712,6 +714,7 @@ export async function loadConversationForResume(
     let log: LogOption | null = null
     let messages: Message[] | null = null
     let sessionId: UUID | undefined
+    let jsonlMode: LogOption['mode']
 
     if (source === undefined) {
       // --continue: most recent session, skipping live --bg/daemon sessions
@@ -746,6 +749,7 @@ export async function loadConversationForResume(
       const loaded = await loadMessagesFromJsonlPath(sourceJsonlFile)
       messages = loaded.messages
       sessionId = loaded.sessionId
+      jsonlMode = loaded.mode
     } else if (typeof source === 'string') {
       // Load specific session by ID
       log = await getLastSessionLog(source as UUID)
@@ -765,12 +769,17 @@ export async function loadConversationForResume(
       await assertCliExecutionBinding(transcriptPath, sessionId ?? (log ? getSessionIdFromLog(log) : undefined))
     }
 
-    if (log) {
-      // Load full messages for lite logs
-      if (isLiteLog(log)) {
-        log = await loadFullLog(log)
-      }
+    if (log && isLiteLog(log)) {
+      log = await loadFullLog(log)
+    }
 
+    // Startup checks the environment before resume can switch modes.
+    const mode = log ? parseSessionMode(log.mode) : jsonlMode
+    if (feature('COORDINATOR_MODE') && mode === 'coordinator' && getAgentProfile() === 'lean') {
+      throw new Error('--agent-profile lean cannot be combined with CLAUDE_CODE_COORDINATOR_MODE.')
+    }
+
+    if (log) {
       const profileError = validateAgentProfileOptions({ print: true, agent: log.agentSetting })
       if (profileError) throw new Error(profileError)
 
@@ -838,7 +847,7 @@ export async function loadConversationForResume(
       agentSetting: log?.agentSetting,
       customTitle: log?.customTitle,
       tag: log?.tag,
-      mode: log?.mode,
+      mode,
       worktreeSession: log?.worktreeSession,
       prNumber: log?.prNumber,
       prUrl: log?.prUrl,

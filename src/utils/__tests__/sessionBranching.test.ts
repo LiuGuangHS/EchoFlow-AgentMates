@@ -3,9 +3,16 @@ import * as fs from 'node:fs/promises'
 import { mkdtemp, open, readFile, readdir, rename, rm, writeFile, type FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { switchSession } from '../../bootstrap/state.js'
+import { asSessionId } from '../../types/ids.js'
 import type { SerializedMessage } from '../../types/logs.js'
+import { parseJSONL } from '../json.js'
+import { createAssistantMessage } from '../messages.js'
 import { createSessionBranch, deriveFirstPrompt, getUniqueForkName, SessionBranchingError } from '../sessionBranching.js'
 import { loadTranscriptFromFile } from '../sessionStorage.js'
+import { parseSessionIdentifier } from '../sessionUrl.js'
+import { validateUuid } from '../uuid.js'
 
 function messageId(row: { uuid: string }): string {
   return row.uuid
@@ -55,6 +62,82 @@ async function trackReads(path: string) {
 }
 
 describe('sessionBranching', () => {
+  const coldResume = 'resumes a mixed CLI fork by path and ID in a fresh process'
+  it(coldResume, async () => {
+    if (process.env.SESSION_BRANCH_RESUME_ID) {
+      const forkId = validateUuid(process.env.SESSION_BRANCH_RESUME_ID)
+      if (!forkId) throw new Error('Expected a valid fork session ID')
+      const { loadConversationForResume } = await import('../conversationRecovery.js')
+      const parsed = parseSessionIdentifier(join(process.cwd(), forkId + '.jsonl'))!
+      const byPath = await loadConversationForResume(parsed.sessionId, parsed.jsonlFile!)
+      switchSession(asSessionId(forkId), process.cwd())
+      const byId = await loadConversationForResume(forkId, undefined)
+      for (const restored of [byPath, byId]) {
+        expect(restored?.sessionId).toBe(forkId)
+        expect(restored?.messages.map(messageId)).toEqual(['root', 'leaf'])
+        expect(restored?.mode).toBe('normal')
+      }
+      return
+    }
+
+    const parentId = crypto.randomUUID()
+    await withTranscript([
+      { ...message('root', null), sessionId: parentId },
+      { ...createAssistantMessage({ content: 'reply' }), uuid: 'leaf', parentUuid: 'root' },
+      { type: 'mode', mode: 'coordinator' },
+      { type: 'mode', mode: 'normal' },
+      { type: 'mode', mode: 'coordinator', sessionId: parentId },
+    ], async source => {
+      const fork = await createSessionBranch(source)
+      const before = await readFile(fork.forkPath, 'utf8')
+      const child = Bun.spawnSync([
+        process.execPath, '--no-env-file', '--no-install', 'test', '--max-concurrency=1', '--timeout=20000',
+        '--preload', join(import.meta.dir, '../../../preload.ts'), '-t', coldResume, import.meta.path,
+      ], {
+        cwd: source.sourceWorkDir,
+        env: createSandboxedTestEnvironment(source.sourceWorkDir, {
+          SESSION_BRANCH_RESUME_ID: fork.sessionId,
+          CLAUDE_CODE_SIMPLE: '1',
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+          DISABLE_TELEMETRY: '1',
+        }),
+        timeout: 15_000,
+      })
+      expect(child.exitCode, child.stderr.toString() + child.stdout.toString()).toBe(0)
+      expect(await readFile(fork.forkPath, 'utf8')).toBe(before)
+    })
+  }, 20_000)
+
+  for (const targetMessageId of [undefined, 'target']) {
+    const kind = targetMessageId ? 'selected' : 'ordinary'
+    it.each([
+      { modes: [], expected: undefined },
+      { modes: ['normal', 'coordinator'], expected: 'coordinator' },
+      { modes: ['coordinator', 'future-mode'], expected: undefined },
+    ] as const)(`copies only owned mode records into ${kind} forks %j`, async ({ modes, expected }) => {
+      const { loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+      await withTranscript([
+        { ...message('legacy', null), sessionId: undefined, permissionMode: 'plan' },
+        ...modes.map(mode => ({ type: 'mode', mode, extension: 'keep' })),
+        { type: 'mode', mode: 'normal', sessionId: crypto.randomUUID() },
+        { type: 'mode', mode: 'normal', isSidechain: true },
+        { type: 'mode', mode: 'normal', sessionId: undefined },
+        message('target', 'legacy', 'assistant'),
+        ...(targetMessageId ? [{ type: 'mode', mode: 'normal' }] : []),
+      ], async source => {
+        const fork = await createSessionBranch({ ...source, targetMessageId })
+        const rows = parseJSONL<Record<string, unknown>>(await readFile(fork.forkPath))
+        const saved = rows.filter(row => row.type === 'mode')
+        expect(saved.map(row => [row.sessionId, row.mode, row.extension]))
+          .toEqual(modes.map(mode => [fork.sessionId, mode, 'keep']))
+        const restored = await loadMessagesFromJsonlPath(fork.forkPath)
+        expect(restored.sessionId).toBe(fork.sessionId)
+        expect(restored.messages.map(messageId)).toEqual(['legacy', 'target'])
+        expect(restored.mode).toBe(expected)
+      })
+    })
+  }
+
   it('keeps the latest leaf for CLI forks and the original record for an earlier explicit target', async () => {
     const root = message('root', null)
     await withTranscript([

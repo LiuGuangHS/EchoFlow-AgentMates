@@ -157,8 +157,9 @@ function isWorktreeStateEntry(entry: RawEntry): entry is WorktreeStateEntry {
   return entry.type === 'worktree-state'
 }
 
-function isModeEntry(entry: RawEntry): entry is ModeEntry {
-  return entry.type === 'mode'
+function isSourceModeEntry(entry: RawEntry, sourceId: string): entry is ModeEntry {
+  // Resume keys modes by session ID. Re-stamping an unowned row would activate it.
+  return entry.type === 'mode' && entry.sessionId === sourceId && !entry.isSidechain
 }
 
 function isPrLinkEntry(entry: RawEntry): entry is PrLinkEntry {
@@ -673,7 +674,7 @@ function buildBranchEntries(
       }]
     }
 
-    if (isModeEntry(entry) || isPrLinkEntry(entry)) {
+    if (isSourceModeEntry(entry, sourceSessionId) || isPrLinkEntry(entry)) {
       return [{ ...entry, sessionId: forkSessionId }]
     }
 
