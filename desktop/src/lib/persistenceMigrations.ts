@@ -2,6 +2,7 @@ import {
   CURRENT_DESKTOP_PERSISTENCE,
   getLegacyDesktopStorageKeys,
   LEGACY_DESKTOP_STORAGE_SOURCE_MAP,
+  LEGACY_PERSISTENCE_VERSION_KEYS,
 } from '../../../src/shared/brandCompatibility'
 import { DARK_THEME_MODES, LIGHT_THEME_MODES, THEME_MODES } from '../types/settings'
 import { migrateLegacyLocalePreference } from '../i18n/locale'
@@ -397,11 +398,49 @@ function normalizeAppZoomKey(storage: StorageLike, report: DesktopMigrationRepor
   }
 }
 
+const schemaKeys = new Set<string>([DESKTOP_PERSISTENCE_VERSION_KEY, ...LEGACY_PERSISTENCE_VERSION_KEYS])
+
+function schemaBlocked(report: DesktopMigrationReport): boolean {
+  return report.unsupportedKeys.includes(DESKTOP_PERSISTENCE_VERSION_KEY) ||
+    report.blockedKeys.includes(DESKTOP_PERSISTENCE_VERSION_KEY)
+}
+
+function guardMigrationStorage(source: StorageLike, report: DesktopMigrationReport): StorageLike {
+  // Copy and theme helpers can catch a failed schema read. Keep the first failure
+  // for this launch so even a transient error stops all subsequent mutations.
+  function getItem(key: string): string | null {
+    if (schemaBlocked(report)) throw new LegacyCopyBlockedError('Desktop schema unavailable')
+    if (!schemaKeys.has(key)) return source.getItem(key)
+    try {
+      const version = source.getItem(key)
+      if (isSupportedDesktopSchema(version)) return version
+      report.unsupportedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
+    } catch {
+      report.failedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
+      report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
+    }
+    throw new LegacyCopyBlockedError('Desktop schema unavailable')
+  }
+
+  return {
+    getItem,
+    setItem(key, value) {
+      readDesktopPersistenceVersion({ getItem })
+      source.setItem(key, value)
+    },
+    removeItem(key) {
+      readDesktopPersistenceVersion({ getItem })
+      source.removeItem(key)
+    },
+  }
+}
+
 function runMigrationStep(
   report: DesktopMigrationReport,
   fallbackKey: string,
   step: () => void,
 ): void {
+  if (schemaBlocked(report)) return
   const migratedCount = report.migratedKeys.length
   const unsupportedCount = report.unsupportedKeys.length
   try {
@@ -436,30 +475,41 @@ export function migrateLegacySidebarWidth(storage: Pick<Storage, 'getItem' | 'se
 }
 
 export function runDesktopPersistenceMigrations(
-  storage: StorageLike | null = getDefaultStorage(),
+  source: StorageLike | null = getDefaultStorage(),
   { phoneWorkspace = false } = {},
 ): DesktopMigrationReport {
   const report: DesktopMigrationReport = {
     status: 'blocked', migratedKeys: [], unchangedKeys: [], unsupportedKeys: [], failedKeys: [], blockedKeys: [],
   }
-  if (!storage) {
+  if (!source) {
     report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
     return report
   }
-  let previousVersion: string | null
-  try {
-    previousVersion = readDesktopPersistenceVersion(storage)
-    if (!isSupportedDesktopSchema(previousVersion)) {
-      report.status = 'unsupported'
-      report.unsupportedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
-      return report
-    }
-  } catch {
-    report.failedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
-    report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
-    return report
-  }
+  const storage = guardMigrationStorage(source, report)
+  if (canWriteDesktopPreferences(storage)) migrateDesktopPreferences(storage, report, phoneWorkspace)
 
+  // A per-key copy is not a multi-key transaction; uncertain completion blocks the promise.
+  const incomplete = new Set([...report.failedKeys, ...report.blockedKeys, ...report.unsupportedKeys])
+  report.migratedKeys = [...new Set(report.migratedKeys)].filter(key => !incomplete.has(key))
+  report.unchangedKeys = [...new Set(report.unchangedKeys)].filter(key => !incomplete.has(key) && !report.migratedKeys.includes(key))
+  if (incomplete.size === 0) {
+    // Another window can publish even after the last copy, including on schema-9 launches.
+    const currentVersion = String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION)
+    try {
+      if (readDesktopPersistenceVersion(storage) !== currentVersion) {
+        source.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, currentVersion)
+      }
+      report.status = 'completed'
+      return report
+    } catch {
+      if (!schemaBlocked(report)) report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
+    }
+  }
+  report.status = report.failedKeys.length || report.blockedKeys.length ? 'blocked' : 'unsupported'
+  return report
+}
+
+function migrateDesktopPreferences(storage: StorageLike, report: DesktopMigrationReport, phoneWorkspace: boolean): void {
   for (const targetKey of [TAB_STORAGE_KEY, SESSION_RUNTIME_STORAGE_KEY]) {
     runMigrationStep(report, targetKey, () => {
       if (copyLegacyPreference(storage, targetKey, () => readLegacySessionPreference(storage, targetKey))) {
@@ -485,7 +535,9 @@ export function runDesktopPersistenceMigrations(
     migrateWorkspaceState(storage, report)
   })
 
+  if (schemaBlocked(report)) return
   const themeSnapshot = readThemeSnapshot(storage)
+  if (schemaBlocked(report)) return
   if (themeSnapshot.persistence?.status === 'blocked') {
     const keys = themeSnapshot.recordStatus === 'unsupported' ? report.unsupportedKeys
       : themeSnapshot.recordStatus === 'unreadable' ? report.failedKeys : report.blockedKeys
@@ -508,11 +560,6 @@ export function runDesktopPersistenceMigrations(
         report.migratedKeys.push(THEME_PREFERENCES_STORAGE_KEY)
       }
     })
-    // A profile upgrade during the copy also invalidates subsequent migrations.
-    if (!canWriteDesktopPreferences(storage)) {
-      report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
-      return report
-    }
   } else if (themeSnapshot.recordStatus === 'missing') {
     runMigrationStep(report, THEME_PREFERENCES_STORAGE_KEY, () => {
       copyLegacyPreference(storage, THEME_PREFERENCES_STORAGE_KEY, () => null)
@@ -593,22 +640,4 @@ export function runDesktopPersistenceMigrations(
       }
     })
   }
-  // A per-key copy is not a multi-key transaction; uncertain completion blocks the promise.
-  const incomplete = new Set([...report.failedKeys, ...report.blockedKeys, ...report.unsupportedKeys])
-  report.migratedKeys = [...new Set(report.migratedKeys)].filter(key => !incomplete.has(key))
-  report.unchangedKeys = [...new Set(report.unchangedKeys)].filter(key => !incomplete.has(key) && !report.migratedKeys.includes(key))
-  if (incomplete.size > 0) {
-    report.status = report.failedKeys.length || report.blockedKeys.length ? 'blocked' : 'unsupported'
-    return report
-  }
-  if (previousVersion !== String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION)) {
-    try {
-      storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
-    } catch {
-      report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
-      return report
-    }
-  }
-  report.status = 'completed'
-  return report
 }

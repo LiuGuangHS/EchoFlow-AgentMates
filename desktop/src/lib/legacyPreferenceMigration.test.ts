@@ -1,7 +1,9 @@
 import { beforeEach, expect, test, vi } from 'vitest'
-import { copyLegacyPreference, DESKTOP_PERSISTENCE_VERSION_KEY, LegacyCopyBlockedError, readDesktopPersistenceVersion } from './legacyPreferenceMigration'
-import { CURRENT_DESKTOP_PERSISTENCE } from '../../../src/shared/brandCompatibility'
-import { LEGACY_PERSISTENCE_VERSION_KEYS } from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_PERSISTENCE_VERSION_KEYS } from '../../../src/shared/brandCompatibility'
+import {
+  copyLegacyPreference, DESKTOP_PERSISTENCE_VERSION_KEY, LegacyCopyBlockedError,
+  migrateRenamedStorageKey, readDesktopPersistenceVersion,
+} from './legacyPreferenceMigration'
 
 const target = 'agentmates-locale'
 const marker = `${CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix}${target}`
@@ -81,6 +83,77 @@ test('future global schemas block even pending-marker recovery without any write
   expect(copyLegacyPreference(localStorage, target, read)).toBe(false)
   expect(read).not.toHaveBeenCalled()
   expect({ ...localStorage }).toEqual(before)
+})
+
+test.each([
+  [target, '{"version":2,"extra":true}'],
+  [marker, '1'],
+  [marker, 'future-state'],
+])('preserves a concurrent change to %s (%s) after recording intent', (changedKey, value) => {
+  const storage = {
+    getItem: localStorage.getItem.bind(localStorage),
+    setItem(key: string, next: string) {
+      localStorage.setItem(key, next)
+      if (key === marker && next === 'pending') localStorage.setItem(changedKey, value)
+    },
+  }
+  expect(() => copyLegacyPreference(storage, target, legacy)).toThrow(LegacyCopyBlockedError)
+  expect(localStorage.getItem(target)).toBe(changedKey === target ? value : null)
+  expect(localStorage.getItem(marker)).toBe(changedKey === marker ? value : 'pending')
+})
+
+test('keeps a newer choice made while reading the old preference', () => {
+  expect(() => copyLegacyPreference(localStorage, target, () => {
+    localStorage.setItem(target, 'kr')
+    return 'zh'
+  })).toThrow(LegacyCopyBlockedError)
+  expect(localStorage.getItem(target)).toBe('kr')
+  expect(localStorage.getItem(marker)).toBeNull()
+})
+
+test('does not publish a retry after a schema upgrade during a failed write', () => {
+  expect(() => copyLegacyPreference({
+    getItem: localStorage.getItem.bind(localStorage),
+    setItem(key, value) {
+      if (key === target) {
+        localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+        throw new Error('quota')
+      }
+      localStorage.setItem(key, value)
+    },
+  }, target, legacy)).toThrow('quota')
+  expect(localStorage.getItem(marker)).toBe('pending')
+  expect(localStorage.getItem(target)).toBeNull()
+})
+
+test('the synchronous rename entry protects future profiles and their source keys', () => {
+  const source = 'old-locale'
+  localStorage.setItem(source, 'zh')
+  localStorage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+  expect(migrateRenamedStorageKey(localStorage, target, [source], { removeSourceKeys: [source] })).toBe(false)
+  expect(localStorage.getItem(source)).toBe('zh')
+  expect(localStorage.getItem(target)).toBeNull()
+  expect(localStorage.getItem(marker)).toBeNull()
+})
+
+test('the synchronous rename entry recovers an interrupted completion and respects a later clear', () => {
+  const source = 'old-locale'
+  localStorage.setItem(source, 'zh')
+  const storage = {
+    getItem: localStorage.getItem.bind(localStorage),
+    setItem(key: string, value: string) {
+      if (key === marker && value === '1') throw new Error('quota')
+      localStorage.setItem(key, value)
+    },
+  }
+  expect(migrateRenamedStorageKey(storage, target, [source])).toBe(false)
+  expect(localStorage.getItem(target)).toBe('zh')
+  expect(migrateRenamedStorageKey(localStorage, target, [source])).toBe(false)
+  expect(localStorage.getItem(marker)).toBe('1')
+  localStorage.removeItem(target)
+  expect(migrateRenamedStorageKey(localStorage, target, [source])).toBe(false)
+  expect(localStorage.getItem(target)).toBeNull()
+  expect(localStorage.getItem(source)).toBe('zh')
 })
 
 test('an unreadable schema causes exactly one read and no marker or data writes', () => {

@@ -1314,6 +1314,183 @@ describe('v0.7.4 legacy key forward copy', () => {
 })
 
 
+describe('desktop schema changes during startup', () => {
+  const versionKey = DESKTOP_PERSISTENCE_VERSION_KEY
+  const prefix = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix
+  // The last generic copy before the schema is published.
+  const lastTarget = 'agentmates-h5-token'
+  const lastMarker = prefix + lastTarget
+
+  beforeEach(() => localStorage.clear())
+
+  test.each([
+    [versionKey, '8', '10'],
+    [versionKey, '9', 'unknown'],
+    [LEGACY_STORAGE_KEY_MAP.persistenceVersion, '7', ' 10\n'],
+    [versionKey, '8', '9'],
+  ])('rechecks %s after the last copy when another window advances %s to %s', (key, initial, next) => {
+    localStorage.setItem(key, initial)
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.h5Token, 'fixture')
+    const mutations: string[] = []
+    let advanced = false
+    const report = runDesktopPersistenceMigrations({
+      getItem(name) {
+        const value = localStorage.getItem(name)
+        if (!advanced && name === key && localStorage.getItem(lastMarker) === '1') {
+          // The copy verified its completion using this read. Publish in the other window before returning it.
+          advanced = true
+          localStorage.setItem(key, next)
+          localStorage.setItem('agentmates-locale', 'kr')
+        }
+        return value
+      },
+      setItem(name, value) {
+        if (advanced) mutations.push(name)
+        localStorage.setItem(name, value)
+      },
+      removeItem(name) {
+        if (advanced) mutations.push(name)
+        localStorage.removeItem(name)
+      },
+    })
+    expect(advanced).toBe(true)
+    expect(mutations).toEqual([])
+    expect(localStorage.getItem(key)).toBe(next)
+    if (key !== versionKey) expect(localStorage.getItem(versionKey)).toBeNull()
+    expect(localStorage.getItem('agentmates-locale')).toBe('kr')
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.h5Token)).toBe('fixture')
+    expect(localStorage.getItem(lastTarget)).toBe('fixture')
+    expect(localStorage.getItem(lastMarker)).toBe('1')
+    expect(report.migratedKeys).toContain(lastTarget)
+    expect(report.status).toBe(next === '9' ? 'completed' : 'unsupported')
+    expect(report.unsupportedKeys).toEqual(next === '9' ? [] : [versionKey])
+    expect(report.failedKeys).toEqual([])
+    expect(report.blockedKeys).toEqual([])
+  })
+
+  test.each(['8', '9'])('blocks a failed final version read on schema %s and retries without replaying clears', initial => {
+    localStorage.setItem(I.locale, 'zh')
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    localStorage.removeItem('agentmates-locale')
+    localStorage.setItem(versionKey, initial)
+    let lastStep = false
+    const writes: string[] = []
+    const report = runDesktopPersistenceMigrations({
+      getItem(name) {
+        if (name === lastMarker) lastStep = true
+        if (name === versionKey && lastStep) throw new Error('schema unavailable')
+        return localStorage.getItem(name)
+      },
+      setItem(name, value) {
+        writes.push(name)
+        localStorage.setItem(name, value)
+      },
+      removeItem: localStorage.removeItem.bind(localStorage),
+    })
+    expect(report).toMatchObject({
+      status: 'blocked', failedKeys: [versionKey], blockedKeys: [versionKey], migratedKeys: [],
+    })
+    expect(writes).toEqual([])
+    expect(localStorage.getItem(versionKey)).toBe(initial)
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    expect(localStorage.getItem(versionKey)).toBe('9')
+    expect(localStorage.getItem('agentmates-locale')).toBeNull()
+    expect(localStorage.getItem(I.locale)).toBe('zh')
+  })
+
+  test.each([versionKey, LEGACY_STORAGE_KEY_MAP.persistenceVersion])('stops on a transient %s read failure during copy and confirms the surviving value on restart', key => {
+    const target = 'agentmates-locale'
+    localStorage.setItem(key, '9')
+    localStorage.setItem(I.locale, 'zh')
+    let failed = false
+    const writes: string[] = []
+    const report = runDesktopPersistenceMigrations({
+      getItem(name) {
+        if (!failed && name === key && localStorage.getItem(target) === 'zh') {
+          failed = true
+          throw new Error('interrupted schema read')
+        }
+        return localStorage.getItem(name)
+      },
+      setItem(name, value) {
+        if (failed) writes.push(name)
+        localStorage.setItem(name, value)
+      },
+      removeItem: localStorage.removeItem.bind(localStorage),
+    })
+    expect(report.status).toBe('blocked')
+    expect(report.failedKeys).toEqual([versionKey])
+    expect(report.blockedKeys).toEqual(expect.arrayContaining([versionKey, target]))
+    expect(report.migratedKeys).not.toContain(target)
+    expect(writes).toEqual([])
+    expect(localStorage.getItem(prefix + target)).toBe('pending')
+    expect(localStorage.getItem(target)).toBe('zh')
+    localStorage.setItem(target, 'kr')
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    expect(localStorage.getItem(prefix + target)).toBe('1')
+    expect(localStorage.getItem(target)).toBe('kr')
+    expect(localStorage.getItem(I.locale)).toBe('zh')
+    expect(localStorage.getItem(key)).toBe('9')
+    if (key !== versionKey) expect(localStorage.getItem(versionKey)).toBeNull()
+  })
+
+  test.each([
+    ['10', '[{"sessionId":"s","title":"Old"}]'],
+    ['unknown', '[]'],
+  ])('stops normalization and subsequent steps when schema %s arrives during a tab read', (next, raw) => {
+    const key = 'agentmates-open-tabs'
+    const replacement = '{"futureTabs":[1,2]}'
+    localStorage.setItem(prefix + key, '1')
+    localStorage.setItem(key, raw)
+    const writes: string[] = []
+    const report = runDesktopPersistenceMigrations({
+      getItem(name) {
+        const value = localStorage.getItem(name)
+        if (name === key) {
+          localStorage.setItem(versionKey, next)
+          localStorage.setItem(key, replacement)
+        }
+        return value
+      },
+      setItem(name, value) {
+        writes.push(name)
+        localStorage.setItem(name, value)
+      },
+      removeItem(name) {
+        writes.push(name)
+        localStorage.removeItem(name)
+      },
+    })
+    expect(writes).toEqual([])
+    expect(localStorage.getItem(versionKey)).toBe(next)
+    expect(localStorage.getItem(key)).toBe(replacement)
+    expect(report.unsupportedKeys).toEqual([versionKey])
+    expect(report.blockedKeys).toContain(key)
+    expect(report.migratedKeys).toEqual([])
+    expect(report.unchangedKeys).toEqual([])
+  })
+
+  test('keeps the zoom source when another window upgrades between writing the target and deleting its source', () => {
+    const target = 'agentmates-app-zoom'
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.uiZoom, '1.25')
+    const report = runDesktopPersistenceMigrations({
+      getItem: localStorage.getItem.bind(localStorage),
+      setItem(name, value) {
+        localStorage.setItem(name, value)
+        if (name === target) localStorage.setItem(versionKey, '10')
+      },
+      removeItem: localStorage.removeItem.bind(localStorage),
+    })
+    expect(localStorage.getItem(versionKey)).toBe('10')
+    expect(localStorage.getItem(target)).toBe('1.25')
+    expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.uiZoom)).toBe('1.25')
+    expect(localStorage.getItem(PREVENT_SLEEP_STORAGE_KEY)).toBeNull()
+    expect(report.blockedKeys).toContain(target)
+    expect(report.unsupportedKeys).toEqual([versionKey])
+    expect(report.migratedKeys).not.toContain(target)
+  })
+})
+
 describe('B2 truthful outcomes and bounded legacy retries', () => {
   beforeEach(() => localStorage.clear())
 

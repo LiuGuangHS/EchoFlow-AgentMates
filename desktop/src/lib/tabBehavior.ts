@@ -51,17 +51,16 @@ function getStorage(): TabBehaviorStorage | null {
   try { return globalThis.localStorage ?? null } catch { return null }
 }
 
-function parseStored(storage: TabBehaviorStorage | null): Record<string, unknown> | null {
+function parseStored(storage: TabBehaviorStorage | null) {
   if (!storage) return null
   try {
     const { current, legacy, writable } = readDesktopPreference(storage, TAB_BEHAVIOR_STORAGE_KEY)
     if (!writable) return null
     const raw = current ?? legacy
-    if (raw === null) return { ...DEFAULT_TAB_BEHAVIOR }
-    const value: unknown = JSON.parse(raw)
+    const value: unknown = raw === null ? { ...DEFAULT_TAB_BEHAVIOR } : JSON.parse(raw)
     if (!isRecord(value) || 'schemaVersion' in value) return null
     if (value.version !== undefined && value.version !== TAB_BEHAVIOR_VERSION) return null
-    return value
+    return { current, legacy, value }
   } catch { return null }
 }
 
@@ -70,18 +69,23 @@ function parseStored(storage: TabBehaviorStorage | null): Record<string, unknown
  * is read as the default and left in place, so a downgrade cannot rewrite it.
  */
 export function readTabBehavior(storage: TabBehaviorStorage | null = getStorage()): TabBehavior {
-  return normalizeTabBehavior(parseStored(storage))
+  return normalizeTabBehavior(parseStored(storage)?.value)
 }
 
 export function persistTabBehavior(patch: Partial<TabBehavior>, storage: TabBehaviorStorage | null = getStorage()): TabBehavior | null {
-  const value = parseStored(storage)
-  if (!storage || !value) return null
+  const source = parseStored(storage)
+  if (!storage || !source) return null
+  const { value } = source
   if (value.sessionTabLimit != null && !isSessionTabLimit(value.sessionTabLimit)) return null
   if (value.restoreOnLaunch !== undefined && typeof value.restoreOnLaunch !== 'boolean') return null
   if (patch.sessionTabLimit !== undefined) value.sessionTabLimit = patch.sessionTabLimit
   if (patch.restoreOnLaunch !== undefined) value.restoreOnLaunch = patch.restoreOnLaunch
   try {
-    storage.setItem(TAB_BEHAVIOR_STORAGE_KEY, JSON.stringify({ ...value, version: TAB_BEHAVIOR_VERSION }))
+    const next = JSON.stringify({ ...value, version: TAB_BEHAVIOR_VERSION })
+    // Startup migration and older clients can write without taking the settings lock.
+    const latest = readDesktopPreference(storage, TAB_BEHAVIOR_STORAGE_KEY)
+    if (!latest.writable || latest.current !== source.current || latest.legacy !== source.legacy) return null
+    storage.setItem(TAB_BEHAVIOR_STORAGE_KEY, next)
     return normalizeTabBehavior(value)
   } catch { return null }
 }

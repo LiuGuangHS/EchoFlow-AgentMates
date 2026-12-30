@@ -55,8 +55,8 @@ export function readDesktopPreference(
 
 /**
  * Idempotent prefix-rename copy (legacy storage keys -> agentmates-*).
- * Independent of the schema-version gate so already-upgraded schema-9 installs
- * still receive renamed preferences; never overwrites an existing current
+ * Also runs on the current schema so already-upgraded installs still
+ * receive renamed preferences; never overwrites an existing current
  * value and keeps legacy keys intact for downgrade. A completion marker stops
  * a later user clear from resurrecting the legacy value.
  */
@@ -67,28 +67,22 @@ export function migrateRenamedStorageKey(
   options: { removeSourceKeys?: readonly string[] } = {},
 ): boolean {
   try {
-    if (storage.getItem(targetKey) !== null) return false
     const completionKey = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + targetKey
-    if (storage.getItem(completionKey) === '1') return false
-    let legacy: string | null = null
-    for (const sourceKey of sourceKeys) {
-      const value = storage.getItem(sourceKey)
-      if (value !== null) {
-        legacy = value
-        break
+    if (storage.getItem(targetKey) !== null && storage.getItem(completionKey) !== 'pending') return false
+    const copied = copyLegacyPreference(storage, targetKey, () => {
+      for (const sourceKey of sourceKeys) {
+        const value = storage.getItem(sourceKey)
+        if (value !== null) return value
       }
-    }
-    if (legacy === null) {
-      storage.setItem(completionKey, '1')
-      return false
-    }
-    storage.setItem(targetKey, legacy)
+      return null
+    })
+    if (!copied) return false
     for (const removeKey of options.removeSourceKeys ?? []) {
+      if (!canWriteDesktopPreferences(storage)) break
       if ('removeItem' in storage && typeof (storage as Pick<Storage, 'removeItem'>).removeItem === 'function') {
         try { (storage as Pick<Storage, 'removeItem'>).removeItem(removeKey) } catch { /* keep legacy key */ }
       }
     }
-    storage.setItem(completionKey, '1')
     return true
   } catch {
     return false
@@ -109,12 +103,24 @@ export function copyLegacyPreference(
   if (completion !== null && completion !== 'pending' && completion !== 'retry') {
     throw new LegacyCopyBlockedError(`Unsupported completion state for ${targetKey}`)
   }
-  const mark = (value: string) => {
+  // Startup is synchronous. Revalidate each transition against concurrent edits,
+  // completed clears and profile upgrades before issuing the next write.
+  const matches = (expectedMarker: string | null, expectedTarget: string | null) =>
+    storage.getItem(completionKey) === expectedMarker &&
+    storage.getItem(targetKey) === expectedTarget &&
+    canWriteDesktopPreferences(storage)
+  const requireState = (expectedMarker: string | null, expectedTarget: string | null) => {
+    if (!matches(expectedMarker, expectedTarget)) {
+      throw new LegacyCopyBlockedError(`Preference changed during migration for ${targetKey}`)
+    }
+  }
+  const mark = (value: 'pending' | 'retry' | '1', expectedTarget: string | null) => {
     try {
       storage.setItem(completionKey, value)
     } catch {
       throw new LegacyCopyBlockedError(`Completion unavailable for ${targetKey}`)
     }
+    requireState(value, expectedTarget)
   }
   const current = storage.getItem(targetKey)
   if (completion === 'pending' && current === null) {
@@ -123,18 +129,20 @@ export function copyLegacyPreference(
   }
   // A confirmed failed copy remains eligible even if another startup advanced the schema.
   const legacy = current === null ? readLegacy(completion === 'retry' ? 0 : Number(version ?? 0)) : null
+  requireState(completion, current)
   if (legacy === null) {
-    mark('1')
+    mark('1', current)
     return false
   }
-  mark('pending')
+  mark('pending', null)
   try {
     storage.setItem(targetKey, legacy)
   } catch (error) {
     // Only a confirmed absent target is safe to retry; otherwise retain the intent.
-    if (storage.getItem(targetKey) === null) mark('retry')
+    if (matches('pending', null)) mark('retry', null)
     throw error
   }
-  mark('1')
+  requireState('pending', legacy)
+  mark('1', legacy)
   return true
 }

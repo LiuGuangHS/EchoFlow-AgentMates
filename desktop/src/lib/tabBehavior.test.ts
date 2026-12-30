@@ -23,6 +23,59 @@ describe('tab behavior preference', () => {
   const previousKey = LEGACY_DESKTOP_KEYS_BY_SUFFIX['tab-behavior']!
   const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + TAB_BEHAVIOR_STORAGE_KEY
 
+  it.each([
+    ['legacy read', null, false],
+    ['pending marker', 'pending', false],
+    ['target write', 'pending', true],
+    ['completion marker', '1', true],
+  ] as const)('stops startup writes if another window upgrades during the %s', (phase, expectedMarker, copied) => {
+    const previous = '{"version":1,"sessionTabLimit":8}'
+    const storage = memoryStorage({ [previousKey]: previous })
+    const writesAfterUpgrade: string[] = []
+    const report = runDesktopPersistenceMigrations({
+      ...storage,
+      getItem(key) {
+        const raw = storage.getItem(key)
+        if (phase === 'legacy read' && key === previousKey) storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+        return raw
+      },
+      setItem(key, value) {
+        if (storage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY) === '10') writesAfterUpgrade.push(key)
+        storage.setItem(key, value)
+        if ((phase === 'pending marker' && key === marker && value === 'pending') ||
+            (phase === 'completion marker' && key === marker && value === '1') ||
+            (phase === 'target write' && key === TAB_BEHAVIOR_STORAGE_KEY)) {
+          storage.setItem(DESKTOP_PERSISTENCE_VERSION_KEY, '10')
+        }
+      },
+    })
+    expect(writesAfterUpgrade).toEqual([])
+    expect(report.blockedKeys).toContain(TAB_BEHAVIOR_STORAGE_KEY)
+    expect(storage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe('10')
+    expect(storage.getItem(marker)).toBe(expectedMarker)
+    expect(storage.getItem(TAB_BEHAVIOR_STORAGE_KEY)).toBe(copied ? previous : null)
+    expect(storage.getItem(previousKey)).toBe(previous)
+  })
+
+  it.each([null, '{"version":2,"groups":true}'])('rejects a stale synchronous edit if another writer replaces the record with %s', replacement => {
+    const storage = memoryStorage({ [marker]: '1', [TAB_BEHAVIOR_STORAGE_KEY]: '{"version":1,"sessionTabLimit":8}' })
+    const setItem = vi.fn(storage.setItem)
+    const saved = persistTabBehavior({ restoreOnLaunch: false }, {
+      getItem(key) {
+        const raw = storage.getItem(key)
+        if (key === TAB_BEHAVIOR_STORAGE_KEY) {
+          if (replacement === null) storage.removeItem(key)
+          else storage.setItem(key, replacement)
+        }
+        return raw
+      },
+      setItem,
+    })
+    expect(saved).toBeNull()
+    expect(setItem).not.toHaveBeenCalled()
+    expect(storage.getItem(TAB_BEHAVIOR_STORAGE_KEY)).toBe(replacement)
+  })
+
   it('merges the switch edit into the old limit and extensions after a confirmed failed copy', () => {
     const previous = { version: 1, sessionTabLimit: 8, restoreOnLaunch: true, extra: { pin: true } }
     const storage = memoryStorage({ [previousKey]: JSON.stringify(previous) })

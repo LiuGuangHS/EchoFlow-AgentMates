@@ -13,6 +13,16 @@ import { TabBehaviorSettings } from './TabBehaviorSettings'
 
 const storedBehavior = () => JSON.parse(localStorage.getItem(TAB_BEHAVIOR_STORAGE_KEY) ?? 'null')
 
+function installPreferenceLock() {
+  let tail: Promise<unknown> = Promise.resolve()
+  const request = vi.fn((_key: string, save: () => unknown) => {
+    tail = tail.then(save)
+    return tail
+  })
+  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request } } }))
+  return request
+}
+
 describe('tab settings in General', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -26,6 +36,7 @@ describe('tab settings in General', () => {
   })
 
   afterEach(() => {
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
     cleanup()
     localStorage.clear()
@@ -86,6 +97,78 @@ describe('tab settings in General', () => {
     expect(page.limit).toHaveValue('8')
     expect(page.restore).not.toBeChecked()
     expect(useTabBehaviorStore.getState().behavior).toEqual(readTabBehavior())
+  })
+
+  it('serializes two windows editing the same record between read and write', async () => {
+    const initial = { version: 1, sessionTabLimit: 8, restoreOnLaunch: true, extra: { pinned: true } }
+    localStorage.setItem(TAB_BEHAVIOR_STORAGE_KEY, JSON.stringify(initial))
+    const page = launch()
+    vi.resetModules()
+    const { useTabBehaviorStore: secondWindow } = await import('@/stores/tabBehaviorStore')
+    const request = installPreferenceLock()
+
+    let interleaved = false
+    const read = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+      const raw = read.call(this, key)
+      if (!interleaved && key === TAB_BEHAVIOR_STORAGE_KEY) {
+        interleaved = true
+        secondWindow.getState().setBehavior({ sessionTabLimit: null })
+      }
+      return raw
+    })
+    await act(async () => { fireEvent.click(page.restore) })
+    expect(interleaved).toBe(true)
+    expect(storedBehavior()).toEqual({ ...initial, sessionTabLimit: null, restoreOnLaunch: false })
+    expect(secondWindow.getState().behavior).toEqual({ sessionTabLimit: null, restoreOnLaunch: false })
+    expect(request.mock.calls.map(([key]) => key)).toEqual([TAB_BEHAVIOR_STORAGE_KEY, TAB_BEHAVIOR_STORAGE_KEY])
+    expect(page.restore).not.toBeChecked()
+  })
+
+  it.each(['clear', 'upgrade'])('rechecks the record after a queued edit overlaps a remote %s', async scenario => {
+    const previous = '{"version":1,"sessionTabLimit":8,"extra":true}'
+    const future = '{ "version": 2, "groups": true }'
+    localStorage.setItem(LEGACY_DESKTOP_KEYS_BY_SUFFIX['tab-behavior']!, previous)
+    const page = launch()
+    installPreferenceLock()
+    await act(async () => {
+      fireEvent.click(page.restore)
+      if (scenario === 'clear') localStorage.removeItem(TAB_BEHAVIOR_STORAGE_KEY)
+      else localStorage.setItem(TAB_BEHAVIOR_STORAGE_KEY, future)
+    })
+    if (scenario === 'clear') {
+      expect(storedBehavior()).toEqual({ version: 1, sessionTabLimit: null, restoreOnLaunch: false })
+      expect(page.limit).toHaveValue('unlimited')
+    } else {
+      expect(localStorage.getItem(TAB_BEHAVIOR_STORAGE_KEY)).toBe(future)
+      expect(page.restore).toBeChecked()
+      expect(screen.getByRole('alert')).toHaveTextContent('未能保存标签页设置')
+    }
+  })
+
+  it.each(['throw', 'reject'])('reports lock failure (%s) without an unlocked write and clears the error on retry', async mode => {
+    const page = launch()
+    const request = installPreferenceLock()
+    const error = new Error('lock unavailable')
+    if (mode === 'throw') request.mockImplementationOnce(() => { throw error })
+    else request.mockRejectedValueOnce(error)
+    await act(async () => { fireEvent.click(page.restore) })
+    expect(storedBehavior()).toBeNull()
+    expect(page.restore).toBeChecked()
+    expect(screen.getByRole('alert')).toHaveTextContent('未能保存标签页设置')
+    await act(async () => { fireEvent.click(page.restore) })
+    expect(storedBehavior()).toMatchObject({ restoreOnLaunch: false })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps synchronous saving available when the browser restricts the locks getter', () => {
+    const page = launch()
+    vi.stubGlobal('navigator', Object.create(navigator, {
+      locks: { get() { throw new DOMException('restricted', 'SecurityError') } },
+    }))
+    fireEvent.click(page.restore)
+    expect(storedBehavior()).toMatchObject({ restoreOnLaunch: false })
+    expect(page.restore).not.toBeChecked()
   })
 
   it.each(['migrated', 'record upgrade', 'desktop upgrade'])('refuses a newer format (%s) without showing an unsaved change', (scenario) => {
