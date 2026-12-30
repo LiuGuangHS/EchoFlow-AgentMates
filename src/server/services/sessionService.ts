@@ -1523,7 +1523,11 @@ export class SessionService {
           if (entry.type === 'file-history-snapshot') {
             entry = { type: entry.type, messageId: entry.messageId, snapshot: { messageId: entry.snapshot?.messageId } }
           } else {
+            // Keep just the launch identity for late background notices, never the full tool output.
+            const result = entry.toolUseResult as Record<string, unknown> | undefined
+            const taskId = result?.backgroundTaskId ?? result?.background_task_id
             omitEntryToolOutputs(entry, agentToolUseIds)
+            if (typeof taskId === 'string' && taskId) entry.toolUseResult = { backgroundTaskId: taskId }
           }
         } else if (omission) {
           // Snapshots are read (and charged) on their own and never become messages.
@@ -6543,6 +6547,32 @@ export class SessionService {
     )
   }
 
+  private taskOwnersForTrim(messages: MessageEntry[]) {
+    const root = messages.filter(message => !message.isSidechain && !message.parentToolUseId)
+    const calls = new Set<string>()
+    const tasks = this.extractAgentResultLinks(root)
+    const agents = new Set(tasks.values())
+    let hasAgentCalls = false
+    for (const message of root) {
+      if (!Array.isArray(message.content)) continue
+      if (message.type === 'tool_use') {
+        for (const block of message.content as ContentBlock[]) {
+          if (block?.type !== 'tool_use' || typeof block.id !== 'string') continue
+          calls.add(block.id)
+          if (block.name === 'Agent' || block.name === 'Task') hasAgentCalls = true
+        }
+      } else if (message.type === 'tool_result' && message.toolUseResult && typeof message.toolUseResult === 'object') {
+        const result = message.toolUseResult as Record<string, unknown>
+        const task = result.backgroundTaskId
+        const results = message.content.filter(block => block?.type === 'tool_result')
+        if (typeof task === 'string' && results.length === 1 && !results[0].is_error && typeof results[0].tool_use_id === 'string') {
+          tasks.set(results[0].tool_use_id, task)
+        }
+      }
+    }
+    return { calls, agents, tasks, hasAgentCalls }
+  }
+
   private async trimSessionUnderLock(
     sessionId: string,
     startMessageId: string,
@@ -6599,6 +6629,12 @@ export class SessionService {
     }
 
     const removedIds = new Set(removedMessageIds)
+    // Notifications can arrive several turns late. Only discard a notice
+    // when its originating call or agent belongs exclusively to the cut.
+    const removed = this.taskOwnersForTrim(activeMessages.slice(startIndex))
+    const retained = this.taskOwnersForTrim(activeMessages.slice(0, startIndex))
+    for (const id of retained.calls) removed.calls.delete(id)
+    for (const id of retained.agents) removed.agents.delete(id)
     const kept = (entry: RawEntry, index: number): boolean => {
       // Resume replays these records even when their parent was removed.
       // Session settings, titles and unrecognized extensions are independent.
@@ -6609,6 +6645,18 @@ export class SessionService {
       )) return false
       if (entry.type === 'attribution-snapshot') return !removedIds.has(entry.messageId ?? '')
       if (entry.type === 'summary' && typeof entry.leafUuid === 'string') return !removedIds.has(entry.leafUuid)
+      if (index > targetRow && (entry.type === 'queue-operation' || entry.type === 'attachment' ||
+          (entry.type && TASK_NOTIFICATION_ENTRY_TYPES.has(entry.type)))) {
+        const [notice] = this.taskNotificationsFromEntries([entry])
+        if (notice?.ownerAgentId) {
+          if (removed.agents.has(notice.ownerAgentId)) return false
+        } else if (notice && removed.calls.has(notice.toolUseId)) {
+          // Older nested agents reported bare leaf IDs also used by the root.
+          // If an earlier agent can still own this notice, require its launch result.
+          const task = removed.tasks.get(notice.toolUseId)
+          if (task === notice.taskId || (!retained.hasAgentCalls && (!task || notice.taskId === notice.toolUseId))) return false
+        }
+      }
       if (entry.type === 'file-history-snapshot') {
         // Updates may be keyed by a tool call while the nested snapshot
         // identifies the prompt. Neither may survive removal of its owner.

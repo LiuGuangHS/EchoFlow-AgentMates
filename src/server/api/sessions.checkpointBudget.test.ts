@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, truncate, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { LEGACY_TASK_NOTIFICATION_ENTRY_TYPES } from '../../shared/brandCompatibility.js'
 import { HISTORY_SCAN_BYTES, readBoundedHistoryPage, streamBoundedHistory } from '../services/boundedSessionHistory.js'
 
 // Checkpoints drop tool output while parsing; everything else stays resident.
@@ -261,6 +262,61 @@ test('rewind keeps earlier context state and session settings without advertisin
   await previewAndRewind(sessionId, target)
   expect(await readFile(file, 'utf8')).toBe(kept + tail)
   expect(await sessionService.getCustomTitle(sessionId)).toBe('renamed')
+})
+
+test('rewind removes notifications owned by discarded calls but retains late results for earlier work', async () => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const target = crypto.randomUUID()
+  const task = (id: string, name = 'Bash') => ({ type: 'tool_use', id, name, input: { run_in_background: true } })
+  const record = (type: string, data: object) => JSON.stringify({ type, sessionId, ...data }) + '\n'
+  const notice = (toolUseId: string, ownerAgentId?: string, type = 'agentmates-task-notification') =>
+    record(type, { isMeta: true, taskNotification: { toolUseId, ownerAgentId, status: 'completed' } })
+  const queued = '<task-notification><task-id>task-1</task-id><tool-use-id>queued</tool-use-id><status>completed</status></task-notification>'
+  const keep = row('user', 'first', { sessionId }) + row('assistant', [task('early')], { sessionId })
+  const discard = row('user', 'second', { sessionId, uuid: target }) +
+    row('assistant', [task('late'), task('queued'), task('legacy'), task('spawn', 'Agent')], { sessionId }) +
+    row('user', [{ type: 'tool_result', tool_use_id: 'spawn', content: 'agentId: removed-child' }], { sessionId }) +
+    notice('late') + notice('legacy', undefined, LEGACY_TASK_NOTIFICATION_ENTRY_TYPES[0]) + notice('early', 'removed-child') +
+    record('queue-operation', { operation: 'enqueue', content: queued }) +
+    record('attachment', { uuid: crypto.randomUUID(), attachment: { type: 'queued_command', commandMode: 'task-notification', prompt: queued } })
+  const saved = notice('early') + notice('late', 'unrelated-child')
+  await writeFile(file, keep + discard + saved)
+  const history = () => get(sessionId, 'history-recovery').then(response => response.json())
+  expect(await history()).toMatchObject({ taskNotifications: expect.arrayContaining([expect.objectContaining({ toolUseId: 'queued' })]) })
+  await previewAndRewind(sessionId, target)
+  expect(await history()).toMatchObject({
+    taskNotifications: [{ toolUseId: 'early' }, { toolUseId: 'late', ownerAgentId: 'unrelated-child' }],
+  })
+  expect(await readFile(file, 'utf8')).toBe(keep + saved)
+})
+
+test('rewind preserves legacy nested notifications when later root calls reuse a leaf id', async () => {
+  const sessionId = crypto.randomUUID()
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  const target = crypto.randomUUID()
+  const call = (id: string, name = 'Agent') => row('assistant', [
+    { type: 'tool_use', id, name, input: { run_in_background: true } },
+  ], { sessionId })
+  const result = (id: string, agent: string) => row('user', [
+    { type: 'tool_result', tool_use_id: id, content: 'agentId: ' + agent },
+  ], { sessionId })
+  const notice = (toolUseId: string, taskId?: string) => JSON.stringify({
+    type: 'agentmates-task-notification', sessionId, isMeta: true,
+    taskNotification: { toolUseId, taskId, status: 'completed' },
+  }) + '\n'
+  const before = row('user', 'first', { sessionId }) + call('parent') + result('parent', 'retained-parent') +
+    notice('Agent:0', 'early-child')
+  const late = notice('Agent:1', 'late-child') + notice('Agent:2') + notice('shell', 'unrelated-task')
+  const discarded = row('user', 'second', { sessionId, uuid: target }) +
+    call('Agent:0') + call('Agent:1') + result('Agent:1', 'new-child') + call('Agent:2') +
+    call('shell', 'Bash') + row('user', [
+      { type: 'tool_result', tool_use_id: 'shell', content: 'background' },
+    ], { sessionId, toolUseResult: { backgroundTaskId: 'new-task' } }) +
+    notice('Agent:1', 'new-child') + notice('shell', 'new-task')
+  await writeFile(file, before + discarded + late)
+  await previewAndRewind(sessionId, target)
+  expect(await readFile(file, 'utf8')).toBe(before + late)
 })
 
 test('rewind preview and confirmation enforce the same retained budget before stopping the writer', async () => {
