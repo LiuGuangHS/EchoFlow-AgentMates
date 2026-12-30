@@ -2208,6 +2208,35 @@ function dropTailCompactingCompactSummary(messages: UIMessage[]): UIMessage[] {
   return messages
 }
 
+type BackgroundTaskIdentity = Pick<BackgroundAgentTask, 'taskId' | 'toolUseId' | 'workflowRunId'>
+
+// Legacy frames used the tool id as a temporary task id. Once two real tasks
+// share the tool, a tool-only frame cannot identify either one.
+function confirmedTaskIdsByTool(tasks: BackgroundTaskIdentity[]) {
+  const ids = new Map<string, string | null>()
+  for (const { taskId, toolUseId } of tasks) {
+    if (!toolUseId || taskId === toolUseId) continue
+    const previous = ids.get(toolUseId)
+    ids.set(toolUseId, previous === undefined || previous === taskId ? taskId : null)
+  }
+  return ids
+}
+
+function resolveLegacyTaskId(toolUseId: string, ids: Map<string, string | null>) {
+  const confirmed = ids.get(toolUseId)
+  return confirmed === undefined ? toolUseId : confirmed
+}
+
+function matchesBackgroundTaskAlias(candidate: BackgroundTaskIdentity, task: BackgroundTaskIdentity) {
+  return candidate.taskId === candidate.toolUseId && candidate.toolUseId === task.toolUseId &&
+    (!candidate.workflowRunId || !task.workflowRunId || candidate.workflowRunId === task.workflowRunId)
+}
+
+function backgroundTaskAlias(tasks: Record<string, BackgroundAgentTask>, task: BackgroundTaskIdentity) {
+  const alias = task.toolUseId && tasks[task.toolUseId]
+  return alias && matchesBackgroundTaskAlias(alias, task) ? alias : undefined
+}
+
 function upsertBackgroundTaskMessage(
   messages: UIMessage[],
   task: BackgroundAgentTask,
@@ -2217,10 +2246,15 @@ function upsertBackgroundTaskMessage(
     message.type === 'background_task' &&
     (message.task.taskId === task.taskId ||
       (task.workflowRunId && message.task.workflowRunId === task.workflowRunId) ||
-      (task.toolUseId && message.task.toolUseId === task.toolUseId))
+      matchesBackgroundTaskAlias(message.task, task))
 
   if (isAgentBackgroundTask(task)) {
-    return messages.filter((message) => !isSameTaskMessage(message))
+    // Older clients also inserted agent-only rows. Never discard a shell
+    // card when cleaning up those hidden rows for a reused tool.
+    return messages.filter(message => !isSameTaskMessage(message) && !(
+      message.type === 'background_task' && task.toolUseId &&
+      message.task.toolUseId === task.toolUseId && isAgentBackgroundTask(message.task)
+    ))
   }
 
   const existingIndex = messages.findIndex((message) =>
@@ -2272,9 +2306,13 @@ function mergeBackgroundTaskMessages(
   messages: UIMessage[],
   tasks: Record<string, BackgroundAgentTask>,
 ): UIMessage[] {
-  const merged = Object.values(tasks).reduce(
+  const records = Object.values(tasks)
+  const ids = confirmedTaskIdsByTool(records)
+  const visible = messages.filter(row => row.type !== 'background_task' ||
+    row.task.taskId !== row.task.toolUseId || ids.get(row.task.taskId) !== null)
+  const merged = records.reduce(
     (current, task) => upsertBackgroundTaskMessage(current, task, task.updatedAt),
-    messages,
+    visible,
   )
   return [...merged].sort((a, b) => a.timestamp - b.timestamp)
 }
@@ -3576,17 +3614,20 @@ async function recoverSessionHistory(
     const goal = deriveActiveGoalStateFromMessages(mapHistoryMessagesToUiMessages(rootMessages))
     const rootNotifications = (recovery.taskNotifications ?? []).filter(item => !item.ownerAgentId).filter(rootWorkflowTaskFilter(sessionId))
     const activity = reconstructRunActivityFromTranscript(rootMessages, rootNotifications)
-    useChatStore.getState().applyBoundedUpdate((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, (current) => ({
-      historyRecoveryStatus: recovery.status,
-      activeGoal: activeGoalAfterHistoryLoad(current, requestedActiveGoalRevision, goal.activeGoal, complete.goal),
-      tokenUsage: complete.usage && current.tokenUsage === baseline.tokenUsage ? recovery.tokenUsage ?? current.tokenUsage : current.tokenUsage,
-      backgroundAgentTasks: complete.activity && current.backgroundAgentTasks === baseline.backgroundAgentTasks
+    useChatStore.getState().applyBoundedUpdate((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, (current) => {
+      const backgroundAgentTasks = complete.activity && current.backgroundAgentTasks === baseline.backgroundAgentTasks
         ? mergeBackgroundAgentTaskRecords(current.backgroundAgentTasks ?? {}, activity.backgroundAgentTasks)
-        : current.backgroundAgentTasks,
-      agentTaskNotifications: complete.activity && current.agentTaskNotifications === baseline.agentTaskNotifications
-        ? mergeAgentTaskNotificationRecords(current.agentTaskNotifications, activity.agentTaskNotifications, current.backgroundAgentTasks ?? {})
-        : current.agentTaskNotifications,
-    })) }))
+        : current.backgroundAgentTasks
+      return {
+        historyRecoveryStatus: recovery.status,
+        activeGoal: activeGoalAfterHistoryLoad(current, requestedActiveGoalRevision, goal.activeGoal, complete.goal),
+        tokenUsage: complete.usage && current.tokenUsage === baseline.tokenUsage ? recovery.tokenUsage ?? current.tokenUsage : current.tokenUsage,
+        backgroundAgentTasks,
+        agentTaskNotifications: complete.activity && current.agentTaskNotifications === baseline.agentTaskNotifications
+          ? mergeAgentTaskNotificationRecords(current.agentTaskNotifications, activity.agentTaskNotifications, backgroundAgentTasks ?? {})
+          : current.agentTaskNotifications,
+      }
+    }) }))
     const taskCurrent = useCLITaskStore.getState()
     if (complete.todos && taskCurrent.sessionId === taskBaseline.sessionId && taskCurrent.tasks === taskBaseline.tasks) {
       taskCurrent.setTasksFromTodos(extractLastTodoWriteFromHistory(rootMessages) ?? [], sessionId)
@@ -3696,11 +3737,7 @@ function liveBackgroundTasksAfterBoundary(
   boundary: TerminalReconnectHistoryBoundary,
 ): Record<string, BackgroundAgentTask> {
   return Object.fromEntries(Object.entries(current).filter(([key, task]) => {
-    const confirmedActive = boundary.snapshotActiveBackgroundTaskIds?.has(task.taskId) ||
-      Boolean(
-        task.toolUseId &&
-        boundary.snapshotActiveBackgroundTaskIds?.has(task.toolUseId),
-      )
+    const confirmedActive = boundary.snapshotActiveBackgroundTaskIds?.has(task.taskId)
     const wasSettledBySnapshot =
       boundary.snapshotSettledBackgroundAgentTasks[key] === task
     return confirmedActive || (task.workflowRunId && task.status !== 'running' && !wasSettledBySnapshot) || (
@@ -3713,8 +3750,9 @@ function liveAgentTaskNotificationsAfterBoundary(
   current: Record<string, AgentTaskNotification>,
   boundary: TerminalReconnectHistoryBoundary,
 ): Record<string, AgentTaskNotification> {
-  return Object.fromEntries(Object.entries(current).filter(([toolUseId, notification]) =>
-    notification.workflowRunId || boundary.baselineAgentTaskNotifications[toolUseId] !== notification))
+  const baseline = new Set(Object.values(boundary.baselineAgentTaskNotifications))
+  return Object.fromEntries(Object.entries(current).filter(([, notification]) =>
+    notification.workflowRunId || !baseline.has(notification)))
 }
 
 function restoredAgentTaskNotificationsAfterBoundary(
@@ -3723,21 +3761,12 @@ function restoredAgentTaskNotificationsAfterBoundary(
   liveBackgroundTasks: Record<string, BackgroundAgentTask>,
   boundary: TerminalReconnectHistoryBoundary,
 ): Record<string, AgentTaskNotification> {
-  const deletedIds = new Set([
-    ...Object.keys(boundary.baselineAgentTaskNotifications)
-      .filter((toolUseId) => !(toolUseId in current)),
-  ])
-  return Object.fromEntries(Object.entries(restored).filter(([toolUseId, notification]) => {
-    if (deletedIds.has(toolUseId)) return false
-    const snapshotSaysActive = boundary.snapshotActiveBackgroundTaskIds?.has(toolUseId) ||
-      boundary.snapshotActiveBackgroundTaskIds?.has(notification.taskId)
-    const liveTaskSaysRunning = Object.values(liveBackgroundTasks).some((task) =>
-      task.status === 'running' && (
-        task.taskId === notification.taskId ||
-        task.toolUseId === toolUseId
-      ))
-    return !snapshotSaysActive && !liveTaskSaysRunning
-  }))
+  const deletedIds = new Set(Object.values(boundary.baselineAgentTaskNotifications).map(task => task.taskId))
+  for (const task of Object.values(current)) deletedIds.delete(task.taskId)
+  return Object.fromEntries(Object.entries(restored).filter(([, notification]) =>
+    !deletedIds.has(notification.taskId) &&
+    !boundary.snapshotActiveBackgroundTaskIds?.has(notification.taskId) &&
+    liveBackgroundTasks[notification.taskId]?.status !== 'running'))
 }
 
 function restartBackgroundTaskFromSnapshot(
@@ -3780,20 +3809,8 @@ function applyReconnectActiveTaskSnapshot(
   activeTaskIds: Set<string> | null,
 ): Record<string, BackgroundAgentTask> {
   if (!activeTaskIds) return tasks
-  let changed = false
-  const settled = Object.fromEntries(Object.entries(tasks).map(([key, task]) => {
-    const isActive = activeTaskIds.has(task.taskId) ||
-      Boolean(task.toolUseId && activeTaskIds.has(task.toolUseId))
-    if (isActive) {
-      if (task.status === 'running' || task.workflowRunId) return [key, task]
-      changed = true
-      return [key, restartBackgroundTaskFromSnapshot(task, Date.now())]
-    }
-    if (task.status !== 'running') return [key, task]
-    changed = true
-    return [key, { ...task, status: 'completed' as const, updatedAt: Date.now() }]
-  }))
-  return changed ? settled : tasks
+  const active = resolveActiveBackgroundTaskIds(activeTaskIds, tasks)
+  return reconcileBackgroundAgentTasksWithActiveSnapshot(tasks, active, Date.now()).tasks
 }
 
 function ensureTerminalReconnectHistoryBoundary(
@@ -3999,12 +4016,11 @@ function recordReconnectBackgroundTaskSnapshot(
   sessionId: string,
   before: Record<string, BackgroundAgentTask>,
   after: Record<string, BackgroundAgentTask>,
-  activeTaskIds: string[],
+  activeTaskIds: Set<string>,
 ): void {
   const boundary = terminalReconnectHistoryBoundaries.get(sessionId)
   if (boundary?.lifecycleGeneration !== currentHistoryLifecycle(sessionId)) return
 
-  const snapshotActiveBackgroundTaskIds = new Set(activeTaskIds)
   const snapshotSettledBackgroundAgentTasks = {
     ...boundary.snapshotSettledBackgroundAgentTasks,
   }
@@ -4015,7 +4031,7 @@ function recordReconnectBackgroundTaskSnapshot(
   }
   terminalReconnectHistoryBoundaries.set(sessionId, {
     ...boundary,
-    snapshotActiveBackgroundTaskIds,
+    snapshotActiveBackgroundTaskIds: activeTaskIds,
     snapshotSettledBackgroundAgentTasks,
   })
 }
@@ -6716,11 +6732,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
         let reconciledBackgroundTaskSnapshot = false
         if (msg.activeBackgroundTaskIds !== undefined) {
-          const activeTaskIds = useWorkflowStore.getState().syncActiveTasks(sessionId, msg.activeBackgroundTaskIds)
+          const snapshot = useWorkflowStore.getState().syncActiveTasks(sessionId, msg.activeBackgroundTaskIds)
           const activity = pruneWorkflowActivity(sessionId, session)
           if (activity) session = { ...session, ...activity }
+          const previousTasks = session.backgroundAgentTasks ?? {}
+          const activeTaskIds = resolveActiveBackgroundTaskIds(
+            new Set(snapshot), previousTasks, session.agentTaskNotifications,
+          )
           const reconciled = reconcileBackgroundAgentTasksWithActiveSnapshot(
-            session.backgroundAgentTasks ?? {},
+            previousTasks,
             activeTaskIds,
             Date.now(),
           )
@@ -6732,7 +6752,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           reconciledBackgroundTaskSnapshot = !!activity || reconciled.changed
           recordReconnectBackgroundTaskSnapshot(
             sessionId,
-            session.backgroundAgentTasks ?? {},
+            previousTasks,
             reconciled.tasks,
             activeTaskIds,
           )
@@ -6740,16 +6760,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             reconciledBackgroundTaskSnapshot ||
             reconciledNotifications !== session.agentTaskNotifications
           ) {
-            update(() => ({
+            // Automatic backfill uses the original row references to discard its baseline.
+            const syncCards = reconciled.changed && (!automaticReconnectSnapshot || historyBootstrapDisabled)
+            const messages = syncCards ? session.messages.map(row => {
+              if (row.type !== 'background_task') return row
+              const task = reconciled.tasks[row.task.taskId]
+              return task && task !== previousTasks[row.task.taskId] ? { ...row, task } : row
+            }) : session.messages
+            const changes = {
               ...activity,
-              backgroundAgentTasks: reconciled.tasks,
-              agentTaskNotifications: reconciledNotifications,
-            }))
-            session = {
-              ...session,
+              messages,
               backgroundAgentTasks: reconciled.tasks,
               agentTaskNotifications: reconciledNotifications,
             }
+            update(() => changes)
+            session = { ...session, ...changes }
           }
         }
 
@@ -8688,6 +8713,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             const taskEvent = normalizeBackgroundAgentTaskEvent(
               projectOwnedTaskEventData(data, target.eventIdPrefix),
               msg.subtype,
+              get().sessions[targetSessionId]?.backgroundAgentTasks,
             )
             if (!taskEvent || !get().sessions[targetSessionId]) continue
             if (workflow) taskEvent.workflowRunId = workflow.runId
@@ -8705,22 +8731,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               shouldUpdateIdleTabStatus = targetSession.chatState === 'idle'
               hasRunningBackgroundAgentsAfterUpdate = hasRunningBackgroundTasks(backgroundAgentTasks)
               const task = backgroundAgentTasks[taskEvent.taskId]
-              const agentTaskNotifications = { ...targetSession.agentTaskNotifications }
-              if (msg.subtype === 'task_started' || workflow?.runId) {
-                if (taskEvent.toolUseId) {
-                  // A resumed task reuses its original tool id. Its previous
-                  // terminal notification must not keep the new lifecycle
-                  // visually completed while progress is running.
-                  delete agentTaskNotifications[taskEvent.toolUseId]
-                }
-                if (taskEvent.workflowRunId) {
-                  for (const [toolUseId, notification] of Object.entries(agentTaskNotifications)) {
-                    if (notification.workflowRunId === taskEvent.workflowRunId) {
-                      delete agentTaskNotifications[toolUseId]
-                    }
-                  }
-                }
-              }
+              const agentTaskNotifications = mergeAgentTaskNotificationRecords(
+                targetSession.agentTaskNotifications, {}, backgroundAgentTasks,
+              )
               const stoppingBackgroundTaskIds = { ...targetSession.stoppingBackgroundTaskIds }
               if (
                 msg.subtype === 'task_started' &&
@@ -8768,9 +8781,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             const taskEvent = normalizeBackgroundAgentTaskEvent(
               projectedData,
               'task_notification',
+              get().sessions[targetSessionId]?.backgroundAgentTasks,
             )
-            const toolUseId = readNonEmptyString(projectedData, 'tool_use_id', 'toolUseId')
-            const taskResult = readNonEmptyString(projectedData, 'result')
             if (!taskEvent || !get().sessions[targetSessionId]) continue
             if (workflow) {
               taskEvent.workflowRunId = workflow.runId
@@ -8794,7 +8806,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               shouldUpdateIdleTabStatus = session.chatState === 'idle'
               hasRunningBackgroundAgentsAfterUpdate = hasRunningBackgroundTasks(backgroundAgentTasks)
               const task = backgroundAgentTasks[taskEvent.taskId]
-              const accepted = Boolean(task)
+              const notification: AgentTaskNotification | undefined = task?.toolUseId && taskEvent.status !== 'running'
+                ? {
+                    taskId: task.taskId,
+                    toolUseId: task.toolUseId,
+                    status: taskEvent.status,
+                    workflowRunId: task.workflowRunId,
+                    summary: taskEvent.summary,
+                    result: taskEvent.result,
+                    outputFile: taskEvent.outputFile,
+                    usage: taskEvent.usage,
+                  }
+                : undefined
               const stoppingBackgroundTaskIds = { ...session.stoppingBackgroundTaskIds }
               delete stoppingBackgroundTaskIds[taskEvent.taskId]
               // A task owned by a subagent reports to that subagent, not here.
@@ -8811,29 +8834,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                     }
                   : {}),
                 stoppingBackgroundTaskIds,
-                agentTaskNotifications: {
-                  ...(workflow?.runId
-                    ? mergeAgentTaskNotificationRecords(session.agentTaskNotifications, {}, backgroundAgentTasks)
-                    : session.agentTaskNotifications),
-                  ...(accepted &&
-                  toolUseId &&
-                  (taskEvent.status === 'completed' ||
-                    taskEvent.status === 'failed' ||
-                    taskEvent.status === 'stopped')
-                    ? {
-                        [toolUseId]: {
-                          taskId: taskEvent.taskId,
-                          toolUseId,
-                          status: taskEvent.status,
-                          workflowRunId: taskEvent.workflowRunId,
-                          summary: taskEvent.summary,
-                          result: taskResult,
-                          outputFile: taskEvent.outputFile,
-                          usage: taskEvent.usage,
-                        },
-                      }
-                    : {}),
-                },
+                agentTaskNotifications: mergeAgentTaskNotificationRecords(
+                  notification ? { [notification.toolUseId]: notification } : {},
+                  session.agentTaskNotifications,
+                  backgroundAgentTasks,
+                ),
                 historyMutationEpoch: (session.historyMutationEpoch ?? 0) + 1,
               }
               }),
@@ -9243,12 +9248,16 @@ function normalizeBackgroundTaskUsage(value: unknown): BackgroundAgentTaskUsage 
 function normalizeBackgroundAgentTaskEvent(
   data: unknown,
   subtype: string,
+  current: Record<string, BackgroundAgentTask> = {},
 ): Partial<BackgroundAgentTask> & Pick<BackgroundAgentTask, 'taskId' | 'status'> | null {
   if (!data || typeof data !== 'object') return null
   const record = data as Record<string, unknown>
   const taskId = readNonEmptyString(record, 'task_id', 'taskId')
-  const toolUseId = readNonEmptyString(record, 'tool_use_id', 'toolUseId')
-  const id = taskId ?? toolUseId
+  const anchor = readNonEmptyString(record, 'tool_use_id', 'toolUseId')
+  const toolUseId = taskId && anchor === taskId ? current[taskId]?.toolUseId ?? anchor : anchor
+  const id = toolUseId && (!taskId || taskId === toolUseId)
+    ? resolveLegacyTaskId(toolUseId, confirmedTaskIdsByTool(Object.values(current)))
+    : taskId
   if (!id) return null
 
   const rawStatus = readNonEmptyString(record, 'status')
@@ -9302,13 +9311,9 @@ function upsertBackgroundAgentTask(
     if (event.status !== 'running' || workflowRunMatch?.status === 'running') return current
   }
 
-  const toolUseMatchKey = !directExisting && !workflowRunMatchKey && event.toolUseId
-    ? Object.keys(current).find((key) =>
-      key === event.toolUseId || current[key]?.toolUseId === event.toolUseId)
-    : undefined
   const existingKey = directExisting
     ? event.taskId
-    : workflowRunMatchKey ?? toolUseMatchKey
+    : workflowRunMatchKey ?? backgroundTaskAlias(current, event)?.taskId
   // A resumed workflow is a fresh task snapshot. Carrying the old terminal
   // summary/result/usage into it makes the single surviving row lie about the
   // attempt that is actually running.
@@ -9344,24 +9349,41 @@ function upsertBackgroundAgentTask(
       lastToolName: event.lastToolName ?? existing?.lastToolName,
       outputFile: event.outputFile ?? existing?.outputFile,
       usage: event.usage ?? existing?.usage,
-      startedAt: startsNewLifecycle ? now : existing?.startedAt ?? now,
+      startedAt: startsNewLifecycle ? now : existing?.startedAt ?? event.startedAt ?? now,
       updatedAt: now,
     },
   }
 }
 
+function resolveActiveBackgroundTaskIds(
+  snapshot: Set<string>,
+  tasks: Record<string, BackgroundAgentTask>,
+  notifications: Record<string, AgentTaskNotification> = {},
+): Set<string> {
+  const records = Object.values(tasks)
+  const owners = confirmedTaskIdsByTool([...records, ...Object.values(notifications)])
+  const active = new Set<string>()
+  for (const id of snapshot) {
+    const taskId = tasks[id] ? id : resolveLegacyTaskId(id, owners)
+    if (taskId) active.add(taskId)
+  }
+  // An ambiguous legacy snapshot proves neither a restart nor a completion.
+  for (const task of records) {
+    if (task.status !== 'running' || !task.toolUseId || tasks[task.toolUseId]) continue
+    if (snapshot.has(task.toolUseId) && owners.get(task.toolUseId) === null) active.add(task.taskId)
+  }
+  return active
+}
+
 function reconcileBackgroundAgentTasksWithActiveSnapshot(
   current: Record<string, BackgroundAgentTask>,
-  activeTaskIds: string[],
+  active: Set<string>,
   now: number,
 ): { tasks: Record<string, BackgroundAgentTask>; changed: boolean } {
-  const active = new Set(activeTaskIds)
   let changed = false
   const tasks = Object.fromEntries(
     Object.entries(current).map(([key, task]) => {
-      const remainsActive = active.has(task.taskId) ||
-        Boolean(task.toolUseId && active.has(task.toolUseId))
-      if (remainsActive) {
+      if (active.has(task.taskId)) {
         if (task.status === 'running' || task.workflowRunId) return [key, task]
         changed = true
         return [key, restartBackgroundTaskFromSnapshot(task, now)]
@@ -9378,16 +9400,13 @@ function reconcileBackgroundAgentTasksWithActiveSnapshot(
 
 function clearAgentTaskNotificationsForActiveSnapshot(
   current: Record<string, AgentTaskNotification>,
-  activeTaskIds: string[],
+  active: Set<string>,
 ): Record<string, AgentTaskNotification> {
-  const active = new Set(activeTaskIds)
   let changed = false
   const notifications = Object.fromEntries(
-    Object.entries(current).filter(([toolUseId, notification]) => {
+    Object.entries(current).filter(([, notification]) => {
       if (notification.workflowRunId) return true
-      const keep = !active.has(toolUseId) &&
-        !active.has(notification.toolUseId) &&
-        !active.has(notification.taskId)
+      const keep = !active.has(notification.taskId)
       if (!keep) changed = true
       return keep
     }),
@@ -9553,10 +9572,34 @@ function extractTaskNotification(content: unknown): AgentTaskNotification | null
   }
 }
 
+function indexAgentTaskNotifications(
+  notifications: AgentTaskNotification[],
+  knownTasks: BackgroundTaskIdentity[],
+): Record<string, AgentTaskNotification> {
+  const ids = confirmedTaskIdsByTool([...knownTasks, ...notifications])
+  const byTask = new Map<string, AgentTaskNotification>()
+  for (const notification of notifications) {
+    const taskId = notification.taskId === notification.toolUseId
+      ? resolveLegacyTaskId(notification.toolUseId, ids)
+      : notification.taskId
+    if (!taskId) continue
+    byTask.set(taskId, taskId === notification.taskId ? notification : { ...notification, taskId })
+  }
+  // Single-use tool cards still look up their notification by tool id.
+  // With multiple tasks, only task-aware consumers can attribute a receipt.
+  return Object.fromEntries(Array.from(byTask.values(), notification => [
+    ids.get(notification.toolUseId) === null
+      ? JSON.stringify([notification.toolUseId, notification.taskId])
+      : notification.toolUseId,
+    notification,
+  ]))
+}
+
 function agentNotificationRecordFromList(
   notifications: AgentTaskNotification[],
+  knownTasks: BackgroundTaskIdentity[] = [],
 ): Record<string, AgentTaskNotification> {
-  const records: Record<string, AgentTaskNotification> = {}
+  const records = new Map<string, AgentTaskNotification>()
   const sorted = [...notifications].sort((a, b) => {
     const aTime = a.timestamp ? new Date(a.timestamp).getTime() : 0
     const bTime = b.timestamp ? new Date(b.timestamp).getTime() : 0
@@ -9564,15 +9607,15 @@ function agentNotificationRecordFromList(
   })
   for (const notification of sorted) {
     if (notification.workflowRunId) {
-      for (const [toolUseId, current] of Object.entries(records)) {
+      for (const [taskId, current] of records) {
         if (current.workflowRunId === notification.workflowRunId) {
-          delete records[toolUseId]
+          records.delete(taskId)
         }
       }
     }
-    records[notification.toolUseId] = notification
+    records.set(notification.taskId, notification)
   }
-  return records
+  return indexAgentTaskNotifications([...records.values()], knownTasks)
 }
 
 function backgroundTaskRecordFromNotifications(
@@ -9611,18 +9654,29 @@ export function mergeBackgroundAgentTaskRecords(
   current: Record<string, BackgroundAgentTask>,
   restored: Record<string, BackgroundAgentTask>,
 ): Record<string, BackgroundAgentTask> {
+  const confirmedIds = confirmedTaskIdsByTool([...Object.values(current), ...Object.values(restored)])
+  let initial = current
+  for (const [toolUseId, taskId] of confirmedIds) {
+    const alias = current[toolUseId]
+    if (taskId !== null || alias?.taskId !== toolUseId || alias.toolUseId !== toolUseId) continue
+    if (initial === current) initial = { ...current }
+    delete initial[toolUseId]
+  }
   return Object.values(restored).reduce(
-    (tasks, task) => {
+    (tasks, restoredTask) => {
+      const taskId = restoredTask.taskId === restoredTask.toolUseId
+        ? resolveLegacyTaskId(restoredTask.toolUseId, confirmedIds)
+        : restoredTask.taskId
+      if (!taskId) return tasks
+      const task = taskId === restoredTask.taskId ? restoredTask : { ...restoredTask, taskId }
       const existing =
         tasks[task.taskId] ??
-        (task.toolUseId
-          ? Object.values(tasks).find((candidate) => candidate.toolUseId === task.toolUseId)
-          : undefined) ??
         (task.workflowRunId
           ? Object.values(tasks).find(
             (candidate) => candidate.workflowRunId === task.workflowRunId,
           )
-          : undefined)
+          : undefined) ??
+        backgroundTaskAlias(tasks, task)
       const differentWorkflowAttempt = Boolean(
         existing &&
         task.workflowRunId &&
@@ -9656,7 +9710,7 @@ export function mergeBackgroundAgentTaskRecords(
       }
       return upsertBackgroundAgentTask(tasks, task, task.updatedAt)
     },
-    current,
+    initial,
   )
 }
 
@@ -9665,21 +9719,22 @@ function mergeAgentTaskNotificationRecords(
   restored: Record<string, AgentTaskNotification>,
   backgroundTasks: Record<string, BackgroundAgentTask>,
 ): Record<string, AgentTaskNotification> {
-  const merged = { ...restored, ...current }
+  const candidates = [...Object.values(restored), ...Object.values(current)]
+  if (!candidates.length) return current
+  const tasks = Object.values(backgroundTasks)
   const survivingWorkflowTaskByRunId = new Map<string, string>()
-  for (const task of Object.values(backgroundTasks)) {
+  for (const task of tasks) {
     if (task.workflowRunId) {
       survivingWorkflowTaskByRunId.set(task.workflowRunId, task.taskId)
     }
   }
-  for (const [toolUseId, notification] of Object.entries(merged)) {
-    if (
-      notification.workflowRunId &&
-      survivingWorkflowTaskByRunId.get(notification.workflowRunId) !== undefined &&
-      survivingWorkflowTaskByRunId.get(notification.workflowRunId) !== notification.taskId
-    ) {
-      delete merged[toolUseId]
-    }
+  const notifications = candidates.filter(notification =>
+    !notification.workflowRunId ||
+    !survivingWorkflowTaskByRunId.has(notification.workflowRunId) ||
+    survivingWorkflowTaskByRunId.get(notification.workflowRunId) === notification.taskId)
+  const merged = indexAgentTaskNotifications(notifications, tasks)
+  for (const [key, notification] of Object.entries(merged)) {
+    if (backgroundTasks[notification.taskId]?.status === 'running') delete merged[key]
   }
   return merged
 }
@@ -9713,19 +9768,17 @@ export function mergeReconstructedRunActivity(
     }
   }
 
-  const agentTaskNotifications = { ...current.agentTaskNotifications }
-  for (const [toolUseId, notification] of Object.entries(restored.agentTaskNotifications)) {
-    const runningTask = Object.values(current.backgroundAgentTasks).find((task) => (
-      task.status === 'running' &&
-      (task.toolUseId === toolUseId || task.taskId === notification.taskId)
-    ))
+  const agentTaskNotifications: Record<string, AgentTaskNotification> = {}
+  for (const [key, notification] of Object.entries(restored.agentTaskNotifications)) {
+    const runningTask = current.backgroundAgentTasks[notification.taskId] ??
+      backgroundTaskAlias(current.backgroundAgentTasks, notification)
     const restoredAt = notification.timestamp
       ? Date.parse(notification.timestamp)
       : Number.NaN
-    if (runningTask && (!Number.isFinite(restoredAt) || restoredAt < runningTask.startedAt)) {
+    if (runningTask?.status === 'running' && (!Number.isFinite(restoredAt) || restoredAt < runningTask.startedAt)) {
       continue
     }
-    agentTaskNotifications[toolUseId] = notification
+    agentTaskNotifications[key] = notification
   }
 
   const backgroundAgentTasks = mergeBackgroundAgentTaskRecords(
@@ -9735,7 +9788,7 @@ export function mergeReconstructedRunActivity(
   return {
     agentTaskNotifications: mergeAgentTaskNotificationRecords(
       agentTaskNotifications,
-      {},
+      current.agentTaskNotifications,
       backgroundAgentTasks,
     ),
     backgroundAgentTasks,
@@ -9744,13 +9797,6 @@ export function mergeReconstructedRunActivity(
 
 const BACKGROUND_SHELL_TOOL_NAMES = new Set(['Bash', 'PowerShell'])
 const BACKGROUND_SHELL_RESULT_RE = /\bCommand (?:running in background|was manually backgrounded by user|exceeded[^\n]*?\band was moved to the background) with ID:\s*([A-Za-z0-9_-]+)/i
-
-type TranscriptShellToolUse = {
-  toolUseId: string
-  description: string
-  startedAt: number
-  allowLegacyTextResult: boolean
-}
 
 function transcriptTimestamp(timestamp: string): number {
   const parsed = new Date(timestamp).getTime()
@@ -9775,51 +9821,37 @@ function shellBackgroundTaskIdFromResult(
 function reconstructBackgroundShellTasks(
   messages: MessageEntry[],
 ): Record<string, BackgroundAgentTask> {
-  const shellToolUses = new Map<string, TranscriptShellToolUse>()
-  const taskStopInputs = new Map<string, Record<string, unknown>>()
+  const calls = indexHistoryToolCalls(messages)
   let tasks: Record<string, BackgroundAgentTask> = {}
 
-  for (const message of messages) {
-    if (
-      (message.type !== 'assistant' && message.type !== 'tool_use') ||
-      !Array.isArray(message.content)
-    ) continue
-
-    for (const block of message.content as AssistantHistoryBlock[]) {
-      if (block.type !== 'tool_use' || !block.id) continue
-      if (TASK_STOP_TOOL_NAMES.has(block.name ?? '')) {
-        taskStopInputs.set(block.id, readRecord(block.input) ?? {})
-        continue
-      }
-      if (!BACKGROUND_SHELL_TOOL_NAMES.has(block.name ?? '')) continue
-      const input = readRecord(block.input) ?? {}
-      const description = readNonEmptyString(input, 'description', 'command')
-      if (!description) continue
-      shellToolUses.set(block.id, {
-        toolUseId: block.id,
-        description,
-        startedAt: transcriptTimestamp(message.timestamp),
-        allowLegacyTextResult: input.run_in_background === true,
-      })
-    }
-  }
-
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
     if (
       (message.type !== 'user' && message.type !== 'tool_result') ||
       !Array.isArray(message.content)
     ) continue
 
-    for (const block of message.content as UserHistoryBlock[]) {
-      if (block.type !== 'tool_result' || !block.tool_use_id) continue
-      const taskStopInput = taskStopInputs.get(block.tool_use_id)
-      if (taskStopInput) {
+    const results = (message.content as UserHistoryBlock[]).filter(block => block.type === 'tool_result')
+    for (const block of results) {
+      if (!block.tool_use_id || block.is_error) continue
+      const issuer = message.sourceToolAssistantUUID
+      const key = toolStreamKey(block.tool_use_id, issuer)
+      // Bounded recovery splits one assistant into per-shell records.
+      const call = issuer && !calls.has(key)
+        ? calls.get(toolStreamKey(block.tool_use_id, `${issuer}:background:${block.tool_use_id}`))
+        : calls.get(key)
+      if (
+        !call || call.index >= index ||
+        call.parentToolUseId !== message.parentToolUseId ||
+        call.block.original_tool_use_id !== block.original_tool_use_id
+      ) continue
+      const input = readRecord(call.block.input) ?? {}
+      if (TASK_STOP_TOOL_NAMES.has(call.block.name ?? '')) {
         // A TaskStop leaves no task-notification behind, so its own result is
         // the only record that a restored shell stopped running.
-        if (block.is_error) continue
-        const output = parseJsonRecord(block.content) ?? readRecord(message.toolUseResult) ?? {}
+        const structured = results.length === 1 ? readRecord(message.toolUseResult) : null
+        const output = parseJsonRecord(block.content) ?? structured ?? {}
         const taskId = readNonEmptyString(output, 'task_id', 'taskId') ??
-          readNonEmptyString(taskStopInput, 'task_id', 'taskId', 'shell_id', 'shellId')
+          readNonEmptyString(input, 'task_id', 'taskId', 'shell_id', 'shellId')
         if (!taskId || !tasks[taskId]) continue
         tasks = upsertBackgroundAgentTask(tasks, {
           taskId,
@@ -9828,24 +9860,25 @@ function reconstructBackgroundShellTasks(
         }, transcriptTimestamp(message.timestamp))
         continue
       }
-      const shellToolUse = shellToolUses.get(block.tool_use_id)
-      if (!shellToolUse) continue
+      if (!BACKGROUND_SHELL_TOOL_NAMES.has(call.block.name ?? '')) continue
+      if (results.length !== 1 && readRecord(message.toolUseResult)) continue
+      const description = readNonEmptyString(input, 'description', 'command')
+      if (!description) continue
       const taskId = shellBackgroundTaskIdFromResult(
         block.content,
         message.toolUseResult,
-        shellToolUse.allowLegacyTextResult,
+        input.run_in_background === true,
       )
       if (!taskId) continue
 
-      const event = {
+      tasks = upsertBackgroundAgentTask(tasks, {
         taskId,
-        toolUseId: shellToolUse.toolUseId,
-        status: 'running' as const,
-        description: shellToolUse.description,
+        toolUseId: block.tool_use_id,
+        status: 'running',
+        description,
         taskType: 'local_bash',
-      }
-      tasks = upsertBackgroundAgentTask(tasks, event, shellToolUse.startedAt)
-      tasks = upsertBackgroundAgentTask(tasks, event, transcriptTimestamp(message.timestamp))
+        startedAt: transcriptTimestamp(messages[call.index]!.timestamp),
+      }, transcriptTimestamp(message.timestamp))
     }
   }
 
@@ -9863,30 +9896,25 @@ export function reconstructRunActivityFromTranscript(
   agentTaskNotifications: Record<string, AgentTaskNotification>
   backgroundAgentTasks: Record<string, BackgroundAgentTask>
 } {
-  const agentTaskNotifications = agentNotificationRecordFromList([
-    ...Object.values(reconstructAgentNotifications(messages)),
+  const shellTasks = reconstructBackgroundShellTasks(messages)
+  const timestamps = new Map<string, string>()
+  const notifications = [
+    ...collectAgentNotifications(messages, timestamps),
     ...supplementalNotifications,
-  ])
-
-  for (const message of messages) {
-    if (message.type !== 'user') continue
-    const notification = extractTaskNotification(message.content)
-    if (!notification) continue
-    const existing = agentTaskNotifications[notification.toolUseId]
-    if (existing && !existing.timestamp) {
-      agentTaskNotifications[notification.toolUseId] = {
-        ...existing,
-        timestamp: message.timestamp,
-      }
-    }
-  }
-
+  ].map(notification => {
+    const timestamp = timestamps.get(notification.taskId)
+    return timestamp && !notification.timestamp ? { ...notification, timestamp } : notification
+  })
+  const agentTaskNotifications = agentNotificationRecordFromList(notifications, Object.values(shellTasks))
   const backgroundAgentTasks = mergeBackgroundAgentTaskRecords(
-    reconstructBackgroundShellTasks(messages),
+    shellTasks,
     backgroundTaskRecordFromNotifications(Object.values(agentTaskNotifications)),
   )
 
-  return { agentTaskNotifications, backgroundAgentTasks }
+  return {
+    agentTaskNotifications: mergeAgentTaskNotificationRecords(agentTaskNotifications, {}, backgroundAgentTasks),
+    backgroundAgentTasks,
+  }
 }
 
 function reconcilePendingBackgroundTaskStopFailures(
@@ -10638,10 +10666,18 @@ function legacyQueuedPrefix({ content, displayContent }: Pick<QueuedUserMessage,
  * teammate_ids found in subsequent user messages.
  */
 export function reconstructAgentNotifications(messages: MessageEntry[]): Record<string, AgentTaskNotification> {
-  const taskNotifications = messages
-    .filter((message) => message.type === 'user')
-    .map((message) => extractTaskNotification(message.content))
-    .filter((notification): notification is AgentTaskNotification => notification !== null)
+  return agentNotificationRecordFromList(collectAgentNotifications(messages))
+}
+
+function collectAgentNotifications(messages: MessageEntry[], timestamps?: Map<string, string>): AgentTaskNotification[] {
+  const taskNotifications: AgentTaskNotification[] = []
+  for (const message of messages) {
+    if (message.type !== 'user') continue
+    const notification = extractTaskNotification(message.content)
+    if (!notification) continue
+    timestamps?.set(notification.taskId, message.timestamp)
+    taskNotifications.push(notification)
+  }
 
   // Step 1: Collect Agent tool_use blocks → map agent name to toolUseId
   const agentNameToToolUseId = new Map<string, string>()
@@ -10660,7 +10696,7 @@ export function reconstructAgentNotifications(messages: MessageEntry[]): Record<
   }
 
   if (agentNameToToolUseId.size === 0) {
-    return agentNotificationRecordFromList(taskNotifications)
+    return taskNotifications
   }
 
   // Step 2: Extract <teammate-message> content by teammate_id
@@ -10707,11 +10743,7 @@ export function reconstructAgentNotifications(messages: MessageEntry[]): Record<
     }
   }
 
-  for (const notification of taskNotifications) {
-    notifications[notification.toolUseId] = notification
-  }
-
-  return notifications
+  return [...Object.values(notifications), ...taskNotifications]
 }
 
 export function mapHistoryMessagesToUiMessages(

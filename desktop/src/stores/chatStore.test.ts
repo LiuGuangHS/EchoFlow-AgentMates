@@ -229,6 +229,8 @@ import {
   reconcileFirstDraft,
   prepareCliInput,
   registerAgentRunSession,
+  mergeBackgroundAgentTaskRecords,
+  mergeReconstructedRunActivity,
   reconstructAgentNotifications,
   reconstructRunActivityFromTranscript,
   stripGeneratedImageMetadataLines,
@@ -8730,6 +8732,227 @@ describe('chatStore history mapping', () => {
         result: 'Detailed result & next step',
         outputFile: 'C:\\Temp\\bg.output',
       },
+    })
+  })
+
+  describe('reused background tool ids', () => {
+    const toolUseId = 'Bash:0'
+    const session = () => useChatStore.getState().sessions[TEST_SESSION_ID]!
+    const cards = () => session().messages.filter(row => row.type === 'background_task')
+    const emit = (subtype: string, taskId?: string, data = {}) => {
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+        type: 'system_notification', subtype, data: { tool_use_id: toolUseId, task_id: taskId, ...data },
+      })
+    }
+    const launch = (id: string, second: number): MessageEntry => ({
+      id, type: 'assistant', timestamp: `2026-04-06T00:00:0${second}.000Z`,
+      content: [{ type: 'tool_use', id: toolUseId, name: 'Bash', input: { command: `run ${id}`, run_in_background: true } }],
+    })
+    const receipt = (id: string, sourceToolAssistantUUID?: string): MessageEntry => ({
+      id: `receipt-${id}`, type: 'tool_result', timestamp: '2026-04-06T00:00:02.000Z', sourceToolAssistantUUID,
+      content: [{ type: 'tool_result', tool_use_id: toolUseId, content: `Command running in background with ID: ${id}` }],
+    })
+
+    beforeEach(() => {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }) } })
+    })
+
+    it('keeps card identity, stop targets and reverse-order terminal payloads tied to each task', () => {
+      emit('task_started', 'A', { description: 'first', task_type: 'local_bash' })
+      const first = cards()[0]!
+      emit('task_started', 'B', { description: 'second', task_type: 'local_bash' })
+      emit('task_progress', 'A', { summary: 'A working' })
+      expect(cards()).toMatchObject([
+        { id: first.id, timestamp: first.timestamp, task: { taskId: 'A', summary: 'A working' } },
+        { task: { taskId: 'B', description: 'second' } },
+      ])
+      expect(cards()[1]?.task.summary).toBeUndefined()
+      useChatStore.getState().stopBackgroundTask(TEST_SESSION_ID, 'A')
+      emit('task_notification', 'B', { status: 'failed', output_file: '/fixture/B' })
+      expect(session().stoppingBackgroundTaskIds).toEqual({ A: true })
+      emit('task_notification', 'A', { status: 'stopped', output_file: '/fixture/A' })
+      expect(session().stoppingBackgroundTaskIds).toEqual({})
+      expect(cards().map(row => row.task)).toMatchObject([
+        { taskId: 'A', description: 'first', status: 'stopped', outputFile: '/fixture/A' },
+        { taskId: 'B', description: 'second', status: 'failed', outputFile: '/fixture/B' },
+      ])
+      expect(Object.values(session().agentTaskNotifications)).toHaveLength(2)
+      emit('task_started', 'B', { task_type: 'local_agent' })
+      expect(cards().map(row => row.task.taskId)).toEqual(['A'])
+      expect(Object.values(session().agentTaskNotifications)).toMatchObject([{ taskId: 'A', outputFile: '/fixture/A' }])
+    })
+
+    it('promotes an old tool-only card, keeps its confirmed id and ignores ambiguous legacy frames', () => {
+      emit('task_started', undefined, { description: 'legacy' })
+      emit('task_progress', 'A')
+      emit('task_notification', undefined, { status: 'completed', result: 'done' })
+      expect(Object.keys(session().backgroundAgentTasks!)).toEqual(['A'])
+      expect(cards()).toMatchObject([{ task: { taskId: 'A', description: 'legacy', status: 'completed' } }])
+      expect(session().agentTaskNotifications[toolUseId]?.taskId).toBe('A')
+      emit('task_started', 'B', { description: 'new' })
+      const before = session()
+      emit('task_progress', undefined, { description: 'unknown' })
+      emit('task_notification', undefined, { status: 'failed' })
+      emit('task_notification', toolUseId, { status: 'stopped' })
+      expect(session().backgroundAgentTasks).toEqual(before.backgroundAgentTasks)
+      expect(session().agentTaskNotifications).toEqual(before.agentTaskNotifications)
+      expect(session().pendingBackgroundContinue).toEqual(before.pendingBackgroundContinue)
+      expect(cards().map(row => row.task.taskId)).toEqual(['A', 'B'])
+    })
+
+    it('checks a legacy receipt against all shell launches before combining it with an explicit notice', () => {
+      const restored = reconstructRunActivityFromTranscript([
+        launch('A', 0), launch('B', 1), receipt('A', 'A'), receipt('B', 'B'),
+      ], [
+        { taskId: 'A', toolUseId, status: 'failed', result: 'A failed', timestamp: '2026-04-06T00:00:03Z' },
+        { taskId: toolUseId, toolUseId, status: 'completed', result: 'unknown', timestamp: '2026-04-06T00:00:04Z' },
+      ])
+      expect(restored.backgroundAgentTasks).toMatchObject({
+        A: { status: 'failed', result: 'A failed' }, B: { status: 'running' },
+      })
+      expect(Object.values(restored.agentTaskNotifications)).toMatchObject([{ taskId: 'A', result: 'A failed' }])
+      expect(restored.agentTaskNotifications[toolUseId]).toBeUndefined()
+    })
+
+    it('only applies a legacy active snapshot to a unique task, leaving shared terminal receipts intact', () => {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+        chatState: 'idle', historyBootstrapDisabled: true,
+      }) } })
+      emit('task_notification', 'A', { status: 'failed' })
+      emit('task_notification', 'B', { status: 'completed' })
+      emit('task_notification', 'C', { status: 'stopped', tool_use_id: 'other' })
+      emit('task_started', 'D', { description: 'still running' })
+      useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+        type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [toolUseId, 'other'],
+      })
+      expect(session().backgroundAgentTasks).toMatchObject({
+        A: { status: 'failed' }, B: { status: 'completed' }, C: { status: 'running' },
+        D: { status: 'running' },
+      })
+      expect(Object.values(session().agentTaskNotifications).map(task => task.taskId).sort()).toEqual(['A', 'B'])
+      expect(cards().map(row => row.task.status)).toEqual(['failed', 'completed', 'running', 'running'])
+    })
+
+    it('does not attach a tool-only record to whichever confirmed task happens to merge first', () => {
+      const alias = { taskId: toolUseId, toolUseId, description: 'unknown', status: 'running' as const, startedAt: 1, updatedAt: 2 }
+      const a = { taskId: 'A', toolUseId, status: 'running' as const, startedAt: 3, updatedAt: 4 }
+      const b = { ...a, taskId: 'B' }
+      const legacy = { [toolUseId]: alias }
+      expect(mergeBackgroundAgentTaskRecords({ A: a }, legacy)).toMatchObject({ A: { taskId: 'A', description: 'unknown' } })
+      for (const confirmed of [{ A: a, B: b }, { B: b, A: a }]) {
+        for (const merged of [
+          mergeBackgroundAgentTaskRecords(legacy, confirmed),
+          mergeBackgroundAgentTaskRecords(confirmed, legacy),
+        ]) {
+          expect(merged).toEqual(confirmed)
+        }
+      }
+    })
+
+    it('recognizes the compact per-shell ids produced by bounded history recovery', () => {
+      const { backgroundAgentTasks } = reconstructRunActivityFromTranscript([
+        { ...launch('A', 0), id: 'A:background:Bash:0' },
+        { ...launch('B', 1), id: 'B:background:Bash:0' },
+        { ...receipt('B', 'B'), toolUseResult: { backgroundTaskId: 'B' } },
+        { ...receipt('A', 'A'), toolUseResult: { backgroundTaskId: 'A' } },
+      ])
+      expect(backgroundAgentTasks).toMatchObject({ A: { description: 'run A' }, B: { description: 'run B' } })
+    })
+
+    it('matches reversed structured and legacy Bash receipts by issuing message, including TaskStop', () => {
+      const { backgroundAgentTasks } = reconstructRunActivityFromTranscript([
+        launch('A', 0), launch('B', 1),
+        { ...receipt('ignored', 'B'), toolUseResult: { backgroundTaskId: 'task-B' } },
+        receipt('task-A', 'A'),
+        ...['A', 'B'].map((id): MessageEntry => ({
+          id: `stop-${id}`, type: 'assistant', timestamp: '2026-04-06T00:00:03.000Z',
+          content: [{ type: 'tool_use', id: 'TaskStop:0', name: 'TaskStop', input: { task_id: `task-${id}` } }],
+        })),
+        {
+          id: 'stopped', type: 'user', timestamp: '2026-04-06T00:00:04.000Z', sourceToolAssistantUUID: 'stop-A',
+          content: [{ type: 'tool_result', tool_use_id: 'TaskStop:0', content: 'stopped' }],
+        },
+      ])
+      expect(backgroundAgentTasks).toMatchObject({
+        'task-A': { description: 'run A', status: 'stopped', startedAt: Date.parse(launch('A', 0).timestamp) },
+        'task-B': { description: 'run B', status: 'running', startedAt: Date.parse(launch('B', 1).timestamp) },
+      })
+    })
+
+    it('allows a unique old receipt but rejects ambiguous, mismatched and batched launch evidence', () => {
+      const unique = reconstructRunActivityFromTranscript([launch('A', 0), receipt('legacy')])
+      expect(unique.backgroundAgentTasks.legacy?.description).toBe('run A')
+      const { backgroundAgentTasks } = reconstructRunActivityFromTranscript([
+        launch('A', 0), launch('B', 1), receipt('ambiguous'), receipt('unknown', 'missing'),
+        { ...receipt('other-owner', 'A'), parentToolUseId: 'child' },
+        { ...receipt('batch', 'B'), toolUseResult: { backgroundTaskId: 'batch' }, content: [
+          { type: 'tool_result', tool_use_id: toolUseId, content: '' },
+          { type: 'tool_result', tool_use_id: 'other', content: '' },
+        ] },
+      ])
+      expect(backgroundAgentTasks).toEqual({})
+    })
+
+    it('retains distinct XML and persisted receipts with their original times on cold load', async () => {
+      const timestamp = '2026-04-06T00:00:04.000Z'
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+        messages: [
+          launch('A', 0), launch('B', 1), receipt('B', 'B'), receipt('A', 'A'),
+          { id: 'xml-B', type: 'user', timestamp, content: '<task-notification><task-id>B</task-id><tool-use-id>Bash:0</tool-use-id><status>failed</status><result>failed B</result></task-notification>' },
+        ],
+        taskNotifications: [{ taskId: 'A', toolUseId, status: 'completed', result: 'done A', timestamp: '2026-04-06T00:00:05.000Z' }],
+      })
+      await useChatStore.getState().loadHistory(TEST_SESSION_ID)
+      expect(session().backgroundAgentTasks).toMatchObject({
+        A: { description: 'run A', result: 'done A', status: 'completed' },
+        B: { description: 'run B', result: 'failed B', status: 'failed', updatedAt: Date.parse(timestamp) },
+      })
+      expect(Object.values(session().agentTaskNotifications)).toHaveLength(2)
+      expect(cards().map(row => row.task.taskId).sort()).toEqual(['A', 'B'])
+    })
+
+    it('keeps the older receipt of another task through a live reconnect and subagent refresh', async () => {
+      const notice: AgentTaskNotification = {
+        taskId: 'A', toolUseId, status: 'failed', result: 'failed A', timestamp: '2026-04-06T00:00:05.000Z',
+      }
+      useChatStore.setState({ sessions: {} })
+      const store = useChatStore.getState()
+      store.connectToSession(TEST_SESSION_ID, { prewarm: false, applyRuntimeSelection: false })
+      await store.loadHistory(TEST_SESSION_ID)
+      const connection = connectionStateHandlers.get(TEST_SESSION_ID)!
+      connection('connected')
+      emit('task_started', 'B', { description: 'new B' })
+      const restored = reconstructRunActivityFromTranscript([], [notice])
+      const merged = mergeReconstructedRunActivity({
+        backgroundAgentTasks: session().backgroundAgentTasks!, agentTaskNotifications: {},
+      }, restored)
+      expect(merged.backgroundAgentTasks.A?.status).toBe('failed')
+      expect(Object.values(merged.agentTaskNotifications)).toMatchObject([notice])
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [], taskNotifications: [notice] })
+      connection('reconnecting')
+      connection('connected')
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: ['B'] })
+      await store.loadHistory(TEST_SESSION_ID)
+      expect(session().backgroundAgentTasks).toMatchObject({
+        A: { status: 'failed', result: 'failed A' }, B: { status: 'running', description: 'new B' },
+      })
+      expect(Object.values(session().agentTaskNotifications)).toMatchObject([notice])
+      expect(cards().map(row => row.task.taskId).sort()).toEqual(['A', 'B'])
+    })
+
+    it('replaces only the matching workflow attempt when a separate task shares its tool id', () => {
+      emit('task_started', 'shell', { task_type: 'local_bash', description: 'independent' })
+      emit('task_notification', 'shell', { status: 'completed', result: 'shell result' })
+      emit('task_started', 'old', { workflow_run_id: 'run' })
+      emit('task_notification', 'old', { workflow_run_id: 'run', status: 'failed', output_file: '/fixture/old' })
+      emit('task_started', 'retry', { workflow_run_id: 'run' })
+      emit('task_notification', 'old', { workflow_run_id: 'run', status: 'failed' })
+      expect(cards().map(row => row.task)).toMatchObject([
+        { taskId: 'shell', status: 'completed', result: 'shell result' },
+        { taskId: 'retry', workflowRunId: 'run', status: 'running' },
+      ])
+      expect(session().backgroundAgentTasks?.retry?.outputFile).toBeUndefined()
+      expect(Object.values(session().agentTaskNotifications)).toMatchObject([{ taskId: 'shell' }])
     })
   })
 
