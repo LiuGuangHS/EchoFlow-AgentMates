@@ -554,6 +554,112 @@ test('公网电脑保留连接信息、定时任务和只读权限', () => {
   `)
 })
 
+const remoteSettings = "route.host = 'desk'\n" + setup + `
+  Object.assign(host, { name: '书房', auth: 'remote', url: 'https://desk.invalid' })
+  const otherHost = { ...host, id: 'other', url: 'https://other.invalid' }
+  app.registry = { selectedId: host.id, hosts: [host, otherHost] }
+  const requests = []
+  const expiresAt = Date.now() + 60000
+  const capabilities = { im: true, extensions: false, localRuntimeControl: false }
+  const hello = { hostId: 'computer', deviceId: 'mobile', protocol: 1, expiresAt, capabilities, directory: '/private' }
+  let im = { running: ['telegram', 'feishu'], configured: ['wecom'], account: 'sensitive' }
+  const { ApiClient } = require('./src/core/client')
+  const connect = () => new ApiClient(host, 'native_' + 'x'.repeat(43), {
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname
+      if (!['/api/public-access/session', '/api/remote-host', '/api/remote-host/im'].includes(path))
+        return Response.json(await client.get(path))
+      requests.push([url, init.method])
+      if (path === '/api/public-access/session') return Response.json({ authenticated: true, expiresAt })
+      if (path === '/api/remote-host') return Response.json(hello)
+      return Response.json(im)
+    },
+  })
+  connection.client = connect()
+`
+
+test('当前公网原生电脑明确点击才登记手机，只显示授权可用性和运行中的渠道', () => {
+  phoneScreen(remoteSettings + `
+    const first = page.render()
+    assert.match(JSON.stringify(first), /登记此手机/)
+    await tick()
+    assert.deepEqual(requests, [])
+    assert.equal(row('IM'), undefined)
+    row('查看授权状态').onPress()
+    await tick()
+    assert.deepEqual(requests.splice(0), ['/api/public-access/session', '/api/remote-host', '/api/remote-host/im']
+      .map(path => [host.url + path, 'GET']))
+    assert.equal(row('IM').value, '可用')
+    assert.equal(row('IM').onPress, undefined)
+    assert.equal(row('扩展同步').value, '当前不可用')
+    assert.equal(row('扩展同步').onPress, undefined)
+    assert.match(JSON.stringify(page.render()), /Telegram、飞书/)
+    assert.doesNotMatch(JSON.stringify(page.render()), /sensitive|private|企业微信|native_/)
+    im = { running: [] }
+    row('刷新授权状态').onPress()
+    assert.equal(row('IM'), undefined)
+    await tick()
+    assert.match(JSON.stringify(page.render()), /暂无运行中的渠道/)
+    requests.length = 0
+    Object.assign(capabilities, { im: false, extensions: true })
+    row('刷新授权状态').onPress()
+    await tick()
+    assert.equal(row('IM').value, '当前不可用')
+    assert.equal(row('扩展同步').value, '可用')
+    assert.doesNotMatch(JSON.stringify(page.render()), /未授权|运行中的渠道|Telegram/)
+    assert.deepEqual(requests, [[host.url + '/api/public-access/session', 'GET'], [host.url + '/api/remote-host', 'GET']])
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})
+
+test('同名电脑切换、换址和重新连接均清空结果，旧按钮和未选中设备不能发起登记', () => {
+  phoneScreen(remoteSettings + `
+    const view = () => row('查看授权状态')
+    const original = connection.client
+    view().onPress()
+    await tick()
+    const stale = row('刷新授权状态').onPress
+    requests.length = 0
+    app.registry.selectedId = otherHost.id
+    assert.equal(view(), undefined)
+    assert.equal(row('IM'), undefined)
+    app.registry.selectedId = host.id
+    assert.ok(view())
+    stale()
+    await tick()
+    assert.deepEqual(requests, [])
+    view().onPress()
+    await tick()
+    assert.equal(row('IM').value, '可用')
+    connection.client = connect()
+    assert.equal(row('IM'), undefined)
+    assert.ok(view())
+    app.addressRecovery = new Map([[host.id, { status: 'checking' }]])
+    assert.equal(view(), undefined)
+    app.addressRecovery.get(host.id).status = 'repair'
+    assert.equal(view(), undefined)
+    app.addressRecovery.clear()
+    host.url = 'https://moved.invalid'
+    connection.client = original
+    assert.equal(view(), undefined)
+    connection.client = connect()
+    assert.ok(view())
+    requests.length = 0
+    connection.error = '连接失效'
+    assert.equal(view(), undefined)
+    connection.error = ''
+    app.registry.hosts = [otherHost]
+    assert.equal(view(), undefined)
+    app.registry.hosts = [host]
+    require('react-native').Platform.OS = 'web'
+    assert.equal(view(), undefined)
+    await tick()
+    assert.deepEqual(requests, [])
+    page.dispose()
+  `)
+})
+
 const hostsSetup = `
   mock.module('react-native', () => ({
     AppState, Alert: { alert: (...args) => alerts.push(args) }, Platform: { OS: 'android' },

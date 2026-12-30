@@ -1,11 +1,11 @@
 import { useState, type PropsWithChildren } from 'react'
-import { Alert, Pressable, ScrollView, View } from 'react-native'
+import { Alert, Platform, Pressable, ScrollView, View } from 'react-native'
 import { router } from 'expo-router'
 import { Text } from '../Text'
 import { radius, type } from '../palette'
 import { useApp } from '../../state/AppContext'
 import { isH5 } from '../../state/h5'
-import type { ApiClient } from '../../core/client'
+import { remoteImNames, type ApiClient } from '../../core/client'
 import { formatBytes } from '../../core/changesView'
 import { formatDuration } from '../../core/dashboard'
 import { phoneId } from '../../core/localRuntime'
@@ -34,6 +34,7 @@ import { autoAnswerValue, nextAutoQuestion } from '../settings/settingsModel'
 import { GaugeGlyph, SettingRow } from './parts'
 import { PermissionSheet } from './PermissionSheet'
 import { useComputerValues, type ComputerKey } from './useComputerValues'
+import { useRemoteHostStatus } from './useRemoteHostStatus'
 import {
   computerStatus,
   connectionEndpoint,
@@ -281,17 +282,25 @@ export function DeviceSettings({
 }
 
 export function PairedComputer(props: DeviceProps) {
-  const { host } = props
+  const { host, client } = props
   const colors = useColors()
-  const { remove, registry } = useApp()
+  const { remove, registry, addressRecovery } = useApp()
   const check = useHostCheck(host)
   const now = useNow(60000)
-  const authLine = remoteAuthLine(host, check)
   const { address, hostname, suffix } = connectionEndpoint(host)
   const showAddress = !!suffix || registry.hosts?.some(other => other.id !== host.id && other.name === host.name)
   const addressStyle = { fontSize: 14, color: colors.ink3 }
   const [removing, setRemoving] = useState(false)
   const [removeError, setRemoveError] = useState('')
+  const recovery = addressRecovery?.get(host.id)?.status
+  const selected = registry.selectedId === host.id && registry.hosts?.includes(host)
+  const remoteClient = selected && !isH5 && Platform.OS !== 'web' && !removing && !props.error &&
+    recovery !== 'checking' && recovery !== 'repair' && check.state !== 'unauthorized' &&
+    host.auth === 'remote' && !host.page && client?.host.auth === 'remote' && !client.host.page &&
+    client.host.id === host.id && client.host.url === host.url
+    ? client : null
+  const remote = useRemoteHostStatus(remoteClient, check, now)
+  const authLine = remoteClient && remote.expired ? '已失效' : remoteAuthLine(host, check)
 
   function removeHost() {
     if (removing) return
@@ -305,6 +314,7 @@ export function PairedComputer(props: DeviceProps) {
         onPress: () => {
           if (!active) return
           active = false
+          remote.cancel()
           setRemoving(true)
           setRemoveError('')
           remove(host.id)
@@ -346,6 +356,47 @@ export function PairedComputer(props: DeviceProps) {
           </>
         ) : null}
       </Group>
+
+      {remoteClient && check.state === 'online' && (
+        <>
+          <SectionHeader title="IM 与扩展同步" />
+          <Group>
+            <SettingRow
+              title={remote.status ? '刷新授权状态' : '查看授权状态'}
+              label={remote.status ? '刷新授权状态' : '查看授权状态，会在电脑上登记此手机'}
+              value={remote.loading ? '核验中…' : undefined}
+              disabled={remote.loading || remote.expired}
+              onPress={remote.refresh}
+            />
+            {remote.status && (
+              <>
+                <Separator />
+                <SettingRow title="IM" value={remote.status.im ? '可用' : '当前不可用'} />
+                {remote.status.im && (
+                  <>
+                    <Separator />
+                    <SettingRow
+                      title="运行中的渠道"
+                      value={remote.status.running.length ? (
+                        <Text style={{ ...type.sub, textAlign: 'right', color: colors.ink3 }}>
+                          {remote.status.running.map(id => remoteImNames[id]).join('、')}
+                        </Text>
+                      ) : '暂无运行中的渠道'}
+                    />
+                  </>
+                )}
+                <Separator />
+                <SettingRow title="扩展同步" value={remote.status.extensions ? '可用' : '当前不可用'} />
+              </>
+            )}
+          </Group>
+          <InlineError text={remote.error} style={{ marginTop: 8 }} />
+          <Footnote>
+            {remote.status ? '显示上次核验结果。' : '点击查看会在电脑上登记此手机。'}
+            返回本页或回到前台时会重新核验。请在电脑上授权或撤销。
+          </Footnote>
+        </>
+      )}
 
       <SectionHeader title="只能在电脑上改" />
       <Group>

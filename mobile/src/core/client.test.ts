@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import {
+  REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER,
+} from '../../../src/server/services/remoteHostProtocol'
 import { ApiClient, bytesToBase64, type FetchAdapter, type FetchResponse } from './client'
 import type { Host } from './types'
 
@@ -25,6 +28,168 @@ const response = (
   redirected: false,
   text: async () => JSON.stringify(body),
   ...extra,
+})
+
+describe('native remote host status', () => {
+  const token = 'native_' + 'x'.repeat(43)
+  const sessionPath = '/api/public-access/session'
+  const helloPath = '/api/remote-host'
+  const imPath = '/api/remote-host/im'
+  const signal = new AbortController().signal
+
+  function fixture() {
+    const expiresAt = Date.now() + 60_000
+    const capabilities = { im: true, extensions: true, login: true, localRuntimeControl: false }
+    const hello = {
+      protocol: REMOTE_HOST_PROTOCOL, hostId: 'host-1', deviceId: 'device-1', expiresAt,
+      capabilities, directory: '/private', diagnostics: { headless: true },
+    }
+    const replies: Record<string, FetchResponse> = {
+      [sessionPath]: response({ authenticated: true, expiresAt }),
+      [helloPath]: response(hello),
+      [imPath]: response({ running: ['feishu', 'telegram'], configured: ['wechat'], secret: 'private' }),
+    }
+    const calls: { path: string; init: Parameters<FetchAdapter>[1] }[] = []
+    const fetch: FetchAdapter = async (url, init) => {
+      expect(new URL(url).origin).toBe(remote.url)
+      const path = url.slice(remote.url.length)
+      calls.push({ path, init })
+      return replies[path]!
+    }
+    const client = new ApiClient(remote, token, { fetch })
+    return { client, fetch, calls, replies, hello, capabilities, expiresAt }
+  }
+
+  test('checks the pairing first, pins the server identity and projects only granted status', async () => {
+    const { client, calls, capabilities, expiresAt } = fixture()
+    expect(await client.remoteHostStatus(signal)).toEqual({
+      im: true, extensions: true, running: ['feishu', 'telegram'], expiresAt,
+    })
+    capabilities.im = false
+    expect(await client.remoteHostStatus(signal)).toEqual({ im: false, extensions: true, running: [], expiresAt })
+    expect(calls.map(call => call.path)).toEqual([sessionPath, helloPath, imPath, sessionPath, helloPath])
+    for (const [index, { path, init }] of calls.entries()) {
+      expect(init.method).toBe('GET')
+      expect(init.body).toBeUndefined()
+      expect(init.redirect).toBe('error')
+      expect(init.credentials).toBe('omit')
+      expect(init.headers).toEqual({
+        Accept: 'application/json', Authorization: 'Bearer ' + token, Origin: remote.url,
+        ...(path !== sessionPath && { [REMOTE_PROTOCOL_HEADER]: String(REMOTE_HOST_PROTOCOL) }),
+        ...([2, 4].includes(index) && { [REMOTE_HOST_HEADER]: 'host-1' }),
+      })
+    }
+    expect(JSON.stringify(client)).not.toMatch(/host-1|device-1|private|native_/)
+  })
+
+  test('rejects non-native authentication and invalid or expired sessions before registration', async () => {
+    const { fetch, calls, replies, client } = fixture()
+    for (const other of [
+      new ApiClient(lan, token, { fetch }),
+      new ApiClient({ ...remote, page: true }, token, { fetch }),
+      new ApiClient(remote, token, { fetch, credentials: 'same-origin' }),
+      new ApiClient(remote, '', { fetch }),
+      new ApiClient(remote, 'native_invalid', { fetch }),
+    ]) await expect(other.remoteHostStatus(signal)).rejects.toMatchObject({ code: 'INVALID_AUTH' })
+    expect(calls).toHaveLength(0)
+    for (const session of [
+      { authenticated: false }, { authenticated: 'true' }, { authenticated: true },
+      { authenticated: true, expiresAt: Date.now() - 1 }, { authenticated: true, expiresAt: 'invalid' },
+    ]) {
+      replies[sessionPath] = response(session)
+      await expect(client.remoteHostStatus(signal)).rejects.toThrow()
+      expect(calls.splice(0).map(call => call.path)).toEqual([sessionPath])
+    }
+  })
+
+  test('blocks invalid handshakes and cross-origin replies before the channel read', async () => {
+    const { client, calls, replies, hello, capabilities } = fixture()
+    for (const patch of [
+      { hostId: 'local' }, { hostId: 'bad\nheader' }, { deviceId: '' }, { deviceId: ['x'] },
+      { expiresAt: Date.now() - 1 }, { expiresAt: hello.expiresAt + 1 }, { protocol: 2 },
+      { capabilities: { ...capabilities, localRuntimeControl: true } },
+      { capabilities: { im: true, extensions: true } },
+      { capabilities: { ...capabilities, im: 1 } }, { capabilities: { ...capabilities, extensions: 'true' } },
+    ]) {
+      replies[helloPath] = response({ ...hello, ...patch })
+      await expect(client.remoteHostStatus(signal)).rejects.toThrow()
+      expect(calls.splice(0).map(call => call.path)).toEqual([sessionPath, helloPath])
+    }
+    replies[helloPath] = response(hello, 200, { url: 'https://other.invalid' + helloPath })
+    await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ code: 'REDIRECT_BLOCKED' })
+    expect(calls.map(call => call.path)).toEqual([sessionPath, helloPath])
+  })
+
+  test('a canceled handshake cannot pin an identity or send the channel request, even if the adapter completes', async () => {
+    const { replies, calls, hello, client } = fixture()
+    const controller = new AbortController()
+    replies[helloPath] = response({}, 200, {
+      text: async () => {
+        controller.abort()
+        return JSON.stringify({ ...hello, hostId: 'abandoned' })
+      },
+    })
+    await expect(client.remoteHostStatus(controller.signal)).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(calls.splice(0).map(call => call.path)).toEqual([sessionPath, helloPath])
+    replies[helloPath] = response(hello)
+    expect((await client.remoteHostStatus(signal)).im).toBe(true)
+    expect(calls[1].init.headers[REMOTE_HOST_HEADER]).toBeUndefined()
+  })
+
+  test('uses the non-replaying native transport for registration and the bound status read', async () => {
+    const { fetch } = fixture()
+    const tunnel: string[] = []
+    const direct: string[] = []
+    const client = new ApiClient(remote, token, {
+      fetch: (url, init) => {
+        tunnel.push(new URL(url).pathname)
+        return fetch(url, init)
+      },
+      streamFetch: (url, init) => {
+        direct.push(new URL(url).pathname)
+        return fetch(url, init)
+      },
+    })
+    await client.remoteHostStatus(signal)
+    expect(tunnel).toEqual([sessionPath])
+    expect(direct).toEqual([helloPath, imPath])
+  })
+
+  test('recognizes empty channels and per-grant denial, rejects malformed and inconsistent lists', async () => {
+    const { client, replies, expiresAt, hello } = fixture()
+    replies[imPath] = response({ running: [], states: { wechat: 'connecting' }, configured: ['wechat'] })
+    expect(await client.remoteHostStatus(signal)).toEqual({ im: true, extensions: true, running: [], expiresAt })
+    for (const invalid of [
+      {}, { running: ['feishu', 'feishu'] }, { running: ['private'] }, { running: [null] },
+      { running: ['wechat'], states: { wechat: 'offline' } }, { running: [], states: { wechat: 'online' } },
+      { running: [], states: { wechat: 'bogus' } }, { running: [], states: { unknown: 'offline' } },
+    ]) {
+      replies[imPath] = response(invalid)
+      await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    }
+    replies[helloPath] = response({ ...hello, capabilities: { ...hello.capabilities, imReconnect: true } })
+    replies[imPath] = response({ running: ['wechat'] })
+    await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    replies[imPath] = response({ running: ['wechat'], states: { wechat: 'online', slack: 'reconnecting' } })
+    expect((await client.remoteHostStatus(signal)).running).toEqual(['wechat'])
+    replies[imPath] = response({ error: 'private' }, 403)
+    expect(await client.remoteHostStatus(signal)).toEqual({ im: false, extensions: true, running: [], expiresAt })
+    replies[imPath] = response({}, 401)
+    await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ status: 401 })
+  })
+
+  test.each(['hostId', 'deviceId', '409'])('stops after a changed identity (%s) without blind registration', async key => {
+    const { client, calls, hello, replies } = fixture()
+    await client.remoteHostStatus(signal)
+    calls.length = 0
+    if (key === '409') replies[imPath] = response({}, 409)
+    else replies[helloPath] = response({ ...hello, [key]: 'replacement' })
+    await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ status: 409 })
+    expect(calls.map(call => call.path)).toEqual(key === '409' ? [sessionPath, helloPath, imPath] : [sessionPath, helloPath])
+    calls.length = 0
+    await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ status: 409 })
+    expect(calls).toHaveLength(0)
+  })
 })
 
 describe('host-scoped API transport', () => {

@@ -1,5 +1,6 @@
 import { bytesToBase64 } from './base64'
 import { connectionHeaders, hostOrigin } from './connection'
+import type { RemoteHostHello, RemoteImPlatform } from '../../../src/server/services/remoteHostProtocol'
 import type {
   CreateSessionInput,
   HistoryPage,
@@ -32,6 +33,48 @@ export type LocalRuntimeStatus = {
   version?: string
   uptime?: number
   rssBytes?: number
+}
+
+// Metro only bundles mobile and shared sources. Keep the wire types tied to the host protocol.
+const hostProtocol: RemoteHostHello['protocol'] = 1
+export const remoteImNames: Record<RemoteImPlatform, string> = Object.freeze({
+  telegram: 'Telegram', feishu: '飞书', wechat: '微信', dingtalk: '钉钉',
+  whatsapp: 'WhatsApp', wecom: '企业微信', qq: 'QQ', slack: 'Slack',
+})
+type RemoteImReply = { running?: unknown; states?: unknown }
+export type RemoteHostStatus = {
+  im: boolean
+  extensions: boolean
+  running: RemoteImPlatform[]
+  expiresAt: number
+}
+
+function invalidHostResponse() {
+  return new ApiError('电脑返回的授权状态无效', 0, 'INVALID_RESPONSE')
+}
+
+function validRemoteId(id: unknown): id is string {
+  return typeof id === 'string' && /^[\w.:-]{1,128}$/.test(id)
+}
+
+function runningChannels(result: RemoteImReply, requireStates: boolean): RemoteImPlatform[] {
+  const running = result?.running
+  if (!Array.isArray(running) || running.length > Object.keys(remoteImNames).length ||
+      !running.every(id => typeof id === 'string' && Object.hasOwn(remoteImNames, id)) ||
+      new Set(running).size !== running.length) throw invalidHostResponse()
+  // Standalone hosts report online channels, desktop hosts only report running adapters.
+  const states = result.states
+  if (requireStates || states !== undefined) {
+    if (!states || typeof states !== 'object' || Array.isArray(states)) throw invalidHostResponse()
+    const entries = Object.entries(states)
+    for (const [id, state] of entries) {
+      if (!Object.hasOwn(remoteImNames, id) ||
+          !['connecting', 'online', 'reconnecting', 'expired', 'offline'].includes(state) ||
+          (state === 'online') !== running.includes(id)) throw invalidHostResponse()
+    }
+    if (running.some(id => !Object.hasOwn(states, id))) throw invalidHostResponse()
+  }
+  return running
 }
 
 export type FetchResponse = {
@@ -97,6 +140,8 @@ export class ApiClient {
   #bodyTimeoutMs: number
   #credentials: FetchCredentials
   #localInstanceId?: string
+  // The registry UUID is unrelated to either server identity. A conflict retires this binding.
+  #remoteIdentity?: Pick<RemoteHostHello, 'hostId' | 'deviceId'> | null
   constructor(host: Host, credential: string, options: ApiClientOptions = {}) {
     this.#registryHost = host
     this.host = Object.freeze({
@@ -130,6 +175,10 @@ export class ApiClient {
   }
 
   async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    return this.#json<T>(path, options)
+  }
+
+  #json<T>(path: string, options: RequestOptions, remote?: { hostId?: string }): Promise<T> {
     return this.#send(path, options, 'application/json', async (response) => {
       const raw = await response.text()
       let value: unknown
@@ -147,7 +196,7 @@ export class ApiClient {
         throw failure(response.status, value, creating)
       }
       return value as T
-    })
+    }, remote)
   }
 
   /** A referenced tool or session media image as a data URI, ready for <Image source={{ uri }} />. */
@@ -198,7 +247,8 @@ export class ApiClient {
     path: string,
     options: RequestOptions,
     accept: string,
-    read: (response: FetchResponse) => Promise<T>
+    read: (response: FetchResponse) => Promise<T>,
+    remote?: { hostId?: string }
   ): Promise<T> {
     if (
       !path.startsWith('/') ||
@@ -229,12 +279,15 @@ export class ApiClient {
       if (controller.signal.aborted)
         throw new ApiError('请求已取消', 0, 'ABORTED')
       const streaming = accept === 'text/event-stream'
-      const fetchResponse = streaming ? this.#streamFetch : this.#fetch
+      // A host handshake registers the device. Use the pinned Expo transport without tunnel replay.
+      const fetchResponse = streaming || remote ? this.#streamFetch : this.#fetch
       const response = await fetchResponse(url.toString(), {
         method: options.method ?? 'GET',
         headers: {
           Accept: accept,
           ...connectionHeaders(this.host, this.#credential),
+          ...(remote && { 'X-EchoFlow-Protocol': String(hostProtocol) }),
+          ...(remote?.hostId && { 'X-EchoFlow-Host': remote.hostId }),
           ...(options.rawBody !== undefined
             ? { 'Content-Type': options.contentType ?? 'application/octet-stream' }
             : options.body !== undefined
@@ -338,7 +391,12 @@ export class ApiClient {
         undefined,
         options
       )
-    const session = await this.get<{ authenticated: boolean }>(
+    await this.#publicSession(options)
+    return { ok: true }
+  }
+
+  async #publicSession(options?: RequestControlOptions) {
+    const session = await this.get<{ authenticated: boolean; expiresAt?: number }>(
       '/api/public-access/session',
       options
     )
@@ -346,8 +404,63 @@ export class ApiClient {
       throw new ApiError('电脑返回了无效的配对状态，请重试。', 0, 'INVALID_RESPONSE')
     if (!session.authenticated)
       throw new ApiError('需要重新配对这台电脑', 401, 'PAIRING_REQUIRED')
-    return { ok: true }
+    return session
   }
+
+  /** Only the selected native device page opts into registration. Never expose the full hello. */
+  async remoteHostStatus(signal: AbortSignal): Promise<RemoteHostStatus> {
+    if (this.host.auth !== 'remote' || this.host.page || this.#credentials !== 'omit' ||
+        !/^native_[\w-]{43}$/.test(this.#credential))
+      throw new ApiError('需要原生 App 公网配对', 0, 'INVALID_AUTH')
+    const changed = () => new ApiError('电脑或配对设备已变更，请重新连接', 409, 'HOST_CHANGED')
+    if (this.#remoteIdentity === null) throw changed()
+    try {
+      const { expiresAt } = await this.#publicSession({ signal })
+      if (expiresAt === undefined) throw invalidHostResponse()
+      const check = (deadline: number) => {
+        if (signal.aborted) throw new ApiError('请求已取消', 0, 'ABORTED')
+        if (!Number.isSafeInteger(deadline)) throw invalidHostResponse()
+        if (deadline <= Date.now())
+          throw new ApiError('需要重新配对这台电脑', 401, 'PAIRING_REQUIRED')
+        if (this.#remoteIdentity === null) throw changed()
+      }
+      check(expiresAt)
+      const hello = await this.#json<RemoteHostHello>('/api/remote-host', { signal }, {
+        hostId: this.#remoteIdentity?.hostId,
+      })
+      if (!hello || !Number.isSafeInteger(hello.protocol)) throw invalidHostResponse()
+      if (hello.protocol !== hostProtocol) throw new ApiError('电脑协议版本不兼容', 426)
+      check(hello.expiresAt)
+      const { hostId, deviceId, capabilities } = hello
+      if (!validRemoteId(hostId) || hostId === 'local' || !validRemoteId(deviceId) ||
+          hello.expiresAt !== expiresAt || capabilities?.localRuntimeControl !== false ||
+          typeof capabilities.im !== 'boolean' || typeof capabilities.extensions !== 'boolean')
+        throw invalidHostResponse()
+      const pinned = this.#remoteIdentity
+      if (pinned && (hostId !== pinned.hostId || deviceId !== pinned.deviceId)) throw changed()
+      this.#remoteIdentity = { hostId, deviceId }
+      const { im, extensions } = capabilities
+      if (!im) return { im, extensions, expiresAt, running: [] }
+      const running = await this.#remoteChannels(hostId, capabilities.imReconnect === true, signal)
+      check(expiresAt)
+      return { im: running !== null, extensions, expiresAt, running: running ?? [] }
+    } catch (error) {
+      if (!signal.aborted && error instanceof ApiError && error.status === 409) this.#remoteIdentity = null
+      throw error
+    }
+  }
+
+  async #remoteChannels(hostId: string, requireStates: boolean, signal: AbortSignal) {
+    try {
+      const reply = await this.#json<RemoteImReply>('/api/remote-host/im', { signal }, { hostId })
+      return runningChannels(reply, requireStates)
+    } catch (error) {
+      // The IM grant may be withdrawn independently after the handshake.
+      if (error instanceof ApiError && error.status === 403) return null
+      throw error
+    }
+  }
+
   listSessions() {
     return this.get<{ sessions: Session[]; total: number }>('/api/sessions')
   }
