@@ -2932,8 +2932,15 @@ test("a slash command the user types in a member's conversation runs in the memb
     const notices = (await h.leadNotifications()).length
 
     const before = h.memberRequests('reader').length
-    await messageMember(h, 'reader', 'user', '/compact')
-    await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn')
+    // The CLI can reach the fixture while the roster still shows the failed turn as idle.
+    const release = h.holdReplies()
+    try {
+      await messageMember(h, 'reader', 'user', '/compact')
+      await h.waitFor(() => h.memberRequests('reader').length > before, 'command turn')
+      await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === true, 'command turn to start')
+    } finally {
+      release()
+    }
     await h.waitFor(async () => (await h.teamMember('reader'))?.isActive === false, 'command turn to end')
     // As typed, not a teammate message the model would read as text.
     expect(JSON.parse(h.memberRequests('reader').at(-1)!.prompt)).toEqual([{ type: 'text', text: '/compact' }])

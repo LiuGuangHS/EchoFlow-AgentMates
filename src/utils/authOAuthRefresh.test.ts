@@ -429,6 +429,13 @@ test('SDK rechecks the desktop grant after rebuilding the client', async () => {
 const differentAccount = JSON.stringify({ oauthAccount: { ...account, accountUuid: 'account-b' } })
 
 test.each(['401', '404', 'fallback', 'restart'])('CLI SDK stream cannot resend the message after another process changes the login (%s)', async phase => {
+  // The isolated Bun test runner skips the build metadata preload used by API logging.
+  const previousMacro = Object.getOwnPropertyDescriptor(globalThis, 'MACRO')
+  Object.assign(globalThis, { MACRO: { VERSION: '0.0.0-test', BUILD_TIME: '' } })
+  restore.push(() => {
+    if (previousMacro) Object.defineProperty(globalThis, 'MACRO', previousMacro)
+    else Reflect.deleteProperty(globalThis, 'MACRO')
+  })
   const file = cacheDiskLogin()
   if (phase === '404') onMessageRequest = () => new Response('unavailable', { status: 404 })
   if (phase === 'restart' || phase === 'fallback') {

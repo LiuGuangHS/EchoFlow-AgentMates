@@ -1053,6 +1053,15 @@ test.each([false, true])('SDK replacement during lock release resets only the pu
   await using sdk = await openSdkLogin()
   config.saveGlobalConfig(current => ({ ...current, userID: 'fixture-user' }))
   const file = useManagedSdkCredentials()
+  const previousMacro = Object.getOwnPropertyDescriptor(globalThis, 'MACRO')
+  Object.defineProperty(globalThis, 'MACRO', {
+    configurable: true,
+    value: { VERSION: 'fixture' },
+  })
+  restoreEnv.push(() => {
+    if (previousMacro) Object.defineProperty(globalThis, 'MACRO', previousMacro)
+    else Reflect.deleteProperty(globalThis, 'MACRO')
+  })
   resetUserCache()
   restoreEnv.push(resetUserCache)
   expect(getCoreUserData(true).accountUuid).toBe('previous')

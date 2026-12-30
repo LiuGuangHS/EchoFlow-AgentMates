@@ -3,7 +3,17 @@ import react from '@vitejs/plugin-react'
 import path from 'path'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      // Node 22 supports node:sqlite but omits it from Vitest's builtinModules list.
+      name: 'electron-node-sqlite',
+      enforce: 'pre',
+      resolveId(id) {
+        if (id === 'node:sqlite') return { id, external: true }
+      },
+    },
+  ],
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, 'src'),
