@@ -119,7 +119,9 @@ describe('insertCapabilityCommand', () => {
   it('keeps the full multiline draft and its inline mention as command arguments', () => {
     const input = '  检查 @notes.md\n保留缩进'
     const value = '/agent debugger ' + input
-    expect(insertCapabilityCommand(input, 3, 'agent debugger')).toEqual({ value, cursorPos: value.length })
+    expect(insertCapabilityCommand(input, 3, 'agent debugger')).toEqual({
+      value, cursorPos: value.length, selectedCommand: { kind: 'agent', name: 'debugger' },
+    })
   })
 
   it('completes only the slash at the caret and keeps the text after it', () => {

@@ -4,6 +4,7 @@ import type { AttachmentRef, ClientMessage } from '../types/chat'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 import { getPhoneWorkspace } from './phoneWorkspace'
 import { parseExpertiseSelection } from '../../../src/shared/expertise'
+import { matchPromptCommand } from '../../../src/shared/promptCommand'
 import { PHONE_MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
 
 type UserFrame = Extract<ClientMessage, { type: 'user_message' }>
@@ -14,13 +15,16 @@ export function userMessageFrame(
   sessionReferences?: UserFrame['sessionReferences'],
   ultracode?: boolean,
   selection?: UserFrame['expertise'],
+  command?: UserFrame['selectedCommand'],
 ): UserFrame {
   const expertise = parseExpertiseSelection(selection)
+  const selectedCommand = matchPromptCommand(content, command)
   return {
     type: 'user_message', content, attachments,
     ...(ultracode ? { ultracode: true } : {}),
     ...(sessionReferences?.length ? { sessionReferences } : {}),
     ...(expertise?.ids.length ? { expertise } : {}),
+    ...(selectedCommand && { selectedCommand }),
   }
 }
 

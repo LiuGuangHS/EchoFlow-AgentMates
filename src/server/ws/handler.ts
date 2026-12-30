@@ -1,4 +1,5 @@
 import { parseExpertiseSelection } from '../../shared/expertise.js'
+import { matchPromptCommand } from '../../shared/promptCommand.js'
 import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaudeFast, supportsClaudeXHigh, type FastModeStatus, type RuntimeConfig, type RuntimeModes } from '../../shared/runtimeModes.js'
 
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
@@ -2352,6 +2353,8 @@ async function handleUserMessage(
       throw ApiError.conflict('Expertise requires the bundled standard CLI.')
     }
     const oneTurnUltracode = message.ultracode === true && !delivery && message.replyAnchor === undefined && !desktopSlashCommand
+    const selectedCommand = !delivery && message.replyAnchor === undefined && ws.data.clientKind !== 'pet' &&
+      !isSideChatId(sessionId) && matchPromptCommand(message.content, message.selectedCommand)
     if (oneTurnUltracode) {
       const runtime = conversationService.getSessionRuntimeSelection(sessionId)
       if (!ws.data.localRuntimeControl || runtime?.providerId !== null || !supportsClaudeXHigh(runtime.modelId) ||
@@ -2457,6 +2460,7 @@ async function handleUserMessage(
         ...(ws.data.browserSessions && !desktopSlashCommand && message.replyAnchor === undefined
           ? { browserSessions: ws.data.browserSessions } : {}),
         ...(oneTurnUltracode ? { ultracode: true } : {}),
+        ...(selectedCommand && { selectedCommand }),
         ...(message.expertise && { expertise: message.expertise }),
         onCommitted: () => {
           userMessageSent = true

@@ -27,6 +27,7 @@ import { sessionsApi, type CreateSessionRepositoryOptions, type SessionHistoryPa
 import { ApiError, ApiResponseParseError } from '../api/client'
 import { subagentsApi } from '../api/subagents'
 import { parseExpertiseSelection, type ExpertiseSelection } from '../../../src/shared/expertise'
+import { matchPromptCommand, type PromptCommandSelection } from '../../../src/shared/promptCommand'
 import { teamStopTarget } from '../../../src/shared/stopTarget'
 import { parseGoalCommandOutput } from '../../../src/shared/goalCommandOutput'
 import { useTeamPlanStore } from './teamPlanStore'
@@ -136,6 +137,7 @@ type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type CompactSummaryMessage = Extract<UIMessage, { type: 'compact_summary' }>
 
 export type ComposerDraftState = {
+  selectedCommand?: PromptCommandSelection
   input: string
   attachments: ComposerAttachment[]
   agentTeam?: boolean
@@ -290,6 +292,7 @@ export function isCurrentRewindHost(host: ReturnType<typeof captureRewindHost> |
 }
 
 export type QueuedUserMessage = {
+  selectedCommand?: PromptCommandSelection
   expertise?: ExpertiseSelection
   /** Never hand off a recovered or interrupted draft automatically. */
   paused?: boolean
@@ -336,6 +339,7 @@ export type ComposerReferenceInsertion = {
 export type ComposerPrefillMode = 'replace' | 'append'
 
 type ComposerPrefill = {
+  selectedCommand?: PromptCommandSelection
   expertise?: ExpertiseSelection
   text: string
   attachments?: UIAttachment[]
@@ -1195,6 +1199,7 @@ type ChatStore = {
     attachments?: AttachmentRef[],
     options?: {
       nativeDraft?: string
+      selectedCommand?: PromptCommandSelection
       ultracode?: boolean
       expertise?: ExpertiseSelection
       /** An explicit undefined means the edit was budgeted without directed receipts. */
@@ -4789,7 +4794,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     }
     const frame = native
       ? { ...userMessageFrame(content), nativeMessageUuid: randomRequestId() }
-      : userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode, options?.expertise)
+      : userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode, options?.expertise, options?.selectedCommand)
     const runtime = !native && !isDirectAgentSession && current?.antigravity?.state === 'active'
     const cliPrompt = !native && !runtime && !isDirectAgentSession && !content.trimStart().startsWith('/')
     const prepared = options?.preparedCliInput
@@ -4974,6 +4979,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 ...(queued?.firstSend && { firstSend: true as const }),
                 displayContent: userFacingContent, displayAttachments: options?.displayAttachments, hideDisplayContent,
                 sessionReferences: options?.sessionReferences, composer: options?.composer, ultracode: options?.ultracode,
+                ...(frame.selectedCommand && { selectedCommand: frame.selectedCommand }),
                 ...(frame.expertise && { expertise: frame.expertise }),
               }],
             }),
@@ -6375,7 +6381,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       return true
     }
     const ultracode = queued.ultracode && useSettingsStore.getState().workflowKeywordTriggerEnabled && hasWorkflowKeyword(displayContent)
-    if (!checkUserMessageBudget(userMessageFrame(content, queued.attachments, sessionReferences, ultracode, queued.expertise))) return false
+    const selectedCommand = matchPromptCommand(content, queued.selectedCommand)
+    if (!checkUserMessageBudget(userMessageFrame(
+      content, queued.attachments, sessionReferences, ultracode, queued.expertise, selectedCommand,
+    ))) return false
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => ({
         ...(session.queuedEdit?.id === messageId && { queuedEdit: undefined }),
@@ -6385,6 +6394,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 ...message,
                 ...(message.interruptedCli && { interruptedCli: true as const }),
                 composer: { text, mentions, prefix, slashSkill },
+                selectedCommand,
                 content,
                 sessionReferences,
                 ultracode,
@@ -6422,7 +6432,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     }
     const frame = userMessageFrame(
       queuedMessage.content, queuedMessage.attachments, queuedMessage.sessionReferences,
-      queuedMessage.ultracode, queuedMessage.expertise,
+      queuedMessage.ultracode, queuedMessage.expertise, queuedMessage.selectedCommand,
     )
     if (runtime && session.chatState !== 'idle') {
       frame.guideId = queuedMessage.id
@@ -6443,6 +6453,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           },
           sessionReferences: queuedMessage.sessionReferences,
           composer: queuedMessage.composer,
+          ...(frame.selectedCommand && { selectedCommand: frame.selectedCommand }),
           ...(queuedMessage.ultracode ? { ultracode: true } : {}),
           ...(queuedMessage.expertise && { expertise: queuedMessage.expertise }),
           displayContent: queuedMessage.displayContent,
@@ -10363,6 +10374,7 @@ export function reconcileFirstDraft(
     paused: true, firstSend: true, delivery: 'uncertain', interruptedCli: draft.pendingFirstUuid,
     content: submitted, displayContent: draft.input, attachments: payload, displayAttachments,
     sessionReferences: getSessionReferences(draft.input, mentions),
+    ...(draft.selectedCommand && { selectedCommand: draft.selectedCommand }),
   }
   useChatStore.getState().queueUserMessage(sessionId, {
     ...item, composer: { text: draft.input, mentions, prefix: legacyQueuedPrefix(item) },

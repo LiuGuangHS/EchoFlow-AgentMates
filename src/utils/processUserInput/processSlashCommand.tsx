@@ -10,6 +10,7 @@ import { NO_CONTENT_MESSAGE } from 'src/constants/messages.js';
 import type { SetToolJSXFn, ToolUseContext } from 'src/Tool.js';
 import type { AssistantMessage, AttachmentMessage, Message, NormalizedUserMessage, ProgressMessage, UserMessage } from 'src/types/message.js';
 import { addInvokedSkill, getProjectRoot, getSessionId } from '../../bootstrap/state.js';
+import agentCommand, { parseAgentCommandArgs } from '../../commands/agent.js'
 import { COMMAND_MESSAGE_TAG, COMMAND_NAME_TAG } from '../../constants/xml.js';
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, type AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED, logEvent } from '../../services/analytics/index.js';
@@ -50,7 +51,8 @@ import { buildPluginCommandTelemetryFields } from '../telemetry/pluginTelemetry.
 import { getAssistantMessageContentLength } from '../tokens.js';
 import { createAgentId } from '../uuid.js';
 import { getWorkload } from '../workloadContext.js';
-import type { ProcessUserInputBaseResult, ProcessUserInputContext } from './processUserInput.js';
+import type { PromptCommandSelection } from '../../shared/promptCommand.js'
+import type { ProcessUserInputBaseResult, ProcessUserInputContext } from './processUserInput.js'
 type SlashCommandResult = ProcessUserInputBaseResult & {
   command: Command;
 };
@@ -309,11 +311,14 @@ export function looksLikeCommand(commandName: string): boolean {
   return !/[^a-zA-Z0-9:\-_]/.test(commandName);
 }
 
+function isDelegatedCommand(context: ProcessUserInputContext) {
+  return Boolean(context.agentId || getAgentContext() || isTeammate() || readLegacyProductEnv('TEAM_WORKER') === '1')
+}
+
 // An explicit slash in the main session can refer to a workflow saved after
 // the command list was built. Skill calls and agent preload use their own list.
 function findNewWorkflow(name: string, context: ProcessUserInputContext) {
-  if (builtInCommandNames().has(name) || context.agentId || getAgentContext()) return
-  if (isTeammate() || readLegacyProductEnv('TEAM_WORKER') === '1') return
+  if (builtInCommandNames().has(name) || isDelegatedCommand(context)) return
   const { commands, tools } = context.options
   // Print mode can still append MCP commands with --disable-slash-commands.
   const hasLocalCommands = commands.some(command =>
@@ -324,8 +329,62 @@ function findNewWorkflow(name: string, context: ProcessUserInputContext) {
   return findSavedWorkflowCommand(name)
 }
 
-export async function processSlashCommand(inputString: string, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], attachmentMessages: AttachmentMessage[], context: ProcessUserInputContext, setToolJSX: SetToolJSXFn, uuid?: string, isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn): Promise<ProcessUserInputBaseResult> {
-  const parsed = parseSlashCommand(inputString);
+type PromptAttachments = {
+  selection: PromptCommandSelection
+  files?: string
+}
+
+// Resolve once, before any command handler, usage recording or permission
+// update. A stale selection must not fall through to a same-name skill.
+export async function processAttachedPrompt(
+  { selection, contextLength, files }: { selection: unknown; contextLength: number; files?: string },
+  input: string,
+  context: ProcessUserInputContext,
+  setToolJSX: SetToolJSXFn,
+  precedingInputBlocks: ContentBlockParam[],
+  imageContentBlocks: ContentBlockParam[],
+  uuid?: string,
+  isAlreadyProcessing?: boolean,
+  canUseTool?: CanUseToolFn,
+): Promise<ProcessUserInputBaseResult | undefined> {
+  if (!selection || typeof selection !== 'object' || !('kind' in selection) ||
+      !('name' in selection) || typeof selection.name !== 'string') return
+  if (('contextLength' in selection ? selection.contextLength : 0) !== contextLength) return
+  const { kind, name } = selection
+  if (getAgentProfile() !== 'standard' || isDelegatedCommand(context) ||
+      (feature('COORDINATOR_MODE') && isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE))) return
+  const parsed = parseSlashCommand(input)
+  if (!parsed || parsed.isMcp) return
+  if (kind === 'agent') {
+    if (parsed.commandName !== 'agent' || parseAgentCommandArgs(parsed.args)?.agentType !== name) return
+  } else if (kind !== 'workflow' || name !== parsed.commandName || builtInCommandNames().has(name)) return
+  const command = findCommand(parsed.commandName, context.options.commands) ??
+    await findNewWorkflow(parsed.commandName, context)
+  if (command?.type !== 'prompt' || command.name !== parsed.commandName || command.isMcp ||
+      command.loadedFrom === 'mcp' || command.source === 'mcp' || command.userInvocable === false ||
+      command.disableNonInteractive || command.context === 'fork') return
+  if (kind === 'agent' ? command !== agentCommand : command.kind !== 'workflow') return
+  if (!isCommandEnabled(command)) return
+  const result = await getMessagesForSlashCommand(
+    command, parsed, setToolJSX, context, precedingInputBlocks, imageContentBlocks,
+    isAlreadyProcessing, canUseTool, uuid,
+    { selection: { kind, name, ...(contextLength && { contextLength }) }, files },
+  )
+  return finishSlashCommand(input, parsed, result)
+}
+
+export async function processSlashCommand(
+  inputString: string,
+  precedingInputBlocks: ContentBlockParam[],
+  imageContentBlocks: ContentBlockParam[],
+  attachmentMessages: AttachmentMessage[],
+  context: ProcessUserInputContext,
+  setToolJSX: SetToolJSXFn,
+  uuid?: string,
+  isAlreadyProcessing?: boolean,
+  canUseTool?: CanUseToolFn,
+): Promise<ProcessUserInputBaseResult> {
+  const parsed = parseSlashCommand(inputString)
   if (!parsed) {
     logEvent('tengu_input_slash_missing', {});
     const errorMessage = 'Commands are in the form `/command [args]`';
@@ -340,12 +399,7 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
       resultText: errorMessage
     };
   }
-  const {
-    commandName,
-    args: parsedArgs,
-    isMcp
-  } = parsed;
-  const sanitizedCommandName = isMcp ? 'mcp' : !builtInCommandNames().has(commandName) ? 'custom' : commandName;
+  const { commandName, args: parsedArgs } = parsed
 
   const command = findCommand(commandName, context.options.commands) ??
     await findNewWorkflow(commandName, context)
@@ -401,8 +455,19 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
     };
   }
 
-  // Track slash command usage for feature discovery
+  const result = await getMessagesForSlashCommand(
+    command, parsed, setToolJSX, context, precedingInputBlocks, imageContentBlocks,
+    isAlreadyProcessing, canUseTool, uuid,
+  )
+  return finishSlashCommand(inputString, parsed, result)
+}
 
+function finishSlashCommand(
+  inputString: string,
+  { commandName, isMcp }: ParsedSlashCommand,
+  result: SlashCommandResult,
+): ProcessUserInputBaseResult {
+  const sanitizedCommandName = isMcp ? 'mcp' : !builtInCommandNames().has(commandName) ? 'custom' : commandName
   const {
     messages: newMessages,
     shouldQuery: messageShouldQuery,
@@ -413,7 +478,7 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
     resultText,
     nextInput,
     submitNextInput
-  } = await getMessagesForSlashCommand(command, parsed, setToolJSX, context, precedingInputBlocks, imageContentBlocks, isAlreadyProcessing, canUseTool, uuid)
+  } = result
 
   // Local slash commands that skip messages
   if (newMessages.length === 0) {
@@ -549,6 +614,7 @@ async function getMessagesForSlashCommand(
   _isAlreadyProcessing?: boolean,
   canUseTool?: CanUseToolFn,
   uuid?: string,
+  attachments?: PromptAttachments,
 ): Promise<SlashCommandResult> {
   const profileRejection = getLeanCommandRejection(command)
   if (profileRejection) return profileRejection
@@ -755,7 +821,9 @@ async function getMessagesForSlashCommand(
             if (command.context === 'fork') {
               return await executeForkedSlashCommand(command, args, context, precedingInputBlocks, setToolJSX, canUseTool ?? hasPermissionsToUseTool);
             }
-            return await getMessagesForPromptSlashCommand(command, args, context, precedingInputBlocks, imageContentBlocks, uuid);
+            return await getMessagesForPromptSlashCommand(
+              command, args, context, precedingInputBlocks, imageContentBlocks, uuid, attachments,
+            )
           } catch (e) {
             // Handle abort errors specially to show proper "Interrupted" message
             if (e instanceof AbortError) {
@@ -866,7 +934,15 @@ export async function processPromptSlashCommand(commandName: string, args: strin
   if (profileRejection) return profileRejection
   return getMessagesForPromptSlashCommand(command, args, context, [], imageContentBlocks);
 }
-async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCommand, args: string, context: ToolUseContext, precedingInputBlocks: ContentBlockParam[] = [], imageContentBlocks: ContentBlockParam[] = [], uuid?: string): Promise<SlashCommandResult> {
+async function getMessagesForPromptSlashCommand(
+  command: CommandBase & PromptCommand,
+  args: string,
+  context: ToolUseContext,
+  precedingInputBlocks: ContentBlockParam[] = [],
+  imageContentBlocks: ContentBlockParam[] = [],
+  uuid?: string,
+  attachments?: PromptAttachments,
+): Promise<SlashCommandResult> {
   // In coordinator mode (main thread only), skip loading the full skill content
   // and permissions. The coordinator only has Agent + TaskStop tools, so the
   // skill content and allowedTools are useless. Instead, send a brief summary
@@ -959,22 +1035,26 @@ async function getMessagesForPromptSlashCommand(command: CommandBase & PromptCom
   // content itself from triggering discovery — it's meta-content, not user
   // intent, and a large SKILL.md (e.g. 110KB) would fire chunked AKI queries
   // adding seconds of latency to every skill invocation.
-  const attachmentMessages = await toArray(getAttachmentMessages(result.filter((block): block is TextBlockParam => block.type === 'text').map(block => block.text).join(' '), context, null, [],
+  const promptText = result.filter((block): block is TextBlockParam => block.type === 'text').map(block => block.text).join(' ')
+  // Only the dedicated file block enters @-mention parsing. The context
+  // and image metadata remain intact in the model-facing blocks above.
+  const attachmentInput = attachments?.files ? `${attachments.files}\n${promptText}` : promptText
+  const attachmentMessages = await toArray(getAttachmentMessages(attachmentInput, context, null, [],
   // queuedCommands - handled by query.ts for mid-turn attachments
   context.messages, 'repl_main_thread', {
     skipSkillDiscovery: true
   }));
-  const messages = [createUserMessage({
-    content: metadata,
-    uuid
-  }), createUserMessage({
-    content: mainMessageContent,
-    isMeta: true
-  }), ...attachmentMessages, createAttachmentMessage({
-    type: 'command_permissions',
-    allowedTools: additionalAllowedTools,
-    model: command.model
-  })];
+  const user = createUserMessage({ content: metadata, uuid })
+  const messages = [
+    attachments ? { ...user, selectedCommand: attachments.selection } : user,
+    createUserMessage({ content: mainMessageContent, isMeta: true }),
+    ...attachmentMessages,
+    createAttachmentMessage({
+      type: 'command_permissions',
+      allowedTools: additionalAllowedTools,
+      model: command.model,
+    }),
+  ]
   return {
     messages,
     shouldQuery: true,

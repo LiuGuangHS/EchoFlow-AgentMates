@@ -127,6 +127,7 @@ import { useSessionStopOffer } from '../../hooks/useSessionStopOffer'
 import { useComposerDictation } from '@/features/voiceInput/useComposerDictation'
 import { DraftActionButton } from '@/components/chat/DraftActionButton'
 import { useComposerDraftActions } from '@/components/chat/useComposerDraftActions'
+import { useComposerText } from './useComposerText'
 import { useDraftSessionCreation } from '@/components/chat/useDraftSessionCreation'
 import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
 import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
@@ -247,7 +248,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   // the layout this measurement picks, which would make the observer chase
   // itself across the threshold. The shell just fills the chat column.
   const [shellRef, shellWidth] = useElementWidth<HTMLDivElement>()
-  const [input, setInput] = useState('')
+  const { input, setInput, selectedCommand: picked, current: textRef } = useComposerText()
   const [mentions, setMentions] = useState<ComposerMention[]>([])
   const [teamRequested, setTeamRequested] = useState(false)
   const agentTeamRef = useRef(false)
@@ -291,20 +292,18 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const previousActiveTabIdRef = useRef<string | null>(null)
   // The chat on screen right now, for work that outlasts the click that began it.
   const currentChatRef = useRef<string | null>(null)
-  const inputRef = useRef(input)
   const inputRevision = useRef(0)
   const mentionsRef = useRef(mentions)
   const attachmentsRef = useRef(attachments)
   const phoneRetryRef = useRef<AbortController | null>(null)
-  const setComposerInput = useCallback((value: string, nextMentions?: ComposerMention[]) => {
+  const setComposerInput = useCallback((value: string, nextMentions?: ComposerMention[], command?: typeof picked | null) => {
     inputRevision.current++
-    inputRef.current = value
-    setInput(value)
+    setInput(value, command)
     if (nextMentions !== undefined) {
       mentionsRef.current = nextMentions
       setMentions(nextMentions)
     }
-  }, [])
+  }, [setInput])
   const setComposerAttachments = useCallback((value: Attachment[] | ((previous: Attachment[]) => Attachment[])) => {
     const next = typeof value === 'function' ? value(attachmentsRef.current) : value
     attachmentsRef.current = next
@@ -426,10 +425,10 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   }, [updateRepositoryLaunchDraft])
   const currentComposerDraft = useCallback((sessionId: string, keepEmpty = false): ComposerDraftState | undefined => {
     const references = useWorkspaceChatContextStore.getState().referencesBySession[sessionId] ?? EMPTY_WORKSPACE_REFERENCES
-    if (!keepEmpty && !inputRef.current && !attachmentsRef.current.length && !agentTeamRef.current && !references.length) return
+    if (!keepEmpty && !textRef.current.input && !attachmentsRef.current.length && !agentTeamRef.current && !references.length) return
     const firstTurn = useChatStore.getState().sessions[sessionId]?.composerDraft?.phoneFirstTurn
     return {
-      input: inputRef.current,
+      ...textRef.current,
       attachments: attachmentsRef.current,
       mentions: mentionsRef.current,
       agentTeam: agentTeamRef.current,
@@ -440,7 +439,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         : references,
       ...(firstTurn && { phoneFirstTurn: { ...firstTurn, team: agentTeamRef.current } }),
     }
-  }, [])
+  }, [textRef])
   const saveComposerDraft = useCallback((sessionId: string) => {
     if (!ownsEditor()) return
     const draft = currentComposerDraft(sessionId)
@@ -522,9 +521,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     onClose: () => setPlusMenuOpen(false),
     setAttachments: setComposerAttachments,
   })
-  const replaceComposerInput = useCallback((text: string, pills: ComposerMention[]) => {
+  const replaceComposerInput = useCallback((text: string, pills: ComposerMention[], command?: typeof picked) => {
     invalidateFiles()
-    setComposerInput(text, pills)
+    setComposerInput(text, pills, command ?? null)
   }, [invalidateFiles, setComposerInput])
   const draftActions = useComposerDraftActions({
     editor: composerRef, text: input, mentions, update: replaceComposerInput,
@@ -680,7 +679,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       chat.setComposerDraft(activeTabId, { ...nextDraft, phoneFirstTurn: { ...nextDraft.phoneFirstTurn, team } })
     }
     invalidateFiles()
-    setComposerInput(nextDraft?.input ?? '', nextDraft?.mentions ?? [])
+    setComposerInput(nextDraft?.input ?? '', nextDraft?.mentions ?? [], nextDraft?.selectedCommand ?? null)
     setComposerAttachments(nextDraft?.attachments ?? [])
     restoreTeamSelection(team)
     if (activeTabId) restoreReferences(activeTabId, nextDraft?.workspaceReferences)
@@ -704,8 +703,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   // The previous send is also available through the composer's Up history.
   const memberDraft = memberInfo ? sessionState?.composerDraft : null
   useEffect(() => {
-    if (memberDraft && !inputRef.current) {
-      setComposerInput(memberDraft.input, memberDraft.mentions ?? [])
+    if (memberDraft && !textRef.current.input) {
+      setComposerInput(memberDraft.input, memberDraft.mentions ?? [], null)
     }
   }, [memberDraft, setComposerInput])
 
@@ -746,10 +745,10 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     const draft = useChatStore.getState().sessions[activeTabId]?.composerDraft
     if (!draft) return
     // A mounted editor can be newer than the draft saved on tab switch.
-    if (inputRef.current || attachmentsRef.current.length || mentionsRef.current.length) {
+    if (textRef.current.input || attachmentsRef.current.length || mentionsRef.current.length) {
       saveComposerDraft(activeTabId)
     } else {
-      setComposerInput(draft.input, draft.mentions ?? [])
+      setComposerInput(draft.input, draft.mentions ?? [], draft.selectedCommand ?? null)
       setComposerAttachments(draft.attachments)
     }
   }, [activeTabId, deliveryState, saveComposerDraft, setComposerInput, setComposerAttachments])
@@ -800,7 +799,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         sessionReferences: composerPrefill.sessionReferences ?? [],
         attachments: [],
       })
-      replaceComposerInput(restored.text, restored.mentions ?? [])
+      replaceComposerInput(restored.text, restored.mentions ?? [], composerPrefill.selectedCommand)
       setComposerAttachments(uploads)
       restoreTeamSelection(composerPrefill.agentTeam)
       clearWorkspaceReferences(activeTabId)
@@ -850,7 +849,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     if (!composerInsertion || !activeTabId || isMemberSession || !ownsEditor()) return
     if (useChatStore.getState().sessions[activeTabId]?.composerInsertion !== composerInsertion) return
 
-    const currentInput = inputRef.current
+    const currentInput = textRef.current.input
     const offsets = composerRef.current?.getSelectionOffsets()
     const start = offsets?.start ?? currentInput.length
     const end = offsets?.end ?? start
@@ -1117,7 +1116,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
   const handleComposerChange = (text: string, nextMentions: ComposerMention[]) => {
     draftActions.edited()
-    onTextEdit(inputRef.current, text)
+    onTextEdit(textRef.current.input, text)
     setComposerInput(text, nextMentions)
     if (!text && !composerAttachments.length) clearOneTimeExpertise()
     if (native) return
@@ -1240,6 +1239,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       let next = draft.phoneFirstTurn
         ? { ...draft, phoneFirstTurn: { team: draft.phoneFirstTurn.team, repository } }
         : draft
+      if (!repository && draft.selectedCommand) next = { ...next, selectedCommand: undefined }
       if (keepReview) next = { ...next, workspaceReferences: context.referencesBySession[oldId]?.filter(ref => !isReviewReference(ref)) }
       setComposerDraft(newId, next)
       // The editor's unmount save must not recreate the old placeholder.
@@ -1312,7 +1312,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     // slash-Enter, programmatic) funnels through here.
     if (composerDisabled || phoneRetryRef.current || !ownsEditor() || isReadingFiles() || expertise.blocked || engineState === 'failed' ||
         memberExecutionChanged() || nativeExtras || (native && (isActive || guideId))) return
-    if (workspace && (inputRef.current !== input || mentionsRef.current !== mentions || attachmentsRef.current !== attachments)) return
+    if (workspace && (textRef.current.input !== input || mentionsRef.current !== mentions || attachmentsRef.current !== attachments)) return
     if (sessionState?.composerExpertise?.ids.length && !turnExpertise) {
       useUIStore.getState().addToast({ type: 'info', message: t('expertise.unavailable') })
       return
@@ -1358,7 +1358,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     // Immediate local command: never enter the main turn, launch flow or queue.
     const sideQuestion = !isMemberSession ? parseSideQuestionCommand(text) : null
     if (sideQuestion !== null && activeTabId) {
-      if (inputRef.current !== input) return
+      if (textRef.current.input !== input) return
       if (sideQuestion && !checkUserMessageBudget(userMessageFrame(sideQuestion))) return
       const draft = { sessionId: activeTabId, input, mentions }
       replaceComposerInput('', [])
@@ -1446,12 +1446,18 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     }
     const context = sendAsTeam ? withAgentTeamRequest(workspaceReferencePrompt) : workspaceReferencePrompt
     const contentForModel = [context, prompt].filter(Boolean).join('\n\n')
+    const prefix = context ? context + '\n\n' : ''
+    const selectedCommand = picked && !sendAsTeam && !isMemberSession && !isLean && !boundEngine && !native
+      ? { ...picked, ...(prefix && { contextLength: prefix.length }) }
+      : undefined
     const displayContent = text || (
       workspaceReferences.length > 0
         ? t('chat.contextReferencesOnly', { count: workspaceReferences.length })
         : ''
     )
-    if (!isMemberSession && !checkUserMessageBudget(userMessageFrame(contentForModel, payload, sessionReferences, ultracode, turnExpertise))) return
+    if (!isMemberSession && !checkUserMessageBudget(userMessageFrame(
+      contentForModel, payload, sessionReferences, ultracode, turnExpertise, selectedCommand,
+    ))) return
 
     const submittedDraft = workspace?.getSessionDraft(activeTabId!)
     const retry = submittedDraft?.retryFirstSend || legacyFirstTurn
@@ -1549,10 +1555,11 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     let queueId: string | undefined
     let deliveryUnknown = false
     const draft = {
+      ...(selectedCommand && { selectedCommand }),
       composer: {
         text: input,
         mentions,
-        prefix: context ? context + '\n\n' : '',
+        prefix,
         slashSkill: skill ? { name: slash, modelText: skill.modelText } : undefined,
       },
       sessionReferences,
@@ -1586,9 +1593,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
               // No frame went out. Put the new edit back on the same checkout.
               workspace.finishFirstDraft(targetSessionId)
               workspace.saveSessionDraft(targetSessionId, { ...edit, retryFirstSend: true, repository: targetDraft.repository })
-              if (ownsConnection() && currentChatRef.current === targetSessionId && inputRef.current === input &&
+              if (ownsConnection() && currentChatRef.current === targetSessionId && textRef.current.input === input &&
                   mentionsRef.current === mentions && attachmentsRef.current === attachments) {
-                replaceComposerInput(edit.input, edit.mentions ?? [])
+                replaceComposerInput(edit.input, edit.mentions ?? [], edit.selectedCommand)
                 setComposerAttachments(edit.attachments)
                 restoreTeamSelection(edit.agentTeam)
               }
@@ -1749,7 +1756,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     // it is never sent on the user's behalf. Esc hides it until the next turn.
     if (
       promptSuggestionGhost &&
-      inputRef.current.length === 0 &&
+      textRef.current.input.length === 0 &&
       mentionsRef.current.length === 0 &&
       !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
     ) {
@@ -1792,7 +1799,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const removeAttachment = (id: string) => {
     setComposerAttachments((prev) => prev.filter((attachment) => attachment.id !== id))
     if (activeTabId) removeWorkspaceReference(activeTabId, id)
-    if (!inputRef.current && composerAttachments.length === 1) clearOneTimeExpertise()
+    if (!textRef.current.input && composerAttachments.length === 1) clearOneTimeExpertise()
   }
 
   const handleMentionClick = (mention: ComposerMention) => {
@@ -1835,8 +1842,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   // actions; these handlers are only the composer-local edits (mention badge,
   // slash text, prompt seed) plus the surfaces this composer already opens.
   const insertToolMention = (mention: NewComposerMention) => {
-    const cursorPos = composerRef.current?.getSelectionOffsets().start ?? inputRef.current.length
-    const inserted = insertMentionIntoText(inputRef.current, mentionsRef.current, cursorPos, cursorPos, mention)
+    const cursorPos = composerRef.current?.getSelectionOffsets().start ?? textRef.current.input.length
+    const inserted = insertMentionIntoText(textRef.current.input, mentionsRef.current, cursorPos, cursorPos, mention)
     setComposerInput(inserted.text, inserted.mentions)
     focusAfterTool(inserted.cursorPos)
   }
@@ -1966,9 +1973,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     handlers: {
       onInsertMention: reference => insertToolMention(composerReferenceToMention(reference)),
       onInsertSlashText: (command) => {
-        const cursorPos = composerRef.current?.getSelectionOffsets().start ?? inputRef.current.length
-        const replacement = insertCapabilityCommand(inputRef.current, cursorPos, command)
-        setComposerInput(replacement.value)
+        const cursorPos = composerRef.current?.getSelectionOffsets().start ?? textRef.current.input.length
+        const replacement = insertCapabilityCommand(textRef.current.input, cursorPos, command)
+        setComposerInput(replacement.value, undefined, replacement.selectedCommand ?? null)
         focusAfterTool(replacement.cursorPos)
       },
       onAttachment: openPicker,
@@ -2002,7 +2009,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   // Android may destroy the WebView without an unmount. The first render
   // after a tab change still holds the outgoing editor's projection.
   useEffect(() => {
-    if (input !== inputRef.current || mentions !== mentionsRef.current || attachments !== attachmentsRef.current) return
+    if (input !== textRef.current.input || mentions !== mentionsRef.current || attachments !== attachmentsRef.current) return
     if (capabilityMenu.agentTeamArmed) restoreTeamSelection(true)
     if (!workspace || !activeTabId || !ownsEditor()) return
     const saved = workspace.getSessionDraft(activeTabId)
@@ -2024,7 +2031,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     if (!workspace || !activeTabId || activeTabType !== 'session' || !sessionState || !visible || !ownsEditor()) return
     const draft = reconcileFirstDraft(workspace, activeTabId, sessionState)
     if (!draft || currentComposerDraft(activeTabId)) return
-    setComposerInput(draft.input, draft.mentions ?? [])
+    setComposerInput(draft.input, draft.mentions ?? [], draft.selectedCommand ?? null)
     setComposerAttachments(draft.attachments)
     restoreTeamSelection(draft.agentTeam)
     restoreReferences(activeTabId, draft.workspaceReferences)
@@ -2204,7 +2211,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                 size="sm"
                 disabled={composerDisabled || !!input}
                 onClick={() => {
-                  if (inputRef.current || composingRef.current) return
+                  if (textRef.current.input || composingRef.current) return
                   replaceComposerInput(failedQuestion.input, failedQuestion.mentions)
                   dismissFailedQuestion()
                   composerRef.current?.focus()

@@ -2099,10 +2099,79 @@ describe('ChatInput file mentions', () => {
       expect(parseSlashCommand(sent[0]![1].content)).toEqual({ commandName, args, isMcp: false })
       expect(sent[0]).toEqual([phoneId, expect.objectContaining({
         content: `/${commandName} ${args}`,
+        selectedCommand: { kind: menu === 'Agents' ? 'agent' : 'workflow', name: item },
         attachments: [expect.objectContaining({ name: 'notes.md', path: '/repo/notes.md' })],
         sessionReferences: [{ sessionId: 'source' }],
       })])
       expect(mocks.create).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['Agents', 'debugger', '/agent debugger', 'agent'],
+      ['Workflows', 'audit', '/audit', 'workflow'],
+    ])('identifies the chosen %s input after the complete review and chat context', async (menu, name, head, kind) => {
+      renderPhoneCommands()
+      act(() => {
+        const context = useWorkspaceChatContextStore.getState()
+        context.addReference(phoneId, reviewComment)
+        context.addReference(phoneId, {
+          kind: 'chat-selection', path: 'chat://assistant/from', name: 'Reply', sourceRole: 'assistant', messageId: 'from',
+          quote: '复核 🐳\n\n/audit quoted\n/clear',
+        })
+      })
+      setComposerText('检查代码')
+      await pickPhoneCommand(menu, name)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      const frames = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(frames).toHaveLength(1)
+      const frame = frames[0]![1]
+      const body = head + ' 检查代码'
+      expect(frame.content).toContain('  let x')
+      expect(frame.content).toContain('复核 🐳\n\n/audit quoted\n/clear')
+      expect(frame.content.endsWith('\n\n' + body)).toBe(true)
+      expect(frame.selectedCommand).toEqual({ kind, name, contextLength: frame.content.length - body.length })
+    })
+
+    it.each([true, false])('revalidates the picked command after a queued edit (unchanged head %s)', async keep => {
+      renderPhoneCommands()
+      act(() => {
+        useWorkspaceChatContextStore.getState().addReference(phoneId, reviewComment)
+        useChatStore.setState(state => ({ sessions: {
+          ...state.sessions, [phoneId]: { ...state.sessions[phoneId]!, chatState: 'streaming' },
+        } }))
+      })
+      setComposerText('检查')
+      await pickPhoneCommand('Workflows', 'audit')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Queue message' })) })
+      const queue = () => useChatStore.getState().sessions[phoneId]!.queuedUserMessages!
+      const pick = queue()[0]!.selectedCommand
+      expect(pick).toMatchObject({ kind: 'workflow', name: 'audit', contextLength: expect.any(Number) })
+      expect(phone.getPhoneWorkspace()?.getQueue(phoneId)?.[0]?.selectedCommand).toEqual(pick)
+      fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+      const body = keep ? '/audit 新正文' : '/other 新正文'
+      setQueuedPromptText(body)
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      const edited = queue()[0]!
+      expect(edited.content.slice(pick!.contextLength)).toBe(body)
+      expect(edited.selectedCommand).toEqual(keep ? pick : undefined)
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it.each(['typed', 'removed', 'second pick'])('does not create a command selection for a %s slash line', async scenario => {
+      renderPhoneCommands()
+      act(() => useWorkspaceChatContextStore.getState().addReference(phoneId, reviewComment))
+      if (scenario === 'removed') {
+        setComposerText('检查')
+        await pickPhoneCommand('Workflows', 'audit')
+        setComposerText('检查')
+      }
+      setComposerText('/audit 检查')
+      if (scenario === 'second pick') await pickPhoneCommand('Agents', 'debugger')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      const frames = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(frames).toHaveLength(1)
+      expect(frames[0]![1].selectedCommand).toBeUndefined()
+      expect(frames[0]![1].content).toContain('Referenced workspace context:')
     })
 
     it('keeps phone slash completion in place and a second tool behind the existing command', async () => {

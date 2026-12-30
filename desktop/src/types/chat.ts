@@ -1,3 +1,4 @@
+import type { PromptCommandSelection } from '../../../src/shared/promptCommand'
 import type { ExpertiseSelection } from '../../../src/shared/expertise'
 import type { ClientMessage as WireClientMessage, ServerMessage as WireServerMessage } from '../../../src/server/ws/events'
 import type { ScheduledTaskTrigger } from './task'
@@ -13,7 +14,7 @@ export type { StopTarget } from '../../../src/server/ws/events'
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; clientMessageId?: string; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
+  | { type: 'user_message'; content: string; clientMessageId?: string; selectedCommand?: PromptCommandSelection; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
   | {
       type: 'permission_response'
       requestId: string

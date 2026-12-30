@@ -104,6 +104,7 @@ import type { SlashCommandOption } from '../components/chat/composerUtils'
 import { useComposerDictation } from '@/features/voiceInput/useComposerDictation'
 import { DraftActionButton } from '@/components/chat/DraftActionButton'
 import { useComposerDraftActions } from '@/components/chat/useComposerDraftActions'
+import { useComposerText } from '@/components/chat/useComposerText'
 import { useDraftSessionCreation } from '@/components/chat/useDraftSessionCreation'
 import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
 import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
@@ -253,7 +254,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     return () => { mounted.current = false }
   }, [])
 
-  const [input, setInput] = useState(restored?.input ?? '')
+  const { input, selectedCommand: picked, setInput } = useComposerText(restored)
   const pendingSceneDraft = useUIStore(state => state.pendingSceneDraft)
   const consumedSceneNonceRef = useRef<string | null>(null)
   const [mentions, setMentions] = useState<ComposerMention[]>(restored?.mentions ?? [])
@@ -270,6 +271,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   const [repositoryReady, setRepositoryLaunchReady] = useState(!initialWorkDir)
   const repositoryLaunchReady = !!projectRoot || repositoryReady
   const applyWorkDir = (nextWorkDir: string) => {
+    if (picked && nextWorkDir !== workDir) setInput(input, null)
     setWorkDir(nextWorkDir)
     setProjectKey(nextWorkDir)
     setSelectedBranch(null)
@@ -315,9 +317,9 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   })
   const replaceComposerInput = useCallback((text: string, pills: ComposerMention[]) => {
     invalidateFiles()
-    setInput(text)
+    setInput(text, null)
     setMentions(pills)
-  }, [invalidateFiles])
+  }, [invalidateFiles, setInput])
   useEffect(() => {
     if (!pendingSceneDraft || consumedSceneNonceRef.current === pendingSceneDraft.nonce) return
     consumedSceneNonceRef.current = pendingSceneDraft.nonce
@@ -340,8 +342,14 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     if (!firstSend?.sessionId || firstSend.background) return
     if (firstSend.durable) firstSend.keepDraft = true
     firstSend.controller.abort()
-  }, [input, mentions, attachments])
-  const draftComposerRef = useRef<{ input: string; attachments: Attachment[]; mentions: ComposerMention[]; agentTeam?: boolean }>({
+  }, [input, mentions, attachments, picked])
+  const draftComposerRef = useRef<{
+    input: string
+    attachments: Attachment[]
+    mentions: ComposerMention[]
+    agentTeam?: boolean
+    selectedCommand?: typeof picked
+  }>({
     input, attachments, mentions,
   })
   const workspaceRequestAttemptRef = useRef(new Map<number, number>())
@@ -1003,9 +1011,12 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       ? expertPrefix + serializedText
       : sendAsTeam ? withAgentTeamRequest(serializedText) : serializedText
     const hasMessage = !!serializedText || attachmentPayload.length > 0
+    const selectedCommand = !isLean && !sendAsTeam && !expertPrefix ? picked : undefined
     // Check the complete frame before session creation consumes the draft.
     // Choosing a runtime only transfers the unsent draft.
-    if (!chooseRuntime && hasMessage && !checkUserMessageBudget(userMessageFrame(outboundContent, attachmentPayload, sessionReferences, undefined, turnExpertise))) {
+    if (!chooseRuntime && hasMessage && !checkUserMessageBudget(userMessageFrame(
+      outboundContent, attachmentPayload, sessionReferences, undefined, turnExpertise, selectedCommand,
+    ))) {
       return
     }
     if (workspace) useTabStore.getState().noteDraftInput()
@@ -1046,9 +1057,9 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       const latest = draftComposerRef.current
       // Every document edit projects a new mentions array, even when the
       // same label was retyped without its pill. Uploads belong to the click.
-      const edited = latest.input !== input || latest.mentions !== mentions
+      const edited = latest.input !== input || latest.mentions !== mentions || latest.selectedCommand !== picked
       if (!firstSend && edited && latest.input) {
-        chat.setComposerDraft(sessionId, { input: latest.input, mentions: latest.mentions, attachments: [] })
+        chat.setComposerDraft(sessionId, { ...latest, attachments: [] })
       }
       if (hasMessage) {
         // Opening the tab can run subscribers before control returns to this editor.
@@ -1059,6 +1070,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         const send = () => sendMessage(sessionId, outboundContent, attachmentPayload, {
           displayContent: text,
           sessionReferences,
+          ...(selectedCommand && { selectedCommand }),
           ...(turnExpertise && { expertise: turnExpertise }),
         })
         const firstTurn = { team: sendAsTeam, repository: firstSend?.repository }
@@ -1074,7 +1086,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
             if (retry) chat.setComposerDraft(sessionId, retry)
             addToast({ type: 'error', message: t(firstSend.result === 'storage' ? 'chat.phoneDraftSaveFailed' : 'chat.antigravity.sendFailed') })
           } else if (firstSend) {
-            const retry = firstSend.background ? { input, mentions, attachments } : latest
+            const retry = firstSend.background ? { input, mentions, attachments, selectedCommand } : latest
             chat.setComposerDraft(sessionId, { ...retry, phoneFirstTurn: firstTurn })
             if (firstSend.repository?.branch) chat.setRepositoryLaunchDraft(sessionId, {
               workDir, branch: firstSend.repository.branch, branchAutomatic, useWorktree,
@@ -1086,6 +1098,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
             chat.queueUserMessage(sessionId, {
               paused: true, content: outboundContent, displayContent: text, attachments: attachmentPayload,
               composer: { text: input, mentions, prefix }, sessionReferences,
+              ...(selectedCommand && { selectedCommand }),
               ...(turnExpertise && { expertise: turnExpertise }),
             })
           } else {
@@ -1163,12 +1176,13 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         if (activeTabId !== request.originatingTabId && activeTabId !== sessionId) useTabStore.getState().setActiveTab(activeTabId)
         connectToSession(sessionId)
         // The editor stays usable during creation; carry its latest content.
-        const { input: draftText, attachments: draftAttachments, mentions: draftMentions, agentTeam } = draftComposerRef.current
+        const { input: draftText, attachments: draftAttachments, mentions: draftMentions, agentTeam, selectedCommand } = draftComposerRef.current
         if (!runAlreadySubmitting && (draftText || draftAttachments.length > 0 || draftMentions.length > 0 || agentTeam)) {
           useChatStore.getState().queueComposerPrefill(sessionId, {
             text: draftText,
             attachments: draftAttachments.map(toUIAttachment),
             mentions: draftMentions,
+            ...(selectedCommand && { selectedCommand }),
             ...(agentTeam && { agentTeam }),
             mode: 'replace',
           })
@@ -1468,7 +1482,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       onInsertSlashText: (command) => {
         const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
         const replacement = insertCapabilityCommand(input, cursorPos, command)
-        setInput(replacement.value)
+        setInput(replacement.value, replacement.selectedCommand ?? null)
         focusAfterTool(replacement.cursorPos)
       },
       onAttachment: openPicker,
@@ -1481,7 +1495,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
 
   // A project-only Run also pins the desktop draft until creation finishes.
   const team = capabilityMenu.agentTeamArmed
-  draftComposerRef.current = { input, attachments, mentions, ...(team && { agentTeam: team }) }
+  draftComposerRef.current = { input, attachments, mentions, selectedCommand: picked, ...(team && { agentTeam: team }) }
   const hasDraftContent = (text: string) =>
     text.trim().length > 0 || attachments.length > 0 || isSubmitting || (!!workspace && team)
   const hasUnsentContent = hasDraftContent(input)
@@ -1509,11 +1523,11 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         (!transferred || workspace.newDraft || workspace.getProjectDraft(origin))) return
     const pendingCreationId = transferred ? undefined : savedDraft.current?.pendingCreationId
     const draft = input.trim() || attachments.length || team || pendingCreationId
-      ? { ...savedDraft.current, input, mentions, attachments, workDir, team, origin, pendingCreationId }
+      ? { ...savedDraft.current, input, mentions, attachments, selectedCommand: picked, workDir, team, origin, pendingCreationId }
       : undefined
     if (draft || savedDraft.current) workspace.saveNewDraft(draft, origin)
     savedDraft.current = draft
-  }, [workspace, draftRevision, origin, input, mentions, attachments, workDir, team])
+  }, [workspace, draftRevision, origin, input, mentions, attachments, workDir, team, picked])
 
   const heroProject = workDir && workDir !== projectRoot
     ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir))

@@ -1419,6 +1419,37 @@ describe('WebSocket handler session isolation', () => {
     }
   })
 
+  it.each([
+    ['agent', 'reviewer', '/agent reviewer Review', true],
+    ['workflow', 'audit', '/audit Review', true],
+    ['workflow', 'audit', '/audited Review', false],
+    ['agent', 'reviewer', '/agent reviewer2 Review', false],
+    ['workflow', 'audit', 'comment /audit Review', false],
+    ['skill', 'audit', '/audit Review', false],
+  ] as const)('passes only the active single %s selection %s for %s', async (kind, name, body, valid) => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: '/tmp/command.jsonl', projectDir: '/tmp', workDir: '/tmp', transcriptMessageCount: 1, customTitle: null,
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    handleWebSocket.open(ws)
+    const context = 'Referenced chat context:\nAssistant message:\n```\n/audit quoted\n```\n\n'
+    const selectedCommand = { kind, name, contextLength: context.length }
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'user_message', content: context + body, selectedCommand: { ...selectedCommand, extra: true },
+    }))
+    await flushMicrotasks(30)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0]![1]).toBe(context + body)
+    const expected = valid && kind !== 'skill' ? { kind, name, contextLength: context.length } : undefined
+    expect(send.mock.calls[0]![3]?.selectedCommand).toEqual(expected)
+  })
+
   it.each(['Review the paper', '/agent reviewer Review the paper'])('passes only validated expertise IDs to the active CLI for %s', async (content) => {
     const sessionId = `expertise-${crypto.randomUUID()}`
     const ws = makeClientSocket(sessionId)

@@ -1,3 +1,4 @@
+import type { PromptCommandSelection } from '../../shared/promptCommand.js'
 import type { ExpertiseSelection } from '../../shared/expertise.js'
 import type { FastModeStatus, RuntimeConfig } from '../../shared/runtimeModes.js'
 import type { TeamStopTarget } from '../../shared/stopTarget.js'
@@ -33,7 +34,7 @@ export type StopTarget = {
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; clientMessageId?: string; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'user_message'; content: string; clientMessageId?: string; selectedCommand?: PromptCommandSelection; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
   | { type: 'get_native_delivery'; messageUuid: string }
   | {
       type: 'permission_response'

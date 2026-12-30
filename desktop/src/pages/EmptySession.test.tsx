@@ -1341,6 +1341,7 @@ describe('EmptySession', () => {
       expect(sent()).toHaveLength(1)
       expect(sent()[0].content).toBe(`/${commandName} ${args}`)
       expect(parseSlashCommand(sent()[0].content)).toEqual({ commandName, args, isMcp: false })
+      expect(sent()[0].selectedCommand).toEqual({ kind: menu === 'Agents' ? 'agent' : 'workflow', name: item })
       expect(sent()[0].attachments).toEqual([expect.objectContaining({ name: 'notes.md' })])
       await act(async () => {
         receive({ type: 'closed', id })

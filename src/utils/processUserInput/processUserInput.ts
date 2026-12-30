@@ -16,6 +16,7 @@ import {
 } from '../../commands.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { IDESelection } from '../../hooks/useIdeSelection.js'
+import { restoreFileReferences } from '../../shared/attachmentReferences.js'
 import type { SetToolJSXFn, ToolUseContext } from '../../Tool.js'
 import type {
   AssistantMessage,
@@ -59,7 +60,37 @@ import {
   replaceUltraplanKeyword,
 } from '../ultraplan/keyword.js'
 import { processTextPrompt } from './processTextPrompt.js'
+
 export type ProcessUserInputContext = ToolUseContext & LocalJSXCommandContext
+
+// The desktop moves only a selected command to the end of the SDK input.
+// Keep the normal text and media order for submit hooks and stale selections.
+function attachedPromptInput(input: string | ContentBlockParam[]) {
+  if (typeof input === 'string') return
+  const last = input.at(-1)
+  if (last?.type !== 'text' || !('attachedPromptCommand' in last)) return
+  const transport = last.attachedPromptCommand
+  // A batched or incomplete frame no longer belongs to this selection.
+  if (!transport || typeof transport !== 'object' || !('selection' in transport) ||
+      !('precedingBlockCount' in transport) || transport.precedingBlockCount !== input.length - 1) {
+    return { selection: undefined, contextLength: 0, original: (blocks: ContentBlockParam[]) => blocks }
+  }
+  const first = input[0]
+  const files = first?.type === 'text' && first.text.startsWith('@"') && first.text.endsWith('"') &&
+    restoreFileReferences(first.text).text === '' ? first.text : undefined
+  const context = input.at(-2)
+  const prefix = context?.type === 'text' && context.text.startsWith('Referenced ') && context.text.endsWith('\n\n')
+    ? context.text : ''
+  const text = (files ? files + ' ' : '') + prefix + last.text
+  const mediaStart = files ? 1 : 0
+  const mediaEnd = input.length - (prefix ? 2 : 1)
+  return {
+    selection: transport.selection, files, contextLength: prefix.length,
+    original: (blocks: ContentBlockParam[]) => [
+      { type: 'text' as const, text }, ...blocks.slice(mediaStart, mediaEnd),
+    ],
+  }
+}
 
 export type ProcessUserInputBaseResult = {
   messages: (
@@ -149,6 +180,7 @@ export async function processUserInput({
   queryCheckpoint('query_process_user_input_base_start')
 
   const appState = context.getAppState()
+  const attached = attachedPromptInput(input)
 
   const result = await processUserInputBase(
     input,
@@ -168,6 +200,7 @@ export async function processUserInput({
     isMeta,
     skipAttachments,
     preExpansionInput,
+    attached,
   )
   queryCheckpoint('query_process_user_input_base_end')
 
@@ -177,7 +210,8 @@ export async function processUserInput({
 
   // Execute UserPromptSubmit hooks and handle blocking
   queryCheckpoint('query_hooks_start')
-  const inputMessage = getContentText(input) || ''
+  const submitted = attached && Array.isArray(input) ? attached.original(input) : input
+  const inputMessage = getContentText(submitted) || ''
 
   for await (const hookResult of executeUserPromptSubmitHooks(
     inputMessage,
@@ -296,6 +330,7 @@ async function processUserInputBase(
   isMeta?: boolean,
   skipAttachments?: boolean,
   preExpansionInput?: string,
+  attached?: ReturnType<typeof attachedPromptInput>,
 ): Promise<ProcessUserInputBaseResult> {
   let inputString: string | null = null
   let precedingInputBlocks: ContentBlockParam[] = []
@@ -327,6 +362,11 @@ async function processUserInputBase(
           }
         }
         processedBlocks.push(resized.block)
+      } else if (block.type === 'text' && 'attachedPromptCommand' in block) {
+        // Transport-only restriction. Never forward this field to a provider
+        // or let it turn a skipped, synthetic, or mixed-source input into a command.
+        const { attachedPromptCommand: _, ...text } = block
+        processedBlocks.push(text)
       } else {
         processedBlocks.push(block)
       }
@@ -419,6 +459,22 @@ async function processUserInputBase(
   }
   queryCheckpoint('query_pasted_image_processing_end')
 
+  if (attached && inputString !== null && Array.isArray(normalizedInput)) {
+    if (querySource === 'sdk' && mode === 'prompt' && inputString.startsWith('/') &&
+        !skipSlashCommands && !skipAttachments && !isMeta && !bridgeOrigin) {
+      const { processAttachedPrompt } = await import('./processSlashCommand.js')
+      const result = await processAttachedPrompt(
+        attached, inputString, context, setToolJSX, precedingInputBlocks,
+        imageContentBlocks, uuid, isAlreadyProcessing, canUseTool,
+      )
+      if (result) return addImageMetadataMessage(result, imageMetadataTexts)
+    }
+    normalizedInput = attached.original(normalizedInput)
+    const tail = normalizedInput.at(-1)
+    inputString = tail?.type === 'text' ? tail.text : null
+    skipSlashCommands = true
+  }
+
   // Bridge-safe slash command override: mobile/web clients set bridgeOrigin
   // with skipSlashCommands still true (defense-in-depth against exit words and
   // immediate-command fast paths). Resolve the command here — if it passes
@@ -426,7 +482,7 @@ async function processUserInputBase(
   // known-but-unsafe command (local-jsx UI or terminal-only), short-circuit
   // with a helpful message rather than letting the model see raw "/config".
   let effectiveSkipSlash = skipSlashCommands
-  if (bridgeOrigin && inputString !== null && inputString.startsWith('/')) {
+  if (bridgeOrigin && !attached && inputString !== null && inputString.startsWith('/')) {
     const parsed = parseSlashCommand(inputString)
     const cmd = parsed
       ? findCommand(parsed.commandName, context.options.commands)

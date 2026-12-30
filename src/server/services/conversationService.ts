@@ -1,4 +1,8 @@
 import { imageUpload, isInlineImageAttachment, uploadName } from '../../shared/attachmentReferences.js'
+import { parseAgentCommandArgs } from '../../commands/agent.js'
+import { parseSlashCommand } from '../../utils/slashCommandParsing.js'
+import { matchPromptCommand, type PromptCommandSelection } from '../../shared/promptCommand.js'
+import { validateWorkflowName } from '../../utils/workflows/meta.js'
 import { parseExpertiseSelection, type ExpertiseSelection } from '../../shared/expertise.js'
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
@@ -55,6 +59,7 @@ import {
   IMAGE_GENERATION_PROVIDER_KIND_ENV_KEY,
 } from '../../services/imageGeneration/config.js'
 import { sessionService, type MessageEntry } from './sessionService.js'
+import { splitSessionReferenceContext } from './sessionReferenceContext.js'
 import { diagnosticsService } from './diagnosticsService.js'
 import {
   isMaterializedWorktreeLaunch,
@@ -209,6 +214,8 @@ export type ScheduledTaskProcess = {
 }
 
 type SendMessageOptions = {
+  /** The original single composer pick. The CLI still resolves the command for this turn. */
+  selectedCommand?: PromptCommandSelection
   browserSessions?: BrowserSessions
   ultracode?: boolean
   /** Explicit false distinguishes a human copy of the plan prompt from a legacy sender. */
@@ -225,6 +232,36 @@ type SendMessageOptions = {
    * extras such as next-prompt suggestions.
    */
   synthetic?: boolean
+}
+
+async function attachedPromptCommand(
+  content: string,
+  selection: PromptCommandSelection,
+): Promise<PromptCommandSelection | undefined> {
+  const { content: body } = splitSessionReferenceContext(content)
+  const picked = matchPromptCommand(body, selection)
+  if (!picked) return
+  const { kind, name, contextLength = 0 } = picked
+  const parsed = parseSlashCommand(body.slice(contextLength))
+  if (!parsed || parsed.isMcp) return
+  if (kind === 'agent') {
+    if (parsed.commandName === 'agent' && parseAgentCommandArgs(parsed.args)?.agentType === name) return picked
+    return
+  }
+  if (kind !== 'workflow' || name !== parsed.commandName) return
+  // Discovery qualifies registered plugin workflows as plugin:name.
+  const parts = name.split(':')
+  if (parts.length > 2 || parts.some(validateWorkflowName)) return
+  // QueryEngine acknowledges local commands before input processing. Keep
+  // reserved names and aliases out of the command position even on a stale pick.
+  if (name === 'login' || name === 'logout') return
+  try {
+    const { builtInCommandNames } = await import('../../commands.js')
+    if (!builtInCommandNames().has(name)) return picked
+  } catch (error) {
+    // The built-in registry can be unavailable before CLI auth/config setup.
+    logError(error)
+  }
 }
 
 type HandleSdkPayloadOptions = {
@@ -1431,7 +1468,10 @@ export class ConversationService {
       throw new ApiError(409, 'Expertise requires the bundled standard CLI.', 'EXPERTISE_UNAVAILABLE')
     }
     sessionService.claimPlaceholder(sessionId)
-    const userContent = await this.buildUserContent(content, sessionId, attachments)
+    const selection = session.cliRuntime?.cliRuntimeId === 'bundled' && !session.lean && !session.teamWorker && !options?.synthetic
+      ? options?.selectedCommand
+      : undefined
+    const userContent = await this.buildUserContent(content, sessionId, attachments, selection)
     if (migrationMaintenance.isActive || !ownsChannel()) return false
     if (!await this.refreshNetworkEnvironmentBeforeTurn(sessionId, session, ownsChannel) || !ownsChannel()) return false
     let applyKeyRefresh: (() => void) | undefined
@@ -4040,9 +4080,16 @@ export class ConversationService {
     content: string,
     sessionId: string,
     attachments?: AttachmentRef[],
+    selection?: PromptCommandSelection,
   ): Promise<UserContentBlock[]> {
     const materialized = await this.materializeAttachments(sessionId, attachments)
-    return this.attachmentContent(content, materialized)
+    if (!selection) return this.attachmentContent(content, materialized)
+    // The CLI treats a fragment as a line range and scans for @mentions even
+    // within a quoted path. Only move losslessly representable references.
+    if (materialized.paths.some(file => /["#\r\n]|\s@/.test(file) || file.endsWith(' (agent)'))) {
+      return this.attachmentContent(content, materialized)
+    }
+    return this.attachmentContent(content, materialized, await attachedPromptCommand(content, selection))
   }
 
   async prepareRuntimeAttachments(sessionId: string, attachments: AttachmentRef[], supportsImages: boolean) {
@@ -4071,24 +4118,37 @@ export class ConversationService {
     return { media, files, history: (text: string) => this.attachmentContent(text, prepared) }
   }
 
-  private attachmentContent(content: string, materialized: MaterializedAttachments): UserContentBlock[] {
+  private attachmentContent(
+    content: string,
+    materialized: MaterializedAttachments,
+    command?: PromptCommandSelection,
+  ): UserContentBlock[] {
     const trimmed = content.trim()
-    const text = materialized.paths.length
-      ? `${materialized.paths.map(file => `@"${file}"`).join(' ')} ${trimmed || 'Please analyze the attached files.'}`
-      : trimmed
-
-    const blocks: UserContentBlock[] = text
-      ? [{ type: 'text', text }]
-      : materialized.imageBlocks.length > 0
-        ? [{ type: 'text', text: 'Please analyze the attached image.' }]
-        : []
-
+    const files = materialized.paths.map(file => `@"${file}"`).join(' ')
+    const blocks: UserContentBlock[] = []
+    if (command) {
+      if (files) blocks.push({ type: 'text', text: files })
+    } else {
+      const text = files
+        ? `${files} ${trimmed || 'Please analyze the attached files.'}`
+        : trimmed || (materialized.imageBlocks.length ? 'Please analyze the attached image.' : '')
+      blocks.push({ type: 'text', text })
+    }
     blocks.push(...materialized.imageBlocks)
     for (const metadataText of materialized.imageMetadataTexts) {
       blocks.push({ type: 'text', text: metadataText })
     }
-
-    return blocks.length > 0 ? blocks : [{ type: 'text', text: '' }]
+    // Only the final SDK block is command input. Files stay out of the
+    // arguments and workflow JSON, and the CLI checks the resolved command.
+    if (command) {
+      const offset = command.contextLength ?? 0
+      if (offset) blocks.push({ type: 'text', text: content.slice(0, offset) })
+      blocks.push({
+        type: 'text', text: trimmed.slice(offset),
+        attachedPromptCommand: { selection: command, precedingBlockCount: blocks.length },
+      })
+    }
+    return blocks
   }
 
   private async materializeAttachments(
