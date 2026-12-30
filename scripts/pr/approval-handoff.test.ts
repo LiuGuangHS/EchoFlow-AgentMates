@@ -22,6 +22,7 @@ function loopback(decisions: DecisionWrite[]) {
   return class Socket implements SocketLike {
     static desktop: Socket
     static readonly submissionIds: string[] = []
+    static readonly responses: DecisionResponse[] = []
     static readonly CONNECTING = 0
     static readonly OPEN = 1
     static readonly CLOSING = 2
@@ -72,6 +73,7 @@ function loopback(decisions: DecisionWrite[]) {
       const frame = JSON.parse(raw)
       if (frame.type === 'permission_response') {
         Socket.submissionIds.push(frame.inputAttemptId)
+        Socket.responses.push(frame)
         decisions.push({ source: this.peer.data.resume ? 'phone' : 'desktop', requestInstanceId: frame.requestInstanceId })
       }
       server.message(this.peer, raw)
@@ -204,70 +206,126 @@ function approvePlan(request: PermissionRequest, execution: (typeof approvals)[n
   }))
 }
 
+type HandoffOptions = {
+  outcome: 'delivered' | 'dropped' | 'before receipt' | 'after receipt'
+  pending?: Map<string, unknown>
+  permissionMode?: 'default' | 'plan'
+  execution?: (typeof approvals)[number]['execution']
+}
+
+function createHandoff({ outcome, pending = new Map<string, unknown>(), permissionMode = 'default', execution }: HandoffOptions) {
+  const sessionId = crypto.randomUUID()
+  const received: unknown[] = []
+  const attempts: unknown[] = []
+  const sdkSocket = {
+    send(raw: string) {
+      const frame = JSON.parse(raw)
+      attempts.push(frame)
+      if (attempts.length === 1 && outcome === 'dropped') return 0
+      if (outcome === 'before receipt') throw new Error('SDK write failed')
+      received.push(frame.response)
+      if (outcome === 'after receipt') throw new Error('SDK receipt lost')
+      return 1
+    },
+  }
+  const sessions: Map<string, unknown> = conversationService['sessions']
+  const decisions: DecisionWrite[] = []
+  const Socket = loopback(decisions)
+  const originalSocket = globalThis.WebSocket
+  const desktop = useChatStore.getState()
+  const runtime = useSessionCliRuntimeStore.getState()
+  const connect = () => desktop.connectToSession(sessionId, { minimalBootstrap: true, prewarm: false })
+  const createPhone = (stream: string) => new SessionTransport({
+    client: {
+      host: { id: 'desk', name: 'Desktop', auth: 'lan', url: 'http://127.0.0.1:3456' },
+      history: async () => ({ messages: [] }), verify: async () => ({ ok: true }),
+    },
+    sessionId, credential: 'fixture', platform: 'native', newStreamId: () => stream.repeat(22),
+    socketFactory: ({ url }) => new Socket(url),
+    onState() {}, onConnection() {}, onError(error) { throw error },
+  })
+  let phone = createPhone('R')
+  const title = spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+  // Re-selecting the running model enters the plan transition without starting another process.
+  const launch = execution ? spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+    filePath: '/fixture/session.jsonl', projectDir: '/fixture', workDir: '/fixture',
+    transcriptMessageCount: 1, customTitle: null, permissionMode: 'plan',
+    runtimeProviderId: execution.providerId, runtimeModelId: execution.modelId, effortLevel: execution.effortLevel,
+  }) : undefined
+  const team = spyOn(useTeamStore.getState(), 'fetchTeamForSession').mockResolvedValue()
+  const plan = spyOn(useTeamPlanStore.getState(), 'refresh').mockResolvedValue()
+  const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected HTTP request'))
+
+  async function start() {
+    sessions.set(sessionId, {
+      pendingPermissionRequests: pending, sdkSocket, sdkMessages: [], outputCallbacks: [],
+      cliRuntime: { cliRuntimeId: 'bundled' }, permissionMode,
+    })
+    globalThis.WebSocket = Socket as unknown as typeof WebSocket
+    connect()
+    phone.start()
+    await Socket.flush()
+  }
+
+  async function reopenClients() {
+    phone.dispose()
+    Socket.desktop.close()
+    desktop.disconnectSession(sessionId)
+    connect()
+    phone = createPhone('T')
+    phone.start()
+    await Socket.flush()
+    return phone
+  }
+
+  async function dispose() {
+    try {
+      // The phone retains unresolved submissions across page disposal.
+      pending.clear()
+      phone.send({ type: 'sync_state' })
+      await Socket.flush()
+    } finally {
+      phone.dispose()
+      desktop.disconnectSession(sessionId)
+      globalThis.WebSocket = originalSocket
+      useSessionCliRuntimeStore.setState(runtime, true)
+      __resetWebSocketHandlerStateForTests()
+      sessions.delete(sessionId)
+      title.mockRestore()
+      launch?.mockRestore()
+      team.mockRestore()
+      plan.mockRestore()
+      network.mockRestore()
+    }
+  }
+
+  return {
+    sessionId, Socket, desktop,
+    get phone() { return phone },
+    decisions, attempts, received, launch, network, connect, start, reopenClients, dispose,
+  }
+}
+
 for (const { toolName, input, execution, planUpdates, requestInstanceId, scenario } of approvals) {
   const approvingPlan = toolName === 'ExitPlanMode'
   // Without an override the server sends the approval directly, outside the runtime transition.
   const modeOnly = approvingPlan && !execution
   const name = modeOnly ? 'mode-only ExitPlanMode' : scenario ?? toolName
-  const outcomes = modeOnly ? ['after receipt'] : ['dropped', 'before receipt', 'after receipt']
+  const outcomes: HandoffOptions['outcome'][] = modeOnly ? ['after receipt'] : ['dropped', 'before receipt', 'after receipt']
   test.each(outcomes)(
     `desktop consumes live and cold ${name} approvals after a phone write (%s)`, async outcome => {
-      const sessionId = crypto.randomUUID()
       const requestId = 'approval'
       const question = toolName === 'AskUserQuestion'
       const instance = requestInstanceId ? { requestInstanceId } : {}
       const pending = new Map([[requestId, { toolName, input, ...instance, autoAnswerCancelled: true }]])
-      const received: unknown[] = []
-      const attempts: unknown[] = []
-      const sdkSocket = {
-        send(raw: string) {
-          const frame = JSON.parse(raw)
-          attempts.push(frame)
-          if (attempts.length === 1 && outcome === 'dropped') return 0
-          if (outcome === 'before receipt') throw new Error('SDK write failed')
-          received.push(frame.response)
-          if (outcome === 'after receipt') throw new Error('SDK receipt lost')
-          return 1
-        },
-      }
-      const sessions: Map<string, unknown> = conversationService['sessions']
-      const decisions: DecisionWrite[] = []
+      const {
+        sessionId, desktop, phone, Socket, connect, decisions, attempts, received, launch, network, start, dispose,
+      } = createHandoff({ outcome, pending, permissionMode: approvingPlan ? 'plan' : 'default', execution })
+      const card = () => desktop.getSession(sessionId).pendingPermission
       const phoneWrite: DecisionWrite = { source: 'phone', requestInstanceId }
       const desktopWrite: DecisionWrite = { source: 'desktop', requestInstanceId }
-      const Socket = loopback(decisions)
-      const originalSocket = globalThis.WebSocket
-      const desktop = useChatStore.getState()
-      const runtime = useSessionCliRuntimeStore.getState()
-      const connect = () => desktop.connectToSession(sessionId, { minimalBootstrap: true, prewarm: false })
-      const card = () => desktop.getSession(sessionId).pendingPermission
-      const phone = new SessionTransport({
-        client: {
-          host: { id: 'desk', name: 'Desktop', auth: 'lan', url: 'http://127.0.0.1:3456' },
-          history: async () => ({ messages: [] }), verify: async () => ({ ok: true }),
-        },
-        sessionId, credential: 'fixture', platform: 'native', newStreamId: () => 'R'.repeat(22),
-        socketFactory: ({ url }) => new Socket(url),
-        onState() {}, onConnection() {}, onError(error) { throw error },
-      })
-      const title = spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
-      // Re-selecting the running model enters the plan transition without starting another process.
-      const launch = execution ? spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
-        filePath: '/fixture/session.jsonl', projectDir: '/fixture', workDir: '/fixture',
-        transcriptMessageCount: 1, customTitle: null, permissionMode: 'plan',
-        runtimeProviderId: execution.providerId, runtimeModelId: execution.modelId, effortLevel: execution.effortLevel,
-      }) : undefined
-      const team = spyOn(useTeamStore.getState(), 'fetchTeamForSession').mockResolvedValue()
-      const plan = spyOn(useTeamPlanStore.getState(), 'refresh').mockResolvedValue()
-      const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected HTTP request'))
       try {
-        sessions.set(sessionId, {
-          pendingPermissionRequests: pending, sdkSocket, outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
-          permissionMode: approvingPlan ? 'plan' : 'default',
-        })
-        globalThis.WebSocket = Socket as unknown as typeof WebSocket
-        connect()
-        phone.start()
-        await Socket.flush()
+        await start()
         expect(phone.connection).toBe('ready')
         expect(card()).toMatchObject({ requestId, toolName, input, ...instance, submitting: false })
         expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input, ...instance }])
@@ -357,25 +415,191 @@ for (const { toolName, input, execution, planUpdates, requestInstanceId, scenari
           expect(received).toMatchObject(outcome === 'before receipt' ? [] : [{ request_id: requestId, response }])
         }
       } finally {
-        try {
-          // The phone retains unresolved submissions across page disposal.
-          pending.clear()
-          phone.send({ type: 'sync_state' })
-          await Socket.flush()
-        } finally {
-          phone.dispose()
-          desktop.disconnectSession(sessionId)
-          globalThis.WebSocket = originalSocket
-          useSessionCliRuntimeStore.setState(runtime, true)
-          __resetWebSocketHandlerStateForTests()
-          sessions.delete(sessionId)
-          title.mockRestore()
-          launch?.mockRestore()
-          team.mockRestore()
-          plan.mockRestore()
-          network.mockRestore()
-        }
+        await dispose()
       }
     },
   )
 }
+
+type FileApproval = {
+  requestId: string
+  toolUseId: string
+  toolName: 'Edit' | 'Write'
+  input: Record<string, string>
+}
+
+// The SDK owns the requests. Only the server can assign their instances.
+function requestFileApproval(sessionId: string, { requestId, toolUseId, toolName, input }: FileApproval) {
+  conversationService.handleSdkPayload(sessionId, JSON.stringify({
+    type: 'control_request', request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: toolName, tool_use_id: toolUseId, input },
+  }))
+}
+
+function expectFileCard(handoff: ReturnType<typeof createHandoff>, expected: FileApproval) {
+  const request = handoff.phone.state.permissions.find(item => item.requestId === expected.requestId)
+  expect(request).toMatchObject(expected)
+  const requestInstanceId = request!.requestInstanceId
+  expect(requestInstanceId).toBeString()
+  const cards = handoff.desktop.getSession(handoff.sessionId).pendingPermissions
+  expect(cards?.[expected.requestId]).toMatchObject({ ...expected, requestInstanceId, submitting: false })
+  return requestInstanceId
+}
+
+test.each(['Edit', 'Write'] as const)('same-name %s requests keep the phone denial of A and one desktop approval of B', async toolName => {
+  const handoff = createHandoff({ outcome: 'delivered' })
+  const { sessionId, desktop, phone, Socket, decisions, received } = handoff
+  const request = (id: string): FileApproval => {
+    const file_path = `/fixture/${id}/说明.txt`
+    return {
+      requestId: id, toolUseId: 'tool-' + id, toolName,
+      input: toolName === 'Edit'
+        ? { file_path, old_string: 'before\n', new_string: 'after\n' }
+        : { file_path, content: 'after\n' },
+    }
+  }
+  const a = request('A')
+  const b = request('B')
+  try {
+    await handoff.start()
+    requestFileApproval(sessionId, b)
+    requestFileApproval(sessionId, a)
+    await Socket.flush()
+    expect(phone.state.permissions.map(item => item.requestId)).toEqual(['B', 'A'])
+    const instanceA = expectFileCard(handoff, a)
+    const instanceB = expectFileCard(handoff, b)
+    expect(instanceA).not.toBe(instanceB)
+    const deny = notificationPermissionResponse(phone.state, 'deny', a.requestId, instanceA)
+    expect(deny).toEqual({ type: 'permission_response', requestId: 'A', requestInstanceId: instanceA, allowed: false })
+    expect(phone.send(deny!)).toBe(true)
+    // Keep the desktop receipt queued until its opposite decision reaches the server.
+    expect(received).toMatchObject([{ request_id: 'A', response: { behavior: 'deny' } }])
+    expect(desktop.respondToPermission(sessionId, a.requestId, true)).toBe(true)
+    await Socket.flush()
+    expect(received).toHaveLength(1)
+    expect(desktop.respondToPermission(sessionId, a.requestId, true)).toBe(false)
+    expect(Object.keys(desktop.getSession(sessionId).pendingPermissions!)).toEqual(['B'])
+    expect(phone.state.permissions.map(item => item.requestId)).toEqual(['B'])
+    const remaining = expectFileCard(handoff, b)
+    expect(remaining).toBe(instanceB)
+    expect(desktop.respondToPermission(sessionId, b.requestId, true)).toBe(true)
+    await Socket.flush()
+    expect(decisions).toEqual([
+      { source: 'phone', requestInstanceId: instanceA },
+      { source: 'desktop', requestInstanceId: instanceA },
+      { source: 'desktop', requestInstanceId: instanceB },
+    ])
+    expect(Socket.responses).toMatchObject([
+      { requestId: 'A', allowed: false },
+      { requestId: 'A', allowed: true },
+      { requestId: 'B', allowed: true },
+    ])
+    expect(received).toEqual([
+      { subtype: 'success', request_id: 'A', response: { behavior: 'deny', message: expect.any(String) } },
+      { subtype: 'success', request_id: 'B', response: { behavior: 'allow', updatedInput: {} } },
+    ])
+    expect(desktop.getSession(sessionId).pendingPermissions).toEqual({})
+    expect(phone.state.permissions).toEqual([])
+    expect(handoff.network).not.toHaveBeenCalled()
+  } finally {
+    await handoff.dispose()
+  }
+})
+
+const editPreview: FileApproval = {
+  requestId: 'preview', toolUseId: 'first-edit', toolName: 'Edit',
+  input: { file_path: '/fixture/B/说明.txt', old_string: 'before\n', new_string: 'after\n' },
+}
+
+test('a withdrawn Edit preview requires a fresh decision when the SDK reissues the changed target', async () => {
+  const handoff = createHandoff({ outcome: 'delivered' })
+  const { sessionId, desktop, phone, Socket, decisions, received } = handoff
+  const revised = {
+    ...editPreview, requestId: 'revised', toolUseId: 'second-edit',
+    input: { ...editPreview.input, old_string: 'external\n' },
+  }
+  try {
+    await handoff.start()
+    requestFileApproval(sessionId, editPreview)
+    await Socket.flush()
+    const previous = expectFileCard(handoff, editPreview)
+    const stale = notificationPermissionResponse(phone.state, 'allow', editPreview.requestId, previous)
+    expect(stale).not.toBeNull()
+
+    conversationService.handleSdkPayload(sessionId, JSON.stringify({
+      type: 'control_cancel_request', request_id: editPreview.requestId,
+    }))
+    requestFileApproval(sessionId, revised)
+    await Socket.flush()
+    const current = expectFileCard(handoff, revised)
+    expect(current).not.toBe(previous)
+    expect(phone.state.permissions.map(item => item.requestId)).toEqual(['revised'])
+    expect(Object.keys(desktop.getSession(sessionId).pendingPermissions!)).toEqual(['revised'])
+    expect(phone.send(stale!)).toBe(false)
+    expect(desktop.respondToPermission(sessionId, editPreview.requestId, true)).toBe(false)
+    expect(notificationPermissionResponse(phone.state, 'allow', revised.requestId, current)).toMatchObject({
+      requestId: revised.requestId, requestInstanceId: current, allowed: true,
+    })
+    expect(decisions).toEqual([])
+    expect(received).toEqual([])
+
+    expect(desktop.respondToPermission(sessionId, revised.requestId, true)).toBe(true)
+    await Socket.flush()
+    expect(decisions).toEqual([{ source: 'desktop', requestInstanceId: current }])
+    expect(received).toEqual([{
+      subtype: 'success', request_id: 'revised', response: { behavior: 'allow', updatedInput: {} },
+    }])
+    expect(phone.state.permissions).toEqual([])
+    expect(desktop.getSession(sessionId).pendingPermissions).toEqual({})
+    expect(handoff.network).not.toHaveBeenCalled()
+  } finally {
+    await handoff.dispose()
+  }
+})
+
+test('a lost SDK receipt keeps an Edit locked across both clients reopening until the owner settles it', async () => {
+  const handoff = createHandoff({ outcome: 'after receipt' })
+  const { sessionId, desktop, phone, Socket, decisions, attempts, received } = handoff
+  const { requestId } = editPreview
+  try {
+    await handoff.start()
+    requestFileApproval(sessionId, editPreview)
+    await Socket.flush()
+    const requestInstanceId = expectFileCard(handoff, editPreview)
+    const answer = notificationPermissionResponse(phone.state, 'allow', requestId, requestInstanceId)
+    expect(answer).not.toBeNull()
+    expect(desktop.respondToPermission(sessionId, requestId, true)).toBe(true)
+    await Socket.flush()
+    expect(desktop.getSession(sessionId).pendingPermission).toMatchObject({
+      requestId, requestInstanceId, submitting: true, approvalError: 'permission.outcomeUnknown',
+    })
+    expect(received).toEqual([{
+      subtype: 'success', request_id: requestId, response: { behavior: 'allow', updatedInput: {} },
+    }])
+
+    const reopened = await handoff.reopenClients()
+    expect(reopened.connection).toBe('ready')
+    const locked = { ...editPreview, requestInstanceId, submitting: true }
+    expect(reopened.state.permissions).toMatchObject([locked])
+    expect(desktop.getSession(sessionId).pendingPermission).toMatchObject(locked)
+    expect(notificationPermissionResponse(reopened.state, 'allow', requestId, requestInstanceId)).toBeNull()
+    expect(reopened.send(answer!)).toBe(false)
+    expect(desktop.respondToPermission(sessionId, requestId, true)).toBe(false)
+
+    conversationService.handleSdkPayload(sessionId, JSON.stringify({
+      type: 'control_response', response: { request_id: requestId, response: { behavior: 'allow' } },
+    }))
+    await Socket.flush()
+    expect(reopened.state.permissions).toEqual([])
+    expect(desktop.getSession(sessionId).pendingPermissions).toEqual({})
+    expect(reopened.send({ type: 'sync_state' })).toBe(true)
+    await Socket.flush()
+    expect(reopened.state.permissions).toEqual([])
+    expect(decisions).toEqual([{ source: 'desktop', requestInstanceId }])
+    expect(attempts).toHaveLength(1)
+    expect(received).toHaveLength(1)
+    expect(handoff.network).not.toHaveBeenCalled()
+  } finally {
+    await handoff.dispose()
+  }
+})
