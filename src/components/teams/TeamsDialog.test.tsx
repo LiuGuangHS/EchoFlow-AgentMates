@@ -394,6 +394,12 @@ function panel(members: Member[] = [a, b, c], columns = 96, options: {
   }
   return {
     press, screen, replace, respawn, register, backend, kill, unassign, shutdown, send, focus, done, store,
+    async waitForModeMessages(count: number) {
+      // Mode changes persist the roster before sending to the selected mailboxes.
+      const deadline = Date.now() + 1800
+      while (send.mock.calls.length < count && Date.now() < deadline) await Bun.sleep(5)
+      expect(send).toHaveBeenCalledTimes(count)
+    },
     rawFrame: () => rawFrame,
     read: () => teamHelpers.readTeamFile(TEAM)!,
     async refresh() {
@@ -473,9 +479,11 @@ test('Ink follows a reordered selection through detail and back, with bounded ar
   await ui.refresh()
   await ui.press('s', enter, shiftTab)
   expect(ui.shutdown.mock.calls.map(args => args[0])).toEqual(['a', 'c', 'b'])
+  await ui.waitForModeMessages(1)
   expect(ui.send.mock.calls.map(args => args[0])).toEqual(['b'])
   await ui.press(left, 's', shiftTab)
   expect(ui.shutdown.mock.calls.at(-1)?.[0]).toBe('b')
+  await ui.waitForModeMessages(4)
   expect(ui.send.mock.calls.slice(1).map(args => args[0])).toEqual(['c', 'a', 'b'])
   await ui.press(enter)
   await ui.screen(figures.arrowLeft + '/Esc back')
@@ -612,11 +620,13 @@ test('narrow Ink routes Shift+Tab by level and restores the prompt cursor after 
   await ui.screen(figures.pointer + ' @甲')
   await ui.press(down, enter, shiftTab)
   const detail = await ui.screen('@乙👩‍💻')
+  await ui.waitForModeMessages(1)
   expect(ui.send.mock.calls.map(args => args[0])).toEqual(['乙👩‍💻'])
   expect(ui.store.getState().activeOverlays.has('teams-dialog')).toBe(true)
   await ui.press('\x1b')
   await ui.screen('Team team-x')
   await ui.press(shiftTab)
+  await ui.waitForModeMessages(3)
   expect(ui.send.mock.calls.map(args => args[0])).toEqual(['乙👩‍💻', '甲', '乙👩‍💻'])
   expect(changeMode).not.toHaveBeenCalled()
   await ui.press('\x1b')
