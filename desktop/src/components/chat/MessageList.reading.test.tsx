@@ -22,7 +22,7 @@ const agents: UIMessage[] = [
   { id: 'first', type: 'tool_use', toolName: 'Agent', toolUseId: 'agent-a', input: { description: 'Verify' }, timestamp: 1 },
   { id: 'second', type: 'tool_use', toolName: 'Agent', toolUseId: 'agent-b', input: { description: 'Review' }, timestamp: 2 },
   { id: 'child', type: 'tool_use', toolName: 'Bash', toolUseId: 'shell', parentToolUseId: 'agent-a', input: { command: 'ls src' }, timestamp: 3 },
-  { id: 'output', type: 'tool_result', toolUseId: 'shell', content: 'original.ts', isError: false, timestamp: 4 },
+  { id: 'output', type: 'tool_result', toolUseId: 'shell', parentToolUseId: 'agent-a', content: 'original.ts', isError: false, timestamp: 4 },
 ]
 
 function showMessages(messages: UIMessage[], sessionId = 'original') {
