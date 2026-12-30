@@ -1,18 +1,10 @@
+import { splitSessionReferenceContext } from '../../utils/commandMetadata.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { RuntimeReference } from '../runtime/contract.js'
 
 export type SessionReferences = readonly { sessionId: string }[] | undefined
 
-export function splitSessionReferenceContext(text: string): { content: string; sessionReferences?: { sessionId: string }[] } {
-  const match = /\n\n<session_references>\n[^\n]*\n(\[[^\n]*\])\n<\/session_references>$/.exec(text)
-  if (!match) return { content: text }
-  try {
-    const references: unknown = JSON.parse(match[1]!)
-    if (!Array.isArray(references) || references.length > 20 || references.some(item =>
-      !item || typeof item.sessionId !== 'string' || !item.sessionId || item.sessionId.length > 200)) return { content: text }
-    return { content: text.slice(0, match.index), sessionReferences: references.map(item => ({ sessionId: item.sessionId })) }
-  } catch { return { content: text } }
-}
+export { splitSessionReferenceContext }
 
 function collectReferenceIds(references: unknown): string[] {
   if (references === undefined) return []

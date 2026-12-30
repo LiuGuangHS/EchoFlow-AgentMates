@@ -76,6 +76,49 @@ test('cold history only attributes tool results with an explicit transcript issu
   expect(await readFile(transcript, 'utf8')).toBe(original)
 })
 
+test('only an intact single human command owns the selected materials in full and paged history', async () => {
+  const xml = '<command-message>audit</command-message>\n<command-name>/audit</command-name>'
+  const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+  const file = { type: 'file', path: 'src/utils', isDirectory: true }
+  const commandMaterials = { attachments: [file] }
+  const pick = { selectedCommand, commandMaterials }
+  const prompt = (id: string, content: unknown = xml) => ({ ...entry(id, 'user', content), ...pick })
+  await seed([
+    prompt('valid'),
+    { ...prompt('keyboard'), origin: { kind: 'human' } },
+    entry('legacy', 'user', xml),
+    { ...prompt('missing'), selectedCommand: undefined },
+    { ...prompt('different'), selectedCommand: { ...selectedCommand, name: 'other' } },
+    { ...prompt('conflicting'), selectedCommand: { kind: 'agent', name: 'audit' } },
+    { ...prompt('context'), selectedCommand: { ...selectedCommand, contextLength: 9 } },
+    { ...prompt('extra'), commandMaterials: { ...commandMaterials, instructions: 'hidden' } },
+    { ...prompt('payload'), commandMaterials: { attachments: [{ ...file, data: 'body' }] } },
+    { ...prompt('url'), commandMaterials: { attachments: [{ type: 'file', path: 'data:image/png;base64,YQ==' }] } },
+    { ...prompt('unstaged'), commandMaterials: { attachments: [{ type: 'image', path: '/repo/image.png' }] } },
+    { ...prompt('truncated'), bodyTruncated: true },
+    { ...prompt('child'), parent_tool_use_id: 'other' },
+    { ...prompt('automation'), origin: { kind: 'channel' } },
+    { ...prompt('virtual'), isVirtual: true },
+    { ...prompt('synthetic'), isSynthetic: true },
+    { ...prompt('output'), toolUseResult: { output: 'other' } },
+    { ...entry('assistant', 'assistant', xml), ...pick },
+    prompt('typed', '/audit'),
+    prompt('twice', xml + '\n' + xml),
+    prompt('split', [{ type: 'text', text: xml }, { type: 'text', text: xml }]),
+  ])
+  const original = await readFile(transcript, 'utf8')
+  for (const messages of [
+    await service.getSessionMessages(sessionId),
+    (await service.getSessionHistoryPage(sessionId)).messages,
+  ]) {
+    expect(messages.filter(row => row.selectedCommand || row.commandMaterials)).toMatchObject([
+      { id: 'valid', content: xml, ...pick }, { id: 'keyboard', content: xml, ...pick },
+    ])
+    expect(messages.find(row => row.id === 'legacy')?.content).toBe(xml)
+  }
+  expect(await readFile(transcript, 'utf8')).toBe(original)
+})
+
 async function seedRuntime() {
   const owner = { nativeSessionId: 'external', accountFingerprint: 'a'.repeat(64) }
   await seed([{

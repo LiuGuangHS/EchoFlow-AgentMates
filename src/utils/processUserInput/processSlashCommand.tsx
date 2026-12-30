@@ -51,7 +51,8 @@ import { buildPluginCommandTelemetryFields } from '../telemetry/pluginTelemetry.
 import { getAssistantMessageContentLength } from '../tokens.js';
 import { createAgentId } from '../uuid.js';
 import { getWorkload } from '../workloadContext.js';
-import type { PromptCommandSelection } from '../../shared/promptCommand.js'
+import { splitSessionReferenceContext } from '../commandMetadata.js'
+import { matchPromptCommand, type PromptCommandMaterials, type PromptCommandSelection } from '../../shared/promptCommand.js'
 import type { ProcessUserInputBaseResult, ProcessUserInputContext } from './processUserInput.js'
 type SlashCommandResult = ProcessUserInputBaseResult & {
   command: Command;
@@ -332,12 +333,14 @@ function findNewWorkflow(name: string, context: ProcessUserInputContext) {
 type PromptAttachments = {
   selection: PromptCommandSelection
   files?: string
+  materials?: PromptCommandMaterials
+  originalArgs: string
 }
 
 // Resolve once, before any command handler, usage recording or permission
 // update. A stale selection must not fall through to a same-name skill.
 export async function processAttachedPrompt(
-  { selection, contextLength, files }: { selection: unknown; contextLength: number; files?: string },
+  { selection, files, materials }: { selection: unknown; files?: string; materials?: PromptCommandMaterials },
   input: string,
   context: ProcessUserInputContext,
   setToolJSX: SetToolJSXFn,
@@ -347,13 +350,14 @@ export async function processAttachedPrompt(
   isAlreadyProcessing?: boolean,
   canUseTool?: CanUseToolFn,
 ): Promise<ProcessUserInputBaseResult | undefined> {
-  if (!selection || typeof selection !== 'object' || !('kind' in selection) ||
-      !('name' in selection) || typeof selection.name !== 'string') return
-  if (('contextLength' in selection ? selection.contextLength : 0) !== contextLength) return
-  const { kind, name } = selection
+  const { content: body } = splitSessionReferenceContext(input)
+  const prefix = materials?.context ?? ''
+  const picked = matchPromptCommand(prefix + body, selection)
+  if (!picked || (picked.contextLength ?? 0) !== prefix.length) return
+  const { kind, name } = picked
   if (getAgentProfile() !== 'standard' || isDelegatedCommand(context) ||
       (feature('COORDINATOR_MODE') && isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE))) return
-  const parsed = parseSlashCommand(input)
+  const parsed = parseSlashCommand(body)
   if (!parsed || parsed.isMcp) return
   if (kind === 'agent') {
     if (parsed.commandName !== 'agent' || parseAgentCommandArgs(parsed.args)?.agentType !== name) return
@@ -365,10 +369,16 @@ export async function processAttachedPrompt(
       command.disableNonInteractive || command.context === 'fork') return
   if (kind === 'agent' ? command !== agentCommand : command.kind !== 'workflow') return
   if (!isCommandEnabled(command)) return
+  // A reference can follow /workflow directly, with no separating space.
+  // Keep it in the XML without turning it into a workflow argument.
+  const originalArgs = parsed.args
+    ? parsed.args + input.slice(body.trimEnd().length)
+    : input.slice(body.length)
   const result = await getMessagesForSlashCommand(
-    command, parsed, setToolJSX, context, precedingInputBlocks, imageContentBlocks,
+    command, parsed.args ? { ...parsed, args: originalArgs } : parsed,
+    setToolJSX, context, precedingInputBlocks, imageContentBlocks,
     isAlreadyProcessing, canUseTool, uuid,
-    { selection: { kind, name, ...(contextLength && { contextLength }) }, files },
+    { selection: picked, files, materials, originalArgs },
   )
   return finishSlashCommand(input, parsed, result)
 }
@@ -1024,7 +1034,7 @@ async function getMessagesForPromptSlashCommand(
   const skillPath = command.source ? `${command.source}:${command.name}` : command.name;
   const skillContent = result.filter((b): b is TextBlockParam => b.type === 'text').map(b => b.text).join('\n\n');
   addInvokedSkill(command.name, skillPath, skillContent, getAgentContext()?.agentId ?? null);
-  const metadata = formatCommandLoadingMetadata(command, args);
+  const metadata = formatCommandLoadingMetadata(command, attachments?.originalArgs ?? args)
   const additionalAllowedTools = parseToolListFromCLI(command.allowedTools ?? []);
 
   // Create content for the main message, including any pasted images
@@ -1046,7 +1056,11 @@ async function getMessagesForPromptSlashCommand(
   }));
   const user = createUserMessage({ content: metadata, uuid })
   const messages = [
-    attachments ? { ...user, selectedCommand: attachments.selection } : user,
+    attachments ? {
+      ...user,
+      selectedCommand: attachments.selection,
+      ...(attachments.materials && { commandMaterials: attachments.materials }),
+    } : user,
     createUserMessage({ content: mainMessageContent, isMeta: true }),
     ...attachmentMessages,
     createAttachmentMessage({

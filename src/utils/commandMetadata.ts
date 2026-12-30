@@ -4,6 +4,8 @@ import {
   COMMAND_NAME_TAG,
   LOCAL_COMMAND_CAVEAT_TAG,
 } from '../constants/xml.js'
+import { isInlineImagePath } from '../shared/attachmentReferences.js'
+import { matchPromptCommand, type PromptCommandMaterials } from '../shared/promptCommand.js'
 
 const COMMAND_METADATA_TAGS = new Set([
   COMMAND_NAME_TAG,
@@ -60,7 +62,18 @@ function isOnlyKnownCommandMetadata(text: string): boolean {
   return remainder.trim().length === 0
 }
 
-type SplitReferences = (args: string) => { content: string; sessionReferences: { sessionId: string }[] }
+export function splitSessionReferenceContext(text: string): { content: string; sessionReferences?: { sessionId: string }[] } {
+  const match = /\n\n<session_references>\n[^\n]*\n(\[[^\n]*\])\n<\/session_references>$/.exec(text)
+  if (!match) return { content: text }
+  try {
+    const references: unknown = JSON.parse(match[1]!)
+    if (!Array.isArray(references) || references.length > 20 || references.some(item =>
+      !item || typeof item.sessionId !== 'string' || !item.sessionId || item.sessionId.length > 200)) return { content: text }
+    return { content: text.slice(0, match.index), sessionReferences: references.map(item => ({ sessionId: item.sessionId })) }
+  } catch { return { content: text } }
+}
+
+type SplitReferences = (args: string) => { content: string; sessionReferences?: { sessionId: string }[] }
 
 function parseCommandMetadataText(text: string, splitReferences?: SplitReferences) {
   const trimmed = text.trim()
@@ -105,6 +118,50 @@ export function getCommandMetadata(content: unknown, splitReferences?: SplitRefe
 
 export function getCommandMetadataDisplayText(content: unknown): string | null {
   return getCommandMetadata(content)?.displayText ?? null
+}
+
+function isCommandAttachment(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (Object.keys(value).some(key => !['type', 'path', 'name', 'mimeType', 'isDirectory'].includes(key))) return false
+  if ('name' in value && typeof value.name !== 'string') return false
+  if ('mimeType' in value && typeof value.mimeType !== 'string') return false
+  if (!('path' in value) || typeof value.path !== 'string' || !value.path.trim() ||
+      /[\0\r\n]|^(?:data:|\w+:\/\/)/i.test(value.path) || !('type' in value)) return false
+  if (value.type === 'file') return !('isDirectory' in value) || typeof value.isDirectory === 'boolean'
+  // Inline images have already been copied into the session's upload directory.
+  const path = value.path.replaceAll('\\', '/')
+  return value.type === 'image' && !('isDirectory' in value) && isInlineImagePath(path) &&
+    /^(?:[a-z]:)?\//i.test(path) && /\/uploads\/[^/]+\/[^/]+$/.test(path) && !/\/\.{1,2}\//.test(path)
+}
+
+function isCommandMaterials(value: unknown): value is PromptCommandMaterials {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (Object.keys(value).some(key => key !== 'context' && key !== 'attachments')) return false
+  if ('context' in value && typeof value.context !== 'string') return false
+  return !('attachments' in value) ||
+    (Array.isArray(value.attachments) && value.attachments.every(isCommandAttachment))
+}
+
+/** The original user XML owns its selection. Never consult a neighboring model prompt. */
+export function readStoredPromptCommand(
+  content: unknown,
+  { selectedCommand, commandMaterials: rawMaterials }: { selectedCommand?: unknown; commandMaterials?: unknown },
+) {
+  if (!selectedCommand) return
+  const commandMaterials = isCommandMaterials(rawMaterials) ? rawMaterials : undefined
+  if (rawMaterials !== undefined && !commandMaterials) return
+  const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+    ? content[0].text : content
+  if (typeof text !== 'string') return
+  const header = /^(?:<command-message>([^<]+)<\/command-message>\s*)?<command-name>\/([^<]+)<\/command-name>(?:\s*<command-args>[\s\S]*?<\/command-args>)?$/.exec(text)
+  if (!header || (header[1] && header[1] !== header[2]) || text.indexOf('</command-args>') !== text.lastIndexOf('</command-args>')) return
+  const command = getCommandMetadata(text, splitSessionReferenceContext)
+  if (!command) return
+  const context = commandMaterials?.context ?? ''
+  const selection = matchPromptCommand(context + command.displayText, selectedCommand)
+  if (!selection || (selection.contextLength ?? 0) !== context.length) return
+  if ((selection.kind === 'agent') !== (header[2] === 'agent')) return
+  return { selectedCommand: selection, ...(commandMaterials && { commandMaterials }) }
 }
 
 export function shouldHideCommandMetadataContent(content: unknown, splitReferences?: SplitReferences): boolean {

@@ -1,5 +1,6 @@
 import { readRuntimeModes, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { parseExpertiseSelection, type ExpertiseSelection } from '../../shared/expertise.js'
+import type { PromptCommandMaterials, PromptCommandSelection } from '../../shared/promptCommand.js'
 import { LEGACY_TASK_NOTIFICATION_ENTRY_TYPES } from '../../shared/brandCompatibility.js'
 import { looksLikeGoalCommandOutput } from '../../shared/goalCommandOutput.js'
 import type { RuntimeSession, RuntimeUsage } from '../runtime/contract.js'
@@ -98,7 +99,7 @@ import {
 } from '../../services/tokenEstimation.js'
 import { ProviderService } from './providerService.js'
 import type { ClaudeCodeRuntimeId } from './claudeCodeRuntimeService.js'
-import { shouldHideCommandMetadataContent } from '../../utils/commandMetadata.js'
+import { readStoredPromptCommand, shouldHideCommandMetadataContent } from '../../utils/commandMetadata.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 import { assertHeld } from '../../utils/lockfile.js'
@@ -389,6 +390,8 @@ export type MessageUsage = {
 
 export type MessageEntry = {
   expertise?: ExpertiseSelection
+  selectedCommand?: PromptCommandSelection
+  commandMaterials?: PromptCommandMaterials
   sessionReferences?: { sessionId: string }[]
   /** Present when this user-position message was delivered from another session. */
   collaboration?: { sourceSessionId: string; messageId: string }
@@ -590,6 +593,8 @@ export type TranscriptContextEstimate = {
 
 /** Raw entry parsed from a single JSONL line */
 type RawEntry = {
+  selectedCommand?: unknown
+  commandMaterials?: unknown
   isSynthetic?: boolean
   origin?: { kind?: unknown }
   scheduledTask?: unknown
@@ -2527,16 +2532,20 @@ export class SessionService {
         })
       }
     }
-    const expertise = entry.expertise !== undefined && type === 'user' && !entry.isSidechain && !parentToolUseId &&
+    const humanPrompt = (entry.expertise !== undefined || entry.selectedCommand !== undefined) &&
+      type === 'user' && !entry.isSidechain && !parentToolUseId &&
       !entry.isVirtual && entry.entrypoint !== TEAM_WORKER_ENTRYPOINT &&
       (entry.origin === undefined || entry.origin?.kind === 'human') &&
       !scheduledTask && !collaboration && entry.toolUseResult === undefined && isRealUserPrompt(entry)
-      ? parseExpertiseSelection(entry.expertise) : undefined
+    const expertise = humanPrompt ? parseExpertiseSelection(entry.expertise) : undefined
+    const command = humanPrompt && !entry.bodyTruncated && !entry.parent_tool_use_id && !entry.scheduledTask
+      ? readStoredPromptCommand(msg.content, entry) : undefined
     return {
       id: entry.uuid || crypto.randomUUID(),
       type,
       content,
       ...(expertise ? { expertise } : {}),
+      ...command,
       ...(sessionReferences ? { sessionReferences } : {}),
       ...(collaboration ? { collaboration } : {}),
       ...(scheduledTask ? { scheduledTask } : {}),

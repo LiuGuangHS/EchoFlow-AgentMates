@@ -230,13 +230,14 @@ const imageAttachment = { type: 'image' as const, name: 'sample.png', data: Buff
 
 async function sendAttachments(
   content: string,
-  attachments: Array<typeof imageAttachment | { type: 'file'; path: string }>,
+  attachments: NonNullable<Parameters<InstanceType<typeof ConversationService>['sendMessage']>[2]>,
   options: SendOptions = {},
   session = {},
 ) {
   const svc = new ConversationService()
   const frames: Array<{ uuid: string; message: { content: ContentBlockParam[] } }> = []
-  const sessionId = 'command-attachments'
+  const { getSessionId } = await import('../../bootstrap/state.js')
+  const sessionId = getSessionId()
   ;(svc as any).sessions.set(sessionId, {
     cliRuntime: { cliRuntimeId: 'bundled' },
     sdkSocket: { send(data: string) { frames.push(JSON.parse(data)) } },
@@ -394,16 +395,22 @@ describe('selected prompt commands across the desktop SDK', () => {
       const text = model.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
       expect(text).not.toContain('UNSELECTED_NOTE')
       expect(text.match(/\bSELECTED_NOTE\b/g) ?? []).toHaveLength(attachments.length ? 1 : 0)
-      expect(messages[0]).toMatchObject({ uuid: frame.uuid, selectedCommand })
+      expect(messages[0]).toMatchObject({ uuid: frame.uuid, selectedCommand, commandMaterials: { context: prefix } })
     })
   }
 
-  test('cold history retains the exact command XML and links its selection to a single set of attachments', async () => {
+  test.each(['agent', 'workflow'] as const)('cold history retains exact %s XML and a single set of materials', async kind => {
     const state = await import('../../bootstrap/state.js')
     const storage = await import('../../utils/sessionStorage.js')
     const { asSessionId } = await import('../../types/ids.js')
     const { SessionService } = await import('../services/sessionService.js')
     const { default: agent } = await import('../../commands/agent.js')
+    const { createWorkflowCommand } = await import('../../tools/WorkflowTool/createWorkflowCommand.js')
+    const command = kind === 'agent' ? agent : createWorkflowCommand({
+      name: 'audit', source: 'projectSettings', description: 'Audit', script: '',
+    })
+    if (command.type !== 'prompt') throw new Error('Expected a prompt command')
+    using prompt = spyOn(command, 'getPromptForCommand')
     const originalId = state.getSessionId()
     const originalDir = state.getSessionProjectDir()
     const id = asSessionId(crypto.randomUUID())
@@ -415,21 +422,59 @@ describe('selected prompt commands across the desktop SDK', () => {
     state.setSessionPersistenceDisabled(false)
     try {
       const prefix = workspaceSelection + '\n' + chatSelection + '\n\n'
-      const selectedCommand = { kind: 'agent' as const, name: 'debugger', contextLength: prefix.length }
-      const body = await resolveSessionReferenceContext('检查代码', [{ sessionId: 'source' }], async () => true)
+      const selectedCommand = { kind, name: kind === 'agent' ? 'debugger' : 'audit', contextLength: prefix.length }
+      const invocation = kind === 'agent' ? '/agent debugger 检查代码' : '/audit'
+      const input = await resolveSessionReferenceContext(invocation, [{ sessionId: 'source' }], async () => true)
       const file = path.join(tmpDir, 'review notes.md')
+      const directory = path.join(tmpDir, 'selected folder')
+      const sourceImage = path.join(tmpDir, imageAttachment.name)
       await fs.writeFile(file, 'ATTACHED_FILE_BODY')
-      const frame = await sendAttachments(prefix + '/agent debugger ' + body,
-        [{ type: 'file', path: file }, imageAttachment], { selectedCommand })
-      await prepare(frame, [agent])
+      await fs.mkdir(directory)
+      await fs.writeFile(sourceImage, Buffer.from(imageAttachment.data, 'base64'))
+      const frame = await sendAttachments(prefix + input, [
+        { type: 'file', path: file, isDirectory: false },
+        kind === 'agent' ? imageAttachment : { type: 'file', path: sourceImage, name: imageAttachment.name },
+        { type: 'file', path: directory, isDirectory: true },
+      ], { selectedCommand })
+      const { model } = await prepare(frame, [command])
       await storage.flushSessionStorage()
       const transcript = await fs.readFile(storage.getTranscriptPathForSession(id), 'utf8')
       const records = transcript.trim().split('\n').map(line => JSON.parse(line))
-      const xml = '<command-message>agent</command-message>\n<command-name>/agent</command-name>\n' +
-        '<command-args>debugger ' + body + '</command-args>'
+      const args = input.slice(kind === 'agent' ? '/agent '.length : '/audit'.length)
+      const xml = `<command-message>${command.name}</command-message>\n<command-name>/${command.name}</command-name>\n` +
+        '<command-args>' + args + '</command-args>'
+      expect(prompt).toHaveBeenCalledTimes(1)
+      expect(prompt.mock.calls[0]?.[0]).toBe(kind === 'agent' ? args : '')
       expect(records.filter(entry => entry.uuid === frame.uuid)).toMatchObject([{
         type: 'user', selectedCommand, message: { content: xml },
       }])
+      const uploads = path.join(tmpDir, 'uploads', id)
+      const staged = await fs.readdir(uploads)
+      expect(staged).toHaveLength(1)
+      const imagePath = path.join(uploads, staged[0]!)
+      const user = records.find(entry => entry.uuid === frame.uuid)
+      expect(user.commandMaterials).toEqual({
+        context: prefix,
+        attachments: [
+          { type: 'file', path: file },
+          { type: 'image', path: imagePath, name: imageAttachment.name, mimeType: 'image/png' },
+          { type: 'file', path: directory, isDirectory: true },
+        ],
+      })
+      expect(user).not.toHaveProperty('sessionReferences')
+      expect(records.filter(entry => entry.commandMaterials)).toEqual([user])
+      expect(transcript.split(imageAttachment.data)).toHaveLength(2)
+      const payload = JSON.stringify(model)
+      expect(payload).not.toContain('commandMaterials')
+      expect(payload).not.toContain('attachedPromptCommand')
+      expect(payload).not.toContain(sourceImage)
+      expect(payload.match(/ATTACHED_FILE_BODY/g)).toHaveLength(1)
+      expect(payload.split(imageAttachment.data)).toHaveLength(2)
+      expect(model.filter(block => block.type === 'text' && block.text === prefix)).toHaveLength(1)
+      if (kind === 'workflow') {
+        expect(payload).toContain('Pass no `args`.')
+        expect(payload.match(/<session_references>/g)).toHaveLength(1)
+      }
       const linked = records.filter(entry => entry.type === 'user' && entry.isMeta && entry.parentUuid === frame.uuid)
       expect(linked).toHaveLength(1)
       expect(linked[0].message.content.slice(0, -1)).toEqual(frame.message.content.slice(0, -1))
@@ -438,12 +483,67 @@ describe('selected prompt commands across the desktop SDK', () => {
       const history = await service.getSessionMessages(id, { includeSubagents: false })
       const page = await service.getSessionHistoryPage(id)
       for (const messages of [history, page.messages]) {
-        expect(messages.filter(entry => entry.type === 'user')).toMatchObject([{ id: frame.uuid, content: xml }])
+        const prompts = messages.filter(entry => entry.type === 'user')
+        expect(prompts).toMatchObject([{
+          id: frame.uuid, content: xml, selectedCommand, commandMaterials: user.commandMaterials,
+        }])
+        expect(prompts[0]).not.toHaveProperty('sessionReferences')
+        expect(JSON.stringify(prompts)).not.toContain(imageAttachment.data)
       }
     } finally {
       storage.resetProjectForTesting()
       state.switchSession(originalId, originalDir)
     }
+  })
+
+  test('older frames and mismatched attachment hints never add files or image paths to a command', async () => {
+    const { default: agent } = await import('../../commands/agent.js')
+    const selectedCommand = { kind: 'agent', name: 'debugger' } as const
+    const file = path.join(tmpDir, 'notes.md')
+    const other = path.join(tmpDir, 'other.md')
+    await fs.writeFile(file, 'SELECTED_FILE')
+    await fs.writeFile(other, 'PRIVATE_FILE')
+    const frame = await sendAttachments('/agent debugger 检查', [{ type: 'file', path: file }, imageAttachment], { selectedCommand })
+    const blocks = frame.message.content
+    const last = blocks.at(-1)
+    if (last?.type !== 'text') throw new Error('Expected command input')
+    const { getSessionId } = await import('../../bootstrap/state.js')
+    const uploads = path.join(tmpDir, 'uploads', getSessionId())
+    const stagedImage = path.join(uploads, (await fs.readdir(uploads))[0]!)
+    const outside = path.join(tmpDir, 'other.png')
+    for (const attachments of [
+      undefined,
+      [{ type: 'file', path: other, isDirectory: true }, { type: 'image', path: stagedImage }],
+      [{ type: 'file', path: file }, { type: 'image', path: outside }],
+    ]) {
+      const attachedPromptCommand = {
+        selection: selectedCommand, precedingBlockCount: blocks.length - 1,
+        ...(attachments && { attachments }),
+      }
+      Object.assign(last, { attachedPromptCommand })
+      const { messages, model } = await prepare(frame, [agent])
+      expect(messages[0]).toMatchObject({ uuid: frame.uuid, selectedCommand })
+      expect(messages[0]).not.toHaveProperty('commandMaterials')
+      const payload = JSON.stringify(model)
+      expect(payload).not.toContain('PRIVATE_FILE')
+      expect(payload).not.toContain(outside)
+      expect(payload.match(/SELECTED_FILE/g)).toHaveLength(1)
+      expect(model.filter(block => block.type === 'image')).toHaveLength(1)
+    }
+  })
+
+  test('the CLI rejects a replaced context block even if the UTF-16 length still matches', async () => {
+    const { default: agent } = await import('../../commands/agent.js')
+    using prompt = spyOn(agent, 'getPromptForCommand')
+    const prefix = chatSelection + '\n\n'
+    const frame = await sendAttachments(prefix + '/agent debugger 检查', [], {
+      selectedCommand: { kind: 'agent', name: 'debugger', contextLength: prefix.length },
+    })
+    frame.message.content[0] = { type: 'text', text: prefix.replace('chat', 'fake') }
+    const { messages } = await prepare(frame, [agent])
+    expect(prompt).not.toHaveBeenCalled()
+    expect(messages[0]).not.toHaveProperty('selectedCommand')
+    expect(messages[0]).not.toHaveProperty('commandMaterials')
   })
 
   test('invalid boundaries and a slash inside a quote cannot become an active command', async () => {
@@ -487,6 +587,7 @@ describe('selected prompt commands across the desktop SDK', () => {
       ] },
     })
     expect(messages[0]).not.toHaveProperty('selectedCommand')
+    expect(messages[0]).not.toHaveProperty('commandMaterials')
     const textOnly = await sendAttachments(input, [], {
       selectedCommand: { kind: 'workflow', name: 'audit', contextLength: prefix.length },
     })
@@ -532,6 +633,7 @@ describe('selected prompt commands across the desktop SDK', () => {
         ].join('\n') },
       }])
       expect(allowed).toEqual(kind === 'agent' ? ['Agent'] : [])
+      if (mode === 'file') expect(messages[0]).toMatchObject({ commandMaterials: { attachments: files } })
       expect(read.mock.calls.map(([input]) => input.file_path)).toEqual(files.length ? [file] : [])
       const extracted = messages.flatMap(message =>
         message.type === 'attachment' && message.attachment.type === 'file' ? [message.attachment.filename] : [])

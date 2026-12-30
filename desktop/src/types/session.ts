@@ -1,4 +1,5 @@
 import type { ExpertiseSelection } from '../../../src/shared/expertise'
+import type { PromptCommandMaterials, PromptCommandSelection } from '../../../src/shared/promptCommand'
 import type { ScheduledTaskTrigger } from './task'
 // Source: src/server/services/sessionService.ts
 
@@ -55,6 +56,8 @@ export type MessageUsage = {
 
 export type MessageEntry = {
   expertise?: ExpertiseSelection
+  selectedCommand?: PromptCommandSelection
+  commandMaterials?: PromptCommandMaterials
   scheduledTask?: ScheduledTaskTrigger
   sessionReferences?: Array<{ sessionId: string }>
   /** Present when this user-position message was delivered from another session. */

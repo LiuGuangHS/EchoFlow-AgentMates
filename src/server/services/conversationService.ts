@@ -1,7 +1,7 @@
 import { imageUpload, isInlineImageAttachment, uploadName } from '../../shared/attachmentReferences.js'
 import { parseAgentCommandArgs } from '../../commands/agent.js'
 import { parseSlashCommand } from '../../utils/slashCommandParsing.js'
-import { matchPromptCommand, type PromptCommandSelection } from '../../shared/promptCommand.js'
+import { matchPromptCommand, type PromptCommandMaterials, type PromptCommandSelection } from '../../shared/promptCommand.js'
 import { validateWorkflowName } from '../../utils/workflows/meta.js'
 import { parseExpertiseSelection, type ExpertiseSelection } from '../../shared/expertise.js'
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
@@ -270,6 +270,7 @@ type HandleSdkPayloadOptions = {
 
 type MaterializedAttachments = {
   paths: string[]
+  commandAttachments: NonNullable<PromptCommandMaterials['attachments']>
   imageBlocks: Array<{ type: 'image'; source: { type: 'base64'; media_type: string; data: string } }>
   imageMetadataTexts: string[]
 }
@@ -4145,7 +4146,11 @@ export class ConversationService {
       if (offset) blocks.push({ type: 'text', text: content.slice(0, offset) })
       blocks.push({
         type: 'text', text: trimmed.slice(offset),
-        attachedPromptCommand: { selection: command, precedingBlockCount: blocks.length },
+        attachedPromptCommand: {
+          selection: command,
+          precedingBlockCount: blocks.length,
+          ...(materialized.commandAttachments.length && { attachments: materialized.commandAttachments }),
+        },
       })
     }
     return blocks
@@ -4157,6 +4162,7 @@ export class ConversationService {
   ): Promise<MaterializedAttachments> {
     const empty = (): MaterializedAttachments => ({
       paths: [],
+      commandAttachments: [],
       imageBlocks: [],
       imageMetadataTexts: [],
     })
@@ -4171,43 +4177,49 @@ export class ConversationService {
       sessionId,
     )
 
-    const savedPaths: string[] = []
+    const commandAttachments: MaterializedAttachments['commandAttachments'] = []
     const imageBlocks: MaterializedAttachments['imageBlocks'] = []
     const imageMetadataTexts: string[] = []
     for (const originalAttachment of attachments) {
       const attachment = originalAttachment.path
         ? { ...originalAttachment, path: resolveRelocatedAttachmentPath(originalAttachment.path) }
         : originalAttachment
+      const name = typeof attachment.name === 'string' && attachment.name
       if (isInlineImageAttachment(attachment)) {
         const image = await this.materializeImageAttachment(attachment, uploadDir)
         if (image) {
           imageBlocks.push(image.block)
           if (image.metadataText) imageMetadataTexts.push(image.metadataText)
+          commandAttachments.push({
+            type: 'image', path: image.sourcePath, mimeType: image.block.source.media_type,
+            ...(name && { name }),
+          })
           continue
         }
       }
 
-      if (attachment.path) {
-        savedPaths.push(attachment.path)
-        continue
+      let filePath = attachment.path
+      if (!filePath) {
+        if (!attachment.data) continue
+        const parsed = this.parseAttachmentData(attachment.data)
+        if (!parsed) continue
+        const ext = this.getAttachmentExtension({
+          ...attachment,
+          mimeType: attachment.mimeType ?? parsed.mimeType,
+        })
+        filePath = this.writeUploadAttachment(uploadDir, uploadName(attachment, ext), parsed.payload)
       }
-
-      if (!attachment.data) continue
-
-      const parsed = this.parseAttachmentData(attachment.data)
-      if (!parsed) continue
-
-      const ext = this.getAttachmentExtension({
-        ...attachment,
-        mimeType: attachment.mimeType ?? parsed.mimeType,
+      commandAttachments.push({
+        type: 'file', path: filePath,
+        ...(attachment.isDirectory === true && { isDirectory: true }),
+        ...(name && { name }),
+        ...(typeof attachment.mimeType === 'string' && attachment.mimeType && { mimeType: attachment.mimeType }),
       })
-      const fileName = uploadName(attachment, ext)
-      const outPath = this.writeUploadAttachment(uploadDir, fileName, parsed.payload)
-      savedPaths.push(outPath)
     }
 
     return {
-      paths: savedPaths,
+      paths: commandAttachments.filter(item => item.type === 'file').map(item => item.path),
+      commandAttachments,
       imageBlocks,
       imageMetadataTexts,
     }
@@ -4230,7 +4242,7 @@ export class ConversationService {
   private async materializeImageAttachment(
     attachment: AttachmentRef,
     uploadDir: string,
-  ): Promise<{ block: MaterializedAttachments['imageBlocks'][number]; metadataText?: string } | null> {
+  ): Promise<{ block: MaterializedAttachments['imageBlocks'][number]; sourcePath: string; metadataText?: string } | null> {
     const source = this.readImageAttachmentPayload(attachment)
     if (!source) {
       return null
@@ -4266,6 +4278,7 @@ export class ConversationService {
             data: resized.buffer.toString('base64'),
           },
         },
+        sourcePath,
         metadataText: metadataText ?? undefined,
       }
     } catch (error) {

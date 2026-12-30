@@ -9,6 +9,7 @@ import type { UUID } from 'node:crypto'
 import type { BusinessErrorCode } from '../constants/businessErrors.js'
 import type { SDKAPIRetryMessage, SDKAssistantMessage, SDKAssistantMessageError } from '../entrypoints/sdk/coreTypes.js'
 import type { ExpertiseSelection } from '../shared/expertise.js'
+import type { PromptCommandMaterials, PromptCommandSelection } from '../shared/promptCommand.js'
 import type { Progress } from '../Tool.js'
 import type { BranchAction, CommitKind, PrAction } from '../tools/shared/gitOperationTracking.js'
 import type { Attachment } from '../utils/attachments.js'
@@ -37,6 +38,8 @@ export type UserMessage = MessageBase & {
   origin?: MessageOrigin
   scheduledTask?: ScheduledTaskMetadata
   expertise?: ExpertiseSelection
+  selectedCommand?: PromptCommandSelection
+  commandMaterials?: PromptCommandMaterials
   permissionMode?: PermissionMode
   isVisibleInTranscriptOnly?: true
   isSynthetic?: boolean

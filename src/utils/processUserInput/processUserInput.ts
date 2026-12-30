@@ -5,9 +5,11 @@ import type {
   ImageBlockParam,
 } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { randomUUID } from 'crypto'
+import { dirname, join } from 'node:path'
 import type { QuerySource } from 'src/constants/querySource.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import { getContentText } from 'src/utils/messages.js'
+import { getSessionId } from '../../bootstrap/state.js'
 import {
   findCommand,
   getCommandName,
@@ -16,7 +18,8 @@ import {
 } from '../../commands.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { IDESelection } from '../../hooks/useIdeSelection.js'
-import { restoreFileReferences } from '../../shared/attachmentReferences.js'
+import { isInlineImagePath, restoreFileReferences } from '../../shared/attachmentReferences.js'
+import type { PromptCommandMaterials } from '../../shared/promptCommand.js'
 import type { SetToolJSXFn, ToolUseContext } from '../../Tool.js'
 import type {
   AssistantMessage,
@@ -38,6 +41,7 @@ import {
 } from '../attachments.js'
 import type { PastedContent } from '../config.js'
 import type { EffortValue } from '../effort.js'
+import { getClaudeConfigHomeDir } from '../envUtils.js'
 import { toArray } from '../generators.js'
 import {
   executeUserPromptSubmitHooks,
@@ -63,6 +67,45 @@ import { processTextPrompt } from './processTextPrompt.js'
 
 export type ProcessUserInputContext = ToolUseContext & LocalJSXCommandContext
 
+// The server groups file mentions, images and their source blocks by type.
+// Use the transport list only for history, in the composer's original order.
+function commandAttachments(
+  hints: unknown,
+  files: { path: string }[],
+  media: ContentBlockParam[],
+): PromptCommandMaterials['attachments'] {
+  const imageCount = media.length / 2
+  if (!Array.isArray(hints) || !hints.length || hints.length !== files.length + imageCount) return
+  const attachments: NonNullable<PromptCommandMaterials['attachments']> = []
+  let fileIndex = 0
+  let imageIndex = 0
+  for (const hint of hints) {
+    if (!hint || typeof hint.path !== 'string' || !hint.path) return
+    const { path, type, name, mimeType } = hint
+    const label = typeof name === 'string' && name ? { name } : {}
+    if (type === 'file') {
+      if (files[fileIndex]?.path !== path) return
+      fileIndex++
+      attachments.push({
+        type, path, ...label,
+        ...(hint.isDirectory === true && { isDirectory: true }),
+        ...(typeof mimeType === 'string' && mimeType && { mimeType }),
+      })
+      continue
+    }
+    const image = media[imageIndex]
+    const source = media[imageCount + imageIndex]
+    imageIndex++
+    if (type !== 'image' || image?.type !== 'image' || image.source.type !== 'base64' ||
+        source?.type !== 'text' || !isInlineImagePath(path) ||
+        dirname(path) !== join(getClaudeConfigHomeDir(), 'uploads', getSessionId())) return
+    if (source.text !== `[Image source: ${path}]` && source.text !== `[Image: source: ${path}]` &&
+        !source.text.startsWith(`[Image: source: ${path}, original `)) return
+    attachments.push({ type, path, ...label, mimeType: image.source.media_type })
+  }
+  return attachments
+}
+
 // The desktop moves only a selected command to the end of the SDK input.
 // Keep the normal text and media order for submit hooks and stale selections.
 function attachedPromptInput(input: string | ContentBlockParam[]) {
@@ -73,19 +116,29 @@ function attachedPromptInput(input: string | ContentBlockParam[]) {
   // A batched or incomplete frame no longer belongs to this selection.
   if (!transport || typeof transport !== 'object' || !('selection' in transport) ||
       !('precedingBlockCount' in transport) || transport.precedingBlockCount !== input.length - 1) {
-    return { selection: undefined, contextLength: 0, original: (blocks: ContentBlockParam[]) => blocks }
+    return { selection: undefined, original: (blocks: ContentBlockParam[]) => blocks }
   }
   const first = input[0]
-  const files = first?.type === 'text' && first.text.startsWith('@"') && first.text.endsWith('"') &&
-    restoreFileReferences(first.text).text === '' ? first.text : undefined
+  const references = first?.type === 'text' && first.text.startsWith('@"') && first.text.endsWith('"')
+    ? restoreFileReferences(first.text) : undefined
+  const files = references?.text === '' && first?.type === 'text' ? first.text : undefined
   const context = input.at(-2)
   const prefix = context?.type === 'text' && context.text.startsWith('Referenced ') && context.text.endsWith('\n\n')
     ? context.text : ''
   const text = (files ? files + ' ' : '') + prefix + last.text
   const mediaStart = files ? 1 : 0
   const mediaEnd = input.length - (prefix ? 2 : 1)
+  const attachments = commandAttachments(
+    'attachments' in transport ? transport.attachments : undefined,
+    references?.text === '' ? references.attachments : [],
+    input.slice(mediaStart, mediaEnd),
+  )
   return {
-    selection: transport.selection, files, contextLength: prefix.length,
+    selection: transport.selection, files,
+    materials: prefix || attachments ? {
+      ...(prefix && { context: prefix }),
+      ...(attachments && { attachments }),
+    } : undefined,
     original: (blocks: ContentBlockParam[]) => [
       { type: 'text' as const, text }, ...blocks.slice(mediaStart, mediaEnd),
     ],
