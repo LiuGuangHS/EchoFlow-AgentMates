@@ -11,15 +11,19 @@ export function buildConsolidationPrompt(
   memoryRoot: string,
   transcriptDir: string,
   extra: string,
+  backgroundFiles?: { memories: string[]; transcripts: string[] },
 ): string {
-  return `# Dream: Memory Consolidation
+  const gather = backgroundFiles
+    ? `## Phase 1 — Orient
 
-You are performing a dream — a reflective pass over your memory files. Synthesize what you've learned recently into durable, well-organized memories so that future sessions can orient quickly.
+Use Read or Grep with an individual path. Review ${ENTRYPOINT_NAME} and relevant Markdown topics before using Edit or Write inside the memory directory. Existing memory files:
+${JSON.stringify(backgroundFiles.memories)}
 
-Memory directory: \`${memoryRoot}\`
-${DIR_EXISTS_GUIDANCE}
+## Phase 2 — Gather recent signal
 
-Session transcripts: \`${transcriptDir}\` (large JSONL files — grep narrowly, don't read whole files)
+Search narrowly within these read-only session transcripts. Use only the listed files, without shell commands or directory searches:
+${JSON.stringify(backgroundFiles.transcripts)}`
+    : `Session transcripts: \`${transcriptDir}\` (large JSONL files — grep narrowly, don't read whole files)
 
 ---
 
@@ -39,7 +43,16 @@ Look for new information worth persisting. Sources in rough priority order:
 3. **Transcript search** — if you need specific context (e.g., "what was the error message from yesterday's build failure?"), grep the JSONL transcripts for narrow terms:
    \`grep -rn "<narrow term>" ${transcriptDir}/ --include="*.jsonl" | tail -50\`
 
-Don't exhaustively read transcripts. Look only for things you already suspect matter.
+Don't exhaustively read transcripts. Look only for things you already suspect matter.`
+
+  return `# Dream: Memory Consolidation
+
+You are performing a dream — a reflective pass over your memory files. Synthesize what you've learned recently into durable, well-organized memories so that future sessions can orient quickly.
+
+Memory directory: \`${memoryRoot}\`
+${DIR_EXISTS_GUIDANCE}
+
+${gather}
 
 ## Phase 3 — Consolidate
 

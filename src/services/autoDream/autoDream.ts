@@ -3,13 +3,15 @@
 // subagent when time-gate passes AND enough sessions have accumulated.
 //
 // Gate order (cheapest first):
-//   1. Time: hours since lastConsolidatedAt >= minHours (one stat)
-//   2. Sessions: transcript count with mtime > lastConsolidatedAt >= minSessions
-//   3. Lock: no other process mid-consolidation
+//   1. Time: hours since lastConsolidatedAt >= minHours
+//   2. Sessions: enough candidate files before reading transcript contents
+//   3. Lock: establish the scan boundary, then verify eligible transcripts
 //
 // State is closure-scoped inside initAutoDream() rather than module-level
 // (tests call initAutoDream() in beforeEach for a fresh closure).
 
+import { realpath } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import type { REPLHookContext } from '../../utils/hooks/postSamplingHooks.js'
 import {
   createCacheSafeParams,
@@ -25,19 +27,24 @@ import type { ToolUseContext } from '../../Tool.js'
 import { logEvent } from '../analytics/index.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import { isAutoMemoryEnabled, getAutoMemPath } from '../../memdir/paths.js'
+import { collectMemoryMarkdown } from '../../memdir/memoryScan.js'
+import { ENTRYPOINT_NAME } from '../../memdir/memdir.js'
+import { createChildAbortController } from '../../utils/abortController.js'
 import { isAutoDreamEnabled } from './config.js'
 import { getProjectDir } from '../../utils/sessionStorage.js'
 import {
   getOriginalCwd,
+  getProjectRoot,
   getKairosActive,
   getIsRemoteMode,
   getSessionId,
 } from '../../bootstrap/state.js'
-import { createAutoMemCanUseTool } from '../extractMemories/extractMemories.js'
+import { memoryForkTools } from '../extractMemories/extractMemories.js'
+import { MemoryWriteLog } from '../extractMemories/memoryWrites.js'
 import { buildConsolidationPrompt } from './consolidationPrompt.js'
+import { type DreamSession, hasDreamCandidates, selectDreamSessions } from './dreamSessions.js'
 import {
   readLastConsolidatedAt,
-  listSessionsTouchedSince,
   tryAcquireConsolidationLock,
   rollbackConsolidationLock,
   completeConsolidationLock,
@@ -47,10 +54,8 @@ import {
   addDreamTurn,
   completeDreamTask,
   failDreamTask,
-  isDreamTask,
+  DreamTask,
 } from '../../tasks/DreamTask/DreamTask.js'
-import { FILE_EDIT_TOOL_NAME } from '../../tools/FileEditTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from '../../tools/FileWriteTool/prompt.js'
 
 // Scan throttle: when time-gate passes but session-gate doesn't, the lock
 // mtime doesn't advance, so the time-gate keeps passing every turn.
@@ -122,15 +127,22 @@ let runner:
  */
 export function initAutoDream(): void {
   let lastSessionScanAt = 0
+  let lastMemoryRoot: string | undefined
 
   runner = async function runAutoDream(context, appendSystemMessage) {
+    const parent = context.toolUseContext.abortController
+    if (parent.signal.aborted || context.toolUseContext.agentId) return
+    const session = getSessionId()
+    const project = getProjectRoot()
     const cfg = getConfig()
     const force = isForced()
     if (!force && !isGateOpen()) return
 
     // --- Time gate ---
     let lastAt: number
+    let memoryRoot: string
     try {
+      memoryRoot = getAutoMemPath()
       lastAt = await readLastConsolidatedAt()
     } catch (e: unknown) {
       logForDebugging(
@@ -140,47 +152,35 @@ export function initAutoDream(): void {
     }
     const hoursSince = (Date.now() - lastAt) / 3_600_000
     if (!force && hoursSince < cfg.minHours) return
+    const sameProject = () => getSessionId() === session &&
+      getProjectRoot() === project && getAutoMemPath() === memoryRoot
 
     // --- Scan throttle ---
     const sinceScanMs = Date.now() - lastSessionScanAt
-    if (!force && sinceScanMs < SESSION_SCAN_INTERVAL_MS) {
+    if (!force && lastMemoryRoot === memoryRoot && sinceScanMs < SESSION_SCAN_INTERVAL_MS) {
       logForDebugging(
         `[autoDream] scan throttle — time-gate passed but last scan was ${Math.round(sinceScanMs / 1000)}s ago`,
       )
       return
     }
+    lastMemoryRoot = memoryRoot
     lastSessionScanAt = Date.now()
 
     // --- Session gate ---
-    let sessionIds: string[]
-    try {
-      sessionIds = await listSessionsTouchedSince(lastAt)
-    } catch (e: unknown) {
-      logForDebugging(
-        `[autoDream] listSessionsTouchedSince failed: ${(e as Error).message}`,
-      )
-      return
-    }
-    // Exclude the current session (its mtime is always recent).
-    const currentSession = getSessionId()
-    sessionIds = sessionIds.filter(id => id !== currentSession)
-    if (!force && sessionIds.length < cfg.minSessions) {
-      logForDebugging(
-        `[autoDream] skip — ${sessionIds.length} sessions since last consolidation, need ${cfg.minSessions}`,
-      )
-      return
-    }
+    if (!force && !(await hasDreamCandidates(lastAt, cfg.minSessions, parent.signal))) return
+    if (parent.signal.aborted || !sameProject()) return
 
     // --- Lock ---
     // Under force, skip acquire entirely — use the existing mtime so
     // kill's rollback is a no-op (rewinds to where it already is).
     // The lock file stays untouched; next non-force turn sees it as-is.
+    const abortController = createChildAbortController(parent)
     let priorMtime: number | null
     if (force) {
       priorMtime = lastAt
     } else {
       try {
-        priorMtime = await tryAcquireConsolidationLock()
+        priorMtime = await tryAcquireConsolidationLock(abortController, lastAt)
       } catch (e: unknown) {
         logForDebugging(
           `[autoDream] lock acquire failed: ${(e as Error).message}`,
@@ -190,64 +190,70 @@ export function initAutoDream(): void {
       if (priorMtime === null) return
     }
 
-    logForDebugging(
-      `[autoDream] firing — ${hoursSince.toFixed(1)}h since last, ${sessionIds.length} sessions to review`,
-    )
-    logEvent('tengu_auto_dream_fired', {
-      hours_since: Math.round(hoursSince),
-      sessions_since: sessionIds.length,
-    })
-
     const setAppState =
       context.toolUseContext.setAppStateForTasks ??
       context.toolUseContext.setAppState
-    const abortController = new AbortController()
-    const taskId = registerDreamTask(setAppState, {
-      sessionsReviewing: sessionIds.length,
-      priorMtime,
-      abortController,
-    })
-
+    const { signal } = abortController
+    const current = () => !signal.aborted && sameProject()
+    const selected = new Map<string, DreamSession>()
+    const writes = new MemoryWriteLog('fork', selected)
+    let taskId: string | undefined
+    let completed = false
     try {
-      const memoryRoot = getAutoMemPath()
-      const transcriptDir = getProjectDir(getOriginalCwd())
-      // Tool constraints note goes in `extra`, not the shared prompt body —
-      // manual /dream runs in the main loop with normal permissions and this
-      // would be misleading there.
-      const extra = `
-
-**Tool constraints for this run:** Bash is restricted to read-only commands (\`ls\`, \`find\`, \`grep\`, \`cat\`, \`stat\`, \`wc\`, \`head\`, \`tail\`, and similar). Anything that writes, redirects to a file, or modifies state will be denied. Plan your exploration with this in mind — no need to probe.
-
-Sessions since last consolidation (${sessionIds.length}):
-${sessionIds.map(id => `- ${id}`).join('\n')}`
-      const prompt = buildConsolidationPrompt(memoryRoot, transcriptDir, extra)
+      if (!current()) return
+      // Success records the lock's acquisition time. Enumerate *after* that
+      // boundary so arrivals during preflight cannot fall between two scans.
+      const sessions = await selectDreamSessions(priorMtime, signal)
+      if (!current() || (!force && sessions.length < cfg.minSessions)) return
+      const memories = await collectMemoryMarkdown(await realpath(memoryRoot), {
+        limit: 200,
+        signal,
+      })
+      // Files at the start of a long scan may already have changed.
+      for (const candidate of sessions) {
+        if (signal.aborted) return
+        if (await candidate.isCurrent()) selected.set(candidate.path, candidate)
+      }
+      if (!force && selected.size < cfg.minSessions) return
+      if (!current()) return
+      const prompt = buildConsolidationPrompt(memoryRoot, getProjectDir(getOriginalCwd()), '', {
+        memories: memories.map(file => join(memoryRoot, file.relativePath)),
+        transcripts: [...selected.keys()],
+      })
+      const tools = memoryForkTools(context.toolUseContext.options, memoryRoot, {
+        current,
+        writes,
+        canReadTranscript: async path => selected.get(path)?.isCurrent().catch(() => false) ?? false,
+      })
+      taskId = registerDreamTask(setAppState, {
+        sessionsReviewing: selected.size,
+        priorMtime,
+        abortController,
+      })
+      logEvent('tengu_auto_dream_fired', {
+        hours_since: Math.round(hoursSince),
+        sessions_since: selected.size,
+      })
 
       const result = await runForkedAgent({
         promptMessages: [createUserMessage({ content: prompt })],
         cacheSafeParams: createCacheSafeParams(context),
-        canUseTool: createAutoMemCanUseTool(memoryRoot),
+        canUseTool: tools.canUseTool,
         querySource: 'auto_dream',
         forkLabel: 'auto_dream',
         skipTranscript: true,
-        overrides: { abortController },
-        onMessage: makeDreamProgressWatcher(taskId, setAppState),
+        overrides: { ...tools.overrides, abortController },
+        onMessage: writes.watchFork(context.messages, signal, makeDreamProgressWatcher(taskId, setAppState)),
       })
 
-      await completeConsolidationLock()
-      completeDreamTask(taskId, setAppState)
-      // Inline completion summary in the main transcript (same surface as
-      // extractMemories's "Saved N memories" message).
-      const dreamState = context.toolUseContext.getAppState().tasks?.[taskId]
-      if (
-        appendSystemMessage &&
-        isDreamTask(dreamState) &&
-        dreamState.filesTouched.length > 0
-      ) {
-        appendSystemMessage({
-          ...createMemorySavedMessage(dreamState.filesTouched),
-          verb: 'Improved',
-        })
+      if (!current()) return
+      if (writes.incomplete) throw new Error('Memory consolidation did not finish')
+      if (!force && !(await completeConsolidationLock(abortController))) {
+        throw new Error('Consolidation stamp changed before completion')
       }
+      if (!current()) return
+      completed = true
+      completeDreamTask(taskId, setAppState)
       logForDebugging(
         `[autoDream] completed — cache: read=${result.totalUsage.cache_read_input_tokens} created=${result.totalUsage.cache_creation_input_tokens}`,
       )
@@ -255,21 +261,32 @@ ${sessionIds.map(id => `- ${id}`).join('\n')}`
         cache_read: result.totalUsage.cache_read_input_tokens,
         cache_created: result.totalUsage.cache_creation_input_tokens,
         output: result.totalUsage.output_tokens,
-        sessions_reviewed: sessionIds.length,
+        sessions_reviewed: selected.size,
       })
     } catch (e: unknown) {
-      // If the user killed from the bg-tasks dialog, DreamTask.kill already
-      // aborted, rolled back the lock, and set status=killed. Don't overwrite
-      // or double-rollback.
-      if (abortController.signal.aborted) {
-        logForDebugging('[autoDream] aborted by user')
-        return
-      }
+      if (signal.aborted || completed) return
       logForDebugging(`[autoDream] fork failed: ${(e as Error).message}`)
       logEvent('tengu_auto_dream_failed', {})
-      failDreamTask(taskId, setAppState)
-      // Rewind mtime so time-gate passes again. Scan throttle is the backoff.
-      await rollbackConsolidationLock(priorMtime)
+    } finally {
+      if (!completed) {
+        try {
+          if (taskId && signal.aborted) {
+            // A parent abort and the task dialog share the same idempotent stop.
+            await DreamTask.kill(taskId, setAppState)
+          } else if (taskId) {
+            failDreamTask(taskId, setAppState)
+          }
+        } finally {
+          // The task may already have left the store during a session switch.
+          if (!force) await rollbackConsolidationLock(priorMtime, abortController)
+        }
+      }
+    }
+
+    // Successful edits are real even when another topic needs a later retry.
+    const topics = writes.paths.filter(path => basename(path) !== ENTRYPOINT_NAME)
+    if (topics.length && current()) {
+      appendSystemMessage?.({ ...createMemorySavedMessage(topics), verb: 'Improved' })
     }
   }
 }
@@ -277,38 +294,31 @@ ${sessionIds.map(id => `- ${id}`).join('\n')}`
 /**
  * Watch the forked agent's messages. For each assistant turn, extracts any
  * text blocks (the agent's reasoning/summary — what the user wants to see)
- * and collapses tool_use blocks to a count. Edit/Write file_paths are
- * collected for phase-flip + the inline completion message.
+ * and collapses tool_use blocks to a count. Only a paired tool result
+ * can change the phase or add a file to the completion message.
  */
 function makeDreamProgressWatcher(
   taskId: string,
   setAppState: import('../../Task.js').SetAppState,
-): (msg: Message) => void {
-  return msg => {
+): (msg: Message, paths: string[]) => void {
+  return (msg, paths) => {
+    if (paths.length) {
+      addDreamTurn(taskId, { text: '', toolUseCount: 0 }, paths, setAppState)
+    }
     if (msg.type !== 'assistant') return
     let text = ''
     let toolUseCount = 0
-    const touchedPaths: string[] = []
     for (const block of msg.message.content) {
       if (block.type === 'text') {
         text += block.text
       } else if (block.type === 'tool_use') {
         toolUseCount++
-        if (
-          block.name === FILE_EDIT_TOOL_NAME ||
-          block.name === FILE_WRITE_TOOL_NAME
-        ) {
-          const input = block.input as { file_path?: unknown }
-          if (typeof input.file_path === 'string') {
-            touchedPaths.push(input.file_path)
-          }
-        }
       }
     }
     addDreamTurn(
       taskId,
       { text: text.trim(), toolUseCount },
-      touchedPaths,
+      [],
       setAppState,
     )
   }
@@ -316,11 +326,16 @@ function makeDreamProgressWatcher(
 
 /**
  * Entry point from stopHooks. No-op until initAutoDream() has been called.
- * Per-turn cost when enabled: one GB cache read + one stat.
+ * The time gate runs before any session scan.
  */
 export async function executeAutoDream(
   context: REPLHookContext,
   appendSystemMessage?: AppendSystemMessageFn,
 ): Promise<void> {
-  await runner?.(context, appendSystemMessage)
+  try {
+    await runner?.(context, appendSystemMessage)
+  } catch (error) {
+    // A changed project or a disposed UI must not reject the turn-end hook.
+    logForDebugging(`[autoDream] stopped: ${error}`)
+  }
 }

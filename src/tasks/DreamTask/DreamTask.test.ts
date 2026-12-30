@@ -9,6 +9,7 @@ import type { SessionId } from '../../types/ids.js'
 import { drainSdkEvents } from '../../utils/sdkEventQueue.js'
 import {
   DreamTask,
+  addDreamTurn,
   completeDreamTask,
   failDreamTask,
   registerDreamTask,
@@ -42,6 +43,23 @@ afterEach(() => {
 })
 
 describe('DreamTask SDK events', () => {
+  test('late dream callbacks preserve the terminal task and emit no second SDK event', () => {
+    const harness = makeTaskHarness()
+    const id = registerDreamTask(harness.setAppState, {
+      sessionsReviewing: 5,
+      priorMtime: 0,
+      abortController: new AbortController(),
+    })
+    completeDreamTask(id, harness.setAppState)
+    const completed = harness.state.tasks[id]
+    drainSdkEvents()
+    addDreamTurn(id, { text: 'late', toolUseCount: 1 }, ['late.md'], harness.setAppState)
+    failDreamTask(id, harness.setAppState)
+    completeDreamTask(id, harness.setAppState)
+    expect(harness.state.tasks[id]).toEqual(completed)
+    expect(drainSdkEvents()).toEqual([])
+  })
+
   test('emits a terminal SDK bookend when auto-dream completes', () => {
     const harness = makeTaskHarness()
     const taskId = registerDreamTask(harness.setAppState, {

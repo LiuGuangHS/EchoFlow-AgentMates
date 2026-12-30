@@ -1,6 +1,6 @@
 /**
  * Extracts durable memories from the current session transcript
- * and writes them to the auto-memory directory (~/.claude/projects/<path>/memory/).
+ * and writes them to the project's selected auto-memory directory.
  *
  * It runs once at the end of each complete query loop (when the model produces
  * a final response with no tool calls) via handleStopHooks in stopHooks.ts.
@@ -14,8 +14,9 @@
  */
 
 import { feature } from 'bun:bundle'
-import { basename } from 'path'
-import { getIsRemoteMode } from '../../bootstrap/state.js'
+import { realpath, stat } from 'node:fs/promises'
+import { basename, normalize, sep } from 'node:path'
+import { getIsRemoteMode, getProjectRoot, getSessionId } from '../../bootstrap/state.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import { ENTRYPOINT_NAME } from '../../memdir/memdir.js'
 import {
@@ -27,22 +28,19 @@ import {
   isAutoMemoryEnabled,
   isAutoMemPath,
 } from '../../memdir/paths.js'
-import type { Tool } from '../../Tool.js'
-import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
+import type { Tool, ToolUseContext } from '../../Tool.js'
 import { FILE_EDIT_TOOL_NAME } from '../../tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from '../../tools/FileReadTool/prompt.js'
 import { FILE_WRITE_TOOL_NAME } from '../../tools/FileWriteTool/prompt.js'
-import { GLOB_TOOL_NAME } from '../../tools/GlobTool/prompt.js'
 import { GREP_TOOL_NAME } from '../../tools/GrepTool/prompt.js'
-import { REPL_TOOL_NAME } from '../../tools/REPLTool/constants.js'
+import { isReplModeEnabled, REPL_TOOL_NAME } from '../../tools/REPLTool/constants.js'
 import type {
-  AssistantMessage,
   Message,
   SystemLocalCommandMessage,
   SystemMessage,
 } from '../../types/message.js'
-import { createAbortController } from '../../utils/abortController.js'
-import { count, uniq } from '../../utils/array.js'
+import { createChildAbortController } from '../../utils/abortController.js'
+import { count } from '../../utils/array.js'
 import { logForDebugging } from '../../utils/debug.js'
 import {
   createCacheSafeParams,
@@ -56,6 +54,7 @@ import {
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import { logEvent } from '../analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../analytics/metadata.js'
+import { MemoryWriteLog } from './memoryWrites.js'
 import {
   buildExtractAutoOnlyPrompt,
   buildExtractCombinedPrompt,
@@ -79,72 +78,10 @@ function isModelVisibleMessage(message: Message): boolean {
   return message.type === 'user' || message.type === 'assistant'
 }
 
-function countModelVisibleMessagesSince(
-  messages: Message[],
-  sinceUuid: string | undefined,
-): number {
-  if (sinceUuid === null || sinceUuid === undefined) {
-    return count(messages, isModelVisibleMessage)
-  }
-
-  let foundStart = false
-  let n = 0
-  for (const message of messages) {
-    if (!foundStart) {
-      if (message.uuid === sinceUuid) {
-        foundStart = true
-      }
-      continue
-    }
-    if (isModelVisibleMessage(message)) {
-      n++
-    }
-  }
-  // If sinceUuid was not found (e.g., removed by context compaction),
-  // fall back to counting all model-visible messages rather than returning 0
-  // which would permanently disable extraction for the rest of the session.
-  if (!foundStart) {
-    return count(messages, isModelVisibleMessage)
-  }
-  return n
-}
-
-/**
- * Returns true if any assistant message after the cursor UUID contains a
- * Write/Edit tool_use block targeting an auto-memory path.
- *
- * The main agent's prompt has full save instructions — when it writes
- * memories, the forked extraction is redundant. runExtraction skips the
- * agent and advances the cursor past this range, making the main agent
- * and the background agent mutually exclusive per turn.
- */
-function hasMemoryWritesSince(
-  messages: Message[],
-  sinceUuid: string | undefined,
-): boolean {
-  let foundStart = sinceUuid === undefined
-  for (const message of messages) {
-    if (!foundStart) {
-      if (message.uuid === sinceUuid) {
-        foundStart = true
-      }
-      continue
-    }
-    if (message.type !== 'assistant') {
-      continue
-    }
-    const content = (message as AssistantMessage).message.content
-    if (!Array.isArray(content)) {
-      continue
-    }
-    for (const block of content) {
-      const filePath = getWrittenFilePath(block)
-      if (filePath !== undefined && isAutoMemPath(filePath)) {
-        return true
-      }
-    }
-  }
-  return false
+function hasMemoryWritesSince(messages: Message[]): boolean {
+  const writes = new MemoryWriteLog('conversation')
+  for (const message of messages) writes.observe(message)
+  return !writes.incomplete && writes.paths.length > 0
 }
 
 // ============================================================================
@@ -163,109 +100,82 @@ function denyAutoMemTool(tool: Tool, reason: string) {
   }
 }
 
-/**
- * Creates a canUseTool function that allows Read/Grep/Glob (unrestricted),
- * read-only Bash commands, and Edit/Write only for paths within the
- * auto-memory directory. Shared by extractMemories and autoDream.
- */
-export function createAutoMemCanUseTool(memoryDir: string): CanUseToolFn {
-  return async (tool: Tool, input: Record<string, unknown>) => {
-    // Allow REPL — when REPL mode is enabled (ant-default), primitive tools
-    // are hidden from the tool list so the forked agent calls REPL instead.
-    // REPL's VM context re-invokes this canUseTool for each inner primitive
-    // (toolWrappers.ts createToolWrapper), so the Read/Bash/Edit/Write checks
-    // below still gate the actual file and shell operations. Giving the fork a
-    // different tool list would break prompt cache sharing (tools are part of
-    // the cache key — see CacheSafeParams in forkedAgent.ts).
-    if (tool.name === REPL_TOOL_NAME) {
-      return { behavior: 'allow' as const, updatedInput: input }
-    }
+type MemoryAccess = {
+  current(): boolean
+  writes?: MemoryWriteLog
+  canReadTranscript?(path: string): Promise<boolean>
+}
 
-    // Allow Read/Grep/Glob unrestricted — all inherently read-only
-    if (
-      tool.name === FILE_READ_TOOL_NAME ||
-      tool.name === GREP_TOOL_NAME ||
-      tool.name === GLOB_TOOL_NAME
-    ) {
-      return { behavior: 'allow' as const, updatedInput: input }
-    }
-
-    // Allow Bash only for commands that pass BashTool.isReadOnly.
-    // `tool` IS BashTool here — no static import needed.
-    if (tool.name === BASH_TOOL_NAME) {
-      const parsed = tool.inputSchema.safeParse(input)
-      if (parsed.success && tool.isReadOnly(parsed.data)) {
-        return { behavior: 'allow' as const, updatedInput: input }
-      }
-      return denyAutoMemTool(
-        tool,
-        'Only read-only shell commands are permitted in this context (ls, find, grep, cat, stat, wc, head, tail, and similar)',
-      )
-    }
-
-    if (
-      (tool.name === FILE_EDIT_TOOL_NAME ||
-        tool.name === FILE_WRITE_TOOL_NAME) &&
-      'file_path' in input
-    ) {
-      const filePath = input.file_path
-      if (typeof filePath === 'string' && isAutoMemPath(filePath)) {
-        return { behavior: 'allow' as const, updatedInput: input }
-      }
-    }
-
-    return denyAutoMemTool(
-      tool,
-      `only ${FILE_READ_TOOL_NAME}, ${GREP_TOOL_NAME}, ${GLOB_TOOL_NAME}, read-only ${BASH_TOOL_NAME}, and ${FILE_EDIT_TOOL_NAME}/${FILE_WRITE_TOOL_NAME} within ${memoryDir} are allowed`,
-    )
+// Background forks get an explicit file list. Directory searches and shell
+// commands cannot be limited to the verified transcripts in a shared slug.
+async function inMemoryScope(
+  memoryDir: string,
+  tool: Tool,
+  input: Record<string, unknown>,
+  access?: MemoryAccess,
+): Promise<boolean> {
+  if (tool.isMcp || tool.requiresUserInteraction?.() || (access && !access.current())) return false
+  // REPL checks the individual primitive through canUseTool again.
+  if (tool.name === REPL_TOOL_NAME) return isReplModeEnabled()
+  const reading = tool.name === FILE_READ_TOOL_NAME || tool.name === GREP_TOOL_NAME
+  if (!reading && tool.name !== FILE_EDIT_TOOL_NAME && tool.name !== FILE_WRITE_TOOL_NAME) return false
+  const value = tool.name === GREP_TOOL_NAME ? input.path : input.file_path
+  if (typeof value !== 'string' || value.trim() !== value || value.includes('\0')) return false
+  if (value.split(sep).includes('..')) return false
+  const file = normalize(value)
+  if (!file.startsWith(memoryDir)) {
+    return reading && !!access?.canReadTranscript && access.canReadTranscript(file)
+  }
+  if (!file.endsWith('.md') || !isAutoMemPath(file)) return false
+  try {
+    const entry = await stat(file)
+    return entry.isFile() && entry.nlink === 1 && (await realpath(file)).endsWith('.md')
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
   }
 }
 
-// ============================================================================
-// Extract file paths from agent output
-// ============================================================================
-
-/**
- * Extract file_path from a tool_use block's input, if present.
- * Returns undefined when the block is not an Edit/Write tool use or has no file_path.
- */
-function getWrittenFilePath(block: {
-  type: string
-  name?: string
-  input?: unknown
-}): string | undefined {
-  if (
-    block.type !== 'tool_use' ||
-    (block.name !== FILE_EDIT_TOOL_NAME && block.name !== FILE_WRITE_TOOL_NAME)
-  ) {
-    return undefined
+export function createAutoMemCanUseTool(
+  memoryDir: string,
+  access?: MemoryAccess,
+): CanUseToolFn {
+  return async (tool, input, context, _assistant, toolUseID, forced) => {
+    access?.writes?.setTarget(toolUseID, input)
+    if (context.abortController.signal.aborted || forced ||
+        !(await inMemoryScope(memoryDir, tool, input, access))) {
+      return denyAutoMemTool(tool, 'Use individual memory files and the listed read-only transcripts.')
+    }
+    const { checkRuleBasedPermissions } = await import('../../utils/permissions/permissions.js')
+    const blocked = await checkRuleBasedPermissions(tool, input, context)
+    if (blocked) return denyAutoMemTool(tool, blocked.message)
+    if (context.abortController.signal.aborted || (access && !access.current())) {
+      return denyAutoMemTool(tool, 'Memory task is no longer active.')
+    }
+    return { behavior: 'allow', updatedInput: input }
   }
-  const input = block.input
-  if (typeof input === 'object' && input !== null && 'file_path' in input) {
-    const fp = (input as { file_path: unknown }).file_path
-    return typeof fp === 'string' ? fp : undefined
-  }
-  return undefined
 }
 
-function extractWrittenPaths(agentMessages: Message[]): string[] {
-  const paths: string[] = []
-  for (const message of agentMessages) {
-    if (message.type !== 'assistant') {
-      continue
-    }
-    const content = (message as AssistantMessage).message.content
-    if (!Array.isArray(content)) {
-      continue
-    }
-    for (const block of content) {
-      const filePath = getWrittenFilePath(block)
-      if (filePath !== undefined) {
-        paths.push(filePath)
+export function memoryForkTools(
+  options: ToolUseContext['options'],
+  memoryDir: string,
+  access: MemoryAccess,
+) {
+  // Edit validates by reading its target before canUseTool. Apply the same
+  // scope there and to the final input after any PreToolUse rewrites.
+  const tools = options.tools.map((tool): Tool => ({
+    ...tool,
+    async validateInput(input, context) {
+      if (context.abortController.signal.aborted ||
+          !(await inMemoryScope(memoryDir, tool, input, access))) {
+        return { result: false, message: 'Outside background memory scope', errorCode: 1 }
       }
-    }
+      return tool.validateInput ? tool.validateInput(input, context) : { result: true }
+    },
+  }))
+  return {
+    canUseTool: createAutoMemCanUseTool(memoryDir, access),
+    overrides: { requireCanUseTool: true, options: { ...options, tools, refreshTools: undefined } },
   }
-  return uniq(paths)
 }
 
 // ============================================================================
@@ -275,6 +185,14 @@ function extractWrittenPaths(agentMessages: Message[]): string[] {
 type AppendSystemMessageFn = (
   msg: Exclude<SystemMessage, SystemLocalCommandMessage>,
 ) => void
+
+type ExtractionRequest = {
+  context: REPLHookContext
+  appendSystemMessage?: AppendSystemMessageFn
+  memoryDir: string
+  project: string
+  session: string
+}
 
 /** The active extractor function, set by initExtractMemories(). */
 let extractor:
@@ -302,9 +220,14 @@ export function initExtractMemories(): void {
    *  full trailing-run chain via runExtraction's recursive finally. */
   const inFlightExtractions = new Set<Promise<void>>()
 
-  /** UUID of the last message processed — cursor so each run only
-   *  considers messages added since the previous extraction. */
-  let lastMemoryMessageUuid: string | undefined
+  let cursor: {
+    session: string
+    project: string
+    memoryDir: string
+    uuid?: string
+    retry: boolean
+    turns: number
+  } | undefined
 
   /** One-shot flag: once we log that the gate is disabled, don't repeat. */
   let hasLoggedGateFailure = false
@@ -312,47 +235,36 @@ export function initExtractMemories(): void {
   /** True while runExtraction is executing — prevents overlapping runs. */
   let inProgress = false
 
-  /** Counts eligible turns since the last extraction run. Resets to 0 after each run. */
-  let turnsSinceLastExtraction = 0
-
   /** When a call arrives during an in-progress run, we stash the context here
    *  and run one trailing extraction after the current one finishes. */
-  let pendingContext:
-    | {
-        context: REPLHookContext
-        appendSystemMessage?: AppendSystemMessageFn
-      }
-    | undefined
+  let pendingContext: ExtractionRequest | undefined
 
   // --- Inner extraction logic ---
 
-  async function runExtraction({
-    context,
-    appendSystemMessage,
-    isTrailingRun,
-  }: {
-    context: REPLHookContext
-    appendSystemMessage?: AppendSystemMessageFn
-    isTrailingRun?: boolean
-  }): Promise<void> {
+  async function runExtraction(request: ExtractionRequest, isTrailingRun = false): Promise<void> {
+    const { context, appendSystemMessage, memoryDir, project, session } = request
     const { messages } = context
-    const memoryDir = getAutoMemPath()
-    const newMessageCount = countModelVisibleMessagesSince(
-      messages,
-      lastMemoryMessageUuid,
-    )
+    const parent = context.toolUseContext.abortController
+    const sameProject = () => session === getSessionId() &&
+      project === getProjectRoot() && memoryDir === getAutoMemPath()
+    if (parent.signal.aborted || !sameProject()) return
+    if (!cursor || cursor.session !== session || cursor.project !== project || cursor.memoryDir !== memoryDir) {
+      cursor = { session, project, memoryDir, retry: false, turns: 0 }
+    }
+    const previous = cursor.uuid
+    const index = previous ? messages.findIndex(message => message.uuid === previous) : -1
+    const range = index < 0 ? messages : messages.slice(index + 1)
+    const newMessageCount = count(range, isModelVisibleMessage)
+    if (!newMessageCount) return
 
-    // Mutual exclusion: when the main agent wrote memories, skip the
-    // forked agent and advance the cursor past this range so the next
-    // extraction only considers messages after the main agent's write.
-    if (hasMemoryWritesSince(messages, lastMemoryMessageUuid)) {
+    // Compaction can retain older writes while dropping our exact cursor.
+    // Those writes cannot acknowledge the new range, nor can a later direct
+    // write acknowledge a fork that only partially succeeded.
+    if (!cursor.retry && (!previous || index >= 0) && hasMemoryWritesSince(range)) {
       logForDebugging(
         '[extractMemories] skipping — conversation already wrote to memory files',
       )
-      const lastMessage = messages.at(-1)
-      if (lastMessage?.uuid) {
-        lastMemoryMessageUuid = lastMessage.uuid
-      }
+      cursor.uuid = messages.at(-1)?.uuid
       logEvent('tengu_extract_memories_skipped_direct_write', {
         message_count: newMessageCount,
       })
@@ -368,25 +280,27 @@ export function initExtractMemories(): void {
       false,
     )
 
-    const canUseTool = createAutoMemCanUseTool(memoryDir)
-    const cacheSafeParams = createCacheSafeParams(context)
-
     // Only run extraction every N eligible turns (tengu_bramble_lintel, default 1).
     // Trailing extractions (from stashed contexts) skip this check since they
     // process already-committed work that should not be throttled.
     if (!isTrailingRun) {
-      turnsSinceLastExtraction++
+      cursor.turns++
       if (
-        turnsSinceLastExtraction <
+        cursor.turns <
         (getFeatureValue_CACHED_MAY_BE_STALE('tengu_bramble_lintel', null) ?? 1)
       ) {
         return
       }
     }
-    turnsSinceLastExtraction = 0
+    cursor.turns = 0
+    cursor.retry = true
 
     inProgress = true
     const startTime = Date.now()
+    const writes = new MemoryWriteLog('fork')
+    const abortController = createChildAbortController(parent)
+    const { signal } = abortController
+    const current = () => !signal.aborted && sameProject()
     try {
       logForDebugging(
         `[extractMemories] starting — ${newMessageCount} new messages, memoryDir=${memoryDir}`,
@@ -396,8 +310,9 @@ export function initExtractMemories(): void {
       // a turn on `ls`. Reuses findRelevantMemories' frontmatter scan.
       // Placed after the throttle gate so skipped turns don't pay the scan cost.
       const existingMemories = formatMemoryManifest(
-        await scanMemoryFiles(memoryDir, createAbortController().signal),
+        await scanMemoryFiles(memoryDir, signal),
       )
+      if (!current()) return
 
       const userPrompt =
         feature('TEAMMEM') && teamMemoryEnabled
@@ -412,10 +327,13 @@ export function initExtractMemories(): void {
               skipIndex,
             )
 
+      const tools = memoryForkTools(context.toolUseContext.options, memoryDir, { current, writes })
       const result = await runForkedAgent({
         promptMessages: [createUserMessage({ content: userPrompt })],
-        cacheSafeParams,
-        canUseTool,
+        cacheSafeParams: createCacheSafeParams(context),
+        canUseTool: tools.canUseTool,
+        overrides: { ...tools.overrides, abortController },
+        onMessage: writes.watchFork(context.messages, signal),
         querySource: 'extract_memories',
         forkLabel: 'extract_memories',
         // The extractMemories subagent does not need to record to transcript.
@@ -424,17 +342,33 @@ export function initExtractMemories(): void {
         // Well-behaved extractions complete in 2-4 turns (read → write).
         // A hard cap prevents verification rabbit-holes from burning turns.
         maxTurns: 5,
+      }).catch((error): undefined => {
+        // A subsequent stream error cannot undo already confirmed writes.
+        logForDebugging(`[extractMemories] fork failed: ${error}`)
+        return undefined
       })
 
-      // Advance the cursor only after a successful run. If the agent errors
-      // out (caught below), the cursor stays put so those messages are
-      // reconsidered on the next extraction.
-      const lastMessage = messages.at(-1)
-      if (lastMessage?.uuid) {
-        lastMemoryMessageUuid = lastMessage.uuid
+      if (!current()) return
+      const writtenPaths = writes.paths
+      // The index is a mechanical update, not a separate saved topic.
+      const memoryPaths = writtenPaths.filter(p => basename(p) !== ENTRYPOINT_NAME)
+      const teamCount = feature('TEAMMEM')
+        ? count(memoryPaths, teamMemPaths!.isTeamMemPath)
+        : 0
+      if (result && !writes.incomplete) {
+        cursor.uuid = messages.at(-1)?.uuid
+        cursor.retry = false
+      }
+      if (memoryPaths.length > 0) {
+        const msg = createMemorySavedMessage(memoryPaths)
+        if (feature('TEAMMEM')) msg.teamCount = teamCount
+        appendSystemMessage?.(msg)
+      }
+      if (!result || writes.incomplete) {
+        logEvent('tengu_extract_memories_error', { duration_ms: Date.now() - startTime })
+        return
       }
 
-      const writtenPaths = extractWrittenPaths(result.messages)
       const turnCount = count(result.messages, m => m.type === 'assistant')
 
       const totalInput =
@@ -460,15 +394,6 @@ export function initExtractMemories(): void {
         logForDebugging('[extractMemories] no memories saved this run')
       }
 
-      // Index file updates are mechanical — the agent touches MEMORY.md to add
-      // a topic link, but the user-visible "memory" is the topic file itself.
-      const memoryPaths = writtenPaths.filter(
-        p => basename(p) !== ENTRYPOINT_NAME,
-      )
-      const teamCount = feature('TEAMMEM')
-        ? count(memoryPaths, teamMemPaths!.isTeamMemPath)
-        : 0
-
       // Log extraction event with usage from the forked agent
       logEvent('tengu_extract_memories_extraction', {
         input_tokens: result.totalUsage.input_tokens,
@@ -487,15 +412,8 @@ export function initExtractMemories(): void {
       logForDebugging(
         `[extractMemories] writtenPaths=${writtenPaths.length} memoryPaths=${memoryPaths.length} appendSystemMessage defined=${appendSystemMessage != null}`,
       )
-      if (memoryPaths.length > 0) {
-        const msg = createMemorySavedMessage(memoryPaths)
-        if (feature('TEAMMEM')) {
-          msg.teamCount = teamCount
-        }
-        appendSystemMessage?.(msg)
-      }
     } catch (error) {
-      // Extraction is best-effort — log but don't notify on error
+      // Extraction is best-effort and must not interrupt the main turn.
       logForDebugging(`[extractMemories] error: ${error}`)
       logEvent('tengu_extract_memories_error', {
         duration_ms: Date.now() - startTime,
@@ -513,11 +431,7 @@ export function initExtractMemories(): void {
         logForDebugging(
           '[extractMemories] running trailing extraction for stashed context',
         )
-        await runExtraction({
-          context: trailing.context,
-          appendSystemMessage: trailing.appendSystemMessage,
-          isTrailingRun: true,
-        })
+        await runExtraction(trailing, true)
       }
     }
   }
@@ -547,10 +461,17 @@ export function initExtractMemories(): void {
     }
 
     // Skip in remote mode
-    if (getIsRemoteMode()) {
+    if (getIsRemoteMode() || context.toolUseContext.abortController.signal.aborted) {
       return
     }
 
+    const request = {
+      context: { ...context, messages: context.messages.slice() },
+      appendSystemMessage,
+      memoryDir: getAutoMemPath(),
+      project: getProjectRoot(),
+      session: getSessionId(),
+    }
     // If an extraction is already in progress, stash this context for a
     // trailing run (overwrites any previously stashed context — only the
     // latest matters since it has the most messages).
@@ -559,15 +480,18 @@ export function initExtractMemories(): void {
         '[extractMemories] extraction in progress — stashing for trailing run',
       )
       logEvent('tengu_extract_memories_coalesced', {})
-      pendingContext = { context, appendSystemMessage }
+      pendingContext = request
       return
     }
 
-    await runExtraction({ context, appendSystemMessage })
+    await runExtraction(request)
   }
 
   extractor = async (context, appendSystemMessage) => {
-    const p = executeExtractMemoriesImpl(context, appendSystemMessage)
+    const p = executeExtractMemoriesImpl(context, appendSystemMessage).catch(error => {
+      // Project selection can change before a queued turn enters the fork.
+      logForDebugging(`[extractMemories] skipped: ${error}`)
+    })
     inFlightExtractions.add(p)
     try {
       await p

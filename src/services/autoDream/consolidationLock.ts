@@ -6,14 +6,15 @@
 // like memory does, and so it's writable even when the memory path comes
 // from an env/settings override whose parent may not be.
 
-import { mkdir, readFile, stat, unlink, utimes, writeFile } from 'fs/promises'
-import { join } from 'path'
-import { getOriginalCwd } from '../../bootstrap/state.js'
+import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
+import { lstat, mkdir, open, rename, rm, unlink } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { getAutoMemPath } from '../../memdir/paths.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isProcessRunning } from '../../utils/genericProcessUtils.js'
-import { listCandidates } from '../../utils/listSessionsImpl.js'
-import { getProjectDir } from '../../utils/sessionStorage.js'
+import { assertHeld, lock, replaceLockedFile, withLease } from '../../utils/lockfile.js'
+import { selectDreamSessions } from './dreamSessions.js'
 
 const LOCK_FILE = '.consolidate-lock'
 
@@ -36,20 +37,91 @@ function lockPath(): string {
   return join(getAutoMemPath(), LOCK_FILE)
 }
 
+// A stopped task may finish after a manual consolidation or another attempt
+// from this same process. Bind its controller to the exact stamp it acquired.
+const owners = new WeakMap<AbortController, { path: string; identity: string }>()
+
+async function readStamp(path: string) {
+  const entry = await lstat(path, { bigint: true }).catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    return undefined
+  })
+  if (!entry) return
+  if (!entry.isFile() || entry.nlink !== 1n) throw new Error('Invalid consolidation stamp')
+  const flags = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK
+  const handle = await open(path, constants.O_RDONLY | flags)
+  try {
+    const file = await handle.stat({ bigint: true })
+    if (entry.dev !== file.dev || entry.ino !== file.ino || file.nlink !== 1n || file.size > 256n) {
+      throw new Error('Consolidation stamp changed while opening')
+    }
+    const raw = (await handle.readFile('utf8')).trim()
+    const attempt = parseInProgressLock(raw)
+    const pid = attempt?.pid ?? (raw ? Number(raw) : undefined)
+    if (!attempt && raw && (!/^\d+$/.test(raw) || !Number.isSafeInteger(pid))) {
+      throw new Error('Unknown consolidation stamp')
+    }
+    return {
+      identity: `${file.dev}:${file.ino}:${file.ctimeNs}`,
+      time: Number(file.mtimeNs) / 1e6,
+      pid,
+      attempt,
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+type Stamp = Awaited<ReturnType<typeof readStamp>>
+
+function hasLiveHolder(stamp: Stamp): boolean {
+  return !!stamp?.pid && Date.now() - stamp.time < HOLDER_STALE_MS && isProcessRunning(stamp.pid)
+}
+
+// Serialize short stamp mutations, never the model call. Recheck the selected
+// project after waiting for a concurrent manual or automatic update.
+async function changeStamp<T>(update: (path: string, stamp: Stamp) => Promise<T>): Promise<T> {
+  const path = lockPath()
+  await mkdir(dirname(path), { recursive: true })
+  return withLease(
+    onCompromised => lock(path, {
+      realpath: false, onCompromised, retries: { retries: 5, minTimeout: 10, maxTimeout: 100 },
+    }),
+    async () => {
+      if (path !== lockPath()) throw new Error('Memory directory changed during consolidation')
+      return update(path, await readStamp(path))
+    },
+  )
+}
+
+// Publish the body and its timestamp together. An interruption between a
+// truncate and utimes would otherwise look like a recent successful dream.
+async function publishTime(path: string, time: number, signal?: AbortSignal) {
+  const temporary = path + '.' + randomUUID() + '.tmp'
+  const handle = await open(temporary, 'wx', 0o600)
+  try {
+    try {
+      await handle.utimes(time / 1000, time / 1000)
+    } finally {
+      await handle.close()
+    }
+    assertHeld()
+    signal?.throwIfAborted()
+    await rename(temporary, path)
+  } finally {
+    await rm(temporary, { force: true })
+  }
+}
+
 /**
  * mtime of the lock file = lastConsolidatedAt. 0 if absent.
  * Only explicitly marked attempts can be identified as interrupted. A legacy
  * dead PID may represent a successful run, so its timestamp stays authoritative.
  */
 export async function readLastConsolidatedAt(): Promise<number> {
-  try {
-    const [s, raw] = await Promise.all([stat(lockPath()), readFile(lockPath(), 'utf8')])
-    const attempt = parseInProgressLock(raw)
-    if (attempt && !isProcessRunning(attempt.pid)) return attempt.priorMtime
-    return s.mtimeMs
-  } catch {
-    return 0
-  }
+  const stamp = await readStamp(lockPath())
+  if (stamp?.attempt && !hasLiveHolder(stamp)) return stamp.attempt.priorMtime
+  return stamp?.time ?? 0
 }
 
 /**
@@ -60,101 +132,68 @@ export async function readLastConsolidatedAt(): Promise<number> {
  *   Failure → rollbackConsolidationLock(priorMtime) rewinds mtime.
  *   Crash   → mtime stuck, dead PID → next process reclaims.
  */
-export async function tryAcquireConsolidationLock(): Promise<number | null> {
-  const path = lockPath()
+export async function tryAcquireConsolidationLock(
+  owner?: AbortController,
+  scannedSince?: number,
+): Promise<number | null> {
+  return changeStamp(async (path, stamp) => {
+    if (hasLiveHolder(stamp)) return null
+    const prior = stamp?.attempt?.priorMtime ?? stamp?.time ?? 0
+    if (scannedSince !== undefined && prior !== scannedSince) return null
+    owner?.signal.throwIfAborted()
+    await replaceLockedFile(path, `${process.pid} auto-dream-v1 ${prior}`)
+    const acquired = await readStamp(path)
+    if (acquired?.attempt?.pid !== process.pid || acquired.attempt.priorMtime !== prior) return null
+    if (owner) owners.set(owner, { path, identity: acquired.identity })
+    return prior
+  })
+}
 
-  let mtimeMs: number | undefined
-  let holderPid: number | undefined
-  let priorMtime = 0
-  try {
-    const [s, raw] = await Promise.all([stat(path), readFile(path, 'utf8')])
-    mtimeMs = s.mtimeMs
-    // Upgrade lazily on acquisition; never reinterpret a legacy PID as failure.
-    priorMtime = parseInProgressLock(raw)?.priorMtime ?? s.mtimeMs
-    const parsed = parseInt(raw.trim(), 10)
-    holderPid = Number.isFinite(parsed) ? parsed : undefined
-  } catch {
-    // ENOENT — no prior lock.
-  }
+function ownsStamp(path: string, stamp: Stamp, owner?: AbortController) {
+  if (!owner) return stamp?.attempt?.pid === process.pid
+  const held = owners.get(owner)
+  return held?.path === path && held.identity === stamp?.identity
+}
 
-  if (mtimeMs !== undefined && Date.now() - mtimeMs < HOLDER_STALE_MS) {
-    if (holderPid !== undefined && isProcessRunning(holderPid)) {
-      logForDebugging(
-        `[autoDream] lock held by live PID ${holderPid} (mtime ${Math.round((Date.now() - mtimeMs) / 1000)}s ago)`,
-      )
-      return null
+/** A lost or unwritable stamp cannot acknowledge a successful run. */
+export async function completeConsolidationLock(owner?: AbortController): Promise<boolean> {
+  if (owner && owners.get(owner)?.path !== lockPath()) return false
+  return changeStamp(async (path, stamp) => {
+    if (!stamp?.attempt || !ownsStamp(path, stamp, owner)) return false
+    await publishTime(path, stamp.time, owner?.signal)
+    // Cancellation can arrive during rename or lease release. A waiting kill
+    // may rewind only this exact publication, never a newer manual stamp.
+    if (owner) {
+      const published = await readStamp(path)
+      if (!published || published.pid !== undefined) return false
+      owners.set(owner, { path, identity: published.identity })
     }
-    // Dead PID or unparseable body — reclaim.
-  }
-
-  // Memory dir may not exist yet.
-  await mkdir(getAutoMemPath(), { recursive: true })
-  const record = `${process.pid} auto-dream-v1 ${priorMtime}`
-  await writeFile(path, record)
-
-  // Two reclaimers both write → last wins the PID. Loser bails on re-read.
-  let verify: string
-  try {
-    verify = await readFile(path, 'utf8')
-  } catch {
-    return null
-  }
-  if (verify !== record) return null
-
-  return priorMtime
+    return true
+  })
 }
 
-/** Mark success without leaving a dead PID that looks like an interrupted run. */
-export async function completeConsolidationLock(): Promise<void> {
-  const path = lockPath()
+export async function rollbackConsolidationLock(priorMtime: number, owner?: AbortController): Promise<void> {
   try {
-    const [s, raw] = await Promise.all([stat(path), readFile(path, 'utf8')])
-    if (parseInProgressLock(raw)?.pid !== process.pid) return
-    await writeFile(path, '')
-    await utimes(path, s.atimeMs / 1000, s.mtimeMs / 1000)
-  } catch (e: unknown) {
-    logForDebugging(`[autoDream] completion stamp failed: ${(e as Error).message}`)
+    if (owner && (!owners.has(owner) || owners.get(owner)?.path !== lockPath())) return
+    await changeStamp(async (path, stamp) => {
+      if (!ownsStamp(path, stamp, owner)) return
+      if (!stamp?.attempt && !owner?.signal.aborted) return
+      if (priorMtime === 0) {
+        assertHeld()
+        await unlink(path)
+      } else {
+        await publishTime(path, priorMtime)
+      }
+      if (owner) owners.delete(owner)
+    })
+  } catch (error) {
+    logForDebugging(`[autoDream] rollback failed: ${error}`)
   }
 }
 
-/**
- * Rewind mtime to pre-acquire after a failed fork. Clears the PID body —
- * otherwise our still-running process would look like it's holding.
- * priorMtime 0 → unlink (restore no-file).
- */
-export async function rollbackConsolidationLock(
-  priorMtime: number,
-): Promise<void> {
-  const path = lockPath()
-  try {
-    if (priorMtime === 0) {
-      await unlink(path)
-      return
-    }
-    await writeFile(path, '')
-    const t = priorMtime / 1000 // utimes wants seconds
-    await utimes(path, t, t)
-  } catch (e: unknown) {
-    logForDebugging(
-      `[autoDream] rollback failed: ${(e as Error).message} — next trigger delayed to minHours`,
-    )
-  }
-}
-
-/**
- * Session IDs with mtime after sinceMs. listCandidates handles UUID
- * validation (excludes agent-*.jsonl) and parallel stat.
- *
- * Uses mtime (sessions TOUCHED since), not birthtime (0 on ext4).
- * Caller excludes the current session. Scans per-cwd transcripts — it's
- * a skip-gate, so undercounting worktree sessions is safe.
- */
-export async function listSessionsTouchedSince(
-  sinceMs: number,
-): Promise<string[]> {
-  const dir = getProjectDir(getOriginalCwd())
-  const candidates = await listCandidates(dir, true)
-  return candidates.filter(c => c.mtime > sinceMs).map(c => c.sessionId)
+/** Preserve the ID-only API for callers that do not need an access check. */
+export async function listSessionsTouchedSince(sinceMs: number): Promise<string[]> {
+  return (await selectDreamSessions(sinceMs)).map(session => session.id)
 }
 
 /**
@@ -163,9 +202,7 @@ export async function listSessionsTouchedSince(
  */
 export async function recordConsolidation(): Promise<void> {
   try {
-    // Memory dir may not exist yet (manual /dream before any auto-trigger).
-    await mkdir(getAutoMemPath(), { recursive: true })
-    await writeFile(lockPath(), '')
+    await changeStamp(path => replaceLockedFile(path, ''))
   } catch (e: unknown) {
     logForDebugging(
       `[autoDream] recordConsolidation write failed: ${(e as Error).message}`,

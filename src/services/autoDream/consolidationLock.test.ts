@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, rm, readFile, writeFile, utimes } from 'node:fs/promises'
+import { link, mkdtemp, rm, readFile, writeFile, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { getAutoMemPath } from '../../memdir/paths.js'
@@ -100,6 +100,20 @@ test('recovers an interrupted first attempt with no prior timestamp', async () =
   expect(await readLastConsolidatedAt()).toBe(0)
 })
 
+test('a stale versioned holder can be reclaimed using the scan timestamp even after PID reuse', async () => {
+  const path = join(directory, '.consolidate-lock')
+  const prior = Date.now() - 48 * 3_600_000
+  await writeFile(path, `${process.pid} auto-dream-v1 ${prior}`)
+  const stale = (Date.now() - 2 * 3_600_000) / 1000
+  await utimes(path, stale, stale)
+  const since = await readLastConsolidatedAt()
+  expect(since).toBe(prior)
+  const owner = new AbortController()
+  expect(await tryAcquireConsolidationLock(owner, since)).toBe(prior)
+  await rollbackConsolidationLock(prior, owner)
+  expect(await readLastConsolidatedAt()).toBeCloseTo(prior, 0)
+})
+
 test('migrates a legacy successful PID stamp only when a new attempt is acquired', async () => {
   const child = Bun.spawn([process.execPath, '--eval', ''], { stdout: 'ignore', stderr: 'ignore' })
   await child.exited
@@ -120,4 +134,24 @@ test('manual consolidation records a completed timestamp', async () => {
   await recordConsolidation()
   expect(await readLastConsolidatedAt()).toBeGreaterThan(Date.now() - 5000)
   expect(await tryAcquireConsolidationLock()).toBeGreaterThan(Date.now() - 5000)
+})
+
+test('late rollback cannot erase a newer manual consolidation', async () => {
+  const prior = await tryAcquireConsolidationLock()
+  expect(prior).toBe(0)
+  await recordConsolidation()
+  const completed = await readLastConsolidatedAt()
+  expect(completed).toBeGreaterThan(0)
+  await rollbackConsolidationLock(prior!)
+  expect(await readLastConsolidatedAt()).toBe(completed)
+})
+
+test('a linked consolidation lock preserves the memory file it aliases', async () => {
+  const topic = join(directory, 'existing.md')
+  await writeFile(topic, 'existing topic')
+  await link(topic, join(directory, '.consolidate-lock'))
+  const acquired = await tryAcquireConsolidationLock().catch(() => null)
+  await recordConsolidation()
+  expect(await readFile(topic, 'utf8')).toBe('existing topic')
+  expect(acquired).toBeNull()
 })

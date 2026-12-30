@@ -18,21 +18,14 @@ export type DreamTurn = {
   toolUseCount: number
 }
 
-// No phase detection — the dream prompt has a 4-stage structure
-// (orient/gather/consolidate/prune) but we don't parse it. Just flip from
-// 'starting' to 'updating' when the first Edit/Write tool_use lands.
+// Flip to updating when the first Edit/Write receipt confirms a change.
 export type DreamPhase = 'starting' | 'updating'
 
 export type DreamTaskState = TaskStateBase & {
   type: 'dream'
   phase: DreamPhase
   sessionsReviewing: number
-  /**
-   * Paths observed in Edit/Write tool_use blocks via onMessage. This is an
-   * INCOMPLETE reflection of what the dream agent actually changed — it misses
-   * any bash-mediated writes and only captures the tool calls we pattern-match.
-   * Treat as "at least these were touched", not "only these were touched".
-   */
+  /** Unique paths confirmed by successful tool results. */
   filesTouched: string[]
   /** Assistant text responses, tool uses collapsed. Prompt is NOT included. */
   turns: DreamTurn[]
@@ -81,17 +74,13 @@ export function addDreamTurn(
   setAppState: SetAppState,
 ): void {
   updateTaskState<DreamTaskState>(taskId, setAppState, task => {
+    if (task.status !== 'running') return task
     const seen = new Set(task.filesTouched)
-    const newTouched = touchedPaths.filter(p => !seen.has(p) && seen.add(p))
+    const newTouched = [...new Set(touchedPaths)].filter(path => !seen.has(path))
     // Skip the update entirely if the turn is empty AND nothing new was
     // touched. Avoids re-rendering on pure no-ops.
-    if (
-      turn.text === '' &&
-      turn.toolUseCount === 0 &&
-      newTouched.length === 0
-    ) {
-      return task
-    }
+    const hasTurn = turn.text !== '' || turn.toolUseCount > 0
+    if (!hasTurn && !newTouched.length) return task
     return {
       ...task,
       phase: newTouched.length > 0 ? 'updating' : task.phase,
@@ -99,7 +88,7 @@ export function addDreamTurn(
         newTouched.length > 0
           ? [...task.filesTouched, ...newTouched]
           : task.filesTouched,
-      turns: task.turns.slice(-(MAX_TURNS - 1)).concat(turn),
+      turns: hasTurn ? task.turns.slice(-(MAX_TURNS - 1)).concat(turn) : task.turns,
     }
   })
 }
@@ -113,6 +102,7 @@ export function completeDreamTask(
   // (it's UI-only), and eviction requires terminal + notified. The inline
   // appendSystemMessage completion note IS the user surface.
   updateTaskState<DreamTaskState>(taskId, setAppState, task => {
+    if (task.status !== 'running' || task.abortController?.signal.aborted) return task
     shouldEmit = true
     return {
       ...task,
@@ -132,6 +122,7 @@ export function completeDreamTask(
 export function failDreamTask(taskId: string, setAppState: SetAppState): void {
   let shouldEmit = false
   updateTaskState<DreamTaskState>(taskId, setAppState, task => {
+    if (task.status !== 'running') return task
     shouldEmit = true
     return {
       ...task,
@@ -154,10 +145,11 @@ export const DreamTask: Task = {
 
   async kill(taskId, setAppState) {
     let priorMtime: number | undefined
+    let owner: AbortController | undefined
     let shouldEmit = false
     updateTaskState<DreamTaskState>(taskId, setAppState, task => {
       if (task.status !== 'running') return task
-      task.abortController?.abort()
+      owner = task.abortController
       priorMtime = task.priorMtime
       shouldEmit = true
       return {
@@ -169,6 +161,7 @@ export const DreamTask: Task = {
       }
     })
     if (shouldEmit) {
+      owner?.abort()
       emitTaskTerminatedSdk(taskId, 'stopped', {
         summary: 'Auto-dream stopped',
       })
@@ -176,8 +169,8 @@ export const DreamTask: Task = {
     // Rewind the lock mtime so the next session can retry. Same path as the
     // fork-failure catch in autoDream.ts. If updateTaskState was a no-op
     // (already terminal), priorMtime stays undefined and we skip.
-    if (priorMtime !== undefined) {
-      await rollbackConsolidationLock(priorMtime)
+    if (priorMtime !== undefined && owner) {
+      await rollbackConsolidationLock(priorMtime, owner)
     }
   },
 }
