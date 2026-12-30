@@ -1,6 +1,7 @@
 import { feature } from 'bun:bundle'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
+import { logError } from '../utils/log.js'
 import { getDefaultSonnetModel } from '../utils/model/model.js'
 import { sideQuery } from '../utils/sideQuery.js'
 import { jsonParse } from '../utils/slowOperations.js'
@@ -64,11 +65,17 @@ export async function findRelevantMemories(
   // Fires even on empty selection: selection-rate needs the denominator,
   // and -1 ages distinguish "ran, picked nothing" from "never ran".
   if (feature('MEMORY_SHAPE_TELEMETRY')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { logMemoryRecallShape } =
-      require('./memoryShapeTelemetry.js') as typeof import('./memoryShapeTelemetry.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    logMemoryRecallShape(memories, selected)
+    type RecallTelemetry = typeof import('./memoryShapeTelemetry.js') | {
+      logMemoryRecallShape(available: MemoryHeader[], selected: MemoryHeader[]): void | Promise<void>
+    }
+    // Loading the optional observer can itself fail after selection succeeded.
+    const report = async () => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const telemetry: RecallTelemetry = require('./memoryShapeTelemetry.js')
+      if ('__stubMissing' in telemetry || typeof telemetry.logMemoryRecallShape !== 'function') return
+      await telemetry.logMemoryRecallShape(memories, selected)
+    }
+    void report().catch(logError)
   }
 
   return selected.map(m => ({ path: m.filePath, mtimeMs: m.mtimeMs }))

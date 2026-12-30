@@ -21,10 +21,12 @@ import { GLOB_TOOL_NAME } from '../tools/GlobTool/prompt.js'
 import { GrepTool } from '../tools/GrepTool/GrepTool.js'
 import { GREP_TOOL_NAME } from '../tools/GrepTool/prompt.js'
 import type { HookCallback } from '../types/hooks.js'
+import { logError } from './log.js'
 import {
   detectSessionFileType,
   detectSessionPatternType,
   isAutoMemFile,
+  type MemoryScope,
   memoryScopeForPath,
 } from './memoryFileDetection.js'
 
@@ -34,9 +36,6 @@ const teamMemPaths = feature('TEAMMEM')
   : null
 const teamMemWatcher = feature('TEAMMEM')
   ? (require('../services/teamMemorySync/watcher.js') as typeof import('../services/teamMemorySync/watcher.js'))
-  : null
-const memoryShapeTelemetry = feature('MEMORY_SHAPE_TELEMETRY')
-  ? (require('../memdir/memoryShapeTelemetry.js') as typeof import('../memdir/memoryShapeTelemetry.js'))
   : null
 
 /* eslint-enable @typescript-eslint/no-require-imports */
@@ -208,18 +207,26 @@ async function handleSessionFileAccess(
   }
 
   if (feature('MEMORY_SHAPE_TELEMETRY') && filePath) {
-    const scope = memoryScopeForPath(filePath)
-    if (
-      scope !== null &&
-      (input.tool_name === FILE_EDIT_TOOL_NAME ||
-        input.tool_name === FILE_WRITE_TOOL_NAME)
-    ) {
-      memoryShapeTelemetry!.logMemoryWriteShape(
-        input.tool_name,
-        input.tool_input,
-        filePath,
-        scope,
-      )
+    const tool = input.tool_name
+    if (tool === FILE_EDIT_TOOL_NAME || tool === FILE_WRITE_TOOL_NAME) {
+      type WriteTelemetry = typeof import('../memdir/memoryShapeTelemetry.js') | {
+        logMemoryWriteShape(
+          tool: typeof FILE_EDIT_TOOL_NAME | typeof FILE_WRITE_TOOL_NAME,
+          input: unknown,
+          path: string,
+          scope: MemoryScope,
+        ): void | Promise<void>
+      }
+      // Keep the optional load out of hook registration and ordinary file access.
+      const report = async () => {
+        const scope = memoryScopeForPath(filePath)
+        if (scope === null) return
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const telemetry: WriteTelemetry = require('../memdir/memoryShapeTelemetry.js')
+        if ('__stubMissing' in telemetry || typeof telemetry.logMemoryWriteShape !== 'function') return
+        await telemetry.logMemoryWriteShape(tool, input.tool_input, filePath, scope)
+      }
+      void report().catch(logError)
     }
   }
 
