@@ -60,6 +60,39 @@ describe('side questions with a restored per-test fork spy', async () => {
     delete partial.message.id
     expect(prepareSideQuestionContext([completed, partial])).toEqual([completed])
   })
+  test('keeps a completed legacy tool batch in the fork while a reused ID is streaming', async () => {
+    const completed = createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'a', name: 'Read', input: {} }],
+    })
+    const result = createUserMessage({
+      content: [{ type: 'tool_result', tool_use_id: 'a', content: 'first result' }],
+    })
+    const partial = createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'b', name: 'Read', input: {} }],
+    })
+    completed.message.model = partial.message.model = 'gateway'
+    completed.message.id = partial.message.id = 'shared'
+    delete completed.message.stop_reason
+    delete completed.message.usage
+    partial.message.stop_reason = null
+    const jsonl = [completed, result, partial].map(row => JSON.stringify(row))
+    const restored: Message[] = jsonl.map(line => JSON.parse(line))
+
+    output = [createAssistantMessage({ content: 'answer' })]
+    await runSideQuestion({ question: 'current', cacheSafeParams: { ...cache, forkContextMessages: restored } })
+    expect(captured.cacheSafeParams.forkContextMessages).toEqual(restored.slice(0, 2))
+    expect(restored.map(row => JSON.stringify(row))).toEqual(jsonl)
+  })
+  test('drops all request-only fragments of the open stream across a different request', () => {
+    const head = createAssistantMessage({ content: 'partial' })
+    const other = createAssistantMessage({ content: 'completed' })
+    const tail = createAssistantMessage({ content: 'still streaming' })
+    for (const row of [head, other, tail]) delete row.message.id
+    head.requestId = tail.requestId = 'open'
+    other.requestId = 'other'
+    head.message.stop_reason = tail.message.stop_reason = null
+    expect(prepareSideQuestionContext([head, other, tail])).toEqual([other])
+  })
   test('uses most recent 20 history pairs, independent cancellation, one turn and no transcript', async () => {
     output = [createAssistantMessage({ content: 'answer' })]
     const controller = new AbortController()

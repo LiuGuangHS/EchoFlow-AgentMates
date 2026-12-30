@@ -8,9 +8,9 @@
 
 import { formatAPIError } from '../services/api/errorUtils.js'
 import type { NonNullableUsage } from '../services/api/logging.js'
+import { createAssistantFragmentIndex } from '../services/compact/grouping.js'
 import type { Message, SystemAPIErrorMessage } from '../types/message.js'
 import { type CacheSafeParams, runForkedAgent } from './forkedAgent.js'
-import { assistantResponseKey, isHumanTurn } from './messagePredicates.js'
 import { createAssistantMessage, createUserMessage, extractTextContent, getMessagesAfterCompactBoundary } from './messages.js'
 
 // Pattern to detect "/btw" at start of input (case-insensitive, word boundary)
@@ -46,15 +46,13 @@ export type SideQuestionHistoryEntry = { question: string; response: string }
 /** Snapshot current parent context without mutating its in-flight messages. */
 export function prepareSideQuestionContext(messages: Message[]): Message[] {
   let snapshot = getMessagesAfterCompactBoundary(messages).slice()
-  const last = snapshot.findLast(message => message.type === 'assistant' || message.type === 'user')
+  const lastIndex = snapshot.findLastIndex(message => message.type === 'assistant' || message.type === 'user')
+  const last = snapshot[lastIndex]
   if (last?.type === 'assistant' && last.message.stop_reason == null) {
-    // A response is split into one message per content block. Remove its whole
-    // unfinished group, not merely the last text/thinking block.
-    const unfinished = assistantResponseKey(last)
-    const prompt = snapshot.findLastIndex(isHumanTurn)
-    snapshot = snapshot.filter((message, index) =>
-      index <= prompt || message.type !== 'assistant' || assistantResponseKey(message) !== unfinished,
-    )
+    // A restored tool batch can share the live response's ID in the same turn.
+    const fragments = createAssistantFragmentIndex()
+    const starts = snapshot.map((row, index) => fragments.observe(row, index) ?? index)
+    snapshot = snapshot.filter((_, index) => starts[index] !== starts[lastIndex])
   }
   const pending = new Set<string>()
   for (const message of snapshot) {

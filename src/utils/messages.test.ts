@@ -10,7 +10,10 @@ import {
 import type { Tool } from '../Tool.js'
 import type { AssistantMessage, Message, NormalizedMessage, UserMessage } from '../types/message.js'
 import { createAttachmentMessage } from './attachments.js'
+import { applyGrouping } from './groupToolUses.js'
+import * as toolSearch from './toolSearch.js'
 import {
+  buildMessageLookups,
   createAssistantAPIErrorMessage,
   createAssistantMessage,
   createCompactBoundaryMessage,
@@ -18,13 +21,16 @@ import {
   ensureToolResultPairing,
   filterOrphanedThinkingOnlyMessages,
   getMessagesAfterCompactBoundary,
+  getSiblingToolUseIDs,
   mergeUserContentBlocks,
   mergeUserMessages,
   normalizeAttachmentForAPI,
   normalizeMessages,
   normalizeMessagesForAPI,
   normalizeContentFromAPI,
+  reorderMessagesInUI,
   replaceMediaWithPlaceholders,
+  stripCallerFieldFromAssistantMessage,
   stripSignatureBlocksAfterModelChange,
 } from './messages.js'
 
@@ -114,6 +120,25 @@ test('tool result merging preserves string, media, reference and error shapes', 
   expect(reminder.text).toBe(' reminder ')
 })
 
+test('disabling tool search keeps the restored toolset on both sides and strips caller', () => {
+  using enabled = spyOn(toolSearch, 'isToolSearchEnabledOptimistic').mockReturnValue(false)
+  const call = {
+    type: 'tool_use', id: 'tool', name: 'Read', input: { file_path: 'README.md' }, toolset_name: 'files',
+  } satisfies ContentBlockParam
+  const reply = assistant('toolset', [{ ...call, caller: { type: 'direct' } }])
+  const result = {
+    type: 'tool_result', tool_use_id: call.id, toolset_name: call.toolset_name, content: 'ok',
+  } satisfies ContentBlockParam
+  const history = [reply, createUserMessage({ content: [result] })]
+  const before = JSON.stringify(history)
+  const wire = normalizeMessagesForAPI(history)
+  expect(wire.map(row => row.message.content)).toEqual([[call], [result]])
+  expect(stripCallerFieldFromAssistantMessage(reply).message.content).toEqual([call])
+  enabled.mockReturnValue(true)
+  expect(normalizeMessagesForAPI(history)[0]?.message.content).toEqual(reply.message.content)
+  expect(JSON.stringify(history)).toBe(before)
+})
+
 test('normalization keeps tool pairs and the compaction boundary across a transcript round trip', () => {
   const request = assistant('response', [toolUse('first'), toolUse('second')])
   const boundary = createCompactBoundaryMessage('manual', 120, request.uuid)
@@ -141,6 +166,97 @@ test('normalization keeps tool pairs and the compaction boundary across a transc
   expect(results).toEqual(calls)
   expect(normalized.at(-1)).toEqual(boundary)
   expect(new Set(normalized.map(item => item.uuid)).size).toBe(6)
+})
+
+describe('terminal tool batches after restore', () => {
+  test.each(['legacy', 'reused', 'request-only', 'completed', 'new turn'])(
+    'keeps sibling lookups scoped to the original response (%s)',
+    identity => {
+      const first = assistant('shared', [toolUse('a'), toolUse('b')])
+      const next = assistant('shared', [toolUse('c')])
+      if (identity === 'legacy' || identity === 'request-only') {
+        delete first.message.id
+        delete next.message.id
+      }
+      if (identity === 'reused' || identity === 'request-only') {
+        first.requestId = 'request-1'
+        next.requestId = 'request-2'
+      }
+      const history = [first, toolResult('b'), toolResult('a')]
+      if (identity === 'new turn') {
+        first.requestId = next.requestId = 'shared-request'
+        history.push(createUserMessage({ content: 'continue' }))
+      }
+      history.push(next, toolResult('c'))
+      const before = JSON.stringify(history)
+      const rows = normalizeMessages(history)
+      for (const visible of [history, rows, reorderMessagesInUI(rows, [])]) {
+        expect(getSiblingToolUseIDs(rows[0]!, visible)).toEqual(new Set(['a', 'b']))
+        const lookup = buildMessageLookups(rows, visible)
+        expect(lookup.siblingToolUseIDs.get('b')).toEqual(new Set(['a', 'b']))
+        expect(lookup.siblingToolUseIDs.get('c')).toEqual(new Set(['c']))
+      }
+      expect(JSON.stringify(history)).toBe(before)
+    },
+  )
+
+  test('groups only the parallel calls and their results after terminal reordering', async () => {
+    const { AgentTool } = await import('../tools/AgentTool/AgentTool.js')
+    const call = (id: string) => ({
+      type: 'tool_use', name: AgentTool.name, id, input: {},
+    } satisfies ContentBlockParam)
+    const first = assistant('shared', [call('a'), call('b')])
+    const second = assistant('shared', [call('c')])
+    delete first.message.id
+    delete second.message.id
+    const rows = normalizeMessages([first, toolResult('b'), toolResult('a'), second, toolResult('c')])
+    const visible = reorderMessagesInUI(rows, [])
+    expect(applyGrouping(visible, [AgentTool]).messages).toMatchObject([
+      { type: 'grouped_tool_use', messages: [rows[0], rows[1]], results: [rows[3], rows[2]] },
+      rows[4], rows[5],
+    ])
+    expect(applyGrouping(visible, [AgentTool], true).messages).toBe(visible)
+    expect(JSON.parse(JSON.stringify(rows[0])).message).not.toHaveProperty('id')
+
+    const a = assistant('reused', [call('a')])
+    const b = assistant('reused', [call('b')])
+    a.message.stop_reason = null
+    const prompt = createUserMessage({ content: 'try again' })
+    const turns = normalizeMessages([a, toolResult('a'), prompt, b, toolResult('b')])
+    expect(applyGrouping(turns, [AgentTool]).messages).toEqual(turns)
+    const stream = normalizeMessages([a, toolResult('a'), b, toolResult('b')])
+    expect(applyGrouping(stream, [AgentTool]).messages).toMatchObject([
+      { type: 'grouped_tool_use', messages: [stream[0], stream[2]], results: [stream[1], stream[3]] },
+    ])
+  })
+
+  test('only the current response can have pending server and MCP tools', () => {
+    const previous = assistant('shared', [
+      { type: 'server_tool_use', id: 'old', name: 'web_search', input: {} },
+      { type: 'mcp_tool_use', id: 'done', name: 'find', server_name: 'fixture', input: {} },
+      { type: 'mcp_tool_result', tool_use_id: 'done', content: 'ok', is_error: false },
+    ])
+    const active = assistant('shared', [
+      { type: 'text', text: 'Searching', citations: null },
+      { type: 'mcp_tool_use', id: 'mcp', name: 'find', server_name: 'fixture', input: {} },
+      { type: 'server_tool_use', id: 'current', name: 'web_search', input: {} },
+    ])
+    const prompt = createUserMessage({ content: 'continue' })
+    const turns = [previous, prompt, active]
+    const acrossTurns = buildMessageLookups(normalizeMessages(turns), turns)
+    expect(acrossTurns.erroredToolUseIDs).toEqual(new Set(['old']))
+    delete previous.message.id
+    delete active.message.id
+    const history = [previous, active]
+    const rows = normalizeMessages(history)
+    for (const visible of [history, rows]) {
+      const pending = buildMessageLookups(rows, visible)
+      expect(pending.erroredToolUseIDs).toEqual(new Set(['old']))
+      expect(pending.resolvedToolUseIDs).toEqual(new Set(['old', 'done']))
+      const ended = buildMessageLookups(rows, [...visible, prompt])
+      expect(ended.erroredToolUseIDs).toEqual(new Set(['old', 'mcp', 'current']))
+    }
+  })
 })
 
 describe('normalizeMessagesForAPI assistant fragment indexing', () => {

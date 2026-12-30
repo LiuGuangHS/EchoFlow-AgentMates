@@ -15,12 +15,12 @@ import {
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { logEvent } from '../services/analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../services/analytics/metadata.js'
+import { createAssistantFragmentIndex } from '../services/compact/grouping.js'
 import type { Message } from '../types/message.js'
 import { logForDebugging } from './debug.js'
 import { getErrnoCode, toError } from './errors.js'
 import { formatFileSize } from './format.js'
 import { logError } from './log.js'
-import { assistantResponseKey, isHumanTurn } from './messagePredicates.js'
 import { getProjectDir } from './sessionStorage.js'
 import { jsonStringify } from './slowOperations.js'
 
@@ -619,17 +619,12 @@ function collectCandidatesByMessage(
   // In both, normalizeMessagesForAPI merges the X fragments into one wire
   // assistant, and their following tool_results merge into one wire user
   // message — so the budget must see them as one group too.
-  const seenResponses = new Set<string>()
-  for (const message of messages) {
+  const fragments = createAssistantFragmentIndex()
+  for (const [index, message] of messages.entries()) {
+    // Only a newly emitted assistant separates two wire user messages.
+    if (fragments.observe(message, index) === index) flush()
     if (message.type === 'user') {
-      if (isHumanTurn(message)) seenResponses.clear()
       current.push(...collectCandidatesFromMessage(message))
-    } else if (message.type === 'assistant') {
-      const key = assistantResponseKey(message)
-      if (!seenResponses.has(key)) {
-        flush()
-        seenResponses.add(key)
-      }
     }
     // progress / attachment / system are filtered or merged by
     // normalizeMessagesForAPI — they don't create wire boundaries.

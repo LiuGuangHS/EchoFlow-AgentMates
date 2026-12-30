@@ -218,6 +218,69 @@ describe('tokenCountWithEstimation', () => {
       .toBeGreaterThan(tokenCountWithEstimation([reply, prompt]))
   })
 
+  function legacyToolBatches() {
+    const first = createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'a', name: 'Read', input: {} }],
+    })
+    const result = createUserMessage({
+      content: [{ type: 'tool_result', tool_use_id: 'a', content: 'r'.repeat(400) }],
+    })
+    const next = createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'b', name: 'Read', input: { path: 'x'.repeat(400) } }],
+    })
+    first.message.model = next.message.model = 'gateway'
+    first.message.id = next.message.id = 'shared'
+    next.message.stop_reason = null
+    return [first, result, next] as const
+  }
+
+  test('a streamed usage anchor already includes the previous legacy tool batch with the same ID', () => {
+    const history = legacyToolBatches()
+    const [first, , next] = history
+    delete first.message.stop_reason
+    delete first.message.usage
+    next.message.usage = normalizeUsage(realUsage)
+    expect(tokenCountWithEstimation(history)).toBe(241_000)
+    next.message.usage = normalizeUsage({ ...realUsage, output_tokens: 0 })
+    expect(tokenCountWithEstimation(history)).toBe(tokenCountWithEstimation([next]))
+
+    first.message.usage = normalizeUsage(zeroUsage)
+    expect(tokenCountWithEstimation(history)).toBe(tokenCountWithEstimation([next]))
+    first.message.stop_reason = null
+    next.message.usage = normalizeUsage(realUsage)
+    expect(tokenCountWithEstimation(history)).toBe(241_100)
+  })
+
+  test('counts a new unmetered call after a completed response, but only the fast result within a stream', () => {
+    const history = legacyToolBatches()
+    const [first, , next] = history
+    first.message.usage = normalizeUsage(realUsage)
+    first.message.stop_reason = 'tool_use'
+    delete next.message.usage
+    expect(tokenCountWithEstimation(history)).toBe(241_100 + tokenCountWithEstimation([next]))
+    first.message.stop_reason = null
+    expect(tokenCountWithEstimation(history)).toBe(241_100)
+  })
+
+  test('accounts for unrelated output between request-only fragments and rows without any identity', () => {
+    const anchor = createAssistantMessage({ content: 'anchor', usage: normalizeUsage(realUsage) })
+    const other = createAssistantMessage({ content: 'x'.repeat(400) })
+    const tail = createAssistantMessage({ content: 'y'.repeat(400) })
+    for (const row of [anchor, other, tail]) {
+      row.message.model = 'gateway'
+      delete row.message.id
+    }
+    anchor.requestId = tail.requestId = 'current'
+    other.requestId = 'other'
+    expect(tokenCountWithEstimation([anchor, other, tail])).toBe(241_100)
+    delete anchor.requestId
+    delete tail.requestId
+    expect(tokenCountWithEstimation([anchor, other, tail])).toBe(241_200)
+    expect(tokenCountWithEstimation([
+      assistant('trusted', realUsage), assistant('x'.repeat(400), zeroUsage),
+    ] as never)).toBe(241_100)
+  })
+
   test('counts interleaved tool results without recounting assistant siblings', () => {
     const responseId = 'msg_parallel'
     const sibling = (content: object[], usage: object) => ({

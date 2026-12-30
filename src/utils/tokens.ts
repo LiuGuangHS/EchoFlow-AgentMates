@@ -1,11 +1,12 @@
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { contextCacheCreationTokens } from '../services/api/emptyUsage.js'
+import { createAssistantFragmentIndex } from '../services/compact/grouping.js'
 import {
   roughTokenCountEstimationForMessage,
   roughTokenCountEstimationForMessages,
 } from '../services/tokenEstimation.js'
 import type { AssistantMessage, Message } from '../types/message.js'
-import { assistantResponseKey, isHumanTurn } from './messagePredicates.js'
+import { hasToolResultContent, isHumanTurn } from './messagePredicates.js'
 import { SYNTHETIC_MESSAGES, SYNTHETIC_MODEL } from './messages.js'
 import { jsonStringify } from './slowOperations.js'
 
@@ -20,17 +21,6 @@ export function getTokenUsage(message: Message): Usage | undefined {
     message.message.model !== SYNTHETIC_MODEL
   ) {
     return message.message.usage
-  }
-  return undefined
-}
-
-/**
- * A streamed response can report usage on just one of its content blocks.
- * Its other blocks still share the response key.
- */
-function getUsageResponseKey(message: Message): string | undefined {
-  if (message.type === 'assistant' && message.message.model !== SYNTHETIC_MODEL) {
-    return assistantResponseKey(message)
   }
   return undefined
 }
@@ -289,9 +279,9 @@ export function getAssistantMessageContentLength(
  *   [..., assistant(id=A), user(result), assistant(id=A), user(result), ...]
  * If we stop at the LAST assistant record, we only estimate the one tool_result
  * after it and miss all the earlier interleaved tool_results — which will ALL
- * be in the next API request. To avoid undercounting, after finding a usage-
- * bearing record we walk back to the FIRST sibling from the same response
- * so every interleaved tool_result is included in the rough estimate.
+ * be in the next API request. Start at the FIRST sibling in the usage-bearing
+ * response. Results from earlier completed batches are already in its prompt,
+ * even when a gateway reused the response ID.
  */
 export function tokenCountWithEstimation(messages: readonly Message[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -301,29 +291,36 @@ export function tokenCountWithEstimation(messages: readonly Message[]): number {
     // following the last reliable prompt count.
     if (!message || !usage || !isUsableContextUsage(usage)) continue
 
-    const responseKey = getUsageResponseKey(message)
-    let first = i
-    if (responseKey) {
-      for (let j = i - 1; j >= 0; j--) {
-        const prior = messages[j]!
-        if (isHumanTurn(prior)) break
-        const priorKey = getUsageResponseKey(prior)
-        if (priorKey === responseKey) first = j
-        else if (priorKey !== undefined) break
+    let turnStart = i
+    while (turnStart > 0 && !isHumanTurn(messages[turnStart - 1]!)) turnStart--
+    const tail = messages.slice(turnStart)
+    const fragments = createAssistantFragmentIndex()
+    let bareStreamFragment = false
+    const starts = tail.map((row, index) => {
+      if (row.type === 'assistant') {
+        if (row.message.model === SYNTHETIC_MODEL) return index
+        if (!row.uuid && !row.requestId && !row.message.id) return index
+        // A raw stream can have only a response ID and zero usage. Without
+        // transcript UUIDs or a stop marker its fast results are interleaved.
+        bareStreamFragment =
+          !message.uuid && !row.uuid && !row.requestId &&
+          row.message.stop_reason === undefined &&
+          !!row.message.usage && isPlaceholderZeroUsage(row.message.usage)
+      } else if (
+        bareStreamFragment && !row.uuid &&
+        row.type === 'user' && hasToolResultContent(row.message.content)
+      ) {
+        return index
       }
-    }
+      return fragments.observe(row, index) ?? index
+    })
+    const first = starts[i - turnStart]!
 
     // Count all interleaved results and any output omitted by the relay.
-    // A later human prompt can start a fresh response with the same ID.
     let total = getTokenCountFromUsage(usage)
-    let sameTurn = true
-    for (let j = first; j < messages.length; j++) {
-      const candidate = messages[j]!
-      if (isHumanTurn(candidate)) sameTurn = false
-      const sibling = j === i ||
-        (sameTurn && responseKey && getUsageResponseKey(candidate) === responseKey)
-      if (!sibling || usage.output_tokens === 0) {
-        total += roughTokenCountEstimationForMessage(candidate)
+    for (let j = first; j < tail.length; j++) {
+      if (starts[j] !== first || usage.output_tokens === 0) {
+        total += roughTokenCountEstimationForMessage(tail[j]!)
       }
     }
     return total

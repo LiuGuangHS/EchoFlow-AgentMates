@@ -7,7 +7,7 @@ import type { HookResultMessage, Message } from '../../types/message.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
-import { assistantResponseKey, isHumanTurn } from '../../utils/messagePredicates.js'
+import { isHumanTurn } from '../../utils/messagePredicates.js'
 import {
   createCompactBoundaryMessage,
   createUserMessage,
@@ -39,6 +39,7 @@ import {
   type CompactionResult,
   createPlanAttachmentIfNeeded,
 } from './compact.js'
+import { createAssistantFragmentIndex } from './grouping.js'
 import { estimateMessageTokens } from './microCompact.js'
 import { getCompactUserSummaryMessage } from './prompt.js'
 
@@ -286,18 +287,15 @@ export function adjustIndexToPreserveAPIInvariants(
   }
 
   // Only responses in the human turn containing the cut can straddle it.
-  const keptResponses = new Set<string>()
-  for (let i = adjustedIndex; i < messages.length; i++) {
+  let turnStart = adjustedIndex
+  while (turnStart > 0 && !isHumanTurn(messages[turnStart - 1]!)) turnStart--
+  const fragments = createAssistantFragmentIndex()
+  for (let i = turnStart; i < messages.length; i++) {
     const message = messages[i]!
     if (isHumanTurn(message)) break
-    if (message.type === 'assistant') keptResponses.add(assistantResponseKey(message))
-  }
-
-  for (let i = adjustedIndex - 1; i >= 0; i--) {
-    const message = messages[i]!
-    if (isHumanTurn(message)) break
-    if (message.type === 'assistant' && keptResponses.has(assistantResponseKey(message))) {
-      adjustedIndex = i
+    const response = fragments.observe(message, i)
+    if (i >= adjustedIndex && response !== undefined) {
+      adjustedIndex = Math.min(adjustedIndex, response)
     }
   }
 

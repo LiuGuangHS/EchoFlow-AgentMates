@@ -9,6 +9,7 @@ import type {
   ProgressMessage,
   RenderableMessage,
 } from '../types/message.js'
+import { createTerminalResponseIndex } from './messages.js'
 
 export type MessageWithoutProgress = Exclude<NormalizedMessage, ProgressMessage>
 
@@ -31,22 +32,14 @@ function getToolsWithGrouping(tools: Tools): Set<string> {
   return cached
 }
 
-function getToolUseInfo(
+function isToolUse(
   msg: MessageWithoutProgress,
-): { messageId: string; toolUseId: string; toolName: string } | null {
-  if (msg.type === 'assistant' && msg.message.content[0]?.type === 'tool_use') {
-    const content = msg.message.content[0]
-    return {
-      messageId: msg.message.id,
-      toolUseId: content.id,
-      toolName: content.name,
-    }
-  }
-  return null
+): msg is NormalizedAssistantMessage<BetaToolUseBlock> {
+  return msg.type === 'assistant' && msg.message.content[0]?.type === 'tool_use'
 }
 
 /**
- * Groups tool uses by message.id (same API response) if the tool supports grouped rendering.
+ * Groups tool uses from the same API response if the tool supports grouped rendering.
  * Only groups 2+ tools of the same type from the same message.
  * Also collects corresponding tool_results and attaches them to the grouped message.
  * When verbose is true, skips grouping so messages render at original positions.
@@ -64,37 +57,35 @@ export function applyGrouping(
   }
   const toolsWithGrouping = getToolsWithGrouping(tools)
 
-  // First pass: group tool uses by message.id + tool name
+  const responseFor = createTerminalResponseIndex(messages)
   const groups = new Map<
     string,
     NormalizedAssistantMessage<BetaToolUseBlock>[]
   >()
 
-  for (const msg of messages) {
-    const info = getToolUseInfo(msg)
-    if (info && toolsWithGrouping.has(info.toolName)) {
-      const key = `${info.messageId}:${info.toolName}`
-      const group = groups.get(key) ?? []
-      group.push(msg as NormalizedAssistantMessage<BetaToolUseBlock>)
-      groups.set(key, group)
-    }
+  for (const [index, msg] of messages.entries()) {
+    const response = responseFor(msg, index)
+    if (response === undefined || !isToolUse(msg)) continue
+    const { name } = msg.message.content[0]
+    if (!toolsWithGrouping.has(name)) continue
+    const key = `${response}:${name}`
+    const group = groups.get(key) ?? []
+    group.push(msg)
+    groups.set(key, group)
   }
 
   // Identify valid groups (2+ items) and collect their tool use IDs
   const validGroups = new Map<
-    string,
+    NormalizedAssistantMessage<BetaToolUseBlock>,
     NormalizedAssistantMessage<BetaToolUseBlock>[]
   >()
   const groupedToolUseIds = new Set<string>()
 
-  for (const [key, group] of groups) {
+  for (const group of groups.values()) {
     if (group.length >= 2) {
-      validGroups.set(key, group)
       for (const msg of group) {
-        const info = getToolUseInfo(msg)
-        if (info) {
-          groupedToolUseIds.add(info.toolUseId)
-        }
+        validGroups.set(msg, group)
+        groupedToolUseIds.add(msg.message.content[0].id)
       }
     }
   }
@@ -118,26 +109,15 @@ export function applyGrouping(
 
   // Second pass: build output, emitting each group only once
   const result: RenderableMessage[] = []
-  const emittedGroups = new Set<string>()
-
   for (const msg of messages) {
-    const info = getToolUseInfo(msg)
-
-    if (info) {
-      const key = `${info.messageId}:${info.toolName}`
-      const group = validGroups.get(key)
-
+    if (isToolUse(msg)) {
+      const group = validGroups.get(msg)
       if (group) {
-        if (!emittedGroups.has(key)) {
-          emittedGroups.add(key)
-          const firstMsg = group[0]!
-
+        if (msg === group[0]) {
           // Collect results for this group
           const results: NormalizedUserMessage[] = []
           for (const assistantMsg of group) {
-            const toolUseId = (
-              assistantMsg.message.content[0] as { id: string }
-            ).id
+            const toolUseId = assistantMsg.message.content[0].id
             const resultMsg = resultsByToolUseId.get(toolUseId)
             if (resultMsg) {
               results.push(resultMsg)
@@ -146,13 +126,13 @@ export function applyGrouping(
 
           const groupedMessage: GroupedToolUseMessage = {
             type: 'grouped_tool_use',
-            toolName: info.toolName,
+            toolName: msg.message.content[0].name,
             messages: group,
             results,
-            displayMessage: firstMsg,
-            uuid: `grouped-${firstMsg.uuid}`,
-            timestamp: firstMsg.timestamp,
-            messageId: info.messageId,
+            displayMessage: msg,
+            uuid: `grouped-${msg.uuid}`,
+            timestamp: msg.timestamp,
+            messageId: msg.message.id,
           }
           result.push(groupedMessage)
         }

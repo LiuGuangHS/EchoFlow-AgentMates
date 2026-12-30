@@ -7,6 +7,7 @@ import {
   WORKFLOW_KEYWORD_REMINDER,
 } from './workflows/ultracode.js'
 import { feature } from 'bun:bundle'
+import { createAssistantFragmentIndex } from '../services/compact/grouping.js'
 import { getHistorySnip, getSnipProjection } from '../services/compact/optional.js'
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type {
@@ -102,12 +103,6 @@ import {
 } from './attachments.js'
 import { quote } from './bash/shellQuote.js'
 import { formatNumber, formatTokens } from './format.js'
-import {
-  assistantResponseKey,
-  hasToolResultContent,
-  isHumanTurn,
-  isToolResultBlock,
-} from './messagePredicates.js'
 import { getPewterLedgerVariant } from './planModeV2.js'
 import { jsonStringify } from './slowOperations.js'
 
@@ -769,6 +764,21 @@ export function deriveUUID(parentUUID: UUID, index: number): UUID {
   return `${parentUUID.slice(0, 24)}${hex}` as UUID
 }
 
+// The terminal moves each result next to its call. Capture the response before
+// that reorder can make parallel calls look like separate completed batches.
+// The symbol stays off both the transcript and the wire.
+const sourceResponse = Symbol('sourceResponse')
+type TerminalRow = Message & { [sourceResponse]?: UUID }
+
+export function createTerminalResponseIndex(messages: Message[]) {
+  const fragments = createAssistantFragmentIndex()
+  return (row: TerminalRow, index: number) => {
+    if (row[sourceResponse] !== undefined) return row[sourceResponse]
+    const start = fragments.observe(row, index)
+    return start === undefined ? undefined : messages[start]!.uuid
+  }
+}
+
 // Split messages, so each content block gets its own message
 export function normalizeMessages(
   messages: AssistantMessage[],
@@ -788,7 +798,9 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
   // This flag is set to true once we encounter a message with multiple content blocks,
   // and remains true for all subsequent messages in the normalization process.
   let isNewChain = false
-  return messages.flatMap(message => {
+  const responseFor = createTerminalResponseIndex(messages)
+  return messages.flatMap((message, position) => {
+    const response = responseFor(message, position)
     switch (message.type) {
       case 'assistant': {
         isNewChain = isNewChain || message.message.content.length > 1
@@ -807,6 +819,7 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
             isMeta: message.isMeta,
             isVirtual: message.isVirtual,
             requestId: message.requestId,
+            [sourceResponse]: response,
             uuid,
             error: message.error,
             isApiErrorMessage: message.isApiErrorMessage,
@@ -1166,26 +1179,7 @@ export function getSiblingToolUseIDs(
     return new Set()
   }
 
-  const unnormalizedMessage = messages.find(
-    (_): _ is AssistantMessage =>
-      _.type === 'assistant' &&
-      _.message.content.some(_ => _.type === 'tool_use' && _.id === toolUseID),
-  )
-  if (!unnormalizedMessage) {
-    return new Set()
-  }
-
-  const messageID = unnormalizedMessage.message.id
-  const siblingMessages = messages.filter(
-    (_): _ is AssistantMessage =>
-      _.type === 'assistant' && _.message.id === messageID,
-  )
-
-  return new Set(
-    siblingMessages.flatMap(_ =>
-      _.message.content.filter(_ => _.type === 'tool_use').map(_ => _.id),
-    ),
-  )
+  return indexToolUses(messages).siblingToolUseIDs.get(toolUseID) ?? new Set()
 }
 
 export type MessageLookups = {
@@ -1205,6 +1199,30 @@ export type MessageLookups = {
   erroredToolUseIDs: Set<string>
 }
 
+function indexToolUses(messages: Message[]) {
+  const responseFor = createTerminalResponseIndex(messages)
+  const toolsByResponse = new Map<UUID, Set<string>>()
+  const siblingToolUseIDs = new Map<string, Set<string>>()
+  const toolUseByToolUseID = new Map<string, ToolUseBlockParam>()
+  let lastResponse: UUID | undefined
+  for (const [index, msg] of messages.entries()) {
+    lastResponse = responseFor(msg, index)
+    if (msg.type !== 'assistant' || lastResponse === undefined) continue
+    for (const content of msg.message.content) {
+      if (content.type !== 'tool_use') continue
+      let siblings = toolsByResponse.get(lastResponse)
+      if (!siblings) {
+        siblings = new Set()
+        toolsByResponse.set(lastResponse, siblings)
+      }
+      siblings.add(content.id)
+      siblingToolUseIDs.set(content.id, siblings)
+      toolUseByToolUseID.set(content.id, content)
+    }
+  }
+  return { siblingToolUseIDs, toolUseByToolUseID, lastResponse }
+}
+
 /**
  * Build pre-computed lookups for efficient O(1) access to message relationships.
  * Call once per render, then use the lookups for all messages.
@@ -1216,33 +1234,7 @@ export function buildMessageLookups(
   normalizedMessages: NormalizedMessage[],
   messages: Message[],
 ): MessageLookups {
-  // First pass: group assistant messages by ID and collect all tool use IDs per message
-  const toolUseIDsByMessageID = new Map<string, Set<string>>()
-  const toolUseIDToMessageID = new Map<string, string>()
-  const toolUseByToolUseID = new Map<string, ToolUseBlockParam>()
-  for (const msg of messages) {
-    if (msg.type === 'assistant') {
-      const id = msg.message.id
-      let toolUseIDs = toolUseIDsByMessageID.get(id)
-      if (!toolUseIDs) {
-        toolUseIDs = new Set()
-        toolUseIDsByMessageID.set(id, toolUseIDs)
-      }
-      for (const content of msg.message.content) {
-        if (content.type === 'tool_use') {
-          toolUseIDs.add(content.id)
-          toolUseIDToMessageID.set(content.id, id)
-          toolUseByToolUseID.set(content.id, content)
-        }
-      }
-    }
-  }
-
-  // Build sibling lookup - each tool use ID maps to all sibling tool use IDs
-  const siblingToolUseIDs = new Map<string, Set<string>>()
-  for (const [toolUseID, messageID] of toolUseIDToMessageID) {
-    siblingToolUseIDs.set(toolUseID, toolUseIDsByMessageID.get(messageID)!)
-  }
+  const { siblingToolUseIDs, toolUseByToolUseID, lastResponse } = indexToolUses(messages)
 
   // Single pass over normalizedMessages to build progress, hook, and tool result lookups
   const progressMessagesByToolUseID = new Map<string, ProgressMessage[]>()
@@ -1350,14 +1342,11 @@ export function buildMessageLookups(
   // Mark orphaned server_tool_use / mcp_tool_use blocks (no matching
   // result) as errored so the UI shows them as failed instead of
   // perpetually spinning.
-  const lastMsg = messages.at(-1)
-  const lastAssistantMsgId =
-    lastMsg?.type === 'assistant' ? lastMsg.message.id : undefined
-  for (const msg of normalizedMessages) {
+  const responseFor = createTerminalResponseIndex(normalizedMessages)
+  for (const [index, msg] of normalizedMessages.entries()) {
+    const response = responseFor(msg, index)
     if (msg.type !== 'assistant') continue
-    // Skip blocks from the last original message if it's an assistant,
-    // since it may still be in progress.
-    if (msg.message.id === lastAssistantMsgId) continue
+    if (lastResponse !== undefined && response === lastResponse) continue
     for (const content of msg.message.content) {
       if (
         (content.type === 'server_tool_use' ||
@@ -1774,6 +1763,19 @@ export function stripToolReferenceBlocksFromUserMessage(
   }
 }
 
+// Allow only standard fields when replaying a tool call without tool search.
+function toolUseWithoutCaller(
+  block: BetaToolUseBlock,
+  name = block.name,
+  input = block.input,
+): BetaToolUseBlock {
+  const { type, id, toolset_name } = block
+  return {
+    type, id, name, input,
+    ...((typeof toolset_name === 'string' || toolset_name === null) && { toolset_name }),
+  }
+}
+
 /**
  * Strips the 'caller' field from tool_use blocks in an assistant message.
  * The 'caller' field is only valid when the tool search beta is enabled.
@@ -1804,13 +1806,7 @@ export function stripCallerFieldFromAssistantMessage(
         if (block.type !== 'tool_use') {
           return block
         }
-        // Explicitly construct with only standard API fields
-        return {
-          type: 'tool_use' as const,
-          id: block.id,
-          name: block.name,
-          input: block.input,
-        }
+        return toolUseWithoutCaller(block)
       }),
     },
   }
@@ -2411,15 +2407,7 @@ export function normalizeMessagesForAPI(
                     }
                   }
 
-                  // When tool search is NOT enabled, explicitly construct tool_use
-                  // block with only standard API fields to avoid sending fields like
-                  // 'caller' that may be stored in sessions from tool search runs
-                  return {
-                    type: 'tool_use' as const,
-                    id: block.id,
-                    name: canonicalName,
-                    input: normalizedInput,
-                  }
+                  return toolUseWithoutCaller(block, canonicalName, normalizedInput)
                 }
                 return block
               }),
@@ -2676,66 +2664,6 @@ export function reorderAssistantToolUseBlocks<T extends { type: string }>(
   }
 
   return [...head, ...tools, ...displaced, ...tail]
-}
-
-// Recovery and API projection must agree on which fragments can be merged.
-// Keep earlier response slots for interleaved streams (A, B, A, B), but
-// distinguish consecutive batches when a legacy gateway reuses one ID.
-function createAssistantFragmentIndex() {
-  const indices = new Map<string, number>()
-  const pendingCalls = new Set<string>()
-  let lastKey: string | undefined
-  let streaming = false
-  let afterResults = false
-
-  function clear() {
-    indices.clear()
-    pendingCalls.clear()
-    lastKey = undefined
-    streaming = false
-    afterResults = false
-  }
-
-  function observeUser(row: UserMessage) {
-    const content = row.message?.content
-    if (!Array.isArray(content) || !hasToolResultContent(content)) {
-      // Tool supplements (e.g. a Read document) follow the result.
-      if (!afterResults || isHumanTurn(row)) clear()
-      return
-    }
-    afterResults = true
-    for (const block of content) {
-      if (isToolResultBlock(block)) pendingCalls.delete(block.tool_use_id)
-    }
-  }
-
-  function indexFor(row: AssistantMessage, nextIndex: number): number {
-    const key = assistantResponseKey(row)
-    if (key !== lastKey) {
-      pendingCalls.clear()
-    } else if (!row.requestId && afterResults && pendingCalls.size === 0) {
-      // A fast result can precede the next streamed call. Text after all
-      // results starts a new response, even with the same provider ID.
-      if (!streaming || row.message.content.length !== 1 || !isToolUseRequestMessage(row)) {
-        indices.delete(key)
-      }
-    }
-    lastKey = key
-    // Each content_block_stop emits one row. A previously merged batch can
-    // still carry its first block's null stop_reason on replay.
-    streaming = row.message.content.length === 1 && row.message.stop_reason === null
-    afterResults = false
-    if (!row.requestId) {
-      for (const block of row.message.content) {
-        if (block.type === 'tool_use') pendingCalls.add(block.id)
-      }
-    }
-    const index = indices.get(key) ?? nextIndex
-    indices.set(key, index)
-    return index
-  }
-
-  return { clear, observeUser, indexFor }
 }
 
 export function mergeUserMessages(a: UserMessage, b: UserMessage): UserMessage {
@@ -5406,10 +5334,8 @@ export function filterOrphanedThinkingOnlyMessages(
   const fragments = createAssistantFragmentIndex()
   const responsesWithContent = new Set<number>()
   const responseIndices = messages.map((msg, index) => {
-    if (msg.type === 'user') fragments.observeUser(msg)
-    if (isSystemLocalCommandMessage(msg)) fragments.clear()
-    if (msg.type !== 'assistant' || !Array.isArray(msg.message.content)) return
-    const response = fragments.indexFor(msg, index)
+    const response = fragments.observe(msg, index)
+    if (response === undefined || msg.type !== 'assistant') return
     if (msg.message.content.some(block => !isThinkingBlock(block))) {
       responsesWithContent.add(response)
     }
