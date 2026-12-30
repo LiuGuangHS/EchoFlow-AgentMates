@@ -27,6 +27,7 @@ import type { CreateProviderInput } from '../types/provider.js'
 import { buildComputerUseTools } from '../../vendor/computer-use-mcp/tools.js'
 import { GROK_MODEL_CATALOG, setGrokRuntimeModelCatalog } from '../../services/grokAuth/models.js'
 import { deleteEnvWithLegacy, readEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import { parseStoredJson, preserveStoredNumber } from '../../utils/jsonRead.js'
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -4328,6 +4329,147 @@ describe('Providers API', () => {
       const { req, url, segments } = makeRequest('POST', '/api/providers/settings', body)
       return handleProvidersApi(req, url, segments)
     }
+
+    describe('array publication recovery', () => {
+      // These same-name rows have distinct extensions that round to the same JS number.
+      const first = '{"name":"same","extension":9007199254740992}'
+      const row = (rules: { model: string; extra?: boolean }[]) =>
+        `{"name":"same","extension":9007199254740993,"rules":${JSON.stringify(rules)}}`
+      const second = row([{ model: 'before' }])
+      const edited = row([{ model: 'selected' }])
+      const other = '{"name":"other","extension":9007199254740997}'
+      const original = `{"custom":[${first},${second}],"keep":true}\n`
+      const published = `{"custom":[${first},${edited}],"keep":true}`
+
+      async function prepareEdit() {
+        const { id } = await new ProviderService().addProvider(sampleInput())
+        const dir = getEchoFlowInternalDir(tmpDir)
+        const index = path.join(dir, 'providers.json')
+        const managed = path.join(dir, 'settings.json')
+        await fs.writeFile(managed, original)
+        const changes = [{ key: 'custom', previous: JSON.parse(original).custom, value: JSON.parse(published).custom }]
+        const post = () => save({ id, input: { name: 'Edited' }, changes })
+        return { post, managed, index, pending: index + '.pending' }
+      }
+
+      async function interruptWith(concurrent: string) {
+        const files = await prepareEdit()
+        const { managed, index, post } = files
+        const before = await fs.readFile(index)
+        const displaced = managed + '.published'
+        const rename = fs.rename
+        const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+          await rename(source, destination)
+          if (destination === managed) {
+            await rename(managed, displaced)
+            await fs.writeFile(managed, concurrent)
+          }
+        })
+        try {
+          expect((await post()).status).toBe(409)
+        } finally {
+          trap.mockRestore()
+        }
+        const staged = parseStoredJson(await fs.readFile(displaced, 'utf8'), { reviver: preserveStoredNumber })
+        expect(JSON.stringify(staged)).toBe(published)
+        expect(await fs.readFile(index)).toEqual(before)
+        expect(await fs.readFile(managed, 'utf8')).toBe(concurrent)
+        return { ...files, before, displaced }
+      }
+
+      async function expectColdStart(state: 'blocked' | 'ready') {
+        const migrations = path.resolve(import.meta.dir, '../services/persistentStorageMigrations.ts')
+        const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', `
+          const { ensurePersistentStorageUpgraded } = await import(${JSON.stringify(migrations)})
+          try {
+            const { failures } = await ensurePersistentStorageUpgraded()
+            if (failures.length) throw new Error(failures.join(', '))
+          } catch (error) {
+            if (error.statusCode !== 409) throw error
+            process.exitCode = 42
+          }
+        `], { env: { ...process.env, HOME: tmpDir, CLAUDE_CONFIG_DIR: tmpDir }, stdout: 'ignore', stderr: 'pipe' })
+        const [status, error] = await Promise.all([child.exited, new Response(child.stderr).text()])
+        expect(status, error).toBe(state === 'blocked' ? 42 : 0)
+      }
+
+      test.each([
+        { edit: 'prepend', rows: [other, first, edited] },
+        { edit: 'append', rows: [first, edited, other] },
+        { edit: 'deletion', rows: [edited] },
+        { edit: 'reorder', rows: [edited, first] },
+        { edit: 'nested insertion', rows: [first, row([{ model: 'other' }, { model: 'selected' }])] },
+        { edit: 'same-position fragment', rows: [first, row([{ model: 'selected', extra: true }])] },
+      ])('keeps the receipt across a concurrent $edit and restart until the original returns', async ({ rows }) => {
+        const concurrent = `{"custom":[${rows.join(',')}],"keep":true,"external":true}\n`
+        const { managed, index, pending, before, displaced, post } = await interruptWith(concurrent)
+        expect(await fs.exists(pending)).toBe(true)
+        const receipt = await fs.readFile(pending)
+        expect(Buffer.from(JSON.parse(receipt.toString()).managed.before, 'base64').toString()).toBe(original)
+        await expect(new ProviderService().getManagedSettings()).rejects.toMatchObject({ statusCode: 409 })
+        await expectColdStart('blocked')
+        await expect(new ProviderService().listProviders()).rejects.toMatchObject({ statusCode: 409 })
+        expect((await post()).status).toBe(409)
+        expect(await fs.readFile(pending)).toEqual(receipt)
+        expect(await fs.readFile(index)).toEqual(before)
+        expect(await fs.readFile(managed, 'utf8')).toBe(concurrent)
+
+        const saved = managed + '.external'
+        await fs.rename(managed, saved)
+        await fs.rename(displaced, managed)
+        await expectColdStart('ready')
+        expect(await fs.exists(pending)).toBe(false)
+        expect(await fs.readFile(managed, 'utf8')).toBe(original)
+        expect(await fs.readFile(index)).toEqual(before)
+        expect((await post()).status).toBe(200)
+        expect(await fs.readFile(saved, 'utf8')).toBe(concurrent)
+        const result = parseStoredJson(await fs.readFile(managed, 'utf8'), { reviver: preserveStoredNumber })
+        expect(JSON.stringify(result)).toBe(published)
+        expect(await fs.exists(pending)).toBe(false)
+      })
+
+      test('an independent edit based on the original array survives restart and explicit retry', async () => {
+        const concurrent = `{"custom":[${first},${second}],"keep":true,"external":true}\n`
+        const { managed, pending, post } = await interruptWith(concurrent)
+        expect(await fs.exists(pending)).toBe(false)
+        await expectColdStart('ready')
+        expect(await fs.readFile(managed, 'utf8')).toBe(concurrent)
+        expect((await post()).status).toBe(200)
+        expect(await readSettings()).toMatchObject({ custom: JSON.parse(published).custom, external: true })
+        expect(await fs.readFile(managed, 'utf8')).toContain('9007199254740993')
+      })
+
+      test('a committed index fences a later array edit and never rolls back the committed selection', async () => {
+        const { post, managed, index, pending } = await prepareEdit()
+        const unlink = fs.unlink
+        const trap = spyOn(fs, 'unlink').mockImplementation(async file => {
+          if (file === pending) throw new Error('fixture interrupted cleanup')
+          await unlink(file)
+        })
+        try {
+          expect((await post()).status).toBe(200)
+        } finally {
+          trap.mockRestore()
+        }
+        const committed = await fs.readFile(index)
+        expect(JSON.parse(committed.toString()).providers[0].name).toBe('Edited')
+        const receipt = await fs.readFile(pending)
+        const selected = await fs.readFile(managed)
+        const concurrent = `{"custom":[${edited},${first}],"external":true}\n`
+        await fs.writeFile(managed, concurrent)
+        await expectColdStart('blocked')
+        expect(await fs.readFile(pending)).toEqual(receipt)
+        expect(await fs.readFile(index)).toEqual(committed)
+        expect(await fs.readFile(managed, 'utf8')).toBe(concurrent)
+        await fs.rename(managed, managed + '.external')
+        await fs.writeFile(managed, selected)
+        await expectColdStart('ready')
+        expect(await fs.exists(pending)).toBe(false)
+        expect(await fs.readFile(index)).toEqual(committed)
+        expect(await fs.readFile(managed)).toEqual(selected)
+        expect(await fs.readFile(managed + '.external', 'utf8')).toBe(concurrent)
+      })
+    })
 
     test('creates a provider with only the edited shared fields and rejects stale fragments', async () => {
       const service = new ProviderService()

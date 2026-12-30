@@ -3,7 +3,7 @@ import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { decodeJsonText, parseStoredJson, preserveStoredNumber } from '../../utils/jsonRead.js'
+import { decodeJsonText, isRawJsonValue, parseStoredJson, preserveStoredNumber } from '../../utils/jsonRead.js'
 import { ProvidersIndexSchema } from '../types/provider.js'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -69,10 +69,14 @@ async function publishedTarget(filePath: string, expected: string | undefined) {
   return target
 }
 
+function settingsRecord(value: unknown) {
+  return isRawJsonValue(value) ? null : normalizeJsonObject(value)
+}
+
 function settingsObject(data: Buffer | undefined) {
   const text = data && decodeJsonText(data)
   if (!text?.trim()) return {}
-  const value = normalizeJsonObject(parseStoredJson(text))
+  const value = settingsRecord(parseStoredJson(text, { reviver: preserveStoredNumber }))
   if (!value) throw new Error('Invalid provider settings snapshot')
   return value
 }
@@ -164,26 +168,32 @@ export async function assertProviderSettingsReady(root: string): Promise<void> {
 }
 
 // An older editor may have merged its changes into a published settings file.
-// Compare JSON paths, including array indices. An unchanged sibling can
-// distinguish a retained deletion from an unrelated replacement.
+// An unchanged sibling can distinguish a retained deletion from an unrelated replacement.
 function publishedOverlap(before: unknown, after: unknown, current: unknown): 'changed' | 'unchanged' | 'none' {
+  // The editor replaces arrays as a whole. Rows can move, share names or
+  // retain just a nested fragment. Only the original array rules out overlap
+  // when both writers supplied an array at this path.
+  if (Array.isArray(after) && Array.isArray(current)) {
+    return isDeepStrictEqual(before, after) || isDeepStrictEqual(before, current) ? 'unchanged' : 'changed'
+  }
   if (isDeepStrictEqual(after, current)) return isDeepStrictEqual(before, after) ? 'unchanged' : 'changed'
-  if (!after || typeof after !== 'object' || !current || typeof current !== 'object' ||
-      Array.isArray(after) !== Array.isArray(current)) return 'none'
+  const published = settingsRecord(after)
+  const latest = settingsRecord(current)
+  if (!published || !latest) return 'none'
 
-  const previous = before && typeof before === 'object' ? before : {}
-  const entries = Object.entries(after)
+  const previous = settingsRecord(before) ?? {}
+  const entries = Object.entries(published)
   let retained = false
   for (const [key, value] of entries) {
-    if (!Object.hasOwn(current, key)) continue
-    const original = Object.hasOwn(previous, key) ? Reflect.get(previous, key) : undefined
-    const overlap = publishedOverlap(original, value, Reflect.get(current, key))
+    if (!Object.hasOwn(latest, key)) continue
+    const original = Object.hasOwn(previous, key) ? previous[key] : undefined
+    const overlap = publishedOverlap(original, value, latest[key])
     if (overlap === 'changed') return 'changed'
     if (overlap === 'unchanged') retained = true
   }
   // An empty published object has no siblings to confirm a deletion.
   if (retained || entries.length === 0) {
-    const deleted = Object.keys(previous).some(key => !Object.hasOwn(after, key) && !Object.hasOwn(current, key))
+    const deleted = Object.keys(previous).some(key => !Object.hasOwn(published, key) && !Object.hasOwn(latest, key))
     if (deleted) return 'changed'
   }
   return retained ? 'unchanged' : 'none'

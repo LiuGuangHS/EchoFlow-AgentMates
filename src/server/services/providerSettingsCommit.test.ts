@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { renameSync } from 'node:fs'
+import { renameSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { join } from 'node:path'
 import { createServerTestSandbox, removeTestSandbox } from '../../../scripts/pr/test-environment.js'
+import { parseStoredJson, preserveStoredNumber } from '../../utils/jsonRead.js'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { commitProviderSettings, recoverProviderSettings } from './providerSettingsCommit.js'
 import { publishJsonFile, readOptionalBytes, withJsonFileLease } from './recoverableJsonFile.js'
@@ -31,10 +32,10 @@ beforeEach(async () => {
 
 afterEach(() => removeTestSandbox(root, 'provider settings rollback'))
 
-async function commit(beforePublish?: () => void) {
+async function commit(beforePublish?: () => void, value: unknown = selected) {
   return withJsonFileLease(index, () => withJsonFileLease(settings, async () => {
     const previous = await readOptionalBytes(settings)
-    await publishJsonFile(settings, previous, selected, update => commitProviderSettings(root, {
+    await publishJsonFile(settings, previous, value, update => commitProviderSettings(root, {
       filePath: index, previous: undefined, contents: indexContents, beforePublish,
     }, undefined, update))
   }))
@@ -211,6 +212,45 @@ describe.skipIf(process.platform === 'win32')('provider rollback through a relat
     expect(await fs.readlink(settings)).toBe('shared.json')
     expect(await fs.exists(pending)).toBe(true)
   })
+})
+
+test('a published array change that rounds to the previous number stays pending until the original bytes return', async () => {
+  const before = '{"rows":[{"extension":9007199254740992}]}'
+  const next = parseStoredJson('{"rows":[{"extension":9007199254740993}]}', { reviver: preserveStoredNumber })
+  const concurrent = '{"rows":[{"extension":9007199254740993,"external":true}]}'
+  await fs.writeFile(settings, before)
+  await expect(commit(() => {
+    writeFileSync(settings, concurrent)
+    throw veto
+  }, next)).rejects.toBe(veto)
+  expect(await fs.exists(pending)).toBe(true)
+  await expect(recoverProviderSettings(root)).rejects.toMatchObject({ statusCode: 409 })
+  expect(await fs.readFile(settings, 'utf8')).toBe(concurrent)
+  await fs.rename(settings, target)
+  await fs.writeFile(settings, before)
+  await recoverProviderSettings(root)
+  await expectClean()
+  await commit(undefined, next)
+  expect(await fs.readFile(index)).toEqual(indexContents)
+  expect(await fs.readFile(settings, 'utf8')).toContain('9007199254740993')
+  expect(await fs.readFile(target, 'utf8')).toBe(concurrent)
+  await expectClean()
+})
+
+test('an independent reorder of an untouched array does not block a retry', async () => {
+  const rows = ['one', 'two']
+  const concurrent = '{"rows":["two","one"],"model":"before","external":true}'
+  await fs.writeFile(settings, JSON.stringify({ rows, model: 'before' }))
+  await expect(commit(() => {
+    writeFileSync(settings, concurrent)
+    throw veto
+  }, { rows, ...selected })).rejects.toBe(veto)
+  await expectClean()
+  await recoverProviderSettings(root)
+  expect(await fs.readFile(settings, 'utf8')).toBe(concurrent)
+  await commit(undefined, { ...JSON.parse(concurrent), ...selected })
+  expect(JSON.parse(await fs.readFile(settings, 'utf8'))).toEqual({ rows: ['two', 'one'], model: 'selected', external: true })
+  await expectClean()
 })
 
 test('a crash before an identical settings rename needs no replacement on recovery', async () => {
