@@ -12,7 +12,9 @@ test('computer selection uses existing authorization and remains selected when t
       useState(initial) { const id = cursor++; if (!(id in slots)) slots[id] = typeof initial === 'function' ? initial() : initial; return [slots[id], next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }] },
       useMemo: fn => fn(), useEffect: () => {}, useRef: current => ({ current }),
     }))
-    mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({ View: 'View', Pressable: 'Pressable', TextInput: 'TextInput' }))
+    mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
+      Platform: { OS: 'android' }, View: 'View', Pressable: 'Pressable', TextInput: 'TextInput',
+    }))
     mock.module(${JSON.stringify(import.meta.resolve('./Text'))}, () => ({ Text: 'Text' }))
     mock.module(${JSON.stringify(import.meta.resolve('./kit'))}, () => ({
       ...Object.fromEntries([
