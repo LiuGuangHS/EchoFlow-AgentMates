@@ -4,7 +4,7 @@
  * Self-check: bun scripts/fixture-server.ts --self-test
  */
 import assert from 'node:assert/strict'
-import { profileFixture } from './profile-fixture'
+import { profileFixture, rollingFixture, type FixtureReceipts } from './profile-fixture'
 import { validateVoiceWav } from '../../src/server/services/voice/wav'
 import { encodeVoiceWav } from '../src/core/voiceWav'
 import { isValidCron, type TaskSchedule } from '../../src/shared/taskSchedule'
@@ -93,6 +93,8 @@ type FixtureOptions = {
   quiet?: boolean
   design?: boolean
   hostName?: string
+  /** Only the in-process phone harness can select a local instance. The CLI simulates pairing. */
+  localInstanceId?: string
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -121,10 +123,14 @@ export function startFixtureServer({
   quiet = false,
   design = false,
   hostName = 'MacBook Pro · Fixture',
+  localInstanceId,
 }: FixtureOptions = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535)
     throw new Error('Fixture port must be 0–65535')
+  const credential = localInstanceId ? crypto.randomUUID() : FIXTURE_TOKEN
   const sessions = new Map<string, FixtureSession>()
+  // A fork copies history, not the original reply's receipt. Rewound replies drop out naturally.
+  const receipts: FixtureReceipts = new WeakMap()
   let currentModel = MODELS[0]!.id
   let defaultEffort = 'high'
   let permissionMode: PermissionMode = 'default'
@@ -318,9 +324,12 @@ export function startFixtureServer({
     session.running = false
     session.completedAt = Date.now()
     session.terminalOutcome = 'completed'
+    const usage = { input_tokens: 128, output_tokens: 64 }
+    const reply = session.messages.at(-1)
+    if (localInstanceId && reply?.type === 'assistant') receipts.set(reply, usage)
     emit(session, {
       type: 'message_complete',
-      usage: { input_tokens: 128, output_tokens: 64 },
+      usage,
       timing: {
         duration_ms: 1000,
         duration_api_ms: 800,
@@ -1341,14 +1350,14 @@ export function startFixtureServer({
           status: 'ok',
           fixture: true,
           warning: 'LOCAL FIXTURE ONLY — no models or real files',
-          token: FIXTURE_TOKEN,
+          token: localInstanceId ? undefined : FIXTURE_TOKEN,
         })
       const token =
         request.headers.get('Authorization')?.replace(/^Bearer /, '') ??
         (url.pathname.startsWith('/ws/') ? url.searchParams.get('token') : null)
-      if (token !== FIXTURE_TOKEN)
+      if (token !== credential)
         return fail(
-          'Invalid fixture token; use mobile-fixture',
+          localInstanceId ? 'Invalid local fixture token' : 'Invalid fixture token; use mobile-fixture',
           401,
           'UNAUTHORIZED'
         )
@@ -1381,6 +1390,23 @@ export function startFixtureServer({
       }
       const path = url.pathname
       const method = request.method
+      const activity = /^\/api\/activity-stats(?:\/([^/]+))?\/?$/.exec(path)
+      if (activity) {
+        if (method !== 'GET') return fail(`Method ${method} not allowed`, 405, 'METHOD_NOT_ALLOWED')
+        const source = url.searchParams.get('source') ?? 'all'
+        if (source !== 'all' && source !== 'claude' && source !== 'antigravity')
+          return fail('Unknown activity stats source')
+        const range = activity[1] ?? 'all'
+        if (range === 'rolling') {
+          if (!localInstanceId || request.headers.get('Authorization') !== `Bearer ${credential}`)
+            return json({ error: 'Local access required' }, 403)
+          return json(rollingFixture(source, sessions.values(), receipts))
+        }
+        if (range !== '7d' && range !== '30d' && range !== 'all')
+          return fail(`Unknown activity stats range: ${range}`)
+        const { profile: _profile, ...result } = profileFixture(hostName, new Date(), range, source)
+        return json(result)
+      }
       const scheduled = path === '/api/scheduled-tasks' || path.startsWith('/api/scheduled-tasks/')
       let body: Record<string, unknown> = {}
       if (['POST', 'PUT', 'PATCH'].includes(method) || (scheduled && method === 'DELETE')) {
@@ -1394,12 +1420,8 @@ export function startFixtureServer({
           return fail('Invalid JSON body')
         }
       }
-      if (path === '/api/desktop-ui/preferences/profile' && method === 'GET')
+      if (!localInstanceId && path === '/api/desktop-ui/preferences/profile' && method === 'GET')
         return json({ profile: profileFixture(hostName).profile })
-      if (path === '/api/activity-stats' && method === 'GET') {
-        const { profile: _profile, ...activity } = profileFixture(hostName)
-        return json(activity)
-      }
       if (path === '/api/h5-access/verify')
         return method === 'POST'
           ? json({ ok: true })
@@ -1411,6 +1433,7 @@ export function startFixtureServer({
       if (path === '/api/status' && method === 'GET')
         return json({
           status: 'ok',
+          instanceId: localInstanceId,
           version: 'mobile-fixture',
           uptime: Math.round(performance.now()),
           fixture: true,
@@ -2342,10 +2365,11 @@ export function startFixtureServer({
   })
   if (!quiet)
     console.log(
-      `LOCAL ${design ? 'DESIGN ' : ''}FIXTURE ONLY — no models, no real files\nHost: ${hostName}\nURL: http://127.0.0.1:${server.port}\nFake token: ${FIXTURE_TOKEN}\nCommands: /approval /edit /question /plan /slow /error /retry`
+      `LOCAL ${design ? 'DESIGN ' : ''}FIXTURE ONLY — no models, no real files\nHost: ${hostName}\nURL: http://127.0.0.1:${server.port}\n${localInstanceId ? 'Local phone' : 'Fake token: ' + FIXTURE_TOKEN}\nCommands: /approval /edit /question /plan /slow /error /retry`
     )
   return {
     server,
+    credential,
     async close() {
       for (const session of sessions.values()) clearTimers(session)
       await server.stop(true)
