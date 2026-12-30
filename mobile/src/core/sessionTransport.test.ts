@@ -237,6 +237,15 @@ function harness(
   }
 }
 
+function lastApprovalAttempt(socket: FakeSocket) {
+  const frame = socket.sent.findLast(item =>
+    item.type === 'permission_response' || item.type === 'computer_use_permission_response')
+  if (!frame || !('inputAttemptId' in frame) || typeof frame.inputAttemptId !== 'string')
+    throw new Error('Expected a numbered approval')
+  expect(frame.inputAttemptId).toMatch(/^[\w-]{1,128}$/)
+  return frame.inputAttemptId
+}
+
 const runtimeToolStart = {
   type: 'runtime_turn',
   runtime: {
@@ -689,6 +698,46 @@ describe('approval handoff', () => {
     }
   })
 
+  test('an overlapping SDK replacement retires old sends before history loads and survives a delayed older page', async () => {
+    const olderHistory = deferred<HistoryPage>()
+    const newHistory = deferred<HistoryPage>()
+    const page = harness()
+    const older = harness(async () => olderHistory.promise)
+    const fresh = harness(async () => newHistory.promise)
+    try {
+      const a = await page.ready()
+      const first = { ...toolRequest, requestInstanceId: 'first' }
+      const next = { ...toolRequest, requestInstanceId: 'next' }
+      const olderSocket = older.sockets[0]!
+      const b = fresh.sockets[0]!
+      for (const socket of [olderSocket, b]) {
+        socket.open()
+        socket.receive({ type: 'connected', sessionId: 'session' })
+      }
+      a.receive(first)
+      olderSocket.receive(first)
+      b.receive(next)
+      expect(page.transport.send({ ...allow, requestInstanceId: 'first' })).toBe(false)
+      for (const socket of [olderSocket, b]) {
+        socket.receive({ ...emptyApprovals, toolRequestIds: ['same'], turnActive: true })
+        socket.receive({ type: 'session_state', turnState: 'running' })
+      }
+      newHistory.resolve(history())
+      await flush()
+      olderHistory.resolve(history())
+      await flush()
+      expect(older.transport.send({ ...allow, requestInstanceId: 'first' })).toBe(false)
+      expect(fresh.transport.send({ ...allow, requestInstanceId: 'next' })).toBe(true)
+      expect(a.sent.some(frame => frame.type === 'permission_response')).toBe(false)
+      expect(olderSocket.sent.some(frame => frame.type === 'permission_response')).toBe(false)
+    } finally {
+      for (const h of [page, older, fresh]) {
+        h.sockets[0]?.receive(emptyApprovals)
+        h.transport.dispose()
+      }
+    }
+  })
+
   test.each(['legacy', 'current'])('a legacy card on a concurrent page cannot answer a known SDK instance (%s first)', async order => {
     const page = harness()
     const peer = harness()
@@ -745,6 +794,100 @@ describe('approval handoff', () => {
       for (const socket of [first, opened, second, childSocket]) socket.receive(emptyApprovals)
     } finally {
       for (const h of [page, notification, other, child]) h.transport.dispose()
+    }
+  })
+
+  test.each(['tool', 'computer_use'] as const)('numbered %s approvals ignore foreign refusals and consume each local refusal once per page', async permissionType => {
+    const sender = harness()
+    const other = harness()
+    try {
+      const [a, b] = await Promise.all([sender.ready(), other.ready()])
+      const instance = permissionType === 'tool' ? { requestInstanceId: 'sdk' } : {}
+      const decision = permissionType === 'tool' ? { ...allow, ...instance } : denyComputer
+      const failure = { ...rejected, ...instance, permissionType }
+      for (const socket of [a, b]) {
+        socket.receive({ type: 'connected', sessionId: 'session', inputAttemptIds: true })
+        socket.receive(permissionType === 'tool' ? { ...toolRequest, ...instance } : computerRequest)
+      }
+      expect(sender.transport.send(decision)).toBe(true)
+      b.receive({ ...failure, inputAttemptId: 'desktop' })
+      a.receive(failure)
+      expect(other.transport.state.error).toBeUndefined()
+      expect(sender.transport.send(decision)).toBe(false)
+      const first = lastApprovalAttempt(a)
+      // The host can coalesce plan validation only. Ordinary tools and computer use require a direct receipt.
+      b.receive({ ...failure, inputAttemptId: 'desktop', rejectedInputAttemptIds: [first] })
+      expect(other.transport.send(decision)).toBe(false)
+      const receipt = { ...failure, inputAttemptId: first }
+      b.receive(receipt)
+      a.receive(receipt)
+      for (const page of [sender, other]) {
+        const error = page.transport.state.error
+        expect(error).toMatchObject({ requestId: 'same', permissionType, approvalOutcome: 'rejected' })
+        page.sockets[0]!.receive(receipt)
+        expect(page.transport.state.error).toBe(error)
+      }
+      expect(other.transport.send(decision)).toBe(true)
+      const retry = lastApprovalAttempt(b)
+      expect(retry).not.toBe(first)
+      a.receive(receipt)
+      expect(sender.transport.send(decision)).toBe(false)
+      b.receive({ ...failure, inputAttemptId: retry, approvalOutcome: 'uncertain' })
+      a.receive({ ...failure, inputAttemptId: retry })
+      expect(sender.transport.send(decision)).toBe(false)
+    } finally {
+      sender.sockets[0]?.receive(emptyApprovals)
+      sender.transport.dispose()
+      other.transport.dispose()
+    }
+  })
+
+  test('numbered plan refusals match coalesced attempts only on the same SDK instance', async () => {
+    const page = harness()
+    try {
+      const socket = await page.ready()
+      socket.receive({ type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      const plan = { ...toolRequest, toolName: 'ExitPlanMode', requestInstanceId: 'a' }
+      socket.receive(plan)
+      expect(page.transport.send({ ...allow, requestInstanceId: 'a' })).toBe(true)
+      const first = lastApprovalAttempt(socket)
+      socket.receive({ ...plan, requestInstanceId: 'b' })
+      const answer = { ...allow, requestInstanceId: 'b' }
+      expect(page.transport.send(answer)).toBe(true)
+      const local = lastApprovalAttempt(socket)
+      expect(local).not.toBe(first)
+      const failure = { ...rejected, requestInstanceId: 'b', code: 'RUNTIME_CONFIG_INVALID',
+        inputAttemptId: 'desktop', rejectedInputAttemptIds: ['desktop', local] }
+      socket.receive({ ...failure, requestInstanceId: 'a' })
+      socket.receive({ ...failure, rejectedInputAttemptIds: ['desktop', first] })
+      expect(page.transport.send(answer)).toBe(false)
+      socket.receive(failure)
+      expect(page.transport.send(answer)).toBe(true)
+      expect(lastApprovalAttempt(socket)).not.toBe(local)
+      socket.receive(failure)
+      expect(page.transport.send(answer)).toBe(false)
+    } finally {
+      page.sockets[0]?.receive(emptyApprovals)
+      page.transport.dispose()
+    }
+  })
+
+  test('numbered attachment refusals still require the original attachment attempt', async () => {
+    const page = harness()
+    try {
+      const socket = await page.ready()
+      socket.receive({ type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      socket.receive({ ...toolRequest, toolName: 'AskUserQuestion' })
+      const answer: ClientMessage = { ...allow, attachmentAttemptId: 'image', attachments: [{ type: 'image', data: 'YQ==' }] }
+      expect(page.transport.send(answer)).toBe(true)
+      const failure = { ...rejected, code: 'ATTACHMENT_PROCESSING_FAILED', inputAttemptId: lastApprovalAttempt(socket) }
+      socket.receive({ ...failure, attachmentAttemptId: 'other' })
+      expect(page.transport.send(answer)).toBe(false)
+      socket.receive({ ...failure, attachmentAttemptId: 'image' })
+      expect(page.transport.send(answer)).toBe(true)
+    } finally {
+      page.sockets[0]?.receive(emptyApprovals)
+      page.transport.dispose()
     }
   })
 
@@ -2608,6 +2751,176 @@ describe('resumable streams', () => {
     } finally { h.transport.dispose() }
   })
 
+  test.each(['replay', 'completion'])('a legacy host can still settle a first CLI input by live %s without a turn ID', async event => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const message = { type: 'user_message', content: 'Review' } as const
+      expect(h.transport.send(message, { firstTask: true, onRejected() {} })).toBe(true)
+      if (event === 'replay') {
+        socket.receive({ type: 'user_message_replay', content: message.content, messageUuid: 'record' })
+        expect(h.transport.state.items).toHaveLength(1)
+        expect(h.transport.state.items[0]?.sourceMessageId).toBe('record')
+      }
+      socket.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(h.transport.state.items[0]?.delivery).toBe('confirmed')
+      expect(h.transport.send(message)).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test.each([0, 1])('a legacy replay without a UUID respects the first CLI input acknowledgement (cack=%i)', async cack => {
+    let saved = history()
+    const h = harness(async () => saved, undefined, undefined, { streams: true })
+    try {
+      const { next } = await readyStream(h)
+      const message = { type: 'user_message', content: 'Review' } as const
+      expect(h.transport.send(message, { firstTask: true, onRejected() {} })).toBe(true)
+      h.transport.pause()
+      h.transport.resume()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next, last: next, cack })
+      resumed.frame(next, { type: 'user_message_replay', content: message.content })
+      if (cack === 0) {
+        expect(h.transport.state.items[0]?.delivery).toBe('uncertain')
+        expect(h.transport.state.error?.code).toBe('DELIVERY_UNCONFIRMED')
+        expect(resumed.sent.some(frame => frame.type === 'user_message')).toBe(false)
+        return
+      }
+      expect(h.transport.state.items).toHaveLength(1)
+      expect(h.transport.state.items[0]?.delivery).toBe('confirmed')
+      saved = history([entry('saved', 'user', message.content)])
+      resumed.frame(next + 1, { type: 'status', state: 'idle' })
+      h.timers.advance(100)
+      await flush()
+      expect(h.transport.state.items[0]?.sourceMessageId).toBe('saved')
+    } finally { h.transport.dispose() }
+  })
+
+  test.each([0, 1])('an old completion on resume cannot settle the first CLI input before thinking (cack=%i)', async cack => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      socket.frame(next, { type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      const message = { type: 'user_message', content: 'Review' } as const
+      let restored = 0
+      expect(h.transport.send(message, { firstTask: true, onRejected() { restored++ } })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      h.transport.pause()
+      h.transport.resume()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next: next + 1, last: next + 2, cack })
+      resumed.frame(next + 1, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(h.transport.state.items[0]?.pending).toBe(true)
+      resumed.frame(next + 2, { type: 'status', state: 'idle' })
+      expect(h.transport.connection).toBe('ready')
+      expect(resumed.sent.some(frame => frame.type === 'user_message')).toBe(false)
+      expect(h.transport.send(message, { firstTask: true })).toBe(false)
+      if (cack === 0) {
+        expect(h.transport.state.items[0]?.delivery).toBe('uncertain')
+        expect(h.transport.state.error?.code).toBe('DELIVERY_UNCONFIRMED')
+        expect(restored).toBe(0)
+      } else {
+        expect(h.transport.state.items[0]?.pending).toBe(true)
+        expect(h.transport.send(message)).toBe(false)
+        const refusal = { type: 'error', code: 'RUNTIME_BUSY', message: 'busy', clientMessageId }
+        resumed.frame(next + 3, refusal)
+        resumed.frame(next + 4, refusal)
+        expect(restored).toBe(1)
+        expect(h.transport.state.items.some(item => item.type === 'user')).toBe(false)
+        expect(h.transport.send(message)).toBe(true)
+      }
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['unconfirmed', 'refused', 'accepted'])('a desktop replay on resume cannot claim the first CLI image (%s)', async outcome => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      socket.frame(next, { type: 'connected', sessionId: 'session', inputAttemptIds: true, stopTurnId: null })
+      const attachments = [{ type: 'image' as const, name: 'mine.png', data: 'YQ==', mimeType: 'image/png' }]
+      const message = { type: 'user_message' as const, content: 'Review', attachments }
+      let restored = 0
+      expect(h.transport.send(message, { firstTask: true, onRejected() { restored++ } })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      expect(socket.sent.at(-1)).toEqual({ ...message, cseq: 1, clientMessageId: expect.any(String) })
+      const id = h.transport.state.items[0]!.id
+      const mine = () => h.transport.state.items.find(item => item.id === id)
+      h.transport.pause()
+      h.transport.resume()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next: next + 1, last: next + 1, cack: outcome === 'unconfirmed' ? 0 : 1 })
+      const replay = { type: 'user_message_replay', content: 'Review', messageUuid: 'desktop' }
+      resumed.frame(next + 1, replay)
+      expect(h.transport.connection).toBe('ready')
+      expect(mine()).toMatchObject({ attachments, delivery: outcome === 'unconfirmed' ? 'uncertain' : 'pending' })
+      const desktop = h.transport.state.items.find(item => item.sourceMessageId === 'desktop')
+      expect(desktop?.text).toBe('Review')
+      expect(desktop?.attachments).toBeUndefined()
+      expect(resumed.sent.some(frame => frame.type === 'user_message')).toBe(false)
+      if (outcome === 'unconfirmed') {
+        resumed.frame(next + 2, { ...replay, messageUuid: 'another' })
+        expect(h.transport.state.error?.code).toBe('DELIVERY_UNCONFIRMED')
+        expect(mine()?.delivery).toBe('uncertain')
+      } else if (outcome === 'refused') {
+        resumed.frame(next + 2, { type: 'error', code: 'RUNTIME_BUSY', message: 'busy', clientMessageId })
+        expect(mine()).toBeUndefined()
+        const users = h.transport.state.items.filter(item => item.type === 'user')
+        expect(users.map(item => item.sourceMessageId)).toEqual(['desktop'])
+      } else {
+        resumed.frame(next + 2, { type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'phone' })
+        resumed.frame(next + 3, { ...replay, messageUuid: 'another' })
+        expect(mine()?.pending).toBe(true)
+        resumed.frame(next + 4, { ...replay, messageUuid: 'phone' })
+        expect(mine()).toMatchObject({ sourceMessageId: 'phone', attachments, delivery: 'confirmed' })
+      }
+      expect(restored).toBe(outcome === 'refused' ? 1 : 0)
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['idle', 'running'])('a fresh stream cannot settle the first CLI input from identical desktop history (%s)', async turnState => {
+    let saved = history()
+    const h = harness(async () => saved, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      socket.frame(next, { type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      const message = { type: 'user_message', content: 'Review' } as const
+      const onRejected = () => { throw new Error('unexpected refusal') }
+      expect(h.transport.send(message, { firstTask: true, onRejected })).toBe(true)
+      const id = h.transport.state.items[0]!.id
+      const mine = () => h.transport.state.items.find(item => item.id === id)
+      saved = history([entry('desktop', 'user', message.content)])
+      h.transport.reconnect()
+      await flush()
+      const fresh = h.sockets.at(-1)!
+      fresh.open()
+      fresh.attach({ resumed: false, next: 1, last: 0 })
+      fresh.frame(1, { type: 'connected', sessionId: 'session', stopTurnId: turnState === 'running' ? 'desktop' : null })
+      fresh.frame(2, { ...emptyApprovals, turnActive: turnState === 'running' })
+      fresh.frame(3, { type: 'session_state', turnState, activeBackgroundTaskIds: [] })
+      await flush()
+      expect(h.transport.connection).toBe('ready')
+      expect(mine()?.delivery).toBe('uncertain')
+      expect(h.transport.state.turnActive).toBe(turnState === 'running')
+      if (turnState === 'running') fresh.frame(4, { type: 'status', state: 'idle' })
+      h.timers.advance(100)
+      await flush()
+      expect(mine()?.delivery).toBe('uncertain')
+      expect(fresh.sent.some(frame => frame.type === 'user_message')).toBe(false)
+      h.transport.reconnect()
+      const { socket: retry, next: seq } = await readyStream(h)
+      expect(mine()?.delivery).toBe('uncertain')
+      expect(h.transport.send(message, { onRejected })).toBe(true)
+      const { clientMessageId } = retry.sent.at(-1) as { clientMessageId: string }
+      retry.frame(seq, { type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'retry' })
+      retry.frame(seq + 1, { type: 'user_message_replay', content: message.content, messageUuid: 'retry' })
+      expect(mine()?.delivery).toBe('uncertain')
+      expect(h.transport.state.items.at(-1)).toMatchObject({ sourceMessageId: 'retry', delivery: 'confirmed' })
+    } finally { h.transport.dispose() }
+  })
+
   test('reconnecting does not submit the first task configuration again', async () => {
     const h = harness(undefined, undefined, undefined, { streams: true })
     try {
@@ -2828,6 +3141,98 @@ describe('resumable streams', () => {
       second.open()
       second.attach({ resumed: true, next, last: next - 1, cack })
       expect(second.sent).toEqual(cack ? [] : [{ cseq: 1, type: 'set_permission_mode', mode: 'plan' }])
+      h.transport.dispose()
+    }
+  })
+
+  test('a numbered plan refusal after disconnect permits only a matching manual retry', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const request = { ...toolRequest, toolName: 'ExitPlanMode', requestInstanceId: 'plan' }
+      const approval = { ...allow, requestInstanceId: 'plan', runtimeOverride: { providerId: null, modelId: 'chosen' } }
+      socket.frame(next, { type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      socket.frame(next + 1, request)
+      expect(h.transport.send(approval)).toBe(true)
+      const local = lastApprovalAttempt(socket)
+      h.transport.pause()
+      h.transport.resume()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next: next + 2, last: next + 1, cack: 1 })
+      expect(resumed.sent).toEqual([{ type: 'sync_state' }])
+      const refusal = { ...request, rejectedInputAttemptIds: ['desktop', local] }
+      resumed.frame(next + 2, { ...refusal, submitting: true })
+      resumed.frame(next + 3, { ...emptyApprovals, toolRequestIds: ['same'], turnActive: true })
+      expect(h.transport.connection).toBe('ready')
+      resumed.frame(next + 4, { ...refusal, rejectedInputAttemptIds: ['desktop'] })
+      resumed.frame(next + 5, { ...refusal, rejectedInputAttemptIds: local })
+      expect(h.transport.send(approval)).toBe(false)
+      resumed.frame(next + 6, refusal)
+      expect(resumed.sent.some(frame => frame.type === 'permission_response')).toBe(false)
+      expect(h.transport.send(approval)).toBe(true)
+      const second = lastApprovalAttempt(resumed)
+      expect(second).not.toBe(local)
+      resumed.frame(next + 7, refusal)
+      expect(h.transport.send(approval)).toBe(false)
+      resumed.frame(next + 8, { type: 'error', requestId: 'same', requestInstanceId: 'plan', permissionType: 'tool',
+        code: 'PERMISSION_RESPONSE_UNCERTAIN', message: 'unknown', approvalOutcome: 'uncertain', inputAttemptId: second })
+      resumed.frame(next + 9, { ...request, rejectedInputAttemptIds: [second] })
+      expect(h.transport.send(approval)).toBe(false)
+      expect(resumed.sent.filter(frame => frame.type === 'permission_response')).toHaveLength(1)
+    } finally {
+      h.sockets.at(-1)?.receive(emptyApprovals)
+      h.transport.dispose()
+    }
+  })
+
+  test('a remote numbered plan refusal needs a non-submitting snapshot before unlocking', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const request = { ...toolRequest, toolName: 'ExitPlanMode' }
+      socket.receive({ type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      socket.receive({ ...request, submitting: true })
+      const before = socket.sent.length
+      socket.receive({ type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'rejected', permissionType: 'tool',
+        requestId: request.requestId, approvalOutcome: 'rejected', inputAttemptId: 'desktop' })
+      expect(socket.sent.slice(before)).toEqual([{ type: 'sync_state' }])
+      expect(h.transport.send(allow)).toBe(false)
+      const refusal = { ...request, rejectedInputAttemptIds: ['desktop'] }
+      socket.receive({ ...refusal, submitting: true })
+      socket.receive(request)
+      expect(h.transport.send(allow)).toBe(false)
+      socket.receive(refusal)
+      expect(h.transport.send(allow)).toBe(true)
+      socket.receive(refusal)
+      expect(h.transport.send(allow)).toBe(false)
+    } finally {
+      h.sockets[0]?.receive(emptyApprovals)
+      h.transport.dispose()
+    }
+  })
+
+  test('a numbered approval retains its attempt on retransmission and leaves CLI message IDs separate', async () => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      socket.frame(next, { type: 'connected', sessionId: 'session', inputAttemptIds: true })
+      socket.frame(next + 1, toolRequest)
+      expect(h.transport.send(allow)).toBe(true)
+      const attempt = lastApprovalAttempt(socket)
+      h.transport.pause()
+      h.transport.resume()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next: next + 2, last: next + 1, cack: 0 })
+      expect(resumed.sent).toEqual([{ ...allow, cseq: 1, inputAttemptId: attempt }])
+      resumed.frame(next + 2, emptyApprovals)
+      resumed.frame(next + 3, { type: 'status', state: 'idle' })
+      expect(h.transport.send({ type: 'user_message', content: 'test' }, { onRejected() {} })).toBe(true)
+      expect(resumed.sent.at(-1)).toMatchObject({ type: 'user_message', clientMessageId: expect.any(String) })
+      expect(resumed.sent.at(-1)).not.toHaveProperty('inputAttemptId')
+    } finally {
+      h.sockets.at(-1)?.receive(emptyApprovals)
       h.transport.dispose()
     }
   })

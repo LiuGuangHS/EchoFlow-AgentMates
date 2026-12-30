@@ -21,6 +21,7 @@ function loopback(decisions: DecisionWrite[]) {
   const frames: Array<() => void> = []
   return class Socket implements SocketLike {
     static desktop: Socket
+    static readonly submissionIds: string[] = []
     static readonly CONNECTING = 0
     static readonly OPEN = 1
     static readonly CLOSING = 2
@@ -70,6 +71,7 @@ function loopback(decisions: DecisionWrite[]) {
     send(raw: string) {
       const frame = JSON.parse(raw)
       if (frame.type === 'permission_response') {
+        Socket.submissionIds.push(frame.inputAttemptId)
         decisions.push({ source: this.peer.data.resume ? 'phone' : 'desktop', requestInstanceId: frame.requestInstanceId })
       }
       server.message(this.peer, raw)
@@ -267,7 +269,7 @@ for (const { toolName, input, execution, planUpdates, requestInstanceId, scenari
         phone.start()
         await Socket.flush()
         expect(phone.connection).toBe('ready')
-        expect(card()).toMatchObject({ requestId, toolName, input, ...instance })
+        expect(card()).toMatchObject({ requestId, toolName, input, ...instance, submitting: false })
         expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input, ...instance }])
         const request = phone.state.permissions[0]!
         const decision = approvingPlan ? approvePlan(request, execution) : decisionResponse({
@@ -300,6 +302,7 @@ for (const { toolName, input, execution, planUpdates, requestInstanceId, scenari
         })
         if (!retryable) expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         expect(decisions).toEqual([phoneWrite])
+        expect(Socket.submissionIds[0]).toMatch(/^[\w-]{1,128}$/)
         if (approvingPlan) {
           if (execution) expect(launch).toHaveBeenCalledWith(sessionId)
           expect(attempts).toEqual([{
@@ -332,6 +335,10 @@ for (const { toolName, input, execution, planUpdates, requestInstanceId, scenari
         expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         await Socket.flush()
         expect(decisions).toEqual(retryable ? [phoneWrite, desktopWrite] : [phoneWrite])
+        if (retryable) {
+          expect(Socket.submissionIds[1]).toMatch(/^[\w-]{1,128}$/)
+          expect(Socket.submissionIds[1]).not.toBe(Socket.submissionIds[0])
+        }
         expect(attempts).toHaveLength(retryable ? 2 : 1)
         expect(network).not.toHaveBeenCalled()
         if (retryable) {

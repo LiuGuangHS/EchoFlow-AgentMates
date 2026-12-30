@@ -27,6 +27,7 @@ export type ChatState = BaseChatState & RuntimeView & {
   /** undefined: legacy connection; null: targeted stops supported, no known turn. */
   stopTurnId?: string | null
   teamStopApproval?: boolean
+  inputAttemptIds?: boolean
   workflowRuns?: ChatWorkflow[]
   browserTabs?: BrowserTab[]
 }
@@ -50,7 +51,7 @@ const string = (value: unknown): value is string => typeof value === 'string'
 const strings = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every(string)
 const requestId = (value: unknown): value is string => string(value) && value.trim().length > 0
-const clientMessageId = (value: unknown) => string(value) && /^[\w-]{1,128}$/.test(value)
+const validInputId = (value: unknown) => string(value) && /^[\w-]{1,128}$/.test(value)
 const requestIds = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(requestId))
 const permissionType = (value: unknown) => value === 'tool' || value === 'computer_use'
 const states = [
@@ -109,7 +110,10 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
   const v = record(value)
   if (!v || !string(v.type)) return null
   if ((v.type === 'status' || v.type === 'error') && v.clientMessageId !== undefined &&
-      !clientMessageId(v.clientMessageId)) return null
+      !validInputId(v.clientMessageId)) return null
+  if (v.type === 'error' && v.inputAttemptId !== undefined && !validInputId(v.inputAttemptId)) return null
+  if ((v.type === 'permission_request' || v.type === 'error') && v.rejectedInputAttemptIds !== undefined &&
+      (!Array.isArray(v.rejectedInputAttemptIds) || !v.rejectedInputAttemptIds.every(validInputId))) return null
   let valid = false
   switch (v.type) {
     case 'stop_accepted':
@@ -803,7 +807,8 @@ const admissionRefusals = new Set([
 ])
 
 export function isCliInputRefusal(event: Extract<ServerEvent, { type: 'error' }>) {
-  return clientMessageId(event.clientMessageId) && event.replyAnchor === undefined && event.guideId === undefined &&
+  return validInputId(event.clientMessageId) && event.replyAnchor === undefined && event.guideId === undefined &&
+    event.inputAttemptId === undefined && event.rejectedInputAttemptIds === undefined &&
     event.requestId === undefined && event.requestInstanceId === undefined && event.permissionType === undefined &&
     event.approvalOutcome === undefined && event.attachmentAttemptId === undefined &&
     !('attachmentRequestId' in event) && !('nativeMessageUuid' in event) &&
@@ -812,7 +817,7 @@ export function isCliInputRefusal(event: Extract<ServerEvent, { type: 'error' }>
 }
 
 // A status binds the turn, but only replay or history can supply an editable message ID.
-export function matchesInputReplay(item: ChatItem & { expectedReplayUuid?: string }, uuid?: string) {
+export function matchesInputReplay(item: ChatItem, uuid?: string) {
   return item.expectedReplayUuid === undefined || item.expectedReplayUuid === uuid
 }
 
@@ -863,6 +868,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
             stopTurnId: event.stopTurnId === undefined ? undefined
               : requestId(event.stopTurnId) ? event.stopTurnId : null,
             teamStopApproval: event.teamStopApproval === true && (event.stopTurnId === null || requestId(event.stopTurnId)),
+            inputAttemptIds: event.inputAttemptIds === true,
             workflowRuns: state.workflowRuns?.map(run => ({ ...run, beforeSync: true, activeTaskIds: undefined })),
           }
         : state
@@ -930,7 +936,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           ? {
               ...clearActive(state),
               items: state.items.map((item) =>
-                item.pending
+                item.pending && (item.expectedReplayUuid !== null || event.clientMessageId !== undefined)
                   ? {
                       ...item,
                       pending: false,
@@ -1165,7 +1171,12 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         // 回合先结束时 pending 会被清掉，但 awaitingReplay 还留着：回放晚到也要对回原消息。
         if (item.type !== 'user' || !(item.pending || item.awaitingReplay)) return false
         if (item.guideId !== event.guideId) return false
-        if (!matchesInputReplay(item, replay.sourceMessageId)) return false
+        if (item.expectedReplayUuid === null) {
+          // 旧端的无号补发也要核对签收。草稿恢复后若手动重发，优先匹配新消息。
+          if (state.stopTurnId !== undefined || event.messageUuid !== undefined) return false
+          if (item.pending ? !item.legacyReplayAcknowledged : state.items.some(other => other.type === 'user' && other.pending))
+            return false
+        } else if (!matchesInputReplay(item, replay.sourceMessageId)) return false
         if (!sameReferences(item.sessionReferences, replay.sessionReferences)) return false
         if (item.text === event.content || item.text === restored.text) {
           matchedText = item.text
@@ -1197,6 +1208,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return matched
         ? updateItem(next, matched.id, {
             ...replay,
+            ...(matched.expectedReplayUuid === null && { expectedReplayUuid: undefined, legacyReplayAcknowledged: undefined }),
             text:
               matched.attachments?.length && attachmentOnlyPlaceholder(matchedText)
                 ? matched.text
@@ -1222,7 +1234,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return {
         ...clearActive(state),
         items: state.items.map((item) =>
-          item.pending
+          item.pending && item.expectedReplayUuid !== null
             ? {
                 ...item,
                 pending: false,

@@ -147,6 +147,10 @@ export type ChatItem = {
    * 回放随后才到；保留这个标记才能对上原来那条，而不是再追加一个重复气泡。
    */
   awaitingReplay?: boolean
+  /** 本地回放绑定。null 表示首发仍在等本机回合号，undefined 沿用旧端的内容匹配。 */
+  expectedReplayUuid?: string | null
+  /** 旧电脑续传时确认已收到本条命令，允许无号回放按内容对账。 */
+  legacyReplayAcknowledged?: boolean
   /** Agent 团队里发来这条消息的成员（只在成员页显示）。 */
   teammateFrom?: string
   /** 工具结果里的图片（读取截图等）。 */

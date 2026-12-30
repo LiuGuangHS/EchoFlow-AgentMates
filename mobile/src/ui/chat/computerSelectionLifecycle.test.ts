@@ -739,19 +739,19 @@ const firstHistoryRetry = networkClock + `
         return socket
       },
     })
-    putPendingTask(host.id, route.id, { content: 'first', attachments: [] })
+    if (!peekPendingTask(host.id, route.id)) putPendingTask(host.id, route.id, { content: 'first', attachments: [] })
     await enterChat()
     assert.equal(reads, 1)
     assert.deepEqual(sends, [])
     const messages = () => sends.filter(frame => frame.type === 'user_message')
     const stream = { type: 'stream_attached', epoch: 'phone', cack: 0 }
-    async function sync() {
+    async function sync(connected = {}) {
       await flushEffects()
       assert.equal(sockets.length, 1)
       const socket = sockets[0]
       socket.onopen()
       socket.receive({ ...stream, resumed: false, next: 1, last: 0 })
-      socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
+      socket.receive({ seq: 1, type: 'connected', sessionId: route.id, ...connected })
       socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
       socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
       await enterChat()
@@ -904,6 +904,50 @@ test('the phone chat retries one read before sending and restores the draft on u
     await enterChat()
     assert.equal(composer().draft, '')
     assert.equal(messages().length, 1)
+  `, 'android')
+})
+
+test.each(['desktop replay', 'old completion'])('the phone restores the unconfirmed first image on resume (%s)', outcome => {
+  runChat(`
+    host.id = route.host = '@phone'
+    host.url = 'http://127.0.0.1:3457'
+    const attachment = { type: 'image', id: 'mine', name: 'mine.png', data: 'YQ==', mimeType: 'image/png', bytes: 1 }
+    putPendingTask(host.id, route.id, { content: 'Review', attachments: [attachment] })
+    ${firstHistoryRetry}
+    clock.advance(500)
+    retry.resolve({ messages: [] })
+    await sync({ stopTurnId: null, inputAttemptIds: true })
+    client.get = async () => ({ id: route.id, checkpoints: [] })
+    const { clientMessageId, ...sent } = messages()[0]
+    assert.equal(typeof clientMessageId, 'string')
+    assert.deepEqual(sent, { cseq: 1, ...buildComposerMessage('Review', [attachment], false) })
+    assert.equal(composer().draft, '')
+    assert.deepEqual(composer().attachments, [])
+    sockets[0].onclose({ code: 1001 })
+    clock.advance(500)
+    const resumed = sockets[1]
+    resumed.onopen()
+    resumed.receive({ ...stream, resumed: true, next: 4, last: 4, cack: 0 })
+    const desktop = { type: 'user_message_replay', content: 'Review', messageUuid: 'desktop' }
+    resumed.receive(${outcome === 'desktop replay'} ? { seq: 4, ...desktop }
+      : { seq: 4, type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+    await enterChat()
+    assert.equal(composer().draft, 'Review')
+    assert.deepEqual(composer().attachments, [attachment])
+    assert.equal(channel.state.error?.code, 'DELIVERY_UNCONFIRMED')
+    resumed.receive({ ...desktop, seq: 5, messageUuid: 'another' })
+    resumed.receive({ seq: 6, type: 'status', state: 'idle' })
+    await enterChat()
+    assert.equal(composer().draft, 'Review')
+    assert.deepEqual(composer().attachments, [attachment])
+    assert.equal(messages().length, 1)
+    assert.equal(composer().onSend(), true)
+    await enterChat()
+    assert.equal(messages().length, 2)
+    const { clientMessageId: retryId, ...resent } = messages()[1]
+    assert.equal(typeof retryId, 'string')
+    assert.notEqual(retryId, clientMessageId)
+    assert.deepEqual(resent, { ...sent, cseq: 2 })
   `, 'android')
 })
 
@@ -1610,6 +1654,65 @@ test.each(['restored', 'sent', 'uncertain'])('Android skips the %s approval and 
     socket.receive({ ...resolved, requestId: 'b' })
     assert.equal(card(), undefined)
     assert.deepEqual(decisions(), [...(status === 'restored' ? [] : [answer]), second, { ...second, allowed: false }])
+  `, 'android')
+})
+
+test('overlapping page subscriptions retire the earlier SDK card before its own replacement arrives', () => {
+  runChat(approvalChat + `
+    const other = new ApprovalHandoff(host.id, route.id)
+    try {
+      other.beginStream()
+      const first = { ...request, requestInstanceId: 'old' }
+      const fresh = { ...request, requestInstanceId: 'new' }
+      socket.receive(first)
+      const old = card()
+      old.draft.current.note = 'old note'
+      assert.equal(other.observe(fresh), true)
+      assert.equal(old.send({ ...answer, requestInstanceId: 'old' }), false)
+      assert.equal(card().ready, false)
+      assert.deepEqual(decisions(), [])
+      socket.receive(fresh)
+      assert.equal(card().draft.current.note, '')
+      assert.equal(card().ready, true)
+      assert.equal(old.send({ ...answer, requestInstanceId: 'old' }), false)
+      const response = { ...answer, requestInstanceId: 'new' }
+      assert.equal(card().send(response), true)
+      assert.deepEqual(decisions(), [response])
+    } finally {
+      socket.receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false })
+      other.dispose()
+    }
+  `, 'android')
+})
+
+test('a numbered plan snapshot unlocks the current card once without repeating its decision', () => {
+  runChat(approvalChat + `
+    socket.receive({ type: 'connected', sessionId: route.id, inputAttemptIds: true })
+    const plan = { ...request, toolName: 'ExitPlanMode', input: { plan: 'Do it' }, requestInstanceId: 'current' }
+    const response = { ...answer, requestInstanceId: 'current' }
+    socket.receive(plan)
+    const old = card()
+    assert.equal(old.send(response), true)
+    const id = decisions()[0].inputAttemptId
+    assert.equal(typeof id, 'string')
+    socket.receive({ ...rejected, requestInstanceId: 'current', inputAttemptId: 'desktop' })
+    assert.equal(card().ready, false)
+    const refusal = { ...plan, rejectedInputAttemptIds: ['desktop', id] }
+    socket.receive({ ...refusal, submitting: true })
+    socket.receive({ ...plan, rejectedInputAttemptIds: ['desktop'] })
+    assert.equal(card().ready, false)
+    socket.receive(refusal)
+    await enterChat()
+    assert.equal(decisions().length, 1)
+    assert.equal(card().submitted, false)
+    assert.equal(card().ready, true)
+    assert.equal(old.send(response), false)
+    assert.equal(card().send({ ...response, allowed: false, denyMessage: 'adjust' }), true)
+    assert.notEqual(decisions()[1].inputAttemptId, id)
+    socket.receive(refusal)
+    assert.equal(card().ready, false)
+    assert.equal(decisions().length, 2)
+    socket.receive({ ...resolved, requestInstanceId: 'current' })
   `, 'android')
 })
 

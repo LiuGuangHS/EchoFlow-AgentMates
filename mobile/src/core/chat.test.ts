@@ -191,6 +191,24 @@ describe('real WebSocket event state transitions', () => {
     })).toBeNull()
   })
 
+  test('approval attempt fields are validated separately from ordinary CLI message IDs', () => {
+    const connected = { type: 'connected', sessionId: 'session', inputAttemptIds: true } as const
+    const state = chatReducer(createChatState('session'), connected)
+    expect(state.inputAttemptIds).toBe(true)
+    expect(chatReducer(state, { type: 'connected', sessionId: 'session' }).inputAttemptIds).toBe(false)
+    const plan = { type: 'permission_request', requestId: 'p', toolName: 'ExitPlanMode', input: {} }
+    const error = { type: 'error', message: 'retry', code: 'PERMISSION_RESPONSE_DROPPED',
+      requestId: 'p', permissionType: 'tool', approvalOutcome: 'rejected' } as const
+    for (const id of ['', 'not valid', 'x'.repeat(129), 1, null]) {
+      expect(parseServerEvent({ ...error, inputAttemptId: id })).toBeNull()
+      expect(parseServerEvent({ ...error, rejectedInputAttemptIds: ['valid', id] })).toBeNull()
+      expect(parseServerEvent({ ...plan, rejectedInputAttemptIds: [id] })).toBeNull()
+    }
+    expect(parseServerEvent({ ...plan, rejectedInputAttemptIds: 'mobile-1' })).toBeNull()
+    const receipt = { ...error, inputAttemptId: 'desktop_2', rejectedInputAttemptIds: ['desktop_2', 'mobile-1'] }
+    expect(parseServerEvent(receipt)).toEqual(receipt)
+  })
+
   test('approval handoff refreshes the active card in place while a second request waits', () => {
     const first = { type: 'permission_request', requestId: 'first', toolName: 'AskUserQuestion', input: {} } as const
     const second = { ...first, requestId: 'second', toolName: 'Read' }

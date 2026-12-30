@@ -49,7 +49,7 @@ export type LoadOlderResult = 'loaded' | 'busy' | 'unavailable' | 'end'
 type RuntimeGuide = { runId: string; guideId: string; onRejected(): void }
 type CliInput = {
   clientMessageId: string
-  item: ChatItem & { expectedReplayUuid?: string }
+  item: ChatItem
   cseq?: number
   steering: boolean
   announced?: boolean
@@ -358,9 +358,14 @@ export class SessionTransport {
       return false
     if (!this.#approvals.canSend(this.state, message)) return false
     const input = message.type === 'user_message' && this.#identifyInput(message, options?.onRejected)
-    const encoded = this.#encode(input || message)
+    // Assign once before encoding so a stream replay keeps the same submission ID.
+    const identified = this.state.inputAttemptIds &&
+      (message.type === 'permission_response' || message.type === 'computer_use_permission_response')
+      ? { ...message, inputAttemptId: this.#newInputId() }
+      : input || message
+    const encoded = this.#encode(identified)
     if (!encoded) return false
-    const submission = this.#approvals.submitted(message, encoded.cseq)
+    const submission = this.#approvals.submitted(identified, encoded.cseq)
     try {
       this.#socket.send(encoded.text)
       // A replay could stop a replacement turn or override a later model selection.
@@ -394,12 +399,15 @@ export class SessionTransport {
         this.#initialOverlapItems = undefined
         this.#pendingBaseIds = new Set(this.state.items.map((item) => item.id))
         this.#turnEpoch++
-        const next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences)
+        let next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences)
         if (input && options?.onRejected) this.#cliInput = {
           clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
           cseq: encoded.cseq, steering: false, onRejected: options.onRejected,
         }
-        if (options?.firstTask) this.#firstTask = { cseq: encoded.cseq, id: next.items.at(-1)!.id }
+        if (options?.firstTask) {
+          this.#firstTask = { cseq: encoded.cseq, id: next.items.at(-1)!.id }
+          if (this.state.stopTurnId !== undefined) next = this.#waitForFirstTurn(next)
+        }
         this.#publish({
           ...next,
           status: 'thinking',
@@ -567,6 +575,7 @@ export class SessionTransport {
       return
     }
     // 没对齐完就断了的流续不上：换一条新流，从头对齐。
+    const disconnected = this.#waitForFirstTurn(this.state)
     this.#cliInput = undefined
     if (this.#stream && (this.#stream.epoch || this.#stream.lastSeq)) {
       this.#stream = this.#freshStream()
@@ -578,7 +587,7 @@ export class SessionTransport {
     this.#toolPermissionSnapshotSeen = false
     this.#computerUsePermissionSnapshotSeen = false
     this.#buffer = []
-    this.#publish({ ...this.state, connected: false })
+    this.#publish({ ...disconnected, connected: false })
     this.#setConnection(reconnecting ? 'reconnecting' : 'connecting')
     void this.#preflight(generation)
   }
@@ -751,8 +760,11 @@ export class SessionTransport {
         if (event.toolRequestIds !== undefined) this.#toolPermissionSnapshotSeen = true
         if (event.computerUseRequestIds !== undefined) this.#computerUsePermissionSnapshotSeen = true
       }
-      if (!this.#historyReady) this.#buffer.push(event)
-      else this.#applyEvent(event)
+      if (!this.#historyReady) {
+        // Retire a previous page's card at wire arrival, even if this page is still loading history.
+        if (event.type === 'permission_request') this.#approvals.observeInstance(event)
+        this.#buffer.push(event)
+      } else this.#applyEvent(event)
       this.#maybeReady()
     }
     // 认不出的帧也占一个帧号：补发是否收完按帧号算，不能因为它卡住。
@@ -790,7 +802,7 @@ export class SessionTransport {
       // Keep uncertain local sends/partial output visible until server persistence catches up.
       const unfinished = this.state.items.filter(
         (item) =>
-          (item.pending || (!!item.guideId && item.delivery === 'uncertain')) &&
+          (item.pending || (item.delivery === 'uncertain' && (item.guideId || item.expectedReplayUuid !== undefined))) &&
           item.id.startsWith('live:') &&
           !items.some(
             (saved) =>
@@ -853,10 +865,13 @@ export class SessionTransport {
     }
     if (!this.#approvals.observe(event)) {
       // 只带请求号的回执无法确认当前实例已结束，交给待办快照核对。
-      if ((event.type === 'permission_resolved' || event.type === 'error') &&
-          event.permissionType === 'tool' && event.requestInstanceId === undefined &&
-          this.state.permissions.some(item => item.requestId === event.requestId && item.requestInstanceId))
-        this.#requestSync('tool')
+      if ((event.type === 'permission_resolved' || event.type === 'error') && event.permissionType === 'tool') {
+        const request = this.state.permissions.find(item => item.requestId === event.requestId)
+        if (request?.requestInstanceId && !event.requestInstanceId) this.#requestSync('tool')
+        else if (request && event.type === 'error' && event.approvalOutcome === 'rejected' &&
+            event.requestInstanceId === request.requestInstanceId && this.#approvals.awaitingRemoteSubmission(request))
+          this.#requestSync('tool')
+      }
       return
     }
     const guide = this.#guide
@@ -887,8 +902,8 @@ export class SessionTransport {
       // The server announces this turn before admission. A refusal may still follow.
       input.announced = true
       if (input.cseq !== undefined) this.#outbox.drop(input.cseq)
-      if (event.stopTurnId) {
-        input.item = { ...input.item, expectedReplayUuid: event.stopTurnId }
+      if (event.stopTurnId || input.item.expectedReplayUuid === null) {
+        input.item = { ...input.item, expectedReplayUuid: event.stopTurnId || undefined, legacyReplayAcknowledged: undefined }
         next = { ...next, items: next.items.map(item => item.id === input.item.id ? input.item : item) }
       }
     } else if (input?.steering && !input.announced && event.type === 'message_complete') {
@@ -897,6 +912,10 @@ export class SessionTransport {
     } else if (input && ((event.type === 'status' && event.state === 'idle' && event.clientMessageId === input.clientMessageId) ||
         (event.type === 'user_message_replay' && !next.items.some(item => item.id === input.item.id && item.awaitingReplay)))) {
       this.#finishInput(input)
+    }
+    if (event.type === 'permission_request' && this.#approvals.recoverRejectedSubmission(event)) {
+      // Ordinary refreshes preserve submitting. A matching refusal restores this card only.
+      next = { ...next, permissions: next.permissions.map(item => approvalKey(item) === approvalKey(event) ? event : item) }
     }
     if (event.type === 'user_message_replay' && next.error?.code === 'DELIVERY_UNCONFIRMED' && this.#firstTask) {
       const { id } = this.#firstTask
@@ -954,7 +973,9 @@ export class SessionTransport {
     this.#retries = 0
     if (this.#streamActive()) this.#stream!.synced = true
     this.#syncEpoch++
-    if (!this.state.turnActive) this.#markUndelivered()
+    // 新流收不到原流的首发回执。电脑上已有其他回合也不能代它确认。
+    if (!this.state.turnActive || this.state.items.some(item => item.pending && item.expectedReplayUuid === null))
+      this.#markUndelivered()
     this.#setConnection('ready')
     this.#afterReady()
   }
@@ -1442,10 +1463,26 @@ export class SessionTransport {
   #streamActive() {
     return !this.#streamsUnsupported && !!this.#stream?.epoch && !this.#awaitingAttach
   }
+  #newInputId() {
+    const nonce = this.#options.newStreamId?.() ?? newStreamId(globalThis.crypto)
+    return `${nonce}-${++inputSequence}`
+  }
   #identifyInput(message: Extract<ClientMessage, { type: 'user_message' }>, onRejected?: () => void) {
     if (!onRejected || this.state.antigravity || !canIdentifyCliInput(message)) return
-    const nonce = this.#options.newStreamId?.() ?? newStreamId(globalThis.crypto)
-    return { ...message, clientMessageId: `${nonce}-${++inputSequence}` }
+    return { ...message, clientMessageId: this.#newInputId() }
+  }
+
+  // 支持回合号的电脑从首发起就等本机 thinking。旧端只在断线后隔离补发和历史。
+  #waitForFirstTurn(state: ChatState, cack?: number): ChatState {
+    const input = this.#cliInput
+    if (!input || input.announced || input.item.id !== this.#firstTask?.id) return state
+    const legacyReplayAcknowledged = state.stopTurnId === undefined && cack !== undefined &&
+      input.cseq !== undefined && input.cseq <= cack
+    if (input.item.expectedReplayUuid === null && input.item.legacyReplayAcknowledged === legacyReplayAcknowledged) return state
+    const current = state.items.find(item => item.id === input.item.id)
+    if (!current?.pending) return state
+    input.item = { ...current, expectedReplayUuid: null, legacyReplayAcknowledged }
+    return { ...state, items: state.items.map(item => item === current ? input.item : item) }
   }
 
   #finishInput(input: CliInput) {
@@ -1543,6 +1580,7 @@ export class SessionTransport {
     stream.lastSeq = Math.max(stream.lastSeq, attached.next - 1)
     stream.ackedSeq = attached.next - 1
     stream.replay = { until: attached.last, cack: attached.cack, checkingApprovals: false }
+    this.state = this.#waitForFirstTurn(this.state, attached.cack)
     // 收到命令不等于执行端已作出决定。补发里有待办快照时可以直接用它核对。
     this.#toolPermissionSnapshotSeen = !this.#approvals.awaitingToolResult(this.state, attached.cack)
     this.#outbox.acknowledge(attached.cack)
@@ -1553,7 +1591,8 @@ export class SessionTransport {
     if (message.type !== 'permission_response' && message.type !== 'computer_use_permission_response') return
     const kind = message.type === 'permission_response' ? 'tool' : 'computer_use'
     const { requestId } = message
-    if (!this.#approvals.releaseUndelivered(kind, requestId, cseq, cack)) return
+    const requestInstanceId = message.type === 'permission_response' ? message.requestInstanceId : undefined
+    if (!this.#approvals.releaseUndelivered(kind, requestId, cseq, cack, requestInstanceId)) return
     // 前面的卡片可能仍在等回执。只重置当前显示的同一条审批。
     if (kind !== 'tool') return
     const selected = selectToolApproval(this.#options.client.host.id, this.state)?.request
@@ -1601,7 +1640,8 @@ export class SessionTransport {
     }
     const { cack } = stream.replay
     const failed = stream.failedApproval
-    if (failed?.cseq !== undefined) this.#approvals.releaseUndelivered(failed.kind, failed.requestId, failed.cseq, cack)
+    if (failed?.cseq !== undefined)
+      this.#approvals.releaseUndelivered(failed.kind, failed.requestId, failed.cseq, cack, failed.requestInstanceId)
     stream.failedApproval = undefined
     stream.replay = undefined
     let undelivered = false
