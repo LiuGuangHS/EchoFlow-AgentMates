@@ -515,6 +515,149 @@ describe('RepositoryLaunchControls', () => {
     })
   })
 
+  describe('branch search during refresh', () => {
+    const main = okRepositoryContext.branches[0]!
+    const feature = okRepositoryContext.branches[1]!
+    const added = { ...feature, name: 'feature/add' }
+
+    async function openRefreshingBranches() {
+      const onBranchChange = vi.fn()
+      const onBranchAutomaticChange = vi.fn()
+      const props = {
+        workDir: '/repo', onWorkDirChange: noop, branch: 'main', onBranchChange,
+        onBranchAutomaticChange, useWorktree: false, onUseWorktreeChange: noop,
+      }
+      const { rerender } = renderControls(props)
+      await openPill()
+      let respond!: (context: typeof okRepositoryContext) => void
+      apiMocks.getRepositoryContext.mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Branch/ }))
+      const input = await screen.findByRole('combobox', { name: 'Search branches' })
+      await waitFor(() => expect(input).toHaveFocus())
+      const list = screen.getByRole('listbox', { name: 'Select branch' })
+      const option = (name: string) => within(list).getByText(name).closest('[role="option"]')!
+      const key = (key: string) => fireEvent.keyDown(input, { key })
+      const filter = (value: string) => fireEvent.change(input, { target: { value } })
+      const refresh = async (context: typeof okRepositoryContext) => {
+        await act(async () => { respond(context) })
+      }
+      const switchProject = (workDir: string) => rerender(<RepositoryLaunchControls {...props} workDir={workDir} />)
+      return { input, option, key, filter, refresh, onBranchChange, onBranchAutomaticChange, switchProject }
+    }
+
+    it.each(['first match', 'arrow', 'pointer'])('confirms the original %s after a branch is inserted', async origin => {
+      const { input, option, key, filter, refresh, onBranchChange, onBranchAutomaticChange } = await openRefreshingBranches()
+      if (origin === 'first match') filter('feature/')
+      if (origin === 'arrow') key('ArrowDown')
+      if (origin === 'pointer') fireEvent.pointerMove(option(feature.name), { pointerType: 'mouse' })
+      expect(input).toHaveAttribute('aria-activedescendant', option(feature.name).id)
+      await refresh({ ...okRepositoryContext, branches: [main, added, { ...feature, commit: HEAD_COMMIT }] })
+      expect(input).toHaveFocus()
+      expect(onBranchChange).not.toHaveBeenCalled()
+      const active = input.getAttribute('aria-activedescendant')
+      const target = option(feature.name)
+      expect(target).toHaveAttribute('aria-selected', 'false')
+      key('Enter')
+      expect(onBranchChange.mock.calls).toEqual([[feature.name]])
+      expect(onBranchAutomaticChange.mock.calls).toEqual([[false]])
+      expect(active).toBe(target.id)
+    })
+
+    it('keeps the initial highlight when the checkout moves before the first keystroke', async () => {
+      const { input, option, key, refresh, onBranchChange } = await openRefreshingBranches()
+      expect(input).toHaveAttribute('aria-activedescendant', option(main.name).id)
+      await refresh({ ...movedToFeatureContext, branches: [...movedToFeatureContext.branches].reverse() })
+      key('Enter')
+      expect(onBranchChange.mock.calls).toEqual([[main.name]])
+    })
+
+    it('steps from the moved branch while keeping the launch selection separate', async () => {
+      const { input, option, key, refresh, onBranchChange } = await openRefreshingBranches()
+      key('ArrowDown')
+      await refresh({ ...movedToFeatureContext, branches: [...movedToFeatureContext.branches].reverse().concat(added) })
+      expect(option(main.name)).toHaveAttribute('aria-selected', 'true')
+      expect(input).toHaveAttribute('aria-activedescendant', option(feature.name).id)
+      key('ArrowDown')
+      expect(input).toHaveAttribute('aria-activedescendant', option(main.name).id)
+      expect(onBranchChange).not.toHaveBeenCalled()
+      key('Enter')
+      expect(onBranchChange.mock.calls).toEqual([[main.name]])
+    })
+
+    it.each(['replacement', 'empty results'])('requires a new choice after withdrawal and %s, even if the branch returns', async change => {
+      const { input, option, key, filter, refresh, onBranchChange, onBranchAutomaticChange } = await openRefreshingBranches()
+      if (change === 'empty results') filter('feature/')
+      else key('ArrowDown')
+      await refresh({ ...okRepositoryContext, branches: change === 'empty results' ? [main] : [main, added] })
+      key('Enter')
+      expect(onBranchChange).not.toHaveBeenCalled()
+      expect(input).not.toHaveAttribute('aria-activedescendant')
+      act(() => { window.dispatchEvent(new Event('focus')) })
+      await waitFor(() => expect(option(feature.name)).toBeInTheDocument())
+      fireEvent.mouseEnter(option(feature.name))
+      key('Enter')
+      expect(onBranchChange).not.toHaveBeenCalled()
+      expect(onBranchAutomaticChange).not.toHaveBeenCalledWith(false)
+      expect(input).toHaveFocus()
+      expect(input).not.toHaveAttribute('aria-activedescendant')
+      key('ArrowUp')
+      key('Enter')
+      expect(onBranchChange.mock.calls).toEqual([[feature.name]])
+    })
+
+    it('invalidates a same-named branch from a different repository until a fresh click', async () => {
+      const { input, option, key, refresh, onBranchChange } = await openRefreshingBranches()
+      key('ArrowDown')
+      await refresh({ ...okRepositoryContext, repoRoot: '/other/root' })
+      key('Enter')
+      expect(onBranchChange).not.toHaveBeenCalled()
+      expect(input).not.toHaveAttribute('aria-activedescendant')
+      fireEvent.click(option(feature.name))
+      expect(onBranchChange.mock.calls).toEqual([[feature.name]])
+    })
+
+    it('ignores a row entering under a still pointer, then honors a deliberate click', async () => {
+      const { input, option, key, refresh, onBranchChange } = await openRefreshingBranches()
+      key('ArrowDown')
+      await refresh(okRepositoryContext)
+      fireEvent.mouseEnter(option(main.name))
+      expect(input).toHaveAttribute('aria-activedescendant', option(feature.name).id)
+      expect(onBranchChange).not.toHaveBeenCalled()
+      fireEvent.click(option(main.name))
+      expect(onBranchChange.mock.calls).toEqual([[main.name]])
+    })
+
+    it('allows a new search to choose its first match after withdrawal', async () => {
+      const { filter, key, refresh, onBranchChange } = await openRefreshingBranches()
+      key('ArrowDown')
+      await refresh({ ...okRepositoryContext, branches: [main, added] })
+      filter('ADD')
+      key('Enter')
+      expect(onBranchChange.mock.calls).toEqual([[added.name]])
+    })
+
+    it.each(['close', 'switch project'])('starts a fresh search after %s and ignores the previous request', async action => {
+      const { input, key, refresh, switchProject, onBranchChange } = await openRefreshingBranches()
+      key('ArrowDown')
+      if (action === 'close') {
+        key('Escape')
+        fireEvent.keyDown(screen.getByRole('menuitem', { name: /Branch/ }), { key: 'Escape' })
+      } else {
+        apiMocks.getRepositoryContext.mockResolvedValue({ ...okRepositoryContext, workDir: '/new', repoRoot: '/new' })
+        switchProject('/new')
+      }
+      expect(input).not.toBeInTheDocument()
+      const next = await openBranchView()
+      await refresh({ ...okRepositoryContext, branches: [main, added] })
+      const search = screen.getByRole('combobox', { name: 'Search branches' })
+      await waitFor(() => expect(search).toHaveFocus())
+      expect(within(next).queryByText(added.name)).toBeNull()
+      expect(search).toHaveAttribute('aria-activedescendant', within(next).getByRole('option', { name: /^main/ }).id)
+      fireEvent.keyDown(search, { key: 'Enter' })
+      expect(onBranchChange.mock.calls).toEqual([[main.name]])
+    })
+  })
+
   it('keeps the launch branch automatic when Enter confirms a Chinese search candidate', async () => {
     const onBranchChange = vi.fn()
     const onBranchAutomaticChange = vi.fn()
@@ -982,6 +1125,24 @@ describe('RepositoryLaunchControls', () => {
       // An explicit pick is a switch the user asked for, not a stale guess.
       expect(await resolveWith(handle)).toBe('main')
       expect(apiMocks.getRepositoryContext).toHaveBeenCalledTimes(reads)
+    })
+
+    it('launches the branch confirmed after a refresh moved the highlighted row', async () => {
+      const handle = createRef<RepositoryLaunchControlsHandle>()
+      const automatic = vi.fn()
+      render(<RetainedHarness handleRef={handle} onBranchAutomaticChange={automatic} />)
+      await openPill()
+      let respond!: (context: typeof okRepositoryContext) => void
+      apiMocks.getRepositoryContext.mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+      fireEvent.click(screen.getByRole('menuitem', { name: /Branch/ }))
+      const input = screen.getByRole('combobox', { name: 'Search branches' })
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      await act(async () => { respond({ ...okRepositoryContext, branches: [...okRepositoryContext.branches].reverse() }) })
+      automatic.mockClear()
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(await resolveWith(handle)).toBe('feature/h5')
+      expect(automatic).toHaveBeenCalledExactlyOnceWith(false)
+      expect(apiMocks.getRepositoryContext).toHaveBeenCalledTimes(2)
     })
 
     // `git switch` in a terminal is how the checkout usually moves under a draft

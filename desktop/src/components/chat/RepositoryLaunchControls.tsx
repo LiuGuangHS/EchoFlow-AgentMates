@@ -217,7 +217,13 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
    */
   const [revealAfterPick, setRevealAfterPick] = useState<string | null>(null)
   const [branchFilter, setBranchFilter] = useState('')
-  const [selectedIndex, setSelectedIndex] = useState(0)
+  // A fresh search (undefined) can take its first match. Once a highlighted
+  // branch disappears (null), wait for a new gesture even if it returns.
+  const [branchHighlight, setBranchHighlight] = useState<{
+    repository: string
+    name: string
+    pointer: boolean
+  } | null>()
   const [newBranchName, setNewBranchName] = useState('')
   const [creatingBranch, setCreatingBranch] = useState(false)
   const [createBranchError, setCreateBranchError] = useState<string | null>(null)
@@ -551,14 +557,9 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     }
   }, [menuOpen, view, isMobileBrowser])
 
-  useEffect(() => {
-    setSelectedIndex(0)
-  }, [branchFilter])
-
-  useEffect(() => {
-    const activeItem = menuOpen && view === 'branch' ? itemRefs.current[selectedIndex] : null
-    activeItem?.scrollIntoView?.({ block: 'nearest' })
-  }, [menuOpen, view, selectedIndex])
+  const projectKey = contextSourceWorkDir === workDir && context
+    ? (context.repoRoot || context.workDir)
+    : workDir
 
   const selectedBranch = useMemo(() => {
     if (context?.state !== 'ok') return null
@@ -566,7 +567,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }, [branch, context])
 
   const filteredBranches = useMemo(() => {
-    if (context?.state !== 'ok') return []
+    if (contextSourceWorkDir !== workDir || context?.state !== 'ok') return []
     const query = branchFilter.trim().toLowerCase()
     if (!query) return context.branches
     return context.branches.filter((candidate) => (
@@ -574,7 +575,28 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       candidate.remoteRef?.toLowerCase().includes(query) ||
       candidate.worktreePath?.toLowerCase().includes(query)
     ))
-  }, [branchFilter, context])
+  }, [branchFilter, context, contextSourceWorkDir, workDir])
+
+  const highlightBranch = useCallback((candidate: RepositoryBranchInfo, pointer = false) => {
+    setBranchHighlight({ repository: projectKey, name: candidate.name, pointer })
+  }, [projectKey])
+  const activeIndex = branchHighlight?.repository === projectKey
+    ? filteredBranches.findIndex(candidate => candidate.name === branchHighlight.name)
+    : -1
+
+  useLayoutEffect(() => {
+    if (!menuOpen || view !== 'branch') return
+    if (branchHighlight === undefined && filteredBranches[0]) {
+      highlightBranch(filteredBranches[0])
+    } else if (branchHighlight && activeIndex < 0) {
+      setBranchHighlight(null)
+    }
+  }, [menuOpen, view, branchHighlight, filteredBranches, activeIndex, highlightBranch])
+
+  useEffect(() => {
+    if (!menuOpen || view !== 'branch' || activeIndex < 0 || branchHighlight?.pointer) return
+    itemRefs.current[activeIndex]?.scrollIntoView?.({ block: 'nearest' })
+  }, [menuOpen, view, activeIndex, branchHighlight])
 
   const warning = useMemo(() => {
     if (context?.state !== 'ok' || !selectedBranch || useWorktree) return null
@@ -600,6 +622,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }, [context, selectedBranch, t, useWorktree])
 
   const selectBranch = (candidate: RepositoryBranchInfo) => {
+    if (!menu || activeMenuRef.current !== menu) return
     // Picked by the user, even when it is the branch chosen for them before.
     setAutomaticBranch(null)
     onBranchChange(candidate.name)
@@ -725,19 +748,20 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   }
 
   const handleBranchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      setSelectedIndex((prev) => Math.min(prev + 1, Math.max(filteredBranches.length - 1, 0)))
-      return
-    }
-    if (event.key === 'ArrowUp') {
-      event.preventDefault()
-      setSelectedIndex((prev) => Math.max(prev - 1, 0))
+      const last = filteredBranches.length - 1
+      const down = event.key === 'ArrowDown'
+      const next = activeIndex < 0
+        ? (down ? 0 : last)
+        : Math.max(0, Math.min(last, activeIndex + (down ? 1 : -1)))
+      const candidate = filteredBranches[next]
+      if (candidate) highlightBranch(candidate)
       return
     }
     if (event.key === 'Enter') {
       event.preventDefault()
-      const candidate = filteredBranches[selectedIndex]
+      const candidate = filteredBranches[activeIndex]
       if (candidate) selectBranch(candidate)
     }
   }
@@ -772,9 +796,6 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
     if (context?.state !== 'ok') closeMenu()
   }, [revealAfterPick, loading, context, contextSourceWorkDir, error, workDir, closeMenu])
 
-  const projectKey = contextSourceWorkDir === workDir && context
-    ? (context.repoRoot || context.workDir)
-    : workDir
   useEffect(() => {
     if (isLaunchReady) onProjectKeyChange?.(projectKey)
   }, [isLaunchReady, projectKey, onProjectKeyChange])
@@ -866,18 +887,20 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
         const isSelected = candidate.name === selectedBranch?.name
         return (
           <button
-            key={candidate.name}
+            key={`${projectKey}:${candidate.name}`}
             id={`${listboxId}-option-${index}`}
             ref={(el) => { itemRefs.current[index] = el }}
             type="button"
             role="option"
             aria-selected={isSelected}
-            onMouseEnter={() => setSelectedIndex(index)}
+            onPointerMove={event => {
+              if (event.pointerType !== 'touch' && index !== activeIndex) highlightBranch(candidate, true)
+            }}
             onClick={() => selectBranch(candidate)}
             className={`flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2 text-left transition-[background-color] duration-150 ease-out focus-visible:outline-none focus-visible:bg-[var(--color-surface-hover)] ${
               isMobileBrowser ? 'min-h-[56px] py-3' : 'min-h-8 py-1.5'
             } ${
-              index === selectedIndex || isSelected ? 'bg-[var(--color-surface-hover)]' : 'hover:bg-[var(--color-surface-hover)]'
+              index === activeIndex ? 'bg-[var(--color-surface-hover)]' : ''
             }`}
           >
             <GitBranch size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
@@ -977,11 +1000,14 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
       clearable={false}
       clearLabel={t('common.clearSearch')}
       value={branchFilter}
-      onChange={setBranchFilter}
+      onChange={value => {
+        setBranchFilter(value)
+        setBranchHighlight(undefined)
+      }}
       onKeyDown={handleBranchKeyDown}
       aria-autocomplete="list"
       controlsId={listboxId}
-      activeDescendantId={filteredBranches[selectedIndex] ? `${listboxId}-option-${selectedIndex}` : undefined}
+      activeDescendantId={activeIndex >= 0 ? `${listboxId}-option-${activeIndex}` : undefined}
     />
   )
 
@@ -1028,6 +1054,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
           role="menuitem"
           onClick={() => {
             refreshContext()
+            setBranchHighlight(undefined)
             setView('branch')
           }}
           className={rowClassName}
