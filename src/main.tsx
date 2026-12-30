@@ -119,10 +119,6 @@ const getTeammateModeSnapshot = () => require('./utils/swarm/backends/teammateMo
 
 const coordinatorModeModule = feature('COORDINATOR_MODE') ? require('./coordinator/coordinatorMode.js') as typeof import('./coordinator/coordinatorMode.js') : null;
 
-const assistantModule = feature('KAIROS') ? require('./assistant/index.js') as typeof import('./assistant/index.js') : null;
-
-const kairosGate = feature('KAIROS') ? require('./assistant/gate.js') as typeof import('./assistant/gate.js') : null;
-
 import { resolve } from 'path';
 
 import { isAnalyticsDisabled } from 'src/services/analytics/config.js';
@@ -1035,6 +1031,8 @@ async function run(
   profileCheckpoint('run_commander_initialized');
 
   let pendingConnect: PendingConnect | undefined
+  let assistantRuntime: typeof import('./assistant/runtime.js') | undefined
+  let assistantModule: import('./assistant/runtime.js').AssistantMode | null = null
   // Use preAction hook to run initialization only when executing a command,
   // not when displaying help. This avoids the need for env variable signaling.
   program.hook('preAction', async (thisCommand, actionCommand) => {
@@ -1059,6 +1057,22 @@ async function run(
         return gracefulShutdown(1, 'other', { finalMessage: `Error: ${message}` })
       }
     }
+    // Only the session owner can initialize the daemon. Teammates inherit
+    // the leader's settings, and remote clients already have a session owner.
+    if (feature('KAIROS') && actionCommand === thisCommand) {
+      const explicit = thisCommand.getOptionValue('assistant') === true
+      const hasOwner = pendingAssistantChat || pendingSSH || connectRequest || thisCommand.getOptionValue('agentId')
+      if (explicit && hasOwner) {
+        return gracefulShutdown(1, 'other', { finalMessage: 'Error: --assistant requires a standalone session.' })
+      }
+      if (!hasOwner) {
+        assistantRuntime = await import('./assistant/runtime.js')
+        assistantModule = await assistantRuntime.loadAssistantMode()
+        if (explicit && typeof assistantModule?.markAssistantForced !== 'function') {
+          return gracefulShutdown(1, 'other', { finalMessage: `Error: ${assistantRuntime.ASSISTANT_UNAVAILABLE}` })
+        }
+      }
+    }
     // Await async subprocess loads started at module evaluation (lines 12-20).
     // Nearly free — subprocesses complete during the ~135ms of imports above.
     // Must resolve before init() which triggers the first settings read
@@ -1068,6 +1082,10 @@ async function run(
     profileCheckpoint('preAction_after_mdm');
     await init();
     profileCheckpoint('preAction_after_init');
+    // Only read the merged settings after init enables configuration and policy.
+    if (feature('KAIROS') && assistantRuntime && !assistantModule && getInitialSettings().assistant === true) {
+      return gracefulShutdown(1, 'other', { finalMessage: `Error: ${assistantRuntime.ASSISTANT_UNAVAILABLE}` })
+    }
 
     // process.title on Windows sets the console title directly; on POSIX,
     // terminal shell integration may mirror the process name to the tab.
@@ -1204,46 +1222,36 @@ async function run(
     // the trust dialog, and by then we've already appended
     // .claude/agents/assistant.md to the system prompt. Refuse to activate
     // until the directory has been explicitly trusted.
-    let kairosEnabled = false;
-    let assistantTeamContext: AppState['teamContext'];
-    if (feature('KAIROS') && !pendingAssistantChat && (options as {
-      assistant?: boolean;
-    }).assistant && assistantModule) {
-      // --assistant (Agent SDK daemon mode): force the latch before
-      // isAssistantMode() runs below. The daemon has already checked
-      // entitlement — don't make the child re-check tengu_kairos.
-      assistantModule.markAssistantForced();
-    }
-    if (feature('KAIROS') && !pendingAssistantChat && assistantModule?.isAssistantMode() &&
-    // Spawned teammates share the leader's cwd + settings.json, so
-    // isAssistantMode() is true for them too. --agent-id being set
-    // means we ARE a spawned teammate (extractTeammateOptions runs
-    // ~170 lines later so check the raw commander option) — don't
-    // re-init the team or override teammateMode/proactive/brief.
-    !(options as {
-      agentId?: unknown;
-    }).agentId && kairosGate) {
-      if (!checkHasTrustDialogAccepted()) {
-        // biome-ignore lint/suspicious/noConsole:: intentional console output
-        console.warn(chalk.yellow('Assistant mode disabled: directory is not trusted. Accept the trust dialog and restart.'));
-      } else {
-        // Blocking gate check — returns cached `true` instantly; if disk
-        // cache is false/missing, lazily inits GrowthBook and fetches fresh
-        // (max ~5s). --assistant skips the gate entirely (daemon is
-        // pre-entitled).
-        kairosEnabled = assistantModule.isAssistantForced() || (await kairosGate.isKairosEnabled());
-        if (kairosEnabled) {
-          const opts = options as {
-            brief?: boolean;
-          };
-          opts.brief = true;
-          setKairosActive(true);
-          // Pre-seed an in-process team so Agent(name: "foo") spawns
-          // teammates without TeamCreate. Must run BEFORE setup() captures
-          // the teammateMode snapshot (initializeAssistantTeam calls
-          // setCliTeammateModeOverride internally).
-          assistantTeamContext = await assistantModule.initializeAssistantTeam();
+    let kairosEnabled = false
+    let assistantTeamContext: AppState['teamContext']
+    if (feature('KAIROS') && assistantRuntime && assistantModule) {
+      const explicit = program.getOptionValue('assistant') === true
+      try {
+        if (explicit) assistantModule.markAssistantForced?.()
+        if (assistantModule.isAssistantMode() === true) {
+          const trusted = checkHasTrustDialogAccepted()
+          if (!trusted || !(await assistantRuntime.checkAssistantEntitlement(assistantModule, explicit))) {
+            const reason = trusted
+              ? 'Assistant mode is not enabled for this account.'
+              : 'Assistant mode disabled: directory is not trusted. Accept the trust dialog and restart.'
+            if (!prompt && await assistantRuntime.answerAssistantUsageRequests(options)) {
+              return gracefulShutdown(0, 'other', {
+                printComplete: true,
+                finalMessage: trusted ? undefined : chalk.yellow(reason),
+              })
+            }
+            throw new Error(reason)
+          }
+          kairosEnabled = true
+          program.setOptionValue('brief', true)
+          setKairosActive(true)
+          // initializeAssistantTeam sets the teammate mode before setup() captures it.
+          assistantTeamContext = await assistantRuntime.initializeAssistantTeam(assistantModule)
+        } else if (explicit || getInitialSettings().assistant === true) {
+          throw new Error(assistantRuntime.ASSISTANT_UNAVAILABLE)
         }
+      } catch (error) {
+        return gracefulShutdown(1, 'other', { finalMessage: `Error: ${errorMessage(error)}` })
       }
     }
     const {
@@ -2376,8 +2384,15 @@ async function run(
       appendSystemPrompt = appendSystemPrompt ? `${appendSystemPrompt}\n\n${proactivePrompt}` : proactivePrompt;
     }
     if (feature('KAIROS') && kairosEnabled && assistantModule) {
-      const assistantAddendum = assistantModule.getAssistantSystemPromptAddendum();
-      appendSystemPrompt = appendSystemPrompt ? `${appendSystemPrompt}\n\n${assistantAddendum}` : assistantAddendum;
+      try {
+        const assistantAddendum = assistantModule.getAssistantSystemPromptAddendum()
+        if (typeof assistantAddendum !== 'string' || !assistantAddendum.trim()) {
+          throw new Error('Invalid assistant system prompt.')
+        }
+        appendSystemPrompt = appendSystemPrompt ? `${appendSystemPrompt}\n\n${assistantAddendum}` : assistantAddendum
+      } catch (error) {
+        return gracefulShutdown(1, 'other', { finalMessage: `Error: ${errorMessage(error)}` })
+      }
     }
 
     // Ink root is only needed for interactive sessions — patchConsole in the
@@ -2684,7 +2699,9 @@ async function run(
       systemPromptFlag: systemPrompt ? options.systemPromptFile ? 'file' : 'flag' : undefined,
       appendSystemPromptFlag: appendSystemPrompt ? options.appendSystemPromptFile ? 'file' : 'flag' : undefined,
       thinkingConfig,
-      assistantActivationPath: feature('KAIROS') && kairosEnabled ? assistantModule?.getAssistantActivationPath() : undefined
+      assistantActivationPath: feature('KAIROS') && kairosEnabled && assistantModule
+        ? assistantRuntime?.readActivationPath(assistantModule)
+        : undefined
     });
 
     // Log context metrics once at initialization
@@ -2815,7 +2832,8 @@ async function run(
         // overdue cron tasks on spawn = N serial subagent turns blocking
         // user input. Computed at :1620, well before this branch.
         ...(feature('KAIROS') ? {
-          kairosEnabled
+          kairosEnabled,
+          ...(assistantTeamContext && { teamContext: assistantTeamContext }),
         } : {})
       };
 
