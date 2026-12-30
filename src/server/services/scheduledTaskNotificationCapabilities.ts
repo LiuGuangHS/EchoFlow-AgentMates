@@ -59,7 +59,7 @@ export function feishuNotificationTarget(config: AdapterFileConfig['feishu']) {
 
 /** Expose readiness only; credentials, recipients and pairing details stay on the host. */
 export async function getScheduledTaskNotificationCapabilities(): Promise<ScheduledTaskNotificationCapabilities> {
-  const config = await adapterService.getRawConfig()
+  const config = await adapterService.getRawConfig('notifications')
   return {
     channels: {
       desktop: true,

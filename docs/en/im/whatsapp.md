@@ -25,7 +25,7 @@ For customer service, template messages, an official SLA, or broadcasting, you w
 4. Scan the QR code shown in Desktop.
 5. Wait for the status to read **WhatsApp is bound**.
 
-The login state is saved locally and the adapter restarts on its own; no separate save is needed. The default directory is:
+The host saves the login state automatically. A successful rescan clears pairings and retains **Allowed Users**. Review that list before switching accounts. The default login folder is in the active data directory.
 
 ```text
 <active data directory>/whatsapp-auth/default
@@ -35,13 +35,13 @@ That directory is equivalent to a credential that can send and receive messages 
 
 ## Authorize a sender
 
-Linked-device login attaches the account; it does not authorize your contacts.
+Paired senders and those listed under **Allowed Users** can chat directly. Other contacts can use a pairing code.
 
 1. Back at the top of the page, under **Pairing**, select **Generate Code**.
 2. From the account you want to authorize, send the six-character code to the bound account in a private chat.
-3. Once pairing is confirmed, that JID is recorded in the local authorization list.
+3. Once paired, the sender appears under **Paired Users** and the host records their JID.
 
-Known JIDs can instead be entered in **Allowed Users** as a country code plus phone number:
+You can also enter the exact JID used by the private chat under **Allowed Users** and select **Save**. Some JIDs end in `@lid`. If you are unsure, use a pairing code. A phone-based JID looks like this.
 
 ```text
 15551234567@s.whatsapp.net
@@ -60,21 +60,25 @@ Codes are valid for 60 minutes, work once, and are invalidated when a new one is
 
 ## Approval and reply behavior
 
-WhatsApp has no tappable buttons, so a permission request is answered by replying as the message instructs:
+Use the options in the text prompt. Reply with a number only when one approval is pending. For multiple requests, use a command with the full request ID.
 
 - `1` or `/allow <requestId>` — allow once
-- `2` or `/always <requestId>` — persist the matching approval
+- `2` or `/always <requestId>` — allow matching requests for this session when offered
 - `3` or `/deny <requestId>` — deny
 
 The adapter does not rely on repeatedly editing one message for token-level streaming: a short status message is sent while the agent thinks, completed text is split into platform-sized messages, and Markdown image output is recognized and sent as an image message.
 
 ## Unbind
 
-**Unbind WhatsApp account** removes the locally stored login state, after which you have to scan again. To revoke a single person instead, select **Unbind** next to their name under **Paired Users**; the account link itself is unaffected.
+Select **Unbind WhatsApp account** and check the account in the dialog before confirming. Linking again invalidates an earlier confirmation, even for the same account. If the removal is unconfirmed, refresh Settings and check the current binding.
+
+Unbinding the account clears both WhatsApp user lists and attempts to clean up the current binding's managed login directory. Login files in unmanaged directories are preserved. Scan again to reconnect.
+
+To revoke one person's access, select **Unbind** under **Paired Users** and confirm. If their JID also appears in **Allowed Users**, remove it there and select **Save**.
 
 ## Development
 
-Packaged Desktop starts the sidecar automatically. Run it by hand only when working from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -82,7 +86,7 @@ bun install
 bun run whatsapp
 ```
 
-The adapter uses the active data directory by default. If you set `WHATSAPP_AUTH_DIR`, point it to the complete account folder inside that directory. The following overrides are optional.
+If you set `WHATSAPP_AUTH_DIR`, point it to the complete account folder inside the active data directory. Desktop QR login requires a managed account folder directly under `whatsapp-auth/`. The following overrides are optional.
 
 ```bash
 export WHATSAPP_ACCOUNT_JID="15551234567@s.whatsapp.net"
@@ -93,7 +97,7 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **The adapter reports no bound account.** Complete QR binding in Desktop first; `bun run whatsapp` has no login UI of its own.
 
-**Still unauthorized after binding.** Scanning binds the account, not the sender. Generate a pairing code and send it from the chat you want to authorize.
+**Still unauthorized after binding.** Check the sender's JID in **Allowed Users** or send a valid pairing code privately from the sender's account.
 
 **WhatsApp reports a logout.** Unbind in Settings and scan again. Removing the device under **Linked devices** on your phone also logs it out.
 

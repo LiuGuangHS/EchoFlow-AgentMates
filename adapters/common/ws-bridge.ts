@@ -8,7 +8,10 @@ import { adapterMigrationLifecycle } from './migration-lifecycle.js'
 
 import WebSocket from 'ws'
 import { currentInboundPowerLease } from './inbound-power-activity.js'
-import { imPermissionResponseInstance, replaceImPermissionIds, trackImPermissionInstance } from './permission-sync.js'
+import { inheritSocketBinding } from './session-recovery.js'
+import {
+  imPermissionResponseInstance, replaceImPermissionIds, trackImPermissionInstance, validImPermissionReceipts,
+} from './permission-sync.js'
 import { readLegacyProductEnv } from '../../src/shared/brandCompatibility'
 
 /** Attachment reference — mirrors src/server/ws/events.ts AttachmentRef.
@@ -54,6 +57,7 @@ function validServerMessage(message: ServerMessage): boolean {
       ) && typeof message.turnActive === 'boolean'
     case 'permission_request':
       return id(message.requestId) && typeof message.toolName === 'string' &&
+        validImPermissionReceipts(message) &&
         (message.submitting === undefined || typeof message.submitting === 'boolean') &&
         (message.autoAnswerDeadline === undefined || message.autoAnswerDeadline === null ||
           (typeof message.autoAnswerDeadline === 'number' && Number.isFinite(message.autoAnswerDeadline)))
@@ -61,9 +65,11 @@ function validServerMessage(message: ServerMessage): boolean {
       return id(message.requestId) && !!message.request && typeof message.request === 'object' && !Array.isArray(message.request)
     case 'permission_resolved':
       return id(message.requestId) && ['tool', 'computer_use'].includes(message.permissionType) &&
+        validImPermissionReceipts(message) &&
         (message.allowed === undefined || typeof message.allowed === 'boolean')
     case 'error':
       return typeof message.message === 'string' && typeof message.code === 'string' &&
+        validImPermissionReceipts(message) &&
         (message.replyAnchor === undefined || anchor(message.replyAnchor)) &&
         (message.requestId === undefined || (id(message.requestId) && ['tool', 'computer_use'].includes(message.permissionType))) &&
         (message.approvalOutcome === undefined || (message.requestId !== undefined && ['rejected', 'uncertain'].includes(message.approvalOutcome)))
@@ -81,6 +87,7 @@ type Session = {
   sessionId: string
   ws: WebSocket
   replyOwner: string
+  inputAttemptIds: boolean
   reconnectAttempts: number
   reconnectTimer: ReturnType<typeof setTimeout> | null
   /** Last traffic either way; heartbeats do not count. */
@@ -223,9 +230,14 @@ export class WsBridge {
     if (rule) message.rule = rule
     const session = this.sessions.get(chatId)
     if (session) {
-      const instance = imPermissionResponseInstance(chatId, requestId, session.pendingRequests)
+      const { sessionId } = session
+      const inputAttemptId = session.inputAttemptIds ? crypto.randomUUID() : undefined
+      const instance = imPermissionResponseInstance(
+        chatId, requestId, session.pendingRequests, inputAttemptId, () => this.getSessionId(chatId) === sessionId,
+      )
       if (instance === false) return false
       if (instance) message.requestInstanceId = instance
+      if (inputAttemptId) message.inputAttemptId = inputAttemptId
     }
     return this.send(chatId, message)
   }
@@ -349,6 +361,7 @@ export class WsBridge {
       sessionId,
       ws,
       replyOwner,
+      inputAttemptIds: false,
       reconnectAttempts: prev?.reconnectAttempts ?? 0,
       reconnectTimer: null,
       lastActivityAt: carried?.lastActivityAt ?? this.now(),
@@ -360,6 +373,7 @@ export class WsBridge {
       pendingRequests: carried?.pendingRequests ?? new Set(),
       pendingComputerUseRequests: carried?.pendingComputerUseRequests ?? new Set(),
     }
+    if (carried) inheritSocketBinding(carried.closed.signal, session.closed.signal)
     this.sessions.set(chatId, session)
 
     ws.on('open', () => {
@@ -501,6 +515,7 @@ export class WsBridge {
     const wasActive = session.turnActive
     switch (msg.type) {
       case 'connected':
+        session.inputAttemptIds = msg.inputAttemptIds === true
         session.stopTurnId = readStopTurnId(session, msg)
         if (typeof session.stopTurnId === 'string') session.turnActive = true
         break

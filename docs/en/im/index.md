@@ -7,25 +7,25 @@ order: 0
 
 # IM Integrations
 
-A session running in the Desktop app can be reached from a private chat on your phone. Once bound, a message in Feishu, Telegram, WeChat, DingTalk, WhatsApp, WeCom, QQ, or Slack drives the EchoFlow AgentMates session on your own machine: start a long task before you leave, then follow the progress, approve permissions, and switch projects from the road.
+Continue your EchoFlow AgentMates session from a private chat in Feishu, Telegram, WeChat, DingTalk, WhatsApp, WeCom, QQ, or Slack. Start a long task before you leave, then check progress, handle approvals, and switch projects from your phone.
 
-The messaging platform delivers messages to the host running EchoFlow AgentMates. The steps below use desktop binding. To run configured channels on Linux, see [standalone messaging setup](../desktop/standalone.md).
+Keep the host and messaging channel online. The steps below use the Desktop app, which needs to stay running in this setup. A standalone Linux host can run channels independently once you enable messaging. See [standalone messaging setup](../desktop/standalone.md).
 
 ![Settings → IM Adapters: the unpaired Telegram setup form](../../images/app/en/settings-im.webp)
 
 ## What you get
 
-- **The same session, continued.** Messages sent from your phone enter the session on your computer, where file edits, commands, and reads really happen.
-- **Resume history.** `/sessions` lists history in the current project; `/sessions <project name or absolute path>` opens another project. Use `/resume <number>` to continue, including sessions created on Desktop.
-- **Project switching.** `/projects` lists recent projects and switches to the one you pick. `/new` starts a fresh session in the default working directory. `/new <project name or path>` switches to a specified project.
-- **Permission approval.** When the agent wants to write a file or run a risky command, the request is pushed to the chat. Feishu and DingTalk send interactive cards, Telegram sends buttons, and every other platform expects a text reply.
-- **Status and stop.** `/status` reports the current project, model, and run state; `/stop` interrupts the current turn.
+- **The same session, continued.** Messages from your phone enter the session on the host, where the agent reads files, makes edits, and runs commands.
+- **Resume history.** Use `/sessions` to list history in the current project or `/sessions <project name or absolute path>` to browse another project. Use `/resume <number>` to continue a session, including one created on Desktop.
+- **Project switching.** Use `/projects` to list recent projects and `/new <project name or path>` to start a session in a specific project.
+- **Permission approval.** Follow the options in each request. Feishu supports interactive cards. DingTalk requires a template for cards. Telegram uses buttons or text. Other platforms use text replies.
+- **Status and stop.** `/status` reports the current project, model, and run state. `/stop` asks the host to stop the current turn.
 
-The Desktop app has to stay running. The chat side is only a remote control.
+If an approval shows as sent or its outcome is uncertain, wait for the host to confirm. Reconnecting syncs the status without resending your decision. A request resolved on another device needs no further action. Retry manually only if the host explicitly rejected your submission and the same request is still pending in the original session.
 
 ## Choosing a platform
 
-All eight expose the same capabilities. They differ in setup cost and approval experience.
+All eight support chat, with different setup and approval flows. To receive [scheduled task notifications](../desktop/schedule.md#notification-preferences), choose Feishu (including Lark) or Telegram.
 
 | Platform | How you connect | Best for | Known limits |
 |---|---|---|---|
@@ -42,25 +42,23 @@ If you have no preference, start with Telegram or Feishu — their approval flow
 
 ## Pairing flow
 
-Binding happens in two layers: first the Desktop app gets platform credentials, then your personal account is authorized with a pairing code. The second layer is identical everywhere.
+First bind the bot or platform account, then authorize individual senders. Anyone listed under **Allowed Users** or **Paired Users** for that platform can already start a private chat. **Skip pairing for authorized accounts.** A code sent from one of them may be treated as a chat message.
 
 1. Open **Settings → IM Adapters**.
 2. Bind one platform in its tab: Feishu, WeChat, DingTalk, WhatsApp, WeCom, and QQ use a QR code; Telegram and Slack take credentials.
-3. Pick a directory under **Default Project**.
-4. Select **Save**.
-5. Back at the top, in **Pairing**, select **Generate Code** to get a six-character code.
-6. Send that code to your bot in a private chat on the matching platform.
-7. Once pairing is confirmed, anything you type goes to the local session.
+3. Pick a **Default Project**. If you know the sender's platform ID, you can add it directly to **Allowed Users**.
+4. Select **Save** after entering credentials, editing the list, or choosing a default project. A successful QR scan saves the credentials automatically. Check that the channel is online.
+5. For a sender who still needs access, select **Generate Code** under **Pairing**. From that sender's account, send the six-character code privately to the bot or linked account. Start chatting once pairing is confirmed.
 
-A code is valid for 60 minutes, works once, and is invalidated the moment a new one is generated. The code itself is platform-neutral — it binds whichever account sends it. Five failed attempts within five minutes trigger rate limiting.
+A pairing code takes effect immediately and works once on any platform within 60 minutes. Generating a new code invalidates the previous one. Five failed attempts by the same user in five minutes trigger rate limiting.
 
-Generating a code and QR binding are written to local configuration immediately. **Save** is only needed for typed values such as App ID, Bot Token, **Allowed Users**, and **Default Project**.
+**Review both lists before and after switching accounts.** A successful rescan clears both lists on Feishu and QQ, clears only pairings on WeChat, WeCom, and WhatsApp, and keeps both lists on DingTalk. Changing only the credentials by hand also keeps both lists. Unbinding the entire bot or account first clears its saved credentials and both lists for that platform.
 
-Paired accounts appear under **Paired Users**, where **Unbind** revokes one of them. A revoked user needs a fresh code.
+In **Paired Users**, select **Unbind** and confirm to remove that pairing. If the account also appears in **Allowed Users** for that platform, remove it there and select **Save** to revoke access. If the pairing changes, check the refreshed list before confirming which account to unbind.
 
 ## Default project decides where work happens
 
-**Default Project** is the working directory for new IM sessions. With it set, the first message from your phone opens a session in that directory. Left empty, it uses the current user's working directory, usually your home directory. Select a directory here when you need a specific project.
+**Default Project** sets the working directory for new sessions. If a chat has no bound session, the first regular message opens one there. If you leave the field empty, the host uses an allowed default directory, usually your home directory.
 
 `/new` starts a session in the default working directory. Use `/new <project name or path>` to change directories. `/clear` empties the context while keeping the project binding.
 
@@ -70,9 +68,13 @@ Builds with account-specific recovery remember a separate session for each platf
 
 Send `/sessions` to list history for your current project. Without a session binding, it starts with a project picker. Use `/sessions projects` to choose a different project, or `/sessions <project name or absolute path>` to open one directly. Ambiguous names show a list to choose from.
 
-Each page shows eight sessions with their title, update time, message count, and a marker for the current session. Reply with a number shown on that page or send `/resume <number>` to continue the selected conversation. Use `/sessions next` and `/sessions prev` to turn pages. Accessible worktree sessions are grouped under their project and resume in their original working directory.
+**Use `/resume <number>` to select a session on the current page.** You can also reply with just the number when no approvals are pending. With one approval pending, a bare `1`, `2`, or `3` answers the approval first, even if you just opened the list. Handle the approval or send `/stop` and wait for the turn to stop before switching.
 
-Browsing preserves the current binding. `/cancel` exits selection; ordinary chat text also leaves the history picker and continues your current conversation. Lists expire after 15 minutes. Finish pending approvals or send `/stop` and wait for the current turn to stop before switching. If a session was deleted, its directory is unavailable, or connecting fails, the original binding is retained.
+Each page shows eight sessions with their title, update time, message count, and a marker for the current session. Use `/sessions next` and `/sessions prev` to turn pages. Lists expire after 15 minutes. Accessible worktree sessions appear under their project and resume in their original working directory. Send `/cancel` to exit selection. Ordinary chat text also closes the history picker and continues your current conversation.
+
+Browsing history keeps your current session. If the session you select has been deleted, its directory is unavailable, or the connection fails, the original binding is preserved. If the host confirms that the **currently bound session** was deleted, your next chat message may start a session in the default working directory and run there.
+
+If the adapter detects a changed or unreadable binding while reconnecting, it stops delivery of that message. After a disconnect or a partial reply, check the project with `/status` and review the original session history before deciding whether to resend.
 
 Telegram also keeps its `/resume` project and session button menu. The text commands above work on all platforms.
 
@@ -103,7 +105,7 @@ A few boundary rules:
 - The default never inherits roots such as `/` or `/Users`. When the Desktop app is launched as a GUI, the sidecar's working directory is `/`, and taking that as the boundary is the same as having none.
 - If **Default Project** falls outside the allowed set, a new session starts in the first allowed directory and a line is logged — so `/new` does not fail when the two settings disagree.
 
-Pairing is still the first gate: an unpaired sender cannot issue commands at all, and this directory list is a second line of defense on top of it. Note that the home directory also contains sensitive paths like `~/.claude` and `~/.ssh`; for stronger isolation, narrow the list to specific project directories.
+Directory limits apply to both paired and manually allowed users. Your home directory can contain sensitive paths like `~/.claude` and `~/.ssh`. For stronger isolation, allow only specific project directories.
 
 ## Common commands
 
@@ -117,7 +119,13 @@ Entry points differ slightly per platform — Feishu can expose commands as a bo
 - `/resume <number>` — continue a session from the list
 - `/cancel` — exit selection and keep the current session
 - `/clear` — clear context, keep the project binding
-- `/stop` — stop the current generation
+- `/stop` — request a stop for the current turn. This can also stop background tasks in the same session.
+
+Some platforms and older hosts only report that the bot sent the stop signal. Even if the server confirms that it accepted the request, wait until the turn ends and the session is idle before switching.
+
+If the stop target has changed, the host cannot confirm it, or you just reconnected, use `/status` to check the current session and run state. Send `/stop` again only if you intend to stop the current turn.
+
+Send commands and approval replies as plain text. The bot treats an attachment caption as part of the message, even when it reads `/clear`, `/stop`, or `1`.
 
 Feishu, WeChat, DingTalk, WeCom, QQ, and Slack also accept Chinese aliases such as `帮助`, `状态`, `项目列表`, `新会话`, `清空`, and `停止`.
 
@@ -128,7 +136,7 @@ For WeChat, refresh status in **Settings → IM Adapters → WeChat**. Where ava
 ## Security
 
 ::: warning This is a remote control for your computer
-A paired account can make the agent read files, write files, and run commands on your machine. Send pairing codes only to yourself, never post one in a group, and never commit bot credentials.
+An authorized account can make the agent read files, write files, and run commands on the host. Send pairing codes only to yourself, never post one in a group, and never commit bot credentials.
 :::
 
 Authorization is the union of **Allowed Users** and paired users. When both are empty, every sender is rejected. Binding a bot or a linked account does not authorize its contacts.
@@ -140,7 +148,7 @@ For a full mobile interface rather than a chat window, see [H5 access](../deskto
 ## Per-platform guides
 
 - [Feishu](./feishu.md) — scan to create a bot, card approval
-- [Telegram](./telegram.md) — BotFather token, button approval
+- [Telegram](./telegram.md) — BotFather token, button or text approval
 - [WeChat](./wechat.md) — QR binding, file transfers, video, speech, delivery checks and reconnection
 - [DingTalk](./dingtalk.md) — QR authorization, AI Card streaming
 - [WhatsApp](./whatsapp.md) — personal linked device, text approval

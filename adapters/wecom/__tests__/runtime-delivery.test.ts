@@ -111,6 +111,17 @@ beforeEach(async () => {
   received.length = 0
 })
 
+test('WeCom keeps a /clear caption as text when a mixed image lacks its URL', async () => {
+  await inbound('mixed', { mixed: { msg_item: [
+    { msgtype: 'text', text: { content: '/clear' } },
+    { msgtype: 'image', image: {} },
+  ] } })
+  await until(() => received.length === 1, 'mixed caption')
+  expect(received[0]!.content).toContain('/clear')
+  expect(received[0]!.content.trim().startsWith('/')).toBe(false)
+  expect(sdk.download).not.toHaveBeenCalled()
+})
+
 test('forwards only downloaded attachments, stages files under the session and reports skipped media', async () => {
   const image = Buffer.from('image bytes')
   sdk.download.mockResolvedValueOnce({ buffer: image, filename: 'photo.jpg' })

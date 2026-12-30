@@ -20,7 +20,7 @@ import { configureSessionCollaborationHost, getSessionCollaborationService } fro
 import { sessionService } from './sessionService.js'
 import * as handler from '../ws/handler.js'
 import * as catalog from './sessionModelCatalog.js'
-import { emitSessionTurnEvent } from './sessionTurnEvents.js'
+import { emitSessionTurnEvent, registerSessionTurnAdmissionGuard } from './sessionTurnEvents.js'
 import { DesktopUiPreferencesService } from './desktopUiPreferencesService.js'
 
 let root: string
@@ -667,12 +667,148 @@ async function sessionOneShot(cron: CronService) {
     execution: { kind: 'session', targetSessionId: 'fixture-target' },
     notification: { enabled: true, channels: ['desktop'] },
   })
-  const { deliveries } = installSessionHost()
+  const { deliveries, directory } = installSessionHost()
   const notifications = await import('./notificationService.js')
   const notify = spyOn(notifications, 'sendTaskNotification').mockResolvedValue(undefined)
   restores.push(() => notify.mockRestore())
-  return { task, deliveries, notify, due: new Date('2099-01-01T12:00:01Z') }
+  return { task, deliveries, directory, notify, due: new Date('2099-01-01T12:00:01Z') }
 }
+
+test('an unreadable collaboration store defers a one-shot until host recovery', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  const directory = join(getEchoFlowInternalDir(), 'session-collaboration')
+  const state = join(directory, 'state.json')
+  await mkdir(directory, { recursive: true })
+  await writeFile(state, '{broken')
+  let dispose = configureSessionCollaborationHost('127.0.0.1', 1)
+  try {
+    await expect(getSessionCollaborationService()).rejects.toThrow()
+    expect((await runNow(task.id)).status).toBe(503)
+    await scheduler.tick(due)
+    await until(() => !scheduler.hasActiveWork() || deliveries.length > 0)
+    expect(deliveries).toHaveLength(0)
+    expect(await cron.getTask(task.id)).toEqual(task)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await scheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect(notify).not.toHaveBeenCalled()
+
+    dispose()
+    await writeFile(state, JSON.stringify({ version: 1, members: {}, messages: [] }))
+    dispose = configureSessionCollaborationHost('127.0.0.1', 1)
+    const later = new Date(due.getTime() + 60_000)
+    await scheduler.tick(later)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    await scheduler.tick(later)
+    await migrationMaintenance.drain()
+    expect(deliveries).toHaveLength(1)
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect((await cron.getTask(task.id))?.scheduleState).toBe('completed')
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([
+      { status: 'completed', scheduledFor: '2099-01-01T12:00:00.000Z' },
+    ])
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true }])
+  } finally {
+    scheduler.stop()
+    cronScheduler.stop()
+    await migrationMaintenance.drain()
+    dispose()
+  }
+})
+
+test.each(['pause', 'stop', 'migration', 'host replacement'])('a pending collaboration check cannot claim a one-shot after %s', async change => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const { task, deliveries, notify, due } = await sessionOneShot(cron)
+  const capacity = deferred<boolean>()
+  let checking = false
+  restores.push(registerSessionTurnAdmissionGuard(async () => { throw new Error('Unexpected admission') }, async () => {
+    checking = true
+    return capacity.promise
+  }))
+  try {
+    await scheduler.tick(due)
+    await until(() => checking)
+    if (change === 'pause') await cron.updateTask(task.id, { enabled: false })
+    if (change === 'stop') scheduler.stop()
+    if (change === 'migration') migrationMaintenance.begin()
+    if (change === 'host replacement') restores.push(configureScheduledTaskHost('127.0.0.1', 2))
+    capacity.resolve(true)
+    await until(() => !scheduler.hasActiveWork() || deliveries.length > 0)
+    expect(deliveries).toHaveLength(0)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await scheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect(notify).not.toHaveBeenCalled()
+    const current = await cron.getTask(task.id)
+    expect(current?.scheduleState).toBe(change === 'pause' ? 'paused' : 'active')
+    expect(current?.lastFiredAt).toBeUndefined()
+  } finally {
+    capacity.resolve(false)
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('host replacement after claim prevents stale delivery and recovery replay', async () => {
+  const cron = new CronService()
+  const scheduler = new CronScheduler(cron)
+  const { task, deliveries, directory, notify, due } = await sessionOneShot(cron)
+  directory.mockImplementationOnce(async () => {
+    restores.push(configureScheduledTaskHost('127.0.0.1', 2))
+    return root
+  })
+  try {
+    await scheduler.tick(due)
+    await until(() => !scheduler.hasActiveWork() || deliveries.length > 0)
+    expect(directory).toHaveBeenCalledTimes(1)
+    expect(deliveries).toHaveLength(0)
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', admitted: true, historyWritten: true }])
+    await recoverTwice(scheduler)
+    await scheduler.tick(due)
+    await until(() => !scheduler.hasActiveWork() || deliveries.length > 0)
+    expect(deliveries).toHaveLength(0)
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{ status: 'failed' }])
+  } finally {
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
+
+test('only a busy conversation can defer a legacy match, not a failed capacity probe', async () => {
+  const service = new CronService()
+  const scheduler = new CronScheduler(service)
+  const created = await service.createTask({
+    prompt: 'Resume only the original minute', cron: '* * * * *', recurring: true,
+    execution: { kind: 'session', targetSessionId: 'fixture-target' },
+  })
+  const { state, deliveries } = installSessionHost()
+  let checks = 0
+  restores.push(registerSessionTurnAdmissionGuard(async () => { throw new Error('Unexpected admission') }, async () => {
+    checks++
+    return false
+  }))
+  const at = Math.floor(Date.now() / 60_000) * 60_000
+  try {
+    await scheduler.tick(new Date(at))
+    await migrationMaintenance.drain()
+    expect(checks).toBe(1)
+    expect(await service.getTask(created.id)).toEqual(created)
+    state.mockReturnValue('running')
+    await scheduler.tick(new Date(at))
+    await migrationMaintenance.drain()
+    expect(await service.getTask(created.id)).toMatchObject({ deferredReason: 'session_busy', nextRunAt: at })
+    expect(checks).toBe(1)
+    expect(deliveries).toHaveLength(0)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+  } finally {
+    scheduler.stop()
+    await migrationMaintenance.drain()
+  }
+})
 
 test('a fourth worker waits for capacity before claiming a scheduled one-shot', async () => {
   const directory = join(getEchoFlowInternalDir(), 'session-collaboration')

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleAdaptersApi, cleanupStaleWhatsAppLoginDirectories } from '../api/adapters.js'
@@ -7,6 +8,7 @@ import { diagnosticsService } from '../services/diagnosticsService.js'
 import * as feishuRegistration from '../../../adapters/feishu/registration.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import * as whatsappProtocol from '../../../adapters/whatsapp/protocol.js'
+import { createWhatsAppSocket } from '../../../adapters/whatsapp/session.js'
 import { resetFeishuRegistrationsForTest } from '../../../adapters/feishu/registration.js'
 import { resetWecomQrLoginsForTest } from '../../../adapters/wecom/qr-auth.js'
 import { resetQqQrLoginsForTest, setQqQrConnector, type StartQrConnect } from '../../../adapters/qq/qr-auth.js'
@@ -68,6 +70,17 @@ async function writeRawConfig(config: Record<string, unknown>) {
   )
 }
 
+const requireAdapter = createRequire(new URL('../../../adapters/package.json', import.meta.url))
+
+async function writeLinkedWhatsAppCredentials(directory: string, accountJid: string, preLink = false) {
+  const { useMultiFileAuthState } = await import(requireAdapter.resolve('@whiskeysockets/baileys'))
+  const auth = await useMultiFileAuthState(directory)
+  if (preLink) await auth.saveCreds()
+  auth.state.creds.me = { id: accountJid }
+  await auth.saveCreds()
+  return fs.readFile(path.join(directory, 'creds.json'), 'utf8')
+}
+
 async function writeRelocation(retiredRoot: string) {
   const internalDir = path.join(tmpDir, 'echoflow-code')
   await fs.mkdir(internalDir)
@@ -79,6 +92,151 @@ async function writeRelocation(retiredRoot: string) {
 describe('Adapters API', () => {
   beforeEach(setup)
   afterEach(teardown)
+
+  describe('adapters.json writeback', () => {
+    const file = () => path.join(tmpDir, 'adapters.json')
+
+    it.each([
+      ['damaged UTF-8 inside a string', Buffer.from('{"unknown":"\xff"}', 'latin1')],
+      ['array root', Buffer.from('[{"other":true}]')],
+      ['malformed pairing list', Buffer.from('{"qq":{"pairedUsers":[{}]}}')],
+      ['unknown schema', Buffer.from('{"schemaVersion":99,"future":true}')],
+      ['unknown version', Buffer.from('{"version":99,"future":true}')],
+      ['duplicate platform', Buffer.from('{"qq":{"appId":"previous"},"qq":{}}')],
+      ['truncated JSON', Buffer.from('{"telegram":')],
+    ] as const)('preserves the original on a settings PUT with %s', async (_, original) => {
+      await fs.writeFile(file(), original)
+      const put = makeRequest('PUT', '/api/adapters', { defaultProjectDir: '/fixture' })
+      const response = await handleAdaptersApi(put.req, put.url, put.segments)
+      expect(response.ok).toBe(false)
+      expect(await fs.readFile(file())).toEqual(original)
+      expect(await fs.readdir(tmpDir)).toEqual(['adapters.json'])
+    })
+
+    it('isolates notification recipients without relaxing configuration edits', async () => {
+      await writeRawConfig({
+        feishu: { appId: 'fixture', appSecret: 'secret', domain: 'invalid', allowedUsers: ['alice'] },
+        telegram: {
+          botToken: 'fixture-only', allowedUsers: [null, 702, {}], defaultWorkDir: '/private',
+          pairedUsers: [null, { userId: '701' }, { userId: 703, pairedAt: 'invalid' }],
+        },
+        slack: { botToken: 'other-secret' },
+      })
+      const before = await fs.readFile(file())
+      expect(await adapterService.getRawConfig('notifications')).toEqual({
+        telegram: { botToken: 'fixture-only', allowedUsers: [702], pairedUsers: [{ userId: '701' }] },
+      })
+      await expect(adapterService.getConfig()).rejects.toThrow('Failed to read adapter config')
+      await expect(adapterService.updateSettings({ defaultProjectDir: '/new' })).rejects.toThrow()
+      expect(await fs.readFile(file())).toEqual(before)
+    })
+
+    it.each([
+      '{"version":1,"telegram":{"botToken":"fixture"}}',
+      '{"schemaVersion":2,"telegram":{"botToken":"fixture"}}',
+      '{"telegram":{"allowedUsers":[1],"allowedUsers":[2]}}',
+      '[{}]',
+    ])('refuses ambiguous or unsupported notification configuration %s', async raw => {
+      await fs.writeFile(file(), raw)
+      await expect(adapterService.getRawConfig('notifications')).rejects.toThrow('Failed to read adapter config')
+      expect(await fs.readFile(file(), 'utf8')).toBe(raw)
+    })
+
+    it('reads a BOM and carries legacy IDs and unknown fields through a masked save', async () => {
+      const telegram = { botToken: 'fixture-secret', allowedUsers: [7, '8'], pairedUsers: [{ userId: '9', extra: 1 }] }
+      const original = { telegram, future: { version: 99, label: '保留�' } }
+      await fs.writeFile(file(), '\uFEFF' + JSON.stringify(original))
+      const config = await adapterService.getConfig()
+      expect(config.telegram?.botToken).toBe('****cret')
+      await adapterService.updateSettings({ telegram: { botToken: config.telegram?.botToken, defaultWorkDir: '/fixture' } })
+      const expected = { ...original, telegram: { ...telegram, defaultWorkDir: '/fixture' } }
+      expect(await adapterService.getRawConfig()).toStrictEqual<typeof expected>(expected)
+      expect(JSON.parse(await fs.readFile(file(), 'utf8'))).toStrictEqual(expected)
+    })
+
+    it('rejects a settings change that would make the stored configuration unreadable', async () => {
+      await writeRawConfig({ keep: true })
+      const original = await fs.readFile(file())
+      const put = makeRequest('PUT', '/api/adapters', { defaultProjectDir: 'bad\0path' })
+      expect((await handleAdaptersApi(put.req, put.url, put.segments)).status).toBe(400)
+      expect(await fs.readFile(file())).toEqual(original)
+    })
+
+    it('preserves unknown numeric identifiers through a settings update', async () => {
+      await fs.writeFile(file(), '{"extension":{"id":9007199254740993}}')
+      const put = makeRequest('PUT', '/api/adapters', { defaultProjectDir: '/fixture' })
+      expect((await handleAdaptersApi(put.req, put.url, put.segments)).status).toBe(200)
+      expect(await fs.readFile(file(), 'utf8')).toContain('9007199254740993')
+    })
+
+    it('keeps a newer WhatsApp identity written between confirmation and persist', async () => {
+      const whatsapp = { accountJid: 'fixture@s.whatsapp.net', bindingId: 'confirmed' }
+      const newer = { whatsapp: { ...whatsapp, bindingId: 'new-login' }, extra: 'newer' }
+      await writeRawConfig({ whatsapp })
+      let confirmations = 0
+      await expect(adapterService.updateConfig({ whatsapp: { bindingId: undefined } }, async (current, persist) => {
+        confirmations++
+        expect(current).toEqual(whatsapp)
+        await writeRawConfig(newer)
+        await persist()
+      })).rejects.toMatchObject({ statusCode: 409 })
+      expect(confirmations).toBe(1)
+      expect(await adapterService.getRawConfig()).toEqual(newer)
+    })
+
+    it.each(['create', 'replace', 'remove', 'lease'])('fences a late %s after staging', async change => {
+      const original = JSON.stringify({ telegram: { pairedUsers: [{ userId: 7 }] } })
+      const newer = JSON.stringify({ telegram: { pairedUsers: [{ userId: 8 }] }, extra: true })
+      if (change !== 'create') await fs.writeFile(file(), original)
+      const write = fs.writeFile
+      const staged = spyOn(fs, 'writeFile').mockImplementationOnce(async (...args) => {
+        await write(...args)
+        if (change === 'lease') {
+          await fs.rename(file() + '.lock', file() + '.retired')
+          await fs.mkdir(file() + '.lock')
+        } else if (change === 'remove') await fs.unlink(file())
+        else await write(file(), newer)
+      })
+      try {
+        const update = change === 'create' ? adapterService.updateSettings({ defaultProjectDir: '/fixture' })
+          : adapterService.removePairedUser('telegram', 7, null)
+        await expect(update).rejects.toThrow()
+        expect(staged).toHaveBeenCalledTimes(1)
+      } finally { staged.mockRestore() }
+      if (change === 'remove') await expect(fs.lstat(file())).rejects.toMatchObject({ code: 'ENOENT' })
+      else expect(await fs.readFile(file(), 'utf8')).toBe(change === 'lease' ? original : newer)
+      if (change === 'lease') expect((await fs.stat(file() + '.lock')).isDirectory()).toBe(true)
+      expect((await fs.readdir(tmpDir)).filter(name => name.includes('.tmp'))).toEqual([])
+    })
+
+    it.skipIf(process.platform === 'win32')('preserves a byte-identical symlink substituted after staging', async () => {
+      const original = '{"keep":1}'
+      await fs.writeFile(file(), original)
+      const write = fs.writeFile
+      const stage = spyOn(fs, 'writeFile').mockImplementationOnce(async (...args) => {
+        await write(...args)
+        await fs.rename(file(), path.join(tmpDir, 'other.json'))
+        await fs.symlink('other.json', file())
+      })
+      try {
+        await expect(adapterService.updateConfig({ defaultProjectDir: '/fixture' })).rejects.toMatchObject({ statusCode: 409 })
+      } finally { stage.mockRestore() }
+      expect(await fs.readlink(file())).toBe('other.json')
+      expect(await fs.readFile(file(), 'utf8')).toBe(original)
+    })
+
+    it.skipIf(process.platform === 'win32')('preserves live and dangling config symlinks and their targets', async () => {
+      const target = path.join(tmpDir, 'other.json')
+      await fs.symlink('other.json', file())
+      for (const linked of [false, true]) {
+        if (linked) await fs.writeFile(target, '{"keep":1}')
+        await expect(adapterService.updateConfig({ defaultProjectDir: '/fixture' })).rejects.toThrow()
+        expect(await fs.readlink(file())).toBe('other.json')
+        if (linked) expect(await fs.readFile(target, 'utf8')).toBe('{"keep":1}')
+        else await expect(fs.lstat(target)).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+    })
+  })
 
   it('rejects incomplete credential changes and preserves the previous complete identity', async () => {
     const before = { feishu: { appId: 'old', appSecret: 'fixture-secret' }, other: { keep: true } }
@@ -133,12 +291,14 @@ describe('Adapters API', () => {
   })
 
   it('masks and preserves DingTalk client secrets', async () => {
+    const pairedUsers = [{ userId: 'ding-user', displayName: 'DingTalk User', pairedAt: 1 }]
+    await writeRawConfig({ dingtalk: { pairedUsers } })
     const put = makeRequest('PUT', '/api/adapters', {
       dingtalk: {
         clientId: 'ding-client-1',
         clientSecret: 'dingtalk-client-secret',
         permissionCardTemplateId: 'permission-template',
-        pairedUsers: [{ userId: 'ding-user', displayName: 'DingTalk User', pairedAt: 1 }],
+        pairedUsers,
       },
     })
     expect((await handleAdaptersApi(put.req, put.url, put.segments)).status).toBe(200)
@@ -261,13 +421,15 @@ describe('Adapters API', () => {
   })
 
   it('clears DingTalk credentials on unbind', async () => {
+    const pairedUsers = [{ userId: 'ding-user', displayName: 'DingTalk User', pairedAt: 1 }]
+    await writeRawConfig({ dingtalk: { pairedUsers } })
     const put = makeRequest('PUT', '/api/adapters', {
       dingtalk: {
         clientId: 'ding-client-1',
         clientSecret: 'dingtalk-client-secret',
         allowedUsers: ['ding-allowed-user'],
         permissionCardTemplateId: 'permission-template',
-        pairedUsers: [{ userId: 'ding-user', displayName: 'DingTalk User', pairedAt: 1 }],
+        pairedUsers,
       },
     })
     await handleAdaptersApi(put.req, put.url, put.segments)
@@ -302,7 +464,7 @@ describe('Adapters API', () => {
     expect(before.whatsapp.accountJid).toBe('15551234567@s.whatsapp.net')
     expect(before.whatsapp.authDir).toBe(authDir)
 
-    const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind')
+    const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid: before.whatsapp.accountJid, bindingId: null })
     const res = await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)
     expect(res.status).toBe(200)
     const json = await res.json() as any
@@ -324,7 +486,7 @@ describe('Adapters API', () => {
       await writeRelocation(retiredRoot)
       await writeRawConfig({ whatsapp: { accountJid: 'fixture@s.whatsapp.net', authDir: retiredAuthDir } })
 
-      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind')
+      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid: 'fixture@s.whatsapp.net', bindingId: null })
       const response = await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)
       expect(response.status).toBe(200)
       const whatsapp = (await response.json() as any).whatsapp
@@ -346,6 +508,7 @@ describe('Adapters API', () => {
       makeRequest('PUT', '/api/adapters', { telegram: { allowedUsers: [-1] } }),
       makeRequest('PUT', '/api/adapters', { wechat: { botToken: 'not-allowed' } }),
       makeRequest('PUT', '/api/adapters', { whatsapp: { authDir: '/tmp/not-allowed' } }),
+      makeRequest('PUT', '/api/adapters', { whatsapp: { bindingId: 'not-allowed' } }),
     ]) {
       const response = await handleAdaptersApi(request.req, request.url, request.segments)
       expect(response.status).toBe(400)
@@ -413,26 +576,30 @@ describe('Adapters API', () => {
     const root = () => path.join(tmpDir, 'whatsapp-auth')
     const target = () => path.join(root(), 'default')
     const stages = new Map<string, string>()
+    const credentials = new Map<string, string>()
+    const jid = (key: string) => key.replace('fixture-', '1555010000') + '@s.whatsapp.net'
 
-    function post(action: string, sessionKey?: string) {
-      const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/' + action, { sessionKey })
+    function post(action: string, sessionKey?: string, bindingId: string | null = null) {
+      const body = action === 'unbind' ? { accountJid: sessionKey, bindingId } : { sessionKey }
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/' + action, body)
       return handleAdaptersApi(req, url, segments)
     }
 
     function success(sessionKey: string) {
-      return { connected: true as const, accountJid: sessionKey, authDir: stages.get(sessionKey)!, message: 'ok' }
+      return { connected: true as const, accountJid: jid(sessionKey), authDir: stages.get(sessionKey)!, message: 'ok' }
     }
 
     async function startFixture({ authDir }: { authDir: string }) {
       const sessionKey = 'fixture-' + stages.size
       stages.set(sessionKey, authDir)
       await fs.mkdir(authDir, { recursive: true })
-      await fs.writeFile(path.join(authDir, 'creds.json'), sessionKey)
+      credentials.set(sessionKey, await writeLinkedWhatsAppCredentials(authDir, jid(sessionKey), true))
       return { sessionKey, message: 'waiting' }
     }
 
     beforeEach(async () => {
       stages.clear()
+      credentials.clear()
       await writeRawConfig({ whatsapp: { authDir: target(), defaultWorkDir: 'keep' }, other: { keep: true } })
       spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementation(startFixture)
       spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementation(async ({ sessionKey }) => success(sessionKey))
@@ -443,7 +610,144 @@ describe('Adapters API', () => {
       spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockRestore()
     })
 
+    it.each(['torn', 'invalid UTF-8', 'other account', 'missing sync key'])('preserves live WhatsApp credentials on an invalid staging file (%s)', async fault => {
+      const config = { whatsapp: { authDir: target(), accountJid: jid('fixture-9') } }
+      await writeRawConfig(config)
+      const original = await writeLinkedWhatsAppCredentials(target(), config.whatsapp.accountJid)
+      expect((await post('login/start')).status).toBe(200)
+      const file = path.join(stages.get('fixture-0')!, 'creds.json')
+      const creds = JSON.parse(await fs.readFile(file, 'utf8'))
+      if (fault === 'other account') creds.me.id = jid('fixture-8')
+      if (fault === 'missing sync key') creds.myAppStateKeyId = 'missing'
+      const bytes = Buffer.from(fault === 'torn' ? '{"me":' : JSON.stringify({ ...creds, note: 'fixture' }))
+      if (fault === 'invalid UTF-8') bytes[bytes.lastIndexOf('fixture')] = 0xff
+      await fs.writeFile(file, bytes)
+      const result = await post('login/poll', 'fixture-0')
+      expect(await adapterService.getRawConfig()).toEqual(config)
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8') === original).toBe(true)
+      expect(result.status).toBe(409)
+      expect(await (await post('login/poll', 'fixture-0')).json()).toMatchObject({ status: 'expired' })
+    })
+
+    it('retains the previous WhatsApp account after activating a verified login', async () => {
+      const original = await writeLinkedWhatsAppCredentials(target(), jid('fixture-9'))
+      await writeRawConfig({ whatsapp: { authDir: target(), accountJid: jid('fixture-9') } })
+      expect((await post('login/start')).status).toBe(200)
+      expect((await post('login/poll', 'fixture-0')).status).toBe(200)
+      expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe(jid('fixture-0'))
+      const { useMultiFileAuthState } = await import(requireAdapter.resolve('@whiskeysockets/baileys'))
+      expect((await useMultiFileAuthState(target())).state.creds.me.id).toBe(jid('fixture-0'))
+      const retained = (await fs.readdir(root())).filter(name => name.startsWith('.backup-'))
+      expect(retained).toHaveLength(1)
+      expect(await fs.readFile(path.join(root(), retained[0]!, 'creds.json'), 'utf8') === original).toBe(true)
+    })
+
+    it('keeps an in-flight SDK key write in the previous WhatsApp account during activation', async () => {
+      const accountJid = jid('fixture-9')
+      await writeLinkedWhatsAppCredentials(target(), accountJid)
+      await writeRawConfig({ whatsapp: { authDir: target(), accountJid } })
+      expect((await post('login/start')).status).toBe(200)
+      const sdk = await import(requireAdapter.resolve('@whiskeysockets/baileys'))
+      const disk = await sdk.useMultiFileAuthState(target())
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const set = disk.state.keys.set
+      disk.state.keys.set = async (data: unknown) => {
+        entered.resolve()
+        await release.promise
+        await set(data)
+      }
+      const load = spyOn(sdk, 'useMultiFileAuthState').mockResolvedValue(disk)
+      const version = spyOn(sdk, 'fetchLatestBaileysVersion').mockResolvedValue({ version: [2, 3, 4], isLatest: true })
+      let keys!: typeof disk.state.keys
+      const socket = spyOn(sdk, 'makeWASocket').mockImplementation((options: typeof disk.state) => {
+        keys = options.auth.keys
+        return { ev: { on() {} }, ws: {} }
+      })
+      const network = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async () => { throw Error('Unexpected network') }))
+      try {
+        await createWhatsAppSocket({ authDir: target(), expectedAccountJid: accountJid })
+        const writing = keys.set({ session: { fixture: Buffer.from('old') } })
+        await entered.promise
+        const switching = post('login/poll', 'fixture-0')
+        await Promise.race([switching, Bun.sleep(50)])
+        release.resolve()
+        await writing
+        expect((await switching).status).toBe(200)
+        const previous = (await fs.readdir(root())).find(name => name.startsWith('.backup-'))!
+        await expect(fs.stat(path.join(target(), 'session-fixture.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+        expect((await fs.stat(path.join(root(), previous, 'session-fixture.json'))).isFile()).toBe(true)
+        expect(network).not.toHaveBeenCalled()
+      } finally {
+        release.resolve()
+        network.mockRestore()
+        socket.mockRestore()
+        version.mockRestore()
+        load.mockRestore()
+      }
+    })
+
+    it('detects an updated backup-only WhatsApp account while scanning', async () => {
+      await writeRawConfig({ whatsapp: { authDir: target(), accountJid: jid('fixture-9') } })
+      const file = path.join(target(), 'creds.json')
+      const backup = file + '.bak'
+      await writeLinkedWhatsAppCredentials(target(), jid('fixture-9'))
+      await fs.rename(file, backup)
+      expect((await post('login/start')).status).toBe(200)
+      const changed = await writeLinkedWhatsAppCredentials(target(), jid('fixture-9'))
+      await fs.rename(file, backup)
+      expect((await post('login/poll', 'fixture-0')).status).toBe(409)
+      expect(await fs.readFile(backup, 'utf8') === changed).toBe(true)
+      expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe(jid('fixture-9'))
+    })
+
+    it('requires a confirmed WhatsApp binding before unbind and leaves a pending scan alone', async () => {
+      const accountJid = jid('fixture-9')
+      const config = { whatsapp: { authDir: target(), accountJid, bindingId: 'current' } }
+      await writeRawConfig(config)
+      const original = await writeLinkedWhatsAppCredentials(target(), accountJid)
+      expect((await post('login/start')).status).toBe(200)
+      for (const body of [undefined, {}, { accountJid }, { accountJid, bindingId: null },
+        { accountJid, bindingId: 'previous' }, { accountJid: jid('fixture-8'), bindingId: 'current' }]) {
+        const request = makeRequest('POST', '/api/adapters/whatsapp/unbind', body)
+        const response = await handleAdaptersApi(request.req, request.url, request.segments)
+        expect(response.status).toBe(409)
+        expect(await response.json()).toMatchObject({ message: expect.stringMatching(/refresh/i) })
+        expect(await adapterService.getRawConfig()).toEqual(config)
+        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8') === original).toBe(true)
+      }
+      expect((await post('login/poll', 'fixture-0')).status).toBe(200)
+    })
+
+    it('rejects a stale WhatsApp unbind after another login to the same JID', async () => {
+      const accountJid = jid('fixture-0')
+      const bind = async () => {
+        stages.clear()
+        expect((await post('login/start')).status).toBe(200)
+        const response = await post('login/poll', 'fixture-0')
+        expect(response.status).toBe(200)
+        const { whatsapp } = await response.json() as { whatsapp: { accountJid: string; bindingId: string } }
+        expect(whatsapp.accountJid).toBe(accountJid)
+        expect(whatsapp.bindingId).toEqual(expect.any(String))
+        return whatsapp.bindingId
+      }
+      const previous = await bind()
+      const current = await bind()
+      expect(current).not.toBe(previous)
+      const get = makeRequest('GET', '/api/adapters')
+      expect(await (await handleAdaptersApi(get.req, get.url, get.segments)).json()).toMatchObject({
+        whatsapp: { accountJid, bindingId: current },
+      })
+      expect((await post('unbind', accountJid, previous)).status).toBe(409)
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8') === credentials.get('fixture-0')).toBe(true)
+      expect((await adapterService.getRawConfig()).whatsapp?.bindingId).toBe(current)
+      expect((await post('unbind', accountJid, current)).status).toBe(200)
+      expect((await adapterService.getRawConfig()).whatsapp?.bindingId).toBeUndefined()
+      expect((await fs.readdir(root())).filter(name => name.startsWith('.backup-'))).toHaveLength(1)
+    })
+
     it.each(['rescan', 'unbind'])('expires a delayed success after %s and preserves the next login', async action => {
+      if (action === 'unbind') await adapterService.updateConfig({ whatsapp: { accountJid: 'original' } })
       const polling = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementationOnce(async ({ sessionKey }) => {
@@ -455,7 +759,7 @@ describe('Adapters API', () => {
       const old = post('login/poll', 'fixture-0')
       await polling.promise
       try {
-        if (action === 'unbind') expect((await post('unbind')).status).toBe(200)
+        if (action === 'unbind') expect((await post('unbind', 'original')).status).toBe(200)
         expect((await post('login/start')).status).toBe(200)
         expect((await post('login/poll', 'fixture-1')).status).toBe(200)
       } finally {
@@ -464,9 +768,9 @@ describe('Adapters API', () => {
       }
       expect(await (await old).json()).toMatchObject({ connected: false, status: 'expired' })
       expect(await adapterService.getRawConfig()).toMatchObject({
-        whatsapp: { accountJid: 'fixture-1', defaultWorkDir: 'keep' }, other: { keep: true },
+        whatsapp: { accountJid: jid('fixture-1'), defaultWorkDir: 'keep' }, other: { keep: true },
       })
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-1'))
       expect(await fs.readdir(root())).toEqual(['default'])
     })
 
@@ -490,11 +794,11 @@ describe('Adapters API', () => {
       }
       expect((await old).status).toBe(400)
       expect(await (await post('login/poll', 'fixture-0')).json()).toMatchObject({ status: 'expired' })
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-1'))
       expect(await fs.readdir(root())).toEqual(['default'])
     })
 
-    it.each(['directory', 'credentials', 'account', 'unrelated file'])('preserves the original on conflict while scanning (%s)', async conflict => {
+    it.each(['directory', 'credentials', 'account', 'binding', 'unrelated file'])('preserves the original on conflict while scanning (%s)', async conflict => {
       await fs.mkdir(target(), { recursive: true })
       const file = path.join(target(), 'creds.json')
       await fs.writeFile(file, 'original')
@@ -507,6 +811,7 @@ describe('Adapters API', () => {
       }
       if (conflict === 'credentials') await fs.writeFile(file, 'changed in place')
       if (conflict === 'account') await writeRawConfig({ whatsapp: { accountJid: 'current', authDir: target() } })
+      if (conflict === 'binding') await writeRawConfig({ whatsapp: { accountJid: 'original', authDir: target(), bindingId: 'next' } })
       if (conflict === 'unrelated file') await fs.writeFile(path.join(target(), 'keep.txt'), 'user')
       const before = await fs.readFile(file)
       const config = await adapterService.getRawConfig()
@@ -520,6 +825,7 @@ describe('Adapters API', () => {
     })
 
     it('keeps an unrelated staging replacement when a pending start is revoked', async () => {
+      await writeRawConfig({ whatsapp: { authDir: target(), accountJid: 'original' } })
       const ready = Promise.withResolvers<string>()
       const release = Promise.withResolvers<void>()
       spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementationOnce(async options => {
@@ -534,7 +840,7 @@ describe('Adapters API', () => {
         await fs.rename(stage, path.join(root(), 'retained'))
         await fs.mkdir(stage)
         await fs.writeFile(path.join(stage, 'creds.json'), 'replacement')
-        expect((await post('unbind')).status).toBe(200)
+        expect((await post('unbind', 'original')).status).toBe(200)
       } finally {
         release.resolve()
         await starting
@@ -561,7 +867,7 @@ describe('Adapters API', () => {
         await fs.writeFile(path.join(directory, 'creds.json'), path.basename(directory))
       }
       await writeRawConfig({ whatsapp: { authDir: selected, accountJid: 'selected' } })
-      expect((await post('unbind')).status).toBe(409)
+      expect((await post('unbind', 'selected')).status).toBe(409)
       expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe('selected')
       for (const directory of [selected, target()]) {
         expect(await fs.readFile(path.join(directory, 'creds.json'), 'utf8')).toBe(path.basename(directory))
@@ -576,7 +882,7 @@ describe('Adapters API', () => {
       const write = spyOn(fs, 'writeFile')
       if (conflict === 'config failure') write.mockRejectedValueOnce(new Error('cannot save'))
       try {
-        expect((await post('unbind')).status).toBe(conflict === 'config failure' ? 500 : 409)
+        expect((await post('unbind', 'original')).status).toBe(conflict === 'config failure' ? 500 : 409)
         expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('original')
         if (conflict === 'unrelated file') expect(await fs.readFile(path.join(target(), 'keep.txt'), 'utf8')).toBe('user')
         expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe('original')
@@ -609,10 +915,11 @@ describe('Adapters API', () => {
         await first
       }
       expect((await first).status).toBe(200)
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-0')
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-0'))
     })
 
     it('revokes a start before its QR is ready even when unbind fails', async () => {
+      await writeRawConfig({ whatsapp: { authDir: target(), accountJid: 'original' } })
       const starting = Promise.withResolvers<void>()
       const release = Promise.withResolvers<void>()
       spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementationOnce(async options => {
@@ -625,7 +932,7 @@ describe('Adapters API', () => {
       const old = post('login/start')
       await starting.promise
       try {
-        expect((await post('unbind')).status).toBe(500)
+        expect((await post('unbind', 'original')).status).toBe(500)
       } finally {
         save.mockRestore()
         release.resolve()
@@ -636,7 +943,7 @@ describe('Adapters API', () => {
       expect(await fs.readdir(root())).toEqual([])
       expect((await post('login/start')).status).toBe(200)
       expect((await post('login/poll', 'fixture-1')).status).toBe(200)
-      expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe('fixture-1')
+      expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBe(jid('fixture-1'))
     })
 
     it('finishes activation before unbinding and admits a new login after cleanup', async () => {
@@ -646,15 +953,16 @@ describe('Adapters API', () => {
       const release = Promise.withResolvers<void>()
       const update = adapterService.updateConfig.bind(adapterService)
       const save = spyOn(adapterService, 'updateConfig').mockImplementationOnce(async (...args) => {
+        await update(...args)
         saving.resolve()
         await release.promise
-        await update(...args)
       })
       try {
         await post('login/start')
         const activation = post('login/poll', 'fixture-0')
         await saving.promise
-        const unbind = post('unbind')
+        const confirmed = (await adapterService.getConfig()).whatsapp!
+        const unbind = post('unbind', confirmed.accountJid, confirmed.bindingId)
         const next = post('login/start')
         release.resolve()
         expect((await activation).status).toBe(200)
@@ -664,7 +972,7 @@ describe('Adapters API', () => {
         expect(await fs.readdir(root())).toEqual([path.basename(stages.get('fixture-1')!)])
         const bound = await post('login/poll', 'fixture-1')
         expect(bound.status).toBe(200)
-        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe('fixture-1')
+        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-1'))
       } finally {
         release.resolve()
         save.mockRestore()
@@ -681,11 +989,11 @@ describe('Adapters API', () => {
     const start = spyOn(whatsappProtocol, 'startWhatsAppLoginWithQr').mockImplementation(async ({ authDir }) => {
       stage = authDir
       await fs.mkdir(stage, { recursive: true })
-      await fs.writeFile(path.join(stage, 'creds.json'), '{"me":{"id":"new"}}')
+      await writeLinkedWhatsAppCredentials(stage, '15550100000@s.whatsapp.net')
       return { sessionKey: 'fixture-rollback', message: 'waiting' }
     })
     const poll = spyOn(whatsappProtocol, 'pollWhatsAppLoginWithQr').mockImplementation(async () => ({
-      connected: true, accountJid: 'new', authDir: stage, message: 'ok',
+      connected: true, accountJid: '15550100000@s.whatsapp.net', authDir: stage, message: 'ok',
     }))
     const save = spyOn(adapterService, 'updateConfig')
     try {
@@ -755,12 +1063,32 @@ describe('Adapters API', () => {
         },
       })
 
-      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind')
+      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid: 'legacy@s.whatsapp.net', bindingId: null })
       const response = await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)
       expect(response.status).toBe(200)
       expect(await fs.readFile(sentinel, 'utf-8')).toBe('keep')
     } finally {
       await fs.rm(externalDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a WhatsApp unbind redirected to a different managed account', async () => {
+    const original = process.env.WHATSAPP_AUTH_DIR
+    const accountJid = 'fixture@s.whatsapp.net'
+    const config = { whatsapp: { accountJid, authDir: path.join(tmpDir, 'whatsapp-auth', 'default') } }
+    const other = path.join(tmpDir, 'whatsapp-auth', 'other')
+    try {
+      await writeRawConfig(config)
+      await fs.mkdir(other, { recursive: true })
+      await fs.writeFile(path.join(other, 'creds.json'), 'other')
+      process.env.WHATSAPP_AUTH_DIR = other
+      const request = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid, bindingId: null })
+      expect((await handleAdaptersApi(request.req, request.url, request.segments)).status).toBe(409)
+      expect(await adapterService.getRawConfig()).toEqual(config)
+      expect(await fs.readFile(path.join(other, 'creds.json'), 'utf8')).toBe('other')
+    } finally {
+      if (original === undefined) delete process.env.WHATSAPP_AUTH_DIR
+      else process.env.WHATSAPP_AUTH_DIR = original
     }
   })
 
@@ -775,7 +1103,7 @@ describe('Adapters API', () => {
       await writeRawConfig({ whatsapp: { accountJid: 'fixture@s.whatsapp.net', authDir: managedDir } })
       process.env.WHATSAPP_AUTH_DIR = externalDir
 
-      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind')
+      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid: 'fixture@s.whatsapp.net', bindingId: null })
       const response = await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)
       expect(response.status).toBe(200)
       expect((await response.json() as any).whatsapp.accountJid).toBeUndefined()
@@ -801,7 +1129,7 @@ describe('Adapters API', () => {
       await writeRawConfig({ whatsapp: { accountJid: 'fixture@s.whatsapp.net', authDir } })
       const before = await fs.readFile(path.join(tmpDir, 'adapters.json'), 'utf8')
 
-      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind')
+      const unbind = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid: 'fixture@s.whatsapp.net', bindingId: null })
       const response = await handleAdaptersApi(unbind.req, unbind.url, unbind.segments)
       expect(response.status).toBe(500)
       expect(await fs.readFile(path.join(externalDir, 'creds.json'), 'utf8')).toBe('external fixture')
@@ -820,7 +1148,7 @@ describe('Adapters API', () => {
     const before = await fs.readFile(path.join(tmpDir, 'adapters.json'), 'utf8')
     const logout = spyOn(whatsappProtocol, 'logoutWhatsAppAuth').mockResolvedValue(undefined)
     try {
-      const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/unbind')
+      const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/unbind', { accountJid: 'fixture@s.whatsapp.net', bindingId: null })
       expect((await handleAdaptersApi(req, url, segments)).status).toBe(500)
       expect(logout).not.toHaveBeenCalled()
       expect(await fs.readFile(path.join(tmpDir, 'adapters.json'), 'utf8')).toBe(before)
@@ -835,13 +1163,14 @@ describe('Adapters API', () => {
     const pair = () => tryPair('abc234', { userId: 42, displayName: 'fixture' }, 'telegram')
     const read = adapterService.getRawConfig.bind(adapterService)
     let accepted = false
-    const pausedRead = spyOn(adapterService, 'getRawConfig').mockImplementationOnce(async () => {
-      const snapshot = await read()
+    const pausedRead = spyOn(adapterService, 'getRawConfig').mockImplementationOnce(async (...args) => {
+      const snapshot = await read(...args)
       accepted = pair()
       return snapshot
     })
     try {
       await adapterService.updateConfig({ defaultProjectDir: '/fixture' })
+      expect(pausedRead).toHaveBeenCalledTimes(1)
     } finally {
       pausedRead.mockRestore()
     }
@@ -853,6 +1182,26 @@ describe('Adapters API', () => {
       pairing: { code: null, createdAt: null, expiresAt: null, extension: true },
     })
     expect(tryPair('ABC234', { userId: 'second', displayName: 'other' }, 'slack')).toBe(false)
+  })
+
+  it('rejects stale pairing lists from legacy settings saves without losing other pairings', async () => {
+    const revoked = { userId: 'B', displayName: 'revoked', pairedAt: 1 }
+    const current = [{ userId: 'A' }, { userId: 'C', displayName: 'new', pairedAt: 2, extension: true }]
+    const put = (settings: Record<string, unknown>) => {
+      const request = makeRequest('PUT', '/api/adapters', { telegram: settings })
+      return handleAdaptersApi(request.req, request.url, request.segments)
+    }
+    await writeRawConfig({ telegram: { pairedUsers: current, allowedUsers: [1] } })
+    expect((await put({ pairedUsers: [revoked] })).status).toBe(409)
+    for (const pairedUsers of [[revoked], []]) {
+      expect((await put({ pairedUsers, allowedUsers: [2] })).status).toBe(409)
+      expect((await adapterService.getRawConfig()).telegram).toEqual({ pairedUsers: current, allowedUsers: [1] })
+    }
+    expect((await put({ pairedUsers: current, allowedUsers: [3] })).status).toBe(200)
+    expect((await put({ defaultWorkDir: '/fixture' })).status).toBe(200)
+    expect((await adapterService.getRawConfig()).telegram).toEqual({
+      pairedUsers: current, allowedUsers: [3], defaultWorkDir: '/fixture',
+    })
   })
 
   it('removes just the selected pairing from current state and rejects a superseded selection', async () => {

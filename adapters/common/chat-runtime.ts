@@ -25,7 +25,7 @@ import {
   type AdapterConfig,
   type AdapterPlatformConfig,
 } from './config.js'
-import { formatImHelp, formatImStatus, formatPermissionRequest } from './format.js'
+import { formatImHelp, formatImPrompt, formatImStatus, formatPermissionRequest } from './format.js'
 import type { AdapterHttpClient } from './http-client.js'
 import { MessageBuffer } from './message-buffer.js'
 import type { MessageDedup } from './message-dedup.js'
@@ -353,7 +353,7 @@ export class ImChatRuntime {
 
     // Unpaired strangers must not hold the host awake. Pair synchronously before
     // admission so the next message can observe the newly authorized sender.
-    if (!isAllowedUser(this.port.platform, message.userId)) return this.handlePairing({ ...message, text })
+    if (!isAllowedUser(this.port.platform, message.userId)) return this.handlePairing({ ...message, text }, hasAttachments)
 
     const stop = !hasAttachments && STOP_ALIASES.has(text) ? prepareStop(this.bridge, this.sessionStore, chatId) : undefined
     // A reply can wait for a power lease while a new prompt reuses the same ID.
@@ -371,9 +371,9 @@ export class ImChatRuntime {
     )
   }
 
-  private async handlePairing(message: InboundChatMessage): Promise<void> {
+  private async handlePairing(message: InboundChatMessage, hasAttachments: boolean): Promise<void> {
     const { chatId, userId, displayName, text } = message
-    const paired = text ? tryPair(text, { userId, displayName }, this.port.platform) : false
+    const paired = !hasAttachments && tryPair(text, { userId, displayName }, this.port.platform)
     await this.notifySafely(chatId, paired ? PAIRING_SUCCESS : PAIRING_REQUIRED)
   }
 
@@ -387,7 +387,7 @@ export class ImChatRuntime {
     const { chatId, userId, text } = message
 
     if (!isAllowedUser(this.port.platform, userId)) {
-      await this.handlePairing(message)
+      await this.handlePairing(message, hasAttachments)
       return
     }
 
@@ -403,9 +403,10 @@ export class ImChatRuntime {
       await this.port.sendNotice(chatId, notice)
       return
     }
-    if (!hasAttachments && (await this.tryHandleCommand(chatId, text, lease))) return
+    if (!hasAttachments && (await this.tryHandleCommand(chatId, userId, text, lease))) return
 
     if (decision) {
+      if (!isAllowedUser(this.port.platform, userId)) return
       await this.applyPermissionDecision(chatId, decision)
       return
     }
@@ -425,9 +426,10 @@ export class ImChatRuntime {
     const attachments = message.attachments
       ?? (message.loadAttachments ? await message.loadAttachments() : [])
 
-    const effective = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
+    const effective = formatImPrompt(text, hasAttachments, attachments.length)
     if (!effective && attachments.length === 0) return
 
+    if (!isAllowedUser(this.port.platform, userId)) return
     target.assertReady()
     this.port.setBusy?.(chatId, true)
     this.getRuntimeState(chatId).state = 'thinking'
@@ -449,7 +451,7 @@ export class ImChatRuntime {
   }
 
   /** Returns true when `text` was a command and has been fully handled. */
-  private async tryHandleCommand(chatId: string, text: string, lease?: InboundPowerLease): Promise<boolean> {
+  private async tryHandleCommand(chatId: string, userId: string | number, text: string, lease?: InboundPowerLease): Promise<boolean> {
     if (HELP_ALIASES.has(text)) {
       await this.port.sendNotice(chatId, formatImHelp())
       return true
@@ -473,6 +475,7 @@ export class ImChatRuntime {
     }
     if (CLEAR_ALIASES.has(text)) {
       const result = await this.ensureExistingSession(chatId)
+      if (!isAllowedUser(this.port.platform, userId)) return true
       const notice = sessionCommandNotice(chatId, this.bridge, this.sessionStore, result)
       if (notice) {
         await this.port.sendNotice(chatId, notice)
@@ -491,12 +494,18 @@ export class ImChatRuntime {
     return false
   }
 
+  private ownsChatBinding(chatId: string): boolean {
+    const socket = this.bridge.getSessionSignal(chatId)
+    return !socket || (!socket.aborted && matchesSocketBinding(socket, this.sessionStore.get(chatId)))
+  }
+
   private async applyPermissionDecision(
     chatId: string,
     decision: PermissionDecision,
   ): Promise<void> {
+    const pending = this.ownsChatBinding(chatId) ? this.pendingPermissions.get(chatId) : undefined
     const result = submitImPermissionDecision(
-      chatId, decision, this.pendingPermissions.get(chatId), this.submittingPermissions, this.bridge,
+      chatId, decision, pending, this.submittingPermissions, this.bridge,
     )
     await this.port.sendNotice(chatId, formatImPermissionSubmissionNotice(result, decision.requestId))
   }
@@ -504,6 +513,9 @@ export class ImChatRuntime {
   // ---------- server stream ----------
 
   async handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+    if ((msg.type === 'permission_request' || msg.type === 'permission_requests_snapshot' ||
+        msg.type === 'permission_resolved' || (msg.type === 'error' && msg.requestId !== undefined)) &&
+        !this.ownsChatBinding(chatId)) return
     // Stop acknowledgements belong to the command, even if another thread is replying now.
     if (msg.type === 'stop_accepted' || (msg.type === 'error' && msg.code === 'STOP_TARGET_CHANGED')) {
       const socket = this.bridge.getSessionSignal(chatId)
@@ -546,7 +558,7 @@ export class ImChatRuntime {
       const anchor = this.activeTurns.get(chatId)?.anchor
       for (const request of opening) {
         if (this.openingPermissions.get(chatId) !== opening) return
-        if (owner?.aborted) break
+        if (owner?.aborted || !this.ownsChatBinding(chatId)) break
         try {
           await replyAnchor.run(anchor, () => this.routeServerMessage(chatId, request))
         } catch (error) {
@@ -688,7 +700,7 @@ export class ImChatRuntime {
         runtime.state = 'permission_pending'
         this.port.setBusy?.(chatId, false)
         await this.finishResponse(chatId)
-        if (this.permissionNotices.get(chatId)?.get(msg.requestId) !== attempt) break
+        if (this.permissionNotices.get(chatId)?.get(msg.requestId) !== attempt || !this.ownsChatBinding(chatId)) break
         try {
           await this.port.sendNotice(
             chatId,

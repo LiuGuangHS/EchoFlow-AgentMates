@@ -53,6 +53,33 @@ test('list preserves completion so clients can distinguish it from a paused one-
   expect(page).toMatchObject({ tasks: [{ id: task.id, enabled: false, scheduleState: 'completed' }] })
 })
 
+test('list and view report a busy session at the original instant without exposing the persisted wait', async () => {
+  const runAt = '2026-10-23T00:35:05.123Z'
+  const at = Date.parse(runAt)
+  const record = {
+    id: 'bound', createdAt: at - 60_000, revision: 2, prompt: 'Check', cron: '',
+    schedule: { kind: 'once', timeZone: 'Asia/Shanghai', runAt },
+    execution: { kind: 'session', targetSessionId: 'authenticated-session' },
+    deferredReason: 'session_busy',
+  }
+  await writeFile(join(dir, 'scheduled_tasks.json'), JSON.stringify({ tasks: [record] }))
+  const list = async () => {
+    const data = await (await invoke({ action: 'list' })).json() as { tasks: object[] }
+    return data.tasks[0]
+  }
+  expect(await list()).not.toHaveProperty('deferredReason')
+  const observed = await tasks.getTask(record.id)
+  await tasks.deferSessionRun(observed!, at, () => true)
+  const view = await (await invoke({ action: 'view', id: record.id })).json() as { task: object }
+  for (const snapshot of [await list(), view.task]) {
+    expect(snapshot).toMatchObject({ revision: 2, nextRunAt: at, deferredReason: 'session_busy' })
+    expect(snapshot).not.toHaveProperty('deferredScheduledFor')
+  }
+  expect((await invoke({ action: 'update', id: record.id, changes: { deferredReason: 'session_busy' } })).status).toBe(400)
+  await tasks.updateLastFired(record.id, new Date(at + 60_000).toISOString())
+  expect(await list()).not.toHaveProperty('deferredReason')
+})
+
 test('list and view supply missing cron mirrors on old snapshots without rewriting schedules or history', async () => {
   const file = join(dir, 'scheduled_tasks.json')
   const base = { prompt: 'Review', createdAt: 1, sourceSessionId: 'authenticated-session' }
@@ -77,6 +104,104 @@ test('list and view supply missing cron mirrors on old snapshots without rewriti
     expect(view).toMatchObject({ taskId: task.id, task })
   }
   expect(await readFile(file, 'utf8')).toBe(bytes)
+})
+
+test('lists damaged plans for repair and keeps valid neighbors schedulable', async () => {
+  const file = join(dir, 'scheduled_tasks.json')
+  const base = { prompt: 'Review', cron: '0 9 * * *', createdAt: Date.parse('2030-01-05T00:00Z'), sourceSessionId: 'authenticated-session' }
+  const cron = { kind: 'cron' as const, expression: base.cron }
+  const records = [
+    { ...base, id: 'missing', schedule: cron, futureOption: 'keep' },
+    { ...base, id: 'unsupported', schedule: { ...cron, timeZone: 'Mars/Orbit' } },
+    { ...base, id: 'paused', enabled: false, schedule: { ...cron, timeZone: '' } },
+    { ...base, id: 'invalid-date', schedule: { kind: 'once', runAt: '2030-02-30T09:00Z', timeZone: 'UTC' } },
+    { ...base, id: 'valid', schedule: { ...cron, timeZone: 'Asia/Shanghai' } },
+  ]
+  const bytes = JSON.stringify({ tasks: records })
+  await writeFile(file, bytes)
+  const page = await invoke({ action: 'list' })
+  expect(page.status).toBe(200)
+  const result = await page.json() as { tasks: { id: string; nextRunAt?: number }[] }
+  expect(result.tasks.map(task => task.id)).toEqual(records.map(task => task.id))
+  expect(result.tasks.map(task => task.nextRunAt)).toEqual([undefined, undefined, undefined, undefined, Date.parse('2030-01-05T01:00Z')])
+  expect((await invoke({ action: 'update', id: 'missing', changes: { name: 'Rename' } })).status).toBe(400)
+  expect((await invoke({ action: 'update', id: 'paused', changes: { enabled: true } })).status).toBe(400)
+  expect(await readFile(file, 'utf8')).toBe(bytes)
+
+  const schedule = { ...cron, timeZone: 'UTC' }
+  const repaired = await invoke({ action: 'update', id: 'missing', expectedRevision: 1, changes: { schedule } })
+  expect(await repaired.json()).toMatchObject({ task: { schedule, revision: 2, futureOption: 'keep', nextRunAt: expect.any(Number) } })
+  expect((await tasks.getTask('unsupported'))?.schedule).toEqual({ ...cron, timeZone: 'Mars/Orbit' })
+})
+
+test('tool summaries and REST snapshots expose only the host-computed one-shot cron flag', async () => {
+  const { handleScheduledTasksApi } = await import('./scheduled-tasks.js')
+  const url = new URL('http://127.0.0.1/api/scheduled-tasks')
+  const file = join(dir, 'scheduled_tasks.json')
+  const base = { prompt: 'Check', createdAt: 1, sourceSessionId: 'authenticated-session', cron: '0 18 * * *' }
+  const schedule = { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC' }
+  const records = [
+    { ...base, id: 'local' },
+    { ...base, id: 'weekly', recurring: true },
+    { ...base, id: 'absent', schedule },
+    { ...base, id: 'explicit', schedule, recurring: false },
+    { ...base, id: 'repeat', schedule, recurring: true, cronRunsOnce: true },
+    { ...base, id: 'dated', schedule: create.schedule, recurring: false },
+  ]
+  const original = JSON.stringify({ tasks: records })
+  await writeFile(file, original)
+  const tools = await invoke({ action: 'list' })
+  const rest = await handleScheduledTasksApi(new Request(url), url, ['api', 'scheduled-tasks'])
+  for (const response of [tools, rest]) {
+    const { tasks: snapshots } = await response.json() as { tasks: { id: string; cronRunsOnce?: true }[] }
+    expect(snapshots.filter(item => item.cronRunsOnce).map(item => item.id)).toEqual(['local', 'absent', 'explicit'])
+    expect(snapshots[3]).toMatchObject({ schedule, cron: base.cron, cronRunsOnce: true })
+    expect(snapshots[4]).not.toHaveProperty('cronRunsOnce')
+  }
+  expect(await (await invoke({ action: 'view', id: 'absent' })).json()).toMatchObject({ task: { schedule, cronRunsOnce: true } })
+  expect(await readFile(file, 'utf8')).toBe(original)
+})
+
+test('strict tool and REST edits preserve nested extensions across schedule and execution conversions', async () => {
+  const { handleScheduledTasksApi } = await import('./scheduled-tasks.js')
+  const file = join(dir, 'scheduled_tasks.json')
+  const original = {
+    id: 'old', createdAt: 1, prompt: 'Check', cron: '0 9 * * *', recurring: true,
+    execution: { kind: 'session', targetSessionId: 'authenticated-session', annotation: { saved: true } },
+    schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'UTC', extra: ['stored'] },
+    notification: { enabled: true, channels: ['desktop'], template: 'fixture' },
+    permissionMode: 'default',
+  }
+  const bytes = JSON.stringify({ tasks: [original], extra: { saved: true } })
+  await writeFile(file, bytes)
+  const url = new URL('http://127.0.0.1/api/scheduled-tasks/old')
+  const put = (body: object) => handleScheduledTasksApi(new Request(url, {
+    method: 'PUT', body: JSON.stringify(body),
+  }), url, ['api', 'scheduled-tasks', original.id])
+  const schedule = { kind: 'cron', expression: '15 10 * * *', timeZone: 'Asia/Tokyo' }
+  const execution = { kind: 'session', targetSessionId: 'authenticated-session' }
+  const notification = { enabled: false, channels: [] }
+  expect((await put({ schedule: { ...schedule, extra: ['foreign'] } })).status).toBe(400)
+  expect((await put({ schedule, expectedRevision: 2 })).status).toBe(409)
+  expect(await readFile(file, 'utf8')).toBe(bytes)
+  const edited = await invoke({ action: 'update', id: original.id, expectedRevision: 1, changes: { schedule, execution, notification } })
+  expect(edited.status).toBe(200)
+  expect(await edited.json()).toMatchObject({ task: {
+    schedule: { ...schedule, extra: ['stored'] }, execution: original.execution,
+    notification: { ...notification, template: 'fixture' }, revision: 2,
+  } })
+
+  const once = { kind: 'once', runAt: '2099-01-01T10:00:00Z', timeZone: 'UTC' }
+  expect((await put({ schedule: once, execution: { kind: 'new-session' }, expectedRevision: 2 })).status).toBe(200)
+  const stored = JSON.parse(await readFile(file, 'utf8'))
+  expect(stored.extra).toEqual({ saved: true })
+  expect(stored.tasks[0].schedule).toEqual({ ...once, extra: ['stored'] })
+  expect(stored.tasks[0].execution).toEqual({ kind: 'new-session', annotation: { saved: true } })
+  expect(stored.tasks[0].permissionMode).toBe('default')
+  expect((await put({ schedule, expectedRevision: 3 })).status).toBe(200)
+  const restored = JSON.parse(await readFile(file, 'utf8')).tasks[0]
+  expect(restored.schedule).toEqual({ ...schedule, extra: ['stored'] })
+  expect(restored.notification).toEqual({ ...notification, template: 'fixture' })
 })
 
 test('update is a bounded patch and deletion returns a historical snapshot', async () => {
@@ -142,5 +267,8 @@ test('desktop REST mutations validate the same schedule shape and reject protect
   expect(created.status).toBe(201)
   const { task } = await created.json() as any
   expect((await ui({ sourceSessionId: 'spoofed' }, 'PUT', task.id)).status).toBe(400)
+  expect((await ui({ cronRunsOnce: true }, 'PUT', task.id)).status).toBe(400)
+  expect((await ui({ prompt: 'Task', cron: '0 9 * * *', cronRunsOnce: true })).status).toBe(400)
+  expect((await invoke({ action: 'update', id: task.id, changes: { cronRunsOnce: true } })).status).toBe(400)
   expect((await ui({ enabled: false, expectedRevision: task.revision }, 'PUT', task.id)).status).toBe(200)
 })

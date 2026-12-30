@@ -44,6 +44,7 @@ export type WechatBatch = {
   id: string
   sessionId: string | null
   requestId?: string
+  requestInstanceId?: string
   closed?: boolean
   revision: number
   items: WechatDeliveryItem[]
@@ -57,8 +58,10 @@ export function textItems(text: string): WechatDeliveryItem[] {
   }))
 }
 
-export function createBatch(sessionId: string | null, items: WechatDeliveryItem[], requestId?: string): WechatBatch {
-  return { id: randomUUID(), sessionId, requestId, items, revision: 0 }
+export function createBatch(
+  sessionId: string | null, items: WechatDeliveryItem[], requestId?: string, requestInstanceId?: string,
+): WechatBatch {
+  return { id: randomUUID(), sessionId, requestId, requestInstanceId, items, revision: 0 }
 }
 
 function validItem(item: WechatDeliveryItem): boolean {
@@ -113,6 +116,7 @@ export class WechatDeliveryJournal {
       if (data.version !== 1 || !Array.isArray(data.batches) || !data.batches.every(batch =>
         typeof batch.id === 'string' && (batch.sessionId === null || typeof batch.sessionId === 'string') &&
         (batch.inboxKey === undefined || typeof batch.inboxKey === 'string') &&
+        (batch.requestInstanceId === undefined || (typeof batch.requestInstanceId === 'string' && !!batch.requestInstanceId)) &&
         (batch.transferStage === undefined || Object.hasOwn(transferStages, batch.transferStage)) &&
         Number.isSafeInteger(batch.revision) && Array.isArray(batch.items) && batch.items.every(validItem),
       )) throw Error('Invalid delivery data')

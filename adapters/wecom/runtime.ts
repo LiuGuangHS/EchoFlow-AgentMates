@@ -28,7 +28,7 @@ import {
   type OutboundImage,
   type ResponseStream,
 } from '../common/chat-runtime.js'
-import { extractWecomPayload } from './extract-payload.js'
+import { extractWecomPayload, type WecomInboundBody } from './extract-payload.js'
 import { collectWecomMediaCandidates, WecomMediaService } from './media.js'
 
 /** Platform cap is 20480 bytes per stream frame; leave room for the tail marker. */
@@ -230,7 +230,8 @@ async function collectAttachments(
 }
 
 client.on('message', (frame) => {
-  const payload = extractWecomPayload(frame?.body)
+  const body: WecomInboundBody | undefined = frame?.body
+  const payload = extractWecomPayload(body)
   if (!payload) return
 
   replyFrames.set(payload.chatId, frame as ReplyFrame)
@@ -242,7 +243,8 @@ client.on('message', (frame) => {
     displayName: payload.userId,
     dedupKey: payload.dedupKey,
     text: payload.text,
-    hasAttachments: candidates.length > 0,
+    hasAttachments: candidates.length > 0 ||
+      Boolean(payload.text && body?.mixed?.msg_item?.some(item => item.msgtype === 'image')),
     loadAttachments: () => collectAttachments(payload.chatId, candidates),
   })
 })

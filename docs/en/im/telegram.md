@@ -1,13 +1,13 @@
 ---
 title: Telegram Integration
 nav_title: Telegram
-description: Get a Bot Token from BotFather, paste it into Desktop, and approve permissions with native buttons.
+description: Get a Bot Token from BotFather, paste it into Desktop, and handle Telegram approvals with buttons or text.
 order: 2
 ---
 
 # Telegram Integration
 
-A short setup: ask `@BotFather` for a token, paste it into Desktop, done. Permission requests come back as native buttons. It accepts private chats only; groups are not supported.
+Get a token from `@BotFather`, enter it in Desktop, then authorize the sender. The bot handles private chats only. The host needs to be able to reach Telegram.
 
 ## Create a bot
 
@@ -25,11 +25,11 @@ That token is the bot's password. Do not paste it anywhere public.
 2. Paste the value into **Bot Token**.
 3. Select **Save**.
 
-**Allowed Users** can stay empty. When it is, only paired accounts are accepted. To allowlist a known account directly, enter its numeric Telegram user ID; separate several with commas.
+When **Allowed Users** is empty, only paired accounts have access. To grant access directly, enter numeric Telegram user IDs separated by commas and select **Save**. Review both lists before replacing the Bot Token, since both are retained.
 
 ## Pair your account
 
-At the top of the page, under **Pairing**, select **Generate Code**. The six-character code takes effect immediately — no separate save.
+Authorized accounts can skip this step. To pair another account, select **Generate Code** under **Pairing** at the top of the page. The six-character code takes effect immediately.
 
 Send any message to your new bot, then send the code when prompted. Once pairing is confirmed you can talk to the agent directly.
 
@@ -59,13 +59,15 @@ The adapter accepts private chats only from paired or allowlisted accounts. Proj
 
 ## Approval and reply behavior
 
-A permission request arrives as a message with three buttons: allow once, always allow the matching operation for this session, and deny. Only a currently pending request can be confirmed, and the choice is converted to a `permission_response` for that same Desktop session.
+Use the options shown in the approval message. For long request IDs or IDs containing `:`, Telegram sends a text prompt. Copy the full ID into `/allow <requestId>` to allow once or `/deny <requestId>` to deny. When offered, **Always allow** applies to matching operations in this session only.
+
+Buttons and text replies act on the same request. Wait for the host to confirm. After a disconnect, check the approval status in the session to avoid submitting twice.
 
 Replies pass through a streaming buffer: a placeholder can be sent while the agent is thinking, text deltas accumulate in place, and completed text is split into platform-sized messages.
 
 ## Development
 
-Packaged Desktop starts the sidecar automatically. Run it by hand only when working from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -84,7 +86,7 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **The adapter reports a missing token.** Neither `TELEGRAM_BOT_TOKEN` nor `telegram.botToken` in `adapters.json` in the host's active data directory took effect. Re-enter the token in Settings and save.
 
-**Settings opens but the bot does nothing.** When running from source, the web app only writes configuration; it does not launch `bun run telegram`. Packaged Desktop starts the sidecar for you.
+**Settings opens but the bot does nothing.** Check that the Telegram channel is online on the host. The web settings page on its own only saves configuration.
 
 **A sender is rejected.** Confirm a code was generated, that it is within its 60-minute window, and that it was sent to the correct bot in a private chat.
 

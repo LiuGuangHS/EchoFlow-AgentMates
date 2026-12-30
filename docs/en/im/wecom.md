@@ -16,21 +16,19 @@ Limits: private chats only, no group chats; permission approval is a text reply,
 1. Open **Settings → IM Adapters** and switch to the **WeCom** tab.
 2. Select **Scan to Bind**. A QR code appears.
 3. Scan it with Enterprise WeChat and confirm creating the AI bot.
-4. On success the Bot ID and Secret are written to `adapters.json` in the host's active data directory and the adapter restarts.
+4. The host saves the Bot ID and Secret in `adapters.json` in its active data directory. Check that the WeCom channel is online before pairing.
 
-The code expires after five minutes; **Scan Again** issues a new one. Once bound, the button becomes **Scan Again** and an **Unbind bot account** button appears next to it.
+The QR code is valid for five minutes. Generate a new one if it expires. After binding, the page shows **Scan Again** and **Unbind bot account**.
 
-This step only gives the Desktop app the bot's credentials. It does **not** authorize your colleagues — that is what pairing below decides.
+A successful rescan clears WeCom pairings and retains **Allowed Users**. Review that list before switching bots. **Unbind bot account** clears the credentials and both lists.
 
 ## Pairing
 
-Back at the top of the page, under **Pairing**, select **Generate Code** to get a six-character code. This takes effect immediately; no **Save** is needed.
+Authorized senders can chat directly. To grant access manually, enter your colleagues’ WeCom `userid` values in **Allowed Users**, separate entries with commas, and select **Save**.
 
-Send that code to the new bot in a private WeCom chat. Once pairing is confirmed, anything you type goes to EchoFlow AgentMates.
+To pair a sender, select **Generate Code** under **Pairing** at the top of the page. From the sender's account, send the six-character code privately to the WeCom bot. Start chatting once pairing is confirmed.
 
 A code is valid for 60 minutes, works once, and is invalidated the moment a new one is generated. Five failed attempts within five minutes trigger rate limiting.
-
-**Allowed Users** can stay empty, in which case only paired accounts can use the bot. To allow known colleagues directly, enter their WeCom `userid` values separated by commas and select **Save**.
 
 ## Supported commands
 
@@ -40,11 +38,11 @@ A code is valid for 60 minutes, works once, and is invalidated the moment a new 
 - `/new` or `新会话` — start a fresh session, optionally with an index, name, or absolute path
 - `/clear` or `清空` — clear the context, keep the project binding
 - `/stop` or `停止` — stop the current turn
-- Permission approval: reply `1` to allow once, `2` to allow for the session, `3` to deny; `/allow <id>`, `/always <id>`, and `/deny <id>` work too
+- Approvals — `/allow <id>` (`1`) allows once, `/always <id>` (`2`, when offered) allows matching requests for this session, and `/deny <id>` (`3`) denies. Use a number alone only when one request is pending.
 
 ## How messages look
 
-Replies use WeCom stream messages: one bubble refreshes in place as the answer is generated, then settles. A single stream message caps at 20 KB, so anything beyond that continues as follow-up messages rather than being truncated.
+WeCom updates a single reply as it streams. Text beyond the 20 KB message limit continues in separate messages. If the bot loses the link to the original message after reconnecting, it tries to send the reply separately when generation ends.
 
 Inbound images and files are decrypted into the host's data directory under `im-downloads/wecom/` and forwarded to the Agent as attachments. Voice notes arrive already transcribed by WeCom and are handled as plain text. Local images referenced in the Agent's output (restricted to the current session's working directory) are uploaded and sent as separate image messages.
 
@@ -58,7 +56,7 @@ The adapter accepts only paired or allow-listed private chats, and project listi
 
 ## Running it locally
 
-Release builds start the adapter as a sidecar automatically. Manual startup is only needed when running from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -78,9 +76,9 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **No QR code appears.** The scan endpoint lives on `work.weixin.qq.com`; confirm your machine can reach it, and that a proxy is not blocking that host.
 
-**Scanned successfully but the bot stays silent.** Confirm the Desktop app is still running and that the **WeCom** tab shows a Bot ID. Credentials are written the moment the scan succeeds, and the adapter restarts on its own.
+**Scanned successfully but the bot stays silent.** Check the Bot ID on the **WeCom** tab and the sender's access. Verify that the WeCom channel is online on the host.
 
-**Messages report "unauthorized".** Check that a pairing code was generated, that it is still inside its 60-minute window, and that you sent the current one.
+**Messages report "unauthorized".** Check **Paired Users** and **Allowed Users** for the sender. If pairing is needed, use the latest valid code.
 
 **Mentioning the bot in a group does nothing.** That is intended: only private chats are handled. Pairing authorizes one person, and answering in a group would extend that authorization to everyone in it.
 

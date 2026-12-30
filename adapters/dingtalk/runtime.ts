@@ -14,9 +14,9 @@ import { prepareStop } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
-import { formatImHelp, formatImStatus, formatPermissionRequest, splitMessage } from '../common/format.js'
+import { formatImHelp, formatImPrompt, formatImStatus, formatPermissionRequest, splitMessage } from '../common/format.js'
 import { formatPermissionInstructions, type PermissionDecision } from '../common/permission.js'
-import { SessionStore, type SessionEntry } from '../common/session-store.js'
+import { sameSessionBinding, SessionStore, type SessionEntry } from '../common/session-store.js'
 import {
   captureImPermissionCommands,
   formatImPermissionSubmissionNotice,
@@ -34,7 +34,7 @@ import {
   ProjectPicker,
 } from '../common/project-selection-router.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -49,6 +49,7 @@ import {
   getDingTalkChatId,
   getDingTalkSenderId,
   isDingTalkDirectMessage,
+  hasDingTalkMedia,
   parseDingTalkPayload,
   type DingTalkRobotMessage,
 } from './helpers.js'
@@ -78,7 +79,7 @@ if (!config.dingtalk.clientId || !config.dingtalk.clientSecret) {
 }
 const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.dingtalk)
 
-const bridge = new WsBridge(config.serverUrl, 'dingtalk', undefined, { onDisconnect: discardReply })
+const bridge = new WsBridge(config.serverUrl, 'dingtalk', undefined, { onDisconnect: interruptReply })
 const dedup = new MessageDedup()
 const sessionStore = new SessionStore(undefined, { platform: 'dingtalk', accountId: config.dingtalk.clientId })
 const attachmentStore = new AttachmentStore()
@@ -102,9 +103,16 @@ const aiCardBuffers = new Map<string, MessageBuffer>()
 const aiCardTargets = new Map<string, DingTalkAiCardTarget>()
 const streamingCards = new Map<string, Promise<DingTalkAiCardInstance | null>>()
 const streamingCardText = new Map<string, string>()
+const replyTurns = new Map<string, {
+  binding: SessionEntry
+  socket: AbortSignal
+  ids: string[]
+  stopping?: boolean
+  pending?: string
+}>()
 const pendingPermissions = new Map<string, Set<string>>()
 const submittingPermissions = new Map<string, Set<string>>()
-const pendingPermissionRecipients = new Map<string, { chatId: string; userId: string | null }>()
+const pendingPermissionRecipients = new Map<string, Map<string, string | null>>()
 
 let accessTokenCache: { token: string; expiresAt: number } | null = null
 
@@ -221,8 +229,10 @@ async function sendText(chatId: string, text: string, options: { requireDelivery
 function getAiCardBuffer(chatId: string): MessageBuffer {
   let buffer = aiCardBuffers.get(chatId)
   if (!buffer) {
+    const socket = bridge.getSessionSignal(chatId)
     buffer = new MessageBuffer(
       async (text, isComplete) => {
+        if (socket?.aborted || socket !== bridge.getSessionSignal(chatId) || aiCardBuffers.get(chatId) !== buffer) return
         if (isComplete) {
           streamingCardText.set(chatId, (streamingCardText.get(chatId) ?? '') + text)
           return
@@ -249,12 +259,26 @@ function getOrCreateAiCard(chatId: string, signal: AbortSignal): Promise<DingTal
   return card
 }
 
+function replyBinding(chatId: string, socket: AbortSignal): SessionEntry | null {
+  try {
+    const binding = sessionStore.get(chatId)
+    if (binding && binding.sessionId === bridge.getSessionId(chatId) && matchesSocketBinding(socket, binding)) return binding
+  } catch (error) {
+    discardReply(chatId)
+    throw error
+  }
+  discardReply(chatId)
+  return null
+}
+
 async function flushToAiCard(chatId: string, newText: string, isComplete: boolean): Promise<void> {
   const socket = bridge.getSessionSignal(chatId)
+  const owner = bridge.getSessionId(chatId)
+  if (socket?.aborted || (socket && owner && !replyBinding(chatId, socket))) return
   const signal = socket ? AbortSignal.any([socket, adapterMigrationLifecycle.signal]) : adapterMigrationLifecycle.signal
   let receipts: DingTalkCardReceipts | undefined
   if (isComplete) {
-    const sessionId = bridge.getSessionId(chatId) ?? sessionStore.get(chatId)?.sessionId ?? null
+    const sessionId = owner ?? sessionStore.get(chatId)?.sessionId ?? null
     receipts = new DingTalkCardReceipts(config.dingtalk.clientId, chatId, sessionId)
   }
   await flushDingTalkAiCard(
@@ -271,11 +295,53 @@ async function flushToAiCard(chatId: string, newText: string, isComplete: boolea
   )
 }
 
-function discardReply(chatId: string): void {
-  resetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText }, chatId)
+function interruptReply(chatId: string): void {
   const runtime = getRuntimeState(chatId)
   if (!runtime.pendingPermissionCount) runtime.state = 'idle'
   runtime.verb = undefined
+  const turn = replyTurns.get(chatId)
+  // Only bytes still in the buffer are known never to have reached the card transport.
+  // A failed reconnect can close again before it receives the opening snapshot.
+  const pending = turn?.pending ?? aiCardBuffers.get(chatId)?.takePending()
+  const socket = bridge.getSessionSignal(chatId)
+  discardReply(chatId)
+  if (!pending || !turn || turn.stopping || turn.binding.sessionId !== bridge.getSessionId(chatId) ||
+      (turn.socket !== socket && !turn.pending)) return
+  turn.pending = pending
+  replyTurns.set(chatId, turn)
+  // WsBridge removes a terminal connection after calling onDisconnect.
+  queueMicrotask(() => {
+    if (!bridge.hasSession(chatId) && replyTurns.get(chatId) === turn) replyTurns.delete(chatId)
+  })
+}
+
+function bindReplyTurn(chatId: string, msg: ServerMessage, socket: AbortSignal): void {
+  const previous = replyTurns.get(chatId)
+  const binding = replyBinding(chatId, socket)
+  if (!binding) return
+  const replay = msg.type === 'user_message_replay'
+  const ids: string[] = replay ? (msg.messageUuid ? [msg.messageUuid] : []) : msg.messageUuids
+  if (previous && sameSessionBinding(binding, previous.binding)) {
+    // Members of a merged batch and live guides are not separate replies.
+    const live = previous.socket === socket
+    if (live && replay && (msg.guideId || previous.ids.includes(msg.messageUuid))) return
+    // A live sync_state can lack CLI IDs. Its permission snapshot confirms whether the turn ended.
+    if (live && msg.type === 'input_turn_snapshot' && !ids.length) return
+    const matches = ids.length === previous.ids.length && ids.every((id, i) => id === previous.ids[i])
+    if (matches && live) return
+    if (matches && msg.type === 'input_turn_snapshot' && previous.socket.aborted && previous.pending) {
+      replyTurns.set(chatId, { binding, socket, ids })
+      getAiCardBuffer(chatId).append(previous.pending)
+      return
+    }
+  }
+  if (previous) discardReply(chatId)
+  if (ids.length) replyTurns.set(chatId, { binding, socket, ids })
+}
+
+function discardReply(chatId: string): void {
+  replyTurns.delete(chatId)
+  resetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText }, chatId)
 }
 
 function clearTransientChatState(chatId: string): void {
@@ -283,14 +349,12 @@ function clearTransientChatState(chatId: string): void {
   clearPendingPermissions(chatId)
   const runtime = getRuntimeState(chatId)
   runtime.state = 'idle'
+  runtime.verb = undefined
   runtime.pendingPermissionCount = 0
 }
 
 function clearPendingPermissions(chatId: string): void {
-  const pending = pendingPermissions.get(chatId)
-  if (pending) {
-    for (const requestId of pending) pendingPermissionRecipients.delete(requestId)
-  }
+  pendingPermissionRecipients.delete(chatId)
   pendingPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
 }
@@ -437,13 +501,30 @@ function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)):
 }
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+  const socket = bridge.getSessionSignal(chatId)
+  if (socket?.aborted) return
+  if (socket && (msg.type.startsWith('permission_') || msg.type === 'error') && !replyBinding(chatId, socket)) return
+  if (socket && (msg.type === 'input_turn_start' || msg.type === 'input_turn_snapshot' || msg.type === 'user_message_replay')) {
+    bindReplyTurn(chatId, msg, socket)
+    return
+  }
+  const turn = replyTurns.get(chatId)
+  // No turn snapshot on a legacy connection: retire the suspended text before processing output.
+  if (turn && turn.socket !== socket && ![
+    'connected', 'browser_activity', 'runtime_turn', 'permission_request', 'input_committed', 'session_title_updated',
+  ].includes(msg.type)) discardReply(chatId)
+  if (msg.type === 'stop_accepted' || (msg.type === 'permission_requests_snapshot' && msg.turnActive === false && turn)) {
+    discardReply(chatId)
+  }
   const runtime = getRuntimeState(chatId)
   const settled: string[] = []
   if (syncImPermissionState(chatId, msg, runtime, pendingPermissions, {
     submittingPermissions,
     requestSyncState: (id) => bridge.requestSyncState(id),
     onSettled: (id) => {
-      pendingPermissionRecipients.delete(id)
+      const recipients = pendingPermissionRecipients.get(chatId)
+      recipients?.delete(id)
+      if (!recipients?.size) pendingPermissionRecipients.delete(chatId)
       settled.push(id)
     },
   })) {
@@ -477,18 +558,20 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       break
     }
     case 'message_complete':
+      replyTurns.delete(chatId)
       runtime.state = 'idle'
       runtime.verb = undefined
       await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
       break
     case 'error':
       if (isRuntimeGuideRejection(msg)) {
+        if (turn && msg.code === 'STOP_TARGET_CHANGED') turn.stopping = false
         await sendText(chatId, `❌ ${msg.message}`)
         break
       }
       runtime.state = 'idle'
       runtime.verb = undefined
-      resetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText }, chatId)
+      discardReply(chatId)
       await sendText(chatId, `❌ ${msg.message}`)
       break
     case 'system_notification':
@@ -503,13 +586,15 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 async function sendPermissionRequest(chatId: string, msg: ServerMessage): Promise<void> {
   const runtime = getRuntimeState(chatId)
   const set = pendingPermissions.get(chatId) ?? new Set<string>()
-  if (set.has(msg.requestId) && pendingPermissionRecipients.has(msg.requestId)) return
+  const recipients = pendingPermissionRecipients.get(chatId) ?? new Map<string, string | null>()
+  if (set.has(msg.requestId) && recipients.has(msg.requestId)) return
   set.add(msg.requestId)
   pendingPermissions.set(chatId, set)
   runtime.pendingPermissionCount = set.size
   runtime.state = 'permission_pending'
   const target = aiCardTargets.get(chatId)
-  pendingPermissionRecipients.set(msg.requestId, { chatId, userId: target?.type === 'user' ? target.userId : null })
+  recipients.set(msg.requestId, target?.type === 'user' ? target.userId : null)
+  pendingPermissionRecipients.set(chatId, recipients)
   await finishAndResetDingTalkStreamingState({ aiCardBuffers, streamingCards, streamingCardText, finalize: () => flushToAiCard(chatId, '', true) }, chatId)
 
   const requestText = formatPermissionRequest(msg.toolName, msg.input, msg.requestId)
@@ -533,9 +618,10 @@ async function sendPermissionRequest(chatId: string, msg: ServerMessage): Promis
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<void> {
-  const result = submitImPermissionDecision(
-    chatId, decision, pendingPermissions.get(chatId), submittingPermissions, bridge,
-  )
+  const socket = bridge.getSessionSignal(chatId)
+  const pending = socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))
+    ? undefined : pendingPermissions.get(chatId)
+  const result = submitImPermissionDecision(chatId, decision, pending, submittingPermissions, bridge)
   await sendText(chatId, formatImPermissionSubmissionNotice(result, decision.requestId))
 }
 
@@ -543,16 +629,19 @@ async function routeUserMessage(
   chatId: string,
   text: string,
   attachmentsOrLoader: AttachmentRef[] | (() => Promise<AttachmentRef[]>) = [],
-  userId?: string,
+  userId = chatId.replace(/^dingtalk:dm:/, ''),
 ): Promise<void> {
   const trimmed = text.trim()
-  const stop = trimmed === '/stop' || trimmed === '停止' ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const hasAttachments = typeof attachmentsOrLoader === 'function' || attachmentsOrLoader.length > 0
+  const stop = !hasAttachments && (trimmed === '/stop' || trimmed === '停止')
+    ? prepareStop(bridge, sessionStore, chatId) : undefined
   const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => {
+    if (!isAllowedUser('dingtalk', userId)) return
     const target = typeof attachmentsOrLoader === 'function' ? captureSessionBinding(chatId, bridge, sessionStore) : undefined
     const attachments = typeof attachmentsOrLoader === 'function' ? await attachmentsOrLoader() : attachmentsOrLoader
+    if (!isAllowedUser('dingtalk', userId)) return
     target?.assertUnchanged()
-    const hasAttachments = attachments.length > 0
 
     const decision = !hasAttachments ? parsePermission(trimmed) : null
     if (decision) return handlePermissionDecision(chatId, decision)
@@ -577,6 +666,7 @@ async function routeUserMessage(
     }
     if (!hasAttachments && (trimmed === '/clear' || trimmed === '清空')) {
       const result = await ensureExistingSession(chatId)
+      if (!isAllowedUser('dingtalk', userId)) return
       const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
       if (notice) {
         await sendText(chatId, notice)
@@ -591,9 +681,10 @@ async function routeUserMessage(
       await sendText(chatId, '🧹 已清空当前会话上下文。')
       return
     }
-    if (!hasAttachments && stop) {
-      if (!userId) return
+    if (stop) {
+      const turn = replyTurns.get(chatId)
       const { sent, notice } = await stop(ensureExistingSession, 'dingtalk', userId)
+      if (sent && turn && turn.socket === bridge.getSessionSignal(chatId)) turn.stopping = true
       await sendText(chatId, sent ? `⏹ ${notice}` : notice)
       return
     }
@@ -603,8 +694,8 @@ async function routeUserMessage(
     }
 
     const ready = await ensureSession(chatId)
-    if (!ready) return
-    const effectiveText = trimmed || (attachments.length > 0 ? '(用户发送了附件)' : '')
+    if (!ready || !isAllowedUser('dingtalk', userId)) return
+    const effectiveText = formatImPrompt(trimmed, hasAttachments, attachments.length)
     if (!effectiveText && attachments.length === 0) return
     ready.assertReady()
     const sent = bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)
@@ -627,8 +718,9 @@ async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
 
   if (data.sessionWebhook) sessionWebhooks.set(chatId, data.sessionWebhook)
 
+  const hasMedia = mediaCandidates.length > 0 || hasDingTalkMedia(data)
   if (!isAllowedUser('dingtalk', userId)) {
-    const success = tryPair(text, { userId, displayName: data.senderNick || 'DingTalk User' }, 'dingtalk')
+    const success = !hasMedia && tryPair(text, { userId, displayName: data.senderNick || 'DingTalk User' }, 'dingtalk')
     await sendText(
       chatId,
       success
@@ -639,7 +731,7 @@ async function handleRobotMessage(data: DingTalkRobotMessage): Promise<void> {
   }
 
   aiCardTargets.set(chatId, { type: 'user', userId })
-  await routeUserMessage(chatId, text, () => collectAttachments(chatId, mediaCandidates), userId)
+  await routeUserMessage(chatId, text, hasMedia ? () => collectAttachments(chatId, mediaCandidates) : [], userId)
 }
 
 async function handleCardCallback(raw: unknown): Promise<void> {
@@ -647,15 +739,17 @@ async function handleCardCallback(raw: unknown): Promise<void> {
   if (!callback) return
 
   const { action, userId, outTrackId } = callback
-  const recipient = pendingPermissionRecipients.get(action.requestId)
-  const instance = recipient && imPermissionInstance(pendingPermissions.get(recipient.chatId), action.requestId)
-  if (!recipient || recipient.userId !== userId || !isAllowedUser('dingtalk', userId)
+  const chatId = getDingTalkChatId({ conversationType: '1', senderStaffId: userId })
+  if (!chatId) return
+  const recipient = pendingPermissionRecipients.get(chatId)?.get(action.requestId)
+  const instance = imPermissionInstance(pendingPermissions.get(chatId), action.requestId)
+  if (recipient !== userId || !isAllowedUser('dingtalk', userId)
     || outTrackId !== `permission_${instance ?? action.requestId}`) {
     console.warn('[DingTalk][Card] permission callback rejected')
     return
   }
 
-  await handlePermissionDecision(recipient.chatId, action)
+  await handlePermissionDecision(chatId, action)
 }
 
 async function collectAttachments(
@@ -735,6 +829,7 @@ async function start(): Promise<void> {
     aiCardBuffers.clear()
     streamingCards.clear()
     streamingCardText.clear()
+    replyTurns.clear()
     bridge.destroy()
     dedup.destroy()
     await client.disconnect()

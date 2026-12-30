@@ -20,6 +20,7 @@ import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
   formatImHelp,
+  formatImPrompt,
   formatImStatus,
   formatPermissionRequest,
 } from '../common/format.js'
@@ -35,7 +36,7 @@ import {
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -53,6 +54,7 @@ import {
   createWhatsAppSocket,
   hasWhatsAppAuth,
   isWhatsAppLoggedOut,
+  whatsAppDirectoryId,
   WhatsAppAccountChangedError,
   type WhatsAppSocket,
 } from './session.js'
@@ -69,7 +71,8 @@ const RECONNECT_MAX_MS = 30_000
 
 const config = loadConfig()
 const authDir = config.whatsapp.authDir
-if (!hasWhatsAppAuth(authDir)) {
+const directoryId = whatsAppDirectoryId(authDir)
+if (!directoryId || !hasWhatsAppAuth(authDir)) {
   console.error('[WhatsApp] No linked WhatsApp account found. Bind with QR in Desktop Settings first.')
   process.exit(1)
 }
@@ -166,6 +169,10 @@ function clearTransientChatState(chatId: string): void {
 // a fresh runtime. Old callbacks must never use the replacement transport.
 function currentAccount(): string | undefined {
   if (accountRetired) return
+  if (whatsAppDirectoryId(authDir) !== directoryId) {
+    retireAccount()
+    return
+  }
   const connected = normalizeAccountJid(sock?.user?.id, jidNormalizedUser)
   const configured = config.whatsapp.accountJid
   if ((!configured || normalizeAccountJid(configured, jidNormalizedUser) === connected) && (!accountId || accountId === connected)) {
@@ -206,9 +213,10 @@ async function sendHelp(jid: string): Promise<void> {
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<void> {
-  const result = submitImPermissionDecision(
-    chatId, decision, pendingPermissions.get(chatId), submittingPermissions, bridge,
-  )
+  const socket = bridge.getSessionSignal(chatId)
+  const pending = socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))
+    ? undefined : pendingPermissions.get(chatId)
+  const result = submitImPermissionDecision(chatId, decision, pending, submittingPermissions, bridge)
   await sendWhatsAppText(chatId, formatImPermissionSubmissionNotice(result, decision.requestId))
 }
 
@@ -332,6 +340,8 @@ async function dispatchOutboundMedia(chatId: string, pending: PendingUpload): Pr
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
   if (!currentAccount()) return
+  const socket = bridge.getSessionSignal(chatId)
+  if (socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))) return
   const runtime = getRuntimeState(chatId)
   const settled: string[] = []
   if (syncImPermissionState(chatId, msg, runtime, pendingPermissions, {
@@ -488,21 +498,22 @@ async function routeUserMessage(
   text: string,
   attachments: AttachmentRef[],
   loadAttachments?: () => Promise<AttachmentRef[]>,
+  hasMedia = attachments.length > 0,
 ): Promise<void> {
-  if (!currentAccount() && accountRetired) return
+  if (!currentAccount()) return
   if (!isAllowedUser('whatsapp', userId)) {
-    const success = attachments.length === 0
+    const success = !hasMedia
       ? tryPair(text.trim(), { userId, displayName }, 'whatsapp')
       : false
     await sendWhatsAppText(chatId, buildWhatsAppPairingNotice(success))
     return
   }
 
-  const command = text.trim()
+  const command = hasMedia ? '' : text.trim()
   const stop = command === '/stop' ? prepareStop(bridge, sessionStore, chatId) : undefined
   const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => {
-    if (accountRetired) return
+    if (!currentAccount() || !isAllowedUser('whatsapp', userId)) return
     if (command === '/start' || command === '/help') {
       await sendHelp(chatId)
       return
@@ -510,6 +521,7 @@ async function routeUserMessage(
     if (loadAttachments) {
       const target = captureSessionBinding(chatId, bridge, sessionStore)
       attachments = await loadAttachments()
+      if (!currentAccount() || !isAllowedUser('whatsapp', userId)) return
       target.assertUnchanged()
     }
     if (!command && attachments.length === 0) return
@@ -532,6 +544,7 @@ async function routeUserMessage(
     }
     if (command === '/clear') {
       const result = await ensureExistingSession(chatId)
+      if (!currentAccount() || !isAllowedUser('whatsapp', userId)) return
       const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
       if (notice) {
         await sendWhatsAppText(chatId, notice)
@@ -544,22 +557,22 @@ async function routeUserMessage(
       return
     }
 
-    const permissionDecision = attachments.length === 0 ? parsePermission(text) : null
+    const permissionDecision = hasMedia ? null : parsePermission(text)
     if (permissionDecision) {
       await handlePermissionDecision(chatId, permissionDecision)
       return
     }
 
-    if (attachments.length === 0 && await sessionSelectionController.handleInput(chatId, command)) return
+    if (!hasMedia && await sessionSelectionController.handleInput(chatId, command)) return
 
-    if (attachments.length === 0 && pendingProjectSelection.has(chatId)) {
+    if (!hasMedia && pendingProjectSelection.has(chatId)) {
       if (text.trim()) await startNewSession(chatId, text.trim())
       return
     }
 
     const target = await ensureSession(chatId)
-    if (!target || !currentAccount()) return
-    const effective = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
+    if (!target || !currentAccount() || !isAllowedUser('whatsapp', userId)) return
+    const effective = formatImPrompt(text, hasMedia, attachments.length)
     if (!effective && attachments.length === 0) return
     target.assertReady()
     const sent = bridge.sendUserMessage(chatId, effective, attachments.length ? attachments : undefined)
@@ -607,17 +620,6 @@ async function collectAttachments(
   return { attachments, rejections }
 }
 
-function extractText(raw: proto.IMessage | undefined): string {
-  const msg = normalizeMessageContent(raw)
-  if (!msg) return ''
-  return msg.conversation
-    ?? msg.extendedTextMessage?.text
-    ?? msg.imageMessage?.caption
-    ?? msg.videoMessage?.caption
-    ?? msg.documentMessage?.caption
-    ?? ''
-}
-
 function isDirectChat(jid: string): boolean {
   return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid')
 }
@@ -631,7 +633,9 @@ async function handleIncomingMessage(message: proto.IWebMessageInfo): Promise<vo
   if (chatId === 'status@broadcast' || chatId.endsWith('@broadcast') || !isDirectChat(chatId)) return
   if (!dedup.tryRecord(`${chatId}:${messageId}`)) return
 
-  const text = extractText(message.message as proto.IMessage | undefined)
+  const content = normalizeMessageContent(message.message ?? undefined)
+  const media = content?.imageMessage ?? content?.videoMessage ?? content?.documentMessage
+  const text = media?.caption ?? content?.conversation ?? content?.extendedTextMessage?.text ?? ''
   await routeUserMessage(
     chatId,
     chatId,
@@ -647,6 +651,7 @@ async function handleIncomingMessage(message: proto.IWebMessageInfo): Promise<vo
       await sock.sendPresenceUpdate('composing', chatId).catch(() => {})
       return attachments
     },
+    Boolean(media || content?.audioMessage || content?.stickerMessage),
   )
 }
 
@@ -662,7 +667,9 @@ async function startSocket(): Promise<void> {
     clearTimeout(reconnectTimer)
     reconnectTimer = null
   }
-  const socket = await createWhatsAppSocket({ authDir, expectedAccountJid: accountId ?? config.whatsapp.accountJid })
+  const socket = await createWhatsAppSocket({
+    authDir, expectedDirectoryId: directoryId, expectedAccountJid: accountId ?? config.whatsapp.accountJid,
+  })
   if (accountRetired || shuttingDown || adapterMigrationLifecycle.isQuiescing) {
     await closeWhatsAppSocket(socket, 'adapter stopped')
     await waitForWhatsAppCredsSave(authDir)

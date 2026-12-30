@@ -55,6 +55,7 @@ export async function restoreSelectedSession(
 
   const buffered: ServerMessage[] = []
   let owner: AbortSignal | undefined
+  let published: SessionEntry | void
   deps.bridge.resetSession(chatId)
   try {
     deps.bridge.connectSession(chatId, session.id)
@@ -76,7 +77,7 @@ export async function restoreSelectedSession(
         (message.type === 'connected' && 'stopTurnId' in message))) {
       throw new Error('等待会话状态超时')
     }
-    deps.sessionStore.set(chatId, session.id, session.workDir, previous)
+    published = deps.sessionStore.set(chatId, session.id, session.workDir, previous)
   } catch (err) {
     if (connection() !== owner) return changed
     deps.bridge.resetSession(chatId)
@@ -95,27 +96,37 @@ export async function restoreSelectedSession(
     }
     return { ok: false, message: `恢复失败，已保留原会话绑定：${err instanceof Error ? err.message : String(err)}。请重试。` }
   }
-  deps.clearTransientState(chatId)
   // Queue live frames behind the initial batch, even while an approval notice is in flight.
-  const presented = Promise.withResolvers<void>()
-  bindSessionHandler(chatId, deps.bridge, { sessionId: session.id, workDir: session.workDir }, async message => {
-    const current = connection()
-    await presented.promise
-    if (current?.aborted) return
-    return deps.onServerMessage(chatId, message)
-  })
+  const presented = Promise.withResolvers<boolean>()
+  const source = published || { sessionId: session.id, workDir: session.workDir }
+  const ownsSocket = () => !owner?.aborted && connection() === owner
+  const ownsBinding = () => !published || sameSessionBinding(deps.sessionStore.get(chatId), published)
+  let ready = false
   try {
+    if (!ownsSocket() || !ownsBinding()) return changed
+    deps.clearTransientState(chatId)
+    bindSessionHandler(chatId, deps.bridge, source, async message => {
+      const current = connection()
+      if (!await presented.promise || current?.aborted) return
+      return deps.onServerMessage(chatId, message)
+    })
     for (const message of buffered) {
-      if (owner?.aborted) return changed
       try {
         await deps.onServerMessage(chatId, message)
       } catch (err) {
         console.warn('[SessionSelection] Failed to present restored state:', err)
       }
+      if (!ownsBinding()) return changed
+      if (!ownsSocket()) break
     }
-    if (owner?.aborted) return changed
+    // Reconnects reuse the handler, but only the original socket owns its buffered frames.
+    ready = true
+    if (!ownsSocket()) return changed
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) }
   } finally {
-    presented.resolve()
+    presented.resolve(ready)
+    if (!ready && owner && connection() === owner) deps.bridge.resetSession(chatId)
   }
   return { ok: true, message: `已恢复会话：${oneLine(session.title || '未命名会话', 80)}\n${session.workDir}\n会话 ID：${session.id}\n可以继续发送消息。` }
 }

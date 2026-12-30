@@ -22,6 +22,8 @@ Limits: direct messages only, no channels; permission approval is a text reply.
 5. Under **Basic Information → App-Level Tokens**, generate a token with the `connections:write` scope (starts with `xapp-`).
 6. Paste both into **Bot Token** and **App-Level Token** in Settings, then select **Save**.
 
+Replacing the tokens keeps Slack pairings and allowed users. Review both lists before changing apps or workspaces. **Unbind Slack app** clears the two tokens and both lists.
+
 The manifest requests exactly the scopes the adapter calls — nothing speculative:
 
 | Scope | What it is for |
@@ -34,13 +36,11 @@ The manifest requests exactly the scopes the adapter calls — nothing speculati
 
 ## Pairing
 
-Back at the top of the page, under **Pairing**, select **Generate Code** to get a six-character code. This takes effect immediately; no **Save** is needed.
+Authorized senders can chat directly. To grant access manually, enter Slack user IDs starting with `U` in **Allowed Users**, separate entries with commas, and select **Save**.
 
-Send that code to the app as a direct message. Once pairing is confirmed, anything you type goes to EchoFlow AgentMates.
+To pair a sender, select **Generate Code** under **Pairing** at the top of the page. From the sender's account, send the six-character code privately to the Slack app. Start chatting once pairing is confirmed.
 
 A code is valid for 60 minutes, works once, and is invalidated the moment a new one is generated. Five failed attempts within five minutes trigger rate limiting.
-
-**Allowed Users** can stay empty, in which case only paired accounts can use the bot. To allow known colleagues directly, enter their Slack user IDs (starting with `U`) separated by commas.
 
 ## Supported commands
 
@@ -50,13 +50,13 @@ A code is valid for 60 minutes, works once, and is invalidated the moment a new 
 - `/new` or `新会话` — start a fresh session, optionally with an index, name, or absolute path
 - `/clear` or `清空` — clear the context, keep the project binding
 - `/stop` or `停止` — stop the current turn
-- Permission approval: reply `1` to allow once, `2` to allow for the session, `3` to deny; `/allow <id>`, `/always <id>`, and `/deny <id>` work too
+- Approvals — `/allow <id>` (`1`) allows once, `/always <id>` (`2`, when offered) allows matching requests for this session, and `/deny <id>` (`3`) denies. Use a number alone only when one request is pending.
 
 These are ordinary message text, not Slack slash commands. The manifest requests no slash commands, so nothing here collides with what your workspace already defines.
 
 ## How messages look
 
-A reply posts one message and then edits it in place, throttled to roughly one edit per second so it does not run into Slack's `chat.update` rate limit. When the answer outgrows a single message, the earlier part is sealed and the remainder continues in a new message that keeps updating.
+A reply posts one message and then edits it in place, throttled to roughly one edit per second so it does not run into Slack's `chat.update` rate limit. When the answer outgrows a single message, the earlier part is sealed and the remainder continues in a new message that keeps updating. If only part of a reply arrives, check the original session for results before deciding whether to resend your instruction.
 
 Attachments you send are downloaded with the bot token from `files.slack.com` (only that host is accepted). Images go straight to the Agent; other files are staged in the host's data directory under `im-downloads/slack/`. Local images referenced in the Agent's output (restricted to the current session's working directory) are sent back through Slack's external upload flow.
 
@@ -70,7 +70,7 @@ The adapter accepts only paired or allow-listed direct messages. Channel message
 
 ## Running it locally
 
-Release builds start the adapter as a sidecar automatically. Manual startup is only needed when running from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -96,7 +96,7 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **Attachments never arrive.** `files:read` is missing; that scope only takes effect after reinstalling the app.
 
-**Messages report "unauthorized".** Check that a pairing code was generated, that it is still inside its 60-minute window, and that you sent the current one.
+**Messages report "unauthorized".** Check **Paired Users** and **Allowed Users** for the sender. If pairing is needed, use the latest valid code.
 
 ## Source entry points
 

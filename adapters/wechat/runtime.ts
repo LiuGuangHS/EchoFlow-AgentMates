@@ -12,12 +12,13 @@ import { loadConfig } from '../common/config.js'
 import { readProjectFile, transcodeMedia, type FilePayload } from './file-command.js'
 import {
   formatImHelp,
+  formatImPrompt,
   formatImStatus,
   formatPermissionRequest,
   splitMessage,
 } from '../common/format.js'
 import { formatPermissionInstructions } from '../common/permission.js'
-import { SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
+import { sameSessionBinding, SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
 import {
   captureImPermissionCommands, formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState,
 } from '../common/permission-sync.js'
@@ -345,8 +346,8 @@ async function startFileTransfer(chatId: string, payload: FilePayload, tasks: Fi
   const signal = AbortSignal.any([controller.signal, adapterMigrationLifecycle.signal, AbortSignal.timeout(90_000)])
   const bound = () => {
     const active = sessionStore.get(chatId)
-    return isAllowedUser('wechat', chatId) && active?.sessionId === session.sessionId &&
-      httpClient.resolveAllowedProjectPath(active.workDir) === root
+    return isAllowedUser('wechat', chatId) && sameSessionBinding(active, session) &&
+      httpClient.resolveAllowedProjectPath(active?.workDir) === root
   }
   if (!bound() || signal.aborted) return
   if (transfers.has(chatId) || sending.has(batch.id)) return sendText(chatId, '正在发送文件。请用 /delivery 查询进度。')
@@ -424,9 +425,15 @@ function deliveryBinding(chatId: string, owner?: string | null) {
     if (owner && bridge.getSessionId(chatId) !== owner) return false
     const active = sessionStore.get(chatId)
     return isAllowedUser('wechat', chatId) && (active?.sessionId ?? null) === target &&
-      httpClient.resolveAllowedProjectPath(active?.workDir) === root
+      sameSessionBinding(active, session) && httpClient.resolveAllowedProjectPath(active?.workDir) === root
   }
   return { target, root, current }
+}
+
+function currentPermissions(chatId: string) {
+  const socket = bridge.getSessionSignal(chatId)
+  if (socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))) return
+  return pendingPermissions.get(chatId)
 }
 
 function reviewDelivery(chatId: string, batches: WechatBatch[], args: string[]): string {
@@ -538,7 +545,7 @@ async function deliveryCommand(chatId: string, input: string, tasks: FileTasks):
     if (batch.requestId) {
       const requestId = batch.requestId
       const active = permissionNotices.get(chatId)?.get(requestId)
-      if (!active || active.id !== batch.id || !pendingPermissions.get(chatId)?.has(requestId) ||
+      if (!active || active.id !== batch.id || !currentPermissions(chatId)?.has(requestId) ||
         submittingPermissions.get(chatId)?.has(requestId) || active.items.some(item => item.state === 'unknown')) {
         await reply('审批投递状态待核对，请先查看当前会话。')
         return true
@@ -950,18 +957,19 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
       typingController.start(chatId)
       break
     case 'permission_request': {
-      const { requestId } = msg
+      const { requestId, requestInstanceId } = msg
       if (submittingPermissions.get(chatId)?.has(requestId)) break
       // A snapshot establishes pending ownership, but says nothing about WeChat delivery.
       const notices = permissionNotices.get(chatId) ?? new Map<string, WechatBatch>()
       const { target: session, current } = deliveryBinding(chatId, owner)
       const cached = notices.get(requestId)
-      const previous = cached?.sessionId === session
+      const previous = cached?.sessionId === session && cached.requestInstanceId === requestInstanceId
         ? cached
-        : journal.list(chatId, session).find(entry => entry.requestId === requestId)
+        : journal.list(chatId, session).find(entry =>
+          entry.requestId === requestId && entry.requestInstanceId === requestInstanceId)
       const notice = previous ?? createBatch(session, textItems(
         `${formatPermissionRequest(msg.toolName, msg.input, requestId)}\n\n${formatPermissionInstructions(requestId)}`,
-      ), requestId)
+      ), requestId, requestInstanceId)
       notices.set(requestId, notice)
       permissionNotices.set(chatId, notices)
       const pending = pendingPermissions.get(chatId) ?? new Set<string>()
@@ -1035,16 +1043,17 @@ async function routeUserMessage(
   if (!text && mediaCandidates.length === 0) return
   console.log(`[WeChat] Received from ${redactChatId(chatId)}`)
 
+  const hasAttachments = mediaCandidates.length > 0 ||
+    Boolean(message.item_list?.some(item => item.image_item || item.file_item || item.video_item))
   if (!isAllowedUser('wechat', chatId)) {
     begin?.()
-    const success = text
+    const success = !hasAttachments && text
       ? tryPair(text, { userId: chatId, displayName: 'WeChat User' }, 'wechat')
       : false
     await sendText(chatId, buildWechatPairingNotice(success))
     return
   }
 
-  const hasAttachments = mediaCandidates.length > 0
   const stop = !hasAttachments && (text === '/stop' || text === '停止')
     ? prepareStop(bridge, sessionStore, chatId) : undefined
   const video = stop && videoJobs.get(chatId)
@@ -1083,6 +1092,7 @@ async function routeUserMessage(
     }
     if (!hasAttachments && (text === '/clear' || text === '清空')) {
       const result = await ensureExistingSession(chatId)
+      if (!isAllowedUser('wechat', chatId)) return
       const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
       if (notice) {
         await sendText(chatId, notice)
@@ -1095,8 +1105,9 @@ async function routeUserMessage(
       return
     }
     if (permissionDecision) {
+      if (!isAllowedUser('wechat', chatId)) return
       const result = submitImPermissionDecision(
-        chatId, permissionDecision, pendingPermissions.get(chatId), submittingPermissions, bridge,
+        chatId, permissionDecision, currentPermissions(chatId), submittingPermissions, bridge,
       )
       await sendText(chatId, formatImPermissionSubmissionNotice(result, permissionDecision.requestId))
       return
@@ -1109,7 +1120,7 @@ async function routeUserMessage(
     }
 
     const target = await ensureSession(chatId)
-    if (!target) return
+    if (!target || !isAllowedUser('wechat', chatId)) return
     if (mediaCandidates.some(candidate => candidate.mimeType?.startsWith('video/'))) {
       if (videoJobs.has(chatId)) return sendText(chatId, '已有视频正在处理，请稍后重发或先发送 /cancel。')
       const controller = new AbortController()
@@ -1122,14 +1133,15 @@ async function routeUserMessage(
       return
     }
     const attachments = await collectAttachments(chatId, mediaCandidates)
+    if (!isAllowedUser('wechat', chatId)) return
     target.assertReady()
-    await submitInput(chatId, text, attachments)
+    await submitInput(chatId, text, attachments, hasAttachments)
   }, begin ?? (() => {}))
   startVideo?.()
 }
 
-async function submitInput(chatId: string, text: string, attachments: AttachmentRef[]) {
-  const effectiveText = text || (attachments.length > 0 ? '(用户发送了附件)' : '')
+async function submitInput(chatId: string, text: string, attachments: AttachmentRef[], hasAttachments: boolean) {
+  const effectiveText = formatImPrompt(text, hasAttachments, attachments.length)
   if (!effectiveText) return
   if (bridge.sendUserMessage(chatId, effectiveText, attachments.length ? attachments : undefined)) {
     const runtime = getRuntimeState(chatId)
@@ -1166,7 +1178,7 @@ async function processVideo(
     await enqueue(chatId, async () => {
       if (!current()) return
       target.assertReady()
-      await submitInput(chatId, content, [...attachments, ...result.frames])
+      await submitInput(chatId, content, [...attachments, ...result.frames], true)
       if (current() && result.warnings.length) {
         target.assertReady()
         await sendText(chatId, result.warnings.join('\n'))

@@ -1,12 +1,20 @@
 import * as fs from 'fs/promises'
 import { randomBytes } from 'node:crypto'
-import { dirname } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import { ApiError } from '../middleware/errorHandler.js'
 import { assertHeld, lock, lockDirectoryGuard, withLease } from '../../utils/lockfile.js'
 import { AmbiguousJsonError, decodeJsonText, parseStoredJson, stringifyJsonUpdate, type VersionField } from '../../utils/jsonRead.js'
 
 export type JsonFileSnapshot = { raw?: Buffer }
-export type JsonFileUpdate = { filePath: string; previous: Buffer | undefined; contents: Buffer }
+type SettingsTarget = { path: string; mode?: number; identity?: string }
+export type JsonFileUpdate = {
+  filePath: string
+  previous: Buffer | undefined
+  contents: Buffer
+  settingsTarget?: SettingsTarget
+  // Recheck the initiating request after all asynchronous file checks.
+  beforePublish?: () => void
+}
 export type CommitJsonUpdate = (update: JsonFileUpdate) => Promise<void>
 
 type RecoverableJsonFileOptions<T> = {
@@ -53,21 +61,64 @@ export async function assertJsonFileUnchanged(filePath: string, previous: Buffer
   assertHeld()
 }
 
+function isSettingsPath(filePath: string) {
+  const name = basename(filePath)
+  return name === 'settings.json' || name === 'settings.local.json'
+}
+
+// Match the CLI: lock the logical settings path, stage beside the actual file.
+async function resolveSettingsTarget(filePath: string): Promise<SettingsTarget> {
+  let path = filePath
+  let stat
+  try {
+    stat = await fs.lstat(path, { bigint: true })
+    if (stat.isSymbolicLink()) {
+      path = resolve(dirname(filePath), await fs.readlink(filePath))
+      stat = await fs.lstat(path, { bigint: true })
+    }
+  } catch (error) {
+    if (errnoCode(error) === 'ENOENT') return { path }
+    throw error
+  }
+  if (stat.isSymbolicLink()) {
+    // A missing direct target can be created. A broken chain has no safe destination.
+    path = await fs.realpath(filePath)
+    stat = await fs.lstat(path, { bigint: true })
+  }
+  if (!stat.isFile()) throw ApiError.conflict('Expected a regular settings file.')
+  return {
+    path,
+    mode: Number(stat.mode & 0o777n),
+    identity: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${stat.ctimeNs}`,
+  }
+}
+
 export async function replaceSnapshot(
-  { filePath, previous, contents }: JsonFileUpdate,
+  { filePath, previous, contents, settingsTarget, beforePublish }: JsonFileUpdate,
   signal?: AbortSignal,
   verifyParticipants?: () => Promise<void>,
 ) {
-  const tmpFile = `${filePath}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`
   signal?.throwIfAborted()
+  const target = settingsTarget ?? (isSettingsPath(filePath) ? await resolveSettingsTarget(filePath) : undefined)
+  const destination = target?.path ?? filePath
+  const tmpFile = `${destination}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`
   let staged = false
   try {
     await fs.writeFile(tmpFile, contents, { mode: 0o600, flag: 'wx', flush: true })
     staged = true
+    if (target?.mode !== undefined) await fs.chmod(tmpFile, target.mode)
     await verifyParticipants?.()
     await assertJsonFileUnchanged(filePath, previous)
+    if (target) {
+      const latest = await resolveSettingsTarget(filePath)
+      if (target.path !== latest.path || target.mode !== latest.mode || target.identity !== latest.identity) {
+        throw ApiError.conflict('Settings target changed during the update. Reload before retrying.')
+      }
+      assertHeld()
+    }
+    beforePublish?.()
     signal?.throwIfAborted()
-    await fs.rename(tmpFile, filePath)
+    await fs.rename(tmpFile, destination)
   } catch (error) {
     if (staged || errnoCode(error) !== 'EEXIST') await fs.unlink(tmpFile).catch(() => {})
     throw error
@@ -82,7 +133,9 @@ export async function publishJsonFile(
   commit: CommitJsonUpdate = replaceSnapshot,
 ): Promise<void> {
   const contents = Buffer.from(stringifyJsonUpdate(value, previous) + '\n')
-  await commit({ filePath, previous, contents })
+  const update: JsonFileUpdate = { filePath, previous, contents }
+  if (isSettingsPath(filePath)) update.settingsTarget = await resolveSettingsTarget(filePath)
+  await commit(update)
 }
 
 function cloneDefault<T>(value: T): T {

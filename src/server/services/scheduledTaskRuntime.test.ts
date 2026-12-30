@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { migrationMaintenance } from '../migrationMaintenance.js'
-import { CronService } from './cronService.js'
+import { CronService, type CronTask } from './cronService.js'
 import { CronScheduler, shouldNotifyScheduledRun, type TaskRun } from './cronScheduler.js'
 import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskExecutor } from './scheduledTaskExecution.js'
 import { nextScheduledTime, validateTaskSchedule } from './scheduledTaskSchedule.js'
@@ -11,6 +11,9 @@ import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTas
 import { ensurePersistentStorageUpgraded, resetPersistentStorageMigrationsForTests } from './persistentStorageMigrations.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
+import { handleScheduledTasksApi } from '../api/scheduled-tasks.js'
+import * as receipts from './scheduledTaskReceipts.js'
 
 let directory: string
 let service: CronService
@@ -40,6 +43,47 @@ afterEach(async () => {
   await fs.rm(directory, { recursive: true, force: true })
 })
 function install(executor: ScheduledSessionTaskExecutor) { dispose = setScheduledSessionTaskExecutor(executor) }
+
+async function restart() {
+  const next = new CronScheduler(new CronService())
+  next.start()
+  try {
+    await migrationMaintenance.drain()
+  } finally {
+    await next.stopAndWait()
+    await migrationMaintenance.drain()
+  }
+}
+
+async function runDetails(runId: string) {
+  const url = new URL('http://localhost/api/scheduled-tasks/runs/' + runId)
+  const response = await handleScheduledTasksApi(new Request(url), url, url.pathname.split('/').filter(Boolean))
+  expect(response.status).toBe(200)
+  return (await response.json() as { run: TaskRun }).run
+}
+
+async function reminderTask() {
+  return service.createTask({
+    prompt: 'private action', name: 'Original action',
+    schedule: { kind: 'once', runAt: '2099-01-01T01:00:00Z', timeZone: 'UTC' },
+    execution: { kind: 'session', targetSessionId: 'fixture' },
+    notification: { enabled: true, channels: ['telegram', 'feishu', 'telegram'] },
+  })
+}
+
+async function interruptAfterResult(created: Awaited<ReturnType<typeof reminderTask>>) {
+  const persist = receipts.finishScheduledTaskReceipt
+  const finish = spyOn(receipts, 'finishScheduledTaskReceipt').mockImplementationOnce(async (...args) => {
+    await persist(...args)
+    throw new Error('fixture: exit after result')
+  })
+  try {
+    await expect(scheduler.executeTask(created)).rejects.toThrow('fixture: exit after result')
+  } finally {
+    finish.mockRestore()
+  }
+}
+
 async function task() {
   return service.createTask({
     name: 'Fixture reminder', prompt: 'Check fixture', permissionMode: 'ask',
@@ -226,7 +270,413 @@ describe('schedule instants', () => {
   })
 })
 
+describe('observed schedule deferral', () => {
+  const noon = new Date(2026, 0, 7, 12).getTime()
+  const execution = { kind: 'session' as const, targetSessionId: 'shared' }
+  const legacy = { execution, prompt: 'Check fixture', cron: '0,2 12 * * *', recurring: true }
+  beforeEach(() => { setSystemTime(noon - 60_000) })
+  afterEach(() => { setSystemTime() })
+
+  async function tick(minute: number) {
+    setSystemTime(noon + minute * 60_000 + 17_000)
+    await scheduler.tick()
+    await migrationMaintenance.drain()
+  }
+
+  async function listed() {
+    const url = new URL('http://localhost/api/scheduled-tasks')
+    const response = await handleScheduledTasksApi(new Request(url), url, ['api', 'scheduled-tasks'])
+    expect(response.status).toBe(200)
+    const { tasks } = await response.json() as { tasks: CronTask[] }
+    return tasks[0]!
+  }
+
+  test.each(['legacy', 'once', 'cron'] as const)('%s reports only an automatically observed busy occurrence across restart', async kind => {
+    const at = kind === 'once' ? noon + 5_123 : noon
+    const file = path.join(directory, 'scheduled_tasks.json')
+    if (kind === 'legacy') {
+      await fs.writeFile(file, JSON.stringify({
+        extra: 'keep', tasks: [{ ...legacy, id: 'original', createdAt: Date.now(), extension: 42 }],
+      }))
+    } else {
+      await service.createTask({
+        execution, prompt: legacy.prompt,
+        schedule: kind === 'once'
+          ? { kind, runAt: new Date(at).toISOString(), timeZone: 'UTC' }
+          : { kind, expression: '* * * * *', timeZone: 'UTC' },
+      })
+    }
+    let busy = true
+    const runs: string[] = []
+    install({ canStart: async () => !busy, execute: async input => {
+      runs.push(input.scheduledFor)
+      return { status: 'completed' }
+    } })
+    setSystemTime(noon + 17_000)
+    const due = await listed()
+    expect(due).not.toHaveProperty('deferredReason')
+    expect(due.nextRunAt).toBe(kind === 'legacy' ? undefined : at)
+    const url = new URL('http://localhost/api/scheduled-tasks/' + due.id + '/run')
+    const refused = await handleScheduledTasksApi(new Request(url, { method: 'POST' }), url, url.pathname.slice(1).split('/'))
+    expect(refused.status).toBe(409)
+    expect(await listed()).toEqual(due)
+    await tick(0)
+    const rename = spyOn(fs, 'rename')
+    try {
+      await tick(2)
+      expect(rename.mock.calls.some(([, to]) => String(to) === file)).toBe(false)
+    } finally {
+      rename.mockRestore()
+    }
+    await scheduler.stopAndWait()
+    scheduler = new CronScheduler(new CronService())
+    const waiting = await listed()
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await scheduler.getTaskRuns(due.id)).toHaveLength(0)
+    busy = false
+    await tick(3)
+    expect(runs).toEqual([new Date(at).toISOString()])
+    expect(waiting).toEqual({ ...due, nextRunAt: at, deferredReason: 'session_busy' })
+    const after = await listed()
+    expect(after).not.toHaveProperty('deferredReason')
+    expect(after.nextRunAt).toBe(kind === 'cron' ? noon + 240_000 : undefined)
+    expect(after.scheduleState).toBe(kind === 'once' ? 'completed' : 'active')
+    if (kind === 'legacy') {
+      expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject({ extra: 'keep', tasks: [{ extension: 42 }] })
+    }
+  })
+
+  test('a fresh match yields to the earlier waiting plan on the same session', async () => {
+    const repeating = await service.createTask({ ...legacy, cron: '* * * * *' })
+    const once = await service.createTask({ ...legacy, recurring: false })
+    const runs: string[] = []
+    install({ canStart: async () => true, execute: async input => {
+      runs.push(input.task.id)
+      return { status: 'completed' }
+    } })
+    await tick(0)
+    await tick(1)
+    await tick(2)
+    expect(runs).toEqual([repeating.id, once.id, repeating.id])
+    expect((await service.getTask(once.id))?.enabled).toBe(false)
+  })
+
+  test('a tick during the startup busy write can deliver the next occurrence after claim recovery', async () => {
+    setSystemTime(noon - 120_000)
+    const created = await service.createTask({
+      execution, prompt: legacy.prompt, schedule: { kind: 'cron', expression: '* * * * *', timeZone: 'UTC' },
+    })
+    const previous = new Date(noon - 60_000).toISOString()
+    await claimScheduledTaskReceipt({
+      version: 1, taskId: created.id, taskRevision: 1, runId: 'interrupted', ownerPid: 2147483647,
+      occurrenceId: created.id + ':1:' + previous, scheduledFor: previous, claimedAt: previous, state: 'claimed',
+    })
+    const delivered: string[] = []
+    let busy = true
+    install({ canStart: async () => !busy, execute: async input => {
+      delivered.push(input.scheduledFor)
+      return { status: 'completed', output: 'next occurrence' }
+    } })
+    const writing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const persist = service.deferSessionRun.bind(service)
+    const blocked = spyOn(service, 'deferSessionRun').mockImplementationOnce(async (...args) => {
+      writing.resolve()
+      await release.promise
+      await persist(...args)
+    })
+    try {
+      setSystemTime(noon + 17_000)
+      scheduler.start()
+      await writing.promise
+      expect(await service.getTask(created.id)).toMatchObject({ lastFiredAt: previous, nextRunAt: noon })
+      busy = false
+      await scheduler.tick()
+      expect(delivered).toEqual([])
+      release.resolve()
+      await migrationMaintenance.drain()
+      expect(delivered).toEqual([new Date(noon).toISOString()])
+      expect(await service.getTask(created.id)).not.toHaveProperty('deferredReason')
+      expect(await scheduler.getTaskRuns(created.id)).toHaveLength(2)
+    } finally {
+      release.resolve()
+      blocked.mockRestore()
+      await scheduler.stopAndWait()
+    }
+  })
+
+  test('a stale busy observation cannot follow a rebind or survive manual admission', async () => {
+    const created = await service.createTask(legacy)
+    let busy = true
+    install({ canStart: async () => !busy, execute: async input => {
+      if (!await input.canSend()) throw new Error('Delivery refused')
+      return { status: 'completed' }
+    } })
+    const stale = await service.listTasks()
+    const replacement = await service.updateTask(created.id, { execution: { kind: 'session', targetSessionId: 'other' } })
+    const late = spyOn(service, 'listTasks').mockResolvedValueOnce(stale)
+    try {
+      await tick(0)
+    } finally {
+      late.mockRestore()
+    }
+    expect(await listed()).not.toHaveProperty('deferredReason')
+    await tick(0)
+    await service.updateLastFired(created.id, new Date(noon - 1_000).toISOString(), { expectedRevision: 2 })
+    expect(await listed()).toMatchObject({ revision: 2, deferredReason: 'session_busy', nextRunAt: noon })
+    busy = false
+    await scheduler.startManualTask(replacement)
+    expect(await listed()).not.toHaveProperty('deferredReason')
+    await migrationMaintenance.drain()
+    await tick(3)
+    expect(await scheduler.getTaskRuns(created.id)).toHaveLength(1)
+  })
+
+  test('caller-supplied projections and wait records cannot manufacture an offline run', async () => {
+    const forged = {
+      nextRunAt: noon, deferredReason: 'session_busy' as const, cronRunsOnce: true, scheduleState: 'completed' as const,
+      deferredScheduledFor: { at: noon, targetSessionId: execution.targetSessionId, cron: legacy.cron, revision: 1 },
+    }
+    const first = await service.createTask({ ...legacy, ...forged })
+    const second = await service.createTask(legacy)
+    const edit = { ...forged, name: 'Edited', deferredScheduledFor: { ...forged.deferredScheduledFor, revision: 2 } }
+    await service.updateTask(second.id, edit)
+    const stored = JSON.parse(await fs.readFile(path.join(directory, 'scheduled_tasks.json'), 'utf8'))
+    for (const item of stored.tasks) {
+      expect(item).not.toHaveProperty('cronRunsOnce')
+      expect(item).not.toHaveProperty('scheduleState')
+      expect(item).not.toHaveProperty('nextRunAt')
+      expect(item).not.toHaveProperty('deferredScheduledFor')
+      expect(item).not.toHaveProperty('deferredReason')
+    }
+    install({ canStart: async () => true, execute: async () => ({ status: 'completed' }) })
+    await tick(3)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    for (const id of [first.id, second.id]) {
+      const saved = await service.getTask(id)
+      expect(saved).not.toHaveProperty('deferredReason')
+      expect(saved).not.toHaveProperty('deferredScheduledFor')
+      expect(saved?.nextRunAt).toBeUndefined()
+    }
+  })
+
+  test('a stopped manual admission restores an observed wait until the user pauses the plan', async () => {
+    const created = await service.createTask(legacy)
+    let busy = true
+    install({ canStart: async () => !busy, execute: async input => {
+      await input.canSend()
+      return { status: 'failed' }
+    } })
+    await tick(0)
+    busy = false
+    const admit = service.admitManualRun.bind(service)
+    const stop = spyOn(service, 'admitManualRun').mockImplementationOnce(async (...args) => {
+      const result = await admit(...args)
+      scheduler.stop()
+      return result
+    })
+    try {
+      await expect(scheduler.startManualTask(created)).rejects.toMatchObject({ statusCode: 503 })
+    } finally {
+      stop.mockRestore()
+    }
+    expect(await listed()).toMatchObject({ revision: 1, nextRunAt: noon, deferredReason: 'session_busy' })
+    await service.updateTask(created.id, { enabled: false }, { expectedRevision: 1 })
+    expect(await listed()).not.toHaveProperty('deferredReason')
+    await service.updateTask(created.id, { enabled: true })
+    await tick(3)
+    expect(await scheduler.getTaskRuns(created.id)).toHaveLength(1)
+  })
+})
+
 describe('session execution', () => {
+  test.each([
+    ['00 09 * * 5,3,3', '0 9 * * 3,5'],
+    ['0 09 * * 1-5', '0 9 * * 1,2,3,4,5'],
+  ])('an echoed legacy one-shot %s cannot rearm an admitted run', async (cron, echo) => {
+    setSystemTime(new Date('2031-01-01T08:00:00Z'))
+    const saved = {
+      id: 'old', cron, createdAt: 1, prompt: 'Check', lastFiredAt: new Date().toISOString(),
+      execution: { kind: 'session', targetSessionId: 'fixture' },
+    }
+    let deliveries = 0
+    install({ canStart: async () => true, execute: async () => {
+      deliveries++
+      return { status: 'completed' }
+    } })
+    try {
+      await fs.writeFile(path.join(directory, 'scheduled_tasks.json'), JSON.stringify({ tasks: [saved] }))
+      const renamed = await service.updateTask(saved.id, { name: 'Renamed', cron: echo })
+      setSystemTime(new Date('2031-01-01T09:00:00Z'))
+      await scheduler.tick()
+      await migrationMaintenance.drain()
+      expect(deliveries).toBe(0)
+      expect(renamed.scheduleAnchorAt).toBeUndefined()
+      expect(renamed.cron).toBe(cron)
+      await scheduler.executeTask(renamed)
+      expect(deliveries).toBe(1)
+      expect((await service.getTask(saved.id))?.enabled).toBe(false)
+    } finally {
+      await migrationMaintenance.drain()
+      setSystemTime()
+    }
+  })
+
+  test.each([
+    ['0 9 * * 7', '0 9 * * 0'],
+    ['0 9 */2 * *', '0 9 1-31/2 * *'],
+    ['0 9 * */2 *', '0 9 * 1-12/2 *'],
+  ])('a distinct host clock edit from %s to %s still rearms a one-shot', async (cron, changed) => {
+    const task = await service.createTask({ cron, prompt: 'Check', execution: { kind: 'new-session' } })
+    const moved = await service.updateTask(task.id, { cron: changed })
+    expect(moved.cron).toBe(changed)
+    expect(moved.scheduleAnchorAt).toBeGreaterThanOrEqual(task.createdAt)
+  })
+
+  test.each(['legacy', 'zoned'])('an admitted %s session cron cannot replay if the pause write is lost', async kind => {
+    setSystemTime(new Date('2031-01-01T08:00:00Z'))
+    const due = new Date('2031-01-01T09:00:00Z')
+    const cron = kind === 'zoned' ? '0 9 * * *' : `${due.getMinutes()} ${due.getHours()} * * *`
+    const saved = {
+      id: 'one-shot', createdAt: Date.now(), cron, prompt: 'Check', enabled: true,
+      execution: { kind: 'session', targetSessionId: 'fixture' },
+      ...(kind === 'zoned' ? { schedule: { kind: 'cron', expression: cron, timeZone: 'UTC' }, recurring: false } : {}),
+    }
+    const calls: string[] = []
+    const other = new CronScheduler(new CronService())
+    const completion = spyOn(service, 'updateTask').mockRejectedValueOnce(new Error('fixture: pause write lost'))
+    install({ canStart: async () => true, execute: async input => {
+      calls.push(input.runId)
+      return { status: 'completed' }
+    } })
+    try {
+      await fs.writeFile(path.join(directory, 'scheduled_tasks.json'), JSON.stringify({ tasks: [saved] }))
+      const snapshot = await service.getTask(saved.id)
+      await expect(scheduler.executeTask(snapshot!)).rejects.toThrow('pause write lost')
+      expect(await service.getTask(saved.id)).toMatchObject({ enabled: true, lastFiredAt: '2031-01-01T08:00:00.000Z' })
+      expect((await scheduler.getTaskRuns(saved.id)).map(run => run.status)).toEqual(['completed'])
+      setSystemTime(new Date('2031-01-01T09:00:00Z'))
+      await other.tick()
+      await migrationMaintenance.drain()
+      expect(calls).toHaveLength(1)
+      await scheduler.tick()
+      await migrationMaintenance.drain()
+      expect(await service.getTask(saved.id)).toMatchObject({ enabled: false, scheduleState: 'paused' })
+      expect(calls).toHaveLength(1)
+    } finally {
+      completion.mockRestore()
+      other.stop()
+      await migrationMaintenance.drain()
+      setSystemTime()
+    }
+  })
+
+  test('resuming a legacy session cron and running it in the same millisecond consumes the new occurrence', async () => {
+    setSystemTime(new Date('2031-01-01T08:00:00Z'))
+    const created = await service.createTask({
+      cron: '* * * * *', prompt: 'Check', recurring: false, execution: { kind: 'new-session' },
+    })
+    let deliveries = 0
+    install({ canStart: async () => true, execute: async () => {
+      deliveries++
+      return { status: 'completed' }
+    } })
+    const other = new CronScheduler(new CronService())
+    const update = spyOn(service, 'updateTask')
+    try {
+      await scheduler.executeTask(created)
+      const resumed = await service.updateTask(created.id, { enabled: true })
+      update.mockRejectedValueOnce(new Error('fixture: pause write lost'))
+      await expect(scheduler.executeTask(resumed)).rejects.toThrow('pause write lost')
+      setSystemTime(new Date('2031-01-01T09:00:00Z'))
+      await other.tick()
+      await migrationMaintenance.drain()
+      expect(deliveries).toBe(2)
+      const history = await other.getTaskRuns(created.id)
+      expect(history).toHaveLength(2)
+      expect(history.every(run => run.completedAt! >= run.startedAt)).toBe(true)
+    } finally {
+      update.mockRestore()
+      other.stop()
+      await migrationMaintenance.drain()
+      setSystemTime()
+    }
+  })
+
+  test('a deliberate legacy session replan survives the previous run even on a coarse clock', async () => {
+    setSystemTime(new Date('2031-01-01T08:00:00Z'))
+    const created = await service.createTask({
+      cron: '0 9 * * *', prompt: 'Check', enabled: true, recurring: false,
+      execution: { kind: 'session', targetSessionId: 'fixture' },
+    })
+    let calls = 0
+    install({ canStart: async () => true, execute: async () => {
+      if (++calls === 1) await service.updateTask(created.id, { cron: '* * * * *' })
+      return { status: 'completed' }
+    } })
+    try {
+      const first = await scheduler.executeTask(created)
+      expect(first.status).toBe('completed')
+      const updated = await service.getTask(created.id)
+      expect(updated?.scheduleAnchorAt).toBeGreaterThan(Date.parse(first.startedAt))
+      expect(updated?.enabled).toBe(true)
+      setSystemTime(new Date('2031-01-01T09:15:00Z'))
+      await scheduler.tick()
+      await migrationMaintenance.drain()
+      expect(calls).toBe(2)
+      expect((await service.getTask(created.id))?.enabled).toBe(false)
+    } finally {
+      await migrationMaintenance.drain()
+      setSystemTime()
+    }
+  })
+
+  test.each([undefined, false])('a stored one-shot cron reports the same count the scheduler delivers (recurring=%s)', async recurring => {
+    const file = path.join(directory, 'scheduled_tasks.json')
+    const schedule = { kind: 'cron' as const, expression: '0 9 * * *', timeZone: 'UTC' }
+    const saved = {
+      id: 'mirror', prompt: 'Check', createdAt: Date.parse('2031-01-01T00:00:00Z'),
+      execution: { kind: 'session', targetSessionId: 'fixture' }, cron: '0 18 * * *', schedule, recurring,
+    }
+    const calls: string[] = []
+    const pending = Promise.withResolvers<void>()
+    install({ canStart: async () => true, execute: async input => {
+      calls.push(input.scheduledFor)
+      await pending.promise
+      return { status: 'completed' }
+    } })
+    try {
+      await fs.writeFile(file, JSON.stringify({ tasks: [saved] }))
+      const renamed = await service.updateTask(saved.id, { name: 'Renamed' })
+      expect(renamed).toMatchObject({ cronRunsOnce: true, nextRunAt: Date.parse('2031-01-01T09:00:00Z') })
+      setSystemTime(new Date('2031-01-01T09:00:00Z'))
+      await scheduler.tick()
+      await until(async () => calls.length === 1)
+      const started = await service.getTask(saved.id)
+      expect(started?.lastFiredAt).toBe('2031-01-01T09:00:00.000Z')
+      expect(started?.nextRunAt).toBeUndefined()
+      pending.resolve()
+      await migrationMaintenance.drain()
+      expect(await service.getTask(saved.id)).toMatchObject({ scheduleState: 'paused', cronRunsOnce: true })
+      setSystemTime(new Date('2031-01-02T09:00:00Z'))
+      await scheduler.tick()
+      await migrationMaintenance.drain()
+      expect(calls).toEqual(['2031-01-01T09:00:00.000Z'])
+      const stored = JSON.parse(await fs.readFile(file, 'utf8')).tasks[0]
+      expect(stored).not.toHaveProperty('cronRunsOnce')
+      expect(stored.recurring).toBe(recurring)
+      const rearmed = await service.updateTask(saved.id, { enabled: true })
+      expect(rearmed).toMatchObject({ cronRunsOnce: true, nextRunAt: Date.parse('2031-01-03T09:00:00Z') })
+      const moved = await service.updateTask(saved.id, { schedule: { ...schedule, expression: '15 9 * * *' } })
+      expect(moved.recurring).toBe(true)
+      expect(moved.cronRunsOnce).toBeUndefined()
+    } finally {
+      pending.resolve()
+      await migrationMaintenance.drain()
+      setSystemTime()
+    }
+  })
+
   test('a sparse task created years earlier fires at successive leap-day occurrences', async () => {
     try {
       setSystemTime(new Date('2026-10-26T00:00:00Z'))
@@ -566,6 +1016,275 @@ describe('session execution', () => {
     await (scheduler as unknown as { recoverSessionTaskReceipts: () => Promise<void> }).recoverSessionTaskReceipts()
     expect(JSON.parse(await fs.readFile(logPath, 'utf8')).runs.filter((run: { id: string }) => run.id === receipt.runId)).toHaveLength(1)
     expect(calls).toBe(0)
+  })
+
+  test.each(['claim only', 'initial log', 'new session'] as const)(
+    'an interrupted run keeps its original prompt and target after retargeting (%s)', async stage => {
+      const original = await service.createTask({
+        name: 'First task', prompt: 'First prompt', notificationPolicy: 'failed',
+        schedule: { kind: 'once', runAt: '2099-01-01T01:00:00Z', timeZone: 'UTC' },
+        execution: stage === 'new session' ? { kind: 'new-session' } : { kind: 'session', targetSessionId: 'first' },
+      })
+      let starts = 0
+      install({ canStart: async () => true, execute: async input => {
+        starts++
+        if (stage === 'new session') await input.onSessionResolved?.('resolved')
+        return { status: 'completed' }
+      } })
+      const finish = spyOn(receipts, 'finishScheduledTaskReceipt').mockRejectedValueOnce(new Error('fixture: crashed'))
+      const owner = spyOn(receipts, 'isReceiptOwnerAlive').mockReturnValue(false)
+      const rename = fs.rename
+      let blocked = false
+      const write = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (stage === 'claim only' && !blocked && String(to).endsWith('scheduled_tasks_log.json')) {
+          blocked = true
+          throw new Error('fixture: interrupted before log')
+        }
+        return rename(from, to)
+      })
+      try {
+        await expect(scheduler.executeTask(original)).rejects.toThrow('fixture: crashed')
+        const [claim] = await readScheduledTaskReceipts()
+        expect(claim?.state).toBe('claimed')
+        const edited = await service.updateTask(original.id, {
+          name: 'Second task', prompt: 'Second prompt', notificationPolicy: 'all',
+          execution: { kind: 'session', targetSessionId: 'second' },
+        })
+        await restart()
+        await restart()
+        expect(await runDetails(claim!.runId)).toMatchObject({
+          taskName: 'First task', prompt: 'First prompt', notificationPolicy: 'failed',
+          sessionId: stage === 'new session' ? 'resolved' : 'first', status: 'failed',
+        })
+        expect(await service.getTask(original.id)).toEqual(edited)
+        expect(starts).toBe(stage === 'claim only' ? 0 : 1)
+      } finally {
+        write.mockRestore()
+        finish.mockRestore()
+        owner.mockRestore()
+      }
+    },
+  )
+
+  test('a legacy interrupted run uses the original log before a later task revision', async () => {
+    const created = await task()
+    const claimedAt = new Date().toISOString()
+    const occurrenceId = created.id + ':1:old'
+    const receipt = {
+      version: 1 as const, occurrenceId, taskId: created.id, taskRevision: 1, runId: 'old-run',
+      scheduledFor: claimedAt, claimedAt, ownerPid: 2147483647, state: 'claimed' as const,
+      extension: { keep: true },
+    }
+    await claimScheduledTaskReceipt(receipt)
+    await fs.writeFile(path.join(directory, 'scheduled_tasks_log.json'), JSON.stringify({ runs: [{
+      id: receipt.runId, taskId: created.id, occurrenceId, prompt: created.prompt, taskName: created.name,
+      startedAt: claimedAt, sessionId: 'original', notificationPolicy: 'none', status: 'running', future: 'retain',
+    }] }))
+    await service.updateTask(created.id, { name: 'Later name', prompt: 'Later instruction', execution: { kind: 'session', targetSessionId: 'later' } })
+    await restart()
+    expect(await runDetails(receipt.runId)).toMatchObject({
+      taskName: created.name, prompt: created.prompt, sessionId: 'original', notificationPolicy: 'none',
+      status: 'failed', future: 'retain',
+    })
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ extension: { keep: true }, historyWritten: true }])
+  })
+
+  test('two restarts recover only undelivered reminders after a successful result could not reach history', async () => {
+    const created = await service.createTask({
+      prompt: 'fixture', name: 'Recorded result',
+      schedule: { kind: 'once', runAt: '2099-01-01T01:00:00Z', timeZone: 'UTC' },
+      execution: { kind: 'session', targetSessionId: 'fixture' },
+      notification: { enabled: true, channels: ['telegram', 'feishu'] },
+    })
+    const config = {
+      telegram: { botToken: 'private-fixture-bot', allowedUsers: [101, 102] },
+      feishu: { appId: 'private-fixture-app', appSecret: 'private-fixture-secret', allowedUsers: ['private-fixture-open-id'] },
+    }
+    const configFile = path.join(directory, 'adapters.json')
+    await fs.writeFile(configFile, JSON.stringify(config))
+    const deliveries: Array<string | number> = []
+    const transport = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (input, init) => {
+      const body = JSON.parse(String(init?.body))
+      if (String(input).endsWith('/internal')) return Response.json({ code: 0, tenant_access_token: 'private-fixture-tenant' })
+      deliveries.push(body.chat_id ?? body.receive_id)
+      return Response.json({ ok: true, code: 0 })
+    }))
+    let executions = 0
+    install({ canStart: async () => true, execute: async () => {
+      executions++
+      return { status: 'completed', output: 'saved output' }
+    } })
+    const rename = fs.rename
+    let blocked = false
+    const write = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (executions && !blocked && String(to).endsWith('scheduled_tasks_log.json')) {
+        blocked = true
+        throw new Error('fixture: history unavailable')
+      }
+      return rename(from, to)
+    })
+    try {
+      await expect(scheduler.executeTask(created)).rejects.toThrow('fixture: history unavailable')
+      expect(deliveries).toEqual([])
+      expect(JSON.stringify(await readScheduledTaskReceipts())).not.toContain('private-fixture')
+      await fs.writeFile(configFile, JSON.stringify({ ...config, telegram: { ...config.telegram, allowedUsers: [101, 103] } }))
+      await Promise.all([restart(), restart()])
+      await restart()
+      expect(executions).toBe(1)
+      expect(deliveries).toEqual([101, 'private-fixture-open-id'])
+      expect(await scheduler.getTaskRuns(created.id)).toMatchObject([{ status: 'completed', output: 'saved output' }])
+      expect((await service.getTask(created.id))?.scheduleState).toBe('completed')
+      expect(await readScheduledTaskReceipts()).toMatchObject([{ historyWritten: true }])
+    } finally {
+      write.mockRestore()
+      transport.mockRestore()
+    }
+  })
+
+  test('receipt failure before submission sends nothing, and a lost acknowledgement only resumes later recipients', async () => {
+    const created = await reminderTask()
+    await fs.writeFile(path.join(directory, 'adapters.json'), JSON.stringify({
+      telegram: { botToken: 'private-bot', allowedUsers: [111, 112, 112, 113] },
+    }))
+    let executions = 0
+    install({ canStart: async () => true, execute: async () => {
+      executions++
+      return { status: 'completed', output: 'finished once' }
+    } })
+    const sent: number[] = []
+    const transport = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (_, init) => {
+      const id = JSON.parse(String(init?.body)).chat_id
+      sent.push(id)
+      if (id === 112) throw new DOMException('private detail', 'TimeoutError')
+      return Response.json({ ok: id === 111 })
+    }))
+    const rename = fs.rename
+    let failBefore = true
+    let failAfter = true
+    const publish = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.dirname(String(to)) === scheduledTaskReceiptsDir()) {
+        const receipt = JSON.parse(await originalReadFile(from, 'utf8'))
+        const state = receipt.reminders?.[0]?.state
+        if (state === 'unknown' && failBefore) {
+          failBefore = false
+          throw new Error('fixture: cannot persist submission')
+        }
+        if (state === 'accepted' && failAfter) {
+          failAfter = false
+          throw new Error('fixture: lost response')
+        }
+      }
+      return rename(from, to)
+    })
+    try {
+      await expect(scheduler.executeTask(created)).rejects.toThrow('fixture: cannot persist submission')
+      expect(sent).toEqual([])
+      await scheduler.tick()
+      expect(sent).toEqual([111])
+      expect((await readScheduledTaskReceipts())[0]?.reminders?.map(item => item.state)).toEqual(['unknown', 'pending', 'pending'])
+      await restart()
+      await restart()
+      expect(executions).toBe(1)
+      expect(sent).toEqual([111, 112, 113])
+      const [receipt] = await readScheduledTaskReceipts()
+      expect(receipt?.reminders?.map(item => item.state)).toEqual(['unknown', 'unknown', 'rejected'])
+      expect(receipt?.historyWritten).toBe(true)
+      expect(await runDetails(receipt!.runId)).toMatchObject({ status: 'completed', output: 'finished once' })
+    } finally {
+      publish.mockRestore()
+      transport.mockRestore()
+    }
+  })
+
+  test('damaged or unfamiliar receipt fields never authorize a notification or overwrite the original', async () => {
+    const created = await reminderTask()
+    await fs.writeFile(path.join(directory, 'adapters.json'), JSON.stringify({ telegram: { botToken: 'private-bot', allowedUsers: [110] } }))
+    install({ canStart: async () => true, execute: async () => ({ status: 'completed' }) })
+    await interruptAfterResult(created)
+    const [receipt] = await readScheduledTaskReceipts()
+    const file = path.join(scheduledTaskReceiptsDir(), (await fs.readdir(scheduledTaskReceiptsDir())).find(name => name.endsWith('.json'))!)
+    const transport = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async () => Response.json({ ok: true })))
+    try {
+      const invalid = [
+        { admitted: 'false' }, { admitted: false }, { admitted: undefined }, { version: 2 },
+        { historyWritten: null }, { historyWritten: 'false' }, { state: 'claimed' },
+        { run: { ...receipt!.run, status: 'running' } }, { run: { ...receipt!.run, occurrenceId: 'foreign' } },
+        { run: { ...receipt!.run, scheduledFor: '2099-01-01T01:00:00Z' } },
+        { run: { ...receipt!.run, completedAt: undefined } }, { run: { ...receipt!.run, output: {} } },
+        { snapshot: { ...receipt!.snapshot, notificationPolicy: 'future-policy' } },
+        { snapshot: { ...receipt!.snapshot, prompt: 'different' } },
+        { reminders: [...receipt!.reminders!, ...receipt!.reminders!] },
+        { reminders: [{ ...receipt!.reminders![0], state: 'retry' }] },
+      ]
+      for (const change of invalid) {
+        const encoded = JSON.stringify({ ...receipt, ...change })
+        await fs.writeFile(file, encoded)
+        await restart()
+        expect(transport).not.toHaveBeenCalled()
+        expect(await fs.readFile(file, 'utf8')).toBe(encoded)
+      }
+      const legacy = { ...receipt, reminders: undefined, snapshot: undefined, extra: { keep: true } }
+      await fs.writeFile(file, JSON.stringify(legacy))
+      await restart()
+      expect(transport).not.toHaveBeenCalled()
+      expect(await readScheduledTaskReceipts()).toMatchObject([{ historyWritten: true, extra: { keep: true } }])
+    } finally {
+      transport.mockRestore()
+    }
+  })
+
+  test.each(['delete', 'disable', 'new pairing', 'new bot', 'new region'])(
+    'restart skips a previously pending recipient after %s', async change => {
+      const created = await reminderTask()
+      const config = path.join(directory, 'adapters.json')
+      const feishu = { appId: 'private-app', appSecret: 'private-secret', domain: 'lark', pairedUsers: [{ userId: 'private-recipient', pairedAt: 11 }] }
+      await fs.writeFile(config, JSON.stringify({ feishu }))
+      install({ canStart: async () => true, execute: async () => ({ status: 'completed' }) })
+      await interruptAfterResult(created)
+      if (change === 'delete') await service.deleteTask(created.id)
+      if (change === 'disable') await service.updateTask(created.id, { notification: { enabled: false, channels: [] } })
+      if (change === 'new pairing') feishu.pairedUsers[0]!.pairedAt++
+      if (change === 'new bot') feishu.appId = 'replacement'
+      if (change === 'new region') feishu.domain = 'feishu'
+      await fs.writeFile(config, JSON.stringify({ feishu }))
+      const transport = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async () => Response.json({ code: 0, tenant_access_token: 'fixture' })))
+      try {
+        await restart()
+        expect(transport).not.toHaveBeenCalled()
+        expect(await readScheduledTaskReceipts()).toMatchObject([{ historyWritten: true, reminders: [{ state: 'cancelled' }] }])
+      } finally {
+        transport.mockRestore()
+      }
+    },
+  )
+
+  test('stopping during startup interrupts all remaining reminders until the next start', async () => {
+    const tasks = [await reminderTask(), await reminderTask()]
+    await fs.writeFile(path.join(directory, 'adapters.json'), JSON.stringify({ telegram: { botToken: 'private-bot', allowedUsers: [123] } }))
+    install({ canStart: async () => true, execute: async () => ({ status: 'completed' }) })
+    for (const created of tasks) await interruptAfterResult(created)
+    const recovering = new CronScheduler(service)
+    const sent: number[] = []
+    const transport = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (_, init) => {
+      sent.push(JSON.parse(String(init?.body)).chat_id)
+      if (sent.length === 1) {
+        recovering.stop()
+        init?.signal?.throwIfAborted()
+      }
+      return Response.json({ ok: true })
+    }))
+    try {
+      recovering.start()
+      await migrationMaintenance.drain()
+      expect(sent).toEqual([123])
+      await restart()
+      await restart()
+      expect(sent).toEqual([123, 123])
+      expect((await readScheduledTaskReceipts()).map(item => item.reminders?.[0]?.state).sort()).toEqual(['accepted', 'unknown'])
+    } finally {
+      recovering.stop()
+      transport.mockRestore()
+    }
   })
 
   test('recovers an uncertain interrupted receipt as failure without replaying it', async () => {

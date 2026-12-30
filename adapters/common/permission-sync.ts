@@ -16,22 +16,74 @@ export type ImPermissionSubmissionResult = 'sent' | 'submitting' | 'not_pending'
 
 // The bridge and the queued adapter each own a pending set. Keep their instance
 // histories separate so a frame on the socket cannot retarget a visible prompt.
-type LocalSubmission = {
+type Attempt = {
   chatId: string
   requestId: string
   requestInstanceId?: string
-  uncertain?: boolean
+  inputAttemptId?: string
+  isCurrentSession?: () => boolean
+  status: 'local' | 'observed' | 'uncertain'
 }
 type PermissionInstance = {
-  id: string
-  local?: LocalSubmission
+  id?: string
+  local?: Attempt
 }
 const instances = new WeakMap<Set<string>, Map<string, PermissionInstance>>()
-const sending = new AsyncLocalStorage<LocalSubmission>()
-const refusals = new WeakMap<ServerMessage, LocalSubmission | undefined>()
+const sending = new AsyncLocalStorage<Attempt>()
+const refusals = new WeakMap<ServerMessage, Attempt | undefined>()
+
+// The adapter's lock set survives reconnects and is discarded when the chat is rebound.
+const attempts = new WeakMap<Set<string>, Map<string, Attempt>>()
+
+function rememberAttempt(locked: Set<string>, attempt: Attempt): void {
+  let requests = attempts.get(locked)
+  if (!requests) attempts.set(locked, requests = new Map())
+  requests.set(attempt.requestId, attempt)
+}
+
+function unlock(locks: Map<string, Set<string>>, chatId: string, requestId: string): boolean {
+  const submitting = locks.get(chatId)
+  if (!submitting?.delete(requestId)) return false
+  attempts.get(submitting)?.delete(requestId)
+  if (!submitting.size) locks.delete(chatId)
+  return true
+}
+
+function validAttemptId(id: unknown): id is string {
+  return typeof id === 'string' && /^[\w-]{1,128}$/.test(id)
+}
+
+export function validImPermissionReceipts(message: ServerMessage): boolean {
+  const ids = message.rejectedInputAttemptIds
+  return (message.requestInstanceId === undefined || validAttemptId(message.requestInstanceId)) &&
+    (ids === undefined || (Array.isArray(ids) && ids.every(validAttemptId))) &&
+    (message.approvalOutcome !== 'rejected' || message.inputAttemptId === undefined || validAttemptId(message.inputAttemptId))
+}
+
+function matchesRefusal(message: ServerMessage, attempt: Attempt | undefined): boolean {
+  if (attempt?.status === 'uncertain' || attempt?.isCurrentSession?.() === false ||
+      (message.submitting !== undefined && message.submitting !== false)) return false
+  if (message.rejectedInputAttemptIds !== undefined) {
+    if (attempt?.status !== 'local' || !attempt.inputAttemptId) return false
+    if (message.rejectedInputAttemptIds.includes(attempt.inputAttemptId)) return true
+  }
+  // On unnumbered peers the bridge captures the local submission before FIFO delivery.
+  if (attempt?.status === 'local' && !attempt.inputAttemptId &&
+      refusals.has(message) && refusals.get(message) !== attempt) return false
+  return message.type === 'error' && (!attempt || attempt.inputAttemptId === message.inputAttemptId)
+}
 
 export function imPermissionInstance(pending: Set<string> | undefined, requestId: string): string | undefined {
   return pending && instances.get(pending)?.get(requestId)?.id
+}
+
+// An unnumbered prompt still has a local lifetime, ended by resolution or a snapshot.
+function ensureInstance(pending: Set<string>, requestId: string): PermissionInstance {
+  let requests = instances.get(pending)
+  if (!requests) instances.set(pending, requests = new Map())
+  let instance = requests.get(requestId)
+  if (!instance) requests.set(requestId, instance = {})
+  return instance
 }
 
 // The adapter drops its empty pending set between prompts. Keep recent owner
@@ -48,12 +100,25 @@ function retireInstance(scope: PermissionScope, id: string): void {
 }
 
 /** Existing button callbacks forward exactly four arguments to the bridge. */
-export function imPermissionResponseInstance(chatId: string, requestId: string, pending: Set<string>): string | undefined | false {
+export function recordImPermissionAttempt(
+  chatId: string, requestId: string, inputAttemptId?: string, isCurrentSession?: () => boolean,
+): Attempt | undefined {
+  const attempt = sending.getStore()
+  if (attempt?.chatId !== chatId || attempt.requestId !== requestId) return
+  attempt.inputAttemptId = inputAttemptId
+  attempt.isCurrentSession = isCurrentSession
+  return attempt
+}
+
+export function imPermissionResponseInstance(
+  chatId: string, requestId: string, pending: Set<string>, inputAttemptId?: string, isCurrentSession?: () => boolean,
+): string | undefined | false {
   const current = instances.get(pending)?.get(requestId)
-  const target = sending.getStore()
-  if (target?.chatId === chatId && target.requestId === requestId) {
+  const target = recordImPermissionAttempt(chatId, requestId, inputAttemptId, isCurrentSession)
+  if (target) {
     if (target.requestInstanceId !== current?.id) return false
-    if (current) current.local = target
+    // Even peers without instance IDs can queue a refusal before the local send.
+    if (!inputAttemptId) ensureInstance(pending, requestId).local = target
   }
   return current?.id
 }
@@ -70,9 +135,8 @@ export function trackImPermissionInstance(
   if (message.type === 'permission_request') {
     if (message.permissionType !== undefined && message.permissionType !== 'tool') return 'stale'
     if (requestInstanceId === current?.id) return 'current'
-    if (typeof requestInstanceId !== 'string' || !/^[\w-]{1,128}$/.test(requestInstanceId) ||
-        retired.get(scope)?.has(requestInstanceId)) return 'stale'
-    if (current) retireInstance(scope, current.id)
+    if (!validAttemptId(requestInstanceId) || retired.get(scope)?.has(requestInstanceId)) return 'stale'
+    if (current?.id) retireInstance(scope, current.id)
     if (!requests) instances.set(pending, requests = new Map())
     requests.set(requestId, { id: requestInstanceId })
     return pending.has(requestId) ? 'replaced' : 'current'
@@ -80,13 +144,11 @@ export function trackImPermissionInstance(
   if (message.type === 'permission_resolved' || message.type === 'error') {
     if (requestInstanceId !== current?.id) return 'stale'
     if (current && message.type === 'permission_resolved') {
-      retireInstance(scope, current.id)
+      if (current.id) retireInstance(scope, current.id)
       requests?.delete(requestId)
     }
-    if (current && message.type === 'error' && message.approvalOutcome === 'rejected') {
-      // Compare the submission at socket receipt with the one at FIFO delivery.
-      if (!refusals.has(message)) refusals.set(message, current.local)
-      if (current.local && refusals.get(message) !== current.local) return 'stale'
+    if (scope === pending && message.type === 'error' && message.approvalOutcome === 'rejected') {
+      refusals.set(message, current?.local)
     }
   }
   return 'current'
@@ -98,7 +160,7 @@ export function replaceImPermissionIds(pending: Set<string>, ids: ReadonlySet<st
   if (requests) {
     for (const [id, instance] of requests) {
       if (ids.has(id)) continue
-      retireInstance(scope, instance.id)
+      if (instance.id) retireInstance(scope, instance.id)
       requests.delete(id)
     }
   }
@@ -107,20 +169,22 @@ export function replaceImPermissionIds(pending: Set<string>, ids: ReadonlySet<st
 }
 
 type ImPermissionDecision = PermissionDecision & {
-  target?: { pending?: Set<string>; requestInstanceId?: string }
+  target?: { pending?: Set<string>; requestInstanceId?: string; legacyInstance?: PermissionInstance }
 }
 
 /** Capture the visible prompts before the inbound FIFO or power lease can yield. */
 export function captureImPermissionCommands(pending: Set<string> | undefined) {
-  const visible = pending && new Map(Array.from(pending, id => [id, imPermissionInstance(pending, id)] as const))
+  const visible = pending && new Map(Array.from(pending, id => [id, ensureInstance(pending, id)] as const))
   return (text: string): ImPermissionDecision | null => {
     const decision = parsePermissionCommand(text, visible?.keys())
     if (!decision) return null
+    const instance = visible?.get(decision.requestId)
     return {
       ...decision,
       target: {
-        pending: visible?.has(decision.requestId) ? pending : undefined,
-        requestInstanceId: visible?.get(decision.requestId),
+        pending: instance ? pending : undefined,
+        requestInstanceId: instance?.id,
+        ...(!instance?.id && instance ? { legacyInstance: instance } : {}),
       },
     }
   }
@@ -140,25 +204,25 @@ export function submitImPermissionDecision(
 ): ImPermissionSubmissionResult {
   if (!pendingRequestIds?.has(decision.requestId)) return 'not_pending'
   const instance = instances.get(pendingRequestIds)?.get(decision.requestId)
+  const requestInstanceId = instance?.id
   if (decision.target && (decision.target.pending !== pendingRequestIds ||
-      decision.target.requestInstanceId !== instance?.id)) return 'not_pending'
+      decision.target.requestInstanceId !== requestInstanceId ||
+      (decision.target.legacyInstance && decision.target.legacyInstance !== instance))) return 'not_pending'
   if (submittingPermissions.get(chatId)?.has(decision.requestId)) return 'submitting'
   const submitting = submittingPermissions.get(chatId) ?? new Set<string>()
   submitting.add(decision.requestId)
   submittingPermissions.set(chatId, submitting)
-  const target: LocalSubmission = { chatId, requestId: decision.requestId, requestInstanceId: instance?.id }
-  if (instance) instance.local = target
+  const target: Attempt = { chatId, requestId: decision.requestId, requestInstanceId, status: 'local' }
+  rememberAttempt(submitting, target)
   try {
     const sent = sending.run(target, () =>
       transport.sendPermissionResponse(chatId, decision.requestId, decision.allowed, decision.rule))
     if (sent) return 'sent'
-    if (instance) delete instance.local
-    submitting.delete(decision.requestId)
-    if (!submitting.size) submittingPermissions.delete(chatId)
+    unlock(submittingPermissions, chatId, decision.requestId)
     return 'send_failed'
   } catch {
     // A throwing transport may already have delivered the decision. Never replay it.
-    target.uncertain = true
+    target.status = 'uncertain'
     requestOwnerSync(chatId, transport)
     return 'uncertain'
   }
@@ -191,13 +255,13 @@ export function syncImPermissionState(
   const submitting = options?.submittingPermissions.get(chatId)
   const settle = (requestId: string) => {
     const wasPending = requests?.delete(requestId)
-    const wasSubmitting = submitting?.delete(requestId)
+    const wasSubmitting = options && unlock(options.submittingPermissions, chatId, requestId)
     if (wasPending || wasSubmitting) options?.onSettled?.(requestId)
-    if (!submitting?.size) options?.submittingPermissions.delete(chatId)
   }
 
   if (message.type === 'permission_request' || message.type === 'permission_resolved' ||
       (message.type === 'error' && message.permissionType === 'tool')) {
+    if (!validImPermissionReceipts(message)) return true
     const pending = requests ?? new Set<string>()
     const change = trackImPermissionInstance(pending, message, runtime)
     if (change === 'stale') {
@@ -214,7 +278,16 @@ export function syncImPermissionState(
         runtime.pendingPermissionCount = pending.size
         runtime.state = 'permission_pending'
       }
-      if (!options || message.submitting !== true) return false
+      if (!options) return false
+      if (message.submitting !== true) {
+        if (message.rejectedInputAttemptIds === undefined || !submitting?.has(message.requestId)) return false
+        // A re-announced plan remains pending after the owner rejects a batch.
+        if (message.toolName === 'ExitPlanMode' && pending.has(message.requestId) &&
+            matchesRefusal(message, attempts.get(submitting)?.get(message.requestId))) {
+          unlock(options.submittingPermissions, chatId, message.requestId)
+        }
+        return true
+      }
       // A different client already submitted this decision before we connected.
       const locked = submitting ?? new Set<string>()
       locked.add(message.requestId)
@@ -227,16 +300,20 @@ export function syncImPermissionState(
     (message.permissionType === 'tool' || message.permissionType === 'computer_use')) {
     if (message.permissionType === 'tool' &&
       (requests?.has(message.requestId) || submitting?.has(message.requestId))) {
-      const instance = requests && instances.get(requests)?.get(message.requestId)
+      const attempt = submitting && attempts.get(submitting)?.get(message.requestId)
       if (message.approvalOutcome === 'rejected') {
-        if (instance?.local?.uncertain) return true
-        if (instance) delete instance.local
-        submitting?.delete(message.requestId)
-        if (!submitting?.size) options.submittingPermissions.delete(chatId)
+        if (requests?.has(message.requestId) && matchesRefusal(message, attempt)) {
+          unlock(options.submittingPermissions, chatId, message.requestId)
+        }
       } else if (message.approvalOutcome === 'uncertain') {
-        if (instance?.local) instance.local.uncertain = true
         const locked = submitting ?? new Set<string>()
         locked.add(message.requestId)
+        if (attempt?.status === 'local' && (attempt.inputAttemptId || attempt.requestInstanceId) &&
+            (message.inputAttemptId === undefined || message.inputAttemptId === attempt.inputAttemptId)) {
+          attempt.status = 'uncertain'
+        } else if (!attempt && validAttemptId(message.inputAttemptId)) {
+          rememberAttempt(locked, { chatId, requestId: message.requestId, inputAttemptId: message.inputAttemptId, status: 'observed' })
+        }
         options.submittingPermissions.set(chatId, locked)
         requestOwnerSync(chatId, options)
       }

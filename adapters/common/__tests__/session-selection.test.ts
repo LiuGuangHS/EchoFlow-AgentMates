@@ -113,6 +113,24 @@ describe('IM history selection (#1286)', () => {
     expect(h.notices.at(-1)).toContain('更改')
   })
 
+  it('stops presenting buffered approvals if the same history binding is replaced during restore', async () => {
+    const h = harness()
+    h.state.duringOpen = () => {
+      h.state.handler?.({ type: 'connected' })
+      h.state.handler?.({ type: 'permission_request', requestId: 'r', toolName: 'Read' })
+      h.state.handler?.({ type: 'permission_requests_snapshot', toolRequestIds: ['r'], turnActive: true })
+    }
+    h.deps.onServerMessage = (chatId, message) => {
+      h.events.push(message)
+      if (message.type === 'connected') h.store.set(chatId, 'old', tmp)
+    }
+    const result = await restoreSelectedSession(h.deps, 'chat', session('old', tmp))
+    expect(h.events).toEqual([{ type: 'connected' }])
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('更改')
+    expect(h.store.get('chat')?.sessionId).toBe('old')
+  })
+
   it('lists current project history without touching its binding, then persists the selected original ID', async () => {
     const h = harness()
     await h.controller.handleInput('chat', '/sessions')

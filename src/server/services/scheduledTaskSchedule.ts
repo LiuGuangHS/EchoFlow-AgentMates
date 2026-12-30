@@ -1,26 +1,55 @@
+import { scheduleFormatter, validScheduleInstant, type TaskSchedule } from '../../shared/taskSchedule.js'
 import { parseCronExpression } from '../../utils/cron.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
-import type { TaskSchedule } from '../../shared/taskSchedule.js'
 export type { TaskSchedule } from '../../shared/taskSchedule.js'
 
-const formatters = new Map<string, Intl.DateTimeFormat>()
-function formatter(timeZone: string): Intl.DateTimeFormat {
-  let value = formatters.get(timeZone)
-  if (!value) {
-    try {
-      value = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' })
-    } catch { throw ApiError.badRequest('Invalid schedule timeZone') }
-    formatters.set(timeZone, value)
+// The host compares Date fields directly. Sunday is 0 and */n starts at
+// zero even for months and days, unlike the zoned calendar below.
+const hostRanges = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 6]] as const
+
+export function sameHostCron(saved: string, submitted: string): boolean {
+  if (typeof saved !== 'string' || typeof submitted !== 'string') return false
+  if (saved === submitted) return true
+  if (!parseCronExpression(saved) || !parseCronExpression(submitted)) return false
+  const original = saved.trim().split(/\s+/)
+  const edited = submitted.trim().split(/\s+/)
+  return hostRanges.every(([min, max], index) => {
+    if (original[index] === edited[index]) return true
+    for (let value = min; value <= max; value++) {
+      if (fieldMatches(original[index]!, value) !== fieldMatches(edited[index]!, value)) return false
+    }
+    return true
+  })
+}
+
+/** Keep host-local matching and its equivalence check on the same clock. */
+export function fieldMatches(field: string, value: number): boolean {
+  if (field === '*') return true
+  return field.split(',').some(part => singleFieldMatches(part.trim(), value))
+}
+
+function singleFieldMatches(part: string, value: number): boolean {
+  const [range = '', stepText] = part.split('/')
+  const [startText, endText] = range.split('-')
+  const start = parseInt(startText!, 10)
+  if (stepText === undefined) {
+    if (endText === undefined) return value === start
+    return value >= start && value <= parseInt(endText, 10)
   }
-  return value
+  const step = parseInt(stepText, 10)
+  if (isNaN(step) || step <= 0) return false
+  if (range === '*') return value % step === 0
+  // A legacy N/S field uses N as its starting value and has no upper bound.
+  if (endText !== undefined && value > parseInt(endText, 10)) return false
+  return value >= start && (value - start) % step === 0
 }
 
 export function validateTaskSchedule(schedule: TaskSchedule): void {
   if (!schedule || !['once', 'cron'].includes(schedule.kind) || typeof schedule.timeZone !== 'string') throw ApiError.badRequest('Invalid schedule')
-  formatter(schedule.timeZone)
+  if (!scheduleFormatter(schedule.timeZone)) throw ApiError.badRequest('Invalid schedule timeZone')
   if (schedule.kind === 'once') {
-    if (typeof schedule.runAt !== 'string' || !/(Z|[+-]\d{2}:\d{2})$/.test(schedule.runAt) || !Number.isFinite(Date.parse(schedule.runAt))) {
+    if (!validScheduleInstant(schedule.runAt)) {
       throw ApiError.badRequest('runAt must be an ISO timestamp with an explicit offset')
     }
   } else if (typeof schedule.expression !== 'string' || !parseCronExpression(schedule.expression)) {
@@ -37,13 +66,16 @@ const DAY_MS = 86_400_000
  * preserves DST gaps, overlaps and non-hour offsets without guessing an offset.
  */
 export function nextScheduledTime(schedule: TaskSchedule, afterMs: number): number | null {
-  if (schedule.kind === 'once') return Date.parse(schedule.runAt)
+  // Leave damaged records visible for repair while scheduling valid neighbors.
+  const fmt = scheduleFormatter(schedule?.timeZone)
+  if (!fmt) return null
+  if (schedule.kind === 'once') return validScheduleInstant(schedule.runAt) ? Date.parse(schedule.runAt) : null
+  if (schedule.kind !== 'cron' || typeof schedule.expression !== 'string' || !Number.isFinite(afterMs)) return null
   const fields = parseCronExpression(schedule.expression)
   if (!fields) return null
   const start = Math.floor(afterMs / 60_000) * 60_000 + 60_000
   const key = `${schedule.expression}|${schedule.timeZone}|${start}`
   if (nextCache.has(key)) return nextCache.get(key)!
-  const fmt = formatter(schedule.timeZone)
   let found: number | null = null
   // IANA offsets are less than one day. Include the preceding nominal date so
   // schedules west of UTC and UTC-crossing local dates are both considered.

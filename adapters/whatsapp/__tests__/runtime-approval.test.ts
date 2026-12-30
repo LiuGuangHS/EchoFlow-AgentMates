@@ -1,5 +1,5 @@
 import { expect, mock, spyOn, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -87,6 +87,21 @@ test('WhatsApp retires pending replies, approvals and bridge handlers on account
   })
 })
 
+test('WhatsApp retires the old socket when the same JID is linked in a new directory', async () => {
+  await withRuntime(async (runtime, socket, root) => {
+    runtime.sessionStore.set(chat, 'original', root)
+    runtime.bridge.onServerMessage(chat, () => {})
+    const auth = join(root, 'whatsapp-auth', 'default')
+    await rename(auth, join(root, 'whatsapp-auth', '.backup-previous'))
+    await mkdir(auth)
+    await writeFile(join(auth, 'creds.json'), JSON.stringify({ me: { id: socket.user.id } }))
+    await runtime.routeUserMessage(chat, chat, 'Fixture', '/help', [])
+    expect(runtime.bridge.hasSession(chat)).toBe(false)
+    expect(socket.sendMessage).not.toHaveBeenCalled()
+    expect(() => runtime.sessionStore.get(chat)).toThrow()
+  })
+})
+
 test('WhatsApp stops sending further chunks if its live account changes during a send', async () => {
   await withRuntime(async (runtime, socket, root) => {
     runtime.sessionStore.set(chat, 'original', root)
@@ -157,6 +172,74 @@ test.each(['允许一次', '2', '/always approval', '/deny approval'])(
     })
   },
 )
+
+test('WhatsApp never interprets a rejected media caption as an approval or command', async () => {
+  await withRuntime(async (runtime, socket, root) => {
+    runtime.sessionStore.set(chat, 'fixture', root)
+    spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+    const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+    const decision = spyOn(runtime.bridge, 'sendPermissionResponse').mockReturnValue(true)
+    const { WhatsAppMediaService } = await import('../media.js')
+    const download = spyOn(WhatsAppMediaService.prototype, 'downloadMessageMedia').mockRejectedValue(Error('fixture'))
+    try {
+      await runtime.handleServerMessage(chat, { type: 'permission_request', requestId: 'pending', toolName: 'Read', input: {} })
+      for (const caption of ['2', '/clear']) {
+        await runtime.handleIncomingMessage({
+          key: { id: caption, remoteJid: chat }, message: { imageMessage: { caption } },
+        })
+      }
+      expect(download).toHaveBeenCalledTimes(2)
+      expect(socket.sendMessage.mock.calls.some(([, msg]) => msg.text?.includes('附件下载失败'))).toBe(true)
+      expect(decision).not.toHaveBeenCalled()
+      expect(send).not.toHaveBeenCalled()
+      expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
+    } finally {
+      download.mockRestore()
+    }
+  })
+})
+
+test('WhatsApp treats a slash caption on a delivered image as content through the server handoff', async () => {
+  await withRuntime(async (runtime, _socket, root) => {
+    runtime.sessionStore.set(chat, 'fixture', root)
+    spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+    const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+    await runtime.routeUserMessage(chat, chat, 'fixture', '/clear', [{ type: 'image', data: 'YQ==', mimeType: 'image/png' }])
+    expect(send).toHaveBeenCalledTimes(1)
+    const [, text, attachments] = send.mock.calls[0]!
+    expect(text.trim().startsWith('/')).toBe(false)
+    expect(text).toContain('/clear')
+    expect(attachments).toHaveLength(1)
+  })
+})
+
+test('WhatsApp requires an explicit text message to consume a pairing code', async () => {
+  await withRuntime(async (runtime, _socket, root) => {
+    const file = join(root, 'adapters.json')
+    const pairing = { code: 'ABC234', expiresAt: Date.now() + 60_000, createdAt: Date.now() }
+    await writeFile(file, JSON.stringify({ pairing }))
+    await runtime.handleIncomingMessage({
+      key: { id: 'caption', remoteJid: chat }, message: { imageMessage: { caption: pairing.code } },
+    })
+    expect(await Bun.file(file).json()).toEqual({ pairing })
+    await runtime.handleIncomingMessage({
+      key: { id: 'text', remoteJid: chat }, message: { conversation: pairing.code },
+    })
+    expect((await Bun.file(file).json()).whatsapp.pairedUsers[0].userId).toBe(chat)
+  })
+})
+
+test('WhatsApp holds an input revoked during a read receipt', async () => {
+  await withRuntime(async (runtime, socket, root) => {
+    runtime.sessionStore.set(chat, 'fixture', root)
+    spyOn(runtime.bridge, 'isSessionOpen').mockReturnValue(true)
+    const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+    const receipt = spyOn(socket, 'readMessages').mockImplementation(() => writeFile(join(root, 'adapters.json'), '{}'))
+    await runtime.handleIncomingMessage({ key: { id: 'text', remoteJid: chat }, message: { conversation: 'hold' } })
+    expect(receipt).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+  })
+})
 
 test('WhatsApp accepts a retried approval once and reconciles it when the chat reconnects', async () => {
   await withRuntime(async (runtime, socket) => {

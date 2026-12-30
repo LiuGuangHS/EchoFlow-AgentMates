@@ -7,7 +7,7 @@
  * blocks copied the old ones correctly.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -44,6 +44,14 @@ afterEach(() => {
 
 describe('WhatsApp backup discovery', () => {
   const account = '15550100001@s.whatsapp.net'
+  it('reads the current bindingId on a same-account relogin and accepts legacy accounts', () => {
+    for (const bindingId of [undefined, 'original', 'replacement']) {
+      writeConfig({ whatsapp: { accountJid: account, bindingId } })
+      expect(loadConfig().whatsapp.bindingId).toBe(bindingId)
+    }
+    expect(() => adapterConfig.validateStoredAdapterConfig({ whatsapp: { bindingId: 1 } })).toThrow()
+  })
+
   const backup = JSON.stringify({ me: { id: '15550100001:7@c.us' } })
   function writeBackup(directory: string) {
     fs.mkdirSync(directory, { recursive: true })
@@ -154,6 +162,64 @@ describe('WhatsApp backup discovery', () => {
       expect(discover(auth)).toEqual([])
       fs.symlinkSync(external, path.join(root, 'linked'))
       expect(discover(path.join(root, 'linked'))).toEqual([])
+    }
+  })
+})
+
+describe('Stored adapter configuration', () => {
+  it.each([
+    ['malformed JSON', '{"telegram":{"botToken":fakeOnlyPrivateSentinel}}'],
+    ['duplicate keys', '{"telegram":{"botToken":"first","botToken":"fakeOnlyPrivateSentinel"}}'],
+  ])('keeps %s out of parse errors, discovery errors and warnings', (_, input) => {
+    const raw = Buffer.from(input)
+    const file = path.join(tmpDir, 'adapters.json')
+    fs.writeFileSync(file, raw)
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      expect(() => adapterConfig.parseStoredAdapterConfig(raw)).toThrow(/^Invalid IM adapter configuration$/)
+      expect(() => adapterConfig.getConfiguredAdapterPlatforms({ configDir: tmpDir, env: {} }))
+        .toThrow(/^Failed to read IM adapter configuration$/)
+      expect(loadConfig().telegram.botToken).toBe('')
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(Bun.inspect(warn.mock.calls)).not.toContain('fakeOnlyPrivateSentinel')
+      expect(fs.readFileSync(file)).toEqual(raw)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('adapters.json readback accepts a BOM without changing the credential bytes', () => {
+    const file = path.join(tmpDir, 'adapters.json')
+    const raw = '\uFEFF' + JSON.stringify({ telegram: { botToken: 'fixture', pairedUsers: [{ userId: 5 }] } })
+    fs.writeFileSync(file, raw)
+    expect(loadConfig().telegram.botToken).toBe('fixture')
+    expect(adapterConfig.getConfiguredAdapterPlatforms({ configDir: tmpDir, env: {} })).toEqual(['telegram'])
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw)
+  })
+
+  it.each([
+    ['damaged UTF-8', Buffer.from('{"telegram":{"botToken":"fixture\xff"}}', 'latin1')],
+    ['unsupported schema', Buffer.from('{"schemaVersion":99,"telegram":{"botToken":"fixture"}}')],
+  ] as const)('adapters.json readback refuses %s during discovery', (_, raw) => {
+    const file = path.join(tmpDir, 'adapters.json')
+    fs.writeFileSync(file, raw)
+    expect(loadConfig().telegram.botToken).toBe('')
+    expect(() => adapterConfig.getConfiguredAdapterPlatforms({ configDir: tmpDir, env: {} })).toThrow()
+    expect(fs.readFileSync(file)).toEqual(raw)
+  })
+
+  it('discovers configured adapters with legacy pairing metadata without rewriting the file', () => {
+    const pairedUsers = [{ userId: 'old-id' }, { userId: 42, displayName: 'legacy' }]
+    const config = { telegram: { botToken: 'fixture' }, qq: { appId: 'bot', appSecret: 'secret', pairedUsers } }
+    writeConfig(config)
+    const file = path.join(tmpDir, 'adapters.json')
+    const before = fs.readFileSync(file, 'utf8')
+    const discover = () => adapterConfig.getConfiguredAdapterPlatforms({ configDir: tmpDir, env: {} })
+    expect(discover().sort()).toEqual(['qq', 'telegram'])
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    for (const invalid of [{}, { userId: '' }, { userId: 'id', pairedAt: 'old' }, { userId: 1, displayName: 2 }]) {
+      writeConfig({ ...config, qq: { pairedUsers: [invalid] } })
+      expect(discover).toThrow()
     }
   })
 })

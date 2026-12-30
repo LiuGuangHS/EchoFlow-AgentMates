@@ -143,18 +143,25 @@ export class SessionStore {
     return stored ?? null
   }
 
-  set(chatId: string, sessionId: string, workDir: string, expected?: SessionEntry | null): void {
+  /** Return the exact publication to bind the socket. Legacy store adapters may still return void. */
+  set(chatId: string, sessionId: string, workDir: string, expected?: SessionEntry | null): SessionEntry | void {
     const key = this.key(chatId)
+    let published: SessionEntry | undefined
     this.update(data => {
       const current = data.get(key)
       if (expected !== undefined && !sameSessionBinding(current, expected)) {
         throw new SessionStoreError(BINDING_CHANGED_NOTICE)
       }
-      const entry = { ...current, sessionId, workDir, updatedAt: Date.now() }
+      // A rapid re-selection can reuse both the ID and the directory in the same millisecond.
+      const updatedAt = Math.max(Date.now(), (current?.updatedAt ?? 0) + 1)
+      if (updatedAt === current?.updatedAt) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
+      const entry = { ...current, sessionId, workDir, updatedAt }
       if (!isSessionEntry(entry)) throw new SessionStoreError('会话绑定信息无效。')
       data.set(key, entry)
+      published = entry
       return true
     })
+    return published
   }
 
   delete(chatId: string, expected?: SessionEntry | null): void {

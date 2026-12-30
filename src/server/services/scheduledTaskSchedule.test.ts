@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { buildCron, parseCron, zonedDateTimeToIso, type FrequencyKey } from '../../shared/taskSchedule.js'
-import { nextScheduledTime, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
+import { nextScheduledTime, sameHostCron, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
 
 afterEach(() => mock.restore())
 
@@ -10,6 +10,37 @@ function next(expression: string, after: string, timeZone = 'UTC'): string | nul
   const time = nextScheduledTime(schedule, Date.parse(after))
   return time === null ? null : new Date(time).toISOString()
 }
+
+test('rejects invalid plans on writes and isolates them on reads', () => {
+  const cron = { kind: 'cron' as const, expression: '0 9 * * *', timeZone: 'UTC' }
+  const once = { kind: 'once' as const, runAt: '2099-02-28T23:00:00-05:00', timeZone: 'US/Eastern' }
+  const after = Date.parse('2030-01-01T00:00Z')
+  for (const damaged of [
+    { ...cron, timeZone: 'Mars/Orbit' },
+    { ...cron, expression: 'bad cron' },
+    { ...once, timeZone: '' },
+    { ...once, runAt: '2099-02-29T23:00:00-05:00' },
+    { ...once, runAt: '2099-02-28T23:00:00' },
+    JSON.parse('{"kind":"cron","expression":"0 9 * * *"}'),
+    JSON.parse('{"kind":"cron","timeZone":"UTC","expression":{}}'),
+    JSON.parse('{"kind":"once","runAt":"2099-02-28T23:00Z","timeZone":["UTC"]}'),
+  ]) {
+    expect(() => validateTaskSchedule(damaged)).toThrow()
+    expect(nextScheduledTime(damaged, after)).toBeNull()
+  }
+  expect(nextScheduledTime(once, after)).toBe(Date.parse('2099-03-01T04:00Z'))
+  expect(nextScheduledTime(cron, after)).toBe(Date.parse('2030-01-01T09:00Z'))
+})
+
+test('compares equivalent legacy cron edits using the same local fields as the host clock', () => {
+  expect(sameHostCron('00 09 * * 5,3,3', '0 9 * * 3,5')).toBe(true)
+  expect(sameHostCron('0 09 * * 1-5', '0 9 * * 1,2,3,4,5')).toBe(true)
+  expect(sameHostCron('0 9 */2 * *', '0 9 2-31/2 * *')).toBe(true)
+  expect(sameHostCron('0 9 * * 7', '0 9 * * 0')).toBe(false)
+  expect(sameHostCron('0 9 */2 * *', '0 9 1-31/2 * *')).toBe(false)
+  expect(sameHostCron('0 9 * */2 *', '0 9 * 1-12/2 *')).toBe(false)
+  expect(sameHostCron('0 9 * * *', '0 9 * *')).toBe(false)
+})
 
 test('finds leap-day occurrences beyond a year and after the previous occurrence', () => {
   const formatting = spyOn(Intl.DateTimeFormat.prototype, 'formatToParts')

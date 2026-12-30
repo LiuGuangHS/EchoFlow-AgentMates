@@ -17,11 +17,12 @@ import { StreamingCard } from './streaming-card.js'
 import { loadConfig } from '../common/config.js'
 import {
   formatImHelp,
+  formatImPrompt,
   formatImStatus,
   formatPermissionRequest,
 } from '../common/format.js'
 import { formatPermissionInstructions, type PermissionDecision } from '../common/permission.js'
-import { SessionStore, type SessionEntry } from '../common/session-store.js'
+import { sameSessionBinding, SessionStore, type SessionEntry } from '../common/session-store.js'
 import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import {
   captureImPermissionCommands,
@@ -42,7 +43,7 @@ import {
   projectMatchNotice,
 } from '../common/project-selection-router.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -85,7 +86,7 @@ const larkClient = new Lark.Client({
   logger,
 })
 
-const bridge = new WsBridge(config.serverUrl, 'feishu')
+const bridge = new WsBridge(config.serverUrl, 'feishu', undefined, { onDisconnect: interruptReply })
 const dedup = new MessageDedup()
 const sessionStore = new SessionStore(undefined, { platform: 'feishu', accountId: `${config.feishu.domain}:${config.feishu.appId}` })
 const { httpClient, defaultWorkDir, enqueue } = createAdapterClient(config, config.feishu)
@@ -99,6 +100,12 @@ attachmentStore.gc().catch((err) => {
 
 // One streaming card lifecycle per chatId (CardKit main + patch fallback).
 const streamingCards = new Map<string, StreamingCard>()
+const replyTurns = new Map<string, {
+  binding: SessionEntry
+  socket: AbortSignal
+  ids: string[]
+  stopping?: boolean
+}>()
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
@@ -195,6 +202,7 @@ async function dispatchOutboundImage(chatId: string, pending: PendingUpload): Pr
 
   try {
     const loaded = await loadSafeOutboundImage(pending, sessionStore.get(chatId)?.workDir)
+    if (uploadedImageKeys.get(chatId) !== cache) return
     if (loaded.ok !== true) {
       logger.warn('[Feishu] Outbound image rejected:', loaded.reason)
       return
@@ -202,6 +210,7 @@ async function dispatchOutboundImage(chatId: string, pending: PendingUpload): Pr
     const { buffer, mime } = loaded
 
     const imageKey = await media.uploadImage(buffer, mime)
+    if (uploadedImageKeys.get(chatId) !== cache) return
     cache.set(pending.id, imageKey)
     await media.sendImageMessage(chatId, imageKey)
   } catch (err) {
@@ -228,15 +237,64 @@ async function abortStreamingCard(chatId: string, err: Error): Promise<void> {
   await card.abort(err).catch(() => {})
 }
 
-function clearTransientChatState(chatId: string): void {
-  // Abort any in-flight streaming card (best effort, don't block)
-  const card = streamingCards.get(chatId)
-  if (card) {
-    streamingCards.delete(chatId)
-    void card.abort(new Error('session cleared')).catch(() => {})
-  }
+function discardReply(chatId: string, reason = '上一轮回复已中断'): void {
+  replyTurns.delete(chatId)
   imageWatchers.delete(chatId)
   uploadedImageKeys.delete(chatId)
+  // Detach synchronously so a late CardKit receipt can only settle its original card.
+  void abortStreamingCard(chatId, new Error(reason))
+}
+
+function interruptReply(chatId: string): void {
+  const turn = replyTurns.get(chatId)
+  if (!turn || turn.stopping || turn.binding.sessionId !== bridge.getSessionId(chatId)) {
+    discardReply(chatId)
+    return
+  }
+  // The bridge keeps the aborted socket during backoff, but removes it on a terminal close.
+  queueMicrotask(() => {
+    if (!bridge.hasSession(chatId) && replyTurns.get(chatId) === turn) discardReply(chatId)
+  })
+}
+
+function replyBinding(chatId: string, socket: AbortSignal): SessionEntry | null {
+  const turn = replyTurns.get(chatId)
+  try {
+    const binding = sessionStore.get(chatId)
+    if (binding && binding.sessionId === bridge.getSessionId(chatId) && matchesSocketBinding(socket, binding) &&
+        (turn?.socket !== socket || sameSessionBinding(binding, turn.binding))) return binding
+  } catch (error) {
+    discardReply(chatId)
+    throw error
+  }
+  discardReply(chatId)
+  return null
+}
+
+function bindReplyTurn(chatId: string, msg: ServerMessage, socket: AbortSignal, binding: SessionEntry): void {
+  const previous = replyTurns.get(chatId)
+  const replay = msg.type === 'user_message_replay'
+  const ids: string[] = replay ? (msg.messageUuid ? [msg.messageUuid] : []) : msg.messageUuids
+  if (previous) {
+    const live = previous.socket === socket
+    // A replay of one member or a guide must not narrow the identity of a merged input.
+    if (live && replay && (msg.guideId || previous.ids.includes(msg.messageUuid))) return
+    // A live sync_state can lack CLI IDs. Its permission snapshot confirms whether the turn ended.
+    if (live && msg.type === 'input_turn_snapshot' && !ids.length) return
+    const reconnect = previous.socket.aborted && !previous.stopping && msg.type === 'input_turn_snapshot'
+    if ((live || reconnect) && sameSessionBinding(binding, previous.binding) &&
+        ids.length === previous.ids.length && ids.every((id, i) => id === previous.ids[i])) {
+      previous.socket = socket
+      return
+    }
+    discardReply(chatId)
+  }
+  // A prompt can pre-create a card before its own socket delivers the opening empty snapshot.
+  if (ids.length) replyTurns.set(chatId, { socket, binding, ids })
+}
+
+function clearTransientChatState(chatId: string): void {
+  discardReply(chatId, 'session cleared')
   const runtime = getRuntimeState(chatId)
   runtime.state = 'idle'
   runtime.verb = undefined
@@ -711,12 +769,7 @@ async function openSessionForChat(
     // old OPEN connection still exists (e.g. /projects → pick_project path),
     // leaving user messages routed to the previous session's workDir.
     bridge.resetSession(chatId)
-    // Also abort any in-flight streaming card tied to the old session.
-    const inflightCard = streamingCards.get(chatId)
-    if (inflightCard) {
-      streamingCards.delete(chatId)
-      void inflightCard.abort(new Error('session reset')).catch(() => {})
-    }
+    discardReply(chatId, 'session reset')
 
     rebuild?.expectBinding(null)
     const sessionId = await httpClient.createSession(workDir)
@@ -767,14 +820,7 @@ function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)):
   sessionStore.delete(chatId, expected)
   sessionSelectionController.clear(chatId)
   bridge.resetSession(chatId)
-  // Abort any in-flight streaming card for the previous session
-  const inflightCard = streamingCards.get(chatId)
-  if (inflightCard) {
-    streamingCards.delete(chatId)
-    void inflightCard.abort(new Error('session reset')).catch(() => {})
-  }
-  imageWatchers.delete(chatId)
-  uploadedImageKeys.delete(chatId)
+  discardReply(chatId, 'session reset')
   pendingPermissions.delete(chatId)
   promptedPermissions.delete(chatId)
   submittingPermissions.delete(chatId)
@@ -784,6 +830,24 @@ function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)):
 // ---------- server message handler ----------
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+  const socket = bridge.getSessionSignal(chatId)
+  if (socket?.aborted) return
+  const turn = replyTurns.get(chatId)
+  const turnFrame = msg.type === 'input_turn_start' || msg.type === 'input_turn_snapshot' || msg.type === 'user_message_replay'
+  if (socket) {
+    const binding = replyBinding(chatId, socket)
+    if (!binding) return
+    if (turnFrame) {
+      bindReplyTurn(chatId, msg, socket, binding)
+      return
+    }
+  }
+  // Only opening metadata and replayed approvals can precede the authoritative snapshot.
+  if (turn && turn.socket !== socket && ![
+    'connected', 'browser_activity', 'runtime_turn', 'permission_request', 'input_committed', 'session_title_updated',
+  ].includes(msg.type)) discardReply(chatId)
+  if (msg.type === 'stop_accepted') discardReply(chatId, '已停止生成')
+  if (msg.type === 'permission_requests_snapshot' && msg.turnActive === false && turn) discardReply(chatId)
   const runtime = getRuntimeState(chatId)
   const settled: string[] = []
   if (syncImPermissionState(chatId, msg, runtime, pendingPermissions, {
@@ -803,7 +867,6 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
   switch (msg.type) {
     case 'connected':
       break
-
 
     case 'status': {
       runtime.state = msg.state
@@ -914,6 +977,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
     }
 
     case 'message_complete':
+      replyTurns.delete(chatId)
       runtime.state = 'idle'
       runtime.verb = undefined
       await finalizeStreamingCard(chatId)
@@ -921,19 +985,16 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 
     case 'error':
       if (isRuntimeGuideRejection(msg)) {
+        if (turn && msg.code === 'STOP_TARGET_CHANGED') turn.stopping = false
         await sendText(chatId, `❌ ${msg.message}`)
         break
       }
+      replyTurns.delete(chatId)
       runtime.state = 'idle'
       runtime.verb = undefined
       // Auto-recover from stale thinking block signatures by creating a fresh session.
       if (msg.message && /Invalid.*signature.*thinking/i.test(msg.message)) {
-        // Abort any in-flight streaming card first
-        if (streamingCards.has(chatId)) {
-          const card = streamingCards.get(chatId)!
-          streamingCards.delete(chatId)
-          void card.abort(new Error('session reset')).catch(() => {})
-        }
+        discardReply(chatId, 'session reset')
         const rebuild = new SessionRebuild(bridge, sessionStore, chatId, () => runtimeStates.get(chatId))
         if (!rebuild.isCurrent()) return
         const workDir = rebuild.workDir
@@ -1007,30 +1068,22 @@ async function handleMessage(data: any): Promise<void> {
 
   if (!dedup.tryRecord(messageId)) return
 
-  // 只处理私聊
-  if (chatType === 'p2p') {
-    if (!isAllowedUser('feishu', senderOpenId)) {
-      // 尝试配对
-      const pairText = extractInboundPayload(content, msgType).text.trim() || null
-      if (pairText) {
-        const success = tryPair(pairText.trim(), { userId: senderOpenId, displayName: 'Feishu User' }, 'feishu')
-        await sendText(chatId, buildFeishuPairingNotice(success))
-      }
-      return
+  if (chatType !== 'p2p') return
+
+  const payload = extractInboundPayload(content, msgType)
+  const pendingDownloads = payload.pendingDownloads
+  const hasAttachments = payload.hasAttachments ?? (pendingDownloads.length > 0)
+  if (!isAllowedUser('feishu', senderOpenId)) {
+    const pairText = payload.text.trim()
+    if (pairText) {
+      const success = !hasAttachments && tryPair(pairText, { userId: senderOpenId, displayName: 'Feishu User' }, 'feishu')
+      await sendText(chatId, buildFeishuPairingNotice(success))
     }
-  } else {
-    // 群聊不处理
     return
   }
 
-  const payload = extractInboundPayload(content, msgType)
-  const msgText = stripMentions(payload.text || '')
-  const pendingDownloads = payload.pendingDownloads
-  const hasAttachments = pendingDownloads.length > 0
-
-  // Allow empty text only when attachments are present
-  // (image-only / file-only message)
-  if (!msgText && !hasAttachments) return
+  const msgText = stripMentions(payload.text)
+  if (!msgText && !pendingDownloads.length) return
 
   // Capture messageId in a non-nullable const before entering the enqueue
   // closure so the downloadResource call below doesn't need a `!` assertion.
@@ -1046,6 +1099,7 @@ async function handleMessage(data: any): Promise<void> {
   // async bodies interleave at `await` points, causing reply messages
   // (e.g. "🧹 已清空..." after "✅ 已新建...") to appear in the wrong order.
   enqueue(chatId, async () => {
+    if (!isAllowedUser('feishu', senderOpenId)) return
     // ----- Commands (only when there are no attachments — `command + image`
     //       isn't a meaningful combo, so attachments always take precedence) -----
 
@@ -1075,6 +1129,7 @@ async function handleMessage(data: any): Promise<void> {
     }
     if (!hasAttachments && (msgText === '/clear' || msgText === '清空')) {
       const result = await ensureExistingSession(chatId)
+      if (!isAllowedUser('feishu', senderOpenId)) return
       const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
       if (notice) {
         await sendText(chatId, notice)
@@ -1091,7 +1146,9 @@ async function handleMessage(data: any): Promise<void> {
       return
     }
     if (stop) {
+      const turn = replyTurns.get(chatId)
       const { sent, notice } = await stop(ensureExistingSession, 'feishu', senderOpenId)
+      if (sent && turn && turn.socket === bridge.getSessionSignal(chatId)) turn.stopping = true
       await sendText(chatId, sent ? `⏹ ${notice}` : notice)
       return
     }
@@ -1103,12 +1160,12 @@ async function handleMessage(data: any): Promise<void> {
     // ----- Normal message flow (with optional inbound attachments) -----
 
     const target = await ensureSession(chatId)
-    if (!target) return
+    if (!target || !isAllowedUser('feishu', senderOpenId)) return
 
     // Download attachments (if any). Each download is independent —
     // a single failure must not poison the rest, so we use allSettled.
     let attachments: AttachmentRef[] | undefined
-    if (hasAttachments) {
+    if (pendingDownloads.length) {
       try {
         const sessionId = target.session?.sessionId ?? chatId
         const settled = await Promise.allSettled(
@@ -1168,24 +1225,26 @@ async function handleMessage(data: any): Promise<void> {
       }
     }
 
-    const effectiveText =
-      msgText || (attachments && attachments.length > 0 ? '(用户发送了附件)' : '')
+    const effectiveText = formatImPrompt(msgText, hasAttachments, attachments?.length ?? 0)
 
     // If all attachments were rejected (limit / download fail) AND user had
     // no text, silently abort — the rejection hints have already been sent
     // via sendText, and Claude shouldn't be invoked with empty content.
     if (!effectiveText && !(attachments && attachments.length > 0)) return
 
+    if (!isAllowedUser('feishu', senderOpenId)) return
     target.assertReady()
     // Pre-create the streaming card immediately so the user sees a
     // "☁️ 正在思考中..." indicator while the backend is still thinking
     // (before the first content_delta arrives). We intentionally do NOT
     // create a card for /clear-style commands (which go through the
     // earlier branches), so they won't leave an empty card behind.
-    const card = getOrCreateStreamingCard(chatId)
-    void card.ensureCreated().catch((err) => {
-      logger.error('[Feishu] pre-create streaming card failed:', err)
-    })
+    if (!replyTurns.get(chatId)?.socket.aborted) {
+      const card = getOrCreateStreamingCard(chatId)
+      void card.ensureCreated().catch((err) => {
+        logger.error('[Feishu] pre-create streaming card failed:', err)
+      })
+    }
 
     const sent = bridge.sendUserMessage(chatId, effectiveText, attachments)
     if (sent) getRuntimeState(chatId).state = 'thinking'
@@ -1196,9 +1255,10 @@ async function handleMessage(data: any): Promise<void> {
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<ImPermissionSubmissionResult> {
-  const result = submitImPermissionDecision(
-    chatId, decision, pendingPermissions.get(chatId), submittingPermissions, bridge,
-  )
+  const socket = bridge.getSessionSignal(chatId)
+  const pending = socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))
+    ? undefined : pendingPermissions.get(chatId)
+  const result = submitImPermissionDecision(chatId, decision, pending, submittingPermissions, bridge)
   await sendText(chatId, formatImPermissionSubmissionNotice(result, decision.requestId))
   return result
 }
@@ -1365,6 +1425,7 @@ export function startFeishuAdapter(): void {
     logger.info('[Feishu] Shutting down...')
     closeConnection()
     bridge.destroy()
+    replyTurns.clear()
     dedup.destroy()
   })
 }

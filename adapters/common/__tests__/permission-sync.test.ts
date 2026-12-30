@@ -1,8 +1,8 @@
 import { describe, expect, it, mock } from 'bun:test'
 import {
-  captureImPermissionCommands, imPermissionInstance, submitImPermissionDecision, syncImPermissionState,
+  captureImPermissionCommands, imPermissionInstance, recordImPermissionAttempt, submitImPermissionDecision, syncImPermissionState,
 } from '../permission-sync.js'
-import type { ServerMessage } from '../ws-bridge.js'
+import type { ServerMessage, WsBridge } from '../ws-bridge.js'
 
 function harness() {
   const runtime = { state: 'permission_pending' as 'idle' | 'thinking' | 'streaming' | 'tool_executing' | 'permission_pending', pendingPermissionCount: 2 }
@@ -162,6 +162,28 @@ describe('IM approval reconciliation for restored sessions (#1286)', () => {
     expect(transport.sendPermissionResponse).toHaveBeenCalledWith('chat', 'r', true, 'always')
   })
 
+  it.each(['resolution', 'snapshot'])('drops a queued legacy reply after %s and ID reuse beside a surviving request', via => {
+    const { runtime, pending } = harness()
+    const submitting = new Map<string, Set<string>>()
+    const transport = { sendPermissionResponse: mock<WsBridge['sendPermissionResponse']>(() => true) }
+    const visible = captureImPermissionCommands(pending.get('chat'))
+    const queued = visible('/allow first')!
+    syncImPermissionState('chat', via === 'resolution'
+      ? { type: 'permission_resolved', permissionType: 'tool', requestId: 'first' }
+      : { type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['second'] }, runtime, pending)
+    syncImPermissionState('chat', {
+      type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['second', 'first'],
+    }, runtime, pending)
+    const current = pending.get('chat')
+    expect(submitImPermissionDecision('chat', queued, current, submitting, transport)).toBe('not_pending')
+    expect(submitImPermissionDecision('chat', visible('/deny first')!, current, submitting, transport)).toBe('not_pending')
+    expect(submitImPermissionDecision('chat', visible('/deny second')!, current, submitting, transport)).toBe('sent')
+    expect(submitImPermissionDecision('chat', captureImPermissionCommands(current)('/allow first')!, current, submitting, transport)).toBe('sent')
+    expect(transport.sendPermissionResponse.mock.calls).toEqual([
+      ['chat', 'second', false, undefined], ['chat', 'first', true, undefined],
+    ])
+  })
+
   it('keeps tool approvals intact when computer-use approval IDs overlap', () => {
     const { runtime, pending } = harness()
     syncImPermissionState('chat', { type: 'permission_resolved', permissionType: 'computer_use', requestId: 'first' }, runtime, pending)
@@ -224,6 +246,83 @@ describe('IM approval reconciliation for restored sessions (#1286)', () => {
     expect(submittingPermissions.get('other')?.has('first')).toBe(true)
     expect(pending.get('chat')?.has('first')).toBe(true)
     expect(runtime.pendingPermissionCount).toBe(2)
+  })
+
+  it('keeps a numbered uncertain outcome locked against unrelated refusals on an observer', () => {
+    const { runtime, pending } = harness()
+    const submittingPermissions = new Map<string, Set<string>>()
+    const options = { submittingPermissions, requestSyncState: mock(() => true) }
+    const error = { type: 'error', permissionType: 'tool', requestId: 'first', approvalOutcome: 'rejected' }
+    syncImPermissionState('chat', { type: 'permission_request', requestId: 'first', submitting: true }, runtime, pending, options)
+    syncImPermissionState('chat', { ...error, inputAttemptId: 'unknown', approvalOutcome: 'uncertain' }, runtime, pending, options)
+    expect(options.requestSyncState).toHaveBeenCalledTimes(1)
+    for (const message of [error, { ...error, inputAttemptId: 'different' }]) {
+      syncImPermissionState('chat', message, runtime, pending, options)
+      expect(submittingPermissions.get('chat')?.has('first')).toBe(true)
+    }
+    syncImPermissionState('chat', { ...error, inputAttemptId: 'unknown' }, runtime, pending, options)
+    expect(submittingPermissions.has('chat')).toBe(false)
+  })
+
+  it('accepts a coalesced refusal only for the pending local attempt, never for an uncertain decision', () => {
+    const { runtime, pending } = harness()
+    const submittingPermissions = new Map<string, Set<string>>()
+    const options = { submittingPermissions, requestSyncState: mock(() => true), onSettled: mock(() => {}) }
+    const sendPermissionResponse = mock((chatId: string, requestId: string) => {
+      recordImPermissionAttempt(chatId, requestId, 'local-' + requestId)
+      return true
+    })
+    const submit = (requestId: string) => submitImPermissionDecision(
+      'chat', { requestId, allowed: true }, pending.get('chat'), submittingPermissions, { sendPermissionResponse },
+    )
+    expect(submit('first')).toBe('sent')
+    expect(submit('second')).toBe('sent')
+    const request = {
+      type: 'permission_request', requestId: 'first', toolName: 'ExitPlanMode', input: {},
+      rejectedInputAttemptIds: ['desktop', 'local-first'],
+    }
+    const error = {
+      type: 'error', requestId: 'first', permissionType: 'tool', approvalOutcome: 'rejected',
+      inputAttemptId: 'desktop', rejectedInputAttemptIds: request.rejectedInputAttemptIds,
+    }
+    for (const message of [
+      { ...request, requestId: 'second' },
+      { ...request, submitting: true },
+      { ...request, submitting: 'false' },
+      { ...request, toolName: 'AskUserQuestion' },
+      { ...request, rejectedInputAttemptIds: ['local-first', 'bad id'] },
+      { ...error, permissionType: 'computer_use' },
+      { ...error, approvalOutcome: undefined },
+      { ...error, inputAttemptId: 'local-first', rejectedInputAttemptIds: [null] },
+    ]) {
+      syncImPermissionState('chat', message, runtime, pending, options)
+      expect(submittingPermissions.get('chat')).toEqual(new Set(['first', 'second']))
+    }
+    syncImPermissionState('chat', { ...error, inputAttemptId: 'local-first', approvalOutcome: 'uncertain' }, runtime, pending, options)
+    syncImPermissionState('chat', request, runtime, pending, options)
+    syncImPermissionState('chat', error, runtime, pending, options)
+    expect(submit('first')).toBe('submitting')
+    expect(options.requestSyncState).toHaveBeenCalledTimes(1)
+    syncImPermissionState('chat', { ...error, requestId: 'second', rejectedInputAttemptIds: ['local-second'] }, runtime, pending, options)
+    expect([...submittingPermissions.get('chat')!]).toEqual(['first'])
+    expect([...pending.get('chat')!]).toEqual(['first', 'second'])
+    expect(options.onSettled).not.toHaveBeenCalled()
+    expect(sendPermissionResponse).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not use coalesced lists to release an observer or an unnumbered decision', () => {
+    const { runtime, pending } = harness()
+    const submittingPermissions = new Map<string, Set<string>>()
+    const options = { submittingPermissions, requestSyncState: () => true }
+    syncImPermissionState('chat', { type: 'permission_request', requestId: 'first', submitting: true }, runtime, pending, options)
+    expect(submitImPermissionDecision('chat', { requestId: 'second', allowed: false }, pending.get('chat'),
+      submittingPermissions, { sendPermissionResponse: () => true })).toBe('sent')
+    for (const requestId of ['first', 'second']) {
+      syncImPermissionState('chat', {
+        type: 'error', permissionType: 'tool', requestId, approvalOutcome: 'rejected', rejectedInputAttemptIds: ['foreign'],
+      }, runtime, pending, options)
+    }
+    expect(submittingPermissions.get('chat')).toEqual(new Set(['first', 'second']))
   })
 
   it('settles each pending or submitting ID once, only from a valid explicit tool snapshot', () => {

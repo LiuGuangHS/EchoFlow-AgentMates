@@ -7,6 +7,7 @@ import { AdapterHttpClient } from '../../common/http-client.js'
 import { SessionStore } from '../../common/session-store.js'
 import { WsBridge } from '../../common/ws-bridge.js'
 import { AttachmentStore } from '../../common/attachment/attachment-store.js'
+import { TelegramMediaService } from '../media.js'
 import { adapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
 
 // Exercise the registered runtime without binding this shared test process.
@@ -253,6 +254,31 @@ describe('Telegram entrypoint session routing', () => {
       duringDownload = undefined
       forward.mockRestore()
       open.mockRestore()
+    }
+  })
+
+  it.each(['hold', '/stop', '/clear'])('holds %s when access is revoked while restoring the session', async input => {
+    const chatId = nextId++
+    const file = join(directory, 'adapters.json')
+    const original = readFileSync(file)
+    store.set(String(chatId), 'old', project)
+    await text(chatId, '/status')
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('old'))
+    const reuse = spyOn(WsBridge.prototype, 'markActive').mockImplementationOnce(() => {
+      queueMicrotask(() => writeFileSync(file, '{}'))
+    })
+    const forward = spyOn(WsBridge.prototype, 'sendUserMessage')
+    const stop = spyOn(WsBridge.prototype, 'sendStopGeneration')
+    try {
+      await text(chatId, input)
+      expect(readFileSync(file, 'utf8')).toBe('{}')
+      expect(forward).not.toHaveBeenCalled()
+      expect(stop).not.toHaveBeenCalled()
+    } finally {
+      writeFileSync(file, original)
+      stop.mockRestore()
+      forward.mockRestore()
+      reuse.mockRestore()
     }
   })
 
@@ -682,6 +708,49 @@ describe('Telegram entrypoint session routing', () => {
     expect(store.get('704')?.workDir).toBe(project)
   })
 
+  it('requires a plain text Telegram message to consume a pairing code', async () => {
+    const file = join(directory, 'adapters.json')
+    const original = readFileSync(file)
+    const pairing = { code: 'ABC234', createdAt: Date.now(), expiresAt: Date.now() + 60_000 }
+    try {
+      writeFileSync(file, JSON.stringify({ pairing }))
+      await text(nextId++, pairing.code, { userId: 99, photo: true })
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ pairing })
+      await text(nextId++, pairing.code, { userId: 99 })
+      expect(JSON.parse(readFileSync(file, 'utf8')).telegram.pairedUsers[0].userId).toBe(99)
+    } finally {
+      writeFileSync(file, original)
+    }
+  })
+
+  it.each(['delivered', 'rejected'])('keeps a /clear caption out of server command routing for a %s Telegram photo', async outcome => {
+    const chatId = outcome === 'delivered' ? 8971 : 8972
+    const sessionId = 'caption-' + chatId
+    sessionPaths.set(sessionId, project)
+    store.set(String(chatId), sessionId, project)
+    const download = spyOn(TelegramMediaService.prototype, 'downloadFile')
+    if (outcome === 'delivered') download.mockResolvedValue({
+      kind: 'image', name: 'fixture.png', path: join(directory, 'fixture.png'), size: 1, mimeType: 'image/png', buffer: Buffer.from('x'),
+    })
+    else download.mockRejectedValue(new Error('offline fixture'))
+    const logError = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await text(chatId, '/clear', { photo: true })
+      const input = () => messages.filter(item => item.sessionId === sessionId && item.message.type === 'user_message')
+      await eventually(() => expect(input()).toHaveLength(1))
+      const prompt = input()[0]!.message
+      expect(prompt.content).toContain('/clear')
+      expect(prompt.content.trim().startsWith('/')).toBe(false)
+      expect(prompt.attachments?.length ?? 0).toBe(outcome === 'delivered' ? 1 : 0)
+      expect(download).toHaveBeenCalledTimes(1)
+      await text(chatId, '/clear')
+      await eventually(() => expect(input()[1]?.message.content).toBe('/clear'))
+    } finally {
+      logError.mockRestore()
+      download.mockRestore()
+    }
+  })
+
   it('keeps failed-download captions as conversation content and routes permission callbacks', async () => {
     store.set('705', 'old', project)
     await text(705, '/sessions')
@@ -922,6 +991,26 @@ describe('Telegram entrypoint session routing', () => {
       .map(item => item.message)).toEqual([
       { type: 'permission_response', requestId: 'same', requestInstanceId: 'b', allowed: false },
     ]))
+  })
+
+  it('holds both Telegram approval entrypoints after the session binding is replaced', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    broadcast(sessionId, {
+      type: 'permission_request', requestId: 'bound', requestInstanceId: 'first', toolName: 'Read', input: {},
+    })
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('[bound]'))
+    const old = menuButton(chatId, 'permit:bound:yes')
+    const send = spyOn(WsBridge.prototype, 'sendPermissionResponse')
+    try {
+      store.set(String(chatId), sessionId, worktree)
+      await callback(chatId, old, 'rebound')
+      await text(chatId, '/deny bound')
+      expect(send).not.toHaveBeenCalled()
+      expect(apiCalls.find(call => call.payload.callback_query_id === 'rebound')?.payload.text).toContain('已失效')
+    } finally {
+      send.mockRestore()
+    }
   })
 
   it('rejects old Telegram buttons when a new approval reuses the request ID', async () => {

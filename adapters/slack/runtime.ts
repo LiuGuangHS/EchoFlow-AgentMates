@@ -257,7 +257,8 @@ const socket = new SlackSocketMode({
   logPrefix: '[Slack]',
   onEnvelope: (envelope) => {
     if (envelope.type !== 'events_api') return
-    const payload = extractSlackPayload(envelope.payload?.event, { botUserId })
+    const event = envelope.payload?.event
+    const payload = extractSlackPayload(event, { botUserId })
     if (!payload) return
 
     if (adapterMigrationLifecycle.isQuiescing) return
@@ -270,7 +271,7 @@ const socket = new SlackSocketMode({
           displayName: await resolveDisplayName(payload.userId),
           dedupKey: payload.dedupKey,
           text: payload.text,
-          hasAttachments: payload.files.length > 0,
+          hasAttachments: event?.subtype === 'file_share' || Boolean(event?.files?.length),
           loadAttachments: () => collectAttachments(payload.chatId, payload.files),
         })
       } catch (err) {

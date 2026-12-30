@@ -57,8 +57,12 @@ export function hasWhatsAppAuthCandidate(directory: string, expectedAccount: () 
 }
 
 // The caller supplies a stopped, bounded snapshot and verifies its ancestors and byte identities.
-export async function validateWhatsAppAuthDirectory(directory: string, expectedAccountJid: string, { readOnly = false } = {}): Promise<void> {
-  if (!await validateSnapshot(directory, expectedAccountJid, readOnly).catch(() => false)) {
+export async function validateWhatsAppAuthDirectory(
+  directory: string,
+  expectedAccountJid: string,
+  { readOnly = false, allowPreLinkBackup = false } = {},
+): Promise<void> {
+  if (!await validateSnapshot(directory, expectedAccountJid, readOnly, allowPreLinkBackup).catch(() => false)) {
     throw new Error('WhatsApp authentication directory could not be validated')
   }
 }
@@ -92,8 +96,20 @@ export function matchesWhatsAppCredentials(
   return hasSyncKey(`app-state-sync-key-${encodedId}.json`)
 }
 
-async function validateSnapshot(path: string, expectedAccountJid: string, readOnly: boolean): Promise<boolean> {
+// QR pairing may rotate the same device's pre-link state before it has a JID.
+// This backup can accompany a verified login, but cannot recover one.
+export function matchesPreLinkBackup(previous: AuthenticationCreds | undefined, current: AuthenticationCreds): boolean {
+  const identity = previous?.signedIdentityKey?.public
+  return previous?.registered === false && !previous.me && previous.registrationId === current.registrationId &&
+    identity instanceof Uint8Array && identity.length === 32 && current.signedIdentityKey?.public instanceof Uint8Array &&
+    Buffer.from(identity).equals(current.signedIdentityKey.public)
+}
+
+async function validateSnapshot(
+  path: string, expectedAccountJid: string, readOnly: boolean, allowPreLinkBackup: boolean,
+): Promise<boolean> {
   const { BufferJSON, jidNormalizedUser, proto, useMultiFileAuthState } = await import('@whiskeysockets/baileys')
+
   const directory = resolve(path)
   const expected = normalizeAccountJid(expectedAccountJid, jidNormalizedUser)
   if (!expected || !(await lstat(directory)).isDirectory()) return false
@@ -106,12 +122,18 @@ async function validateSnapshot(path: string, expectedAccountJid: string, readOn
     if (!stat.isFile() || stat.nlink !== 1) return false
   }
 
-  const readJson = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'), BufferJSON.reviver)
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  const readJson = async (name: string) =>
+    JSON.parse(decoder.decode(await readFile(join(directory, name))), BufferJSON.reviver)
   const matchesAccount = (creds: AuthenticationCreds) =>
     matchesWhatsAppCredentials(creds, expected, jidNormalizedUser, name => files.has(name))
 
-  if (!matchesAccount(await readJson(credsFile))) return false
-  if (files.has(backupFile) && !matchesAccount(await readJson(backupFile))) return false
+  const primary = await readJson(credsFile)
+  if (!matchesAccount(primary)) return false
+  if (files.has(backupFile)) {
+    const backup = await readJson(backupFile)
+    if (!matchesAccount(backup) && !(allowPreLinkBackup && matchesPreLinkBackup(backup, primary))) return false
+  }
 
   // Baileys can create a missing auth directory. Only use its disk reader on copies.
   const state = readOnly ? undefined : (await useMultiFileAuthState(directory)).state

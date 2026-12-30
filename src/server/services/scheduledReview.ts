@@ -5,7 +5,7 @@ import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { CronTask } from './cronService.js'
 import type { SessionService } from './sessionService.js'
-import { readWorkspaceGit } from './workspaceGit.js'
+import { gitPathKey, readWorkspaceGit } from './workspaceGit.js'
 
 const BATCH_SIZE = 100
 
@@ -18,14 +18,55 @@ export function validateScheduledReview(task: Pick<CronTask, 'review' | 'executi
   }
 }
 
+function sameReviewRange(a: CronTask, b: CronTask): boolean {
+  return a.review?.branch === b.review?.branch && a.review?.startAfter === b.review?.startAfter
+}
+
 export function sameReviewTarget(a: CronTask, b: CronTask): boolean {
   if (!a.review || !b.review) return !a.review && !b.review
-  if (a.review.branch !== b.review.branch || a.review.startAfter !== b.review.startAfter) return false
+  if (!sameReviewRange(a, b)) return false
   if (a.execution?.kind === 'session' || b.execution?.kind === 'session') {
     return a.execution?.kind === 'session' && b.execution?.kind === 'session' &&
       a.execution.targetSessionId === b.execution.targetSessionId
   }
   return a.folderPath === b.folderPath && a.sourceSessionId === b.sourceSessionId
+}
+
+type ReviewSessions = Pick<SessionService, 'getSessionWorkDir' | 'getSessionLaunchInfo'>
+
+async function reviewDirectory(task: CronTask, sessions: ReviewSessions) {
+  const folder = task.execution?.kind === 'session'
+    ? await sessions.getSessionWorkDir(task.execution.targetSessionId)
+    : task.folderPath || (task.sourceSessionId && (await sessions.getSessionLaunchInfo(task.sourceSessionId))?.workDir)
+  if (!folder || !isAbsolute(folder)) throw new Error('Scheduled review workspace is unavailable')
+  return realpath(folder)
+}
+
+async function reviewRepository(task: CronTask, sessions: ReviewSessions) {
+  const cwd = await reviewDirectory(task, sessions)
+  const result = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+  const common = result.stdout.replace(/\r?\n$/, '')
+  if (result.code || result.truncated || !isAbsolute(common)) throw new Error('Cannot resolve review repository')
+  return gitPathKey(await realpath(common))
+}
+
+// A cursor follows the local branch across sessions and linked worktrees.
+// Only edit-time progress can travel. Dispatch still requires the exact target.
+export async function sameReviewScope(current: CronTask, candidate: CronTask): Promise<boolean> {
+  if (sameReviewTarget(current, candidate)) return true
+  const state = current.reviewState
+  if (!sameReviewRange(current, candidate) || state?.pending || state?.blocked ||
+      (!state?.cursor && !state?.firstCommit)) return false
+  const { sessionService } = await import('./sessionService.js')
+  try {
+    const [before, after] = await Promise.all([
+      reviewRepository(current, sessionService),
+      reviewRepository(candidate, sessionService),
+    ])
+    return before === after
+  } catch {
+    throw new ApiError(503, 'Cannot verify the scheduled review repositories. Check both workspaces before changing the target.', 'SCHEDULED_TASK_UNAVAILABLE')
+  }
 }
 
 type ReviewPlan =
@@ -75,16 +116,12 @@ async function firstParent(workDir: string, head: string): Promise<string | unde
 
 export async function prepareScheduledReview(
   task: CronTask,
-  sessions: Pick<SessionService, 'getSessionWorkDir' | 'getSessionLaunchInfo'>,
+  sessions: ReviewSessions,
 ): Promise<ReviewPlan> {
   validateScheduledReview(task)
   if (!task.review || isMobileSidecar()) throw new Error('Git review requires a desktop session')
   const { branch, startAfter } = task.review
-  const folder = task.execution?.kind === 'session'
-    ? await sessions.getSessionWorkDir(task.execution.targetSessionId)
-    : task.folderPath || (task.sourceSessionId && (await sessions.getSessionLaunchInfo(task.sourceSessionId))?.workDir)
-  if (!folder || !isAbsolute(folder)) throw new Error('Scheduled review workspace is unavailable')
-  const workDir = await realpath(folder)
+  const workDir = await reviewDirectory(task, sessions)
   // show-ref --verify uses exactly this local ref. A tag, a remote or a ref
   // named like a revision must never silently stand in for a missing branch.
   const ref = await git(workDir, ['show-ref', '--verify', '--hash', 'refs/heads/' + branch])

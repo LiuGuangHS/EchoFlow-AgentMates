@@ -1,24 +1,24 @@
 ---
 title: Feishu Integration
 nav_title: Feishu
-description: Scan a QR code in Settings to create a Feishu bot, then drive Desktop sessions from a private chat with card-based approval.
+description: Use the Feishu tab for both Feishu (飞书) and Lark. Scan to create a bot, manage desktop sessions in a private chat, and approve requests with cards.
 order: 1
 ---
 
 # Feishu Integration
 
-Best for teams already on Feishu: select **Scan to Create** in Settings, scan with Feishu, and the bot is created with its App ID and App Secret stored locally. Permission requests arrive as interactive cards you can tap, and common commands can be exposed as a bot menu. It handles private (`p2p`) chats only, and changing the bot menu means publishing a new version in the developer console.
+Feishu and Lark share the **Feishu** tab. For international tenants, setup switches to Lark automatically after you confirm the QR scan. The bot handles private (`p2p`) chats only. You can approve requests on interactive cards and add common commands to the bot menu. Publish a new version in the developer console after editing the menu.
 
 ## Create the bot by scanning
 
 1. Open **Settings → IM Adapters** and select the **Feishu** tab.
 2. Select **Scan to Create**. A QR code appears.
-3. Scan it with Feishu. The confirmation page arrives pre-filled with the bot's name, description, and exactly the scopes, event subscriptions, and card callback this adapter calls — nothing extra is requested.
-4. On confirmation the App ID and App Secret are written to `adapters.json` in the host's active data directory and the adapter restarts.
+3. Scan as prompted. The confirmation page prefills the bot's name and description and requests only the scopes, event subscriptions, and card callback the adapter uses.
+4. On confirmation the host saves the App ID and App Secret in `adapters.json` in its active data directory. Check that the Feishu channel is online before pairing.
 
 The code is valid for 10 minutes; generate a new one if it lapses. Once bound, the button becomes **Scan Again** and an **Unbind Feishu bot** button appears next to it.
 
-Scanning only ever **creates** a new bot; it never binds an existing one, which would let this flow quietly rewrite the callback configuration of a bot you already run.
+Scanning **creates a new bot**. Feishu assigns a different `open_id` for each app, so a successful rescan clears both pairings and allowed users for Feishu. To reuse an existing bot, enter its credentials by hand.
 
 Leave **Encrypt Key** and **Verification Token** empty: messages travel over the WebSocket connection, which does not use them.
 
@@ -48,11 +48,11 @@ A bot created by scanning needs none of this — its credentials are already sto
 4. Enable **Streaming Card Mode** if you want long replies to update one card in place.
 5. Select **Save**.
 
-**Allowed Users** can stay empty. When it is, only paired accounts are accepted, which is usually what you want.
+When **Allowed Users** is empty, only paired accounts have access. Changing app credentials by hand keeps both lists. Check that their entries belong to the current app.
 
 ## Pair your account
 
-At the top of the page, under **Pairing**, select **Generate Code**. The six-character code is written to local configuration immediately — no separate save.
+Authorized accounts can chat directly. To pair another account, select **Generate Code** under **Pairing** at the top of the page. The six-character code takes effect immediately.
 
 Send any message to your new bot in Feishu, then send the code when prompted. Once pairing is confirmed you can talk to EchoFlow AgentMates directly.
 
@@ -71,13 +71,13 @@ Alongside the menu buttons, these work in the chat box at any time:
 
 ## Approval and reply behavior
 
-Permission requests arrive as interactive cards. Selecting allow or deny returns the result to the pending Desktop session.
+Feishu tries an interactive card first. If the card fails to send, follow the text prompt. After choosing an option, wait for the host to confirm. A request resolved on another device needs no further action.
 
 Normal replies use Feishu post messages. Streaming output prefers patching the same message, and long completed text is split to respect platform limits.
 
 ## Development
 
-Packaged Desktop starts the sidecar automatically. Run it by hand only when working from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -97,13 +97,13 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **Scanning does nothing.** The flow runs on `accounts.feishu.cn`; confirm your machine can reach it. International (Lark) tenants switch to `accounts.larksuite.com` automatically after confirmation — there is nothing to change by hand.
 
-**The code reports as expired.** It is valid for 10 minutes; select **Scan Again** for a new one.
+**The code reports as expired.** The QR code is valid for 10 minutes. Generate a new one if it expires.
 
 **No messages arrive.** Confirm the app is published — menu edits require a new version — and that the conversation is a private chat rather than a group.
 
-**Card buttons do nothing.** The card action capability usually did not ship with the published version. Publish again from the developer console.
+**Card buttons do nothing.** Check the approval status in the original session first. If the request is still pending, check the developer console to see whether the published version includes the card callback.
 
-**Still unauthorized.** Check that the code is within its 60-minute window, that it is the current one, and that the account now appears under **Paired Users** in Desktop.
+**Still unauthorized.** Check **Paired Users** and **Allowed Users** for the current app. If you need to pair, send the latest code in a private chat within 60 minutes.
 
 **Session not restored after a restart.** Check that the original session still exists and that the host can read and write `adapter-sessions.json` in its active data directory. If prompted to select a session after upgrading, use `/sessions` and then `/resume <number>`.
 

@@ -464,6 +464,129 @@ test('a socket reconnect drops a stale completion and delivers the next turn on 
   }
 })
 
+test.each(['same', 'continued', 'empty', 'partial', 'reordered', 'stop', 'switch', 'late receipt'])(
+  'IM reconnect ownership DingTalk restores only unsubmitted text for the same ordered turn (%s)', async scenario => {
+    const peers: Bun.ServerWebSocket<{ sessionId: string }>[] = []
+    const inputs: [string, string][] = []
+    const stops: unknown[] = []
+    const server = Bun.serve<{ sessionId: string }>({
+      hostname: '127.0.0.1', port: 0,
+      fetch(request, current) {
+        const sessionId = new URL(request.url).pathname.slice('/ws/'.length)
+        if (current.upgrade(request, { data: { sessionId } })) return
+        return new Response(null, { status: 404 })
+      },
+      websocket: {
+        open(socket) { peers.push(socket) },
+        message(socket, raw) {
+          const message = JSON.parse(String(raw))
+          if (message.type === 'user_message') inputs.push([socket.data.sessionId, message.content])
+          if (message.type === 'stop_generation') stops.push(message.target)
+        },
+      },
+    })
+    const send = (frame: object) => peers.at(-1)!.send(JSON.stringify(frame))
+    // Even a dropped final frame must reach the next marker in the bridge's handler queue.
+    const through = async (model: string) => {
+      send({ type: 'system_notification', subtype: 'init', data: { model } })
+      await waitFor(() => runtime.getRuntimeState(chatId).model === model, model)
+    }
+    const ask = (text: string) => runtime.handleRobotMessage(dmMessage(text) as any)
+    const receipt = Promise.withResolvers<Response>()
+    const openSnapshot = (sessionId: string, messageUuids: string[]) => {
+      expect(peers.at(-1)!.data.sessionId).toBe(sessionId)
+      expect(runtime.bridge.getSessionId(chatId)).toBe(sessionId)
+      expect(runtime.sessionStore.get(chatId)?.sessionId).toBe(sessionId)
+      send({ type: 'connected', sessionId, stopTurnId: messageUuids.at(-1) ?? null })
+      send({ type: 'browser_activity', sessionId, activities: [] })
+      send({ type: 'input_turn_snapshot', messageUuids })
+      send({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: messageUuids.length > 0 })
+    }
+    const ids = ['A', 'B']
+    const snapshots: Record<string, string[]> = {
+      same: ids, continued: ids, partial: ['B'], reordered: ['B', 'A'],
+    }
+    const snapshot = snapshots[scenario] ?? []
+    try {
+      runtime.bridge.destroy()
+      runtime.dedup.destroy()
+      process.env.ADAPTER_SERVER_URL = `ws://127.0.0.1:${server.port}`
+      runtime = await import(`../../dingtalk/runtime.ts?ownership=${encodeURIComponent(root)}`)
+      override = call => {
+        if (call.path === '/api/sessions' && call.method === 'POST') return Response.json({ sessionId: 'sess-2' })
+        if (call.path.startsWith('/api/sessions/sess-')) return Response.json({ workDir: root, permissionMode: 'default' })
+        if (call.path.startsWith('/api/')) return Response.json({ ok: true })
+        if (scenario === 'late receipt' && call.body?.isFinalize && call.body.content === 'before') return receipt.promise
+      }
+      runtime.sessionStore.set(chatId, 'sess-1', root)
+      await ask('/status')
+      openSnapshot('sess-1', [])
+      await through('ready')
+      await ask('first question')
+      await waitFor(() => inputs.length === 1, 'first DingTalk input')
+      send({ type: 'status', sessionId: 'sess-1', state: 'streaming', stopTurnId: 'B' })
+      send({ type: 'input_turn_start', messageUuids: ids })
+      send({ type: 'user_message_replay', messageUuid: 'B', content: 'first question' })
+      send({ type: 'content_delta', text: 'before' })
+      await through('buffered')
+      expect(cardCalls()).toEqual([])
+      if (scenario === 'stop') {
+        await ask('/stop')
+        await waitFor(() => stops.length === 1, 'targeted DingTalk stop')
+        expect(stops).toEqual([{ sessionId: 'sess-1', turnId: 'B' }])
+        send({ type: 'stop_accepted' })
+        await through('stopping')
+      }
+      if (scenario === 'late receipt') {
+        send({ type: 'message_complete' })
+        await waitFor(() => finalFrames().length === 1, 'submitted answer')
+      }
+
+      const previous = runtime.bridge.getSessionSignal(chatId)!
+      peers[0]!.close(1012, 'fixture disconnect')
+      await waitFor(() => previous.aborted, 'old DingTalk socket closed')
+      if (scenario === 'switch') await ask('/new')
+      else if (scenario !== 'same') runtime.bridge.connectSession(chatId, 'sess-1')
+      await waitFor(() => peers.length === 2 && runtime.bridge.isSessionOpen(chatId), 'replacement DingTalk socket')
+      const sessionId = scenario === 'switch' ? 'sess-2' : 'sess-1'
+      openSnapshot(sessionId, snapshot)
+      await through('reconciled')
+      if (!snapshot.length) {
+        await ask('next question')
+        await waitFor(() => inputs.length === 2, 'next DingTalk input')
+        send({ type: 'input_turn_start', messageUuids: ['C'] })
+      }
+      if (scenario !== 'same') send({ type: 'content_delta', text: 'after' })
+      if (scenario === 'late receipt') {
+        await through('next reply buffered')
+        let released = false
+        receipt.resolve(new Response(new ReadableStream({ cancel() { released = true } })))
+        await waitFor(() => released, 'late receipt body released')
+      }
+      send({ type: 'message_complete' })
+      send({ type: 'message_complete' })
+      await through('completed')
+      const expected: Record<string, string[]> = {
+        same: ['before'], continued: ['beforeafter'], 'late receipt': ['before', 'after'],
+      }
+      expect(finalFrames().map(call => call.body.content)).toEqual(expected[scenario] ?? ['after'])
+      expect(webhookTexts().some(text => /before|after/.test(text))).toBe(false)
+      expect(inputs).toEqual(snapshot.length
+        ? [['sess-1', 'first question']]
+        : [['sess-1', 'first question'], [sessionId, 'next question']])
+      if (scenario === 'late receipt') {
+        await ask('/status')
+        expect(webhookTexts().at(-1)).toContain(finalFrames()[0]!.body.outTrackId)
+        expect(webhookTexts().at(-1)).not.toContain(finalFrames()[1]!.body.outTrackId)
+      }
+    } finally {
+      receipt.resolve(Response.json({}))
+      runtime.bridge.destroy()
+      await server.stop(true)
+    }
+  },
+)
+
 test('a process exit during final submission leaves a checkable receipt after restart without replay', async () => {
   bindOpenSession()
   const child = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--eval', `

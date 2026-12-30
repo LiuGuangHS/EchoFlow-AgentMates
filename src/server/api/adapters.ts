@@ -28,7 +28,8 @@ import {
   pollWhatsAppLoginWithQr,
   startWhatsAppLoginWithQr,
 } from '../../../adapters/whatsapp/protocol.js'
-import { isWhatsAppAuthFile } from '../../../adapters/whatsapp/storageAdoption.js'
+import { whatsAppDirectoryId as directoryId, withWhatsAppAuthLock } from '../../../adapters/whatsapp/session.js'
+import { isWhatsAppAuthFile, validateWhatsAppAuthDirectory } from '../../../adapters/whatsapp/storageAdoption.js'
 import { isAdapterPlatform, loadConfig } from '../../../adapters/common/config.js'
 import { QrSessions, readQrJson } from '../../../adapters/common/qr-sessions.js'
 import {
@@ -64,6 +65,7 @@ type WhatsAppLogin = {
   targetDir: string
   targetStamp?: string
   accountJid: string
+  bindingId?: string
   sessionKey?: string
   polling?: boolean
 }
@@ -139,16 +141,15 @@ function assertSafeManagedWhatsAppAuthDirs(...directories: string[]): void {
   }
 }
 
-function directoryId(directory: string): string | undefined {
-  const stat = lstatSync(directory, { bigint: true, throwIfNoEntry: false })
-  if (stat?.isDirectory()) return `${stat.dev}:${stat.ino}`
-}
-
 function whatsAppTargetStamp(directory: string): string | undefined {
   const id = directoryId(directory)
   if (!id) return
-  const file = lstatSync(path.join(directory, 'creds.json'), { bigint: true, throwIfNoEntry: false })
-  return file ? `${id}:${file.ino}:${file.ctimeNs}:${file.size}` : id
+  // A backup may be the only surviving login during a Baileys rotation.
+  const stamp = (name: string) => {
+    const file = lstatSync(path.join(directory, name), { bigint: true, throwIfNoEntry: false })
+    return file ? `${file.ino}:${file.ctimeNs}:${file.size}` : ''
+  }
+  return [id, stamp('creds.json'), stamp('creds.json.bak')].join('|')
 }
 
 async function containsOnlyAuthFiles(directory: string): Promise<boolean> {
@@ -173,34 +174,46 @@ export async function cleanupStaleWhatsAppLoginDirectories(): Promise<void> {
     const stat = await fs.lstat(fullPath, { bigint: true }).catch(() => null)
     if (!stat?.isDirectory()) continue
     if (now - Number(stat.mtimeMs) > WHATSAPP_STAGING_TTL_MS) {
-      await removeManagedWhatsAppDir(fullPath, `${stat.dev}:${stat.ino}`)
+      await removeManagedWhatsAppDir(fullPath, `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`)
     }
   }
 }
 
 cleanupStaleWhatsAppLoginDirectories().catch(() => {})
 
-async function changeWhatsAppAuth(targetDir: string, persist: () => Promise<void>, login?: WhatsAppLogin): Promise<void> {
+async function changeWhatsAppAuth(
+  targetDir: string,
+  persist: () => Promise<void>,
+  login?: WhatsAppLogin & { linkedAccountJid: string },
+): Promise<void> {
   assertSafeManagedWhatsAppAuthDirs(targetDir)
   const targetStamp = whatsAppTargetStamp(targetDir)
   if (targetStamp && !await containsOnlyAuthFiles(targetDir)) {
     throw ApiError.conflict('WhatsApp directory contains unrelated files')
   }
+  let stagingStamp: string | undefined
   if (login) {
     const current = loadConfig().whatsapp
     assertSafeManagedWhatsAppAuthDirs(login.stagingDir)
-    if (current.authDir !== targetDir || current.accountJid !== login.accountJid || login.targetStamp !== targetStamp ||
-        directoryId(login.stagingDir) !== login.stagingId || !await containsOnlyAuthFiles(login.stagingDir)) {
+    if (current.authDir !== targetDir || current.accountJid !== login.accountJid || current.bindingId !== login.bindingId ||
+        login.targetStamp !== targetStamp ||
+        directoryId(login.stagingDir) !== login.stagingId) {
       throw ApiError.conflict('WhatsApp login directory or account changed')
     }
-    if (!lstatSync(path.join(login.stagingDir, 'creds.json')).isFile()) throw ApiError.internal('Incomplete WhatsApp credentials')
+    stagingStamp = whatsAppTargetStamp(login.stagingDir)
+    try {
+      await validateWhatsAppAuthDirectory(login.stagingDir, login.linkedAccountJid, {
+        readOnly: true, allowPreLinkBackup: true,
+      })
+    } catch {
+      throw ApiError.conflict('WhatsApp login credentials are incomplete or changed')
+    }
   } else {
     const fallback = getDefaultManagedWhatsAppAuthDir()
     assertSafeManagedWhatsAppAuthDirs(fallback)
     if (targetDir !== fallback && directoryId(fallback) && (await fs.readdir(fallback)).length) {
       throw ApiError.conflict('Another WhatsApp account occupies the default directory')
     }
-    await cancelWhatsAppLogin(targetDir)
   }
   assertSafeManagedWhatsAppAuthDirs(targetDir)
   if (targetStamp !== whatsAppTargetStamp(targetDir)) {
@@ -211,16 +224,24 @@ async function changeWhatsAppAuth(targetDir: string, persist: () => Promise<void
   let activated = false
   try {
     if (login) {
+      assertSafeManagedWhatsAppAuthDirs(login.stagingDir)
+      if (!stagingStamp || whatsAppTargetStamp(login.stagingDir) !== stagingStamp) {
+        throw ApiError.conflict('WhatsApp login directory changed')
+      }
       await fs.rename(login.stagingDir, targetDir)
       activated = true
+      if (whatsAppTargetStamp(targetDir) !== stagingStamp) throw ApiError.conflict('WhatsApp login directory changed')
     }
     await persist()
-  } catch {
+  } catch (error) {
     if (login && activated) await fs.rename(targetDir, login.stagingDir)
     if (targetStamp) await fs.rename(backupDir, targetDir)
+    if (error instanceof ApiError) throw error
     throw ApiError.internal('Failed to update WhatsApp authentication')
   }
-  if (targetStamp) {
+  // Activation can still be followed by a disconnect. Only an explicit unbind
+  // authorizes deleting the prior account's files.
+  if (targetStamp && !login) {
     try {
       assertSafeManagedWhatsAppAuthDirs(backupDir)
       if (whatsAppTargetStamp(backupDir) === targetStamp && await containsOnlyAuthFiles(backupDir)) {
@@ -296,11 +317,10 @@ function readPairedUsers(value: unknown, label: string): PairedUser[] {
   }
   return value.map((item, index) => {
     const user = requireRecord(item, `${label}[${index}]`)
-    assertKnownKeys(user, ['userId', 'displayName', 'pairedAt'], `${label}[${index}]`)
     const userId = readPairedUserId(user.userId, `${label}[${index}]`)
-    const pairedAt = readPairedAt(user.pairedAt, `${label}[${index}]`)
-    const displayName = readString(user.displayName, `${label}[${index}].displayName`, 1_024)
-    return { userId, displayName, pairedAt }
+    if ('pairedAt' in user) readPairedAt(user.pairedAt, `${label}[${index}]`)
+    if ('displayName' in user) readString(user.displayName, `${label}[${index}].displayName`, 1_024)
+    return { ...user, userId }
   })
 }
 
@@ -716,7 +736,7 @@ export async function handleAdaptersApi(
       const body = await req.json().catch(() => {
         throw ApiError.badRequest('Request body must be valid JSON')
       })
-      await adapterService.updateConfig(parseAdapterConfigPatch(body))
+      await adapterService.updateSettings(parseAdapterConfigPatch(body))
       const config = await adapterService.getConfig()
       return Response.json(config)
     }
@@ -1022,7 +1042,7 @@ async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<
     const stagingId = directoryId(stagingDir)
     if (!stagingId) throw ApiError.conflict('WhatsApp staging directory changed')
     const login: WhatsAppLogin = {
-      stagingDir, stagingId, targetDir, targetStamp, accountJid: config.whatsapp.accountJid,
+      stagingDir, stagingId, targetDir, targetStamp, accountJid: config.whatsapp.accountJid, bindingId: config.whatsapp.bindingId,
     }
     whatsappLogin = login
     try {
@@ -1060,8 +1080,9 @@ async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<
               throw ApiError.badRequest('Invalid WhatsApp login result')
             }
             await adapterService.updateConfig({
-              whatsapp: { accountJid: result.accountJid, authDir: login.targetDir, pairedUsers: [] },
-            }, (_, persist) => changeWhatsAppAuth(login.targetDir, persist, login))
+              whatsapp: { accountJid: result.accountJid, bindingId: crypto.randomUUID(), authDir: login.targetDir, pairedUsers: [] },
+            }, (_, persist) => withWhatsAppAuthLock(login.targetDir, () =>
+              changeWhatsAppAuth(login.targetDir, persist, { ...login, linkedAccountJid: result.accountJid })))
           } finally {
             await discardWhatsAppLogin(login)
           }
@@ -1082,32 +1103,64 @@ async function handleWhatsAppAdaptersApi(req: Request, tail: string[]): Promise<
   }
 
   if (req.method === 'POST' && tail[0] === 'unbind') {
-    const revoked = revokeWhatsAppLogin()
+    const version = whatsappVersion
     return queueWhatsAppChange(async () => {
-      if (revoked) await discardWhatsAppLogin(revoked)
-      return unbindWhatsApp()
+      const body = await req.json().catch(() => null)
+      if (!isRecord(body) || typeof body.accountJid !== 'string' || !body.accountJid.trim() ||
+          (body.bindingId !== null && (typeof body.bindingId !== 'string' || !body.bindingId.trim()))) {
+        throw ApiError.conflict('WhatsApp confirmation required. Update the client, refresh settings and confirm again.')
+      }
+      const confirmed: WhatsAppConfirmation = {
+        accountJid: body.accountJid,
+        bindingId: typeof body.bindingId === 'string' ? body.bindingId : null,
+      }
+      if (whatsappLogin && version === whatsappVersion) {
+        // Revoke only a confirmed pending scan, even when saving the unbind later fails.
+        assertWhatsAppBinding((await adapterService.getRawConfig()).whatsapp, confirmed)
+        if (version === whatsappVersion) {
+          const revoked = revokeWhatsAppLogin()
+          if (revoked) await discardWhatsAppLogin(revoked)
+        }
+      }
+      return unbindWhatsApp(confirmed)
     })
   }
 
   throw new ApiError(404, 'Unknown WhatsApp adapter endpoint', 'NOT_FOUND')
 }
 
-async function unbindWhatsApp(): Promise<Response> {
+type WhatsAppConfirmation = { accountJid: string; bindingId: string | null }
+
+function assertWhatsAppBinding(current: AdapterFileConfig['whatsapp'], confirmed: WhatsAppConfirmation) {
+  if (current?.accountJid !== confirmed.accountJid || (current.bindingId ?? null) !== confirmed.bindingId) {
+    throw ApiError.conflict('WhatsApp binding changed. Refresh settings and confirm again.')
+  }
+}
+
+async function unbindWhatsApp(confirmed: WhatsAppConfirmation): Promise<Response> {
   await adapterService.updateConfig({
     whatsapp: {
       accountJid: undefined,
+      bindingId: undefined,
       authDir: getDefaultManagedWhatsAppAuthDir(),
       pairedUsers: [],
       allowedUsers: [],
     },
-  }, (current, persist) => {
-    const configuredAuthDir = process.env.WHATSAPP_AUTH_DIR || current?.authDir || getDefaultManagedWhatsAppAuthDir()
-    const authDir = path.resolve(expandTilde(readString(configuredAuthDir, 'whatsapp.authDir', MAX_PATH_LENGTH).trim() || getDefaultManagedWhatsAppAuthDir()))
-    const relocated = relocateManagedStoragePath(authDir, 'whatsapp.authDir')
+  }, async (current, persist) => {
+    assertWhatsAppBinding(current, confirmed)
+    const resolveDir = (value: string) => {
+      const authDir = path.resolve(expandTilde(readString(value, 'whatsapp.authDir', MAX_PATH_LENGTH).trim() || getDefaultManagedWhatsAppAuthDir()))
+      return relocateManagedStoragePath(authDir, 'whatsapp.authDir')
+    }
+    const stored = resolveDir(current?.authDir || getDefaultManagedWhatsAppAuthDir())
+    const relocated = process.env.WHATSAPP_AUTH_DIR?.trim() ? resolveDir(process.env.WHATSAPP_AUTH_DIR) : stored
     if (!isManagedWhatsAppAuthDir(relocated)) return persist()
+    if (stored !== relocated) throw ApiError.conflict('WhatsApp directory changed. Refresh settings and confirm again.')
     if (path.basename(relocated).startsWith('.')) throw ApiError.conflict('Reserved WhatsApp directory')
     assertSafeManagedWhatsAppAuthDirs(relocated)
-    return changeWhatsAppAuth(resolveManagedStoragePath(relocated, 'whatsapp.authDir'), persist)
+    const target = resolveManagedStoragePath(relocated, 'whatsapp.authDir')
+    await cancelWhatsAppLogin(target)
+    return withWhatsAppAuthLock(target, () => changeWhatsAppAuth(target, persist))
   })
   return Response.json(await adapterService.getConfig())
 }

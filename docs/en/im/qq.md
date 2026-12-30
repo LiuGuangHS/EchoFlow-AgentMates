@@ -16,21 +16,19 @@ Limits: private (C2C) chats only, no groups or guilds; permission approval is a 
 1. Open **Settings → IM Adapters** and switch to the **QQ** tab.
 2. Select **Scan to Bind**. A QR code appears.
 3. Scan it with the QQ mobile app and confirm the authorization.
-4. On success the AppID and AppSecret are written to `adapters.json` in the host's active data directory and the adapter restarts.
+4. The host saves the AppID and AppSecret in `adapters.json` in its active data directory. Check that the QQ channel is online before pairing.
 
-The code rotates on its own when it expires, and the image on screen refreshes with it. Once bound, the button becomes **Scan Again** and an **Unbind bot account** button appears next to it.
+Scan the latest QR code on the page. If it expires, generate a new one. After binding, the page shows **Scan Again** and **Unbind bot account**.
 
-This step only gives the Desktop app the bot's credentials. It does **not** authorize anyone — that is what pairing below decides.
+QQ assigns each sender an `openid` specific to the bot. A successful rescan clears both QQ user lists. Authorize senders again for the current bot.
 
 ## Pairing
 
-Back at the top of the page, under **Pairing**, select **Generate Code** to get a six-character code. This takes effect immediately; no **Save** is needed.
+Authorized senders can chat directly. For manual access, enter the current bot’s `openid` values for the senders in **Allowed Users**, separate them with commas, and select **Save**. QQ numbers won't work here.
 
-Send that code to the newly authorized bot in a private QQ chat. Once pairing is confirmed, anything you type goes to EchoFlow AgentMates.
+To pair a sender, select **Generate Code** under **Pairing** at the top of the page. From the sender's account, send the six-character code privately to the QQ bot. Start chatting once pairing is confirmed.
 
 A code is valid for 60 minutes, works once, and is invalidated the moment a new one is generated. Five failed attempts within five minutes trigger rate limiting.
-
-**Allowed Users** can stay empty, in which case only paired accounts can use the bot. To allow known accounts directly, enter their QQ `openid` values separated by commas. A QQ `openid` is a per-bot identifier, not a QQ number.
 
 ## Supported commands
 
@@ -40,11 +38,11 @@ A code is valid for 60 minutes, works once, and is invalidated the moment a new 
 - `/new` or `新会话` — start a fresh session, optionally with an index, name, or absolute path
 - `/clear` or `清空` — clear the context, keep the project binding
 - `/stop` or `停止` — stop the current turn
-- Permission approval: reply `1` to allow once, `2` to allow for the session, `3` to deny; `/allow <id>`, `/always <id>`, and `/deny <id>` work too
+- Approvals — `/allow <id>` (`1`) allows once, `/always <id>` (`2`, when offered) allows matching requests for this session, and `/deny <id>` (`3`) denies. Use a number alone only when one request is pending.
 
 ## How messages look
 
-Replies use QQ stream messages (`stream_messages`): one message refreshes as the answer is generated, then settles. That API is private-chat only; if a turn has no usable reply anchor, the adapter falls back to ordinary chunked messages instead of dropping content.
+QQ private chats use stream messages (`stream_messages`) to update a reply in place. If the bot cannot link the reply to the original message or streaming breaks, it tries to send the remaining text as ordinary messages.
 
 A typing indicator is sent while the agent is thinking or running tools. Inbound images and files are downloaded into the host's data directory under `im-downloads/qq/` and forwarded as attachments; voice notes use QQ's own transcript rather than downloading the audio. Local images referenced in the Agent's output (restricted to the current session's working directory) are uploaded and sent as separate image messages.
 
@@ -58,7 +56,7 @@ The adapter accepts only paired or allow-listed private chats, and project listi
 
 ## Running it locally
 
-Release builds start the adapter as a sidecar automatically. Manual startup is only needed when running from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -78,9 +76,9 @@ export ADAPTER_SERVER_URL="ws://127.0.0.1:3456"
 
 **The QR code never appears.** Scanning goes through the QQ Open Platform; confirm your machine can reach it. The request times out after 20 seconds, so try again.
 
-**Scanned successfully but the bot stays silent.** Confirm the Desktop app is still running and that the **QQ** tab shows an AppID. Credentials are written the moment the scan succeeds, and the adapter restarts on its own.
+**Scanned successfully but the bot stays silent.** Check the AppID on the **QQ** tab and the sender's access. Verify that the QQ channel is online on the host.
 
-**Messages report "unauthorized".** Check that a pairing code was generated, that it is still inside its 60-minute window, and that you sent the current one.
+**Messages report "unauthorized".** Check **Paired Users** and **Allowed Users** for the sender. If pairing is needed, use the latest valid code.
 
 **Mentioning the bot in a group does nothing.** That is intended: only private chats are handled. Pairing authorizes one person, and answering in a group would extend that authorization to everyone in it.
 

@@ -9,8 +9,11 @@ import { migrationMaintenance } from '../migrationMaintenance.js'
 import { adapterService, type AdapterFileConfig } from './adapterService.js'
 import { CronScheduler, type TaskRun } from './cronScheduler.js'
 import { CronService, type TaskNotificationConfig } from './cronService.js'
-import { sendTaskNotification } from './notificationService.js'
-import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipts } from './scheduledTaskReceipts.js'
+import { captureTaskReminders, sendTaskNotification } from './notificationService.js'
+import {
+  claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipts, scheduledTaskRunId,
+  type ScheduledReminder,
+} from './scheduledTaskReceipts.js'
 
 const run: TaskRun = {
   id: 'run-1', taskId: 'task-1', taskName: 'private-task', startedAt: '2026-01-01T01:00:00Z',
@@ -25,6 +28,7 @@ const requests: { url: string; init: RequestInit; body: Record<string, unknown> 
 type DeliveryStep = 'chat' | 'token' | 'card'
 let firstReply: Partial<Record<DeliveryStep, Response | Error>> = {}
 let configAfter: Partial<Record<DeliveryStep, unknown>> = {}
+let interruptAfter: Partial<Record<DeliveryStep, AbortController>> = {}
 const logs: string[] = []
 const restores: (() => void)[] = []
 let root: string
@@ -44,6 +48,7 @@ beforeEach(async () => {
       await configure(configAfter[step])
       delete configAfter[step]
     }
+    interruptAfter[step]?.abort()
     const reply = firstReply[step]
     delete firstReply[step]
     if (reply instanceof Error) throw reply
@@ -62,6 +67,7 @@ afterEach(async () => {
   logs.length = 0
   firstReply = {}
   configAfter = {}
+  interruptAfter = {}
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, savedEnv)
   await rm(root, { recursive: true, force: true })
@@ -240,6 +246,254 @@ describe('scheduled IM recipients', () => {
     await sendTaskNotification(run, { enabled: true, channels: ['telegram', 'feishu'] })
     expect(requests).toHaveLength(0)
     expect(logs.join(' ')).toMatch(/config/i)
+    expect(logs.join(' ')).not.toContain('private-')
+  })
+})
+
+describe('scheduled reminder receipts', () => {
+  const notification: TaskNotificationConfig = { enabled: true, channels: ['telegram', 'telegram'] }
+  const cards: TaskNotificationConfig = { enabled: true, channels: ['feishu'] }
+  // Stored v1 recipient tags for the two allowed Telegram users in run-1.
+  const first = '135cbcd20058af022c8dcc88d0cc8b2dcef634f340ed4671f49441d03361c725'
+  const second = '93902e62d45dcbec5f46c3d19c1bf8fbf8fe6bcbbc8526caf69d7d5ea91289b0'
+
+  it('captures only deduplicated run-bound recipients and resumes a mixed receipt from disk', async () => {
+    const both: TaskNotificationConfig = { enabled: true, channels: ['desktop', 'feishu', 'telegram', 'feishu'] }
+    const original = {
+      feishu: { ...feishu, domain: 'lark', allowedUsers: ['private-open-id', 'private-peer'] },
+      telegram: { ...telegram, pairedUsers: [{ userId: '701' }], allowedUsers: [701, 702, 702] },
+    }
+    await configure(original)
+    const occurrenceId = 'manual:' + run.taskId + ':fixture'
+    const runId = scheduledTaskRunId(occurrenceId)
+    const completed = { ...run, id: runId, occurrenceId, scheduledFor: run.startedAt, completedAt: run.startedAt }
+    const claim = {
+      version: 1 as const, taskId: run.taskId, taskRevision: 1, occurrenceId, runId, admitted: true,
+      scheduledFor: run.startedAt, claimedAt: run.startedAt, ownerPid: process.pid, state: 'claimed' as const,
+      snapshot: { taskName: run.taskName, prompt: run.prompt, createdAt: 1 },
+    }
+    expect(await claimScheduledTaskReceipt(claim)).toBe(true)
+    const reminders = await captureTaskReminders(runId, both)
+    expect(reminders.map(item => item.channel)).toEqual(['feishu', 'feishu', 'telegram', 'telegram'])
+    expect(reminders.every(item => item.state === 'pending' && /^[a-f0-9]{64}$/.test(item.recipient))).toBe(true)
+    expect(JSON.stringify(reminders)).not.toContain('private-')
+    expect(await captureTaskReminders('other-run', both)).not.toEqual(reminders)
+    expect(requests).toHaveLength(0)
+    await finishScheduledTaskReceipt({ ...claim, reminders }, completed)
+
+    async function resume() {
+      const [receipt] = await readScheduledTaskReceipts()
+      await sendTaskNotification(completed, both, {
+        reminders: receipt!.reminders!, signal: new AbortController().signal, allowed: async () => true,
+        save: () => finishScheduledTaskReceipt(receipt!, completed),
+      })
+    }
+    firstReply = { token: new Error('private-lost-token'), chat: new Error('private-lost-response') }
+    await expect(resume()).rejects.toThrow('token unavailable')
+    expect((await readScheduledTaskReceipts())[0]!.reminders!.map(item => item.state))
+      .toEqual(['pending', 'pending', 'unknown', 'accepted'])
+    await configure({ ...original, feishu: { ...original.feishu, allowedUsers: ['private-open-id', 'private-new'] } })
+    firstReply.card = Response.json({ code: 230020, msg: 'private-message' })
+    await resume()
+    await resume()
+    expect(requests.map(({ body }) => body.chat_id ?? body.receive_id ?? 'token'))
+      .toEqual(['token', 701, 702, 'token', 'private-open-id'])
+    expect((await readScheduledTaskReceipts())[0]!.reminders!.map(item => item.state))
+      .toEqual(['rejected', 'cancelled', 'unknown', 'accepted'])
+    expect(requests.every(({ init }) => init.redirect === 'error' && init.signal instanceof AbortSignal)).toBe(true)
+    expect(new Set(requests.map(request => request.init.signal)).size).toBe(requests.length)
+    expect(logs.join(' ')).not.toMatch(/private-|701|702/)
+  })
+
+  it.each(['task', 'bot', 'secret', 'region', 'pairing'])('cancels a pending card before token acquisition after a change to %s', async change => {
+    const original = { ...feishu, domain: 'lark', pairedUsers: [{ userId: 'private-user', pairedAt: 1 }] }
+    await configure({ feishu: original })
+    const reminders = await captureTaskReminders(run.id, cards)
+    const current = structuredClone(original)
+    if (change === 'bot') current.appId = 'private-replacement'
+    if (change === 'secret') current.appSecret = 'private-replacement'
+    if (change === 'region') current.domain = 'feishu'
+    if (change === 'pairing') current.pairedUsers[0]!.pairedAt++
+    await configure({ feishu: current })
+    const delivery = {
+      reminders, signal: new AbortController().signal, allowed: async () => change !== 'task',
+      save: async () => {},
+    }
+    await sendTaskNotification(run, cards, delivery)
+    expect(reminders.map(item => item.state)).toEqual(['cancelled'])
+    await configure({ feishu: original })
+    await sendTaskNotification(run, cards, { ...delivery, allowed: async () => true })
+    expect(requests).toHaveLength(0)
+  })
+
+  it.each(['task', 'bot', 'pairing'])('rechecks %s after saving the pre-submission receipt', async change => {
+    const config = { botToken: telegram.botToken, pairedUsers: [{ userId: 701, pairedAt: 1 }] }
+    await configure({ telegram: config })
+    const reminders = await captureTaskReminders(run.id, notification)
+    let active = true
+    await sendTaskNotification(run, notification, {
+      reminders, signal: new AbortController().signal, allowed: async channel => active && channel === 'telegram',
+      save: async () => {
+        if (reminders[0]!.state !== 'unknown') return
+        if (change === 'task') active = false
+        if (change === 'bot') config.botToken = 'private-replacement'
+        if (change === 'pairing') config.pairedUsers[0]!.pairedAt++
+        await configure({ telegram: config })
+      },
+    })
+    expect(requests).toHaveLength(0)
+    expect(reminders[0]!.state).toBe('cancelled')
+  })
+
+  it.each(['interrupted', 'lost response', 'invalid token'])('keeps recipients pending across a restart after token acquisition is %s', async reason => {
+    await configure({ feishu: { ...feishu, domain: 'lark', allowedUsers: ['private-second'] } })
+    const reminders = await captureTaskReminders(run.id, cards)
+    const controller = new AbortController()
+    if (reason === 'interrupted') {
+      interruptAfter.token = controller
+    } else {
+      firstReply.token = reason === 'lost response' ? new Error('private-url') : Response.json({ code: 0 })
+    }
+    const saves: string[][] = []
+    const delivery = {
+      reminders, signal: controller.signal, allowed: async () => true,
+      save: async () => { saves.push(reminders.map(item => item.state)) },
+    }
+    const failure = await sendTaskNotification(run, cards, delivery).catch(error => error)
+    expect(reminders.map(item => item.state)).toEqual(['pending', 'pending'])
+    expect(saves).toEqual([])
+    expect(requests.map(({ body }) => body.app_id)).toEqual([feishu.appId])
+    expect(failure).toBeInstanceOf(Error)
+    expect(String(failure)).not.toContain('private-')
+
+    const restored = structuredClone(reminders)
+    await sendTaskNotification(run, cards, {
+      ...delivery, reminders: restored, signal: new AbortController().signal,
+      save: async () => { saves.push(restored.map(item => item.state)) },
+    })
+    expect(requests.map(({ body }) => body.receive_id ?? 'token')).toEqual([
+      'token', 'token', 'private-open-id', 'private-second',
+    ])
+    expect(saves).toEqual([
+      ['unknown', 'pending'], ['accepted', 'pending'], ['accepted', 'unknown'], ['accepted', 'accepted'],
+    ])
+    expect(logs.join(' ')).not.toContain('private-')
+  })
+
+  it('obtains the token before checkpointing and blocks the card on a failed write', async () => {
+    await configure({ feishu })
+    const reminders = await captureTaskReminders(run.id, cards)
+    const failure = new Error('fixture: receipt unavailable')
+    const result = await sendTaskNotification(run, cards, {
+      reminders, signal: new AbortController().signal, allowed: async () => true,
+      save: async () => {
+        expect(reminders[0]!.state).toBe('unknown')
+        throw failure
+      },
+    }).catch(error => error)
+    expect(requests.map(({ body }) => body.app_id)).toEqual([feishu.appId])
+    expect(result).toBe(failure)
+    expect(reminders[0]!.state).toBe('pending')
+  })
+
+  it('rechecks the original bot after token acquisition before recording any submission', async () => {
+    await configure({ feishu })
+    const reminders = await captureTaskReminders(run.id, cards)
+    const saves: string[] = []
+    configAfter.token = { feishu: { ...feishu, domain: 'lark' } }
+    await sendTaskNotification(run, cards, {
+      reminders, signal: new AbortController().signal, allowed: async () => true,
+      save: async () => { saves.push(reminders[0]!.state) },
+    })
+    expect(saves).toEqual(['cancelled'])
+    expect(requests.map(({ body }) => body.app_id)).toEqual([feishu.appId])
+  })
+
+  it.each(['lost response', 'lost acknowledgement write'])('never resubmits a card after a %s', async reason => {
+    await configure({ feishu: { ...feishu, allowedUsers: ['private-second'] } })
+    const reminders = await captureTaskReminders(run.id, cards)
+    let stored = structuredClone(reminders)
+    if (reason === 'lost response') firstReply.card = new Error('private-lost-response')
+    const delivery = {
+      reminders, signal: new AbortController().signal, allowed: async () => true,
+      save: async () => {
+        if (reminders[0]!.state === 'accepted') throw new Error('fixture: lost acknowledgement')
+        stored = structuredClone(reminders)
+      },
+    }
+    const attempt = sendTaskNotification(run, cards, delivery)
+    if (reason === 'lost response') await attempt
+    else await expect(attempt).rejects.toThrow('fixture: lost acknowledgement')
+    expect(stored[0]!.state).toBe('unknown')
+    await sendTaskNotification(run, cards, { ...delivery, reminders: stored, save: async () => {} })
+    expect(requests.flatMap(({ body }) => body.receive_id ? [body.receive_id] : []))
+      .toEqual(['private-open-id', 'private-second'])
+    expect(stored.map(item => item.state)).toEqual(['unknown', 'accepted'])
+    expect(logs.join(' ')).not.toContain('private-')
+  })
+
+  it('resumes only pending recipients and checkpoints each submission before fetch', async () => {
+    await configure({ telegram })
+    const reminders: ScheduledReminder[] = [
+      { channel: 'telegram', recipient: first, state: 'unknown' },
+      { channel: 'telegram', recipient: second, state: 'pending' },
+    ]
+    const saves: string[] = []
+    const delivery = {
+      reminders, signal: new AbortController().signal, allowed: async () => true,
+      save: async () => { saves.push(reminders[1]!.state + ':' + requests.length) },
+    }
+    await sendTaskNotification(run, notification, delivery)
+    expect(requests.map(({ body }) => body.chat_id)).toEqual([702])
+    expect(saves).toEqual(['unknown:0', 'accepted:1'])
+    expect(reminders.map(item => item.state)).toEqual(['unknown', 'accepted'])
+    await sendTaskNotification(run, notification, delivery)
+    expect(requests).toHaveLength(1)
+  })
+
+  it('blocks fetch when the pre-submission receipt write fails', async () => {
+    await configure({ telegram })
+    const reminders: ScheduledReminder[] = [{ channel: 'telegram', recipient: first, state: 'pending' }]
+    const failure = new Error('fixture: receipt unavailable')
+    const result = await sendTaskNotification(run, notification, {
+      reminders, signal: new AbortController().signal, allowed: async () => true,
+      save: async () => { throw failure },
+    }).catch(error => error)
+    expect(requests).toHaveLength(0)
+    expect(result).toBe(failure)
+    expect(reminders[0]!.state).toBe('pending')
+  })
+
+  it('interrupts an in-flight submission and leaves the next recipient for restart', async () => {
+    await configure({ telegram })
+    const reminders = await captureTaskReminders(run.id, notification)
+    const controller = new AbortController()
+    interruptAfter.chat = controller
+    firstReply.chat = new Error('private-interrupted')
+    const delivery = {
+      reminders, signal: controller.signal, allowed: async () => true, save: async () => {},
+    }
+    await expect(sendTaskNotification(run, notification, delivery)).rejects.toThrow()
+    expect(requests[0]!.init.signal?.aborted).toBe(true)
+    expect(reminders.map(item => item.state)).toEqual(['unknown', 'pending'])
+    await sendTaskNotification(run, notification, { ...delivery, signal: new AbortController().signal })
+    expect(requests.map(({ body }) => body.chat_id)).toEqual([701, 702])
+    expect(reminders.map(item => item.state)).toEqual(['unknown', 'accepted'])
+    expect(logs.join(' ')).not.toContain('private-')
+  })
+
+  it('preserves pending recipients when the current configuration cannot be verified', async () => {
+    await configure({ telegram })
+    const reminders = await captureTaskReminders(run.id, notification)
+    const read = spyOn(adapterService, 'getRawConfig').mockRejectedValue(new Error('private-config'))
+    restores.push(() => read.mockRestore())
+    const delivery = {
+      reminders, signal: new AbortController().signal, allowed: async () => true, save: async () => {},
+    }
+    await expect(sendTaskNotification(run, notification, delivery)).rejects.toThrow('Cannot verify scheduled reminder recipients')
+    expect(reminders.map(item => item.state)).toEqual(['pending', 'pending'])
+    expect(await captureTaskReminders(run.id, notification)).toEqual([])
+    expect(requests).toHaveLength(0)
     expect(logs.join(' ')).not.toContain('private-')
   })
 })

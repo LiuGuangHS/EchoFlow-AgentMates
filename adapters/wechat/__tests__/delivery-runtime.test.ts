@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import * as sockets from 'ws'
 import { enqueue } from '../../common/chat-queue.js'
 import { adapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
+import { bindSessionHandler } from '../../common/session-recovery.js'
 import { BINDING_CHANGED_NOTICE, SessionStore } from '../../common/session-store.js'
 import type { ServerMessage } from '../../common/ws-bridge.js'
 import { createDecipheriv, createHash } from 'node:crypto'
@@ -149,6 +150,38 @@ it('preserves approval outcomes through a restart and never replays an uncertain
   await runtime.handleServerMessage(chat, another)
   expect(attempts).toHaveLength(4)
 })
+
+it.each(['confirmed', 'unknown', 'rejected', 'reviewed'])(
+  'isolates a reused WeChat approval ID from the %s receipt for another instance',
+  async outcome => {
+    runtime.sessionStore.set(chat, 'first', home)
+    const original = { ...request, requestInstanceId: 'previous' }
+    const replacement = { ...request, requestInstanceId: 'current', toolName: 'Write' }
+    if (outcome === 'confirmed') await runtime.handleServerMessage(chat, original)
+    else {
+      replies.push(outcome === 'rejected' ? Response.json({ ret: 42 }) : Error('lost'))
+      await expect(runtime.handleServerMessage(chat, original)).rejects.toThrow()
+    }
+    const previous = new WechatDeliveryJournal('fixture-account').list(chat, 'first')[0]!
+    if (outcome === 'reviewed') {
+      expect(await command('/delivery mark ' + previous.id + ' 1 received')).toContain('已收到')
+    } else {
+      if (outcome !== 'rejected') {
+        await restart()
+        await runtime.handleServerMessage(chat, original)
+      }
+      await restart()
+      await runtime.handleServerMessage(chat, snapshot)
+    }
+    await runtime.handleServerMessage(chat, replacement)
+    await restart()
+    await runtime.handleServerMessage(chat, replacement)
+    const notices = attempts.map(item => item.item_list[0].text_item.text).filter(text => text.includes('/allow approval'))
+    expect(notices).toEqual([expect.stringContaining('Read'), expect.stringContaining('Write')])
+    await command('/retry ' + previous.id)
+    expect(approvalRecipients(request.requestId)).toHaveLength(2)
+  },
+)
 
 it('retains a future receipt file and will not replay an approval on a missing acknowledgement', async () => {
   replies.push(Response.json({ ret: 42 }))
@@ -889,7 +922,7 @@ it('ignores late approval frames from a different session with the same request 
   }
 })
 
-it.each(['switched', 'revoked'])('does not resend an approval after a late context rejection when access is %s', async change => {
+it.each(['switched', 'revoked', 'rebound'])('does not resend an approval after a late context rejection when access is %s', async change => {
   runtime.sessionStore.set(chat, 'first', home)
   await setContext()
   const held = Promise.withResolvers<Response>()
@@ -898,13 +931,32 @@ it.each(['switched', 'revoked'])('does not resend an approval after a late conte
   try {
     await eventually(() => attempts.length === 1)
     if (change === 'revoked') await writeFile(join(home, 'adapters.json'), '{}')
-    else runtime.sessionStore.set(chat, 'second', home)
+    else runtime.sessionStore.set(chat, change === 'rebound' ? 'first' : 'second', home)
   } finally {
     held.resolve(Response.json({ ret: -14 }))
     await sending
   }
   expect(attempts).toHaveLength(1)
   expect(attempts[0]?.context_token).toBe('fixture-context')
+})
+
+it('holds a rejected approval retry when the same session and directory have been rebound', async () => {
+  runtime.sessionStore.set(chat, 'first', home)
+  const socket = new AbortController()
+  const signal = spyOn(runtime.bridge, 'getSessionSignal').mockReturnValue(socket.signal)
+  const owner = spyOn(runtime.bridge, 'getSessionId').mockReturnValue('first')
+  try {
+    bindSessionHandler(chat, runtime.bridge, runtime.sessionStore.get(chat)!, () => {})
+    replies.push(Response.json({ ret: 42 }))
+    await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow('returned 42')
+    const batch = new WechatDeliveryJournal('fixture-account').list(chat, 'first')[0]!
+    runtime.sessionStore.set(chat, 'first', home)
+    await command('/retry ' + batch.id)
+    expect(approvalRecipients(request.requestId)).toEqual([chat])
+  } finally {
+    owner.mockRestore()
+    signal.mockRestore()
+  }
 })
 
 it('keeps a late approval receipt isolated when another session reuses the request ID', async () => {
@@ -1446,6 +1498,7 @@ it.each([
   ['getuploadurl', 'session'],
   ['upload', 'revoked'],
   ['upload', 'project'],
+  ['upload', 'rebound'],
 ] as const)('stops a reply after waiting for %s if access changes (%s)', async (endpoint, change) => {
   runtime.sessionStore.set(chat, 'media-session', home)
   await writeFile(join(home, 'doc.pdf'), 'original')
@@ -1467,6 +1520,7 @@ it.each([
     if (change === 'revoked') await writeFile(join(home, 'adapters.json'), '{}')
     if (change === 'session') runtime.sessionStore.set(chat, 'other', home)
     if (change === 'project') runtime.sessionStore.set(chat, 'media-session', await mkdtemp(join(home, 'other-')))
+    if (change === 'rebound') runtime.sessionStore.set(chat, 'media-session', home)
   } finally {
     held.resolve()
     await sending

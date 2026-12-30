@@ -17,7 +17,8 @@ export function configureScheduledTaskHost(serverHost: string, serverPort: numbe
     async canStart(task) {
       if (task.execution?.kind !== 'session') return true
       const { targetSessionId } = task.execution
-      return getSessionTurnState(targetSessionId) === 'idle' && await hasSessionWorkerCapacity(targetSessionId)
+      if (getSessionTurnState(targetSessionId) !== 'idle') return false
+      return await hasSessionWorkerCapacity(targetSessionId) ? true : 'capacity'
     },
     execute: input => executeScheduledSessionTask(input, { serverHost, serverPort }),
   })

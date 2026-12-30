@@ -51,7 +51,8 @@ export async function handleScheduledTaskToolsApi(req: Request, callerSessionId:
         const tasks = matches.slice(offset, offset + (input.limit ?? 100)).map(task => ({
           id: task.id, revision: task.revision, name: task.name,
           enabled: task.enabled, scheduleState: task.scheduleState, schedule: task.schedule, cron: cronForTool(task),
-          execution: task.execution, nextRunAt: task.nextRunAt,
+          execution: task.execution, nextRunAt: task.nextRunAt, deferredReason: task.deferredReason,
+          cronRunsOnce: task.cronRunsOnce,
           notificationPolicy: task.notificationPolicy,
           promptPreview: task.prompt.slice(0, 300),
         }))

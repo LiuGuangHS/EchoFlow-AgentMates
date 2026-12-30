@@ -68,7 +68,8 @@ export type ScheduledSessionTaskResult = {
   notificationDecision?: 'notify' | 'silent'
 }
 export type ScheduledSessionTaskExecutor = {
-  canStart(task: CronTask): Promise<boolean>
+  // A full worker pool does not establish that the target conversation is busy.
+  canStart(task: CronTask): Promise<boolean | 'capacity'>
   execute(input: ScheduledSessionTaskInput): Promise<ScheduledSessionTaskResult>
 }
 let executor: ScheduledSessionTaskExecutor | undefined

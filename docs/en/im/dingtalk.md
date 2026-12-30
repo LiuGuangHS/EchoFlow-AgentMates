@@ -16,7 +16,7 @@ For organizations already running on DingTalk: one QR scan authorizes a bot, and
 3. Scan with the DingTalk mobile app and confirm bot creation and authorization.
 4. Wait for Desktop to report the bound state.
 
-**Client ID** and **Client Secret** are filled in and written to local configuration automatically, and the adapter reconnects with them.
+Desktop saves the **Client ID** and **Client Secret** automatically. Rescanning keeps both **Paired Users** and **Allowed Users** for DingTalk. Review both lists before switching bots.
 
 ## Manual credentials
 
@@ -28,23 +28,23 @@ If QR binding is unavailable, fill in the fields below the QR area yourself:
 - **Permission Card Template ID** — optional; when set, permission requests prefer an interactive card
 - **Allowed Users** — optional; explicit DingTalk user IDs
 
-Select **Save**, and the adapter opens a DingTalk Stream connection with the new credentials.
+Select **Save**, then check that the DingTalk channel connects with the new credentials.
 
 ## Authorize a user
 
-Binding the bot does not authorize every DingTalk account.
+Accounts listed under **Paired Users** or **Allowed Users** can start chatting directly. For other accounts, follow these steps.
 
 1. Back at the top of the page, under **Pairing**, select **Generate Code**.
 2. Send the six-character code to the bot in a private chat.
 3. Once pairing is confirmed, you can start chatting.
 
-Codes are valid for 60 minutes and work once. Paired accounts appear under **Paired Users** and can be revoked at any time; a revoked user needs a fresh code.
+Codes are valid for 60 minutes and work once. Paired accounts appear under **Paired Users**.
 
 ## Projects and sessions
 
-With **Default Project** set, the first accepted message opens a session in that directory. Without it, the bot lists recent projects; reply with a number, project name, or absolute path.
+If the chat has no session, the first regular message opens one in the default working directory. With **Default Project** empty, the host uses an allowed default directory, usually your home directory.
 
-Later messages in the same chat reuse that session. `/new` picks another project; `/clear` empties the context while keeping the project binding.
+Later messages continue that session. Use `/status` to check the project, `/projects` to list recent projects, and `/new <project name or path>` to choose a working directory for a new session.
 
 ## Commands
 
@@ -53,33 +53,31 @@ DingTalk has no bot menu like Feishu, so the chat box is the only entry point. A
 - `/help` or `帮助` — show available commands
 - `/status` or `状态` — project, branch, model, run state, and task summary
 - `/projects` or `项目列表` — list recent projects again
-- `/new` or `新会话` — clear the current binding and choose a project
+- `/new` or `新会话` — start a session in the default working directory
 - `/new <number, project name, or absolute path>` — start directly in that project
 - `/clear` or `清空` — clear context, keep the project binding
 - `/stop` or `停止` — stop the current generation
 
 ## Approval and reply behavior
 
-By default a permission request arrives as text. Reply with one of:
+Permission requests arrive as text by default. Use an option listed in the request and include the full request ID.
 
 - `/allow <requestId>` — allow once
-- `/always <requestId>` — persist the matching approval
+- `/always <requestId>` — allow matching requests for this session when offered
 - `/deny <requestId>` — deny
 
-With a published template entered in **Permission Card Template ID**, the adapter prefers an interactive card and receives the button callback over DingTalk Stream. Text commands stay available whenever a card fails to send or cannot be seen.
+With a published **Permission Card Template ID**, the bot prefers an interactive card and receives button callbacks over DingTalk Stream. If the card is missing, follow the accompanying text prompt. Wait for the host to confirm your decision.
 
 Normal replies prefer AI Card streaming. Image attachments are downloaded and passed as inline image input; oversized attachments are reported back in the chat.
 
 ## Unbind
 
-Two levels:
-
 - **Unbind bot account** clears the DingTalk credentials, the permission card template ID, and this platform's authorization lists. Binding again means scanning or entering credentials again.
-- **Unbind** next to a name under **Paired Users** revokes only that person.
+- Select **Unbind** under **Paired Users** and confirm to remove that pairing. If the user also appears in **Allowed Users**, remove them there and select **Save** to revoke access.
 
 ## Development
 
-Packaged Desktop starts the sidecar automatically. Run it by hand only when working from source:
+Desktop manages messaging services. On a standalone server, enable messaging explicitly. When running the adapter separately, use only one instance per account.
 
 ```bash
 cd adapters
@@ -101,15 +99,17 @@ Normal Desktop use needs none of these; QR binding or manual entry writes the lo
 
 ## Troubleshooting
 
-**Still unauthorized after a successful scan.** That is the expected flow. Scanning only stores bot credentials; the individual user still has to send a pairing code or appear in **Allowed Users**.
+**Still unauthorized after a successful scan.** Check **Paired Users** and **Allowed Users** for the current DingTalk user ID. If you need to pair, send the latest valid code in a private chat.
 
 **Scanning fails or waits forever.** Select **Scan to bind** again for a fresh QR code. If it still fails, enter **Client ID** and **Client Secret** manually.
 
 **The adapter reports missing credentials.** Neither the environment variables nor `dingtalk.clientId` / `dingtalk.clientSecret` in `adapters.json` in the host's active data directory took effect. Complete QR binding or manual entry in Settings first.
 
-**No permission card appears.** Confirm the template ID belongs to a published template, that the template supports the callback route the adapter uses, and that the bot has published a new version. Text approval works regardless.
+**No permission card appears.** Check that the template is published, supports the adapter's callback route, and that the bot's new version is published.
 
-**No replies.** Confirm Desktop is running, the tab shows the bound state, the sender is paired or allowlisted, and `adapters.json` in the host's active data directory is writable. When running from source, also confirm `ADAPTER_SERVER_URL` points at the running Desktop server.
+**No replies.** Check that the DingTalk channel is online, the sender is authorized, and the host can read and write `adapters.json` in its active data directory. When running from source, check that `ADAPTER_SERVER_URL` points to the running service.
+
+**Session not restored after a restart.** Check that the original session exists and the host can read and write `adapter-sessions.json` in the same data directory. If prompted to select a session after upgrading, use `/sessions` followed by `/resume <number>`.
 
 ## Source
 

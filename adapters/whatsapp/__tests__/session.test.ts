@@ -14,8 +14,11 @@ import {
   hasWhatsAppAuth,
   isWhatsAppLoggedOut,
   waitForWhatsAppCredsSave,
+  whatsAppDirectoryId,
+  withWhatsAppAuthLock,
 } from '../session.js'
 import type { WhatsAppSocket } from '../session.js'
+import { cancelWhatsAppLogin, pollWhatsAppLoginWithQr, startWhatsAppLoginWithQr } from '../protocol.js'
 
 const { AdapterMigrationLifecycle, adapterMigrationLifecycle } = migration
 
@@ -50,6 +53,44 @@ function localTransport() {
 }
 
 describe('whatsapp session helpers', () => {
+  it.each(['save failed', 'logged out', 'disconnected'])('refuses a QR success after opening when %s', async reason => {
+    const authDir = makeTempAuthDir()
+    const primary = path.join(authDir, 'creds.json')
+    const original = linkedCredentials()
+    const transport = localTransport()
+    try {
+      fs.writeFileSync(primary, original)
+      const login = await startWhatsAppLoginWithQr({
+        authDir,
+        createSocket: async options => {
+          const socket = await createWhatsAppSocket(options)
+          options.onQr?.('fixture')
+          if (reason === 'save failed') {
+            socket.end = async () => {
+              fs.mkdirSync(primary + '.tmp')
+              transport.events.emit('creds.update', {})
+            }
+          }
+          return socket
+        },
+      })
+      transport.events.emit('connection.update', { connection: 'open' })
+      await waitForWhatsAppCredsSave(authDir)
+      if (reason !== 'save failed') {
+        const statusCode = reason === 'logged out' ? 401 : 408
+        transport.events.emit('connection.update', { connection: 'close', lastDisconnect: { error: { statusCode } } })
+      }
+      const result = await pollWhatsAppLoginWithQr(login)
+      expect(fs.readFileSync(primary, 'utf8') === original).toBe(true)
+      expect(result).toMatchObject({ connected: false, status: 'error' })
+      expect(await pollWhatsAppLoginWithQr(login)).toMatchObject({ status: 'expired' })
+    } finally {
+      await cancelWhatsAppLogin(authDir)
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
   it('uses the configured account only for the matching desktop sidecar backup path', () => {
     const root = makeTempAuthDir()
     const original = process.env.CLAUDE_CONFIG_DIR
@@ -112,7 +153,7 @@ describe('whatsapp session helpers', () => {
     }
   })
 
-  it.each(['missing', 'torn'])('restores a %s primary for the configured account and keeps the original through SDK rotation', async condition => {
+  it.each(['missing', 'torn', 'truncated UTF-8'])('restores a %s primary for the configured account and keeps the original through SDK rotation', async condition => {
     const root = makeTempAuthDir()
     const authDir = path.join(root, 'whatsapp-auth', 'default')
     const primary = path.join(authDir, 'creds.json')
@@ -122,7 +163,8 @@ describe('whatsapp session helpers', () => {
     try {
       process.env.CLAUDE_CONFIG_DIR = root
       fs.mkdirSync(authDir, { recursive: true })
-      if (condition === 'torn') fs.writeFileSync(primary, '{"torn":')
+      const torn = condition === 'torn' ? Buffer.from('{"torn":') : Buffer.from('{"text":"中').subarray(0, -1)
+      if (condition !== 'missing') fs.writeFileSync(primary, torn)
       fs.writeFileSync(`${primary}.bak`, backup)
       expect(hasWhatsAppAuth(authDir, account)).toBe(true)
       const socket = await createWhatsAppSocket({ authDir, expectedAccountJid: account })
@@ -135,14 +177,86 @@ describe('whatsapp session helpers', () => {
       expect(fs.readFileSync(`${primary}.bak`, 'utf8') === backup).toBe(true)
       expect((await baileys.useMultiFileAuthState(authDir)).state.creds.me?.id).toBe(device)
       const retained = fs.readdirSync(path.dirname(authDir)).filter(name => name.startsWith('.backup-'))
-      expect(retained).toHaveLength(condition === 'torn' ? 1 : 0)
-      if (condition === 'torn') {
-        expect(fs.readFileSync(path.join(authDir, '..', retained[0]!, 'creds.json'), 'utf8')).toBe('{"torn":')
+      expect(retained).toHaveLength(condition === 'missing' ? 0 : 1)
+      if (condition !== 'missing') {
+        expect(fs.readFileSync(path.join(authDir, '..', retained[0]!, 'creds.json'))).toEqual(torn)
       }
     } finally {
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
       else process.env.CLAUDE_CONFIG_DIR = previous
       transport.restore()
+      clearWhatsAppAuth(root)
+    }
+  })
+
+  it('refuses a lossy UTF-8 primary that the SDK still parses instead of selecting the backup', async () => {
+    const authDir = makeTempAuthDir()
+    const transport = localTransport()
+    const primary = path.join(authDir, 'creds.json')
+    const backup = linkedCredentials()
+    const bytes = Buffer.from(JSON.stringify({ ...JSON.parse(linkedCredentials()), note: 'fixture' }))
+    bytes[bytes.lastIndexOf('fixture')] = 0xff
+    try {
+      fs.writeFileSync(primary, bytes)
+      fs.writeFileSync(primary + '.bak', backup)
+      await expect(createWhatsAppSocket({ authDir, expectedAccountJid: account })).rejects.toThrow()
+      expect(transport.version).not.toHaveBeenCalled()
+      expect(fs.readFileSync(primary).equals(bytes)).toBe(true)
+      expect(fs.readFileSync(primary + '.bak', 'utf8') === backup).toBe(true)
+    } finally {
+      transport.restore()
+      clearWhatsAppAuth(authDir)
+    }
+  })
+
+  it.each(['set', 'delete', 'clear', 'creds'])('blocks a late SDK %s against a replacement directory even with identical credentials', async action => {
+    const root = makeTempAuthDir()
+    const authDir = path.join(root, 'whatsapp-auth', 'default')
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    const transport = localTransport()
+    const warning = spyOn(console, 'warn').mockImplementation(() => {})
+    const primary = path.join(authDir, 'creds.json')
+    const key = path.join(authDir, 'session-fixture.json')
+    const original = linkedCredentials()
+    let saveFailures = 0
+    try {
+      process.env.CLAUDE_CONFIG_DIR = root
+      fs.mkdirSync(authDir, { recursive: true })
+      fs.writeFileSync(primary, original)
+      await createWhatsAppSocket({ authDir, expectedAccountJid: account, onCredsSaveError: () => { saveFailures++ } })
+      const keys = transport.socket.mock.calls[0]![0].auth.keys
+      await keys.set({ session: { fixture: Buffer.from('before') } })
+      expect(fs.existsSync(key)).toBe(true)
+      const before = whatsAppDirectoryId(authDir)
+      const lock = path.join(root, 'whatsapp-auth.lock')
+      const after = await withWhatsAppAuthLock(authDir, async () => {
+        expect(fs.lstatSync(lock).isDirectory()).toBe(true)
+        fs.renameSync(authDir, path.join(root, 'previous'))
+        fs.mkdirSync(authDir)
+        fs.writeFileSync(primary, original)
+        fs.writeFileSync(key, 'replacement')
+        return whatsAppDirectoryId(authDir)
+      })
+      expect(fs.existsSync(lock)).toBe(false)
+      expect(after).toBeDefined()
+      expect(after).not.toBe(before)
+      await expect(createWhatsAppSocket({ authDir, expectedDirectoryId: before })).rejects.toThrow('directory changed')
+      if (action === 'creds') {
+        transport.events.emit('creds.update', {})
+        await waitForWhatsAppCredsSave(authDir)
+        expect(saveFailures).toBe(1)
+      } else {
+        const write = action === 'clear' ? keys.clear!() : keys.set({ session: { fixture: action === 'set' ? Buffer.from('late') : null } })
+        await expect(Promise.resolve(write)).rejects.toThrow()
+      }
+      expect(fs.readFileSync(key, 'utf8')).toBe('replacement')
+      expect(fs.readFileSync(primary, 'utf8') === original).toBe(true)
+      expect(fs.readdirSync(authDir).sort()).toEqual(['creds.json', 'session-fixture.json'])
+    } finally {
+      warning.mockRestore()
+      transport.restore()
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
       clearWhatsAppAuth(root)
     }
   })
@@ -201,9 +315,9 @@ describe('whatsapp session helpers', () => {
   })
 
   it.each([
-    ['another linked account', () => linkedCredentials(otherAccount)],
-    ['an unrecognized object', () => '{}'],
-    ['another unfinished login', () => JSON.stringify(baileys.initAuthCreds(), baileys.BufferJSON.replacer)],
+    ['another linked account', (): string => linkedCredentials(otherAccount)],
+    ['an unrecognized object', (): string => '{}'],
+    ['another unfinished login', (): string => JSON.stringify(baileys.initAuthCreds(), baileys.BufferJSON.replacer)],
   ] as const)('rejects %s in the backup before ordinary saves can rotate it away', async (_, makeBackup) => {
     const authDir = makeTempAuthDir()
     const transport = localTransport()

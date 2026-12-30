@@ -242,6 +242,36 @@ describe('validateWhatsAppAuthDirectory', () => {
     await expect(validateWhatsAppAuthDirectory(directory, accountJid)).rejects.toThrow(invalidAuth)
   })
 
+  test('only accepts a same-device pre-link backup alongside a verified QR login with explicit opt-in', async () => {
+    const auth = await baileys.useMultiFileAuthState(directory)
+    await auth.saveCreds()
+    auth.state.creds.me = { id: deviceJid }
+    await auth.saveCreds()
+    const options = { readOnly: true, allowPreLinkBackup: true }
+    const before = await snapshot()
+    await expect(validateWhatsAppAuthDirectory(directory, accountJid, options)).resolves.toBeUndefined()
+    await expectRejectedWithoutChanges()
+    await expect(validateWhatsAppAuthDirectory(directory, otherAccount, options)).rejects.toThrow(invalidAuth)
+    expect(await snapshot()).toEqual(before)
+
+    const otherDevice: baileys.AuthenticationCreds = {
+      ...baileys.initAuthCreds(),
+      registrationId: auth.state.creds.registrationId,
+    }
+    await writeFile(join(directory, 'creds.json.bak'), JSON.stringify(otherDevice, baileys.BufferJSON.replacer))
+    const foreign = await snapshot()
+    await expect(validateWhatsAppAuthDirectory(directory, accountJid, options)).rejects.toThrow(invalidAuth)
+    expect(await snapshot()).toEqual(foreign)
+  })
+
+  test('rejects lossy UTF-8 in a credential backup without rewriting it', async () => {
+    const auth = await writeLinkedCredentials()
+    const bytes = Buffer.from(JSON.stringify({ ...auth.state.creds, note: 'fixture' }, baileys.BufferJSON.replacer))
+    bytes[bytes.lastIndexOf('fixture')] = 0xff
+    await writeFile(join(directory, 'creds.json.bak'), bytes)
+    await expectRejectedWithoutChanges()
+  })
+
   test('requires a present backup to parse and match the linked account', async () => {
     await writeLinkedCredentials(otherAccount)
     await copyFile(join(directory, 'creds.json'), join(directory, 'creds.json.bak'))

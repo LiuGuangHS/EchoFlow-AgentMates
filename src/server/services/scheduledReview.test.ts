@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, mock, setSystemTime, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +9,7 @@ import { migrationMaintenance } from '../migrationMaintenance.js'
 import { CronScheduler, cronScheduler, shouldNotifyScheduledRun } from './cronScheduler.js'
 import { CronService, type CreateCronTaskInput } from './cronService.js'
 import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskExecutor, type ScheduledSessionTaskInput } from './scheduledTaskExecution.js'
-import { readScheduledTaskReceipts, scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
+import { claimScheduledTaskReceipt, readScheduledTaskReceipts, scheduledTaskReceiptsDir, type ScheduledTaskReceipt } from './scheduledTaskReceipts.js'
 import { sessionService } from './sessionService.js'
 import { configureScheduledTaskHost } from './scheduledTaskHost.js'
 import { ProviderService } from './providerService.js'
@@ -78,6 +79,7 @@ beforeEach(async () => {
 afterEach(async () => {
   scheduler.stop()
   await migrationMaintenance.drain()
+  setSystemTime()
   dispose?.()
   mock.restore()
   for (const [key, value] of Object.entries(previous)) {
@@ -178,6 +180,59 @@ test('a root commit is reviewed once and repeated manual and automatic runs skip
   await migrationMaintenance.drain()
   expect(calls).toHaveLength(1)
   expect((await scheduler.getTaskRuns(task.id)).filter(run => run.review?.outcome === 'skipped')).toHaveLength(2)
+})
+
+test.each(['tip', 'explicit base'])('REST keeps the %s review cursor when a new session uses the same repository', async mode => {
+  const base = commit('base')
+  const first = commit('A')
+  const nested = join(repo, 'nested')
+  await fs.mkdir(nested)
+  spyOn(sessionService, 'getSessionWorkDir').mockImplementation(async id => id === 'first' ? repo : nested)
+  const task = await service.createTask({
+    ...taskInput(mode === 'tip' ? undefined : base),
+    execution: { kind: 'session', targetSessionId: 'first' },
+  })
+  expect((await scheduler.executeTask(task)).review?.range?.head).toBe(first)
+  commit('B')
+  const last = commit('C')
+  const execution = { kind: 'session' as const, targetSessionId: 'second' }
+  const response = await api('PUT', { execution, expectedRevision: 1 }, '/' + task.id)
+  expect(response.status).toBe(200)
+  const updated = (await service.getTask(task.id))!
+  expect(updated).toMatchObject({ execution, revision: 2, reviewState: { cursor: first } })
+  expect((await scheduler.executeTask(updated)).review?.range).toEqual({ branch: 'main', base: first, head: last, count: 2 })
+  expect(calls[1]?.task.execution).toEqual(execution)
+  expect(calls[1]?.review?.workDir).toBe(await fs.realpath(nested))
+})
+
+test('a failed first review stays pinned across checkout aliases, but an independent repository starts fresh', async () => {
+  const first = commit('A')
+  const task = await service.createTask(taskInput())
+  install(async () => ({ status: 'failed', error: 'confirmed failure' }))
+  await scheduler.executeTask(task)
+  commit('B')
+  const checkout = join(directory, 'linked checkout')
+  git('worktree', 'add', '--detach', '--quiet', checkout)
+  const moved = await service.updateTask(task.id, { folderPath: checkout })
+  expect(moved.reviewState?.firstCommit).toBe(first)
+  install()
+  expect((await scheduler.executeTask(moved)).review?.range?.head).toBe(first)
+  const other = join(directory, 'other repo')
+  git('init', '-q', '-b', 'main', other)
+  expect((await service.updateTask(task.id, { folderPath: other })).reviewState).toBeUndefined()
+})
+
+test('an unavailable review target cannot silently discard the last confirmed range', async () => {
+  const first = commit('A')
+  const task = await service.createTask(taskInput())
+  await scheduler.executeTask(task)
+  spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(null)
+  const execution = { kind: 'session', targetSessionId: 'missing' }
+  const response = await api('PUT', { execution, expectedRevision: 1 }, '/' + task.id)
+  expect(response.status).toBe(503)
+  expect(await service.getTask(task.id)).toMatchObject({
+    execution: task.execution, revision: 1, reviewState: { cursor: first },
+  })
 })
 
 test('first run uses only the selected local tip in the actual session, then a definitive failure retries the pinned first commit', async () => {
@@ -303,6 +358,40 @@ test('missing local branches and invalid starting points never allocate a conver
   expect(calls).toHaveLength(0)
 })
 
+test.each(['branch', 'executor'])('REST Run Now records a failed Git preflight (%s) and keeps the future one-shot available', async stage => {
+  const head = commit('root')
+  if (stage === 'executor') {
+    git('branch', 'release')
+    dispose?.()
+    dispose = setScheduledSessionTaskExecutor({
+      canStart: async () => { throw new Error('release host unavailable') },
+      execute: async () => { throw new Error('Unexpected delivery') },
+    })
+  }
+  const task = await service.createTask({
+    ...taskInput(), review: { branch: 'release' },
+    schedule: { kind: 'once', runAt: '2099-01-01T00:00:00Z', timeZone: 'UTC' },
+  })
+  const response = await api('POST', { expectedRevision: 1 }, '/' + task.id + '/run')
+  await migrationMaintenance.drain()
+  expect(response.status).toBe(503)
+  expect(await response.json()).toMatchObject({ error: 'SCHEDULED_TASK_UNAVAILABLE' })
+  expect(await service.getTask(task.id)).toEqual(task)
+  expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{
+    status: 'failed', error: expect.stringContaining('release'), review: { outcome: 'failed' },
+  }])
+  expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true, admitted: false }])
+  expect(calls).toHaveLength(0)
+  if (stage === 'branch') git('branch', 'release')
+  else install()
+  scheduler.start()
+  await migrationMaintenance.drain()
+  await scheduler.tick(new Date(task.nextRunAt!))
+  await migrationMaintenance.drain()
+  expect(calls.map(call => call.review?.range.head)).toEqual([head])
+  expect((await service.getTask(task.id))?.scheduleState).toBe('completed')
+})
+
 test('an empty one-shot consumes its time without resolving a source chat into a new session', async () => {
   const head = commit('root')
   const source = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({ workDir: repo } as any)
@@ -344,6 +433,7 @@ test('an interrupted first receipt write is repaired by the live owner before th
 
 function spawnReviewOwner(stage: string) {
   const script = `
+    import { migrationMaintenance } from './src/server/migrationMaintenance.js'
     import { CronService } from './src/server/services/cronService.js'
     import { CronScheduler } from './src/server/services/cronScheduler.js'
     import { setScheduledSessionTaskExecutor } from './src/server/services/scheduledTaskExecution.js'
@@ -365,12 +455,158 @@ function spawnReviewOwner(stage: string) {
       }
       process.exit(42)
     }
-    await new CronScheduler(service).executeTask(task)
+    const scheduler = new CronScheduler(service)
+    if (process.env.REVIEW_STAGE === 'claimed') {
+      service.admitScheduledRun = async () => {
+        await Bun.write(process.env.CLAUDE_CONFIG_DIR + '/review-admitting', '')
+        await Bun.sleep(15_000)
+        process.exit(43)
+      }
+      await scheduler.tick(new Date(task.nextRunAt))
+      await migrationMaintenance.drain()
+    } else {
+      await scheduler.executeTask(task)
+    }
   `
   return Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', script], {
     env: { ...process.env, REVIEW_STAGE: stage }, stdout: 'ignore', stderr: 'pipe',
   })
 }
+
+test.each(['peer', 'restart'])('%s recovers the first automatic review after SIGKILL before admission', async mode => {
+  const head = commit('A')
+  const task = await service.createTask(taskInput())
+  const due = new Date(task.nextRunAt!)
+  setSystemTime(new Date(task.createdAt))
+  if (mode === 'peer') {
+    scheduler.start()
+    await migrationMaintenance.drain()
+  }
+  const owner = spawnReviewOwner('claimed')
+  const errors = new Response(owner.stderr).text()
+  try {
+    const deadline = performance.now() + 10_000
+    while (!await Bun.file(join(directory, 'review-admitting')).exists()) {
+      if (owner.exitCode !== null) throw new Error(await errors)
+      if (performance.now() >= deadline) throw new Error('Timed out waiting for the automatic claim')
+      await Bun.sleep(10)
+    }
+    expect(await readScheduledTaskReceipts()).toMatchObject([{
+      ownerPid: owner.pid, state: 'claimed', review: { outcome: 'running', range: { head } },
+    }])
+    if (mode === 'peer') await scheduler.tick(due)
+    await migrationMaintenance.drain()
+    expect(await service.getTask(task.id)).toEqual(task)
+  } finally {
+    if (owner.exitCode === null) owner.kill('SIGKILL')
+    await owner.exited
+  }
+  commit('B')
+  const tip = commit('C')
+  if (mode === 'restart') scheduler.start()
+  await migrationMaintenance.drain()
+  await scheduler.tick(due)
+  await migrationMaintenance.drain()
+  expect(await service.getTask(task.id)).toEqual(task)
+  const receipts = scheduledTaskReceiptsDir()
+  const locks = (await fs.readdir(receipts)).filter(file => file.endsWith('.lock'))
+  expect(locks).toHaveLength(1)
+  await fs.utimes(join(receipts, locks[0]!), 1, 1)
+  const peer = new CronScheduler(new CronService())
+  setSystemTime()
+  // The restart must recover from its startup queue without a due-tick fallback.
+  if (mode === 'restart') await scheduler.tick(new Date(task.createdAt))
+  else await Promise.all([scheduler.tick(due), peer.tick(due)])
+  await migrationMaintenance.drain()
+  const recovered = (await service.getTask(task.id))!
+  expect(recovered.reviewState).toEqual({ firstCommit: head })
+  expect(recovered.nextRunAt).toBeGreaterThan(due.getTime())
+  expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{
+    status: 'failed', review: { outcome: 'failed', range: { head } },
+  }])
+  expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'finished', historyWritten: true }])
+  expect(calls).toHaveLength(0)
+
+  for (const time of [recovered.nextRunAt!, recovered.nextRunAt! + 60_000]) {
+    const now = new Date(time)
+    setSystemTime(now)
+    for (const host of [scheduler, peer]) {
+      await host.tick(now)
+      await migrationMaintenance.drain()
+    }
+  }
+  expect(calls.map(call => call.review?.range)).toEqual([
+    { branch: 'main', head, count: 1 },
+    { branch: 'main', base: head, head: tip, count: 2 },
+  ])
+  expect((await service.getTask(task.id))?.reviewState).toEqual({ cursor: tip })
+}, 20_000)
+
+async function firstReviewClaim() {
+  const head = commit('A')
+  const task = await service.createTask(taskInput())
+  const scheduledFor = new Date(task.nextRunAt!).toISOString()
+  const occurrenceId = task.id + ':1:' + scheduledFor
+  const digest = createHash('sha256').update(occurrenceId).digest('hex')
+  const runId = digest.slice(0, 24)
+  const receipt: ScheduledTaskReceipt = {
+    version: 1, taskId: task.id, taskRevision: 1, occurrenceId, scheduledFor, runId, claimedAt: new Date().toISOString(),
+    ownerPid: 2147483647, state: 'claimed',
+    review: { outcome: 'running', range: { branch: 'main', head, count: 1 } },
+  }
+  return { head, task, receipt, file: join(scheduledTaskReceiptsDir(), digest + '.json') }
+}
+
+test.each(['alive', 'dead'])('checks the automatic claim owner (%s) even before a run log exists', async owner => {
+  const { head, task, receipt } = await firstReviewClaim()
+  if (owner === 'alive') receipt.ownerPid = process.pid
+  expect(await claimScheduledTaskReceipt(receipt)).toBe(true)
+  commit('B')
+  await scheduler.tick(new Date(receipt.scheduledFor))
+  await migrationMaintenance.drain()
+  expect(calls).toHaveLength(0)
+  if (owner === 'alive') {
+    expect(await service.getTask(task.id)).toEqual(task)
+    expect(await scheduler.getTaskRuns(task.id)).toEqual([])
+    expect(await readScheduledTaskReceipts()).toEqual([receipt])
+  } else {
+    expect((await service.getTask(task.id))?.reviewState).toEqual({ firstCommit: head })
+    expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{
+      id: receipt.runId, status: 'failed', error: expect.stringContaining('before delivery'),
+      review: { outcome: 'failed', range: receipt.review!.range },
+    }])
+    expect((await scheduler.executeTask(task)).review?.range?.head).toBe(head)
+  }
+})
+
+test.each(['damaged', 'wrong revision', 'wrong run', 'invalid range', 'admitted'])('pauses an unconfirmed automatic review (%s) without replacing the receipt', async stage => {
+  const { task, receipt, file } = await firstReviewClaim()
+  const { scheduledFor, occurrenceId, runId } = receipt
+  if (stage === 'wrong revision') receipt.taskRevision++
+  if (stage === 'wrong run') receipt.runId = 'unrelated'
+  if (stage === 'invalid range') receipt.review!.range!.head = 'broken'
+  if (stage === 'admitted') receipt.admitted = true
+  expect(await claimScheduledTaskReceipt(receipt)).toBe(true)
+  if (stage === 'damaged') await fs.writeFile(file, '{"version":2}')
+  const before = await fs.readFile(file, 'utf8')
+  commit('B')
+  scheduler.start()
+  await migrationMaintenance.drain()
+  await scheduler.tick(new Date(scheduledFor))
+  await migrationMaintenance.drain()
+  expect(await service.getTask(task.id)).toMatchObject({
+    scheduleState: 'paused', reviewState: { blocked: { reason: 'uncertain', runId } },
+  })
+  await scheduler.tick(new Date(task.nextRunAt! + 60_000))
+  await migrationMaintenance.drain()
+  await expect(scheduler.startManualTask(task)).rejects.toMatchObject({ statusCode: 409 })
+  expect(calls).toHaveLength(0)
+  expect(await scheduler.getTaskRuns(task.id)).toMatchObject([{
+    id: runId, occurrenceId, status: 'failed', review: { outcome: 'uncertain' },
+  }])
+  if (stage === 'admitted') expect((await scheduler.getRunDetail(runId))?.review?.range).toEqual(receipt.review!.range)
+  expect(await fs.readFile(file, 'utf8')).toBe(before)
+})
 
 test('restart retries a settled review after lease expiry without taking over a live owner or redelivering', async () => {
   const head = commit('root')

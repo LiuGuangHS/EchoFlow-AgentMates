@@ -955,7 +955,9 @@ describe('Telegram command controller helpers', () => {
       },
       sessionStore: {
         get: () => ({ sessionId: 'active', workDir: '/work/repo', updatedAt: 1 }),
-        set: (chatId, sessionId, workDir) => events.push(`store:${chatId}:${sessionId}:${workDir}`),
+        set: (chatId, sessionId, workDir) => {
+          events.push(`store:${chatId}:${sessionId}:${workDir}`)
+        },
         delete: (chatId) => events.push(`delete:${chatId}`),
       },
       isAllowedUser: () => allowPermissionUser,

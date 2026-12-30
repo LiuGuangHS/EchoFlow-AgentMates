@@ -1,6 +1,8 @@
 import * as fs from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { LEGACY_WHATSAPP_BROWSER } from '../../src/shared/brandCompatibility.js'
 import { getEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot.js'
+import { lock, lockDirectoryGuard, withLease } from '../../src/utils/lockfile.js'
 import { getWhatsAppBackupAccount } from '../common/config.js'
 import { adapterMigrationLifecycle } from '../common/migration-lifecycle.js'
 import * as path from 'node:path'
@@ -15,7 +17,10 @@ import {
   makeWASocket,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys'
-import { hasSyncKeyBytes, hasWhatsAppAuthCandidate, isWhatsAppAuthFile, matchesWhatsAppCredentials, normalizeAccountJid } from './storageAdoption.js'
+import {
+  hasSyncKeyBytes, hasWhatsAppAuthCandidate, isWhatsAppAuthFile, matchesPreLinkBackup,
+  matchesWhatsAppCredentials, normalizeAccountJid,
+} from './storageAdoption.js'
 
 export type WhatsAppSocket = ReturnType<typeof makeWASocket>
 
@@ -26,6 +31,24 @@ const CREDS_BACKUP_FILE = 'creds.json.bak'
 const LOGGED_OUT_STATUS = DisconnectReason?.loggedOut ?? 401
 
 const credsSaveQueues = new Map<string, Promise<void>>()
+
+export function whatsAppDirectoryId(directory: string): string | undefined {
+  const stat = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false })
+  if (stat?.isDirectory()) return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`
+}
+
+// Keep the lease outside both directories renamed by the server. Baileys'
+// per-file locks only coordinate writes inside a single process.
+export function withWhatsAppAuthLock<T>(authDir: string, operation: () => Promise<T>): Promise<T> {
+  const root = path.join(getEchoFlowConfigDir(), 'whatsapp-auth')
+  if (path.dirname(authDir) !== root) return operation()
+  const lockfilePath = root + '.lock'
+  const guard = lockDirectoryGuard(lockfilePath)
+  return withLease(onCompromised => lock(root + '.' + crypto.randomUUID(), {
+    lockfilePath, fs: guard.fs, realpath: false, onCompromised,
+    retries: { retries: 80, minTimeout: 10, maxTimeout: 25 },
+  }), operation, guard.inspect)
+}
 
 export function hasWhatsAppAuth(authDir: string, expectedAccountJid?: string): boolean {
   try {
@@ -55,11 +78,20 @@ export function isWhatsAppLoggedOut(error: unknown): boolean {
 export async function createWhatsAppSocket(options: {
   authDir: string
   expectedAccountJid?: string
+  expectedDirectoryId?: string
   onQr?: (qr: string) => void
+  onCredsSaveError?: () => void
   verbose?: boolean
 }): Promise<WhatsAppSocket> {
   const authDir = path.resolve(options.authDir)
-  fs.mkdirSync(authDir, { recursive: true, mode: 0o700 })
+  if (!options.expectedDirectoryId) fs.mkdirSync(authDir, { recursive: true, mode: 0o700 })
+  const directoryId = options.expectedDirectoryId ?? whatsAppDirectoryId(authDir)
+  const assertDirectory = () => {
+    if (!directoryId || whatsAppDirectoryId(authDir) !== directoryId) {
+      throw new WhatsAppAccountChangedError('WhatsApp account directory changed')
+    }
+  }
+  assertDirectory()
   let { primary, backup } = credentialFiles(authDir)
   const fallback = parseAuthFile(primary) === undefined && (primary !== undefined || backup !== undefined)
   const expected = normalizeAccountJid(options.expectedAccountJid, jidNormalizedUser)
@@ -70,8 +102,12 @@ export async function createWhatsAppSocket(options: {
   const logger = makeBaileysLogger(options.verbose ? 'info' : 'silent')
   // Baileys 7.3 reads a missing or torn primary from .bak without modifying it.
   // Validate the credentials it actually selected before starting any transport.
-  const { state, saveCreds } = await useMultiFileAuthState(authDir)
+  const { state, saveCreds } = await withWhatsAppAuthLock(authDir, async () => {
+    assertDirectory()
+    return useMultiFileAuthState(authDir)
+  })
   const assertUnchanged = () => {
+    assertDirectory()
     const latest = credentialFiles(authDir)
     if (!sameBytes(primary, latest.primary) || !sameBytes(backup, latest.backup)) {
       throw new Error('WhatsApp credentials changed on disk')
@@ -90,16 +126,34 @@ export async function createWhatsAppSocket(options: {
   }
   const previous = parseAuthFile(backup)
   if (fallback) {
-    if (!backup || !expected || !matchesWhatsAppCredentials(previous, expected, jidNormalizedUser, hasSyncKey)) {
+    // An invalid UTF-8 byte inside a string may still parse in the SDK's
+    // non-fatal decoder. Restore only when it actually selected the backup.
+    if (!backup || !expected || !matchesWhatsAppCredentials(previous, expected, jidNormalizedUser, hasSyncKey) ||
+        !isDeepStrictEqual(state.creds, previous)) {
       throw new Error('Cannot verify the WhatsApp credential backup')
     }
-    restoreCredentials(authDir, primary, backup)
+    const verified = backup
+    await withWhatsAppAuthLock(authDir, async () => {
+      assertUnchanged()
+      restoreCredentials(authDir, primary, verified)
+    })
     primary = backup
   } else if (backup && !canRotateBackup(previous, state.creds)) {
     throw new Error('Cannot replace a WhatsApp backup with unknown or different ownership')
   }
+  function writeAuth(write: () => void | Promise<void>) {
+    return withWhatsAppAuthLock(authDir, async () => {
+      assertUnchanged()
+      const current = normalizeAccountJid(state.creds.me?.id, jidNormalizedUser)
+      if (account && current !== account) throw new WhatsAppAccountChangedError('WhatsApp account changed before saving')
+      account ??= current
+      await write()
+    })
+  }
   const setKeys = state.keys.set.bind(state.keys)
-  state.keys.set = (...args) => adapterMigrationLifecycle.track(Promise.resolve(setKeys(...args)))
+  const clearKeys = state.keys.clear?.bind(state.keys)
+  state.keys.set = data => adapterMigrationLifecycle.track(writeAuth(() => setKeys(data)))
+  if (clearKeys) state.keys.clear = () => adapterMigrationLifecycle.track(writeAuth(clearKeys))
   const { version } = await fetchLatestBaileysVersion()
   assertUnchanged()
   const sock = makeWASocket({
@@ -116,10 +170,6 @@ export async function createWhatsAppSocket(options: {
   })
 
   async function persistCredentials() {
-    const current = normalizeAccountJid(state.creds.me?.id, jidNormalizedUser)
-    if (account && current !== account) throw new Error('WhatsApp account changed before saving')
-    account ??= current
-    assertUnchanged()
     // Baileys stages first, then rotates the primary into .bak. Copying it
     // ourselves would destroy the previous backup even if staging failed.
     await saveCreds()
@@ -129,7 +179,7 @@ export async function createWhatsAppSocket(options: {
     fs.chmodSync(resolveCredsPath(authDir), 0o600)
     if (backup) fs.chmodSync(resolveCredsBackupPath(authDir), 0o600)
   }
-  sock.ev.on('creds.update', () => enqueueSaveCreds(authDir, persistCredentials))
+  sock.ev.on('creds.update', () => enqueueSaveCreds(authDir, () => writeAuth(persistCredentials), options.onCredsSaveError))
   if (options.onQr) {
     sock.ev.on('connection.update', (update) => {
       if (update.qr) options.onQr?.(update.qr)
@@ -198,8 +248,8 @@ function sameBytes(before: Buffer | undefined, after: Buffer | undefined): boole
 
 function parseAuthFile(bytes: Buffer | undefined) {
   if (!bytes) return
-  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
     return JSON.parse(text, BufferJSON.reviver)
   } catch {
     return undefined
@@ -212,12 +262,7 @@ function canRotateBackup(previous: AuthenticationCreds | undefined, current: Aut
     const owner = normalizeAccountJid(previous.me.id, jidNormalizedUser)
     return !!owner && owner === normalizeAccountJid(current.me?.id, jidNormalizedUser)
   }
-  // QR pairing can rotate the same device's pre-link state before it has a JID.
-  // This permits ordinary rotation only. Such a file cannot recover a login.
-  const identity = previous.signedIdentityKey?.public
-  return previous.registered === false && previous.registrationId === current.registrationId &&
-    identity instanceof Uint8Array && identity.length === 32 && current.signedIdentityKey?.public instanceof Uint8Array &&
-    Buffer.from(identity).equals(current.signedIdentityKey.public)
+  return matchesPreLinkBackup(previous, current)
 }
 
 function restoreCredentials(authDir: string, original: Buffer | undefined, backup: Buffer) {
@@ -248,11 +293,12 @@ function restoreCredentials(authDir: string, original: Buffer | undefined, backu
   }
 }
 
-function enqueueSaveCreds(authDir: string, saveCreds: () => Promise<void>): void {
+function enqueueSaveCreds(authDir: string, saveCreds: () => Promise<void>, onError?: () => void): void {
   const prev = credsSaveQueues.get(authDir) ?? Promise.resolve()
   const save = adapterMigrationLifecycle.track(prev.then(saveCreds))
   const next = save
     .catch((err) => {
+      onError?.()
       console.warn('[WhatsApp] Failed to save credentials:', err instanceof Error ? err.message : err)
     })
     .finally(() => {

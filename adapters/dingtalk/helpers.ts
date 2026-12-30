@@ -68,6 +68,13 @@ export function extractDingTalkText(data: DingTalkRobotMessage): string {
   return ''
 }
 
+export function hasDingTalkMedia(data: DingTalkRobotMessage): boolean {
+  if (data.msgtype === 'picture' || data.msgtype === 'file') return true
+  if (data.msgtype !== 'richText') return false
+  const items = resolveContentObject(data.content)?.richText
+  return Array.isArray(items) && items.some(item => item?.type === 'picture')
+}
+
 export function extractDingTalkAttachments(data: DingTalkRobotMessage): DingTalkAttachmentCandidate[] {
   const content = resolveContentObject(data.content)
   const candidates: DingTalkAttachmentCandidate[] = []

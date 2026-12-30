@@ -133,6 +133,345 @@ describe('WsBridge stop targets and approval instances', () => {
     expect(bridge.releaseIdleSessions()).toEqual(['chat'])
   })
 
+  it('discards malformed approval receipts before changing or presenting socket state', async () => {
+    const peer = open('tg')
+    const received: ServerMessage[] = []
+    const delivered = Promise.withResolvers<void>()
+    bridge.onServerMessage('chat', message => {
+      if (message.type === 'status') delivered.resolve()
+      else received.push(message)
+    })
+    const request = { type: 'permission_request', requestId: 'approval', toolName: 'ExitPlanMode' }
+    const error = { type: 'error', code: 'INVALID', message: 'rejected' }
+    for (const message of [
+      { ...request, rejectedInputAttemptIds: 'attempt' },
+      { ...request, rejectedInputAttemptIds: ['a', 'b'.repeat(129)] },
+      { ...error, requestId: 'approval', permissionType: 'tool', approvalOutcome: 'rejected',
+        inputAttemptId: 'attempt', rejectedInputAttemptIds: ['attempt', 'invalid id'] },
+      { ...error, rejectedInputAttemptIds: [1] },
+      { type: 'permission_resolved', requestId: 'approval', permissionType: 'computer_use', requestInstanceId: 'bad id' },
+    ]) peer.receive(message)
+    peer.receive({ type: 'status', state: 'idle' })
+    await delivered.promise
+    expect(received).toEqual([])
+    now += 100
+    expect(bridge.releaseIdleSessions()).toEqual(['chat'])
+  })
+
+  describe('IM approval attempts', () => {
+    type ApprovalFrame =
+      | { type: 'sync_state'; inputAttemptId?: never; requestInstanceId?: never }
+      | {
+          type: 'permission_response'
+          requestId: string
+          allowed: boolean
+          rule?: string
+          inputAttemptId?: string
+          requestInstanceId?: string
+        }
+
+    function isApprovalFrame(frame: unknown): frame is ApprovalFrame {
+      if (!frame || typeof frame !== 'object' || !('type' in frame)) return false
+      if (frame.type === 'sync_state') return !('inputAttemptId' in frame) && !('requestInstanceId' in frame)
+      return frame.type === 'permission_response' &&
+        'requestId' in frame && typeof frame.requestId === 'string' &&
+        'allowed' in frame && typeof frame.allowed === 'boolean' &&
+        (!('rule' in frame) || typeof frame.rule === 'string') &&
+        (!('inputAttemptId' in frame) || typeof frame.inputAttemptId === 'string') &&
+        (!('requestInstanceId' in frame) || typeof frame.requestInstanceId === 'string')
+    }
+
+    const rejected = {
+      type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'rejected',
+      permissionType: 'tool', requestId: 'r', approvalOutcome: 'rejected',
+    }
+    const snapshot = { type: 'permission_requests_snapshot', toolRequestIds: ['r'], turnActive: true }
+    const submitting = { type: 'permission_request', requestId: 'r', toolName: 'Read', input: {}, submitting: true }
+    let pending: Map<string, Set<string>>
+    let locks: Map<string, Set<string>>
+
+    beforeEach(() => {
+      bridge = new WsBridge('fixture://offline', 'test', 'fixture-token')
+      pending = new Map()
+      locks = new Map()
+    })
+
+    async function openApproval(chatId: string, inputAttemptIds: unknown = true, sessionId = 'shared') {
+      const runtime = { state: 'idle' as const, pendingPermissionCount: 0 }
+      const sync = (message: ServerMessage) => syncImPermissionState(chatId, message, runtime, pending, {
+        submittingPermissions: locks, requestSyncState: id => bridge.requestSyncState(id),
+      })
+      bridge.connectSession(chatId, sessionId)
+      const socket = peers.at(-1)!
+      function deliver(...events: ServerMessage[]) {
+        // The marker follows all prior messages through the bridge's per-chat FIFO.
+        return new Promise<void>(resolve => {
+          bridge.onServerMessage(chatId, message => {
+            if (message.type === 'status') return resolve()
+            sync(message)
+          })
+          for (const event of events) socket.receive(event)
+          socket.receive({ type: 'status', state: 'thinking' })
+        })
+      }
+      await deliver({ type: 'connected', sessionId, inputAttemptIds }, snapshot)
+      const submit = () => submitImPermissionDecision(
+        chatId, { requestId: 'r', allowed: true, rule: 'always' }, pending.get(chatId), locks, {
+          // Telegram forwards only these four arguments for button callbacks.
+          sendPermissionResponse: (id, request, allowed, rule) => bridge.sendPermissionResponse(id, request, allowed, rule),
+          requestSyncState: id => bridge.requestSyncState(id),
+        },
+      )
+      return {
+        socket, deliver, submit, sync,
+        get sent() {
+          if (!socket.sent.every(isApprovalFrame)) throw new Error('Unexpected outbound approval frame')
+          return socket.sent
+        },
+      }
+    }
+
+    it.each([true, false])('returns the approval instance through four arguments with attempt IDs %s', async capability => {
+      const chat = await openApproval('instance', capability)
+      await chat.deliver({ ...submitting, submitting: false, requestInstanceId: 'first' }, snapshot)
+      expect(chat.submit()).toBe('sent')
+      expect(chat.sent).toHaveLength(1)
+      expect(chat.sent[0]).toMatchObject({ requestId: 'r', requestInstanceId: 'first', rule: 'always' })
+      expect(Boolean(chat.sent[0]!.inputAttemptId)).toBe(capability)
+    })
+
+    it('keeps the approval instance locked across wrong-type frames and waits for the new handler', async () => {
+      const chat = await openApproval('buffered')
+      const next = { ...submitting, requestInstanceId: 'next', submitting: false }
+      await chat.deliver(
+        { ...submitting, requestInstanceId: 'first' },
+        { ...next, permissionType: 'computer_use' },
+        { ...next, requestInstanceId: 'bad id' },
+      )
+      expect(chat.submit()).toBe('submitting')
+      await chat.deliver({ ...rejected, requestInstanceId: 'first' })
+      const buffered: ServerMessage[] = []
+      bridge.onServerMessage('buffered', message => { buffered.push(message) })
+      chat.socket.receive(next)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(buffered).toHaveLength(1)
+      expect(chat.submit()).toBe('send_failed')
+      chat.sync(buffered[0]!)
+      expect(chat.submit()).toBe('sent')
+      expect(chat.sent).toHaveLength(1)
+      expect(chat.sent[0]!.requestInstanceId).toBe('next')
+    })
+
+    it('replaces an uncertain approval instance across reconnect without accepting old receipts', async () => {
+      const first = await openApproval('instance')
+      const request = { type: 'permission_request', toolName: 'ExitPlanMode', requestId: 'r', input: {}, requestInstanceId: 'a' }
+      await first.deliver(request)
+      expect(first.submit()).toBe('sent')
+      expect(first.sent).toHaveLength(1)
+      const old = first.sent[0]!.inputAttemptId!
+      await first.deliver({ ...rejected, requestInstanceId: 'a', inputAttemptId: old, approvalOutcome: 'uncertain' })
+      first.socket.close(1000)
+      expect(bridge.hasSession('instance')).toBe(false)
+      const next = await openApproval('instance')
+      await next.deliver({ ...request, rejectedInputAttemptIds: [old] }, snapshot)
+      expect(next.submit()).toBe('submitting')
+      const replacement = { ...request, requestInstanceId: 'b' }
+      await next.deliver(replacement, snapshot)
+      expect(next.sent).toHaveLength(0)
+      expect(next.submit()).toBe('sent')
+      expect(next.sent).toHaveLength(1)
+      const current = next.sent[0]!.inputAttemptId!
+      expect(next.sent[0]!.requestInstanceId).toBe('b')
+      await next.deliver(
+        { ...rejected, requestInstanceId: 'a', inputAttemptId: current },
+        { ...rejected, requestInstanceId: 'a', approvalOutcome: 'uncertain' },
+        { ...request, rejectedInputAttemptIds: [old] },
+        { type: 'permission_resolved', permissionType: 'tool', requestId: 'r', requestInstanceId: 'a' },
+        { ...replacement, submitting: true, rejectedInputAttemptIds: [current] },
+      )
+      expect(next.submit()).toBe('submitting')
+      expect(next.sent).toHaveLength(1)
+      await next.deliver({ ...replacement, rejectedInputAttemptIds: [current] }, snapshot)
+      expect(next.submit()).toBe('sent')
+      expect(next.sent).toHaveLength(2)
+      expect(next.sent[1]!.requestInstanceId).toBe('b')
+      expect(next.sent[1]!.inputAttemptId).not.toBe(current)
+      await next.deliver({ type: 'permission_resolved', permissionType: 'tool', requestId: 'r', requestInstanceId: 'b' })
+      expect(next.submit()).toBe('not_pending')
+    })
+
+    it('releases only the submitting chat and its current attempt across broadcasts', async () => {
+      const a = await openApproval('a')
+      const b = await openApproval('b')
+      expect(a.submit()).toBe('sent')
+      expect(b.submit()).toBe('sent')
+      expect(a.sent).toHaveLength(1)
+      expect(b.sent).toHaveLength(1)
+      const first = a.sent[0]!.inputAttemptId
+      const other = b.sent[0]!.inputAttemptId
+      await a.deliver({ ...rejected, inputAttemptId: first })
+      await b.deliver({ ...rejected, inputAttemptId: first })
+      expect(b.submit()).toBe('submitting')
+      expect(a.submit()).toBe('sent')
+      expect(a.sent).toHaveLength(2)
+      const retry = a.sent[1]!.inputAttemptId
+      for (const id of [first, other, retry]) expect(id).toMatch(/^[\w-]{1,128}$/)
+      expect(new Set([first, other, retry]).size).toBe(3)
+      await a.deliver(
+        { type: 'permission_resolved', requestId: 'r', permissionType: 'computer_use' },
+        { type: 'permission_requests_snapshot', turnActive: true, computerUseRequestIds: [] },
+        { ...snapshot, toolRequestIds: [null] }, snapshot, submitting,
+        { ...rejected, inputAttemptId: first }, rejected,
+      )
+      expect(a.submit()).toBe('submitting')
+      await a.deliver({ ...rejected, inputAttemptId: retry })
+      expect(a.submit()).toBe('sent')
+      await b.deliver({ type: 'permission_resolved', permissionType: 'tool', requestId: 'r' })
+      expect(b.submit()).toBe('not_pending')
+      expect(b.sent).toHaveLength(1)
+    })
+
+    it.each(['permission_request', 'error'])('recovers a coalesced plan refusal from %s after socket loss without replay', async type => {
+      const request = { type: 'permission_request', requestId: 'r', toolName: 'ExitPlanMode', input: {} }
+      const first = await openApproval('plan')
+      await first.deliver(request)
+      expect(first.submit()).toBe('sent')
+      expect(first.sent).toHaveLength(1)
+      const local = first.sent[0]!.inputAttemptId!
+      first.socket.close(1000)
+      expect(bridge.hasSession('plan')).toBe(false)
+
+      const resumed = await openApproval('plan')
+      const ids = ['desktop', local]
+      const refusal = type === 'error'
+        ? { ...rejected, inputAttemptId: 'desktop', rejectedInputAttemptIds: ids }
+        : { ...request, rejectedInputAttemptIds: ids }
+      await resumed.deliver(
+        { ...request, submitting: true, rejectedInputAttemptIds: ids }, snapshot,
+        { ...refusal, requestId: 'other' },
+        { ...refusal, rejectedInputAttemptIds: ['desktop'] },
+        { ...refusal, rejectedInputAttemptIds: local },
+        { ...refusal, rejectedInputAttemptIds: [local, null] },
+        { ...rejected, permissionType: 'computer_use', rejectedInputAttemptIds: ids },
+      )
+      expect(resumed.submit()).toBe('submitting')
+      await resumed.deliver(refusal, snapshot)
+      expect(resumed.sent).toEqual([])
+      expect(resumed.submit()).toBe('sent')
+      expect(resumed.sent).toHaveLength(1)
+      expect(resumed.sent[0]!.inputAttemptId).not.toBe(local)
+      await resumed.deliver(refusal, { ...request, rejectedInputAttemptIds: ids })
+      expect(resumed.submit()).toBe('submitting')
+      expect(resumed.sent).toHaveLength(1)
+    })
+
+    it('ignores coalesced plan receipts on a different session binding', async () => {
+      const old = await openApproval('switch')
+      expect(old.submit()).toBe('sent')
+      expect(old.sent).toHaveLength(1)
+      const rejectedInputAttemptIds = [old.sent[0]!.inputAttemptId]
+      bridge.resetSession('switch')
+      const next = await openApproval('switch', true, 'other')
+      await next.deliver(
+        { type: 'permission_request', toolName: 'ExitPlanMode', requestId: 'r', input: {}, rejectedInputAttemptIds },
+        { ...rejected, inputAttemptId: rejectedInputAttemptIds[0], rejectedInputAttemptIds },
+      )
+      expect(next.submit()).toBe('submitting')
+      expect(next.sent).toEqual([])
+    })
+
+    it.each([true, false])('checks ownership when a buffered refusal reaches the handler with attempt IDs %s', async capability => {
+      const chat = await openApproval('restoring', capability)
+      const buffered: ServerMessage[] = []
+      bridge.onServerMessage('restoring', message => { buffered.push(message) })
+      chat.socket.receive(rejected)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(buffered).toHaveLength(1)
+      expect(chat.submit()).toBe('sent')
+      chat.sync(buffered[0]!)
+      expect(chat.submit()).toBe('submitting')
+    })
+
+    it('keeps an outstanding attempt across socket loss and releases observer locks after settlement', async () => {
+      const chat = await openApproval('reopen')
+      expect(chat.submit()).toBe('sent')
+      expect(chat.sent).toHaveLength(1)
+      chat.socket.close(1000)
+      expect(bridge.hasSession('reopen')).toBe(false)
+      const resumed = await openApproval('reopen')
+      const foreign = { ...rejected, inputAttemptId: 'foreign' }
+      await resumed.deliver(submitting, foreign)
+      expect(resumed.submit()).toBe('submitting')
+      await resumed.deliver({ ...rejected, approvalOutcome: 'uncertain', inputAttemptId: chat.sent[0]!.inputAttemptId })
+      expect(resumed.sent).toHaveLength(1)
+      expect(resumed.sent).toEqual([{ type: 'sync_state' }])
+      await resumed.deliver(snapshot, rejected)
+      expect(resumed.submit()).toBe('submitting')
+      await resumed.deliver({ ...snapshot, toolRequestIds: [] })
+      expect(resumed.submit()).toBe('not_pending')
+      await resumed.deliver(submitting, { ...rejected, inputAttemptId: 'invalid id' })
+      expect(resumed.submit()).toBe('submitting')
+      await resumed.deliver(foreign)
+      expect(resumed.submit()).toBe('sent')
+    })
+
+    it('preserves legacy wire format and explicit refusal without a true capability', async () => {
+      const chat = await openApproval('legacy', 'true')
+      expect(chat.submit()).toBe('sent')
+      expect(chat.sent).toHaveLength(1)
+      expect(chat.sent).toEqual([{ type: 'permission_response', requestId: 'r', allowed: true, rule: 'always' }])
+      await chat.deliver(rejected)
+      expect(chat.submit()).toBe('sent')
+    })
+  })
+
+  it('accepts fresh frames after a disconnect while presenting a history approval', async () => {
+    bridge = new WsBridge('fixture://offline', 'qq', '')
+    const events: string[] = []
+    const selection = restoreSelectedSession({
+      bridge,
+      httpClient: { sessionExists: async () => true },
+      sessionStore: { get: () => null, set() {}, delete() {} },
+      clearTransientState() {},
+      onServerMessage(chatId, message) {
+        events.push(message.type)
+        if (message.type === 'permission_request') {
+          peers.at(-1)!.close(1006)
+          bridge.connectSession(chatId, 'session')
+        }
+      },
+    }, 'chat', { id: 'session', workDir: '/fixture', title: 'history' })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    peers[0]!.receive({ type: 'permission_request', requestId: 'r', toolName: 'Read' })
+    peers[0]!.receive({ type: 'permission_requests_snapshot', toolRequestIds: ['r'], turnActive: true })
+    expect((await selection).ok).toBe(false)
+    peers[1]!.receive({ type: 'status', state: 'idle' })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(events).toEqual(['permission_request', 'status'])
+  })
+
+  it('keeps the original binding across reconnect before the first frame and releases it on explicit reset', async () => {
+    bridge = new WsBridge('fixture://offline', 'qq', '')
+    const binding = { sessionId: 'session', workDir: '/fixture', updatedAt: 1 }
+    let current = binding
+    const restore = () => restoreStoredSessionBinding({
+      chatId: 'chat', bridge, logPrefix: '[fixture]',
+      sessionStore: { get: () => current, delete() {} },
+      httpClient: { sessionExists: async () => true },
+      onServerMessage() {},
+    })
+    expect((await restore()).status).toBe('restored')
+    peers.at(-1)!.close(1006)
+    bridge.connectSession('chat', 'session')
+    expect((await restore()).status).toBe('restored')
+    current = { ...binding, updatedAt: 2 }
+    expect((await restore()).status).toBe('unavailable')
+    peers.at(-1)!.close(1006)
+    expect((await restore()).status).toBe('unavailable')
+    bridge.resetSession('chat')
+    expect((await restore()).status).toBe('restored')
+  })
+
   it('retains the approval instance across reconnect and preserves untagged legacy responses', () => {
     const first = open('wechat')
     first.receive({ type: 'permission_request', toolName: 'Read', requestId: 'r', requestInstanceId: 'original' })

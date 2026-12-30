@@ -25,6 +25,12 @@ export type SessionBinding = ReturnType<typeof captureSessionBinding>
 type SessionSource = Pick<SessionEntry, 'sessionId' | 'workDir'> & { updatedAt?: number }
 const socketBindings = new WeakMap<AbortSignal, SessionSource>()
 
+/** A reconnect can accept sends before its handler sees the first frame. */
+export function inheritSocketBinding(previous: AbortSignal, next: AbortSignal): void {
+  const source = socketBindings.get(previous)
+  if (source) socketBindings.set(next, source)
+}
+
 /** The bridge preserves the handler across automatic reconnects to the same session. */
 export function bindSessionHandler(
   chatId: string,
@@ -60,8 +66,8 @@ export function connectCreatedSession(
   { sessionId, workDir }: Pick<SessionEntry, 'sessionId' | 'workDir'>,
   handler: (message: ServerMessage) => void | Promise<void>,
 ): SessionBinding {
-  store.set(chatId, sessionId, workDir, previous)
-  const session = store.get(chatId)
+  const published = store.set(chatId, sessionId, workDir, previous)
+  const session = checkSessionBinding(chatId, store, published || undefined)
   if (session?.sessionId !== sessionId || session.workDir !== workDir) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
   bridge.connectSession(chatId, sessionId)
   bindSessionHandler(chatId, bridge, session, handler)
@@ -178,6 +184,8 @@ async function restoreBinding({
     return restored()
   }
   if (bridge.isSessionOpen(chatId, stored.sessionId)) return reuse()
+  if (bridge.getSessionId(chatId) === stored.sessionId &&
+      !matchesSocketBinding(bridge.getSessionSignal?.(chatId), stored)) return changed
 
   const before = connection()
   let access: SessionAccess = 'available'

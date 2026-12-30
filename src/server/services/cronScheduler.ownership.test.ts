@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, realpath, rm, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -41,7 +41,7 @@ async function ledger(directory: string) {
   return { claims, runs, tasks }
 }
 
-function server(directory: string, mode: 'hold' | 'snapshot' | 'run', ...commands: string[]) {
+function server(directory: string, mode: 'hold' | 'snapshot' | 'run' | 'notify' | 'recover', ...commands: string[]) {
   const cwd = join(root, crypto.randomUUID())
   const env = createSandboxedTestEnvironment(cwd, { CLAUDE_CONFIG_DIR: directory, ECHOFLOW_LOCAL_INDEX: 'off' })
   const fixture = join(import.meta.dir, '__fixtures__', 'cron-owner.ts')
@@ -70,6 +70,12 @@ function server(directory: string, mode: 'hold' | 'snapshot' | 'run', ...command
     pid: child.pid,
     done,
     ready: () => waitFor('ready'),
+    async crash() {
+      child.kill('SIGKILL')
+      await child.exited
+      await stderr
+      children.delete(child)
+    },
     async release() {
       await Bun.write(join(cwd, 'ready.release'), '')
       if (mode === 'hold') await waitFor('drained')
@@ -85,6 +91,48 @@ function server(directory: string, mode: 'hold' | 'snapshot' | 'run', ...command
 
 const busyTask = { status: 409, code: 'SCHEDULED_TASK_RUNNING' }
 const busyTarget = { status: 409, code: 'SCHEDULED_SESSION_BUSY' }
+
+test('after a hard exit the next scheduler tick repairs a busy lease and sends just the unsubmitted reminder', async () => {
+  const data = await seed('reminder')
+  const file = join(data, 'scheduled_tasks.json')
+  const document = await Bun.file(file).json()
+  Object.assign(document.tasks[0], {
+    recurring: false, cron: '',
+    schedule: { kind: 'once', runAt: '2099-01-01T01:00:00Z', timeZone: 'UTC' },
+    notification: { enabled: true, channels: ['telegram'] },
+  })
+  await Bun.write(file, JSON.stringify(document))
+  await Bun.write(join(data, 'adapters.json'), JSON.stringify({
+    telegram: { botToken: 'fixture-telegram', allowedUsers: [701, 702] },
+  }))
+  const sent = Bun.file(join(data, 'sent.txt'))
+  const owner = server(data, 'notify', 'main')
+  await owner.ready()
+  await owner.crash()
+  const before = await ledger(data)
+  expect(before.claims).toMatchObject([{
+    state: 'finished', historyWritten: false, reminders: [{ state: 'unknown' }, { state: 'pending' }],
+  }])
+  const recovering = server(data, 'recover', 'tick:' + Date.now(), 'tick:' + (Date.now() + 60_000))
+  await recovering.ready()
+  expect(await sent.text()).toBe('701\n')
+  expect((await ledger(data)).claims).toEqual(before.claims)
+  // Only the fixture process was killed. Age its abandoned lock instead of
+  // waiting a full minute for the normal stale-lock threshold.
+  const receipts = join(data, 'scheduled_task_receipts')
+  const locks = (await readdir(receipts)).filter(name => name.endsWith('.lock'))
+  expect(locks.some(name => name.startsWith('task-'))).toBe(true)
+  const expired = new Date(Date.now() - 90_000)
+  for (const name of locks) await utimes(join(receipts, name), expired, expired)
+  await recovering.release()
+  const after = await ledger(data)
+  expect(after.runs).toEqual(before.runs)
+  expect(after.claims).toMatchObject([{
+    historyWritten: true, reminders: [{ state: 'unknown' }, { state: 'accepted' }],
+  }])
+  expect(after.tasks).toMatchObject([{ enabled: false }])
+  expect(await sent.text()).toBe('701\n702\n')
+}, 30_000)
 
 test('manual ownership survives acknowledgement, conflicts by task or target, and ends on completion', async () => {
   const data = await seed('shared', { main: 'shared', peer: 'shared', independent: 'other' })
@@ -106,6 +154,56 @@ test('manual ownership survives acknowledgement, conflicts by task or target, an
   const { runs, claims } = await ledger(data)
   expect(runs.map(run => run.taskId).sort()).toEqual(['independent', 'main', 'main', 'peer'])
   expect(claims.every(item => item.historyWritten && item.run?.status === 'completed')).toBe(true)
+}, 60_000)
+
+test('a legacy session cron deferred by another process runs once in a third process, skipping unobserved minutes', async () => {
+  const data = await seed('deferred', { main: 'shared', peer: 'shared', offline: 'shared' })
+  const file = join(data, 'scheduled_tasks.json')
+  const document = await Bun.file(file).json() as { tasks: CronTask[] }
+  // Keep all simulated ticks in the past so real admission times cover them.
+  const observed = Math.floor(Date.now() / 60_000) * 60_000 - 3 * 60_000
+  for (const task of document.tasks) {
+    delete task.schedule
+    task.createdAt = observed - 60_000
+    const due = task.id === 'offline' ? observed + 60_000 : observed
+    task.cron = new Date(due).getMinutes() + ' * * * *'
+  }
+  await Bun.write(file, JSON.stringify(document))
+
+  const owner = server(data, 'hold', 'main')
+  await owner.ready()
+  const observer = await server(data, 'run', 'tick:' + (observed + 17_000), 'list').done()
+  const held = await ledger(data)
+  await owner.release()
+  await owner.finishOwner()
+
+  const resumed = await server(data, 'run', 'tick:' + (observed + 120_000), 'tick:' + (observed + 180_000), 'list').done()
+  const after = await ledger(data)
+  expect(observer.deliveries).toEqual([])
+  expect(observer.errors).toEqual([])
+  expect(held.claims).toMatchObject([{ taskId: 'main', state: 'claimed' }])
+  expect(held.runs).toMatchObject([{ taskId: 'main', status: 'running' }])
+  expect(resumed.deliveries).toEqual(['peer'])
+  expect(resumed.errors).toEqual([])
+  const scheduledFor = new Date(observed).toISOString()
+  expect(after.claims).toHaveLength(2)
+  expect(after.runs).toHaveLength(2)
+  expect(after.claims.filter(item => item.taskId !== 'main')).toMatchObject([
+    { taskId: 'peer', taskRevision: 1, scheduledFor, state: 'finished', historyWritten: true },
+  ])
+  expect(after.runs.filter(item => item.taskId !== 'main')).toMatchObject([
+    { taskId: 'peer', sessionId: 'shared', scheduledFor, status: 'completed' },
+  ])
+  expect(observer.tasks).toMatchObject([
+    { id: 'main' }, { id: 'peer', nextRunAt: observed, deferredReason: 'session_busy', revision: 1 }, { id: 'offline' },
+  ])
+  expect(observer.tasks[0]).not.toHaveProperty('deferredReason')
+  expect(observer.tasks[1].lastFiredAt).toBeUndefined()
+  expect(observer.tasks[2]).not.toHaveProperty('deferredReason')
+  for (const task of resumed.tasks) {
+    expect(task).not.toHaveProperty('deferredReason')
+    expect(task.nextRunAt).toBeUndefined()
+  }
 }, 60_000)
 
 test('automatic ownership excludes later occurrences and a new revision even after retargeting', async () => {

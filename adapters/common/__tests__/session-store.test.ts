@@ -48,6 +48,22 @@ describe('SessionStore', () => {
     expect(store.get('chat')?.sessionId).toBe('selected')
   })
 
+  it('fences old writers after a same-millisecond rebind to the same session and directory', () => {
+    const next = new SessionStore(path.join(tmpDir, 'sessions.json'))
+    const clock = spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      store.set('chat', 'same', '/repo')
+      const previous = store.get('chat')!
+      next.set('chat', 'same', '/repo', previous)
+      const current = next.get('chat')
+      expect(() => store.set('chat', 'late', '/repo', previous)).toThrow('绑定已变更')
+      expect(() => store.delete('chat', previous)).toThrow('绑定已变更')
+      expect(store.get('chat')).toEqual(current)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('deletes every chat entry bound to a sessionId', () => {
     store.set('chat-1', 'uuid-shared', '/project-a')
     store.set('chat-2', 'uuid-other', '/project-b')

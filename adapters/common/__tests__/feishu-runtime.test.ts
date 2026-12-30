@@ -29,6 +29,7 @@ const spies: Array<{ mockRestore(): void }> = []
 let feishu: Feishu
 let root: string
 let server: Bun.Server<{ sessionId: string }>
+let onSocketOpen: ((socket: Bun.ServerWebSocket<{ sessionId: string }>) => void) | undefined
 let sessionCount = 0
 let sequence = 0
 let chat = ''
@@ -76,6 +77,7 @@ beforeAll(async () => {
     },
     websocket: {
       open(socket) {
+        if (onSocketOpen) return onSocketOpen(socket)
         socket.subscribe(socket.data.sessionId)
         socket.send(JSON.stringify({ type: 'connected' }))
       },
@@ -361,6 +363,121 @@ describe('normal message flow', () => {
     expect(clientMessages('user_message')).toEqual([])
   })
 })
+
+test.each(['same', 'continued', 'empty', 'partial', 'reordered', 'stop', 'switch', 'late update'])(
+  'IM reconnect ownership Feishu keeps a card only for the same ordered turn (%s)', async scenario => {
+    const peers: Bun.ServerWebSocket<{ sessionId: string }>[] = []
+    const send = (frame: object) => peers.at(-1)!.send(JSON.stringify(frame))
+    // The model marker runs behind all preceding frames on the real bridge's handler queue.
+    const through = async (model: string) => {
+      send({ type: 'system_notification', subtype: 'init', data: { model } })
+      await waitFor(() => feishu.getRuntimeState(chat).model === model, model)
+    }
+    const openSnapshot = (sessionId: string, messageUuids: string[]) => {
+      expect(peers.at(-1)!.data.sessionId).toBe(sessionId)
+      expect(feishu.bridge.getSessionId(chat)).toBe(sessionId)
+      expect(feishu.sessionStore.get(chat)?.sessionId).toBe(sessionId)
+      send({ type: 'connected', sessionId, stopTurnId: messageUuids.at(-1) ?? null })
+      send({ type: 'browser_activity', sessionId, activities: [] })
+      send({ type: 'input_turn_snapshot', messageUuids })
+      send({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: messageUuids.length > 0 })
+    }
+    const ids = ['A', 'B']
+    const snapshots: Record<string, string[]> = {
+      same: ids, continued: ids, partial: ['B'], reordered: ['B', 'A'],
+    }
+    const snapshot = snapshots[scenario] ?? []
+    const cardKit = (feishu.larkClient as any).cardkit.v1
+    const cards = cardKit.card
+    let serial = 0
+    cards.create.mockImplementation(async () => ({ code: 0, data: { card_id: `ck_${++serial}` } }))
+    const receipt = Promise.withResolvers<{ code: number }>()
+    onSocketOpen = socket => { peers.push(socket) }
+    try {
+      const original = await openSession()
+      openSnapshot(original, [])
+      await through('ready')
+      await say('first question')
+      await waitFor(() => clientMessages('user_message').length === 1, 'first Feishu input')
+      send({ type: 'status', sessionId: original, state: 'streaming', stopTurnId: 'B' })
+      send({ type: 'input_turn_start', messageUuids: ids })
+      send({ type: 'user_message_replay', messageUuid: 'B', content: 'first question' })
+      send({ type: 'content_start', blockType: 'text' })
+      send({ type: 'content_delta', text: 'before' })
+      await through('buffered')
+      expect(cards.create.mock.calls).toHaveLength(1)
+      expect(cards.update.mock.calls).toHaveLength(0)
+      if (scenario === 'stop') {
+        await say('/stop')
+        await waitFor(() => clientMessages('stop_generation').length === 1, 'targeted Feishu stop')
+        expect(clientMessages('stop_generation')[0].target).toEqual({ sessionId: original, turnId: 'B' })
+        send({ type: 'stop_accepted' })
+        await through('stopping')
+      }
+      if (scenario === 'late update') {
+        cards.update.mockImplementationOnce(() => receipt.promise)
+        send({ type: 'message_complete' })
+        await waitFor(() => cards.update.mock.calls.length === 1, 'submitted Feishu card')
+      }
+
+      const previous = feishu.bridge.getSessionSignal(chat)!
+      peers[0]!.close(1012, 'fixture disconnect')
+      await waitFor(() => previous.aborted, 'old Feishu socket closed')
+      const switched = scenario === 'switch' || scenario === 'late update'
+      if (switched) await say('/new')
+      else if (scenario !== 'same') feishu.bridge.connectSession(chat, original)
+      await waitFor(() => peers.length === 2 && feishu.bridge.isSessionOpen(chat), 'replacement Feishu socket')
+      const current = feishu.sessionStore.get(chat)!.sessionId
+      if (switched) expect(current).not.toBe(original)
+      else expect(current).toBe(original)
+      openSnapshot(current, snapshot)
+      await through('reconciled')
+      if (!snapshot.length) {
+        await say('next question')
+        await waitFor(() => clientMessages('user_message').length === 2, 'next Feishu input')
+        send({ type: 'input_turn_start', messageUuids: ['C'] })
+      }
+      if (scenario !== 'same') send({ type: 'content_delta', text: 'after' })
+      if (scenario === 'late update') {
+        await through('next reply buffered')
+        receipt.resolve({ code: 0 })
+      }
+      send({ type: 'message_complete' })
+      send({ type: 'message_complete' })
+      await through('completed')
+
+      const sameTurn = scenario === 'same' || scenario === 'continued'
+      const delivered = sent.filter(item => item.msgType === 'interactive')
+        .map(item => JSON.parse(item.content).data.card_id)
+      const updates: Array<{ id: string; text: string }> = cards.update.mock.calls.map(([request]: any[]) => ({
+        id: request.path.card_id,
+        text: JSON.parse(request.data.card.data).body.elements[0].content,
+      }))
+      if (sameTurn) {
+        expect(updates).toEqual([{ id: 'ck_1', text: scenario === 'same' ? 'before' : 'beforeafter' }])
+      } else {
+        // The older card can be closed separately, but no part of the new answer belongs there.
+        const next = updates.filter(update => update.id === 'ck_2' || update.text.includes('after'))
+        expect(next).toEqual([{ id: 'ck_2', text: 'after' }])
+        for (const [frame] of cardKit.cardElement.content.mock.calls) {
+          if (frame.path.card_id === 'ck_1') expect(frame.data.content).not.toContain('after')
+          if (frame.path.card_id === 'ck_2') expect(frame.data.content).not.toContain('before')
+        }
+        if (scenario === 'late update') {
+          expect(updates).toEqual([{ id: 'ck_1', text: 'before' }, { id: 'ck_2', text: 'after' }])
+        }
+      }
+      expect(delivered).toEqual(sameTurn ? ['ck_1'] : ['ck_1', 'ck_2'])
+      const inputs = received.filter(item => item.message.type === 'user_message')
+      expect(inputs.map(item => [item.sessionId, item.message.content])).toEqual(snapshot.length
+        ? [[original, 'first question']]
+        : [[original, 'first question'], [current, 'next question']])
+    } finally {
+      onSocketOpen = undefined
+      receipt.resolve({ code: 0 })
+    }
+  },
+)
 
 describe('permission approvals', () => {
   const request = (requestId: string, toolName = 'Bash', input: unknown = { command: 'ls' }) =>

@@ -8,6 +8,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { getEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot.js'
+import { decodeJsonText, parseStoredJson } from '../../src/utils/jsonRead.js'
 import { relocateManagedStoragePath, resolveManagedStoragePath } from '../../src/utils/managedStoragePath.js'
 import { expandHomePath } from './expand-home-path.js'
 import { hasWhatsAppAuthCandidate } from '../whatsapp/storageAdoption.js'
@@ -70,6 +71,7 @@ export type DingtalkConfig = {
 
 export type WhatsAppConfig = {
   accountJid: string
+  bindingId?: string
   authDir: string
   allowedUsers: string[]
   pairedUsers: PairedUser[]
@@ -138,7 +140,7 @@ const platformSettings = {
   feishu: ['appId', 'appSecret', 'encryptKey', 'verificationToken', 'domain'],
   wechat: ['accountId', 'botToken', 'baseUrl', 'userId'],
   dingtalk: ['clientId', 'clientSecret', 'endpoint', 'permissionCardTemplateId'],
-  whatsapp: ['accountJid', 'authDir'],
+  whatsapp: ['accountJid', 'authDir', 'bindingId'],
   wecom: ['botId', 'secret'],
   qq: ['appId', 'appSecret'],
   slack: ['botToken', 'appToken'],
@@ -148,24 +150,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** Check persisted fields before moving the original bytes. Readers still tolerate missing files. */
+// All published adapters.json files are unversioned.
+function isKnownConfig(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && value.schemaVersion === undefined && value.version === undefined
+}
+
+const storedString = (value: unknown) => typeof value === 'string' && !value.includes('\0')
+const storedNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+const storedUserId = (value: unknown) => storedString(value) || storedNumber(value)
+
+// Older pairings stored only the ID.
+function storedPairing(item: unknown) {
+  return isRecord(item) && storedUserId(item.userId) && item.userId !== '' &&
+    (item.displayName === undefined || storedString(item.displayName)) &&
+    (item.pairedAt === undefined || storedNumber(item.pairedAt))
+}
+
+/** Validate the known fields without projecting away extensions or legacy IDs. */
 export function validateStoredAdapterConfig(value: unknown): { whatsappAuthDir?: string; whatsappAccountJid?: string } {
   const invalid = () => new Error('Invalid IM adapter configuration')
-  const string = (value: unknown) => typeof value === 'string' && !value.includes('\0')
-  const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
-  const user = (value: unknown) => string(value) || number(value)
   const array = (value: unknown, test: (item: unknown) => boolean) => value === undefined || (Array.isArray(value) && value.every(test))
-  const strings = (record: Record<string, unknown>, keys: string[]) => keys.every(key => record[key] === undefined || string(record[key]))
-  if (!isRecord(value) || !strings(value, ['serverUrl', 'defaultProjectDir']) || !array(value.allowedProjectRoots, string)) throw invalid()
+  const strings = (record: Record<string, unknown>, keys: string[]) => keys.every(key => record[key] === undefined || storedString(record[key]))
+  if (!isKnownConfig(value) || !strings(value, ['serverUrl', 'defaultProjectDir']) || !array(value.allowedProjectRoots, storedString)) throw invalid()
   const pairing = value.pairing
-  if (pairing != null && (!isRecord(pairing) || (pairing.code != null && !string(pairing.code)) ||
-    ['expiresAt', 'createdAt'].some(key => pairing[key] != null && !number(pairing[key])))) throw invalid()
+  if (pairing != null && (!isRecord(pairing) || (pairing.code != null && !storedString(pairing.code)) ||
+    ['expiresAt', 'createdAt'].some(key => pairing[key] != null && !storedNumber(pairing[key])))) throw invalid()
   for (const [name, fields] of Object.entries(platformSettings)) {
     const settings = value[name]
     if (settings === undefined) continue
     if (!isRecord(settings) || !strings(settings, [...fields, 'defaultWorkDir']) ||
-      !array(settings.allowedProjectRoots, string) || !array(settings.allowedUsers, user) ||
-      !array(settings.pairedUsers, item => isRecord(item) && user(item.userId) && string(item.displayName) && number(item.pairedAt))) throw invalid()
+      !array(settings.allowedProjectRoots, storedString) || !array(settings.allowedUsers, storedUserId) ||
+      !array(settings.pairedUsers, storedPairing)) throw invalid()
     if (name === 'feishu' && ((settings.streamingCard !== undefined && typeof settings.streamingCard !== 'boolean') ||
       (settings.domain !== undefined && !['feishu', 'lark'].includes(settings.domain as string)))) throw invalid()
   }
@@ -177,6 +192,52 @@ export function getAdapterConfigPath(root = getEchoFlowConfigDir()): string {
   return path.join(root, 'adapters.json')
 }
 
+// The notification targets validate platform-specific IDs and deduplicate them.
+// Isolate malformed grants here so they cannot disable another recipient or region.
+function notificationConfig(value: unknown) {
+  if (!isKnownConfig(value)) throw new Error('Invalid IM adapter configuration')
+  const config: Record<string, unknown> = {}
+  for (const channel of ['telegram', 'feishu'] as const) {
+    const settings = value[channel]
+    if (!isRecord(settings)) continue
+    const credentials = channel === 'telegram'
+      ? { botToken: settings.botToken }
+      : { appId: settings.appId, appSecret: settings.appSecret, domain: settings.domain }
+    const projected = {
+      ...credentials,
+      allowedUsers: Array.isArray(settings.allowedUsers) ? settings.allowedUsers.filter(storedUserId) : [],
+      pairedUsers: Array.isArray(settings.pairedUsers) ? settings.pairedUsers.filter(storedPairing) : [],
+    }
+    try {
+      validateStoredAdapterConfig({ [channel]: projected })
+      config[channel] = projected
+    } catch {
+      // An invalid domain must disable Feishu rather than default to a different tenant.
+      continue
+    }
+  }
+  return config
+}
+
+export function parseStoredAdapterConfig(bytes: Uint8Array, view?: 'notifications'): Record<string, any> {
+  let value: unknown
+  try {
+    value = parseStoredJson(decodeJsonText(bytes))
+  } catch {
+    // JSON parser errors may include fragments of a credential.
+    throw new Error('Invalid IM adapter configuration')
+  }
+  if (view === 'notifications') return notificationConfig(value)
+  validateStoredAdapterConfig(value)
+  return value as Record<string, any>
+}
+
+/** A rename would replace a link itself, even when its target has identical bytes. */
+export function canReplaceAdapterConfig(file: string): boolean {
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false })
+  return !entry || entry.isFile()
+}
+
 type ConfigSource = {
   configDir?: string
   env?: Readonly<Record<string, string | undefined>>
@@ -185,10 +246,7 @@ type ConfigSource = {
 function loadFile(root: string, strict: boolean): Record<string, any> {
   const file = getAdapterConfigPath(root)
   try {
-    const value = JSON.parse(fs.readFileSync(file, 'utf-8'))
-    if (!isRecord(value)) throw Error('Invalid adapter configuration')
-    if (strict) validateStoredAdapterConfig(value)
-    return value
+    return parseStoredAdapterConfig(fs.readFileSync(file))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       if (strict) throw Error('Failed to read IM adapter configuration')
@@ -318,6 +376,7 @@ function resolveConfig(file: Record<string, any>, env: Readonly<Record<string, s
     },
     whatsapp: {
       accountJid: env.WHATSAPP_ACCOUNT_JID || wa.accountJid || '',
+      bindingId: wa.bindingId,
       get authDir() {
         return resolveManagedStoragePath(resolveWhatsAppAuthPath(whatsappAuthDir), 'WHATSAPP_AUTH_DIR / whatsapp.authDir')
       },

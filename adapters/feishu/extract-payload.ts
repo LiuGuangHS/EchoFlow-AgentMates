@@ -25,6 +25,7 @@ export type PendingDownload =
 export interface InboundPayload {
   text: string
   pendingDownloads: PendingDownload[]
+  hasAttachments?: boolean
 }
 
 export function extractInboundPayload(content: string, msgType: string): InboundPayload {
@@ -78,9 +79,9 @@ export function extractInboundPayload(content: string, msgType: string): Inbound
       if (node.tag === 'text' || node.tag === 'md') {
         const t = node.text ?? node.content ?? ''
         if (typeof t === 'string') textParts.push(t)
-      } else if (node.tag === 'img' && typeof node.image_key === 'string') {
+      } else if (node.tag === 'img' && typeof node.image_key === 'string' && node.image_key) {
         downloads.push({ kind: 'image', fileKey: node.image_key })
-      } else if (node.tag === 'file' && typeof node.file_key === 'string') {
+      } else if (node.tag === 'file' && typeof node.file_key === 'string' && node.file_key) {
         downloads.push({
           kind: 'file',
           fileKey: node.file_key,
@@ -88,7 +89,11 @@ export function extractInboundPayload(content: string, msgType: string): Inbound
         })
       }
     }
-    return { text: textParts.join(''), pendingDownloads: downloads }
+    return {
+      text: textParts.join(''),
+      pendingDownloads: downloads,
+      hasAttachments: flat.some(node => node?.tag === 'img' || node?.tag === 'file'),
+    }
   }
 
   return { text: '', pendingDownloads: [] }

@@ -12,6 +12,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
  */
 
 import { MediaFileType, QQBot, type ReplyTarget, type StreamSession } from '@tencent-connect/qqbot-nodejs'
+import { ApiError } from '@tencent-connect/qqbot-nodejs/protocol'
 import { WsBridge, type AttachmentRef } from '../common/ws-bridge.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
@@ -85,10 +86,11 @@ async function sendPlainText(target: ReplyTarget, text: string): Promise<void> {
 class QqResponse implements ResponseStream {
   private session: StreamSession | null = null
   private accumulated = ''
-  /** How much of `accumulated` the stream bubble already shows. */
-  private streamed = 0
+  /** Acknowledged or uncertain text cannot be sent again in a new bubble. */
+  private submitted = 0
   private nextFrameAt = 0
-  private failed = false
+  private failure?: 'rejected' | 'unknown'
+  private pendingFrame?: Promise<void>
 
   constructor(private readonly target: ReplyTarget) {
     if (target.scope !== 'c2c' || !target.msgId) return
@@ -102,22 +104,30 @@ class QqResponse implements ResponseStream {
   async append(delta: string): Promise<void> {
     if (!delta) return
     this.accumulated += delta
-    if (!this.session || this.failed || Date.now() < this.nextFrameAt) return
-    await this.sendFrame(this.session)
+    if (!this.session || this.failure || this.pendingFrame || Date.now() < this.nextFrameAt) return
+    this.pendingFrame = this.sendFrame(this.session)
+    try {
+      await this.pendingFrame
+    } finally {
+      this.pendingFrame = undefined
+    }
   }
 
   private async sendFrame(session: StreamSession): Promise<void> {
     // Within the SDK throttle window update() resolves before sending. Keep
-    // that tail here so streamed only advances after an actual frame flush.
+    // that tail here until the SDK can actually submit a frame.
     const text = this.accumulated
     try {
       await session.update(text)
       this.nextFrameAt = Date.now() + QQ_STREAM_THROTTLE_MS
-      this.streamed = text.length
+      this.submitted = text.length
     } catch (err) {
-      // Fall back to discrete messages for the rest of the turn: retrying a
-      // broken stream would drop the remaining text entirely.
-      this.failed = true
+      // A lost response, including an unreadable 2xx, can follow a committed
+      // frame. Only an explicit rejection permits fallback for this text.
+      const rejected = err instanceof ApiError &&
+        [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(err.httpStatus)
+      this.failure = rejected ? 'rejected' : 'unknown'
+      if (!rejected) this.submitted = text.length
       console.warn('[QQ] stream update failed:', err instanceof Error ? err.message : err)
     }
   }
@@ -125,13 +135,16 @@ class QqResponse implements ResponseStream {
   async finish(): Promise<void> {
     const session = this.session
     this.session = null
+    // Session teardown can overtake the buffer's in-flight append. Calling
+    // complete() before it settles can resend a failed update as a DONE frame.
+    await this.pendingFrame
 
-    if (session && !this.failed && this.streamed < this.accumulated.length) {
+    if (session && !this.failure && this.submitted < this.accumulated.length) {
       const wait = this.nextFrameAt - Date.now()
       if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait))
       await this.sendFrame(session)
     }
-    if (session && !this.failed) {
+    if (session && !this.failure) {
       try {
         await session.complete()
         this.accumulated = ''
@@ -141,11 +154,12 @@ class QqResponse implements ResponseStream {
       }
     }
     session?.cancel()
-    // Only the tail the bubble never showed: re-sending the whole turn would
-    // repeat everything the user already read above it.
-    const remainder = this.accumulated.slice(this.streamed).trim()
+    const remainder = this.accumulated.slice(this.submitted).trim()
     this.accumulated = ''
-    if (remainder) await sendPlainText(this.target, remainder)
+    const text = this.failure === 'unknown'
+      ? ['部分回复的投递结果未确认，请在 EchoFlow AgentMates 中查看完整回复。', remainder].filter(Boolean).join('\n\n')
+      : remainder
+    if (text) await sendPlainText(this.target, text)
   }
 }
 
@@ -246,7 +260,8 @@ bot.on('message', async (_ctx, message) => {
     displayName: payload.displayName,
     dedupKey: payload.dedupKey,
     text: payload.text,
-    hasAttachments: payload.attachments.length > 0,
+    hasAttachments: payload.attachments.length > 0 ||
+      Boolean(payload.text && message.attachments?.some(item => item && !item.asr_refer_text)),
     loadAttachments: () => collectAttachments(
       payload.chatId,
       payload.attachments,

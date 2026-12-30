@@ -209,6 +209,16 @@ function writeAdapterConfig(config: Record<string, unknown>): void {
   fs.writeFileSync(path.join(tmpDir, 'adapters.json'), JSON.stringify(config, null, 2))
 }
 
+function reselect(store: SessionStore) {
+  const current = store.get(CHAT_ID)!
+  const clock = spyOn(Date, 'now').mockReturnValue(current.updatedAt + 1)
+  try {
+    store.set(CHAT_ID, current.sessionId, current.workDir)
+  } finally {
+    clock.mockRestore()
+  }
+}
+
 function createRuntime(overrides: { workDir?: string; deferredFlush?: boolean; accountId?: string; client?: AdapterHttpClient } = {}) {
   const { port, notices, responses, busy, images } = createPort()
   const bridge = new FakeBridge()
@@ -442,6 +452,21 @@ describe('reply routing', () => {
 })
 
 describe('ImChatRuntime authorization', () => {
+  it.each(['/clear', '/stop'])('holds %s when access is revoked while restoring the session', async input => {
+    const { runtime, bridge, httpClient, sessionStore } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    httpClient.existingSessions.add('original')
+    bridge.waitForOpen = async () => {
+      writeAdapterConfig({})
+      return true
+    }
+    await inbound(runtime, input)
+    expect(bridge.getSessionId(CHAT_ID)).toBe('original')
+    expect(bridge.sent).toEqual([])
+    expect(bridge.stopped).toEqual([])
+    expect(httpClient.releasedLeases).toEqual(httpClient.acquiredLeases)
+  })
+
   it('refuses an unpaired sender and forwards nothing to the session', async () => {
     writeAdapterConfig({ wecom: { pairedUsers: [], allowedUsers: [] } })
     const { runtime, notices, bridge, httpClient } = createRuntime()
@@ -465,6 +490,17 @@ describe('ImChatRuntime authorization', () => {
 
     await inbound(runtime, 'hello there')
     expect(bridge.sent.map((item) => item.content)).toEqual(['hello there'])
+  })
+
+  it('does not consume a pairing code from an attachment caption', async () => {
+    writeAdapterConfig({ pairing: { code: 'ABC234', expiresAt: Date.now() + 60_000 } })
+    const { runtime, notices, httpClient } = createRuntime()
+    await inbound(runtime, 'ABC234', { hasAttachments: true })
+    expect(notices.at(-1)).toContain('未授权')
+    expect(httpClient.acquiredLeases).toEqual([])
+    expect(loadConfig().pairing.code).toBe('ABC234')
+    await inbound(runtime, 'ABC234')
+    expect(notices.at(-1)).toContain('配对成功')
   })
 
   // Both directions of the dedup rule: a replay is dropped, a genuine repeat
@@ -735,6 +771,21 @@ describe('ImChatRuntime session lifecycle', () => {
     await inbound(runtime, 'do not replay')
     expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('selected')
     expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it('does not adopt a same-ID replacement between publishing and opening a new socket', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    const publish = sessionStore.set.bind(sessionStore)
+    spyOn(sessionStore, 'set').mockImplementationOnce((...args) => {
+      const result = publish(...args)
+      reselect(other)
+      return result
+    })
+    await inbound(runtime, 'hold')
+    expect(bridge.sent).toEqual([])
+    expect(bridge.getSessionId(CHAT_ID)).toBeNull()
     expect(notices.at(-1)).toContain('绑定已变更')
   })
 
@@ -1307,6 +1358,40 @@ describe('ImChatRuntime server stream', () => {
     expect(bridge.permissionResponses).toEqual([{ requestId: 'reused', allowed: false, rule: undefined }])
   })
 
+  it('drops queued decisions and late approval notices after a same-ID binding replacement', async () => {
+    const { runtime, bridge, httpClient, sessionStore, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const frame = bridge.handlers.get(CHAT_ID)!
+    const request = { type: 'permission_request', requestId: 'r', requestInstanceId: 'a', toolName: 'Read', input: {} }
+    await frame(request)
+    const gate = Promise.withResolvers<void>()
+    httpClient.acquireLeaseHook = () => gate.promise
+    const queued = inbound(runtime, '1')
+    try {
+      reselect(sessionStore)
+    } finally {
+      gate.resolve()
+      await queued
+    }
+    expect(bridge.permissionResponses).toEqual([])
+    const count = notices.length
+    await frame({ ...request, requestInstanceId: 'b' })
+    expect(notices).toHaveLength(count)
+    expect(runtime.getRuntimeState(CHAT_ID).pendingPermissionCount).toBe(1)
+  })
+
+  it('drops opening runtime approvals buffered before a same-ID binding replacement', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const frame = bridge.handlers.get(CHAT_ID)!
+    await frame({ type: 'connected', sessionId: bridge.getSessionId(CHAT_ID) })
+    await frame({ type: 'permission_request', requestId: 'runtime:turn:r', toolName: 'Read', input: {} })
+    reselect(sessionStore)
+    await frame({ type: 'input_turn_snapshot', messageUuids: ['original'] })
+    expect(runtime.getRuntimeState(CHAT_ID).pendingPermissionCount).toBe(0)
+    expect(notices).toEqual([])
+  })
+
   it('routes a numeric reply to the single pending permission request', async () => {
     const { runtime, bridge } = createRuntime()
 
@@ -1717,6 +1802,22 @@ describe('ImChatRuntime attachment authorization', () => {
     expect(loads).toBe(1)
   })
 
+  it('holds an input revoked during attachment download and releases its lease', async () => {
+    const { runtime, bridge, httpClient } = createRuntime()
+    let downloaded = false
+    await inbound(runtime, 'original', {
+      loadAttachments: async () => {
+        downloaded = true
+        writeAdapterConfig({ wecom: { pairedUsers: [] } })
+        return [{ type: 'image', data: 'YQ==', mimeType: 'image/png' }]
+      },
+    })
+    expect(downloaded).toBe(true)
+    expect(bridge.sent).toEqual([])
+    expect(httpClient.releasedLeases).toEqual(httpClient.acquiredLeases)
+    expect(runtime.getRuntimeState(CHAT_ID).state).toBe('idle')
+  })
+
   it('downloads once the sender is authorized and forwards the result', async () => {
     const { runtime, bridge } = createRuntime()
 
@@ -1757,6 +1858,20 @@ describe('ImChatRuntime attachment authorization', () => {
 
     expect(bridge.sent.map((item) => item.content)).toEqual(['/status'])
     expect(notices.join('\n')).not.toContain('当前没有活动会话')
+  })
+
+  it.each(['delivered', 'rejected'])('keeps a /clear caption out of server command routing for a %s attachment', async outcome => {
+    const { runtime, bridge } = createRuntime()
+    await inbound(runtime, ' /clear ', {
+      hasAttachments: true,
+      loadAttachments: async () => outcome === 'delivered'
+        ? [{ type: 'image', name: 'a.png', data: 'AAAA', mimeType: 'image/png' }]
+        : [],
+    })
+    expect(bridge.sent).toHaveLength(1)
+    expect(bridge.sent[0]!.content).toContain('/clear')
+    expect(bridge.sent[0]!.content.trim().startsWith('/')).toBe(false)
+    expect(bridge.sent[0]!.attachments?.length ?? 0).toBe(outcome === 'delivered' ? 1 : 0)
   })
 
   it('runs the download inside the per-chat queue, so order is preserved', async () => {
@@ -1862,6 +1977,18 @@ describe('ImChatRuntime historical sessions', () => {
       release.resolve()
       await error
     }
+  })
+
+  it('pins a history selection to its binding even if the same session and directory are selected again', async () => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    addHistory(httpClient)
+    await inbound(runtime, '/sessions demo')
+    await inbound(runtime, '/resume 1')
+    expect(bridge.getSessionId(CHAT_ID)).toBe('desktop-history')
+    reselect(sessionStore)
+    await inbound(runtime, 'hold')
+    expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
   })
 
   it('continues a desktop session through the real command pipeline and forwards the next message to that ID', async () => {

@@ -11,6 +11,7 @@ import { ProjectDirectoryIoError, readProjectDirectory } from '../../services/mc
  */
 
 import * as fs from 'fs/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { assertHeld, replaceLockedFile, type LockLease } from '../../utils/lockfile.js'
 import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
@@ -21,16 +22,19 @@ import * as os from 'os'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import * as crypto from 'crypto'
 import { isBlankFileContent } from './blankFileContent.js'
-import { CronService, type CronTask } from './cronService.js'
+import { CronService, hasFiredSinceAnchor, isOneShot, matchesScheduledTaskSnapshot, type CronTask } from './cronService.js'
 import { getScheduledSessionTaskExecutor, ScheduledTaskBusyError, withScheduledTaskExecution } from './scheduledTaskExecution.js'
 import { powerActivityClock } from './powerActivityClock.js'
-import { nextScheduledTime } from './scheduledTaskSchedule.js'
-import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipt, readScheduledTaskReceipts, pruneScheduledTaskReceipts, isReceiptOwnerAlive, scheduledTaskReceiptsDir, type ScheduledTaskReceipt } from './scheduledTaskReceipts.js'
+import { fieldMatches, nextScheduledTime } from './scheduledTaskSchedule.js'
+import {
+  claimScheduledTaskReceipt, finishScheduledTaskReceipt, isReceiptOwnerAlive, pruneScheduledTaskReceipts,
+  readScheduledTaskReceipt, readScheduledTaskReceipts, scheduledTaskReceiptsDir, scheduledTaskRunId, type ScheduledTaskReceipt,
+} from './scheduledTaskReceipts.js'
 import { SessionService, sessionService } from './sessionService.js'
 import { prepareScheduledReview, reviewRun, sameReviewTarget, scheduledReviewPrompt } from './scheduledReview.js'
 import type { TaskReviewRun } from '../../shared/taskSchedule.js'
 import { resolveClaudeCodeRuntimePath } from './claudeCodeRuntimeService.js'
-import { sendTaskNotification } from './notificationService.js'
+import { captureTaskReminders, sendTaskNotification } from './notificationService.js'
 import { ProviderService } from './providerService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { SettingsService } from './settingsService.js'
@@ -99,8 +103,33 @@ export function buildCronTaskSpawnOptions(
   } as const
 }
 
-function isOneShot(task: CronTask): boolean {
-  return task.schedule?.kind === 'once' || !task.recurring
+// Rearming can advance the anchor by 1 ms before the wall clock ticks.
+function runTiming(anchor = 0) {
+  const startedMs = Math.max(Date.now(), anchor)
+  return {
+    startedAt: new Date(startedMs).toISOString(),
+    finishTiming() {
+      const endMs = Math.max(Date.now(), startedMs)
+      return { completedAt: new Date(endMs).toISOString(), durationMs: endMs - startedMs }
+    },
+  }
+}
+
+// Keep the existing scan order outside each legacy session. A plan matching
+// every minute must yield to an older skipped occurrence on its own target.
+function prioritizeWaitingCrons(tasks: CronTask[]): void {
+  if (!tasks.some(task => !task.schedule && task.deferredReason)) return
+  const first = new Map<string, number>()
+  for (const [index, task] of tasks.entries()) {
+    if (task.schedule || task.enabled === false || task.execution?.kind !== 'session') continue
+    const target = task.execution.targetSessionId
+    const slot = first.get(target)
+    if (slot === undefined) first.set(target, index)
+    else if (task.nextRunAt !== undefined && task.nextRunAt < (tasks[slot]!.nextRunAt ?? Infinity)) {
+      tasks[index] = tasks[slot]!
+      tasks[slot] = task
+    }
+  }
 }
 
 export function shouldNotifyScheduledRun(task: CronTask, run: TaskRun): boolean {
@@ -171,60 +200,7 @@ export function extractAssistantText(raw: string): string {
 
 // ─── Cron expression matching ──────────────────────────────────────────────────
 
-/**
- * Check whether a single cron field matches a given numeric value.
- *
- * Supported syntax per field:
- *   *          — any value
- *   5          — exact match
- *   1,3,5      — list
- *   1-5        — inclusive range
- *   *​/2        — step from 0
- *   1-10/3     — step within a range
- */
-export function fieldMatches(field: string, value: number): boolean {
-  if (field === '*') return true
-
-  // Comma-separated list — each element can be a range or step
-  const parts = field.split(',')
-  return parts.some((part) => singleFieldMatches(part.trim(), value))
-}
-
-function singleFieldMatches(part: string, value: number): boolean {
-  // Step: */n or range/n
-  if (part.includes('/')) {
-    const [rangePart, stepStr] = part.split('/')
-    const step = parseInt(stepStr, 10)
-    if (isNaN(step) || step <= 0) return false
-
-    if (rangePart === '*') {
-      return value % step === 0
-    }
-    // range/step  e.g. 1-10/3
-    if (rangePart.includes('-')) {
-      const [startStr, endStr] = rangePart.split('-')
-      const start = parseInt(startStr, 10)
-      const end = parseInt(endStr, 10)
-      if (value < start || value > end) return false
-      return (value - start) % step === 0
-    }
-    // single/step  e.g. 5/2  — treat as start with step
-    const start = parseInt(rangePart, 10)
-    if (value < start) return false
-    return (value - start) % step === 0
-  }
-
-  // Range: a-b
-  if (part.includes('-')) {
-    const [startStr, endStr] = part.split('-')
-    const start = parseInt(startStr, 10)
-    const end = parseInt(endStr, 10)
-    return value >= start && value <= end
-  }
-
-  // Exact number
-  return parseInt(part, 10) === value
-}
+export { fieldMatches }
 
 /**
  * Check whether a standard 5-field cron expression matches the given date.
@@ -451,6 +427,7 @@ function trimRuns(data: RunsFile): void {
 
 const DEFAULT_TASK_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes
 const MIGRATION_INTERRUPTED = 'Interrupted for data migration'
+const STALE_RUN = 'Process terminated before task could complete'
 
 export function resolveCronTaskTimeoutMs(
   env: Record<string, string | undefined> = process.env,
@@ -556,7 +533,7 @@ export function buildCronCliArgs(
 
 // Reserve a target before asynchronous admission/claim work. Separate scheduler
 // instances in the same host must not claim competing tasks for one conversation.
-const sessionTaskTargets = new Set<string>()
+const sessionTaskTargets = new Map<string, string>()
 
 // Only startup preparation enters the bounded directory pool. Release before
 // waiting for CLI/model output, including across scheduler instances in one host.
@@ -572,12 +549,34 @@ async function acquireTaskPreparation(): Promise<() => void> {
 
 type TaskExecutionOptions = { createSession?: boolean; onStarted?: () => void; automatic?: boolean }
 
+function reviewAwaitingAdmission(task: CronTask, receipt: ScheduledTaskReceipt, existing: TaskRun | null): boolean {
+  const range = receipt.review?.range
+  if (!task.review || !range || range.branch !== task.review.branch || receipt.admitted === true ||
+      task.reviewState?.pending || task.reviewState?.blocked || task.enabled === false) return false
+  // Admission writes lastFiredAt and pending together, before the executor can
+  // create a chat or send. Both the original schedule and range must still fit.
+  if (task.schedule && task.nextRunAt !== Date.parse(receipt.scheduledFor)) return false
+  if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(receipt.claimedAt)) return false
+  const base = task.reviewState?.cursor ?? task.review.startAfter
+  if (base && range.base !== base) return false
+  if (!base && (range.count !== 1 || (task.reviewState?.firstCommit && task.reviewState.firstCommit !== range.head))) return false
+  if (!existing) return true
+  // Startup cleanup can mark the initial running row failed before recovery.
+  const initialRow = existing.status === 'running' || (existing.status === 'failed' && existing.error === STALE_RUN)
+  return existing.taskId === task.id && existing.occurrenceId === receipt.occurrenceId &&
+    existing.startedAt === receipt.claimedAt && existing.scheduledFor === receipt.scheduledFor &&
+    initialRow && isDeepStrictEqual(existing.review, receipt.review) &&
+    existing.sessionId === (task.execution?.kind === 'session' ? task.execution.targetSessionId : undefined)
+}
+
 export class CronScheduler {
   private intervalId: ReturnType<typeof setInterval> | null = null
   private cancelActivation?: () => void
-  private sessionTasks = new Map<string, AbortController>()
+  private sessionTasks = new Map<string, { controller: AbortController; deferral?: PromiseWithResolvers<void> }>()
   private sessionTaskPromises = new Set<Promise<TaskRun | undefined>>()
   private standaloneTaskPromises = new Map<string, Promise<TaskRun>>()
+  private recovery?: Promise<void>
+  private reminderLifetime = new AbortController()
   private pendingReceipts = new Set<{
     directory: string
     claim: ScheduledTaskReceipt
@@ -633,10 +632,10 @@ export class CronScheduler {
     migrationMaintenance.track(this.cleanupStaleRuns()).catch((err) =>
       console.error('[CronScheduler] Error cleaning up stale runs:', err),
     )
-    migrationMaintenance.track(this.recoverSessionTaskReceipts()).catch(error => console.error('[CronScheduler] Cannot recover scheduled receipts:', error))
+    if (existsSync(scheduledTaskReceiptsDir())) this.trackRecovery(this.recoverSessionTaskReceipts())
     this.intervalId = setInterval(() => this.tick(), 60_000)
     // Immediate first check
-    this.tick()
+    void migrationMaintenance.track(this.tick())
   }
 
   private waitForActivation(marker: string): void {
@@ -674,6 +673,8 @@ export class CronScheduler {
   /** Stop the scheduler and kill any running task processes. */
   stop(): void {
     this.stopGeneration++
+    this.reminderLifetime.abort()
+    this.reminderLifetime = new AbortController()
     this.cancelActivation?.()
     const wasRunning = this.intervalId !== null || this.hasActiveWork()
     if (!wasRunning) return
@@ -682,7 +683,7 @@ export class CronScheduler {
       clearInterval(this.intervalId)
       this.intervalId = null
     }
-    for (const controller of this.sessionTasks.values()) controller.abort(new Error('Scheduler stopped'))
+    for (const { controller } of this.sessionTasks.values()) controller.abort(new Error('Scheduler stopped'))
     for (const [taskId, entry] of this.runningTasks) {
       try {
         if (!entry.leaseLoss?.aborted) entry.proc.kill()
@@ -699,8 +700,11 @@ export class CronScheduler {
     if (migrationMaintenance.isActive || this.cancelActivation || this.pendingInstallMarker()) return
     const generation = this.stopGeneration
     try {
-      if (this.pendingReceipts.size) await migrationMaintenance.track(this.repairPendingReceipts())
+      if (this.recovery) await this.recovery
+      else if (this.pendingReceipts.size) await this.trackRecovery(this.repairPendingReceipts())
+      if (migrationMaintenance.isActive || generation !== this.stopGeneration) return
       const tasks = await this.cronService.listTasks()
+      prioritizeWaitingCrons(tasks)
       const currentKey = CronScheduler.minuteKey(now)
 
       for (const task of tasks) {
@@ -715,13 +719,16 @@ export class CronScheduler {
 
         // Legacy cron matches the tick's minute even if a newer run already fired.
         if (!task.schedule && task.lastFiredAt && Date.parse(task.lastFiredAt) >= Math.floor(now.getTime() / 60_000) * 60_000) continue
-        const firedSinceAnchor = task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
+        const firedSinceAnchor = hasFiredSinceAnchor(task)
         if (task.execution) {
-          if (task.schedule?.kind === 'once' && firedSinceAnchor) continue
+          if (isOneShot(task) && firedSinceAnchor) continue
+          const deferred = task.deferredReason === 'session_busy' ? task.nextRunAt : undefined
           const due = task.schedule
             ? nextScheduledTime(task.schedule, Math.max(task.scheduleAnchorAt ?? task.createdAt, task.lastFiredAt ? Date.parse(task.lastFiredAt) : 0))
-            : cronMatches(task.cron, now) ? Math.floor(now.getTime() / 60_000) * 60_000 : null
-          if (due !== null && due <= now.getTime() && !this.sessionTasks.has(task.id)) {
+            : deferred ?? (cronMatches(task.cron, now) ? Math.floor(now.getTime() / 60_000) * 60_000 : null)
+          if (due !== null && due <= now.getTime()) {
+            const active = this.sessionTasks.get(task.id)
+            if (active && !active.deferral) continue
             void this.launchSessionTask(task, new Date(due).toISOString()).catch(error => console.error('[CronScheduler] Session task failed:', error))
           }
           continue
@@ -821,7 +828,7 @@ export class CronScheduler {
 
   /** Includes admission, session creation and durable completion bookkeeping. */
   hasActiveWork(): boolean {
-    return this.sessionTasks.size > 0 || this.sessionTaskPromises.size > 0
+    return !!this.recovery || this.sessionTasks.size > 0 || this.sessionTaskPromises.size > 0
       || this.runningTasks.size > 0 || this.standaloneTaskPromises.size > 0
   }
 
@@ -831,9 +838,11 @@ export class CronScheduler {
 
   async stopAndWait(): Promise<void> {
     this.stopGeneration++
+    this.reminderLifetime.abort()
+    this.reminderLifetime = new AbortController()
     this.cancelActivation?.()
-    for (const controller of this.sessionTasks.values()) controller.abort(new Error('Data migration is in progress'))
-    await Promise.allSettled([...this.sessionTaskPromises])
+    for (const { controller } of this.sessionTasks.values()) controller.abort(new Error('Data migration is in progress'))
+    await Promise.allSettled([...this.sessionTaskPromises, this.recovery])
     const entries = [...this.runningTasks.values()]
     for (const entry of entries) {
       if (!entry.resultReceived) entry.migrationInterrupted = true
@@ -870,26 +879,46 @@ export class CronScheduler {
   }
 
   private async executeSessionTask(task: CronTask, scheduledFor: string, manual?: TaskExecutionOptions): Promise<TaskRun | undefined> {
+    const generation = this.stopGeneration
+    // A later tick may observe an idle target while its first busy observation
+    // is still being saved. Wait only for that unclaimed attempt to release.
+    const deferral = this.sessionTasks.get(task.id)?.deferral
+    if (!manual && deferral) {
+      await deferral.promise
+      if (generation !== this.stopGeneration || migrationMaintenance.isActive) return
+    }
     if (this.sessionTasks.has(task.id)) return
     const executor = getScheduledSessionTaskExecutor()
     if (!executor) {
       if (manual) throw new ApiError(503, 'Scheduled task executor is unavailable', 'SCHEDULED_TASK_UNAVAILABLE')
       return
     }
-    function busySession(): undefined {
+    const currentHost = () => generation === this.stopGeneration && !migrationMaintenance.isActive &&
+      getScheduledSessionTaskExecutor() === executor
+    const busySession = async () => {
       if (manual) throw new ScheduledTaskBusyError('session')
+      const entry = this.sessionTasks.get(task.id)
+      if (entry) entry.deferral = Promise.withResolvers<void>()
+      await this.cronService.deferSessionRun(task, Date.parse(scheduledFor), currentHost)
+      return undefined
     }
     const directory = scheduledTaskReceiptsDir()
     const targetKey = task.execution?.kind === 'session' ? `${directory}\0${task.execution.targetSessionId}` : undefined
-    if (targetKey && sessionTaskTargets.has(targetKey)) return busySession()
-    if (targetKey) sessionTaskTargets.add(targetKey)
+    if (targetKey) {
+      const owner = sessionTaskTargets.get(targetKey)
+      if (!manual && owner === task.id) return
+      if (owner !== undefined) return busySession()
+      sessionTaskTargets.set(targetKey, task.id)
+    }
     const controller = new AbortController()
-    this.sessionTasks.set(task.id, controller)
+    this.sessionTasks.set(task.id, { controller })
     const logTarget = captureRunsFileMutationTarget()
     let releasePreparation: (() => void) | undefined
     let unfinished: ScheduledTaskReceipt | undefined
+    const reminderSignal = this.reminderLifetime.signal
     const execute = async (lease: LockLease) => {
-      if (controller.signal.aborted || migrationMaintenance.isActive) return
+      const active = () => lease.active && !controller.signal.aborted && currentHost()
+      if (!active()) return
       let plan: Awaited<ReturnType<typeof prepareScheduledReview>> | undefined
       if (task.review) {
         // Progress changes without invalidating editor revisions. Never plan from
@@ -902,56 +931,74 @@ export class CronScheduler {
           return
         }
         task = latest
+        // Reconcile before Git planning or host capacity checks. Even Run Now
+        // must not jump past an automatic claim awaiting its first admission.
+        const due = manual ? task.nextRunAt : scheduledFor
+        if (due !== undefined && await this.recoverReviewOccurrence(task, new Date(due).toISOString(), directory, logTarget)) return
         try {
           plan = await prepareScheduledReview(task, sessionService)
         } catch (error) {
           plan = { outcome: 'failed', error: error instanceof Error ? error.message : String(error) }
         }
-        if (controller.signal.aborted || migrationMaintenance.isActive) return
+        if (!active()) return
       }
       const review = plan?.outcome === 'running' ? plan : undefined
       const noDelivery = plan && !review
       if (!noDelivery && task.execution?.kind === 'new-session') {
         releasePreparation = await acquireTaskPreparation()
-        if (controller.signal.aborted || migrationMaintenance.isActive) return
+        if (!active()) return
       }
       let preflightError: string | undefined
-      let ready = true
+      let ready: boolean | 'capacity' = true
       try {
         if (!noDelivery) ready = await executor.canStart(task)
       } catch (error) {
-        if (manual?.onStarted) {
-          if (error instanceof ApiError) throw error
-          throw new ApiError(503, 'Scheduled task executor is unavailable', 'SCHEDULED_TASK_UNAVAILABLE')
-        }
-        preflightError = String(error)
+        // A failed capacity read must leave an automatic occurrence due.
+        // Only a manual Git review needs a diagnostic run for its preflight.
+        if (!manual || error instanceof ApiError) throw error
+        if (!review) throw new ApiError(503, 'Scheduled task executor is unavailable', 'SCHEDULED_TASK_UNAVAILABLE')
+        preflightError = String(error) || 'Scheduled task executor is unavailable'
       }
-      if (!ready) return busySession()
+      if (!active() || (!manual && ready === 'capacity')) return
+      if (ready !== true) return busySession()
       const current = await this.cronService.getTask(task.id)
-      if (!current || (current.revision ?? 1) !== (task.revision ?? 1) || controller.signal.aborted) return
+      if (!current || (current.revision ?? 1) !== (task.revision ?? 1) || !active()) return
       if (!!current.review !== !!plan || current.reviewState?.blocked || current.reviewState?.pending) return
-      if (!manual && (current.enabled === false || current.lastFiredAt !== task.lastFiredAt)) return
+      if (!manual && !matchesScheduledTaskSnapshot(current, task)) return
+      // A peer may have persisted an earlier observed minute during preflight.
+      if (!manual && !current.schedule && current.deferredReason && current.nextRunAt !== undefined &&
+          current.nextRunAt < Date.parse(scheduledFor)) {
+        scheduledFor = new Date(current.nextRunAt).toISOString()
+      }
       lease.assertHeld()
       const occurrenceId = manual ? `manual:${task.id}:${crypto.randomUUID()}` : `${task.id}:${task.revision ?? 1}:${scheduledFor}`
-      const runId = crypto.createHash('sha256').update(occurrenceId).digest('hex').slice(0, 24)
-      const startedAt = new Date().toISOString()
-      const receipt: ScheduledTaskReceipt = { version: 1, occurrenceId, taskId: task.id, taskRevision: task.revision ?? 1, runId, scheduledFor, claimedAt: startedAt, ownerPid: process.pid, state: 'claimed' }
+      const runId = scheduledTaskRunId(occurrenceId)
+      const oneShotCron = isOneShot(task) && task.schedule?.kind !== 'once'
+      const { startedAt, finishTiming } = runTiming(oneShotCron ? task.scheduleAnchorAt : undefined)
+      const prompt = review ? scheduledReviewPrompt(task.prompt, review.range) : task.prompt
+      const snapshot = {
+        taskName: task.name || task.prompt.slice(0, 60), prompt, notificationPolicy: task.notificationPolicy,
+        ...(!noDelivery && task.execution?.kind === 'session' ? { sessionId: task.execution.targetSessionId } : {}),
+      }
+      const receipt: ScheduledTaskReceipt = {
+        version: 1, occurrenceId, taskId: task.id, taskRevision: task.revision ?? 1, runId, scheduledFor,
+        claimedAt: startedAt, ownerPid: process.pid, state: 'claimed', snapshot: { ...snapshot, createdAt: task.createdAt },
+      }
       if (plan) receipt.review = reviewRun(plan)
       if (manual) receipt.admitted = false
-      if (!await claimScheduledTaskReceipt(receipt, directory)) return
+      if (!await claimScheduledTaskReceipt(receipt, directory)) {
+        if (task.review && !manual) await this.recoverReviewOccurrence(task, scheduledFor, directory, logTarget)
+        return
+      }
       unfinished = receipt
-      const prompt = review ? scheduledReviewPrompt(task.prompt, review.range) : task.prompt
       const run: TaskRun = {
-        id: runId, taskId: task.id, taskName: task.name || task.prompt.slice(0, 60), prompt,
-        startedAt, scheduledFor, occurrenceId, status: 'running', notificationPolicy: task.notificationPolicy,
+        ...snapshot, id: runId, taskId: task.id, startedAt, scheduledFor, occurrenceId, status: 'running',
         ...(receipt.review && { review: receipt.review }),
-        ...(!noDelivery && task.execution?.kind === 'session' ? { sessionId: task.execution.targetSessionId } : {}),
       }
       let timeout: ReturnType<typeof setTimeout> | undefined
       let completed: TaskRun
       let admissionError: unknown
       let executing = false
-      const active = () => lease.active && !controller.signal.aborted && !migrationMaintenance.isActive
       const isCurrent = async () => {
         const latest = await this.cronService.getTask(task.id)
         if (!latest || (!manual && latest.enabled === false) || (latest.revision ?? 1) !== (task.revision ?? 1)) return false
@@ -988,7 +1035,13 @@ export class CronScheduler {
           controller.signal.throwIfAborted()
           migrationMaintenance.assertAvailable()
         }
-        if (!manual?.onStarted || noDelivery) {
+        if (manual && plan && ('error' in plan || preflightError)) {
+          // Only an empty batch is a successful Run Now without a delivery.
+          // Leave a preflight failure unadmitted so startManualTask reports 503.
+          if (plan.outcome === 'diverged' && !await this.cronService.blockReview(task, runId, 'diverged')) {
+            throw ApiError.conflict('Task changed before delivery')
+          }
+        } else if (!manual?.onStarted || noDelivery) {
           receipt.admitted = manual
             ? await this.cronService.admitManualRun(task, startedAt, run)
             : await this.cronService.admitScheduledRun(task, startedAt, run)
@@ -996,7 +1049,7 @@ export class CronScheduler {
         }
         if (plan && plan.outcome !== 'running') {
           completed = {
-            ...run, completedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt),
+            ...run, ...finishTiming(),
             ...(plan.outcome === 'skipped'
               ? { status: 'completed', notificationPolicy: 'none', notificationDecision: 'silent' }
               : { status: 'failed', error: plan.error }),
@@ -1005,8 +1058,7 @@ export class CronScheduler {
           if (preflightError) throw new Error(preflightError)
           controller.signal.throwIfAborted()
           migrationMaintenance.assertAvailable()
-          if (!await isCurrent()) throw ApiError.conflict('Task changed before delivery')
-          controller.signal.throwIfAborted()
+          if (!await isCurrent() || !active()) throw ApiError.conflict('Task changed before delivery')
           executing = true
           const { delivery, ...result } = await executor.execute({
             task: review ? { ...task, prompt } : task, runId, occurrenceId, scheduledFor, signal: controller.signal,
@@ -1018,7 +1070,7 @@ export class CronScheduler {
             },
             canSend,
           })
-          completed = { ...run, ...result, completedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt) }
+          completed = { ...run, ...result, sessionId: result.sessionId ?? run.sessionId, ...finishTiming() }
           if (review) {
             const uncertain = delivery === 'uncertain' ||
               (delivery !== 'not-sent' && (result.status === 'timeout' || controller.signal.aborted))
@@ -1037,20 +1089,22 @@ export class CronScheduler {
         }
       } catch (error) {
         if (!receipt.admitted) admissionError = error
-        completed = { ...run, status: 'failed', error: error instanceof Error ? error.message : String(error), completedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt) }
+        completed = { ...run, status: 'failed', error: error instanceof Error ? error.message : String(error), ...finishTiming() }
         if (run.review) completed.review = { ...run.review, outcome: executing && receipt.admitted ? 'uncertain' : 'failed' }
       } finally { clearTimeout(timeout) }
+      if (receipt.admitted && task.notification?.enabled === true && Array.isArray(task.notification.channels) &&
+          task.notification.channels.length && shouldNotifyScheduledRun(task, completed)) {
+        receipt.reminders = await captureTaskReminders(runId, task.notification)
+      }
       // Receipt first: a crash before the history write is repaired without resending a turn.
-      if (completed.review) receipt.run = completed
+      receipt.run = completed
       await finishScheduledTaskReceipt(receipt, completed, directory)
       if (receipt.review?.outcome === 'running') await this.cronService.settleReview(completed)
       await updateRun(completed, logTarget)
       // An automatic claim owns its occurrence even if the task write failed.
       // Leave it pending so recovery can advance that revision without replay.
       if (receipt.admitted === undefined) throw admissionError
-      if (receipt.admitted && task.notification?.enabled && task.notification.channels.length > 0 && shouldNotifyScheduledRun(task, completed)) {
-        void sendTaskNotification(completed, task.notification).catch(error => console.error('[CronScheduler] Notification error:', error))
-      }
+      if (receipt.reminders) await this.deliverReminders(receipt, completed, directory, reminderSignal)
       if (receipt.admitted) await this.completeOneShot(task, completed.completedAt)
       await finishScheduledTaskReceipt(receipt, completed, directory, true)
       unfinished = undefined
@@ -1062,11 +1116,15 @@ export class CronScheduler {
     try {
       return await withScheduledTaskExecution(directory, task, execute, error => controller.abort(error))
     } catch (error) {
-      if (!manual && error instanceof ScheduledTaskBusyError) return
+      if (!manual && error instanceof ScheduledTaskBusyError) {
+        if (!unfinished && error.code === 'SCHEDULED_SESSION_BUSY') return await busySession()
+        return
+      }
       throw error
     } finally {
       if (unfinished) this.pendingReceipts.add({ directory, claim: unfinished, source: 'execution' })
       releasePreparation?.()
+      this.sessionTasks.get(task.id)?.deferral?.resolve()
       this.sessionTasks.delete(task.id)
       if (targetKey) sessionTaskTargets.delete(targetKey)
     }
@@ -1110,32 +1168,101 @@ export class CronScheduler {
     }
   }
 
+  private trackRecovery(work: Promise<void>): Promise<void> {
+    const recovery = migrationMaintenance.track(work).catch(error => {
+      console.error('[CronScheduler] Cannot recover scheduled receipts:', error)
+    })
+    this.recovery = recovery
+    void recovery.then(() => {
+      if (this.recovery === recovery) this.recovery = undefined
+    })
+    return recovery
+  }
+
   private async repairPendingReceipts(): Promise<void> {
     const directory = scheduledTaskReceiptsDir()
     const target = captureRunsFileMutationTarget()
+    const signal = this.reminderLifetime.signal
     for (const pending of [...this.pendingReceipts]) {
+      if (signal.aborted || migrationMaintenance.isActive) return
       if (pending.directory !== directory) continue
       const { claim } = pending
       try {
         await withScheduledTaskExecution(directory, { id: claim.taskId }, async () => {
+          // A peer may have checkpointed this recipient since the initial scan.
           const receipt = await readScheduledTaskReceipt(claim.occurrenceId, directory)
+          signal.throwIfAborted()
           if (!receipt || receipt.historyWritten || receipt.ownerPid !== claim.ownerPid ||
               receipt.runId !== claim.runId || receipt.taskId !== claim.taskId ||
               receipt.taskRevision !== claim.taskRevision || receipt.claimedAt !== claim.claimedAt ||
-              receipt.scheduledFor !== claim.scheduledFor) return
+              receipt.scheduledFor !== claim.scheduledFor || !isDeepStrictEqual(receipt.review, claim.review)) return
           // Only the original executor can supply admission or a result lost before rename.
           const localClaim = pending.source === 'execution' ? claim : undefined
           if (!localClaim && receipt.state === 'claimed' && isReceiptOwnerAlive(receipt.ownerPid)) return
-          await this.recoverSessionTaskReceipt(receipt, directory, target, localClaim)
+          await this.recoverSessionTaskReceipt(receipt, directory, target, signal, localClaim)
         })
         this.pendingReceipts.delete(pending)
       } catch (error) {
-        if (!(error instanceof ScheduledTaskBusyError)) console.error('[CronScheduler] Cannot repair scheduled receipt:', error)
+        if (!signal.aborted && !(error instanceof ScheduledTaskBusyError)) console.error('[CronScheduler] Cannot repair scheduled receipt:', error)
       }
     }
   }
 
+  // The caller holds the task lease. A peer may have claimed an occurrence
+  // after this host's startup scan and died before publishing any task state.
+  private async recoverReviewOccurrence(
+    task: CronTask, scheduledFor: string, directory: string, target: RunsFileMutationTarget,
+  ): Promise<boolean> {
+    const signal = this.reminderLifetime.signal
+    const occurrenceId = `${task.id}:${task.revision ?? 1}:${scheduledFor}`
+    const receipt = await readScheduledTaskReceipt(occurrenceId, directory)
+    if (receipt === undefined) return false
+    if (!receipt?.review || receipt.taskId !== task.id || receipt.taskRevision !== task.revision ||
+        receipt.scheduledFor !== scheduledFor || (receipt.review.range && receipt.review.range.branch !== task.review?.branch)) {
+      await this.pauseUnconfirmedReview(task, occurrenceId, target)
+      return true
+    }
+    if (receipt.historyWritten) {
+      if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(receipt.claimedAt)) return false
+      await this.pauseUnconfirmedReview(task, occurrenceId, target, receipt)
+      return true
+    }
+    if (receipt.state === 'claimed' && isReceiptOwnerAlive(receipt.ownerPid)) return true
+    await this.recoverSessionTaskReceipt(receipt, directory, target, signal)
+    return true
+  }
+
+  private async pauseUnconfirmedReview(
+    task: CronTask, occurrenceId: string, target: RunsFileMutationTarget, receipt?: ScheduledTaskReceipt,
+  ): Promise<void> {
+    const pending = task.reviewState?.pending
+    const runId = pending?.runId ?? scheduledTaskRunId(occurrenceId)
+    const logged = await this.getRunDetail(runId)
+    const existing = logged?.taskId === task.id && logged.occurrenceId === occurrenceId ? logged : undefined
+    const run: TaskRun = {
+      ...existing,
+      id: runId, occurrenceId, taskId: task.id, taskName: task.name ?? task.id,
+      prompt: existing?.prompt ?? task.prompt, sessionId: existing?.sessionId,
+      scheduledFor: receipt?.scheduledFor ?? existing?.scheduledFor,
+      startedAt: existing?.startedAt ?? receipt?.claimedAt ?? (pending && task.lastFiredAt) ?? new Date().toISOString(),
+      completedAt: new Date().toISOString(), status: 'failed',
+      error: 'Cannot confirm the scheduled review receipt. Check delivery before resuming.',
+      review: { outcome: 'uncertain', range: pending?.range ?? receipt?.review?.range ?? existing?.review?.range },
+    }
+    // Keep the original receipt bytes and put the diagnostic in history
+    // before the durable pause hides this occurrence from subsequent ticks.
+    if (!logged || existing) await updateRun(run, target)
+    else if (!pending) {
+      // A conflicting log ID belongs to another occurrence. Keep it intact.
+      run.id = scheduledTaskRunId(occurrenceId + ':uncertain')
+      await updateRun(run, target)
+    }
+    if (pending) await this.cronService.settleReview(run)
+    else await this.cronService.blockReview(task, run.id, 'uncertain')
+  }
+
   private async repairPendingReview(task: CronTask): Promise<void> {
+    const signal = this.reminderLifetime.signal
     const pending = task.reviewState?.pending
     if (!pending) return
     const directory = scheduledTaskReceiptsDir()
@@ -1145,23 +1272,13 @@ export class CronScheduler {
         const current = await this.cronService.getTask(task.id)
         if (current?.reviewState?.pending?.runId !== pending.runId) return
         const receipt = await readScheduledTaskReceipt(pending.occurrenceId, directory)
-        if (receipt?.review?.outcome === 'running' && receipt.taskId === task.id && receipt.runId === pending.runId) {
-          await this.recoverSessionTaskReceipt(receipt, directory, target)
+        if (receipt?.review?.outcome === 'running' && receipt.taskId === task.id && receipt.runId === pending.runId &&
+            isDeepStrictEqual(receipt.review.range, pending.range)) {
+          if (receipt.state === 'claimed' && isReceiptOwnerAlive(receipt.ownerPid)) return
+          await this.recoverSessionTaskReceipt(receipt, directory, target, signal)
           return
         }
-        // A damaged or future receipt cannot authorize replay or advancement.
-        // Leave its bytes intact and expose the admitted range for human review.
-        const existing = await this.getRunDetail(pending.runId)
-        const run: TaskRun = {
-          id: pending.runId, occurrenceId: pending.occurrenceId, taskId: task.id,
-          taskName: current.name ?? task.id, prompt: existing?.prompt ?? current.prompt,
-          startedAt: existing?.startedAt ?? current.lastFiredAt ?? new Date().toISOString(),
-          completedAt: new Date().toISOString(), sessionId: existing?.sessionId,
-          status: 'failed', error: 'Cannot confirm the scheduled review receipt.',
-          review: { outcome: 'uncertain', range: pending.range },
-        }
-        await updateRun(run, target)
-        await this.cronService.settleReview(run)
+        await this.pauseUnconfirmedReview(current, pending.occurrenceId, target)
       })
     } catch (error) {
       if (!(error instanceof ScheduledTaskBusyError)) console.error('[CronScheduler] Cannot repair pending review:', error)
@@ -1170,60 +1287,139 @@ export class CronScheduler {
 
   private async recoverSessionTaskReceipts(): Promise<void> {
     const directory = scheduledTaskReceiptsDir()
-    const target = captureRunsFileMutationTarget()
-    for (const receipt of await readScheduledTaskReceipts(directory)) {
-      if (receipt.state === 'finished' && receipt.historyWritten) continue
-      if (receipt.state === 'claimed' && isReceiptOwnerAlive(receipt.ownerPid)) continue
-      if (receipt.review) {
-        // The cursor can be settled before history is written. Keep the receipt
-        // queued across busy ticks even when the task no longer has a pending range.
-        this.pendingReceipts.add({ directory, claim: receipt, source: 'startup' })
-        continue
-      }
-      await this.recoverSessionTaskReceipt(receipt, directory, target)
+    const signal = this.reminderLifetime.signal
+    const receipts = await readScheduledTaskReceipts(directory)
+    if (signal.aborted || migrationMaintenance.isActive) return
+    for (const claim of receipts) {
+      if (claim.historyWritten || (claim.state === 'claimed' && isReceiptOwnerAlive(claim.ownerPid))) continue
+      // Hold the same task lease as execution. A busy owner keeps its receipt
+      // queued for the next tick, even after review progress was settled.
+      this.pendingReceipts.add({ directory, claim, source: 'startup' })
     }
     if (this.pendingReceipts.size) await this.repairPendingReceipts()
   }
 
+  private async deliverReminders(
+    receipt: ScheduledTaskReceipt, run: TaskRun, directory: string, signal: AbortSignal,
+  ): Promise<void> {
+    const { reminders, snapshot, review } = receipt
+    if (!reminders || !snapshot || receipt.admitted !== true) return
+    const currentNotification = async () => {
+      signal.throwIfAborted()
+      const current = await this.cronService.getTask(receipt.taskId)
+      signal.throwIfAborted()
+      assertHeld()
+      migrationMaintenance.assertAvailable()
+      if (!current?.execution || current.createdAt !== snapshot.createdAt || current.revision !== receipt.taskRevision ||
+          current.notification?.enabled !== true || !Array.isArray(current.notification.channels) ||
+          current.notificationPolicy !== snapshot.notificationPolicy || !shouldNotifyScheduledRun(current, run) ||
+          (current.name || current.prompt.slice(0, 60)) !== run.taskName || scheduledTaskReceiptsDir() !== directory) return
+      const prompt = review?.outcome === 'running' && review.range ? scheduledReviewPrompt(current.prompt, review.range) : current.prompt
+      if (prompt !== run.prompt || (!!current.review !== !!review)) return
+      if (current.execution.kind === 'session' && current.execution.targetSessionId !== snapshot.sessionId &&
+          (!review || review.outcome === 'running')) return
+      return current.notification
+    }
+    const notification = await currentNotification()
+    if (!notification?.channels.length) {
+      for (const item of reminders) if (item.state === 'pending') item.state = 'cancelled'
+      return
+    }
+    await sendTaskNotification(run, notification, {
+      reminders, signal,
+      save: () => finishScheduledTaskReceipt(receipt, run, directory),
+      allowed: async channel => !!(await currentNotification())?.channels.includes(channel),
+    })
+  }
+
   private async recoverSessionTaskReceipt(
-    receipt: ScheduledTaskReceipt, directory: string, target: RunsFileMutationTarget, localClaim?: ScheduledTaskReceipt,
+    receipt: ScheduledTaskReceipt, directory: string, target: RunsFileMutationTarget,
+    signal: AbortSignal, localClaim?: ScheduledTaskReceipt,
   ): Promise<void> {
     const existing = await this.getRunDetail(receipt.runId)
-    const task = await this.cronService.getTask(receipt.taskId)
+    const current = await this.cronService.getTask(receipt.taskId)
+    const task = current && (!receipt.snapshot || receipt.snapshot.createdAt === current.createdAt) ? current : undefined
+    if (existing && (existing.taskId !== receipt.taskId ||
+        (existing.occurrenceId !== undefined && existing.occurrenceId !== receipt.occurrenceId))) {
+      if (task?.review && receipt.review) await this.pauseUnconfirmedReview(task, receipt.occurrenceId, target, receipt)
+      return
+    }
+    // A missing review in a damaged receipt cannot enter plain-task recovery.
+    if (!receipt.review && task?.review && task.revision === receipt.taskRevision) return
     if (receipt.state === 'claimed') {
       // Only a crashed owner needs admission inferred from the task write.
-      if (localClaim) receipt.admitted = localClaim.admitted
-      else if (receipt.admitted === false && task?.lastFiredAt === receipt.claimedAt) receipt.admitted = true
+      if (localClaim) {
+        receipt.admitted = localClaim.admitted
+        // No submission can precede the first terminal receipt publication.
+        if (localClaim.run && localClaim.reminders) receipt.reminders = localClaim.reminders
+      } else if (receipt.admitted === false) {
+        if (task?.lastFiredAt === receipt.claimedAt) receipt.admitted = true
+        else if (task?.revision !== receipt.taskRevision) delete receipt.admitted
+      }
     }
     const review = receipt.review
     const pending = task?.reviewState?.pending
     const unresolved = review?.outcome === 'running' && pending?.runId === receipt.runId && pending.occurrenceId === receipt.occurrenceId
+    if (unresolved && task && !isDeepStrictEqual(review.range, pending.range)) {
+      await this.pauseUnconfirmedReview(task, receipt.occurrenceId, target)
+      return
+    }
     if (unresolved) receipt.admitted = true
     // A stale running row may have been marked failed by startup cleanup.
     // Only the terminal receipt (or its original live owner) proves the outcome.
     const terminal = receipt.state === 'finished' ? receipt.run : localClaim?.run
     const recorded = terminal?.id === receipt.runId && terminal.taskId === receipt.taskId &&
       (!review || terminal.occurrenceId === receipt.occurrenceId) ? terminal : undefined
+    const automaticReviewTask = task?.review && task.revision === receipt.taskRevision && review?.outcome === 'running' &&
+      !receipt.occurrenceId.startsWith('manual:') && !pending ? task : undefined
+    if (automaticReviewTask && !recorded) {
+      if (automaticReviewTask.reviewState?.blocked) return
+      if (!reviewAwaitingAdmission(automaticReviewTask, receipt, existing)) {
+        await this.pauseUnconfirmedReview(automaticReviewTask, receipt.occurrenceId, target, receipt)
+        return
+      }
+      receipt.admitted = false
+    } else if (automaticReviewTask && recorded?.review?.outcome === 'uncertain' && !automaticReviewTask.reviewState?.blocked) {
+      await this.pauseUnconfirmedReview(automaticReviewTask, receipt.occurrenceId, target, receipt)
+      return
+    }
+    const original = task?.revision === receipt.taskRevision ? task : undefined
+    const sessionId = receipt.snapshot?.sessionId ?? existing?.sessionId ??
+      (original?.execution?.kind === 'session' ? original.execution.targetSessionId : undefined)
     const run: TaskRun = recorded ?? (!review && existing && existing.status !== 'running' ? existing : undefined) ?? {
-      id: receipt.runId, taskId: receipt.taskId, taskName: task?.name ?? existing?.taskName ?? receipt.taskId,
-      prompt: existing?.prompt ?? task?.prompt ?? '', startedAt: receipt.claimedAt, completedAt: new Date().toISOString(),
+      ...existing,
+      id: receipt.runId, taskId: receipt.taskId,
+      taskName: receipt.snapshot?.taskName ?? existing?.taskName ?? original?.name ?? receipt.taskId,
+      prompt: receipt.snapshot?.prompt ?? existing?.prompt ?? original?.prompt ?? '',
+      notificationPolicy: receipt.snapshot?.notificationPolicy ?? existing?.notificationPolicy ?? original?.notificationPolicy,
+      startedAt: receipt.claimedAt, completedAt: new Date().toISOString(),
       scheduledFor: receipt.scheduledFor, occurrenceId: receipt.occurrenceId, status: 'failed',
       ...(review && { review: { ...review, outcome: unresolved ? 'uncertain' : 'failed' } as TaskReviewRun }),
       error: receipt.admitted === false ? 'Task admission was interrupted before delivery.'
         : 'Execution was interrupted. Delivery may have occurred; automatic replay was suppressed.',
-      ...(existing?.sessionId ? { sessionId: existing.sessionId } : task?.execution?.kind === 'session' ? { sessionId: task.execution.targetSessionId } : {}),
+      ...(sessionId ? { sessionId } : {}),
     }
     assertHeld()
     if (receipt.state !== 'finished') await finishScheduledTaskReceipt(receipt, run, directory)
     if (review?.outcome === 'running') await this.cronService.settleReview(run)
     // Upsert under the log mutation queue: concurrent recovery must not append duplicates.
     await updateRun(run, target)
+    if (receipt.reminders?.some(item => item.state === 'pending')) {
+      await this.deliverReminders(receipt, run, directory, signal)
+    }
     // A claim interrupted before appendRun/updateLastFired must advance its original
     // revision. A known refusal only needs its failed history repaired.
-    if (receipt.admitted !== false) {
+    const unadmittedReview = run.review?.outcome === 'failed' && receipt.admitted !== true ? automaticReviewTask : undefined
+    if (original && (receipt.admitted !== false || unadmittedReview)) {
       const recoveryAnchor = new Date(Math.max(Date.parse(receipt.claimedAt), Date.parse(receipt.scheduledFor))).toISOString()
-      await this.cronService.updateLastFired(receipt.taskId, recoveryAnchor, { expectedRevision: receipt.taskRevision })
-      if (task) await this.completeOneShot(task, run.completedAt, receipt.taskRevision)
+      if (unadmittedReview) {
+        // A crash after the failed receipt rename can repeat this same guarded
+        // write. Anchor and first SHA become durable in one task-file mutation.
+        if (!await this.cronService.admitScheduledRun(unadmittedReview, recoveryAnchor, run)) return
+      } else {
+        await this.cronService.updateLastFired(receipt.taskId, recoveryAnchor, { expectedRevision: receipt.taskRevision })
+      }
+      await this.completeOneShot(original, run.completedAt, receipt.taskRevision)
     }
     assertHeld()
     await finishScheduledTaskReceipt(receipt, run, directory, true)
@@ -1256,14 +1452,7 @@ export class CronScheduler {
     }
 
     const runId = crypto.randomBytes(6).toString('hex')
-    // Rearming can advance the anchor by 1 ms before the wall clock ticks.
-    const anchor = isOneShot(task) ? task.scheduleAnchorAt ?? 0 : 0
-    const startedMs = Math.max(Date.now(), anchor)
-    const startedAt = new Date(startedMs).toISOString()
-    const finishTiming = () => {
-      const endMs = Math.max(Date.now(), startedMs)
-      return { completedAt: new Date(endMs).toISOString(), durationMs: endMs - startedMs }
-    }
+    const { startedAt, finishTiming } = runTiming(isOneShot(task) ? task.scheduleAnchorAt : undefined)
     let workDir = task.folderPath || os.homedir()
     let additionalDirectories: string[] = []
     let directoryError: string | undefined
@@ -1724,7 +1913,7 @@ export class CronScheduler {
         // the owning process is certainly dead.
         if (now - startedAt > taskTimeoutMs + 60_000) {
           run.status = 'failed'
-          run.error = 'Process terminated before task could complete'
+          run.error = STALE_RUN
           run.completedAt = new Date().toISOString()
           run.durationMs = now - startedAt
           changed = true

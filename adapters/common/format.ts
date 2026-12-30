@@ -40,6 +40,14 @@ const IM_HELP_LINES = [
   '权限审批：/allow <id>、/always <id>、/deny <id>',
 ]
 
+// The server handles a bare /clear before it inspects attachments. A caption
+// stays content even if its media was rejected during download.
+export function formatImPrompt(text: string, hasAttachments: boolean, acceptedCount: number): string {
+  const placeholder = acceptedCount > 0 ? '(用户发送了附件)' : ''
+  if (hasAttachments && text.trim() === '/clear') return `${placeholder || '(附件说明)'}\n${text}`
+  return text || placeholder
+}
+
 /** Split text into chunks that fit within a character limit, respecting paragraph/sentence boundaries. */
 export function splitMessage(text: string, limit: number): string[] {
   if (!(limit > 0) || text.length <= limit) return [text]

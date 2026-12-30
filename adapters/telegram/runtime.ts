@@ -16,6 +16,7 @@ import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
+  formatImPrompt,
   formatImStatus,
   formatPermissionRequest,
 } from '../common/format.js'
@@ -29,7 +30,7 @@ import {
 import { SessionStore } from '../common/session-store.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession,
+  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -210,9 +211,10 @@ function clearTransientChatState(chatId: string): void {
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<void> {
-  const result = submitImPermissionDecision(
-    chatId, decision, pendingPermissions.get(chatId), submittingPermissions, bridge,
-  )
+  const socket = bridge.getSessionSignal(chatId)
+  const pending = socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))
+    ? undefined : pendingPermissions.get(chatId)
+  const result = submitImPermissionDecision(chatId, decision, pending, submittingPermissions, bridge)
   await bot.api.sendMessage(Number(chatId), formatImPermissionSubmissionNotice(result, decision.requestId))
 }
 
@@ -365,6 +367,8 @@ async function dispatchOutboundMedia(chatId: string, pending: PendingUpload): Pr
 // ---------- server message handler ----------
 
 async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<void> {
+  const socket = bridge.getSessionSignal(chatId)
+  if (socket && (socket.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId)))) return
   const numericChatId = Number(chatId)
   const runtime = getRuntimeState(chatId)
 
@@ -575,6 +579,7 @@ registerAuthorizedTelegramCommand(bot, 'clear', isAuthorizedTelegramUser, (ctx) 
   const chatId = String(ctx.chat!.id)
   return adapterMigrationLifecycle.track((async () => {
     const result = await ensureExistingSession(chatId)
+    if (!ctx.from || !isAuthorizedTelegramUser(ctx.from.id)) return
     const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
     if (notice) {
       await ctx.reply(notice)
@@ -611,22 +616,22 @@ async function routeUserMessage(
   if (!shouldProcessTelegramMessage(dedup, chatId, ctx.message?.message_id)) return
 
   const userId = ctx.from.id
+  // A media update remains a caption even if the download fails.
+  const hasAttachments = attachments.length > 0 || !!loadAttachments
 
   if (!isAllowedUser('telegram', userId)) {
     const displayName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ')
-    const success = tryPair(text.trim(), { userId, displayName }, 'telegram')
+    const success = !hasAttachments && tryPair(text.trim(), { userId, displayName }, 'telegram')
     await ctx.reply(success ? `✅ ${PAIRING_SUCCESS}` : `🔒 ${PAIRING_REQUIRED}`)
     return
   }
 
-  // Captions remain conversation content even when an attachment download fails.
-  const hasAttachments = attachments.length > 0 || Boolean(
-    ctx.message?.photo || ctx.message?.document || ctx.message?.video || ctx.message?.audio || ctx.message?.voice,
-  )
   await enqueue(chatId, async () => {
+    if (!isAuthorizedTelegramUser(userId)) return
     if (loadAttachments) {
       const target = captureSessionBinding(chatId, bridge, sessionStore)
       attachments = await loadAttachments()
+      if (!isAuthorizedTelegramUser(userId)) return
       target.assertUnchanged()
     }
     const permissionDecision = !hasAttachments ? ctx.permissionCommands?.(text) : null
@@ -647,9 +652,8 @@ async function routeUserMessage(
       return
     }
     const target = await ensureSession(chatId)
-    if (!target) return
-    const effective =
-      text || (attachments.length > 0 ? '(用户发送了附件)' : '')
+    if (!target || !isAuthorizedTelegramUser(userId)) return
+    const effective = formatImPrompt(text, hasAttachments, attachments.length)
     if (!effective && attachments.length === 0) return
     target.assertReady()
     const sent = bridge.sendUserMessage(chatId, effective, attachments.length ? attachments : undefined)
@@ -764,7 +768,9 @@ bot.on('callback_query:data', async (ctx) => {
     const decision = parsePermitCallbackData(data)
     if (!decision) return
     const prompt = promptedPermissions.get(chatId)?.get(decision.requestId)
-    if (prompt?.messageId === undefined || prompt.messageId !== ctx.callbackQuery.message?.message_id) {
+    const socket = bridge.getSessionSignal(chatId)
+    if (prompt?.messageId === undefined || prompt.messageId !== ctx.callbackQuery.message?.message_id ||
+        socket?.aborted || !matchesSocketBinding(socket, sessionStore.get(chatId))) {
       await ctx.answerCallbackQuery('权限请求已失效').catch(() => {})
       return
     }

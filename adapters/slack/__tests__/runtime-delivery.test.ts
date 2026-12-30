@@ -10,13 +10,15 @@ import { SessionStore } from '../../common/session-store.js'
 const originalFetch = globalThis.fetch
 const hooks: Array<{ mockRestore(): void }> = []
 const lifecycle = new migration.AdapterMigrationLifecycle()
-const posts: Array<{ text: string; thread_ts?: string }> = []
-const edits: Array<{ text: string; ts: string }> = []
+const posts: Array<{ channel: string; text: string; thread_ts?: string }> = []
+const edits: Array<{ channel: string; text: string; ts: string }> = []
 const replies: Array<Response | Error> = []
 let root: string
 let savedEnv: Map<string, string | undefined>
 let server: Bun.Server<string>
 let session: Bun.ServerWebSocket<string>
+let gateway: Bun.ServerWebSocket<string>
+const prompts: string[] = []
 
 async function until(ready: () => boolean) {
   const deadline = performance.now() + 2000
@@ -37,14 +39,20 @@ beforeAll(async () => {
     },
     websocket: {
       open(socket) {
-        if (socket.data === '/gateway') socket.send(JSON.stringify({
+        if (socket.data !== '/gateway') return
+        gateway = socket
+        socket.send(JSON.stringify({
           type: 'events_api', envelope_id: '1', payload: { event: {
             type: 'message', channel_type: 'im', channel: 'dm', user: 'user', ts: '2.0', thread_ts: '1.0', text: 'question',
           } },
         }))
       },
       message(socket, raw) {
-        if (JSON.parse(String(raw)).type === 'user_message') session = socket
+        const message = JSON.parse(String(raw))
+        if (message.type === 'user_message') {
+          session = socket
+          prompts.push(message.content)
+        }
       },
     },
   })
@@ -113,6 +121,19 @@ async function finishReply() {
   session.send(JSON.stringify({ type: 'message_complete' }))
   await until(() => posts.at(-1)?.text === 'next reply')
 }
+
+test('Slack keeps a /clear caption as text when a shared file lacks its URL', async () => {
+  const count = prompts.length
+  gateway.send(JSON.stringify({
+    type: 'events_api', envelope_id: 'file', payload: { event: {
+      type: 'message', subtype: 'file_share', channel_type: 'im', channel: 'dm', user: 'user',
+      ts: 'file', text: '/clear', files: [{ id: 'F1', name: 'a.png' }],
+    } },
+  }))
+  await until(() => prompts.length > count)
+  expect(prompts[count]).toContain('/clear')
+  expect(prompts[count]!.trim().startsWith('/')).toBe(false)
+})
 
 test('Slack stores direct chats under the authenticated workspace and bot', () => {
   const file = join(root, 'adapter-sessions.json')

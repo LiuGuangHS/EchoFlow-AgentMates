@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MediaFileType, QQBot, type QQBotEventMap } from '@tencent-connect/qqbot-nodejs'
+import { ApiError, TokenManager } from '@tencent-connect/qqbot-nodejs/protocol'
 import { WSClient } from '@wecom/aibot-node-sdk'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import * as storage from '../../../src/services/storageStartup.js'
@@ -125,12 +126,37 @@ function captureChatTransport() {
   spies.push(forwarded,
     spyOn(AdapterHttpClient.prototype, 'createSession').mockResolvedValue('fixture-session'),
     spyOn(WsBridge.prototype, 'connectSession').mockReturnValue(true),
+    spyOn(WsBridge.prototype, 'getSessionId').mockReturnValue('fixture-session'),
     spyOn(WsBridge.prototype, 'waitForOpen').mockResolvedValue(true),
     spyOn(WsBridge.prototype, 'isSessionOpen').mockReturnValue(true),
     spyOn(WsBridge.prototype, 'onServerMessage').mockImplementation((_chatId, callback) => { handler = callback }),
   )
   return { forwarded, serverMessage: (message: ServerMessage) => handler(message) }
 }
+
+test('QQ keeps a /clear caption as text when a file lacks its URL', async () => {
+  const { forwarded } = captureChatTransport()
+  const on = spyOn(QQBot.prototype, 'on')
+  spies.push(on,
+    spyOn(QQBot.prototype, 'start').mockResolvedValue(undefined),
+    spyOn(QQBot.prototype, 'stop').mockImplementation(() => {}),
+    spyOn(QQBot.prototype, 'sendText').mockResolvedValue({ id: 'reply', timestamp: 0 }),
+    spyOn(QQBot.prototype, 'sendTyping').mockResolvedValue({}),
+  )
+  await import(`../../qq/runtime.ts?caption=${encodeURIComponent(root)}`)
+  const handler = on.mock.calls.find(([event]) => event === 'message')?.[1] as QQBotEventMap['message']
+  await handler({} as Parameters<typeof handler>[0], {
+    kind: 'c2c', senderId: user, content: 'first', messageId: 'first',
+  } as Parameters<typeof handler>[1])
+  expect(forwarded).toHaveBeenCalledTimes(1)
+  forwarded.mockClear()
+  await handler({} as Parameters<typeof handler>[0], {
+    kind: 'c2c', senderId: user, content: '/clear', messageId: 'file', attachments: [{ url: '', content_type: 'image/png' }],
+  } as Parameters<typeof handler>[1])
+  expect(forwarded).toHaveBeenCalledTimes(1)
+  expect(forwarded.mock.calls[0]![1]).toContain('/clear')
+  expect(forwarded.mock.calls[0]![1].trim().startsWith('/')).toBe(false)
+})
 
 test('QQ answers commands and rejected prompts using their message targets and stops the bot', async () => {
   const { forwarded, serverMessage } = captureChatTransport()
@@ -227,7 +253,7 @@ test('QQ answers commands and rejected prompts using their message targets and s
   const createStream = QQBot.prototype.openStream
   spies.push(spyOn(QQBot.prototype, 'openStream').mockImplementation(function (this: QQBot, options) {
     spies.push(spyOn(this.messageApi, 'sendC2CStreamMessage').mockImplementation(async (_creds, _user, frame) => {
-      if (confirmed) throw new Error('fixture transport rejected the remaining frames')
+      if (confirmed) throw new ApiError('fixture transport rejected the remaining frames', 400, '/stream_messages')
       confirmed = frame.content_raw
       return { id: 'fixture-stream', timestamp: 0 }
     }))
@@ -252,6 +278,74 @@ test('QQ answers commands and rejected prompts using their message targets and s
   await lifecycle.quiesce()
   expect(media).toHaveBeenCalledTimes(1)
   expect(stop).toHaveBeenCalledTimes(1)
+})
+
+test('QQ stream receipts protect an uncertain frame and deliver only its unsubmitted tail to the original target', async () => {
+  const { serverMessage } = captureChatTransport()
+  const on = spyOn(QQBot.prototype, 'on')
+  const send = spyOn(QQBot.prototype, 'sendText').mockResolvedValue({ id: 'reply', timestamp: 0 })
+  spies.push(on, send,
+    spyOn(QQBot.prototype, 'start').mockResolvedValue(undefined),
+    spyOn(QQBot.prototype, 'stop').mockImplementation(() => {}),
+    spyOn(QQBot.prototype, 'sendTyping').mockResolvedValue({}),
+    spyOn(TokenManager.prototype, 'getAccessToken').mockResolvedValue('fixture-token'),
+  )
+  const fixtureFetch = globalThis.fetch
+  const frames: Array<{ msg_id: string; content_raw: string; index: number }> = []
+  const interrupted = Promise.withResolvers<Response>()
+  globalThis.fetch = (async (input, init) => {
+    if (!String(input).endsWith('/stream_messages')) return fixtureFetch(input, init)
+    const frame = JSON.parse(String(init?.body))
+    frames.push(frame)
+    if (frame.msg_id === 'interrupted') return interrupted.promise
+    if (frame.msg_id === 'network') throw new Error('lost after submit')
+    if (frame.msg_id === 'timeout') throw new DOMException('timeout', 'AbortError')
+    if (frame.msg_id === 'gateway') return new Response('upstream timeout', { status: 504 })
+    if (frame.msg_id === 'bad-body') return new Response('{')
+    if (frame.msg_id === 'rejected') return Response.json({ code: 1, message: 'denied' }, { status: 403 })
+    if (frame.msg_id === 'lost-first' || (frame.msg_id === 'lost-second' && frame.index === 1)) {
+      return new Response(new ReadableStream({ start(controller) { controller.error(new Error('lost reply')) } }))
+    }
+    return Response.json({ id: 'stream-' + frame.msg_id, timestamp: 0 })
+  }) as typeof fetch
+  const entry = '../../qq/runtime.ts?stream-receipts'
+  await import(entry)
+  const inbound = on.mock.calls.find(([event]) => event === 'message')![1] as QQBotEventMap['message']
+  await inbound({} as Parameters<typeof inbound>[0], {
+    kind: 'c2c', senderId: user, content: 'fixture', messageId: 'initial',
+  } as Parameters<typeof inbound>[1])
+  const prefix = 'sent'.repeat(50)
+  const targets = ['lost-first', 'lost-second', 'network', 'timeout', 'gateway', 'bad-body', 'interrupted', 'rejected', 'next']
+  for (const id of targets) {
+    await serverMessage({ type: 'input_committed', messageUuid: id, replyAnchor: id })
+    await serverMessage({ type: 'input_turn_start', messageUuids: [id] })
+    await serverMessage({ type: 'content_delta', text: prefix })
+    await waitForSocketEvent(() => frames.at(-1)?.msg_id === id, 'QQ stream request')
+    if (id === 'interrupted') {
+      const settled = serverMessage({ type: 'error', message: 'turn interrupted' })
+      await Promise.resolve()
+      interrupted.resolve(new Response('broken reply'))
+      await settled
+    }
+    if (id.startsWith('lost-')) await serverMessage({ type: 'content_delta', text: 'unconfirmed or pending' })
+    await serverMessage({ type: 'message_complete' })
+    await serverMessage({ type: 'message_complete' })
+  }
+  for (const id of targets) {
+    const sent = frames.filter(frame => frame.msg_id === id).map(frame => frame.content_raw)
+    const plain = send.mock.calls.filter(([target]) => target.msgId === id).map(([, text]) => text)
+    if (id === 'next') {
+      expect(sent).toEqual([prefix, prefix])
+      expect(plain).toEqual([])
+    } else if (id === 'rejected') {
+      expect(plain).toEqual([prefix])
+    } else {
+      expect(sent).toEqual(id === 'lost-second' ? [prefix, prefix + 'unconfirmed or pending'] : [prefix])
+      expect(plain.join('')).not.toContain(prefix)
+      expect(plain.filter(text => text.includes('unconfirmed or pending'))).toHaveLength(id === 'lost-first' ? 1 : 0)
+      expect(plain.filter(text => text.includes('投递结果未确认'))).toHaveLength(1)
+    }
+  }
 })
 
 for (const outcome of ['stop', 'stalled body', 'reject'] as const) {

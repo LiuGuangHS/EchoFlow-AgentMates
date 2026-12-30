@@ -8,8 +8,12 @@
 
 import * as fs from 'node:fs'
 import * as crypto from 'node:crypto'
-import { lockSync } from '../../src/utils/lockfile.js'
-import { getAdapterConfigPath, type PairedUser, type PairingState } from './config.js'
+import { stringifyJsonUpdate } from '../../src/utils/jsonRead.js'
+import { lockDirectoryGuard, lockSync } from '../../src/utils/lockfile.js'
+import {
+  canReplaceAdapterConfig, getAdapterConfigPath, parseStoredAdapterConfig, validateStoredAdapterConfig,
+  type PairedUser, type PairingState,
+} from './config.js'
 
 const SAFE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789' // 排除 0/O/1/I/L
 export type ImPlatform =
@@ -49,22 +53,34 @@ function recordFailedAttempt(userId: string | number): void {
 }
 const CODE_LENGTH = 6
 
-function readConfigFile(): Record<string, any> {
+type ConfigSnapshot = { filePath: string; raw: Buffer; data: Record<string, any> }
+
+function readConfigFile(filePath: string): ConfigSnapshot | undefined {
   try {
-    return JSON.parse(fs.readFileSync(getAdapterConfigPath(), 'utf-8'))
+    const raw = fs.readFileSync(filePath)
+    return { filePath, raw, data: parseStoredAdapterConfig(raw) }
   } catch {
-    return {}
+    return undefined
   }
 }
 
-function writeConfigFile(data: Record<string, any>): void {
-  const filePath = getAdapterConfigPath()
+function writeConfigFile({ filePath, raw, data }: ConfigSnapshot, assertHeld: () => void): boolean {
+  try { validateStoredAdapterConfig(data) } catch { return false }
   const tmp = `${filePath}.tmp.${crypto.randomBytes(8).toString('hex')}`
   try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
+    fs.writeFileSync(tmp, stringifyJsonUpdate(data, raw) + '\n', { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
+    // A legacy writer may consume or replace the code without taking our lease.
+    if (!canReplaceAdapterConfig(filePath) || !fs.readFileSync(filePath).equals(raw)) {
+      fs.rmSync(tmp, { force: true })
+      return false
+    }
+    assertHeld()
     fs.renameSync(tmp, filePath)
+    return true
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') fs.rmSync(tmp, { force: true })
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'EEXIST') fs.rmSync(tmp, { force: true })
+    if (code === 'ENOENT') return false
     throw error
   }
 }
@@ -104,12 +120,12 @@ export function tryPair(
   senderInfo: { userId: string | number; displayName: string },
   platform: ImPlatform,
 ): boolean {
-  const pairing: PairingState | undefined = readConfigFile().pairing
-
   // 速率限制检查
   if (isRateLimited(senderInfo.userId)) return false
 
   // 检查配对码是否有效
+  const filePath = getAdapterConfigPath()
+  const pairing: PairingState | undefined = readConfigFile(filePath)?.data.pairing
   if (!pairing?.code || !pairing.expiresAt) return false
   if (Date.now() > pairing.expiresAt) return false
 
@@ -122,25 +138,30 @@ export function tryPair(
 
   // Keep the synchronous admission contract. A busy writer leaves the code
   // untouched. Check the same issuance again after acquiring the server's lock.
+  const lockfilePath = filePath + '.lock'
+  const guard = lockDirectoryGuard(lockfilePath)
   let release: () => void
   try {
-    release = lockSync(getAdapterConfigPath(), { realpath: false })
+    release = lockSync(filePath + '.' + crypto.randomUUID(), { realpath: false, lockfilePath, fs: guard.fs })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return false
     throw error
   }
   try {
-    const file = readConfigFile()
-    const current: PairingState | undefined = file.pairing
-    if (!current || current.code !== pairing.code || current.createdAt !== pairing.createdAt ||
+    guard.claim()
+    if (!canReplaceAdapterConfig(filePath)) return false
+    const snapshot = readConfigFile(filePath)
+    const current: PairingState | undefined = snapshot?.data.pairing
+    if (!snapshot || !current || current.code !== pairing.code || current.createdAt !== pairing.createdAt ||
         current.expiresAt !== pairing.expiresAt || Date.now() > pairing.expiresAt) return false
-    return savePairing(file, senderInfo, platform)
+    addPairing(snapshot.data, senderInfo, platform)
+    return writeConfigFile(snapshot, guard.inspect)
   } finally {
     release()
   }
 }
 
-function savePairing(file: Record<string, any>, senderInfo: Pick<PairedUser, 'userId' | 'displayName'>, platform: ImPlatform): boolean {
+function addPairing(file: Record<string, any>, senderInfo: Pick<PairedUser, 'userId' | 'displayName'>, platform: ImPlatform): void {
   const platformConfig = file[platform] ?? {}
   const pairedUsers: PairedUser[] = platformConfig.pairedUsers ?? []
 
@@ -157,16 +178,13 @@ function savePairing(file: Record<string, any>, senderInfo: Pick<PairedUser, 'us
   // 更新 config
   file[platform] = { ...platformConfig, pairedUsers }
   file.pairing = { ...file.pairing, code: null, expiresAt: null, createdAt: null } // 一次性使用
-  writeConfigFile(file)
-
-  return true
 }
 
 /** 统一的用户授权检查（供各 adapter 调用） */
 export function isAllowedUser(platform: ImPlatform, userId: string | number): boolean {
   try {
-    const cfgFile = readConfigFile()
-    return isPaired(platform, userId, cfgFile)
+    const snapshot = readConfigFile(getAdapterConfigPath())
+    return !!snapshot && isPaired(platform, userId, snapshot.data)
   } catch {
     return false
   }

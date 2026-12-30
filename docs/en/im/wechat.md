@@ -7,7 +7,7 @@ order: 3
 
 # WeChat Integration
 
-Scan the QR code on the desktop to bind a bot account, then pair the WeChat users who need access. Use private chats and text replies for approvals. Sessions accept text, transcribed voice messages, images and files. Send `/help` to see which media commands your bot supports.
+Scan the QR code on the desktop to bind a bot account, then authorize senders through pairing or **Allowed Users**. Use private chats and text replies for approvals. Sessions accept text, transcribed voice messages, images and files. Send `/help` to see which media commands your bot supports.
 
 ## Bind the bot account
 
@@ -16,9 +16,9 @@ Scan the QR code on the desktop to bind a bot account, then pair the WeChat user
 3. Scan the QR code with WeChat and confirm the login on your phone.
 4. Wait for the status to read **WeChat is bound**.
 
-Credentials are written to local configuration and the adapter restarts on its own; no separate save is needed. The tab then offers **Rescan** and **Unbind WeChat account**.
+Credentials are saved automatically. The tab then offers **Rescan** and **Unbind WeChat account**. A successful rescan clears pairings and retains **Allowed Users**. Review that list before switching accounts.
 
-Binding the bot account is not the same as allowing every WeChat contact. Who may use it is decided in the next step.
+Paired senders and those listed under **Allowed Users** can chat directly. Other contacts need authorization first.
 
 ## Authorize a user
 
@@ -28,11 +28,11 @@ Binding the bot account is not the same as allowing every WeChat contact. Who ma
 
 Codes are valid for 60 minutes, work once, and are invalidated when a new one is generated.
 
-Known WeChat user IDs can instead be entered in **Allowed Users**, separated by commas. That suits a fixed allowlist but is less convenient than pairing.
+To grant access directly, enter WeChat user IDs separated by commas in **Allowed Users** and select **Save**.
 
 ## Projects and sessions
 
-Send `/status` to check the current project. Use `/projects` to list recent projects within the allowed directories. Reply with a number, project name or absolute path. For duplicate names, choose a number or full path. If the list is empty or a project is missing, check the [allowed project directories](./index.md) on the host.
+Send `/status` to check the current project. Use `/projects` to list recent projects within the allowed directories, then `/new <project name or absolute path>` to switch. Use the full path for duplicate names. If the list is empty or a project is missing, check the [allowed project directories](./index.md) on the host.
 
 The same chat reuses its bound session. `/new` starts a session in the default working directory, prompting for a project if no default is available. `/clear` clears context and keeps the project binding.
 
@@ -73,19 +73,19 @@ Send each of the following commands as a text message on its own, without attach
 
 ## Approval and reply behavior
 
-A permission request arrives as text containing a request ID. Reply with one of:
+Choose an option shown in the WeChat approval message and include the full request ID.
 
 - `/allow <requestId>` — allow once
-- `/always <requestId>` — persist the matching approval
+- `/always <requestId>` — allow matching requests for this session when offered
 - `/deny <requestId>` — deny
 
-When there is **only one pending approval** in the chat, you can also reply with a plain-text shortcut (messages with attachments do not trigger shortcuts):
+With **one pending approval** in the chat, you can also send a shortcut as plain text without attachments.
 
 - `1` (or `y`, `yes`, `allow`) — allow once
-- `2` (or `always`, `permanently allow`) — always allow matching requests
+- `2` (or `always`, `allow-always`) — same as `/always`, only when offered
 - `3` (or `n`, `no`, `deny`) — deny
 
-When **two or more approvals are pending**, number shortcuts are ignored so you do not approve the wrong request. Use the full `/allow <requestId>` commands instead.
+With multiple approvals pending, use the full command with the request ID. With one pending, numbers answer the approval first. Use `/resume <number>` to select a past session. Wait for the host to confirm your decision. `/retry` only resends outbound WeChat messages.
 
 Messages are received through long polling and long replies are split into platform-sized messages. A typing indicator is shown while the agent thinks or runs tools. Images enter model input inline; other files are downloaded to a local temporary path. Oversized attachments are reported back in the chat.
 
@@ -131,10 +131,8 @@ To restore WeChat while other platforms keep running, click **Reconnect WeChat o
 
 ## Unbind
 
-Two levels:
-
 - **Unbind WeChat account** clears the bot credentials and this platform's authorization lists. Binding again means scanning again.
-- **Unbind** next to a name under **Paired Users** revokes only that person. They need a fresh pairing code afterwards.
+- Select **Unbind** under **Paired Users** and confirm to remove that pairing. If the user also appears in **Allowed Users**, remove them there and select **Save** to revoke access.
 
 ## Development
 
@@ -160,7 +158,7 @@ Normal Desktop use needs none of these; QR binding writes the local configuratio
 
 ## Troubleshooting
 
-**Still unauthorized after a successful scan.** That is the expected flow. Scanning only stores bot credentials; the individual user still has to send a pairing code or appear in **Allowed Users**.
+**Still unauthorized after a successful scan.** Rescanning clears pairings. Check **Allowed Users** and send a fresh pairing code if you need to pair again.
 
 **The QR code expired.** Select **Scan to Bind** again. WeChat login QR codes are short-lived.
 

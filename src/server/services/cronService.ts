@@ -19,10 +19,10 @@ import { ApiError } from '../middleware/errorHandler.js'
 import type { TaskExecution, TaskReview, TaskReviewState } from '../../shared/taskSchedule.js'
 import { parseCronExpression } from '../../utils/cron.js'
 import type { TaskRun } from './cronScheduler.js'
-import { sameReviewTarget, validateScheduledReview } from './scheduledReview.js'
+import { sameReviewScope, validateScheduledReview } from './scheduledReview.js'
 import { withScheduledTaskExecution } from './scheduledTaskExecution.js'
 import { scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
-import { nextScheduledTime, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
+import { nextScheduledTime, sameHostCron, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
 
 export type TaskNotificationConfig = {
   enabled: boolean
@@ -41,6 +41,7 @@ export type CronTask = {
   schedule?: TaskSchedule
   notificationPolicy?: 'important' | 'all' | 'failed' | 'none'
   nextRunAt?: number
+  readonly deferredReason?: 'session_busy'
   scheduleState?: 'active' | 'paused' | 'completed'
   name?: string
   description?: string
@@ -59,17 +60,41 @@ export type CronTask = {
   notification?: TaskNotificationConfig
 }
 
+type TaskSnapshot = CronTask & { cronRunsOnce?: true }
+
+// Only an automatic scan can record a busy occurrence. An old editor can
+// preserve unknown fields, so the stored observation identifies its revision.
+type StoredCronTask = CronTask & {
+  deferredScheduledFor?: {
+    at: number
+    revision: number
+    targetSessionId: string
+    cron: string
+    scheduleKind?: TaskSchedule['kind']
+  }
+}
+
 type TasksFile = {
   schemaVersion?: number
-  tasks: CronTask[]
+  tasks: StoredCronTask[]
   creations?: Record<string, { input: string; taskId: string }>
   [key: string]: unknown
 }
 
-export type CreateCronTaskInput = Omit<CronTask, 'id' | 'createdAt' | 'cron' | 'reviewState'> & { cron?: string }
+export type CreateCronTaskInput = Omit<CronTask, 'id' | 'createdAt' | 'cron' | 'reviewState' | 'deferredReason'> & { cron?: string }
 type ReviewAdmission = Pick<TaskRun, 'id' | 'occurrenceId' | 'review'>
 
 const TASKS_FILE_WRITE_ATTEMPTS = 2
+
+// An editor can echo a full snapshot. The host computes these fields for
+// each read, and only the scheduler can persist an observed wait.
+const resetScheduleProjection = {
+  cronRunsOnce: undefined,
+  nextRunAt: undefined,
+  scheduleState: undefined,
+  deferredReason: undefined,
+  deferredScheduledFor: undefined,
+}
 
 function sameOnceInstant(a?: TaskSchedule, b?: TaskSchedule): boolean {
   return a?.kind === 'once' && b?.kind === 'once' && Date.parse(a.runAt) === Date.parse(b.runAt)
@@ -82,9 +107,43 @@ function sameCronMirror(saved: string, submitted: string): boolean {
   return fields !== null && isDeepStrictEqual(fields, parseCronExpression(saved))
 }
 
-function onceAlreadyClaimed(task: CronTask): boolean {
-  return task.schedule?.kind === 'once' && !!task.lastFiredAt &&
-    Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
+export function isOneShot(task: CronTask): boolean {
+  return task.schedule?.kind === 'once' || !task.recurring
+}
+
+export function hasFiredSinceAnchor(task: CronTask): boolean {
+  return !!task.lastFiredAt && Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
+}
+
+function waitingTime(task: StoredCronTask, next: number | null): number | undefined {
+  const wait = task.deferredScheduledFor
+  if (!wait || task.enabled === false || task.reviewState?.blocked || task.reviewState?.pending ||
+      task.execution?.kind !== 'session' || (isOneShot(task) && hasFiredSinceAnchor(task)) ||
+      wait.targetSessionId !== task.execution.targetSessionId || wait.revision !== (task.revision ?? 1) ||
+      wait.cron !== task.cron || wait.scheduleKind !== task.schedule?.kind) return
+  const { at } = wait
+  if (!Number.isSafeInteger(at) || !Number.isFinite(new Date(at).getTime()) || (task.lastFiredAt && Date.parse(task.lastFiredAt) >= at)) return
+  // Structured schedules already determine their next instant, down to the millisecond.
+  if (task.schedule) return next === at ? at : undefined
+  if (at % 60_000 !== 0 || at + 60_000 <= (task.scheduleAnchorAt ?? task.createdAt)) return
+  return at
+}
+
+function recordWait(task: StoredCronTask, at: number): void {
+  if (task.execution?.kind !== 'session') return
+  task.deferredScheduledFor = {
+    at, revision: task.revision ?? 1, targetSessionId: task.execution.targetSessionId,
+    cron: task.cron, scheduleKind: task.schedule?.kind,
+  }
+}
+
+export function matchesScheduledTaskSnapshot(current: CronTask, observed: CronTask): boolean {
+  if (current.enabled === false || (current.revision ?? 1) !== (observed.revision ?? 1) ||
+      current.lastFiredAt !== observed.lastFiredAt) return false
+  if (observed.execution?.kind !== 'session') return true
+  return current.createdAt === observed.createdAt && current.scheduleAnchorAt === observed.scheduleAnchorAt &&
+    current.cron === observed.cron && isDeepStrictEqual(current.schedule, observed.schedule) &&
+    current.execution?.kind === 'session' && current.execution.targetSessionId === observed.execution.targetSessionId
 }
 
 function resetReviewProgress(state?: TaskReviewState): TaskReviewState | undefined {
@@ -120,7 +179,7 @@ export class CronService {
   // ---------------------------------------------------------------------------
 
   /** 获取所有任务 */
-  async listTasks(): Promise<CronTask[]> {
+  async listTasks(): Promise<TaskSnapshot[]> {
     const { data } = await this.readTasksFile()
     return data.tasks.map(task => this.snapshot(task))
   }
@@ -129,7 +188,7 @@ export class CronService {
   async createTask(
     task: CreateCronTaskInput,
     options?: { sourceSessionId?: string; requestId?: string },
-  ): Promise<CronTask> {
+  ): Promise<TaskSnapshot> {
     if ((!task.cron && !task.schedule) || !task.prompt) {
       throw ApiError.badRequest('Fields "cron" and "prompt" are required')
     }
@@ -157,8 +216,9 @@ export class CronService {
         return this.snapshot(existing)
       }
       if (task.schedule?.kind === 'once' && Date.parse(task.schedule.runAt) <= Date.now()) throw ApiError.badRequest('One-time task must be scheduled in the future')
-      const newTask: CronTask = {
+      const newTask: StoredCronTask = {
         ...task,
+        ...resetScheduleProjection,
         cron: task.schedule?.kind === 'cron' ? task.schedule.expression : task.cron ?? '',
         ...(task.execution ? {} : { permissionMode: 'bypassPermissions' }),
         sourceSessionId: options?.sourceSessionId ?? task.sourceSessionId,
@@ -179,7 +239,7 @@ export class CronService {
     expectedRevision?: number
     expectedSchedule?: CronTask
     reviewResetRunId?: string
-  }): Promise<CronTask> {
+  }): Promise<TaskSnapshot> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
       const snapshot = await this.readTasksFile(file)
       const { data } = snapshot
@@ -196,7 +256,7 @@ export class CronService {
         throw ApiError.conflict('Task schedule changed before completion')
       }
       // 不允许修改 id 和 createdAt
-      const { id: _id, createdAt: _ca, revision: _revision, nextRunAt: _next, scheduleState: _state, reviewState: _reviewState, ...safeUpdates } = updates
+      const { id: _id, createdAt: _ca, revision: _revision, reviewState: _reviewState, ...safeUpdates } = updates
       if (safeUpdates.review === undefined) delete safeUpdates.review
       else if (safeUpdates.review && current.review) {
         safeUpdates.review = { ...current.review, ...safeUpdates.review, startAfter: safeUpdates.review.startAfter }
@@ -213,11 +273,27 @@ export class CronService {
         delete safeUpdates.cron
         delete safeUpdates.recurring
       }
+      // Strict clients send only known fields. Preserve extensions while
+      // removing the previous variant's timing and session target.
+      if (safeUpdates.schedule && current.schedule) {
+        const saved: Record<string, unknown> = { ...current.schedule }
+        delete saved.expression
+        delete saved.runAt
+        safeUpdates.schedule = { ...saved, ...safeUpdates.schedule }
+      }
+      if (safeUpdates.execution && current.execution) {
+        const saved: Record<string, unknown> = { ...current.execution }
+        delete saved.targetSessionId
+        safeUpdates.execution = { ...saved, ...safeUpdates.execution }
+      }
+      if (safeUpdates.notification && current.notification) {
+        safeUpdates.notification = { ...current.notification, ...safeUpdates.notification }
+      }
       const candidate = { ...current, ...safeUpdates }
       this.validateTask(candidate)
       const reset = options?.reviewResetRunId
       const blocked = current.reviewState?.blocked
-      const changeReview = !sameReviewTarget(current, candidate)
+      const changeReview = !await sameReviewScope(current, candidate)
       if (reset !== undefined && (!options?.expectedRevision || !blocked || reset !== blocked.runId)) {
         throw ApiError.conflict('Review changed before confirmation')
       }
@@ -225,6 +301,9 @@ export class CronService {
         throw ApiError.conflict('Resolve the pending review before changing its range')
       }
       const schedule = updates.schedule ?? current.schedule
+      // An older editor may echo an equivalent host-local expression on rename.
+      if (!schedule && !current.recurring && safeUpdates.cron !== undefined &&
+          sameHostCron(current.cron, safeUpdates.cron)) delete safeUpdates.cron
       const newSchedule = !!updates.schedule && !sameOnceInstant(current.schedule, updates.schedule)
       const resume = updates.enabled === true && current.enabled === false
       if (resume && !newSchedule && schedule?.kind === 'once' && current.completedAt) {
@@ -234,15 +313,16 @@ export class CronService {
         throw ApiError.badRequest('One-time task must be scheduled in the future')
       }
       // A legacy cron edit has no schedule object to advance its one-shot anchor.
-      const rearmLegacy = !current.execution && !current.schedule && !(safeUpdates.recurring ?? current.recurring)
+      const rearmLegacy = !current.schedule && !(safeUpdates.recurring ?? current.recurring)
         && (current.recurring || (safeUpdates.cron !== undefined && safeUpdates.cron !== current.cron))
       // A pending one-shot already has an anchor, possibly 1 ms ahead of the
       // wall clock after a replan. Moving it on resume can fence out completion.
-      const resumeClaimedOnce = resume && !newSchedule && onceAlreadyClaimed(current)
+      const resumeClaimedOnce = resume && !newSchedule && current.schedule?.kind === 'once' && hasFiredSinceAnchor(current)
       const rearm = newSchedule || rearmLegacy || resumeClaimedOnce || (resume && schedule?.kind !== 'once')
       data.tasks[index] = {
         ...data.tasks[index],
         ...safeUpdates,
+        ...resetScheduleProjection,
         ...(changeReview || reset ? { reviewState: candidate.review ? resetReviewProgress(current.reviewState) : undefined } : {}),
         ...((safeUpdates.execution ?? data.tasks[index].execution) ? {} : { permissionMode: 'bypassPermissions' }),
         ...(safeUpdates.schedule ? { cron: safeUpdates.schedule.kind === 'cron' ? safeUpdates.schedule.expression : '', recurring: safeUpdates.schedule.kind === 'cron' } : {}),
@@ -276,6 +356,22 @@ export class CronService {
     })
   }
 
+  // Waiting does not consume a run or invalidate a user's confirmed revision.
+  async deferSessionRun(observed: CronTask, at: number, active: () => boolean): Promise<void> {
+    if (observed.execution?.kind !== 'session' || observed.deferredReason || !active()) return
+    await withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const snapshot = await this.readTasksFile(file)
+      const current = snapshot.data.tasks.find(task => task.id === observed.id)
+      if (!active() || !current || current.reviewState?.pending || current.reviewState?.blocked ||
+          !matchesScheduledTaskSnapshot(current, observed)) return
+      const latest = this.snapshot(current)
+      if (current.schedule && latest.nextRunAt !== at) return
+      if (latest.deferredReason && (latest.nextRunAt ?? Infinity) <= at) return
+      recordWait(current, at)
+      await this.writeTasksFile(snapshot)
+    })
+  }
+
   /** 更新任务的最后执行时间 */
   async updateLastFired(taskId: string, timestamp: string, options?: { expectedRevision?: number }): Promise<void> {
     await this.recordLastFired(taskId, timestamp, options?.expectedRevision)
@@ -283,40 +379,60 @@ export class CronService {
 
   // Unlike recovery, launches need a positive decision from the task-file mutation queue.
   admitManualRun(task: CronTask, timestamp: string, run?: ReviewAdmission): Promise<boolean> {
-    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, undefined, run)
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, 'manual', run)
   }
 
   admitScheduledRun(task: CronTask, timestamp: string, run?: ReviewAdmission): Promise<boolean> {
     return this.recordLastFired(task.id, timestamp, task.revision ?? 1, task, run)
   }
 
-  private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, scheduled?: CronTask, run?: ReviewAdmission): Promise<boolean> {
+  private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, admission?: CronTask | 'manual', run?: ReviewAdmission): Promise<boolean> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
       const snapshot = await this.readTasksFile(file)
       const { data } = snapshot
       const task = data.tasks.find(t => t.id === taskId)
       if (!task || (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1))) return false
       // Another scheduler can advance the same revision during asynchronous preparation.
-      if (scheduled && (task.enabled === false || task.lastFiredAt !== scheduled.lastFiredAt)) return false
+      if (admission && admission !== 'manual' && !matchesScheduledTaskSnapshot(task, admission)) return false
       // Persist the exact in-flight range in the same write as admission. A new
       // occurrence cannot race crash recovery, even if its receipt is damaged.
       const review = run?.review
       if (review && run) {
         if (!task.review || !run.occurrenceId || task.reviewState?.blocked || task.reviewState?.pending) return false
-        if (review.outcome === 'running') {
+        // A recovered pre-admission failure owns the occurrence and its first
+        // SHA, but there is no in-flight delivery to settle.
+        if (review.outcome === 'running' || (review.outcome === 'failed' && review.range)) {
           const range = review.range
           if (!range || range.branch !== task.review.branch) return false
           const state = task.reviewState ??= {}
           if (!state.cursor && !task.review.startAfter) state.firstCommit ??= range.head
-          state.pending = { runId: run.id, occurrenceId: run.occurrenceId, range }
+          if (review.outcome === 'running') state.pending = { runId: run.id, occurrenceId: run.occurrenceId, range }
         } else if (review.outcome === 'diverged') {
           const state = task.reviewState ??= {}
           state.blocked = { runId: run.id, reason: 'diverged' }
         }
       }
       // Recovery may race a later occurrence; an older receipt must not rewind it.
+      const wait = task.deferredScheduledFor
+      const consumeWait = wait && (admission || wait.at <= Date.parse(timestamp))
+      if (consumeWait) delete task.deferredScheduledFor
       if (!task.lastFiredAt || Date.parse(task.lastFiredAt) < Date.parse(timestamp)) task.lastFiredAt = timestamp
-      else if (!review) return true
+      else if (!review && !consumeWait) return true
+      await this.writeTasksFile(snapshot)
+      return true
+    })
+  }
+
+  // There may be no pending run to settle, e.g. a damaged exclusive claim.
+  // Fence the same snapshot without consuming a future one-shot.
+  async blockReview(task: CronTask, runId: string, reason: 'uncertain' | 'diverged'): Promise<boolean> {
+    return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const snapshot = await this.readTasksFile(file)
+      const current = snapshot.data.tasks.find(item => item.id === task.id)
+      if (!current?.review || current.createdAt !== task.createdAt || current.revision !== task.revision ||
+          current.lastFiredAt !== task.lastFiredAt || current.reviewState?.pending || current.reviewState?.blocked) return false
+      const state = current.reviewState ??= {}
+      state.blocked = { runId, reason }
       await this.writeTasksFile(snapshot)
       return true
     })
@@ -354,11 +470,12 @@ export class CronService {
       if (!current || current.createdAt !== task.createdAt || current.lastFiredAt !== startedAt ||
           (current.revision ?? 1) !== (task.revision ?? 1)) return
       current.lastFiredAt = task.lastFiredAt
+      if (task.deferredReason === 'session_busy' && task.nextRunAt !== undefined) recordWait(current, task.nextRunAt)
       await this.writeTasksFile(snapshot)
     })
   }
 
-  async getTask(id: string): Promise<CronTask | undefined> {
+  async getTask(id: string): Promise<TaskSnapshot | undefined> {
     return (await this.listTasks()).find(task => task.id === id)
   }
 
@@ -371,14 +488,19 @@ export class CronService {
     if (task.notificationPolicy !== undefined && !['important', 'all', 'failed', 'none'].includes(task.notificationPolicy)) throw ApiError.badRequest('Invalid notification policy')
   }
 
-  private snapshot(task: CronTask): CronTask {
-    const next = task.enabled !== false && !task.reviewState?.blocked && task.schedule && !onceAlreadyClaimed(task)
+  private snapshot(task: StoredCronTask): TaskSnapshot {
+    const { deferredScheduledFor: _wait, deferredReason: _reason, ...visible } = task
+    const oneShot = isOneShot(task)
+    const next = task.enabled !== false && !task.reviewState?.blocked && task.schedule && !(oneShot && hasFiredSinceAnchor(task))
       ? nextScheduledTime(task.schedule, Math.max(task.scheduleAnchorAt ?? task.createdAt, task.lastFiredAt ? Date.parse(task.lastFiredAt) : 0))
       : null
+    const waiting = waitingTime(task, next)
     return {
-      ...task, revision: task.revision ?? 1,
+      ...visible, revision: task.revision ?? 1,
+      cronRunsOnce: oneShot && task.schedule?.kind !== 'once' ? true : undefined,
       ...(task.execution ? {} : { permissionMode: 'bypassPermissions' }),
-      nextRunAt: next ?? undefined,
+      nextRunAt: next ?? waiting,
+      ...(waiting !== undefined && { deferredReason: 'session_busy' as const }),
       scheduleState: task.enabled === false ? (task.schedule?.kind === 'once' && task.completedAt ? 'completed' : 'paused')
         : task.reviewState?.blocked ? 'paused' : 'active',
     }

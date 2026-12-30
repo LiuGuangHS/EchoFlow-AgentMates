@@ -101,6 +101,9 @@ async function connectLoginSocket(sessionKey: string, session: LoginSession): Pr
     onQr: (qr) => {
       session.qr = qr
     },
+    onCredsSaveError: () => {
+      session.error = 'WhatsApp credentials could not be saved. Please scan again.'
+    },
   })
   session.sock = sock
   if (sessions.get(sessionKey) !== session) {
@@ -109,23 +112,23 @@ async function connectLoginSocket(sessionKey: string, session: LoginSession): Pr
   }
 
   sock.ev.on('connection.update', async (update) => {
-    if (sessions.get(sessionKey) !== session || session.sock !== sock) return
+    if (sessions.get(sessionKey) !== session || session.sock !== sock || session.error) return
     if (update.qr) {
       session.qr = update.qr
     }
     if (update.connection === 'open') {
       await waitForWhatsAppCredsSave(session.authDir)
-      if (sessions.get(sessionKey) !== session || session.sock !== sock) return
+      if (sessions.get(sessionKey) !== session || session.sock !== sock || session.error) return
       session.connected = true
       session.accountJid = sock.user?.id ?? ''
     }
-    if (update.connection === 'close' && !session.connected) {
+    if (update.connection === 'close') {
       if (isWhatsAppLoggedOut(update.lastDisconnect?.error)) {
         session.error = 'WhatsApp session logged out. Please scan again.'
         return
       }
       const status = getWhatsAppDisconnectStatus(update.lastDisconnect?.error)
-      const shouldRestart = (status === POST_PAIRING_RESTART_STATUS || status === TIMED_OUT_STATUS)
+      const shouldRestart = !session.connected && (status === POST_PAIRING_RESTART_STATUS || status === TIMED_OUT_STATUS)
         && session.restarts < MAX_LOGIN_RESTARTS
       if (!shouldRestart) {
         session.error = 'WhatsApp login connection closed. Please retry.'
@@ -134,7 +137,7 @@ async function connectLoginSocket(sessionKey: string, session: LoginSession): Pr
       session.restarts += 1
       try {
         await closeLoginSocket(session, 'WhatsApp login restart')
-        if (sessions.get(sessionKey) !== session) return
+        if (sessions.get(sessionKey) !== session || session.error) return
         await connectLoginSocket(sessionKey, session)
       } catch (err) {
         if (sessions.get(sessionKey) !== session) return
@@ -158,7 +161,7 @@ export async function pollWhatsAppLoginWithQr(options: {
     }
   }
 
-  if (session.connected && session.sock) {
+  if (session.connected && session.sock && !session.error) {
     const socket = session.sock
     await waitForWhatsAppCredsSave(session.authDir)
     const accountJid = session.accountJid || socket.user?.id || ''
@@ -167,6 +170,8 @@ export async function pollWhatsAppLoginWithQr(options: {
       return { connected: false, status: 'expired', message: 'WhatsApp login session expired. Generate a new QR code.' }
     }
     sessions.delete(options.sessionKey)
+    // Socket teardown can enqueue the final credential write.
+    if (session.error) return { connected: false, status: 'error', message: session.error }
     return {
       connected: true,
       accountJid,
@@ -240,7 +245,7 @@ function waitForQr(sessionKey: string, session: LoginSession): Promise<void> {
 
 async function cleanupExpiredSessions(): Promise<void> {
   const now = Date.now()
-  const pending = []
+  const pending: ReturnType<typeof closeLoginSocket>[] = []
   for (const [sessionKey, session] of sessions) {
     if (now - session.createdAt <= LOGIN_TTL_MS) continue
     sessions.delete(sessionKey)

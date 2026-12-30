@@ -1,14 +1,17 @@
 import { join } from 'node:path'
+import { appendFile } from 'node:fs/promises'
+import { offlineFetch } from '../../__tests__/helpers/offlineFetch.js'
 import { ApiError } from '../../middleware/errorHandler.js'
 import { migrationMaintenance } from '../../migrationMaintenance.js'
 import { CronScheduler } from '../cronScheduler.js'
-import { CronService } from '../cronService.js'
+import { CronService, type CronTask } from '../cronService.js'
 import { setScheduledSessionTaskExecutor } from '../scheduledTaskExecution.js'
 
 const [mode, ...commands] = process.argv.slice(2)
 const file = (name: string) => join(process.cwd(), name)
 const deliveries: string[] = []
 const errors: { status: number; code?: string }[] = []
+let tasks: CronTask[] | undefined
 const entered = Promise.withResolvers<void>()
 const released = Promise.withResolvers<void>()
 
@@ -32,6 +35,15 @@ class FixtureCron extends CronService {
 
 const cron = new FixtureCron()
 const scheduler = new CronScheduler(cron)
+const originalFetch = globalThis.fetch
+if (mode === 'notify' || mode === 'recover') {
+  globalThis.fetch = offlineFetch(async (_, init) => {
+    const id = JSON.parse(String(init?.body)).chat_id
+    await appendFile(join(process.env.CLAUDE_CONFIG_DIR!, 'sent.txt'), String(id) + '\n')
+    if (mode === 'notify') await barrier()
+    return Response.json({ ok: true })
+  })
+}
 const restore = setScheduledSessionTaskExecutor({
   canStart: async () => true,
   async execute(input) {
@@ -44,7 +56,16 @@ const restore = setScheduledSessionTaskExecutor({
 })
 
 try {
+  if (mode === 'recover') {
+    scheduler.start()
+    await migrationMaintenance.drain()
+    await barrier()
+  }
   for (const command of commands) {
+    if (command === 'list') {
+      tasks = await cron.listTasks()
+      continue
+    }
     if (command === 'edit') {
       await cron.updateTask('main', { execution: { kind: 'session', targetSessionId: 'replacement' } })
       continue
@@ -69,11 +90,12 @@ try {
     }
     await migrationMaintenance.drain()
   }
-  await Bun.write(file('result.json'), JSON.stringify({ deliveries, errors }))
+  await Bun.write(file('result.json'), JSON.stringify({ deliveries, errors, tasks }))
   // Keep the owner alive to distinguish normal lease release from exit cleanup.
   if (mode === 'hold') await barrier('drained')
 } finally {
   released.resolve()
   restore()
   scheduler.stop()
+  globalThis.fetch = originalFetch
 }

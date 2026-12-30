@@ -333,6 +333,67 @@ it('keeps a chat ID independent on each connected platform', () => {
 
 for (const platform of platforms) {
   describe(`${platform} actual module session selection`, () => {
+    it('rejects approvals from a replaced binding with the same session ID and directory', async () => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+      const response = spyOn(adapter.bridge, 'sendPermissionResponse').mockReturnValue(true)
+      try {
+        await send(platform, '/help')
+        const request = { type: 'permission_request', requestId: 'bound', toolName: 'Read', input: {} }
+        await adapter.handleServerMessage(chatId, { ...request, requestInstanceId: 'first' })
+        expect(adapter.getRuntimeState(chatId).pendingPermissionCount).toBe(1)
+        const binding = adapter.sessionStore.get(chatId)!
+        const clock = spyOn(Date, 'now').mockReturnValue(binding.updatedAt + 1)
+        try {
+          adapter.sessionStore.set(chatId, binding.sessionId, binding.workDir)
+        } finally {
+          clock.mockRestore()
+        }
+
+        await send(platform, '/allow bound')
+        if (platform === 'feishu' || platform === 'dingtalk') {
+          await permissionCard(platform, 'bound', 'fixture-user', 'first')
+        }
+        expect(response).not.toHaveBeenCalled()
+        const count = notices.length
+        await adapter.handleServerMessage(chatId, { ...request, requestInstanceId: 'next', toolName: 'Write' })
+        expect(notices).toHaveLength(count)
+      } finally {
+        response.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.clearTransientChatState(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
+    it.each(['hold', '/stop', '/clear'])('holds %s when access is revoked while restoring the session', async input => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      const file = path.join(temporaryRoot, '.claude', 'adapters.json')
+      const original = fs.readFileSync(file)
+      expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+      const reuse = spyOn(adapter.bridge, 'markActive').mockImplementationOnce(() => {
+        queueMicrotask(() => fs.writeFileSync(file, '{}'))
+      })
+      const forward = spyOn(adapter.bridge, 'sendUserMessage')
+      const stop = spyOn(adapter.bridge, 'sendStopGeneration')
+      try {
+        await send(platform, input)
+        expect(fs.readFileSync(file, 'utf8')).toBe('{}')
+        expect(forward).not.toHaveBeenCalled()
+        expect(stop).not.toHaveBeenCalled()
+      } finally {
+        fs.writeFileSync(file, original)
+        stop.mockRestore()
+        forward.mockRestore()
+        reuse.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.clearTransientChatState(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
     it.each(['open', 'download'])('holds a prompt when the binding changes during %s', async stage => {
       const adapter = adapterFor(platform)
       const chatId = chatFor(platform)
@@ -718,18 +779,18 @@ for (const platform of platforms) {
   })
 }
 
-async function permissionCard(platform: 'feishu' | 'dingtalk', requestId: string, userId = 'fixture-user') {
+async function permissionCard(platform: 'feishu' | 'dingtalk', requestId: string, userId = 'fixture-user', requestInstanceId?: string) {
   if (platform === 'feishu') {
     return feishu.handleCardAction({
       operator: { open_id: userId }, context: { open_chat_id: chatFor(platform) },
-      action: { value: { action: 'permit', requestId, allowed: true } },
+      action: { value: { action: 'permit', requestId, requestInstanceId, allowed: true } },
     })
   }
   await dingtalkCardCallback({
     specVersion: '1.0', type: 'CALLBACK',
     headers: { appId: 'fixture-client', connectionId: 'fixture', contentType: 'application/json', messageId: `card-${++sequence}`, time: '0', topic: TOPIC_CARD },
     data: JSON.stringify({
-      type: 'actionCallback', userId, outTrackId: `permission_${requestId}`,
+      type: 'actionCallback', userId, outTrackId: `permission_${requestInstanceId ?? requestId}`,
       content: JSON.stringify({ cardPrivateData: { params: { action: 'permit', requestId, allowed: true } } }),
     }),
   })
@@ -750,6 +811,29 @@ for (const platform of platforms) {
       await adapter.handleServerMessage(chatId, request)
     })
     afterEach(() => { adapterFor(platform).clearTransientChatState(chatId) })
+
+    it('does not retarget a queued approval reply to a replacement instance', async () => {
+      const adapter = adapterFor(platform)
+      await adapter.handleServerMessage(chatId, { ...request, requestInstanceId: 'first' })
+      const response = spyOn(adapter.bridge, 'sendPermissionResponse').mockReturnValue(true)
+      const gate = Promise.withResolvers<void>()
+      const blocked = enqueue(chatId, () => gate.promise)
+      const reply = send(platform, '1')
+      try {
+        await adapter.handleServerMessage(chatId, { ...request, requestInstanceId: 'next' })
+        gate.resolve()
+        await reply
+        expect(response).not.toHaveBeenCalled()
+        await send(platform, '3')
+        expect(response).toHaveBeenCalledTimes(1)
+        expect(response).toHaveBeenCalledWith(chatId, requestId, false, undefined)
+      } finally {
+        gate.resolve()
+        await blocked
+        await reply
+        response.mockRestore()
+      }
+    })
 
     it('counts unique requests and waits for owner resolution after a retryable send failure', async () => {
       const adapter = adapterFor(platform)
@@ -890,6 +974,21 @@ for (const platform of platforms) {
     })
 
     if (platform === 'feishu' || platform === 'dingtalk') {
+      it('rejects a card from another approval instance with the same request ID', async () => {
+        const adapter = adapterFor(platform)
+        const response = spyOn(adapter.bridge, 'sendPermissionResponse').mockReturnValue(true)
+        try {
+          await adapter.handleServerMessage(chatId, { ...request, requestInstanceId: 'first' })
+          await adapter.handleServerMessage(chatId, { ...request, requestInstanceId: 'next' })
+          await permissionCard(platform, requestId, 'fixture-user', 'first')
+          await permissionCard(platform, requestId)
+          expect(response).not.toHaveBeenCalled()
+          await permissionCard(platform, requestId, 'fixture-user', 'next')
+          expect(response).toHaveBeenCalledTimes(1)
+          expect(response).toHaveBeenCalledWith(chatId, requestId, true, undefined)
+        } finally { response.mockRestore() }
+      })
+
       it.each(['text', 'card'] as const)('shares %s-first deduplication with the other entrypoint and retains the card recipient until settled', async first => {
         const adapter = adapterFor(platform)
         const response = spyOn(adapter.bridge, 'sendPermissionResponse').mockReturnValue(true)
@@ -913,6 +1012,32 @@ for (const platform of platforms) {
     }
   })
 }
+
+it('keeps simultaneous DingTalk approval instances independent across direct chats', async () => {
+  const request = { type: 'permission_request', requestId: 'shared-number', toolName: 'Read', input: {} }
+  const users = ['fixture-user', 'wechat-chat']
+  const response = spyOn(dingtalk.bridge, 'sendPermissionResponse').mockReturnValue(true)
+  try {
+    for (const user of users) {
+      await dingtalk.handleRobotMessage({
+        conversationType: '1', senderStaffId: user, msgtype: 'text', text: { content: '/help' },
+        sessionWebhook: httpOrigin + '/dingtalk',
+      })
+      await dingtalk.handleServerMessage('dingtalk:dm:' + user, { ...request, requestInstanceId: user })
+    }
+    await permissionCard('dingtalk', request.requestId, 'wechat-chat', 'fixture-user')
+    expect(response).not.toHaveBeenCalled()
+    for (const user of users) {
+      await permissionCard('dingtalk', request.requestId, user, user)
+      expect(response).toHaveBeenLastCalledWith('dingtalk:dm:' + user, request.requestId, true, undefined)
+      dingtalk.clearTransientChatState('dingtalk:dm:' + user)
+    }
+    expect(response).toHaveBeenCalledTimes(2)
+  } finally {
+    for (const user of users) dingtalk.clearTransientChatState('dingtalk:dm:' + user)
+    response.mockRestore()
+  }
+})
 
 it.each(['', 'outsider'])('rejects Feishu permission cards without an authorized operator (%s)', async userId => {
   const chatId = chatFor('feishu')
@@ -1070,6 +1195,74 @@ for (const platform of ['feishu', 'whatsapp'] as const) {
           adapter.sessionStore.delete(chatId)
         }
       })
+    }
+  })
+}
+
+for (const platform of ['feishu', 'wechat', 'dingtalk'] as const) {
+  it(platform + ' ignores pairing codes in attachment captions', async () => {
+    const file = path.join(temporaryRoot, '.claude', 'adapters.json')
+    const original = fs.readFileSync(file)
+    const pairing = { code: 'ABC234', createdAt: Date.now(), expiresAt: Date.now() + 60_000 }
+    try {
+      fs.writeFileSync(file, JSON.stringify({ pairing }))
+      if (platform === 'dingtalk') {
+        await dingtalk.handleRobotMessage({
+          conversationType: '1', senderStaffId: 'fixture-user', msgtype: 'richText',
+          content: { richText: [{ text: pairing.code }, { type: 'picture' }] },
+          sessionWebhook: httpOrigin + '/dingtalk',
+        })
+      } else await send(platform, pairing.code, { attachment: true })
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ pairing })
+    } finally {
+      fs.writeFileSync(file, original)
+    }
+  })
+
+  it.each(['delivered', 'rejected', 'missing locator'])(platform + ' keeps a /clear caption out of server command routing for a %s image', async outcome => {
+    const adapter = adapterFor(platform)
+    const chatId = chatFor(platform)
+    adapter.clearTransientChatState(chatId)
+    expect(await adapter.createSessionForChat(chatId, temporaryRoot)).toBe(true)
+    const forward = spyOn(adapter.bridge, 'sendUserMessage')
+    const logError = spyOn(console, 'error').mockImplementation(() => {})
+    if (outcome === 'rejected') duringDownload = () => { throw Error('offline fixture') }
+    try {
+      if (platform === 'dingtalk') {
+        await dingtalk.handleRobotMessage({
+          conversationType: '1', senderStaffId: 'fixture-user', msgtype: 'richText',
+          content: { richText: [{ text: ' /clear ' }, { type: 'picture', downloadCode: outcome === 'missing locator' ? undefined : 'fixture-picture' }] },
+          sessionWebhook: httpOrigin + '/dingtalk',
+        })
+      } else if (outcome === 'missing locator' && platform === 'feishu') {
+        await feishu.handleMessage({
+          sender: { sender_id: { open_id: 'fixture-user' } },
+          message: {
+            message_id: 'post-' + ++sequence, chat_id: chatId, chat_type: 'p2p', message_type: 'post',
+            content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: '/clear' }, { tag: 'img' }]] } }),
+          },
+        })
+        await enqueue(chatId, async () => {})
+      } else if (outcome === 'missing locator') {
+        await wechat.routeUserMessage({
+          from_user_id: chatId, message_id: ++sequence,
+          item_list: [{ type: 1, text_item: { text: '/clear' } }, { type: 2, image_item: {} }],
+        })
+      } else await send(platform, ' /clear ', { attachment: true })
+      expect(forward).toHaveBeenCalledTimes(1)
+      const [, content, attachments] = forward.mock.calls[0]!
+      expect(content).toContain('/clear')
+      expect(content.trim().startsWith('/')).toBe(false)
+      expect(attachments?.length ?? 0).toBe(outcome === 'delivered' ? 1 : 0)
+      await send(platform, '/clear')
+      expect(forward).toHaveBeenLastCalledWith(chatId, '/clear')
+    } finally {
+      duringDownload = undefined
+      logError.mockRestore()
+      forward.mockRestore()
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      adapter.sessionStore.delete(chatId)
     }
   })
 }
