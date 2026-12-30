@@ -178,11 +178,14 @@ test('status renders text and rich diagnostics alongside the current session', a
 test.each(['npm', 'native'])('doctor reports version lookup results for %s installations', async kind => {
   using settings = spyOn(settingsErrors, 'useSettingsErrors').mockReturnValue([])
   using paths = spyOn(file, 'pathExists').mockResolvedValue(false)
-  using pid = spyOn(locks, 'isPidBasedLockingEnabled').mockReturnValue(false)
+  using pid = spyOn(locks, 'isPidBasedLockingEnabled').mockReturnValue(kind === 'native')
+  using cleanup = spyOn(locks, 'cleanupStaleLocks').mockReturnValue(0)
+  using listLocks = spyOn(locks, 'getAllLockInfo').mockReturnValue([])
   using sandbox = spyOn(SandboxManager, 'isSupportedPlatform').mockReturnValue(false)
   using context = spyOn(warnings, 'checkContextWarnings').mockResolvedValue({
     claudeMdWarning: null, agentWarning: null, mcpWarning: null, unreachableRulesWarning: null,
   })
+  if (kind === 'native') context.mockRejectedValue(new Error('fixture context unavailable'))
   using install = spyOn(diagnostics, 'getDoctorDiagnostic').mockResolvedValue({
     installationType: kind === 'native' ? 'native' : 'npm-global',
     version: '1.0.0', installationPath: home, invokedBinary: 'fixture',
@@ -191,22 +194,51 @@ test.each(['npm', 'native'])('doctor reports version lookup results for %s insta
   })
   using npm = spyOn(updater, 'getNpmDistTags').mockResolvedValue({ stable: '1.2.0', latest: '1.3.0' })
   using gcs = spyOn(updater, 'getGcsDistTags').mockRejectedValue(new Error('offline'))
+  const state = getDefaultAppState()
+  const failedFiles = [{ path: 'reviewer.md', error: 'invalid metadata' }]
   const frame = await panelFrame(
     <Doctor onDone={mock()} />,
     kind === 'native' ? 'Failed to fetch versions' : 'Latest version:',
+    { state: { ...state, agentDefinitions: { ...state.agentDefinitions, failedFiles } } },
   )
   expect(frame).toContain('Currently running:')
+  expect(frame).toContain('reviewer.md: invalid metadata')
+  expect(install).toHaveBeenCalledTimes(1)
+  expect(paths).not.toHaveBeenCalled()
+  expect(context).toHaveBeenCalledTimes(1)
   if (kind === 'native') {
+    expect(frame).toContain('fixture context unavailable')
+    expect(frame).toContain('No active version locks')
+    expect(cleanup).toHaveBeenCalledTimes(1)
+    expect(listLocks).toHaveBeenCalledTimes(1)
     expect(gcs).toHaveBeenCalledTimes(1)
     expect(npm).not.toHaveBeenCalled()
     expect(frame).toContain('Failed to fetch versions')
     expect(frame).not.toContain('Latest version:')
   } else {
+    expect(cleanup).not.toHaveBeenCalled()
+    expect(listLocks).not.toHaveBeenCalled()
     expect(npm).toHaveBeenCalledTimes(1)
     expect(gcs).not.toHaveBeenCalled()
     expect(frame).toContain('Stable version: 1.2.0')
     expect(frame).toContain('Latest version: 1.3.0')
   }
+})
+
+test('doctor reports a failed installation check without starting a version lookup', async () => {
+  using settings = spyOn(settingsErrors, 'useSettingsErrors').mockReturnValue([])
+  using pid = spyOn(locks, 'isPidBasedLockingEnabled').mockReturnValue(false)
+  using context = spyOn(warnings, 'checkContextWarnings').mockResolvedValue({
+    claudeMdWarning: null, agentWarning: null, mcpWarning: null, unreachableRulesWarning: null,
+  })
+  using install = spyOn(diagnostics, 'getDoctorDiagnostic').mockRejectedValue(new Error('fixture: invalid path'))
+  using npm = spyOn(updater, 'getNpmDistTags').mockResolvedValue({ stable: null, latest: null })
+  using gcs = spyOn(updater, 'getGcsDistTags').mockResolvedValue({ stable: null, latest: null })
+  const frame = await panelFrame(<Doctor onDone={mock()} />, 'fixture: invalid path')
+  expect(frame).toContain('Installation check failed')
+  expect(install).toHaveBeenCalledTimes(1)
+  expect(npm).not.toHaveBeenCalled()
+  expect(gcs).not.toHaveBeenCalled()
 })
 
 test.each(['present', 'missing'])('shell details read the output tail when the file is %s', async availability => {

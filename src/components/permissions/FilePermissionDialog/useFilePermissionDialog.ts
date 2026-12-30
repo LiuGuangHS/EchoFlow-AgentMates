@@ -6,7 +6,6 @@ import {
   logEvent,
 } from '../../../services/analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../../../services/analytics/metadata.js'
-import type { PermissionUpdate } from '../../../utils/permissions/PermissionUpdateSchema.js'
 import type { CompletionType } from '../../../utils/unaryLogging.js'
 import type { ToolUseConfirm } from '../PermissionRequest.js'
 import {
@@ -28,7 +27,7 @@ export type UseFilePermissionDialogProps<T extends ToolInput> = {
   filePath: string
   completionType: CompletionType
   languageName: string | Promise<string>
-  toolUseConfirm: ToolUseConfirm
+  toolUseConfirm: Readonly<ToolUseConfirm>
   onDone: () => void
   onReject: () => void
   parseInput: (input: unknown) => T
@@ -89,7 +88,7 @@ export function useFilePermissionDialog<T extends ToolInput>({
   const onChange = useCallback(
     (option: PermissionOption, input: T, feedback?: string) => {
       const params: PermissionHandlerParams = {
-        messageId: toolUseConfirm.assistantMessage.message.id,
+        input,
         path: filePath,
         toolUseConfirm,
         toolPermissionContext,
@@ -98,16 +97,6 @@ export function useFilePermissionDialog<T extends ToolInput>({
         completionType,
         languageName,
         operationType,
-      }
-
-      // Override the input in toolUseConfirm to pass the parsed input
-      const originalOnAllow = toolUseConfirm.onAllow
-      toolUseConfirm.onAllow = (
-        _input: unknown,
-        permissionUpdates: PermissionUpdate[],
-        feedback?: string,
-      ) => {
-        originalOnAllow(input, permissionUpdates, feedback)
       }
 
       const handler = PERMISSION_HANDLERS[option.type]

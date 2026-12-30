@@ -141,7 +141,7 @@ function permission<Input extends AnyObject>(tool: Tool<Input>, input: z.infer<N
     verbose: true,
     workerBadge: undefined,
   } satisfies PermissionRequestProps<Input>
-  return { node: <PermissionRequest {...props} />, onAllow, onReject, onDone: props.onDone }
+  return { node: <PermissionRequest {...props} />, confirm: props.toolUseConfirm, onAllow, onReject, onDone: props.onDone }
 }
 
 test('preview cleanup reports the original render failure from Ink', async () => {
@@ -352,12 +352,13 @@ function sedInput(path: string) {
   return BashTool.inputSchema.parse({ command: "sed -i 's/draft/final/g' '" + path + "'" })
 }
 
-test('one-time sed approval passes the displayed substitution without executing it', async () => {
+test.each(['once', 'session'])('sed approval (%s) passes the displayed substitution without executing it', async scope => {
   const path = join(home, 'release notes.txt')
   const original = 'draft and draft\r\nunchanged\r\n'
   await writeFile(path, original)
   const input = sedInput(path)
   const request = permission(BashTool, input)
+  if (scope === 'session') delete request.confirm.assistantMessage.message.id
   await using view = await terminal()
   view.render(request.node)
   const frame = await view.screen('final and final')
@@ -365,13 +366,23 @@ test('one-time sed approval passes the displayed substitution without executing 
   expect(frame).toMatch(/1\s+-\s*draft and draft/)
   expect(frame).toMatch(/1\s+\+\s*final and final/)
   expect(request.onAllow).not.toHaveBeenCalled()
-  await view.choose('1', request.onDone)
+  await view.choose(scope === 'session' ? '2' : '1', request.onDone)
   expect(request.onReject).not.toHaveBeenCalled()
   const approved = {
     ...input,
     _simulatedSedEdit: { filePath: path, newContent: 'final and final\nunchanged\n' },
   } satisfies BashToolInput
-  expect(request.onAllow.mock.calls).toStrictEqual([[approved, [], undefined]])
+  if (scope === 'session') {
+    expect(request.onAllow).toHaveBeenCalledTimes(1)
+    expect(request.onAllow.mock.calls[0][0]).toStrictEqual(approved)
+    expect(request.onAllow.mock.calls[0][1]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ destination: 'session' }),
+    ]))
+  } else {
+    expect(request.onAllow.mock.calls).toStrictEqual([[approved, [], undefined]])
+  }
+  expect(request.confirm.onAllow).toBe(request.onAllow)
+  expect(request.confirm.input).toBe(input)
   expect(BashTool.inputSchema.safeParse(approved).success).toBe(false)
   expect(input).not.toHaveProperty('_simulatedSedEdit')
   expect(await readFile(path, 'utf8')).toBe(original)
@@ -391,6 +402,7 @@ test.each([
   await view.choose('3', request.onDone)
   expect(request.onReject).toHaveBeenCalledTimes(1)
   expect(request.onAllow).not.toHaveBeenCalled()
+  expect(request.confirm.onAllow).toBe(request.onAllow)
   if (content === undefined) expect(await Bun.file(path).exists()).toBe(false)
   else expect(await readFile(path, 'utf8')).toBe(content)
 })

@@ -675,6 +675,30 @@ test.each(['condensed', 'full'])('tmux detach in the %s logo explains a conflict
   }
 })
 
+test('resume title search leaves loaded transcript bodies alone when deep search is disabled', async () => {
+  using branch = spyOn(git, 'getBranch').mockResolvedValue('main')
+  using trees = spyOn(worktrees, 'getWorktreePaths').mockResolvedValue([process.cwd()])
+  const now = new Date()
+  const sessionId = crypto.randomUUID()
+  const readContent = mock(() => 'body only')
+  const message = createUserMessage({ content: 'body only' })
+  const log = {
+    date: now.toISOString(), created: now, modified: now, value: 0, firstPrompt: 'notes',
+    customTitle: 'notes', messageCount: 1, isSidechain: false, sessionId,
+    messages: [{
+      ...message, sessionId, cwd: process.cwd(), userType: 'external', version: '1.0.0',
+      message: { ...message.message, get content() { return readContent() } },
+    }],
+  }
+  using view = terminal(<LogSelector logs={[log]} onSelect={mock()} />)
+  expect(view.text()).toContain('notes')
+  await view.press('/')
+  await view.waitFor('Enter to select')
+  await view.press('body')
+  expect(view.text()).not.toContain('notes')
+  expect(readContent).not.toHaveBeenCalled()
+})
+
 test('resume filters the local history and Enter selects the match without remote search', async () => {
   using branch = spyOn(git, 'getBranch').mockResolvedValue('main')
   using trees = spyOn(worktrees, 'getWorktreePaths').mockResolvedValue([process.cwd()])

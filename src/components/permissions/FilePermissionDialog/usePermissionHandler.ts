@@ -24,9 +24,7 @@ import type {
 
 function logPermissionEvent(
   event: 'accept' | 'reject',
-  completionType: CompletionType,
-  languageName: string | Promise<string>,
-  messageId: string,
+  { completionType, languageName, toolUseConfirm }: PermissionHandlerParams,
   hasFeedback?: boolean,
 ): void {
   void logUnaryEvent({
@@ -34,7 +32,7 @@ function logPermissionEvent(
     event,
     metadata: {
       language_name: languageName,
-      message_id: messageId,
+      message_id: toolUseConfirm.assistantMessage.message.id,
       platform: env.platform,
       hasFeedback: hasFeedback ?? false,
     },
@@ -42,9 +40,10 @@ function logPermissionEvent(
 }
 
 export type PermissionHandlerParams = {
-  messageId: string
+  // The approved input can include edits made in the IDE or the sed preview.
+  input: ToolUseConfirm['input']
   path: string | null
-  toolUseConfirm: ToolUseConfirm
+  toolUseConfirm: Readonly<ToolUseConfirm>
   toolPermissionContext: ToolPermissionContext
   onDone: () => void
   onReject: () => void
@@ -64,10 +63,9 @@ function handleAcceptOnce(
   params: PermissionHandlerParams,
   options?: PermissionHandlerOptions,
 ): void {
-  const { messageId, toolUseConfirm, onDone, completionType, languageName } =
-    params
+  const { input, toolUseConfirm, onDone } = params
 
-  logPermissionEvent('accept', completionType, languageName, messageId)
+  logPermissionEvent('accept', params)
 
   // Log accept submission with feedback context
   logEvent('tengu_accept_submitted', {
@@ -81,7 +79,7 @@ function handleAcceptOnce(
   })
 
   onDone()
-  toolUseConfirm.onAllow(toolUseConfirm.input, [], options?.feedback)
+  toolUseConfirm.onAllow(input, [], options?.feedback)
 }
 
 function handleAcceptSession(
@@ -89,17 +87,15 @@ function handleAcceptSession(
   options?: PermissionHandlerOptions,
 ): void {
   const {
-    messageId,
+    input,
     path,
     toolUseConfirm,
     toolPermissionContext,
     onDone,
-    completionType,
-    languageName,
     operationType,
   } = params
 
-  logPermissionEvent('accept', completionType, languageName, messageId)
+  logPermissionEvent('accept', params)
 
   // For claude-folder scope, grant session-level access to all .claude/ files
   if (
@@ -124,7 +120,7 @@ function handleAcceptSession(
       },
     ]
     onDone()
-    toolUseConfirm.onAllow(toolUseConfirm.input, suggestions)
+    toolUseConfirm.onAllow(input, suggestions)
     return
   }
 
@@ -135,29 +131,16 @@ function handleAcceptSession(
 
   onDone()
   // Pass permission updates directly to onAllow
-  toolUseConfirm.onAllow(toolUseConfirm.input, suggestions)
+  toolUseConfirm.onAllow(input, suggestions)
 }
 
 function handleReject(
   params: PermissionHandlerParams,
   options?: PermissionHandlerOptions,
 ): void {
-  const {
-    messageId,
-    toolUseConfirm,
-    onDone,
-    onReject,
-    completionType,
-    languageName,
-  } = params
+  const { toolUseConfirm, onDone, onReject } = params
 
-  logPermissionEvent(
-    'reject',
-    completionType,
-    languageName,
-    messageId,
-    options?.hasFeedback,
-  )
+  logPermissionEvent('reject', params, options?.hasFeedback)
 
   // Log reject submission with feedback context
   logEvent('tengu_reject_submitted', {
