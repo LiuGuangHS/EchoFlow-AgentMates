@@ -228,8 +228,8 @@ describe('AI auto answer', () => {
   })
 })
 
-test('desktop-only list excludes Computer Use now available from the composer', () => {
+test('desktop-only list keeps sign-in and restricted settings separate from provider editing and Computer Use', () => {
   expect(desktopOnly).toBe(
-    'MCP、技能与插件 · 服务商与 API Key · 官方账号登录 · IM 机器人 · 局域网和公网访问'
+    'MCP、技能与插件 · 官方账号登录 · IM 机器人 · 局域网和公网访问'
   )
 })

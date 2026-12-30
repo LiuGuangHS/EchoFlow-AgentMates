@@ -50,8 +50,9 @@ export function DeviceSettings({
   client,
   error,
   status,
+  pairedOnline,
   children,
-}: PropsWithChildren<DeviceProps & { status?: ReturnType<typeof computerStatus> }>) {
+}: PropsWithChildren<DeviceProps & { status?: ReturnType<typeof computerStatus>; pairedOnline?: boolean }>) {
   const colors = useColors()
   const local = host.id === phoneId
   const { phoneProject } = useApp()
@@ -177,6 +178,12 @@ export function DeviceSettings({
           />
         </Group>
         <Footnote>{defaultsFootnote(host)}</Footnote>
+        {pairedOnline && (
+          <Footnote>{connected
+            ? '点「模型」可添加、编辑或切换服务商，也可更换 API Key。已保存的密钥不会显示。'
+            : '点「模型」可切换电脑上已配置的服务商。要添加、编辑服务商或更换 API Key，请在电脑上操作。'}
+          </Footnote>
+        )}
 
         <SectionHeader title="我不在的时候" />
         <Group>
@@ -280,7 +287,8 @@ export function PairedComputer(props: DeviceProps) {
   }
 
   return (
-    <DeviceSettings {...props} status={computerStatus(host, check, now)}>
+    <DeviceSettings {...props} status={computerStatus(host, check, now)}
+      pairedOnline={check.state === 'online' && !!props.client && !props.error}>
       <SectionHeader title="连接" />
       <Group>
         <SettingRow title="方式" value={connectionMethod(host)} />

@@ -75,6 +75,7 @@ it('keeps About outside the five desktop groups', () => {
   expect(rail.getAllByRole('group')).toHaveLength(5)
   expect(rail.getByRole('button', { name: '关于' }).closest('[role="group"]')).toBeNull()
   expect(rail.getAllByRole('button')).toHaveLength(22)
+  expect(rail.queryByRole('button', { name: /手机功能|后台活动/ })).toBeNull()
 })
 
 it('locates the desktop prompt history switch by its title and description', async () => {
@@ -414,19 +415,51 @@ it.each(['local', 'lan', 'remote'])('opens native settings shortcuts without mov
   expect(globalThis.fetch).not.toHaveBeenCalled()
 })
 
-it.each(['local', 'lan', 'remote'])('keeps the active settings pane when searching for phone actions on %s', async host => {
+it.each(['local', 'lan', 'remote'])('keeps the active settings pane for phone directory and search actions on %s', async host => {
   const { workspace, postMessage } = connectSettings(host)
   workspace.name = 'Fixture'
   vi.spyOn(workspace, 'request').mockResolvedValue(Response.json({}))
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: host === 'local' && query.includes('max-width'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }))
   await act(async () => { render(<Settings />) })
+  const scroller = screen.getByTestId('settings-page-frame').parentElement!
+  scroller.scrollTop = 350
+  const menu = screen.queryByRole('button', { name: '全部设置' })
   expect(screen.queryByRole('button', { name: /切换设备/ })).toBeNull()
   for (const [name, page] of [['切换设备', 'hosts'], ['手机功能', 'dashboard'], ['后台活动', 'activity']] as const) {
+    const message = JSON.stringify({ type: 'navigate', page })
+    if (page !== 'hosts') {
+      if (menu) fireEvent.click(menu)
+      const group = within(screen.getByRole('group', { name: '手机设置' }))
+      expect(group.queryByRole('button', { name: /切换设备/ })).toBeNull()
+      const button = group.getByRole('button', { name: new RegExp(name) })
+      expect(button).not.toHaveAttribute('aria-current')
+      fireEvent.click(button)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(postMessage).toHaveBeenCalledExactlyOnceWith(message)
+      postMessage.mockClear()
+      expect(scroller.scrollTop).toBe(350)
+      expect(useUIStore.getState()).toMatchObject({ activeSettingsTab: 'runtime', pendingSettingsTab: null })
+    }
     await search(name)
-    expect(postMessage).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: 'navigate', page }))
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(message)
     postMessage.mockClear()
+    expect(scroller.scrollTop).toBe(350)
   }
   expect(useUIStore.getState()).toMatchObject({ activeSettingsTab: 'runtime', pendingSettingsTab: null })
   expect(localStorage.getItem('agentmates-active-settings-tab')).toBeNull()
+})
+
+it('ignores phone directory actions left over from a previous workspace', async () => {
+  const { workspace, postMessage } = connectSettings('lan')
+  vi.spyOn(workspace, 'request').mockResolvedValue(Response.json({}))
+  await act(async () => { render(<Settings />) })
+  const group = within(screen.getByRole('group', { name: '手机设置' }))
+  vi.mocked(phone.getPhoneWorkspace).mockReturnValue(null)
+  fireEvent.click(group.getByRole('button', { name: '后台活动' }))
+  expect(postMessage).not.toHaveBeenCalled()
+  expect(useUIStore.getState()).toMatchObject({ activeSettingsTab: 'runtime', pendingSettingsTab: null })
 })
 
 it.each(['local', 'lan', 'remote'])('locates native settings controls in General before and after mount on %s', async host => {
@@ -810,6 +843,8 @@ it.each(['local', 'lan', 'remote'])('uses only supported reads when opening ever
   expect(postMessage.mock.calls.map(([message]) => JSON.parse(message))).toEqual([
     { type: 'navigate', page: 'settings' },
     ...phoneSections.map(([, section]) => ({ type: 'navigate', page: 'settings', section })),
+    { type: 'navigate', page: 'dashboard' },
+    { type: 'navigate', page: 'activity' },
   ])
   const reads = request.mock.calls.map(([method, path]) => `${method} ${path.split('?')[0]}`)
   expect(new Set(reads)).toEqual(new Set(Object.keys(responses).map(path => 'GET ' + path)))

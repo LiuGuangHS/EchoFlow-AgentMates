@@ -280,6 +280,56 @@ test.each(['@phone', 'desk'])('project and native search keep literal path escap
   `)
 })
 
+test.each(['@phone', 'lan', 'remote'])('all-project search creates an unscoped workspace draft or resumes the native draft on %s', id => {
+  phoneScreen(connected + `
+    const id = ${JSON.stringify(id)}
+    client.host = { ...host, id, auth: id === 'remote' ? 'remote' : 'lan' }
+    dashboard.snapshot = { hostId: id, sessions: [], activity: [] }
+    const release = bind(id)
+    openSearch()
+    const start = () => find(results(), 'IconButton', '工作区新任务')
+    assert.ok(find(results(), 'EmptyState'))
+    assert.ok(start(), 'empty search must allow a workspace draft')
+    press(start())
+    assert.deepEqual(targets.splice(0), [{ type: 'new' }])
+    assert.deepEqual(navigation.splice(0), ['/'])
+    const native = { pathname: '/new', params: { host: id } }
+    press(find(results(), 'TextButton', '原生新任务'))
+    assert.deepEqual(navigation.splice(0), [native])
+
+    const dir = root + '/笔记'
+    dashboard.snapshot = { ...dashboard.snapshot, sessions: [session('1', dir)] }
+    query('没有匹配')
+    press(render(chip(results(), '笔记')))
+    assert.equal(start(), undefined)
+    press(find(results(), 'IconButton', '在 笔记 新任务'))
+    press(render(chip(results(), '全部项目')))
+    assert.ok(find(results(), 'EmptyState'))
+    press(start())
+    assert.deepEqual(targets.splice(0), [{ type: 'new', workDir: dir }, { type: 'new' }])
+    assert.deepEqual(navigation.splice(0), ['/', '/'])
+
+    const beforeEdit = start()
+    drafts.set(id + ':new', '原生草稿')
+    assert.equal(start(), undefined)
+    press(beforeEdit)
+    press(find(results(), 'TextButton', '继续原生草稿'))
+    assert.deepEqual(navigation.splice(0), [native, native])
+    assert.deepEqual(targets, [])
+    drafts.clear()
+    assert.ok(start())
+    dashboard.fresh = false
+    dashboard.failure = 'offline'
+    assert.equal(start(), undefined)
+    dashboard.fresh = true
+    dashboard.failure = null
+    release()
+    assert.equal(start(), undefined)
+    search.dispose()
+    home.dispose()
+  `)
+})
+
 test.each(['@phone', 'lan', 'remote'])('project search offers the same workspace creation as the project header on %s', id => {
   phoneScreen(connected + expoNavigation + `
     const id = ${JSON.stringify(id)}
@@ -311,6 +361,7 @@ test.each(['@phone', 'lan', 'remote'])('project search offers the same workspace
     drafts.clear()
     dashboard.snapshot = { ...dashboard.snapshot, sessions: [] }
     assert.equal(start(), undefined)
+    assert.equal(find(results(), 'IconButton', '工作区新任务'), undefined)
     release()
     search.dispose()
     home.dispose()

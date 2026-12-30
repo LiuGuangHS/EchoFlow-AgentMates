@@ -97,9 +97,7 @@ function nativeResults(workspace: PhoneWorkspace, terms: string[], t: Translate)
   const device = group.replace(t('settings.title').toLocaleLowerCase(), '').trim()
   const shortcuts = [
     ...actions.slice(1),
-    { label: 'mobile.workspace.phoneTools' as const, open: () => workspace.navigate('dashboard') },
     { label: 'mobile.workspace.switchDevice' as const, open: () => workspace.navigate('hosts') },
-    { label: 'mobile.workspace.hostActivity' as const, open: () => workspace.navigate('activity') },
   ]
   return shortcuts.flatMap(({ label, open }) => {
     const params = { device: workspace.name }

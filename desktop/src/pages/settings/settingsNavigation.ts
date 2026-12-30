@@ -1,4 +1,5 @@
 import {
+  Activity,
   Bell,
   BookOpen,
   Bot,
@@ -9,6 +10,7 @@ import {
   Globe,
   HeartPulse,
   Info,
+  LayoutGrid,
   MessageSquare,
   Mic,
   Monitor,
@@ -87,6 +89,8 @@ export function phoneSettingsActions(workspace: PhoneWorkspace) {
       ...phoneSections[section],
       open: () => workspace.navigate('settings', section),
     })),
+    { icon: LayoutGrid, label: 'mobile.workspace.phoneTools' as const, open: () => workspace.navigate('dashboard') },
+    { icon: Activity, label: 'mobile.workspace.hostActivity' as const, open: () => workspace.navigate('activity') },
   ]
 }
 

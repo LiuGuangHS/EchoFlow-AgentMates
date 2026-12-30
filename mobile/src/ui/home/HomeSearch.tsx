@@ -44,7 +44,7 @@ export function HomeSearch({
   onCancel(): void
   onArchived(): void
   onOpen?(row: DashboardRow): void
-  onNewTask(dir: string): void
+  onNewTask(dir?: string): void
 }) {
   const colors = useColors()
   const [query, setQuery] = useState('')
@@ -97,10 +97,10 @@ export function HomeSearch({
               autoFocus
             />
           </View>
-          {nativeHost && dir && canStartInWorkspace(nativeHost, dir, phoneProject) ? (
+          {nativeHost && (project === null || dir) && canStartInWorkspace(nativeHost, dir, phoneProject) ? (
             <IconButton
               icon="compose"
-              label={`在 ${scope} 新任务`}
+              label={scope ? `在 ${scope} 新任务` : '工作区新任务'}
               onPress={() => onNewTask(dir)}
             />
           ) : null}

@@ -97,7 +97,6 @@ export function readAutoQuestion(settings: { autoQuestion?: unknown }): AutoQues
 
 export const desktopOnly = [
   'MCP、技能与插件',
-  '服务商与 API Key',
   '官方账号登录',
   'IM 机器人',
   '局域网和公网访问',

@@ -207,6 +207,7 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
           className={cx('flex shrink-0 gap-px [&_button]:min-h-11', compact ? 'flex-wrap' : 'flex-col max-md:flex-row')}>
           {phoneSettingsActions(workspace).map(({ icon, label, open }) => (
             <TabButton key={label} icon={icon} label={t(label)} active={false} onClick={() => {
+              if (owner.aborted || workspace !== getPhoneWorkspace()) return
               setDirectoryOpen(false)
               open()
             }} />
