@@ -469,6 +469,47 @@ test.each(['zip', 'dmg'])('rejects a cross-architecture macOS %s map even with i
   expect(readFileSync(path)).toEqual(other)
 })
 
+test.each(['1', '2'])('checks every named Windows blockmap v%s block even with a matching receipt', async mapVersion => {
+  fixture()
+  const config = { bundle, version, sha, phase: 'artifacts', macos: 'signed' }
+  const name = prefix + 'win-x64.exe'
+  const path = join(payloads, name + '.blockmap')
+  const bytes = readFileSync(join(payloads, name))
+  const blocks = [bytes.subarray(0, 5), bytes.subarray(5)]
+  const entry = { name, offset: 0, sizes: blocks.map(block => block.length), checksums: blocks.map(hash) }
+  const setMap = (map: typeof entry) => {
+    writeFileSync(path, Bun.gzipSync(JSON.stringify({ version: mapVersion, files: [map] })))
+    receipt()
+  }
+  setMap(entry)
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ phase: 'artifacts' })
+  setMap({ ...entry, checksums: [entry.checksums[0]!, hash('wrong')] })
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('blockmap')
+  setMap({ ...entry, name: name.replace('x64', 'arm64') })
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('blockmap')
+  setMap({ ...entry, sizes: [5], checksums: [entry.checksums[0]!] })
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('blockmap')
+})
+
+test('checks Windows builder v2 maps against the installer despite a matching receipt', async () => {
+  fixture()
+  const config = { bundle, version, sha, phase: 'artifacts', macos: 'signed' }
+  const path = join(payloads, prefix + 'win-x64.exe.blockmap')
+  const bytes = readFileSync(join(payloads, prefix + 'win-x64.exe'))
+  // BLAKE2b-18 of the literal fixture name EchoFlow-AgentMates-1.10.0-win-x64.exe.
+  const checksum = 'IwuiqlOnu1LNseb3Jah7BS2v'
+  for (const expected of [checksum, 'AwuiqlOnu1LNseb3Jah7BS2v']) {
+    const map = Buffer.from(Bun.gzipSync(JSON.stringify({
+      version: '2', files: [{ name: 'file', offset: 0, sizes: [bytes.length], checksums: [expected] }],
+    })))
+    writeFileSync(path, map)
+    receipt()
+    if (expected === checksum) await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ phase: 'artifacts' })
+    else await expect(verifyDesktopUpgrade(config)).rejects.toThrow('blockmap')
+    expect(readFileSync(path)).toEqual(map)
+  }
+})
+
 test('checks the flat bundle through the offline CLI and rejects modified blockmaps', () => {
   fixture()
   rmSync(evidence, { recursive: true })

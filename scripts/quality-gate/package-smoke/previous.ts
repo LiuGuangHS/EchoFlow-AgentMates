@@ -67,17 +67,19 @@ async function main() {
   if (arch === '--freeze') {
     const path = join(RUNNER_TEMP, 'previous.json')
     const draftId = process.env.OFFICIAL_RELEASE === 'true' ? Number(process.env.CANDIDATE_DRAFT_ID) : undefined
+    const jointAndroid = process.env.JOINT_ANDROID === 'true'
     if (draftId !== undefined) assert(Number.isSafeInteger(draftId) && draftId > 0, 'Missing official candidate draft ID')
     const peel = (tag: string) => execFileSync('git', ['rev-parse', '--verify', `refs/tags/${tag}^{commit}`], { encoding: 'utf8' }).trim()
     if (GITHUB_RUN_ATTEMPT === '1') {
       const pages = execFileSync('gh', [
         'api', '--paginate', '--slurp', `repos/${PRODUCT_IDENTITY.repoSlug}/releases?per_page=100`,
       ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-      const selected = freezeUpgradeRelease(JSON.parse(pages).flat(), version, RELEASE_SHA, runId, peel, draftId)
+      const selected = freezeUpgradeRelease(JSON.parse(pages).flat(), version, RELEASE_SHA, runId, peel, draftId, jointAndroid)
       writeFileSync(path, JSON.stringify(selected), { flag: 'wx' })
     }
     const frozen = validateFrozenRelease(JSON.parse(readFileSync(path, 'utf8')), version, RELEASE_SHA, runId)
     assert.equal(frozen.candidate_draft_id, draftId, 'Frozen candidate draft ID changed')
+    assert.equal(frozen.android_manifest_sha256 !== undefined, jointAndroid, 'Frozen Android pairing changed')
     assert.equal(peel(frozen.tag_name), frozen.previous_release_sha, 'Previous release tag moved')
     appendFileSync(GITHUB_OUTPUT, `previous=${JSON.stringify(frozen)}\nprevious_release_sha=${frozen.previous_release_sha}\n`)
     return

@@ -4,7 +4,8 @@ import { join, resolve } from 'node:path'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { parse } from 'yaml'
 import { z } from 'zod/v4'
-import { verifyMacosBlockmap } from '../../scripts/macos-blockmap'
+import { verifyMacosBlockmap as verifyBuilderBlockmap } from '../../scripts/macos-blockmap'
+import { readBlockmap } from '../../scripts/refresh-windows-update-metadata'
 import { upgradePackages } from '../../scripts/quality-gate/package-smoke/previous'
 import { isSupportedPrevious } from '../../scripts/quality-gate/package-smoke/upgrade'
 import { validateWindowsInventory } from '../../src/server/migrationInventoryWindows'
@@ -23,7 +24,7 @@ const previousRelease = z.object({
 })
 const frozenRelease = previousRelease.extend({
   id: positive, previous_release_sha: sha, candidate_sha: sha, candidate_version: version, run_id: positive,
-  candidate_draft_id: positive.optional(),
+  candidate_draft_id: positive.optional(), android_manifest_sha256: digest.optional(),
 })
 const comparison = z.strictObject({
   coverage_base_sha: sha, previous_release_sha: sha, candidate_sha: sha,
@@ -196,16 +197,22 @@ function selectPreviousRelease(input: unknown, candidate: string, draftId?: numb
 }
 
 export function freezeUpgradeRelease(input: unknown, candidate: string, candidateSha: string, runId: number,
-  peel: (tag: string) => string, draftId?: number) {
+  peel: (tag: string) => string, draftId?: number, jointAndroid = false) {
   const selected = selectPreviousRelease(input, candidate, draftId)
   const previous = selected.tag_name.slice(1)
   const matrix = targets(false)
   const names = new Set(matrix.map(row => previousPrefix(previous) + row.installer))
-  const installers = z.array(z.looseObject({ name: z.string() })).parse(selected.assets).filter(file => names.has(file.name))
+  const available = z.array(z.looseObject({ name: z.string() })).parse(selected.assets)
+  const installers = available.filter(file => names.has(file.name))
+  // The previous Android manifest binds the exact APK name and digest across attempts.
+  const manifest = jointAndroid
+    ? assets.length(1).parse(available.filter(file => file.name === 'mobile-release-android.json'))[0]
+    : undefined
   const frozen = frozenRelease.parse({
     ...selected, assets: installers, previous_release_sha: peel(selected.tag_name),
     candidate_sha: candidateSha, candidate_version: candidate, run_id: runId,
     ...(draftId !== undefined && { candidate_draft_id: draftId }),
+    ...(manifest && { android_manifest_sha256: manifest.digest.slice('sha256:'.length) }),
   })
   previousInstallers(frozen, previous, matrix)
   return frozen
@@ -243,12 +250,36 @@ export function desktopAssetNames(version: string, signed: boolean) {
   return { files, channels, matrix, prefix }
 }
 
+async function verifyWindowsBlockmap(directory: string, name: string, size: number) {
+  const installer = join(directory, name)
+  const path = installer + '.blockmap'
+  const { version, entry } = readBlockmap(path)
+  if (entry.name === 'file') {
+    // The builder emits the same v2 chunks for EXE, ZIP and DMG.
+    check(version === '2', 'Unexpected Windows blockmap format: ' + path)
+    await verifyBuilderBlockmap(installer)
+    return
+  }
+  // Older Windows maps name the EXE and use SHA-256 for each block.
+  check(entry.name === name && entry.sizes.reduce((sum, length) => sum + length, 0) === size,
+    'Windows blockmap name or size mismatch: ' + path)
+  let offset = 0
+  for (const [index, length] of entry.sizes.entries()) {
+    const hash = createHash('sha256')
+    for await (const bytes of createReadStream(installer, { start: offset, end: offset + length - 1 })) hash.update(bytes)
+    check(hash.digest('hex') === entry.checksums[index]!.toLowerCase(), 'Windows blockmap checksum mismatch: ' + path)
+    offset += length
+  }
+}
+
 async function verifyReleaseAssets(bundle: string, version: string, signed: boolean, hashes?: Map<string, string>) {
   const { files, channels, matrix, prefix } = desktopAssetNames(version, signed)
   if (hashes) check(hashes.size === files.length + channels.length, 'Unexpected release receipt asset count')
-  const payloads = await verifyDirectory(join(bundle, 'release-assets'), files, hashes)
-  for (const name of files) {
-    if (/\.(zip|dmg)$/.test(name)) await verifyMacosBlockmap(join(bundle, 'release-assets', name))
+  const releaseDir = join(bundle, 'release-assets')
+  const payloads = await verifyDirectory(releaseDir, files, hashes)
+  for (const [name, file] of payloads) {
+    if (name.endsWith('.exe')) await verifyWindowsBlockmap(releaseDir, name, file.size)
+    if (/\.(zip|dmg)$/.test(name)) await verifyBuilderBlockmap(join(releaseDir, name))
   }
   const directory = join(bundle, 'update-metadata-standard')
   const manifests = await verifyDirectory(directory, channels, hashes)
@@ -319,13 +350,37 @@ function verifyComparison(root: string, candidateSha: string, previousSha: strin
 
 export function verifyReceiptComparison(root: string, candidate: z.infer<typeof desktopReleaseReceipt>,
   frozen: z.infer<typeof frozenRelease>) {
-  if (candidate.comparison || frozen.candidate_draft_id !== undefined) {
+  if (candidate.comparison || frozen.candidate_draft_id !== undefined || frozen.android_manifest_sha256 !== undefined) {
     check(candidate.comparison && frozen.candidate_draft_id === candidate.release_id,
       'Release receipt does not match the frozen candidate draft')
     check(candidate.comparison.previous_release_sha === frozen.previous_release_sha,
       'Release receipt comparison does not match previous.json')
   }
   verifyComparison(root, candidate.release_sha, frozen.previous_release_sha, candidate.comparison?.coverage_base_sha)
+}
+
+export function validateDesktopReceipt(input: unknown) {
+  const receipt = desktopReleaseReceipt.strict().parse(input)
+  const appVersion = version.parse(receipt.tag.slice(1))
+  check(receipt.tag === 'v' + appVersion && receipt.metadata.name === PRODUCT_IDENTITY.name + ' ' + receipt.tag,
+    'Candidate release identity mismatch')
+  const signed = receipt.assets.some(file => file.name === 'latest-mac.yml')
+  const { files, channels } = desktopAssetNames(appVersion, signed)
+  check(isDeepStrictEqual(receipt.assets.map(file => file.name), [...files, ...channels].sort()),
+    'Unexpected desktop receipt assets')
+  return receipt
+}
+
+// Promotion has the original reports and digests, without the installer payloads.
+export function verifyDesktopReceiptEvidence(root: string, input: unknown, androidManifestSha256?: string) {
+  const receipt = validateDesktopReceipt(input)
+  const appVersion = receipt.tag.slice(1)
+  const previous = validateFrozenRelease(read(root, 'previous.json', frozenRelease), appVersion, receipt.release_sha, receipt.run_id)
+  check(previous.id !== receipt.release_id, 'Candidate cannot be the previous release')
+  check(previous.android_manifest_sha256 === androidManifestSha256, 'Frozen Android manifest mismatch')
+  verifyReceiptComparison(root, receipt, previous)
+  verifySmokeReports(root, receipt, appVersion, indexAssets(receipt.assets), previous.tag_name.slice(1), previous, true)
+  return previous
 }
 
 export async function stagingAssets(bundle: string, env: NodeJS.ProcessEnv) {
@@ -376,7 +431,7 @@ export async function verifyDesktopUpgrade(input: unknown) {
   const original = read(root, 'previous.json', previousRelease.passthrough())
   // Legacy GitHub release records may include an id, but none of the
   // workflow-specific fields. A partial freeze must never select legacy rules.
-  const frozen = ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id', 'candidate_draft_id']
+  const frozen = ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id', 'candidate_draft_id', 'android_manifest_sha256']
     .some(field => Object.hasOwn(original, field))
   const validated = frozen ? validateFrozenRelease(original, version, sha, candidate.run_id) : undefined
   if (validated || candidate.comparison || lstatSync(join(root, 'comparison.json'), { throwIfNoEntry: false })) {

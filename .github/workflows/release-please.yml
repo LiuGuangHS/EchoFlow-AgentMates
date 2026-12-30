@@ -203,18 +203,15 @@ jobs:
     outputs:
       release_tag: ${{ steps.promote.outputs.release_tag }}
     steps:
-      - name: Checkout trusted joint receipt tools
-        if: inputs.joint_android == true
+      - name: Checkout trusted receipt tools
         uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - if: inputs.joint_android == true
-        uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - if: inputs.joint_android == true
-        run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun install --frozen-lockfile --ignore-scripts
       - name: Verify approved staging receipt and publish by ID
         id: promote
         shell: bash
@@ -266,10 +263,22 @@ jobs:
           release_id=$(jq -er --argjson id "$run_id" --argjson attempt "$attempt" --arg head "$workflow_sha" '
             select(.run_id == $id and .run_attempt == $attempt and .workflow_sha == $head and .tag == env.RELEASE_TAG and .release_sha == env.RELEASE_SHA) |
             .release_id | select(type == "number" and . > 0 and floor == .)' <<< "$receipt")
-          # Joint verification already checks both reports. The earliest desktop archives contain only the receipt.
-          if [[ "${JOINT_ANDROID:-false}" != true ]] && {
-            grep -q '^evidence/' <<< "$entries" || jq -e 'has("schema_version") or has("comparison")' <<< "$receipt" >/dev/null
-          }; then
+          previous_id=""
+          if [[ "${JOINT_ANDROID:-false}" != true ]] && jq -e 'has("schema_version") or has("comparison")' <<< "$receipt" >/dev/null; then
+            reports=(evidence/previous.json evidence/comparison.json evidence/upgrade-{windows,macos,linux}-{x64,arm64}.json)
+            expected_entries=$(printf '%s\n' desktop-release-receipt.json "${reports[@]}" | LC_ALL=C sort)
+            [[ "$(LC_ALL=C sort <<< "$entries")" == "$expected_entries" ]]
+            mkdir "$temp/evidence"
+            for report in "${reports[@]}"; do
+              unzip -p "$archive" "$report" > "$temp/$report"
+            done
+            bun --no-env-file -e '
+              import { verifyDesktopReceiptEvidence } from "./desktop/scripts/verify-desktop-upgrade"
+              verifyDesktopReceiptEvidence(process.argv[1], await Bun.stdin.json())
+            ' "$temp/evidence" <<< "$receipt"
+            previous_id=$(jq -er '.id' "$temp/evidence/previous.json")
+          elif [[ "${JOINT_ANDROID:-false}" != true ]] && grep -q '^evidence/' <<< "$entries"; then
+            # Keep the original comparison checks for archives predating draft binding.
             for report in previous comparison; do
               unzip -p "$archive" "evidence/$report.json" | jq -ces 'select(length == 1) | .[0]' > "$temp/$report.json"
             done
@@ -278,9 +287,7 @@ jobs:
               $p.run_id == .run_id and $p.candidate_sha == .release_sha and ("v" + $p.candidate_version) == .tag and
               $c.candidate_sha == .release_sha and $c.previous_release_sha == $p.previous_release_sha and
               ($c.previous_release_sha | test("^[0-9a-f]{40}$")) and ($c.coverage_base_sha | test("^[0-9a-f]{40}$")) and
-              (if has("schema_version") or has("comparison") or ($p | has("candidate_draft_id")) then
-                .schema_version == 1 and .comparison == $c and $p.candidate_draft_id == .release_id
-              else true end)' <<< "$receipt" >/dev/null
+              ($p | (has("candidate_draft_id") or has("android_manifest_sha256")) | not)' <<< "$receipt" >/dev/null
           fi
           expected=$(jq -ce '.assets | select(type == "array" and length > 0 and all(.[];
             (.name | type == "string" and length > 0) and (.digest | test("^sha256:[0-9a-f]{64}$")) and .state == "uploaded")) |
@@ -330,6 +337,10 @@ jobs:
             elif [[ "${JOINT_ANDROID:-false}" == true ]] || ! grep -q ' (HTTP 404)$' "$temp/latest-error"; then
               cat "$temp/latest-error" >&2
               exit 1
+            fi
+            if [[ -n "$previous_id" ]]; then
+              # A backfill can have a newer latest release than its frozen upgrade source.
+              gh api "$api/releases/$previous_id" | bun --no-env-file scripts/joint-release.ts --previous-desktop "$temp" "$run_id"
             fi
             verify_release
             [ "$draft" = true ]

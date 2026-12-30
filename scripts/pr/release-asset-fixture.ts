@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 
 // One BLAKE2b-18 block per fixture. Equal sizes force a byte check on architecture swaps.
@@ -9,6 +10,14 @@ export const macBlockChecksums: Record<string, string> = {
 }
 
 export function releaseAssetBytes(name: string) {
+  if (name.endsWith('.exe.blockmap')) {
+    const installer = name.slice(0, -'.blockmap'.length)
+    const bytes = Buffer.from(installer)
+    const checksum = createHash('sha256').update(bytes).digest('hex')
+    return gzipSync(JSON.stringify({
+      version: '2', files: [{ name: installer, offset: 0, sizes: [bytes.length], checksums: [checksum] }],
+    }))
+  }
   const suffix = name.match(/(mac-(?:x64|arm64)\.(?:zip|dmg))(\.blockmap)?$/)?.[1]
   if (!suffix) return Buffer.from(name)
   const bytes = Buffer.from(suffix.padEnd(13))

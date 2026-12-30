@@ -103,9 +103,10 @@ jobs:
             exit 1
           fi
 
-      - name: Require a single empty draft for joint staging
+      - &require-joint-draft
+        name: Require a single empty draft for joint staging
         id: joint
-        if: inputs.joint_android == true
+        if: success() && inputs.joint_android == true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -210,6 +211,7 @@ jobs:
           RELEASE_SHA: ${{ steps.checkout.outputs.commit }}
           OFFICIAL_RELEASE: ${{ inputs.official_release }}
           CANDIDATE_DRAFT_ID: ${{ inputs.release_id }}
+          JOINT_ANDROID: ${{ inputs.joint_android }}
         run: |
           VERSION=$(node -p "require('./desktop/package.json').version")
           bun --no-env-file release-tools/scripts/quality-gate/package-smoke/previous.ts --freeze "$VERSION"
@@ -514,6 +516,9 @@ jobs:
             exit 1
           fi
           echo "All pre-release verification lanes passed."
+
+      # The draft can change during verification. Recheck before either build starts.
+      - *require-joint-draft
 
   build:
     needs:
@@ -1824,15 +1829,30 @@ jobs:
           fi
           expected=$(cat "$RUNNER_TEMP/desktop-assets.json")
           ref="refs/tags/$RELEASE_TAG"
-          tags=$(git ls-remote --tags origin "$ref" "$ref^{}")
+          read_tag_target() {
+            local tags
+            tags=$(git ls-remote --tags origin "$ref" "$ref^{}") || return 1
+            if [[ -n "$tags" ]]; then
+              awk -v ref="$ref" '$2 == ref { commit=$1 } $2 == ref "^{}" { peeled=$1 }
+                END { if (!commit) exit 1; print peeled ? peeled : commit }' <<< "$tags"
+            fi
+          }
+          target=$(read_tag_target)
           target_filter=''
-          if [[ -z "$tags" ]]; then
+          if [[ -z "$target" ]]; then
             [[ "$OFFICIAL_RELEASE" != true && -z "$REQUESTED_TAG" ]]
             target_filter=' | select(.target_commitish == env.RELEASE_SHA)'
           else
-            target=$(awk -v ref="$ref" '$2 == ref { commit=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : commit }' <<< "$tags")
             [[ "$target" == "$RELEASE_SHA" ]]
           fi
+          verify_tag() {
+            local current
+            current=$(read_tag_target)
+            if [[ "$current" != "$target" && "$current" != "$RELEASE_SHA" ]]; then
+              echo '::error::Release tag changed during staging.'
+              exit 1
+            fi
+          }
           # The matrix files may be hard links. Verify and upload the same private copies.
           temp=$(mktemp -d "$RUNNER_TEMP/desktop-upload.XXXXXXXX")
           trap 'rm -rf "$temp"' EXIT
@@ -1871,6 +1891,10 @@ jobs:
           verify_previous() {
             if [[ "${JOINT_ANDROID:-false}" == true ]]; then
               gh api "$releases/latest" | bun --no-env-file scripts/joint-release.ts --previous "$snapshot"
+            elif [[ "$OFFICIAL_RELEASE" == true ]]; then
+              local previous_id
+              previous_id=$(jq -er '.id' "$snapshot/evidence/previous.json")
+              gh api "$releases/$previous_id" | bun --no-env-file scripts/joint-release.ts --previous-desktop "$snapshot" "$GITHUB_RUN_ID"
             fi
           }
           verify_reports "$temp"
@@ -1894,6 +1918,7 @@ jobs:
               require_absent
             fi
             verify_reports .
+            verify_tag
             staged=$(gh api --method "$method" "$release_path" \
               -f "tag_name=${RELEASE_TAG}" -f "target_commitish=${RELEASE_SHA}" \
               -f "name=${RELEASE_NAME}" -f "body=${RELEASE_BODY}" -F draft=true -F prerelease=false)
@@ -1904,6 +1929,7 @@ jobs:
             gh api "$releases/$RELEASE_ID" | verified_metadata >/dev/null
             current_assets=$(read_assets)
             [[ "$current_assets" == '[]' ]]
+            verify_tag
             while IFS= read -r asset_name; do
               directory=release-assets
               case "$asset_name" in
@@ -1928,6 +1954,7 @@ jobs:
           fi
           if [ "$OFFICIAL_RELEASE" = 'true' ]; then
             verify_reports .
+            verify_tag
             jq -n --arg tag "$RELEASE_TAG" --arg release_sha "$RELEASE_SHA" --arg workflow_sha "$GITHUB_SHA" \
               --argjson release_id "$RELEASE_ID" --argjson run_id "$GITHUB_RUN_ID" --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
               --argjson assets "$desktop_expected" --argjson metadata "$metadata" \

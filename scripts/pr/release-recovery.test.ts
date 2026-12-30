@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -73,9 +73,12 @@ test('official staging stops at a draft until a main dispatch approves its recei
   expect(jobs['release-mobile'].with.release_tag).toBe('${{ needs.promote-release.outputs.release_tag }}')
 })
 
-function promotionFixture(directory: string, fullDesktop = false) {
+function promotionFixture(directory: string) {
   const script = workflow().jobs['promote-release']?.steps.find((step: { id?: string }) => step.id === 'promote')?.run
   expect(typeof script).toBe('string')
+  mkdirSync(join(directory, 'desktop'))
+  symlinkSync(join(process.cwd(), 'desktop/scripts'), join(directory, 'desktop/scripts'), 'junction')
+  symlinkSync(join(process.cwd(), 'scripts'), join(directory, 'scripts'), 'junction')
   const output = join(directory, 'output')
   const log = join(directory, 'gh.log')
   const sha = '1'.repeat(40)
@@ -84,13 +87,36 @@ function promotionFixture(directory: string, fullDesktop = false) {
   const tag = 'v1.2.3'
   const metadata = { name: 'EchoFlow AgentMates v1.2.3', body: 'First line.\n\nSecond line.\n', prerelease: false }
   const release = { id: 42, tag_name: tag, draft: true, ...metadata }
-  const assets = fullDesktop ? desktopNames.map(name => name.replace('0.8.0', '1.2.3')).sort()
-    .map(name => ({ name, digest, state: 'uploaded' })) : [
-    { name: 'fixture.exe', digest, state: 'uploaded' },
-    { name: 'latest.yml', digest, state: 'uploaded' },
-  ]
+  const assets = desktopNames.map(name => name.replace('0.8.0', '1.2.3')).sort()
+    .map(name => ({ name, digest, state: 'uploaded' }))
   const sourceRun = { id: 123, run_attempt: 2, head_sha: head, head_branch: 'main', status: 'completed', conclusion: 'success', event: 'push', path: '.github/workflows/release-please.yml', repository: { id: 7 }, head_repository: { id: 7 } }
-  const receipt = { run_id: 123, run_attempt: 2, workflow_sha: head, release_id: 42, tag, release_sha: sha, metadata, assets }
+  const legacy = { run_id: 123, run_attempt: 2, workflow_sha: head, release_id: 42, tag, release_sha: sha, metadata, assets }
+  const comparison = { candidate_sha: sha, previous_release_sha: '6'.repeat(40), coverage_base_sha: '7'.repeat(40) }
+  const receipt = { ...legacy, schema_version: 1, comparison }
+  const previous = {
+    id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false, run_id: 123, candidate_version: '1.2.3',
+    candidate_sha: sha, previous_release_sha: comparison.previous_release_sha, candidate_draft_id: 42,
+    assets: [] as { name: string, state: string, digest: string }[],
+  }
+  const reports: Record<string, unknown> = { previous, comparison }
+  for (const arch of ['x64', 'arm64']) {
+    for (const [platform, suffix] of [
+      ['windows', 'win-' + arch + '.exe'], ['macos', 'mac-' + arch + '.dmg'],
+      ['linux', 'linux-' + (arch === 'x64' ? 'x86_64' : arch) + '.AppImage'],
+    ] as const) {
+      const target = platform + '-' + arch
+      const name = 'EchoFlow-AgentMates-1.2.2-' + suffix
+      const previousSha256 = new Bun.CryptoHasher('sha256').update(name).digest('hex')
+      previous.assets.push({ name, state: 'uploaded', digest: 'sha256:' + previousSha256 })
+      reports['upgrade-' + target] = {
+        schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, runId: 123,
+        runAttempt: target === 'linux-arm64' ? 2 : 1, previousVersion: '1.2.2', previousReportedVersion: '1.2.2',
+        previousSha256, installerSha256: digest.slice(7), upgradedVersion: '1.2.3', relaunchVersion: '1.2.3',
+        sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
+        ...(platform === 'windows' && { source: { name, version: '1.2.2', sha256: previousSha256 } }),
+      }
+    }
+  }
   writeFileSync(join(directory, 'gh'), `#!/usr/bin/env bash
 set -eu
 printf '%s\\n' "$*" >> "$GH_LOG"
@@ -98,6 +124,7 @@ case "$*" in
   'api repos/fixture/release/actions/artifacts/456') printf '%s' "$ARTIFACT" ;;
   'api repos/fixture/release/actions/runs/123') printf '%s' "$SOURCE_RUN" ;;
   'api repos/fixture/release/actions/artifacts/456/zip') base64 --decode <<< "$ARCHIVE" ;;
+  'api repos/fixture/release/releases/41') printf '%s' "$REMOTE_PREVIOUS" ;;
   'api repos/fixture/release/releases/42')
     if grep -q -- '--method PATCH' "$GH_LOG"; then
       if [[ "$DRIFT" == patch-metadata ]]; then jq '.name = "edited"' <<< "$PUBLISHED_RELEASE"
@@ -119,6 +146,8 @@ case "$*" in
     else printf '%s' "$ASSETS"; fi ;;
   'api repos/fixture/release/git/ref/tags/v1.2.3') printf '%s' "$TAG_REF" ;;
   "api repos/fixture/release/git/tags/$TAG_OBJECT_SHA") printf '%s' "$TAG_OBJECT" ;;
+  'api repos/fixture/release/git/ref/tags/v1.2.2') printf '%s' "$PREVIOUS_REF" ;;
+  "api repos/fixture/release/git/tags/$PREVIOUS_OBJECT_SHA") printf '%s' "$PREVIOUS_TARGET" ;;
   'api --method PATCH repos/fixture/release/releases/42 -F draft=false'*)
     [[ "$PATCH_RESPONSE_LOST" != true ]] || exit 17
     printf '%s' "$PUBLISHED_RELEASE" ;;
@@ -126,7 +155,7 @@ case "$*" in
 esac
 `)
   chmodSync(join(directory, 'gh'), 0o755)
-  const run = (overrides: Record<string, string> = {}, contents: unknown = receipt, evidence: Record<string, unknown> = {}) => {
+  const run = (overrides: Record<string, string> = {}, contents: unknown = receipt, evidence: Record<string, unknown> = reports) => {
     for (const file of [output, log]) writeFileSync(file, '')
     // The GitHub Actions digest covers the ZIP bytes, not the JSON member.
     const bytes = Buffer.from(zipSync({
@@ -145,20 +174,23 @@ esac
         RELEASE: JSON.stringify(release), ASSETS: JSON.stringify([assets.slice(1), [assets[0]]]), DRIFT: '',
         TAG_REF: JSON.stringify({ object: { type: 'tag', sha: '3'.repeat(40) } }), TAG_OBJECT_SHA: '3'.repeat(40),
         TAG_OBJECT: JSON.stringify({ object: { type: 'commit', sha } }),
+        PREVIOUS_REF: JSON.stringify({ object: { type: 'tag', sha: '8'.repeat(40) } }), PREVIOUS_OBJECT_SHA: '8'.repeat(40),
+        PREVIOUS_TARGET: JSON.stringify({ object: { type: 'commit', sha: previous.previous_release_sha } }),
         LATEST_STATUS: '200', LATEST_RELEASE: JSON.stringify({ id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false }),
+        REMOTE_PREVIOUS: JSON.stringify(previous),
         PATCH_RESPONSE_LOST: 'false', PUBLISHED_RELEASE: JSON.stringify({ ...release, draft: false }), ...overrides,
       },
     })
     return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
   }
-  return { run, release, receipt, tag, assets, sourceRun, metadata, sha, head }
+  return { run, release, receipt, legacy, previous, reports, tag, assets, sourceRun, metadata, sha, head }
 }
 
 test.each(['latest-assets', 'latest-metadata', 'patch-assets', 'patch-metadata', 'public-assets'])(
   'promotion withholds delivery on remote drift: %s', scenario => {
     const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
     try {
-      const { run, release, assets } = promotionFixture(directory, true)
+      const { run, release, assets } = promotionFixture(directory)
       expect(assets).toHaveLength(21)
       const result = run({
         DRIFT: scenario, RELEASE: JSON.stringify({ ...release, draft: scenario !== 'public-assets' }),
@@ -171,25 +203,125 @@ test.each(['latest-assets', 'latest-metadata', 'patch-assets', 'patch-metadata',
     }
   })
 
+test('desktop promotion peels the previous tag and stops before publishing on drift', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-previous-tag-'))
+  try {
+    const { run, previous } = promotionFixture(directory)
+    for (const object of [
+      { type: 'commit', sha: '9'.repeat(40) },
+      { type: 'tree', sha: previous.previous_release_sha },
+      { type: 'tag', sha: '8'.repeat(40) },
+    ]) {
+      const result = run({ PREVIOUS_TARGET: JSON.stringify({ object }) })
+      expect(result.log).not.toContain('--method')
+      expect(result.output).toBe('')
+      expect(result.code).not.toBe(0)
+    }
+    const valid = run()
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.log).toContain('/git/tags/' + '8'.repeat(40))
+    expect(valid.log.match(/--method PATCH/g)).toHaveLength(1)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('desktop promotion checks the frozen previous installers even for a historical backfill', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-backfill-'))
+  try {
+    const { run, previous, release, tag } = promotionFixture(directory)
+    const [installer, ...others] = previous.assets
+    const backups = ['.original', '.before-workspace'].map(suffix => ({
+      ...installer, name: installer!.name + suffix, digest: 'sha256:' + 'c'.repeat(64),
+    }))
+    const backfill = { LATEST_RELEASE: JSON.stringify({ id: 55, tag_name: 'v1.2.10', draft: false, prerelease: false }) }
+    const valid = run({ ...backfill, REMOTE_PREVIOUS: JSON.stringify({ ...previous, assets: [...backups, ...others, installer] }) })
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.log).toContain('make_latest=false')
+    const replacement = { ...installer, digest: 'sha256:' + 'b'.repeat(64) }
+    for (const change of [
+      { assets: [...others, replacement, { ...installer, name: installer!.name + '.before-workspace' }] },
+      { assets: [...others, ...backups] }, { assets: [...previous.assets, installer] },
+      { assets: [...others, { ...installer, state: 'starter' }] },
+      { id: 40 }, { tag_name: 'v1.2.1' }, { draft: true }, { prerelease: true },
+    ]) {
+      const result = run({ ...backfill, REMOTE_PREVIOUS: JSON.stringify({ ...previous, ...change }) })
+      expect(result.code, JSON.stringify(change)).not.toBe(0)
+      expect(result.log).not.toContain('--method')
+      expect(result.output).toBe('')
+    }
+    const resumed = run({ RELEASE: JSON.stringify({ ...release, draft: false }), REMOTE_PREVIOUS: 'null' })
+    expect(resumed.code, resumed.stderr).toBe(0)
+    expect(resumed.log).not.toMatch(/--method|releases\/41/)
+    expect(resumed.output).toBe('release_tag=' + tag + '\n')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('desktop promotion requires six matching reports and the complete frozen installer set', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
+  try {
+    const { run, receipt, previous, reports } = promotionFixture(directory)
+    const valid = run()
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.log.match(/--method PATCH/g)).toHaveLength(1)
+    const windows = reports['upgrade-windows-x64'] as Record<string, unknown>
+    const missing = { ...reports }
+    delete missing['upgrade-macos-arm64']
+    for (const changed of [
+      { previous, comparison: receipt.comparison }, missing,
+      { ...reports, previous: { ...previous, assets: previous.assets.slice(1) } },
+      { ...reports, 'upgrade-windows-x64': { ...windows, contentVerified: false } },
+      { ...reports, 'upgrade-windows-x64': { ...windows, previousSha256: '8'.repeat(64) } },
+      { ...reports, 'upgrade-windows-x64': { ...windows, runAttempt: 3 } },
+      { ...reports, 'upgrade-extra': windows },
+    ]) {
+      const rejected = run({}, receipt, changed)
+      expect(rejected.log).not.toContain('--method')
+      expect(rejected.output).toBe('')
+      expect(rejected.code).not.toBe(0)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('receipts predating draft binding retain their original promotion and recovery behavior', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'legacy-release-'))
+  try {
+    const { run, release, legacy, reports, previous, tag } = promotionFixture(directory)
+    const historical = { ...reports, previous: { ...previous, candidate_draft_id: undefined } }
+    for (const evidence of [{}, historical]) {
+      const draft = run({}, legacy, evidence)
+      expect(draft.code, draft.stderr).toBe(0)
+      expect(draft.log.match(/--method PATCH/g)).toHaveLength(1)
+      expect(draft.output).toBe('release_tag=' + tag + '\n')
+      const read = run({ RELEASE: JSON.stringify({ ...release, draft: false }) }, legacy, evidence)
+      expect(read.code, read.stderr).toBe(0)
+      expect(read.log).not.toContain('--method')
+      expect(read.output).toBe('release_tag=' + tag + '\n')
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test.each(['missing', 'coverage', 'previous', 'draft', 'downgrade', 'future'])('promotion binds archived comparison evidence: %s', scenario => {
   const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
   try {
-    const { run, receipt, sha } = promotionFixture(directory, true)
-    const previous = {
-      candidate_sha: sha, previous_release_sha: '6'.repeat(40), candidate_version: '1.2.3', candidate_draft_id: 42, run_id: 123,
-    }
-    const comparison = { candidate_sha: sha, previous_release_sha: previous.previous_release_sha, coverage_base_sha: '7'.repeat(40) }
-    const bound = { ...receipt, schema_version: 1, comparison }
-    const valid = run({}, bound, { previous, comparison })
+    const { run, receipt: bound, previous, reports, legacy } = promotionFixture(directory)
+    const comparison = bound.comparison
+    const valid = run()
     expect(valid.code, valid.stderr).toBe(0)
     expect(valid.output).toBe('release_tag=v1.2.3\n')
-    const evidence: Record<string, unknown> = { previous, comparison }
+    const evidence = { ...reports }
     if (scenario === 'missing') delete evidence.comparison
     if (scenario === 'coverage') evidence.comparison = { ...comparison, coverage_base_sha: '9'.repeat(40) }
     if (scenario === 'previous') evidence.previous = { ...previous, previous_release_sha: '8'.repeat(40) }
     if (scenario === 'draft') evidence.previous = { ...previous, candidate_draft_id: 43 }
     if (scenario === 'future') bound.schema_version = 2
-    const invalid = run({}, scenario === 'downgrade' ? receipt : bound, evidence)
+    const invalid = run({}, scenario === 'downgrade' ? legacy : bound, evidence)
     expect(invalid.log).not.toContain('--method')
     expect(invalid.output).toBe('')
     expect(invalid.code).not.toBe(0)
@@ -201,7 +333,7 @@ test.each(['missing', 'coverage', 'previous', 'draft', 'downgrade', 'future'])('
 test('promotion verifies receipt provenance and all remote bytes before changing the draft', () => {
   const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
   try {
-    const { run, release, receipt, tag, assets, sourceRun, metadata, head } = promotionFixture(directory)
+    const { run, release, receipt, legacy, tag, assets, sourceRun, metadata, head } = promotionFixture(directory)
     const valid = run()
     expect(valid.code, valid.stderr).toBe(0)
     expect(valid.output).toBe(`release_tag=${tag}\n`)
@@ -210,9 +342,9 @@ test('promotion verifies receipt provenance and all remote bytes before changing
     expect(mutations(valid.log)).toEqual([`${patch} -f make_latest=true`])
     const previous = { candidate_sha: receipt.release_sha, previous_release_sha: '6'.repeat(40), candidate_version: '1.2.3', run_id: 123 }
     const comparison = { candidate_sha: previous.candidate_sha, previous_release_sha: previous.previous_release_sha, coverage_base_sha: '7'.repeat(40) }
-    const historical = run({}, receipt, { previous, comparison })
+    const historical = run({}, legacy, { previous, comparison })
     expect(historical.code, historical.stderr).toBe(0)
-    const partial = run({}, receipt, { previous })
+    const partial = run({}, legacy, { previous })
     expect(partial.log).not.toContain('--method')
     expect(partial.code).not.toBe(0)
     const backfill = run({ LATEST_RELEASE: JSON.stringify({ id: 55, tag_name: 'v1.2.10', draft: false, prerelease: false }) })
@@ -237,8 +369,8 @@ test('promotion verifies receipt provenance and all remote bytes before changing
     }
     for (const changed of [
       [], [assets[0]], [...assets, { ...assets[0], name: 'extra.exe' }],
-      [assets[0], { ...assets[1], digest: `sha256:${'b'.repeat(64)}` }],
-      [assets[0], { ...assets[1], digest: null }], [assets[0], { ...assets[1], state: 'starter' }],
+      [...assets.slice(0, -1), { ...assets.at(-1), digest: `sha256:${'b'.repeat(64)}` }],
+      [...assets.slice(0, -1), { ...assets.at(-1), digest: null }], [...assets.slice(0, -1), { ...assets.at(-1), state: 'starter' }],
     ]) {
       const result = run({ ASSETS: JSON.stringify([changed]) })
       expect(result.code, JSON.stringify(changed)).not.toBe(0)

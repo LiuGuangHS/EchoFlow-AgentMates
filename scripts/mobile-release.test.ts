@@ -335,6 +335,11 @@ function fixtureApkTools(root: string) {
 const apkBytes = 'PK new pairing APK'
 const oldApkBytes = 'PK old pairing APK'
 const hash = (bytes: string) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+const previousReads = [
+  'gh api --paginate --slurp repos/fixture/repo/releases?per_page=100',
+  'gh api repos/fixture/repo/git/ref/tags/v0.8.0',
+  'gh api -H Accept: application/octet-stream repos/fixture/repo/releases/assets/41',
+]
 
 function androidStageFixture() {
   const tag = 'v0.8.1'
@@ -343,8 +348,10 @@ function androidStageFixture() {
     const args = process.argv.slice(2)
     appendFileSync('calls', 'gh ' + args.join(' ') + '\n')
     if (args.join(' ') === 'api --paginate --slurp repos/fixture/repo/releases?per_page=100') console.log(process.env.HISTORY)
+    else if (args.join(' ') === 'api repos/fixture/repo/git/ref/tags/v0.8.0') console.log(process.env.PREVIOUS_REF)
     else if (args.join(' ') === 'api -H Accept: application/octet-stream repos/fixture/repo/releases/assets/41') writeSync(1, process.env.MANIFEST)
     else if (args.join(' ') === 'api repos/fixture/repo/releases/tags/v0.8.1' && process.env.TARGET) console.log(process.env.TARGET)
+    else if (process.env.TARGET && args.join(' ') === 'release upload v0.8.1 ' + process.env.RUNNER_TEMP + '/mobile-release-android/mobile-release-android.json --repo fixture/repo') process.exit(0)
     else throw new Error('Unexpected GitHub operation')
   `)
   const certificateSha256 = fixtureApkTools(root)
@@ -361,17 +368,23 @@ function androidStageFixture() {
     downloadUrl: `https://github.com/fixture/repo/releases/download/v0.8.0/${previousAsset}`,
   } satisfies Delivery
   const manifest = JSON.stringify(previous) + '\n'
+  const installers = ['win-x64.exe', 'win-arm64.exe', 'mac-x64.dmg', 'mac-arm64.dmg', 'linux-x86_64.AppImage', 'linux-arm64.AppImage']
+    .map(name => ({ name: 'EchoFlow-AgentMates-0.8.0-' + name, state: 'uploaded', digest: 'sha256:' + hash(name) }))
   const release = {
     id: 31, tag_name: previous.tag, draft: false, prerelease: false,
     assets: [
       { id: 41, name: 'mobile-release-android.json', state: 'uploaded', size: Buffer.byteLength(manifest), digest: 'sha256:' + hash(manifest) },
       { id: 42, name: previousAsset, state: 'uploaded', size: previous.size, digest: 'sha256:' + previous.sha256 },
+      ...installers.map((asset, index) => ({ ...asset, id: 50 + index, size: 100 })),
+      ...['.original', '.before-workspace'].map((suffix, index) => ({
+        id: 60 + index, name: installers[0]!.name + suffix, state: 'uploaded', size: 90, digest: 'sha256:' + hash(suffix),
+      })),
     ],
   }
   const frozen = {
     ...release, previous_release_sha: commit, candidate_sha: head, candidate_version: '0.8.1', candidate_draft_id: 32, run_id: 73,
-    assets: ['win-x64.exe', 'win-arm64.exe', 'mac-x64.dmg', 'mac-arm64.dmg', 'linux-x86_64.AppImage', 'linux-arm64.AppImage']
-      .map(name => ({ name: 'EchoFlow-AgentMates-0.8.0-' + name, state: 'uploaded', digest: 'sha256:' + hash(name) })),
+    android_manifest_sha256: hash(manifest),
+    assets: installers,
   }
   const runner = join(root, 'runner')
   const output = join(runner, 'mobile-release-android')
@@ -425,6 +438,7 @@ function androidStageFixture() {
         GITHUB_RUN_ID: '73', GITHUB_RUN_ATTEMPT: '1', FREE_ONLY: 'true', PREVIOUS_RELEASE: JSON.stringify(frozen),
         RUNNER_TEMP: runner, GITHUB_STEP_SUMMARY: join(runner, 'summary'), EXPO_TOKEN: 'fixture-only',
         FIXTURE_apkanalyzer: `${PRODUCT_IDENTITY.mobilePackage} 4 ${version}`,
+        PREVIOUS_REF: JSON.stringify({ object: { type: 'commit', sha: commit } }),
         HISTORY: JSON.stringify([[release]]), MANIFEST: manifest, APK_BYTES: apkBytes, ...overrides,
       },
     })
@@ -439,11 +453,7 @@ test('stage-android prepares exactly the paired APK, delivery and run receipt fr
   const preview = { ...release, id: 33, tag_name: 'v0.8.2', prerelease: true }
   const result = run({ HISTORY: JSON.stringify([[preview, older], [release]]) })
   expect(result.code, result.error).toBe(0)
-  expect(result.calls).toEqual([
-    'gh api --paginate --slurp repos/fixture/repo/releases?per_page=100',
-    'gh api -H Accept: application/octet-stream repos/fixture/repo/releases/assets/41',
-    'eas build:list', 'eas build',
-  ])
+  expect(result.calls).toEqual([...previousReads, 'eas build:list', 'eas build'])
   const asset = `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${buildId}.apk`
   expect(readdirSync(runner)).toEqual(['mobile-release-android'])
   expect(readdirSync(output).sort()).toEqual([asset, 'mobile-release-android.json', 'android-build.json'].sort())
@@ -457,7 +467,11 @@ test('stage-android prepares exactly the paired APK, delivery and run receipt fr
   })
   expect(JSON.parse(readFileSync(join(output, 'android-build.json'), 'utf8'))).toEqual({
     tag, release_sha: head, workflow_sha: head, release_id: 32, run_id: 73, run_attempt: 1, fingerprint: releaseFingerprint, version,
-    previous: { release_id: 31, tag: previous.tag, version: previous.version, versionCode: 3, certificateSha256: previous.certificateSha256, sha256: previous.sha256 },
+    previous: {
+      release_id: 31, tag: previous.tag, version: previous.version, versionCode: 3,
+      certificateSha256: previous.certificateSha256, sha256: previous.sha256,
+      asset: previous.asset, manifestSha256: hash(JSON.stringify(previous) + '\n'),
+    },
   })
   expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
 })
@@ -509,16 +523,61 @@ test('stage-android environment alone still requires a public stable target for 
   expect(readdirSync(runner)).toEqual([])
 })
 
+test('stage-android stops before EAS when the previous tag moves with identical release assets', () => {
+  const { run, runner } = androidStageFixture()
+  const result = run({ PREVIOUS_REF: JSON.stringify({ object: { type: 'commit', sha: 'f'.repeat(40) } }) })
+  expect(result.calls.filter(call => call.startsWith('eas '))).toEqual([])
+  expect(result.code).toBe(1)
+  expect(result.error).toContain('Previous release tag moved')
+  expect(readdirSync(runner)).toEqual([])
+})
+
+test('stage-android checks all frozen desktop installers before EAS build or reuse', () => {
+  const { run, runner, release, frozen, finished } = androidStageFixture()
+  const current = release.assets.find(asset => asset.name === frozen.assets[0]!.name)!
+  const others = release.assets.filter(asset => asset !== current)
+  const replaced = { ...current, digest: 'sha256:' + hash('same-tag rebuild') }
+  for (const assets of [
+    [...others, replaced], others, [...others, current, current], [...others, { ...current, state: 'starter' }],
+    release.assets.map(asset => asset.name === frozen.assets[5]!.name ? { ...asset, digest: replaced.digest } : asset),
+  ]) {
+    const result = run({
+      HISTORY: JSON.stringify([[{ ...release, assets }]]),
+      ...(assets === others && { GITHUB_RUN_ATTEMPT: '2', BEFORE_LIST: JSON.stringify([finished]) }),
+    })
+    expect(result.calls.filter(call => call.startsWith('eas '))).toEqual([])
+    expect(result.code).toBe(1)
+    expect(result.error).toContain('Previous asset changed')
+    expect(readdirSync(runner)).toEqual([])
+  }
+})
+
+test('stage-android rejects a changed previous manifest on a retry before reusing an existing build', () => {
+  const { run, previous, release, finished, runner } = androidStageFixture()
+  const changed = JSON.stringify(previous) + '\n\n'
+  const assets = release.assets.map(asset => asset.id === 41
+    ? { ...asset, digest: 'sha256:' + hash(changed), size: Buffer.byteLength(changed) } : asset)
+  const result = run({
+    GITHUB_RUN_ATTEMPT: '2', BEFORE_LIST: JSON.stringify([finished]),
+    HISTORY: JSON.stringify([[{ ...release, assets }]]), MANIFEST: changed,
+  })
+  expect(result.code).not.toBe(0)
+  expect(result.calls.some(call => call.startsWith('eas '))).toBe(false)
+  expect(readdirSync(runner)).toEqual([])
+})
+
 test('stage-android uses only the frozen latest stable release and both uploaded asset digests', () => {
   const { run, tag, release, frozen, previous, runner } = androidStageFixture()
   const manifest = release.assets[0]!
   const apk = release.assets[1]!
+  const desktop = release.assets.slice(2)
   const older = { ...release, id: 30, tag_name: 'v0.7.9' }
   const history = (...releases: typeof release[]) => ({ HISTORY: JSON.stringify([[older], releases]) })
   const changeManifest = (change: Record<string, unknown>) => {
     const body = JSON.stringify({ ...previous, ...change }) + '\n'
     const descriptor = { ...manifest, size: Buffer.byteLength(body), digest: 'sha256:' + hash(body) }
-    return { ...history({ ...release, assets: [descriptor, apk] }), MANIFEST: body }
+    return { ...history({ ...release, assets: [descriptor, apk, ...desktop] }), MANIFEST: body,
+      PREVIOUS_RELEASE: JSON.stringify({ ...frozen, android_manifest_sha256: hash(body) }) }
   }
   const wrongDigest = 'sha256:' + 'e'.repeat(64)
   for (const overrides of [
@@ -528,7 +587,7 @@ test('stage-android uses only the frozen latest stable release and both uploaded
     ...[[apk], [manifest], [manifest, manifest, apk], [manifest, apk, apk],
       [{ ...manifest, digest: wrongDigest }, apk], [{ ...manifest, size: manifest.size + 1 }, apk],
       [manifest, { ...apk, digest: wrongDigest }], [manifest, { ...apk, state: 'new' }], [manifest, { ...apk, size: apk.size + 1 }],
-    ].map(assets => history({ ...release, assets })),
+    ].map(assets => history({ ...release, assets: [...assets, ...desktop] })),
     changeManifest({ commit: 'f'.repeat(40) }), changeManifest({ tag: older.tag_name }),
     changeManifest({ packageName: PRODUCT_IDENTITY.mobilePackage + '.standalone' }),
     changeManifest({ versionCode: undefined, size: undefined, certificateSha256: undefined, packageName: undefined, downloadUrl: undefined }),
@@ -543,10 +602,11 @@ test('stage-android uses only the frozen latest stable release and both uploaded
 })
 
 test('stage-android rejects unchanged inputs, version rollback and non-pairing profiles before starting EAS', () => {
-  const { root, run, release, previous, releaseFingerprint, version, runner, easPath, easConfig } = androidStageFixture()
+  const { root, run, release, previous, frozen, releaseFingerprint, version, runner, easPath, easConfig } = androidStageFixture()
   const unchanged = JSON.stringify({ ...previous, fingerprint: releaseFingerprint })
   const assets = release.assets.map(asset => asset.id === 41 ? { ...asset, size: Buffer.byteLength(unchanged), digest: 'sha256:' + hash(unchanged) } : asset)
-  const carried = run({ MANIFEST: unchanged, HISTORY: JSON.stringify([[{ ...release, assets }]]) })
+  const carried = run({ MANIFEST: unchanged, HISTORY: JSON.stringify([[{ ...release, assets }]]),
+    PREVIOUS_RELEASE: JSON.stringify({ ...frozen, android_manifest_sha256: hash(unchanged) }) })
   expect(carried.code).toBe(1)
   expect(carried.calls.some(call => call.startsWith('eas '))).toBe(false)
   const config = JSON.parse(easConfig)
@@ -586,7 +646,7 @@ test('stage-android discards failed APKs and restores the production config on e
   ]) {
     const result = run(change)
     expect(result.code, JSON.stringify(change)).toBe(1)
-    expect(result.calls.slice(2)).toEqual(['eas build:list', 'eas build'])
+    expect(result.calls).toEqual([...previousReads, 'eas build:list', 'eas build'])
     expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
     expect(readdirSync(runner)).toEqual([])
   }
@@ -609,7 +669,7 @@ test.each(['lost', '[{}]'])('stage-android recovers a lost or incomplete build r
   const unrelated = { ...finished, message: 'another fingerprint', id: '11111111-1234-1234-1234-123456789abc' }
   const result = run({ BUILD_RESULT: response, AFTER_LIST: JSON.stringify([unrelated, finished]) })
   expect(result.code, result.error).toBe(0)
-  expect(result.calls.slice(2)).toEqual(['eas build:list', 'eas build', 'eas build:list'])
+  expect(result.calls).toEqual([...previousReads, 'eas build:list', 'eas build', 'eas build:list'])
   expect(JSON.parse(readFileSync(join(output, 'mobile-release-android.json'), 'utf8')).buildId).toBe(finished.id)
   expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
 })
@@ -626,14 +686,14 @@ test('stage-android stops on uncertain or mismatched recovery without starting a
   ]) {
     const result = run({ BUILD_RESULT: 'truncated JSON', AFTER_LIST: after })
     expect(result.code, after).toBe(1)
-    expect(result.calls.slice(2)).toEqual(['eas build:list', 'eas build', 'eas build:list'])
+    expect(result.calls).toEqual([...previousReads, 'eas build:list', 'eas build', 'eas build:list'])
     expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
     expect(readdirSync(runner)).toEqual([])
   }
   for (const pending of [active, { ...active, appVersion: undefined }, { ...active, status: 'UNKNOWN' }]) {
     const waiting = run({ BEFORE_LIST: JSON.stringify([pending]) })
     expect(waiting.code).toBe(1)
-    expect(waiting.calls.slice(2)).toEqual(['eas build:list'])
+    expect(waiting.calls).toEqual([...previousReads, 'eas build:list'])
     expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
     expect(readdirSync(runner)).toEqual([])
   }
@@ -645,16 +705,120 @@ test('stage-android later attempts only reuse an exact finished build and bind t
     const result = run({ GITHUB_RUN_ATTEMPT: '2', BEFORE_LIST: JSON.stringify(builds) })
     expect(result.code).toBe(1)
     expect(result.error).toContain('Check the original build')
-    expect(result.calls.slice(2)).toEqual(['eas build:list'])
+    expect(result.calls).toEqual([...previousReads, 'eas build:list'])
     expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
     expect(readdirSync(runner)).toEqual([])
   }
   const retry = run({ GITHUB_RUN_ATTEMPT: '3', BEFORE_LIST: JSON.stringify([finished]) })
   expect(retry.code, retry.error).toBe(0)
-  expect(retry.calls.slice(2)).toEqual(['eas build:list'])
+  expect(retry.calls).toEqual([...previousReads, 'eas build:list'])
   expect(JSON.parse(readFileSync(join(output, 'android-build.json'), 'utf8'))).toMatchObject({ run_id: 73, run_attempt: 3 })
   expect(JSON.parse(readFileSync(join(output, 'mobile-release-android.json'), 'utf8')).buildId).toBe(finished.id)
   expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
+})
+
+function androidRetryFixture(legacy = false) {
+  const { run, tag, version, head, releaseFingerprint, finished, previous, release } = androidStageFixture()
+  const asset = legacy ? `echoflow-code-mobile-${version}-${buildId}.apk` : `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${buildId}.apk`
+  const record = {
+    ...delivery, tag, version, commit: head, fingerprint: releaseFingerprint, platform: 'android', destination: 'github-release',
+    asset, sha256: hash(apkBytes),
+    ...(!legacy && {
+      packageName: PRODUCT_IDENTITY.mobilePackage, versionCode: 4, certificateSha256: previous.certificateSha256,
+      size: Buffer.byteLength(apkBytes), downloadUrl: `https://github.com/fixture/repo/releases/download/${tag}/${asset}`,
+    }),
+  }
+  const body = JSON.stringify(record) + '\n'
+  const manifest = { id: 41, name: 'mobile-release-android.json', state: 'uploaded', size: Buffer.byteLength(body), digest: 'sha256:' + hash(body) }
+  const apk = { id: 42, name: asset, state: 'uploaded', size: Buffer.byteLength(apkBytes), digest: 'sha256:' + record.sha256 }
+  const retry = (assets: object[], listed = assets, change: {
+    id?: number, tag_name?: string, draft?: boolean, prerelease?: boolean,
+  } | null = {}) => {
+    const target = { id: 32, tag_name: tag, draft: false, prerelease: false, assets }
+    return run({
+      TARGET: JSON.stringify(target), HISTORY: JSON.stringify([change ? [{ ...target, assets: listed, ...change }] : []]),
+      MANIFEST: body, BEFORE_LIST: JSON.stringify([finished]),
+    }, [])
+  }
+  return { retry, manifest, apk, backups: release.assets.slice(2) }
+}
+
+test.each(['apk', 'manifest'])('ordinary Android retry rejects an invalid published %s before reporting success', kind => {
+  const { retry, manifest, apk } = androidRetryFixture()
+  const [checked, other] = kind === 'apk' ? [apk, manifest] : [manifest, apk]
+  const unexpected: string[] = []
+  for (const [scenario, assets] of Object.entries({
+    replaced: [{ ...checked, digest: 'sha256:' + hash('other bytes') }],
+    unfinished: [{ ...checked, state: 'starter' }],
+    duplicate: [checked, { ...checked, id: 43 }],
+    size: [{ ...checked, size: checked.size + 1 }],
+    missingDigest: [{ ...checked, digest: null }],
+    emptyDigest: [{ ...checked, digest: '' }],
+  })) {
+    const result = retry([other, ...assets])
+    expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
+    if (result.code !== 1) unexpected.push(scenario)
+  }
+  expect(unexpected).toEqual([])
+})
+
+test('ordinary Android retry fails closed when the tag and history disagree about the APK', () => {
+  const { retry, manifest, apk } = androidRetryFixture()
+  const changed = { ...apk, digest: 'sha256:' + hash('replaced') }
+  for (const [target, listed] of [[apk, changed], [changed, apk]] as const) {
+    const result = retry([manifest, target], [manifest, listed])
+    expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
+    expect(result.code).toBe(1)
+  }
+})
+
+test.each([
+  ['became a draft', { draft: true }],
+  ['became a prerelease', { prerelease: true }],
+  ['moved to another tag', { tag_name: 'v0.7.9' }],
+  ['changed release ID', { id: 33 }],
+  ['disappeared', null],
+] as const)('ordinary Android retry rejects a release that %s between reads', (_, change) => {
+  const { retry, manifest, apk } = androidRetryFixture()
+  for (const assets of [[manifest, apk], [apk], []]) {
+    const result = retry(assets, assets, change)
+    expect(result.code).toBe(1)
+    expect(result.error).toContain('Published Android release changed')
+    expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
+  }
+})
+
+test('ordinary Android retry accepts verified current and legacy deliveries alongside unrelated backups', () => {
+  for (const legacy of [false, true]) {
+    const { retry, manifest, apk, backups } = androidRetryFixture(legacy)
+    const result = retry([manifest, ...backups, apk])
+    expect(result.code, result.error).toBe(0)
+    expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
+  }
+})
+
+test('ordinary Android retry refuses to complete a missing manifest when the listed APK has changed', () => {
+  const { retry, apk } = androidRetryFixture()
+  const result = retry([apk], [{ ...apk, digest: 'sha256:' + hash('replacement') }])
+  expect(result.calls.filter(call => call.startsWith('gh release') || call === 'eas build')).toEqual([])
+  expect(result.code).toBe(1)
+})
+
+test('ordinary Android retry only completes a missing manifest for one verified existing APK', () => {
+  const { retry, apk } = androidRetryFixture()
+  for (const assets of [
+    [{ ...apk, state: 'starter' }], [apk, { ...apk, id: 43 }], [{ ...apk, size: apk.size + 1 }],
+    [{ ...apk, digest: null }], [{ ...apk, digest: '' }], [{ ...apk, digest: 'sha256:' + hash('replacement') }],
+  ]) {
+    const result = retry(assets)
+    expect(result.calls.filter(call => call.startsWith('gh release') || call === 'eas build')).toEqual([])
+    expect(result.code).toBe(1)
+  }
+  const recovered = retry([apk])
+  expect(recovered.code, recovered.error).toBe(0)
+  expect(recovered.calls.filter(call => call.startsWith('gh release') || call === 'eas build')).toEqual([
+    expect.stringContaining('/mobile-release-android.json --repo fixture/repo'),
+  ])
 })
 
 test('the production Android runner publishes the verified build descriptor last and restores EAS config', () => {
@@ -662,8 +826,9 @@ test('the production Android runner publishes the verified build descriptor last
     import { appendFileSync, copyFileSync } from 'node:fs'
     import { basename, join } from 'node:path'
     const args = process.argv.slice(2)
-    if (args.includes('--paginate')) console.log('[[]]')
-    else if (args[0] === 'api') console.log(JSON.stringify({ tag_name: 'v1.1.0', draft: false, prerelease: false, assets: [] }))
+    const target = { id: 32, tag_name: 'v1.1.0', draft: false, prerelease: false, assets: [] }
+    if (args.includes('--paginate')) console.log(JSON.stringify([[target]]))
+    else if (args[0] === 'api') console.log(JSON.stringify(target))
     else if (args[1] === 'upload' && !args.includes('--clobber')) {
       appendFileSync(join(process.env.RUNNER_TEMP, 'uploads'), basename(args[3]) + '\\n')
       copyFileSync(args[3], join(process.env.RUNNER_TEMP, basename(args[3])))
@@ -727,11 +892,13 @@ import { basename, join } from 'node:path'
 const dir = process.env.FIXTURE_DIR
 const args = process.argv.slice(2)
 const release = (id, tag, assets) => ({ id, tag_name: tag, draft: false, prerelease: false, assets })
+const assets = process.env.FIXTURE_DIGEST ? [{
+  id: 21, name: '${apkName}', state: 'uploaded', size: readFileSync(join(dir, 'previous.apk')).length, digest: process.env.FIXTURE_DIGEST,
+}] : []
 if (args[0] === 'api' && args.at(-1).endsWith('/releases/tags/v1.1.0')) {
-  const assets = process.env.FIXTURE_DIGEST ? [{ id: 21, name: '${apkName}', digest: process.env.FIXTURE_DIGEST }] : []
   writeSync(1, JSON.stringify(release(2, 'v1.1.0', assets)) + '\n')
 }
-else if (args[0] === 'api' && args.includes('--paginate')) writeSync(1, JSON.stringify([[release(1, 'v1.0.0', [{ id: 11, name: 'mobile-release-android.json' }, { id: 12, name: '${apkName}' }]), release(2, 'v1.1.0', [])]]) + '\n')
+else if (args[0] === 'api' && args.includes('--paginate')) writeSync(1, JSON.stringify([[release(1, 'v1.0.0', [{ id: 11, name: 'mobile-release-android.json' }, { id: 12, name: '${apkName}' }]), release(2, 'v1.1.0', assets)]]) + '\n')
 else if (args[0] === 'api' && args.at(-1).endsWith('/releases/assets/11')) writeSync(1, readFileSync(join(dir, 'previous.json')))
 else if (args[0] === 'release' && args[1] === 'download' && args[2] === 'v1.0.0') copyFileSync(join(dir, 'previous.apk'), join(args[args.indexOf('--dir') + 1], args[args.indexOf('--pattern') + 1]))
 else if (args[0] === 'release' && args[1] === 'upload') { appendFileSync(join(dir, 'uploads.log'), args[2] + ' ' + basename(args[3]) + '\n'); copyFileSync(args[3], join(dir, 'uploaded-' + basename(args[3]))) }
