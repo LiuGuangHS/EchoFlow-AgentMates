@@ -1,9 +1,10 @@
 import { afterAll, expect, spyOn, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../constants/messages.js'
+import { asSessionId } from '../types/ids.js'
 import type { Message } from '../types/message.js'
 import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
@@ -22,7 +23,8 @@ const { __runHeadlessStreamingForTests } = await import('./print.js')
 const { StructuredIO } = await import('./structuredIO.js')
 const { Stream } = await import('../utils/stream.js')
 const { getDefaultAppState } = await import('../state/AppStateStore.js')
-const { clearCommandQueue, getCommandQueue } = await import('../utils/messageQueueManager.js')
+const queue = await import('../utils/messageQueueManager.js')
+const { clearCommandQueue, getCommandQueue } = queue
 const { SDKSessionMessageReceiptSchema } = await import('../entrypoints/sdk/controlSchemas.js')
 const { isPendingSessionMessage, sessionMessageInputSchema, sessionMessageUuid } = await import('../utils/sessionMessageInbox.js')
 const refresh = await import('./computerUseMcpRefresh.js')
@@ -30,9 +32,12 @@ const queryModule = await import('../query.js')
 const queryContext = await import('../utils/queryContext.js')
 const inputProcessing = await import('../utils/processUserInput/processUserInput.js')
 const storage = await import('../utils/sessionStorage.js')
+const { parseJSONL } = await import('../utils/json.js')
 const { createAssistantMessage, createUserMessage } = await import('../utils/messages.js')
 const { deserializeMessagesWithInterruptDetection } = await import('../utils/conversationRecovery.js')
-const { setIsInteractive, getIsInteractive } = await import('../bootstrap/state.js')
+const {
+  setIsInteractive, getIsInteractive, getSessionId, getSessionProjectDir, switchSession,
+} = await import('../bootstrap/state.js')
 const wasInteractive = getIsInteractive()
 setIsInteractive(false)
 afterAll(() => {
@@ -47,7 +52,7 @@ afterAll(() => {
 
 const peer = { subtype: 'enqueue_session_message', message_id: 'stop-queued', sender_session_id: 'peer', text: 'pending work' }
 
-function streamWithHistory(input: AsyncIterable<string>, history: Message[]) {
+function streamWithHistory(input: AsyncIterable<string>, history: Message[], inboxHistoryPath?: string) {
   let state = getDefaultAppState()
   const restored = deserializeMessagesWithInterruptDetection(history)
   return __runHeadlessStreamingForTests(
@@ -55,6 +60,7 @@ function streamWithHistory(input: AsyncIterable<string>, history: Message[]) {
     {}, () => state, update => { state = update(state) }, [],
     { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
     restored.turnInterruptionState,
+    inboxHistoryPath,
   )
 }
 
@@ -172,6 +178,66 @@ test('headless interrupt removes pending peer work and allows an explicit fresh 
   }
 })
 
+function consumedReceipts(transcript: string) {
+  // The history reader rejects an incomplete final line, even if its JSON parses.
+  expect(transcript.endsWith('\n')).toBe(true)
+  return parseJSONL<Record<string, unknown>>(transcript)
+    .filter(row => row.type === 'queue-operation' && row.operation === 'consumed')
+}
+
+async function* fixtureReply() {
+  yield createAssistantMessage({ content: 'fixture reply' })
+  return { reason: 'completed' } as const
+}
+
+const coldRetryTest = 'cold CLI deduplicates an interrupted delivery from its receipt alone'
+const coldSession = originalEnv.TEST_COLD_INBOX_SESSION
+if (coldSession) {
+  test(coldRetryTest, async () => {
+    switchSession(asSessionId(coldSession), process.cwd())
+    process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
+    using enqueue = spyOn(queue, 'enqueue')
+    using query = spyOn(queryModule, 'query').mockImplementation(fixtureReply)
+    const input = new Stream<string>()
+    const output = streamWithHistory(input, [], storage.getTranscriptPath())
+    const request: { message_id: string } = JSON.parse(originalEnv.TEST_COLD_INBOX_REQUEST!)
+    input.enqueue(JSON.stringify({ type: 'control_request', request_id: 'cold', request }) + '\n')
+    input.done()
+    const frames = await Array.fromAsync(output)
+    expect({ enqueues: enqueue.mock.calls.length, queries: query.mock.calls.length })
+      .toEqual({ enqueues: 0, queries: 0 })
+    expect(frames).toEqual([{
+      type: 'control_response',
+      response: {
+        subtype: 'success', request_id: 'cold',
+        response: { message_id: request.message_id, status: 'consumed', duplicate: true },
+      },
+    }])
+  })
+}
+
+function checkColdRetry(receipt: Record<string, unknown>, request: { message_id: string }) {
+  // Exclude the original user row and UUID cache, either of which could mask a lost receipt.
+  const dir = mkdtempSync(join(home, 'cold-'))
+  const path = join(dir, `${getSessionId()}.jsonl`)
+  const transcript = JSON.stringify(receipt) + '\n'
+  writeFileSync(path, transcript)
+  const child = Bun.spawnSync([
+    process.execPath, '--no-env-file', '--no-install', 'test', '--max-concurrency=1', '--timeout=20000',
+    '--preload', join(import.meta.dir, '../../preload.ts'), '-t', coldRetryTest, import.meta.path,
+  ], {
+    cwd: dir,
+    env: createSandboxedTestEnvironment(dir, {
+      TEST_COLD_INBOX_SESSION: getSessionId(),
+      TEST_COLD_INBOX_REQUEST: JSON.stringify(request),
+    }),
+    timeout: 10_000,
+  })
+  expect(child.exitCode, child.stderr.toString() + child.stdout.toString()).toBe(0)
+  expect(child.stderr.toString()).toContain(coldRetryTest)
+  expect(readFileSync(path, 'utf8')).toBe(transcript)
+}
+
 test.each([
   ['interrupt', 'mcp'],
   ['team_plan_pause', 'mcp'],
@@ -219,15 +285,7 @@ test.each([
       }
     }
     const pending = pausePreparation()
-    const query = spyOn(queryModule, 'query').mockImplementation(async function* () {
-      yield createAssistantMessage({ content: 'fixture reply' })
-      return { reason: 'completed' } as const
-    })
-    const output = __runHeadlessStreamingForTests(
-      new StructuredIO(input), [], [], [], [], unexpectedToolCall,
-      {}, () => state, update => { state = update(state) }, [],
-      { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
-    )
+    const query = spyOn(queryModule, 'query').mockImplementation(fixtureReply)
     const messageId = crypto.randomUUID()
     const uuid = sessionMessageUuid(messageId)
     const request = subtype === 'interrupt'
@@ -236,9 +294,8 @@ test.each([
         } }
       : peer
     const send = (frame: unknown) => input.enqueue(JSON.stringify(frame) + '\n')
-    const deliver = (id: string) => send({
-      type: 'control_request', request_id: id, request: { ...request, message_id: messageId, start_if_idle: true },
-    })
+    const delivery = { ...request, message_id: messageId, start_if_idle: true }
+    const deliver = (id: string) => send({ type: 'control_request', request_id: id, request: delivery })
     const results: boolean[] = []
     // Once input hooks can have run, cancellation must not allow the same
     // delivery to run its effects a second time.
@@ -246,7 +303,21 @@ test.each([
     let receipts = 0
     let pendingAtStop: boolean | undefined
     let redelivered = false
+    const previousSession = getSessionId()
+    const previousDir = getSessionProjectDir()
+    const previousPersistence = process.env.TEST_ENABLE_SESSION_PERSISTENCE
+    let transcriptAtAck = ''
     try {
+      if (stage === 'flush') {
+        process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
+        switchSession(asSessionId(crypto.randomUUID()), home)
+        storage.resetProjectForTesting()
+      }
+      const output = __runHeadlessStreamingForTests(
+        new StructuredIO(input), [], [], [], [], unexpectedToolCall,
+        {}, () => state, update => { state = update(state) }, [],
+        { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
+      )
       if (subtype === 'end_session') {
         send({ type: 'user', uuid, message: { role: 'user', content: 'human prompt' } })
       } else {
@@ -275,6 +346,11 @@ test.each([
         }
         if (frame.type === 'system' && frame.subtype === 'session_message_receipt') {
           expect(frame).toMatchObject({ source_uuid: uuid, message_id: messageId, status: 'consumed' })
+          if (stage === 'flush') {
+            // Snapshot synchronously before retry or shutdown can flush another write.
+            transcriptAtAck = readFileSync(storage.getTranscriptPath(), 'utf8')
+            expect(frame).toMatchObject({ session_id: getSessionId(), duplicate: false })
+          }
           receipts++
         }
         if (frame.type === 'result') {
@@ -295,12 +371,27 @@ test.each([
       expect(pending).toHaveBeenCalled()
       expect(query).toHaveBeenCalledTimes(retry && !committed ? 1 : 0)
       expect(receipts).toBe(retry ? 1 : 0)
+      if (stage === 'flush') {
+        expect(pending).toHaveBeenCalledWith(uuid)
+        const receiptsAtAck = consumedReceipts(transcriptAtAck)
+        expect(receiptsAtAck).toHaveLength(1)
+        expect(receiptsAtAck[0]).toMatchObject({ sessionId: getSessionId(), source_uuid: uuid })
+        expect(consumedReceipts(readFileSync(storage.getTranscriptPath(), 'utf8'))).toEqual(receiptsAtAck)
+        checkColdRetry(receiptsAtAck[0]!, delivery)
+      }
     } finally {
       release.resolve()
       input.done()
       clearCommandQueue()
       pending.mockRestore()
       query.mockRestore()
+      if (stage === 'flush') {
+        storage.resetProjectForTesting()
+        storage.clearSessionMessagesCache()
+        switchSession(previousSession, previousDir)
+        if (previousPersistence === undefined) delete process.env.TEST_ENABLE_SESSION_PERSISTENCE
+        else process.env.TEST_ENABLE_SESSION_PERSISTENCE = previousPersistence
+      }
     }
   },
   15_000,
