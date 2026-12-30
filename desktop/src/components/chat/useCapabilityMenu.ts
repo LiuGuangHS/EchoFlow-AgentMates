@@ -218,7 +218,14 @@ export function useCapabilityMenu(options: {
   }, [canArmAgentTeam])
 
   useEffect(() => {
-    if (!open || lean || !isCurrentHost()) return
+    if (!isCurrentHost()) return
+    if (!open || lean) {
+      // Paired connector status is valid only for the opening that fetched it.
+      if (workspace && !workspace.projectRoot) {
+        setData(previous => previous.connectors.length ? { ...previous, connectors: [] } : previous)
+      }
+      return
+    }
     let active = true
     const cwdArg = cwd || undefined
     setRecentSkillIds(readRecentSkills())

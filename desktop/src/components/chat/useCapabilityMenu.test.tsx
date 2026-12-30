@@ -1,11 +1,13 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ConnectorDto } from '@/types/connector'
 import type { NormalizedSkill } from '@/types/market'
 import * as phone from '@/lib/phoneWorkspace'
 import { agentsApi } from '@/api/agents'
 import { endConnection } from '@/api/connectionLifetime'
 import { connectorsApi } from '@/api/connectors'
 import { computerUseApi } from '@/api/computerUse'
+import { workflowsApi } from '@/api/workflows'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY, dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agentTeamsNotice'
 import { useMarketStore } from '@/stores/marketStore'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -20,7 +22,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/api/agents', () => ({ agentsApi: { list: vi.fn().mockResolvedValue({ activeAgents: [], allAgents: [] }) } }))
-vi.mock('@/api/connectors', () => ({ connectorsApi: { list: vi.fn().mockResolvedValue({ items: [] }) } }))
+vi.mock('@/api/connectors', () => ({ connectorsApi: { list: vi.fn().mockResolvedValue({ items: [] }), action: vi.fn() } }))
 vi.mock('@/api/workflows', () => ({ workflowsApi: { list: vi.fn().mockResolvedValue({ workflows: [] }) } }))
 vi.mock('@/api/computerUse', () => ({ computerUseApi: {
   getStatus: vi.fn().mockRejectedValue(new Error('off')),
@@ -415,6 +417,94 @@ it.each(['phone', 'lan'])('only saves workflows for the current session and proj
     await act(async () => {})
   } finally {
     act(() => useSessionStore.setState(useSessionStore.getInitialState(), true))
+    current.mockRestore()
+  }
+})
+
+function connectedCatalog(id: string): { items: ConnectorDto[] } {
+  return { items: [{
+    id, pluginId: id, packageName: id, version: '1', homepage: '',
+    credentialMode: 'shared', platforms: [], supported: true, installed: true, enabled: true,
+    connection: 'connected', runtime: 'ready', status: 'ready',
+  }] }
+}
+
+function renderConnectorMenu() {
+  const composer = handlers()
+  const { result, rerender } = renderHook(({ open, cwd }) => useCapabilityMenu({
+    open, cwd, references: [], handlers: composer,
+  }), { initialProps: { open: true, cwd: '/repo' } })
+  const rows = (key: string) => result.current.sections.flatMap(section => section.items)
+    .find(item => item.key === key)?.children ?? []
+  return { result, rerender, rows }
+}
+
+it.each(['lan', 'remote'])('drops stale connector status after a failed refresh and recovers on %s', async host => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.remote = host === 'remote'
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const list = vi.mocked(connectorsApi.list)
+  list.mockResolvedValueOnce(connectedCatalog('github'))
+  try {
+    const { result, rerender, rows } = renderConnectorMenu()
+    await act(async () => {})
+    expect(rows('connectors')[0]).toMatchObject({ key: 'connector:github', status: 'ok' })
+    const previous = rows('connectors')[0]!.action!
+
+    rerender({ open: false, cwd: '/repo' })
+    list.mockRejectedValueOnce(new Error('offline'))
+    vi.mocked(agentsApi.list).mockResolvedValueOnce({
+      activeAgents: [{ agentType: 'reviewer', source: 'userSettings', isActive: true }], allAgents: [],
+    })
+    vi.mocked(workflowsApi.list).mockResolvedValueOnce({
+      workflows: [{ name: 'audit', description: 'Review changes', source: 'projectSettings' }],
+    })
+    await act(async () => rerender({ open: true, cwd: '/repo' }))
+    expect(rows('connectors')).toEqual([])
+    expect(rows('agents')[0]?.key).toBe('agent:reviewer')
+    expect(rows('workflows')[0]?.key).toBe('workflow:projectSettings:audit')
+    act(() => result.current.onAction(previous))
+    expect(useUIStore.getState().pendingMarketTarget).toBeNull()
+
+    rerender({ open: false, cwd: '/repo' })
+    list.mockResolvedValueOnce(connectedCatalog('notion'))
+    await act(async () => rerender({ open: true, cwd: '/repo' }))
+    expect(rows('connectors').map(row => row.key)).toEqual(['connector:notion', 'connectors:browse'])
+    expect(connectorsApi.action).not.toHaveBeenCalled()
+    expect(mocks.marketInstall).not.toHaveBeenCalled()
+  } finally {
+    current.mockRestore()
+  }
+})
+
+it.each(['reopen', 'project', 'host'])('ignores late connector results after a menu, project or host change (%s)', async change => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const list = vi.mocked(connectorsApi.list)
+  list.mockResolvedValueOnce(connectedCatalog('github'))
+  try {
+    const { rerender, rows } = renderConnectorMenu()
+    await act(async () => {})
+    expect(rows('connectors')[0]?.key).toBe('connector:github')
+
+    let finish!: (catalog: ReturnType<typeof connectedCatalog>) => void
+    list.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    rerender({ open: false, cwd: '/repo' })
+    rerender({ open: true, cwd: '/repo' })
+    expect(rows('connectors')).toEqual([])
+
+    if (change === 'reopen') rerender({ open: false, cwd: '/repo' })
+    if (change === 'host') {
+      const next = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      next.remote = true
+      current.mockReturnValue(next)
+    }
+    list.mockResolvedValueOnce(connectedCatalog('notion'))
+    await act(async () => rerender({ open: true, cwd: change === 'project' ? '/other' : '/repo' }))
+    expect(rows('connectors')[0]?.key).toBe('connector:notion')
+    await act(async () => finish(connectedCatalog('feishu')))
+    expect(rows('connectors').map(row => row.key)).toEqual(['connector:notion', 'connectors:browse'])
+  } finally {
     current.mockRestore()
   }
 })
