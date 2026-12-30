@@ -132,6 +132,7 @@ type Props = {
   disclosureKey?: string
   /** A "locate in chat" jump targets this call: open its run and mark its row. */
   revealToolUseId?: string
+  revealToolMessageId?: string
   /** See ActivityGroup: the phone folds each run into a card. */
   activityPresentation?: 'inline' | 'sheet'
 }
@@ -158,6 +159,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
   isLive = false,
   disclosureKey,
   revealToolUseId,
+  revealToolMessageId,
   activityPresentation = 'inline',
 }: Props) {
   const resolvedSteps = useMemo(() => steps ?? toActivitySteps(toolCalls), [steps, toolCalls])
@@ -193,6 +195,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
             isLive={isLive}
             disclosureKey={disclosureKey}
             revealToolUseId={revealToolUseId}
+            revealToolMessageId={revealToolMessageId}
             activityPresentation={activityPresentation}
           />
         ) : null}
@@ -216,6 +219,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
       isLive={isLive}
       disclosureKey={disclosureKey}
       revealToolUseId={revealToolUseId}
+      revealToolMessageId={revealToolMessageId}
       activityPresentation={activityPresentation}
     />
   )
@@ -238,6 +242,7 @@ function ToolCallGroupContent({
   isLive = false,
   disclosureKey,
   revealToolUseId,
+  revealToolMessageId,
   activityPresentation = 'inline',
 }: ContentProps) {
   const toolCalls = activityStepToolCalls(steps)
@@ -299,6 +304,7 @@ function ToolCallGroupContent({
             showOpenRun={showOpenRun}
             isStreaming={isStreaming}
             revealToolUseId={revealToolUseId}
+            revealToolMessageId={revealToolMessageId}
             activityPresentation={activityPresentation}
           />
         ))}
@@ -364,6 +370,7 @@ function ToolCallGroupContent({
       isLive={isLive}
       disclosureKey={activityKey}
       revealToolUseId={revealToolUseId}
+      revealToolMessageId={revealToolMessageId}
       awaitingToolUseIds={awaitingToolUseIds}
       presentation={activityPresentation}
     />

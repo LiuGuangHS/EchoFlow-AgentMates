@@ -17,6 +17,8 @@ vi.mock('../../api/trajectory', () => ({
 }))
 
 import TrajectoryView from './TrajectoryView'
+import { TrajectoryLinkContext, ViewInTrajectoryButton } from './TrajectoryLinkContext'
+import { findChatRenderIndex } from '../../lib/trajectory/chatTarget'
 import { TrajectoryViewSwitch } from './TrajectoryViewSwitch'
 import { useTeamPlanStore } from '../../stores/teamPlanStore'
 import { endConnection } from '../../api/connectionLifetime'
@@ -65,6 +67,33 @@ function baseRows() {
 function renderView(props: Partial<{ visible: boolean; running: boolean; activityKey: number }> = {}) {
   return render(
     <TrajectoryView sessionId="session-1" visible={props.visible ?? true} running={props.running ?? false} activityKey={props.activityKey ?? 0} />,
+  )
+}
+
+function reusedCall(label: string, start: number) {
+  const parent = row({ id: 'a:' + label, kind: 'assistant', preview: label + ' reply', loc: [[start, start + 10]] })
+  const toolCallId = 'T:' + (label === 'first' ? '1' : '2').repeat(64)
+  const tool = row({
+    id: toolCallId, kind: 'tool', toolUseId: 'shared', toolCallId, toolName: 'Read',
+    inputSummary: label + ' file', parentId: parent.id, loc: [...parent.loc, [start + 10, start + 20]],
+  })
+  const call = {
+    type: 'assistant', uuid: label, message: { content: [
+      { type: 'tool_use', id: 'shared', name: 'Read', input: { file_path: label + ' file' } },
+    ] },
+  }
+  const result = {
+    type: 'user', uuid: label + '-receipt', sourceToolAssistantUUID: label,
+    message: { content: [{ type: 'tool_result', tool_use_id: 'shared', content: label + ' output' }] },
+  }
+  return { parent, tool, call, result }
+}
+
+function renderChatCall(uuid: string) {
+  return render(
+    <TrajectoryLinkContext.Provider value={{ sessionId: 'session-1' }}>
+      <ViewInTrajectoryButton toolUseId="shared" issuerUuid={uuid} />
+    </TrajectoryLinkContext.Provider>,
   )
 }
 
@@ -315,6 +344,151 @@ describe('TrajectoryView', () => {
     await screen.findByText('Build the console')
     act(() => useTrajectoryViewStore.getState().revealInTrajectory('session-1', 't:toolu_1'))
     await waitFor(() => expect(screen.getByRole('option', { selected: true }).dataset.rowId).toBe('t:toolu_1'))
+    expect(useTrajectoryViewStore.getState().nav).toBeNull()
+  })
+
+  it('jumps from a response to its own reused tool and sends only the issuing UUID back to chat', async () => {
+    const first = reusedCall('first', 10)
+    const second = reusedCall('second', 100)
+    getPage.mockResolvedValue(page([first.parent, first.tool, second.parent, second.tool]))
+    getRow.mockImplementation(async (_, rowId) => ({
+      rowId, truncated: false, entries: rowId === second.parent.id ? [second.call] : [second.call, second.result],
+    }))
+    renderView()
+    fireEvent.click(await screen.findByText('second reply'))
+    const panel = within(await screen.findByTestId('trajectory-detail'))
+    fireEvent.click(panel.getByRole('tab', { name: 'Preview' }))
+    fireEvent.click(await panel.findByRole('button', { name: 'Read' }))
+    expect(screen.getByRole('option', { selected: true })).toHaveAttribute('data-row-id', second.tool.id)
+    await panel.findByText('second output')
+    fireEvent.click(panel.getByRole('button', { name: 'Locate in chat' }))
+    const nav = useTrajectoryViewStore.getState().nav
+    if (nav?.to !== 'chat') throw new Error('Missing chat navigation')
+    expect(nav.target).toEqual({ toolUseId: 'shared', uuids: ['second'] })
+    expect(findChatRenderIndex(['first', 'second'].map(uuid => ({
+      kind: 'tool_group', id: uuid, toolCalls: [{ id: uuid + '-block-0', toolUseId: 'shared' }],
+    })), nav.target)).toBe(1)
+  })
+
+  it('keeps looking past a different call on the first page when a restored chat card opens the ledger', async () => {
+    const first = reusedCall('first', 10)
+    const second = reusedCall('second', 100)
+    getPage.mockResolvedValueOnce(page([second.parent, { ...second.tool, id: 't:shared' }], { olderCursor: 'before', historyComplete: false }))
+      .mockResolvedValueOnce(page([first.parent, { ...first.tool, id: 't:shared' }]))
+    getRow.mockImplementation(async (_, rowId) => {
+      const owner = rowId === first.tool.id ? first : second
+      return { rowId, truncated: false, entries: [owner.call, owner.result] }
+    })
+    const chat = renderChatCall('first')
+    fireEvent.click(screen.getByRole('button', { name: 'View in trajectory' }))
+    chat.unmount()
+    renderView()
+    expect(await screen.findByRole('option', { selected: true })).toHaveAttribute('data-row-id', first.tool.id)
+    expect(getPage.mock.calls.map(([, request]) => request?.cursor)).toEqual([undefined, 'before'])
+    expect(await screen.findByText('first output')).toBeInTheDocument()
+    expect(useTrajectoryViewStore.getState().nav).toBeNull()
+  })
+
+  it('loads the launch behind a receipt-only first page before selecting the scoped row', async () => {
+    const { parent, tool, call, result } = reusedCall('first', 10)
+    const receipt = row({
+      id: tool.id, kind: 'tool', toolCallId: tool.toolCallId, toolUseId: 'shared',
+      resultPreview: 'first output', partial: true, loc: [tool.loc[1]!],
+    })
+    getPage.mockResolvedValueOnce(page([receipt], { olderCursor: 'launch', historyComplete: false }))
+      .mockResolvedValueOnce(page([parent, { ...tool, loc: parent.loc }]))
+    getRow.mockResolvedValue({ rowId: tool.id, entries: [call, result], truncated: false })
+    renderChatCall('first')
+    fireEvent.click(screen.getByRole('button', { name: 'View in trajectory' }))
+    renderView()
+    expect(await screen.findByRole('option', { selected: true })).toHaveAttribute('data-row-id', tool.id)
+    expect(getPage.mock.calls.map(([, request]) => request?.cursor)).toEqual([undefined, 'launch'])
+    expect(getRow).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('trajectory-detail')).toHaveTextContent('first output')
+  })
+
+  it.each(['first', undefined])('requires exactly one matching launch for an issuer, received %s twice', async uuid => {
+    const first = reusedCall('first', 10)
+    const second = reusedCall('second', 100)
+    getPage.mockResolvedValue(page([first.parent, first.tool, second.parent, second.tool]))
+    getRow.mockImplementation(async (_, rowId) => ({ rowId, entries: [{ ...first.call, uuid }], truncated: false }))
+    renderChatCall('first')
+    fireEvent.click(screen.getByRole('button', { name: 'View in trajectory' }))
+    renderView()
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    expect(getRow).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('option', { selected: true })).toBeNull()
+    expect(screen.queryByTestId('trajectory-detail')).toBeNull()
+  })
+
+  it('uses the issuing record for repeated tool numbers within one multi-record response', async () => {
+    const first = reusedCall('first', 10)
+    const second = reusedCall('second', 100)
+    const parent = { ...first.parent, loc: [...first.parent.loc, ...second.parent.loc] }
+    getPage.mockResolvedValue(page([parent, first.tool, { ...second.tool, parentId: parent.id }]))
+    getRow.mockImplementation(async (_, rowId) => ({
+      rowId, truncated: false, entries: rowId === parent.id ? [first.call, second.call] : [second.call, second.result],
+    }))
+    renderView()
+    fireEvent.click(await screen.findByText('first reply'))
+    const panel = within(await screen.findByTestId('trajectory-detail'))
+    fireEvent.click(panel.getByRole('tab', { name: 'Preview' }))
+    const links = await panel.findAllByRole('button', { name: 'Read' })
+    fireEvent.click(links[1]!)
+    expect(screen.getByRole('option', { selected: true })).toHaveAttribute('data-row-id', second.tool.id)
+    expect(await panel.findByText('second output')).toBeInTheDocument()
+  })
+
+  it('keeps the selected call when a previously unique id is scoped by an older page', async () => {
+    const first = reusedCall('first', 10)
+    const second = reusedCall('second', 100)
+    getPage.mockResolvedValueOnce(page([second.parent, { ...second.tool, id: 't:shared' }], { olderCursor: 'before', historyComplete: false }))
+      .mockResolvedValueOnce(page([first.parent, { ...first.tool, id: 't:shared' }]))
+    getRow.mockImplementation(async (_, rowId) => ({ rowId, entries: [second.call, second.result], truncated: false }))
+    renderView()
+    fireEvent.click(await screen.findByText('second file'))
+    await screen.findByText('second output')
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier records' }))
+    await screen.findByText('first reply')
+    expect(screen.getByRole('option', { selected: true })).toHaveAttribute('data-row-id', second.tool.id)
+    expect(await screen.findByText('second output')).toBeInTheDocument()
+  })
+
+  it('does not expose a mismatched legacy receipt or offer its chat link', async () => {
+    const first = reusedCall('first', 10)
+    const second = reusedCall('second', 100)
+    const mixed = { ...first.tool, id: 't:shared', toolCallId: undefined, resultPreview: 'second output' }
+    getPage.mockResolvedValue(page([first.parent, mixed]))
+    getRow.mockResolvedValue({ rowId: mixed.id, entries: [first.call, second.result], truncated: false })
+    renderView()
+    fireEvent.click(await screen.findByText('first file'))
+    const panel = within(await screen.findByTestId('trajectory-detail'))
+    await panel.findByText('Not available in this record')
+    expect(panel.queryByText('second output')).toBeNull()
+    expect(panel.queryByRole('button', { name: 'Locate in chat' })).toBeNull()
+    fireEvent.click(panel.getByRole('tab', { name: 'Raw' }))
+    expect(panel.queryByText(/second output/)).toBeNull()
+  })
+
+  it.each(['session', 'host'])('discards an unfinished tool jump on a %s switch', async change => {
+    const first = reusedCall('first', 10)
+    let finish!: (detail: TrajectoryRowDetail) => void
+    const pending = new Promise<TrajectoryRowDetail>(resolve => { finish = resolve })
+    getPage.mockResolvedValueOnce(page([first.parent, first.tool]))
+      .mockResolvedValueOnce(page([row({ id: 'u:other', kind: 'user', preview: 'Other source' })]))
+    getRow.mockReturnValueOnce(pending)
+    const chat = renderChatCall('first')
+    fireEvent.click(screen.getByRole('button', { name: 'View in trajectory' }))
+    chat.unmount()
+    const view = renderView()
+    await waitFor(() => expect(getRow).toHaveBeenCalledTimes(1))
+    if (change === 'host') await act(async () => endConnection())
+    else view.rerender(<TrajectoryView sessionId="session-2" visible running={false} activityKey={0} />)
+    await screen.findByText('Other source')
+    await act(async () => finish({ rowId: first.tool.id, truncated: false, entries: [first.call] }))
+    expect(screen.queryByTestId('trajectory-detail')).toBeNull()
+    expect(screen.queryByRole('option', { selected: true })).toBeNull()
+    expect(getPage).toHaveBeenCalledTimes(2)
     expect(useTrajectoryViewStore.getState().nav).toBeNull()
   })
 

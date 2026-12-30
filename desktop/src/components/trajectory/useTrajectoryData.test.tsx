@@ -19,6 +19,14 @@ const row: TrajectoryRow = {
   id: 'a:reply', kind: 'assistant', turn: 1, ts: '2026-10-04T10:01:00Z', preview: 'reply',
   requestId: 'round', loc: [[10, 50]],
 }
+const legacyCall: TrajectoryRow = {
+  id: 't:shared', kind: 'tool', turn: 1, ts: row.ts, preview: 'Read', toolName: 'Read', toolUseId: 'shared',
+  parentId: 'a:first', inputSummary: 'first', loc: [[10, 20]],
+}
+const legacyReceipt: TrajectoryRow = {
+  id: 't:shared', kind: 'tool', turn: 1, ts: '', preview: '', toolUseId: 'shared',
+  resultPreview: 'done', partial: true, loc: [[60, 70]],
+}
 
 function page(extra: Partial<TrajectoryPage> = {}): TrajectoryPage {
   return {
@@ -38,6 +46,106 @@ describe('trajectory history readers', () => {
     vi.resetAllMocks()
     clearTrajectoryDataCache()
     clearTrajectoryDetailCache()
+  })
+
+  it('keeps a unique UUID-less call and its split receipt on the original detail route', async () => {
+    getPage.mockResolvedValueOnce(page({ rows: [legacyReceipt], olderCursor: 'before', historyComplete: false }))
+      .mockResolvedValueOnce(page({ rows: [legacyCall] }))
+    const view = renderHook(() => useTrajectoryData(options))
+    await waitFor(() => expect(view.result.current.state.olderCursor).toBe('before'))
+    await act(async () => { await view.result.current.loadOlder() })
+    const rows = view.result.current.state.rows
+    expect(rows.size).toBe(1)
+    expect(rows.get('t:shared')).toMatchObject({
+      parentId: 'a:first', inputSummary: 'first', resultPreview: 'done', loc: [[10, 20], [60, 70]],
+    })
+  })
+
+  it('isolates old-server calls across pages and reads their distinct locators through the original id', async () => {
+    const first: TrajectoryRow = { ...legacyCall, resultPreview: 'first result', loc: [[10, 20], [20, 30]] }
+    const second: TrajectoryRow = {
+      ...legacyCall, inputSummary: 'second', parentId: 'a:second', resultPreview: 'second result', loc: [[40, 50], [60, 70]],
+    }
+    getPage.mockResolvedValueOnce(page({ rows: [second], olderCursor: 'before', historyComplete: false }))
+      .mockResolvedValueOnce(page({ rows: [first] }))
+    getRow.mockImplementation(async (_, rowId, loc) => ({
+      rowId, truncated: false, entries: [
+        { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'shared', name: 'Read', input: loc[0]![0] }] } },
+        { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'shared', content: 'done' }] } },
+      ],
+    }))
+    const view = renderHook(() => useTrajectoryData(options))
+    await waitFor(() => expect(view.result.current.state.olderCursor).toBe('before'))
+    await act(async () => { await view.result.current.loadOlder() })
+    const rows = [...view.result.current.state.rows.values()]
+    expect(rows).toHaveLength(2)
+    for (const original of [first, second]) {
+      const selected = rows.find(candidate => candidate.parentId === original.parentId)!
+      expect(selected.loc).toEqual(original.loc)
+      const detail = renderHook(() => useRowDetail(options.sessionId, undefined, selected))
+      await waitFor(() => expect(detail.result.current.status).toBe('ready'))
+      expect(getRow.mock.calls.at(-1)?.slice(0, 3)).toEqual([options.sessionId, 't:shared', original.loc])
+      expect(detail.result.current.value?.entries[0]).toMatchObject({ message: { content: [{ input: original.loc[0]![0] }] } })
+      detail.unmount()
+    }
+    expect(second.id).toBe('t:shared')
+  })
+
+  it('keeps an unowned receipt separate when earlier history reveals two outstanding launches', async () => {
+    const second: TrajectoryRow = { ...legacyCall, loc: [[30, 40]], inputSummary: 'second', parentId: 'a:second' }
+    getPage.mockResolvedValueOnce(page({ rows: [legacyReceipt], olderCursor: 'before', historyComplete: false }))
+      .mockResolvedValueOnce(page({ rows: [second], olderCursor: 'oldest', historyComplete: false }))
+      .mockResolvedValueOnce(page({ rows: [legacyCall] }))
+    const view = renderHook(() => useTrajectoryData(options))
+    await waitFor(() => expect(view.result.current.state.olderCursor).toBe('before'))
+    await act(async () => { await view.result.current.loadOlder() })
+    await act(async () => { await view.result.current.loadOlder() })
+    const rows = [...view.result.current.state.rows.values()]
+    expect(rows).toHaveLength(3)
+    expect(rows.filter(tool => tool.parentId).every(tool => tool.resultPreview === undefined)).toBe(true)
+    expect(rows.find(tool => tool.partial)).toMatchObject({ resultPreview: 'done', loc: legacyReceipt.loc })
+  })
+
+  it('pairs sequential old launches exactly once across repeated polls', async () => {
+    const firstResult: TrajectoryRow = { ...legacyReceipt, loc: [[20, 30]], resultPreview: 'first result' }
+    const second: TrajectoryRow = { ...legacyCall, loc: [[30, 40]], inputSummary: 'second', parentId: 'a:second' }
+    getPage.mockResolvedValueOnce(page({ rows: [legacyCall] }))
+    const view = renderHook((running: boolean) => useTrajectoryData({ ...options, running }), { initialProps: true })
+    await waitFor(() => expect(view.result.current.state.version).toBe(1))
+    for (const piece of [firstResult, second, legacyReceipt, legacyCall, firstResult, second, legacyReceipt]) {
+      getPage.mockResolvedValueOnce(page({ rows: [piece] }))
+      await act(async () => { view.rerender(false) })
+      view.rerender(true)
+    }
+    const rows = [...view.result.current.state.rows.values()]
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatchObject({ inputSummary: 'first', resultPreview: 'first result', loc: [[10, 20], [20, 30]] })
+    expect(rows[1]).toMatchObject({ inputSummary: 'second', resultPreview: 'done', loc: [[30, 40], [60, 70]] })
+  })
+
+  it('rejects an old server row containing more than one same-number launch', async () => {
+    getRow.mockResolvedValueOnce({
+      rowId: legacyCall.id, truncated: false, entries: ['one', 'two'].map(uuid => ({
+        type: 'assistant', uuid, message: { content: [{ type: 'tool_use', name: 'Read', id: 'shared' }] },
+      })),
+    })
+    const view = renderHook(() => useRowDetail(options.sessionId, undefined, { ...legacyCall, loc: [[10, 20], [30, 40]] }))
+    await waitFor(() => expect(view.result.current.status).toBe('error'))
+    expect(view.result.current.value).toBeNull()
+  })
+
+  it.each([
+    { sourceToolAssistantUUID: 'two' }, { agentId: 'other-worker' }, { parent_tool_use_id: 'other-parent' }, { isSidechain: true },
+  ])('rejects a legacy detail with conflicting ownership %o even if its tool id matches', async owner => {
+    getRow.mockResolvedValueOnce({
+      rowId: legacyCall.id, truncated: false, entries: [
+        { type: 'assistant', uuid: 'one', message: { content: [{ type: 'tool_use', name: 'Read', id: 'shared' }] } },
+        { type: 'user', ...owner, message: { content: [{ type: 'tool_result', tool_use_id: 'shared', content: 'other result' }] } },
+      ],
+    })
+    const view = renderHook(() => useRowDetail(options.sessionId, undefined, { ...legacyCall, loc: [[10, 20], [60, 70]] }))
+    await waitFor(() => expect(view.result.current.status).toBe('error'))
+    expect(view.result.current.value).toBeNull()
   })
 
   it('keeps the local summary cache separate and drops snapshots, tool arguments, results and host errors', async () => {

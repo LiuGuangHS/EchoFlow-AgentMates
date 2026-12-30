@@ -7,11 +7,10 @@ export type ChatNavigationTarget = {
   uuids?: string[]
 }
 
-type ToolCallLike = { toolUseId?: string; originalToolUseId?: string }
+type ToolCallLike = { id?: string; transcriptMessageId?: string; toolUseId?: string; originalToolUseId?: string }
 type MessageLike = ToolCallLike & {
   id: string
   type: string
-  transcriptMessageId?: string
   requestId?: string
   permissionRequestId?: string
   requestInstanceId?: string
@@ -23,8 +22,15 @@ export type ChatRenderItemLike =
   | { kind: 'tool_group'; id: string; toolCalls: readonly ToolCallLike[] }
   | { kind: 'team_card'; id: string; coordinationToolCalls: readonly ToolCallLike[] }
 
-function findToolUse(calls: readonly ToolCallLike[], toolUseId: string): ToolCallLike | undefined {
-  return calls.find((call) => call.toolUseId === toolUseId || call.originalToolUseId === toolUseId)
+export function toolIssuerUuid(call: ToolCallLike): string | undefined {
+  // mapHistoryMessagesToUiMessages renders each assistant block separately.
+  // Locally generated ids from a live stream are not transcript addresses.
+  return call.transcriptMessageId ?? call.id?.match(/^(.+)-block-\d+$/)?.[1]
+}
+
+function issuedBy(call: ToolCallLike, uuids: ReadonlySet<string>): boolean {
+  const issuer = toolIssuerUuid(call) ?? call.id
+  return !!issuer && uuids.has(issuer)
 }
 
 /**
@@ -35,6 +41,8 @@ function findToolUse(calls: readonly ToolCallLike[], toolUseId: string): ToolCal
  */
 export type ChatRenderTarget = {
   index: number
+  /** The individual chat anchor when the same rendered tool id occurs twice in a group. */
+  toolMessageId?: string
   /** The matched call's rendered `toolUseId` (not necessarily the requested original id). */
   toolUseId?: string
 }
@@ -51,18 +59,32 @@ export function findChatRenderTarget(items: readonly ChatRenderItemLike[], targe
     })
     return { index }
   }
+  const uuids = new Set(target.uuids ?? [])
   if (toolUseId) {
+    let found: ChatRenderTarget | undefined
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index]!
-      const call = item.kind === 'tool_group'
-        ? findToolUse(item.toolCalls, toolUseId)
+      const calls = item.kind === 'tool_group'
+        ? item.toolCalls
         : item.kind === 'team_card'
-          ? findToolUse(item.coordinationToolCalls, toolUseId)
-          : item.message.type === 'tool_use' ? findToolUse([item.message], toolUseId) : undefined
-      if (call) return { index, toolUseId: call.toolUseId }
+          ? item.coordinationToolCalls
+          : item.message.type === 'tool_use' ? [item.message] : []
+      for (const call of calls) {
+        if (call.toolUseId !== toolUseId && call.originalToolUseId !== toolUseId) continue
+        if (uuids.size && !issuedBy(call, uuids)) continue
+        if (found) return { index: -1 }
+        if (calls.some(other => other !== call && other.toolUseId === call.toolUseId)) {
+          if (item.kind !== 'tool_group' || !call.id || calls.some(other => other !== call && other.id === call.id)) {
+            return { index: -1 }
+          }
+          found = { index, toolUseId: call.toolUseId, toolMessageId: call.id }
+        } else {
+          found = { index, toolUseId: call.toolUseId }
+        }
+      }
     }
+    if (found) return found
   }
-  const uuids = new Set(target.uuids ?? [])
   if (!uuids.size) return { index: -1 }
   return {
     index: items.findIndex((item) => item.kind === 'message' && (

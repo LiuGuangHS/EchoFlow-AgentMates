@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
 import { disclosureKeyFor, getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
+import { toolIssuerUuid } from '../../lib/trajectory/chatTarget'
 import { Check, ChevronRight, CirclePause, CircleStop, CircleX } from 'lucide-react'
 import { Badge } from '@/components/ui/Badge'
 import { Spinner } from '@/components/ui/Spinner'
@@ -48,6 +49,7 @@ type Props = {
    * row is marked while the jump's highlight lasts.
    */
   revealToolUseId?: string
+  revealToolMessageId?: string
   /** Calls whose permission prompt is waiting on the user. */
   awaitingToolUseIds?: ReadonlySet<string>
   /**
@@ -218,6 +220,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   isLive = false,
   disclosureKey,
   revealToolUseId,
+  revealToolMessageId,
   awaitingToolUseIds,
   presentation = 'inline',
 }: Props) {
@@ -235,12 +238,15 @@ export const ActivityGroup = memo(function ActivityGroup({
   }
 
   const toolCalls = useMemo(() => activityStepToolCalls(steps), [steps])
-  const revealsHere = revealToolUseId !== undefined && toolCalls.some((toolCall) => toolCall.toolUseId === revealToolUseId)
+  const reveal = revealToolUseId === undefined ? undefined : toolCalls.find(call =>
+    call.toolUseId === revealToolUseId && (!revealToolMessageId || call.id === revealToolMessageId),
+  )
+  const revealsHere = reveal !== undefined
   useEffect(() => {
     if (revealsHere) setPinnedCollapsed(false)
     // Pin once per request; `setPinnedCollapsed` is recreated every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [revealsHere, revealToolUseId])
+  }, [revealsHere, revealToolUseId, revealToolMessageId])
   const hasActiveThinking = Boolean(activeThinkingId) && steps.some(
     (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
   )
@@ -263,7 +269,7 @@ export const ActivityGroup = memo(function ActivityGroup({
     sessionId,
     resultMap,
     childToolCallsByParent,
-    revealToolUseId,
+    revealToolMessageId: reveal?.id,
     awaitingToolUseIds,
     live: showsProgress,
   }
@@ -444,7 +450,7 @@ type ActivityToolRowProps = {
   toolCall: ToolCall
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
-  revealToolUseId?: string
+  revealToolMessageId?: string
   awaitingToolUseIds?: ReadonlySet<string>
   /** The run is still being written to, so a resultless call is executing. */
   live?: boolean
@@ -481,7 +487,7 @@ export const ActivityToolRow = memo(function ActivityToolRow({
   toolCall,
   resultMap,
   childToolCallsByParent,
-  revealToolUseId,
+  revealToolMessageId,
   awaitingToolUseIds,
   live = false,
 }: ActivityToolRowProps) {
@@ -506,7 +512,8 @@ export const ActivityToolRow = memo(function ActivityToolRow({
         partialInput={toolCall.partialInput}
         durationMs={toolCallDurationMs(toolCall, result)}
         toolUseId={toolCall.parentToolUseId ? undefined : toolCall.toolUseId}
-        navigationHighlighted={revealToolUseId !== undefined && toolCall.toolUseId === revealToolUseId}
+        issuerUuid={toolIssuerUuid(toolCall)}
+        navigationHighlighted={toolCall.id === revealToolMessageId}
         awaitingApproval={!stopped && !result && isAwaiting(toolCall, awaitingToolUseIds)}
         running={live && !result && toolCall.status !== 'stopped'}
       />
@@ -531,6 +538,6 @@ export const ActivityToolRow = memo(function ActivityToolRow({
   prev.sessionId === next.sessionId &&
   prev.toolCall === next.toolCall &&
   prev.live === next.live &&
-  prev.revealToolUseId === next.revealToolUseId &&
+  prev.revealToolMessageId === next.revealToolMessageId &&
   sameRowInputs(next.toolCall, prev, next)
 ))

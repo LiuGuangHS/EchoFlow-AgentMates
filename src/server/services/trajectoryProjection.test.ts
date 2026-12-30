@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   attachmentPreview,
   isRealUserPrompt,
@@ -10,6 +13,7 @@ import {
   type ProjectionEntry,
 } from './trajectoryProjection.js'
 import { formatSessionCollaborationPrompt } from '../../utils/sessionCollaborationEnvelope.js'
+import { projectPhoneTrajectory } from '../../shared/trajectory.js'
 import type { TrajectoryRow } from './trajectoryTypes.js'
 
 function page(records: Record<string, unknown>[], start = 0): ProjectionEntry[] {
@@ -249,6 +253,156 @@ describe('projectTrajectoryRows', () => {
     expect(rows[0]!.preview.startsWith('a b word')).toBe(true)
     expect(rows[0]!.preview.length).toBeLessThanOrEqual(512)
     expect(attachmentPreview({ type: 'deferred_tools_delta', addedNames: ['A', 'B'], removedNames: ['C'] })).toBe('+A, B -C')
+  })
+})
+
+describe('reused trajectory tool ids', () => {
+  const options = { turnBase: 0, skipSidechain: true }
+  const call = (description: string) => ({ type: 'tool_use', id: 'Agent:0', name: 'Agent', input: { description } })
+  const result = (content: string, is_error = false) => ({ type: 'tool_result', tool_use_id: 'Agent:0', content, is_error })
+  const tools = (entries: ProjectionEntry[]) => projectTrajectoryRows(entries, options).filter(row => row.kind === 'tool')
+
+  it('keeps interleaved receipts on the issuing block, including a reused response id and a split page', () => {
+    const entries = page([
+      assistant('a-01', 'reply', [{ type: 'thinking', thinking: 'planning' }]),
+      assistant('a-02', 'reply', [call('private A')]),
+      assistant('b-03', 'reply', [call('private B')], { requestId: 'other' }),
+      user('r-04', [result('private result B')], { sourceToolAssistantUUID: 'b-03', toolUseResult: { agentId: 'child-b' } }),
+      user('r-05', [result('private result A', true)], { sourceToolAssistantUUID: 'a-02', toolUseResult: { agentId: 'child-a' } }),
+    ])
+    const rows = projectTrajectoryRows(entries, options)
+    const responses = rows.filter(row => row.kind === 'assistant')
+    const calls = rows.filter(row => row.kind === 'tool')
+    expect(responses.map(row => row.loc.length)).toEqual([2, 1])
+    expect(calls.map(row => [row.parentId, row.inputSummary, row.resultPreview, row.agentId, row.isError])).toEqual([
+      [responses[0]!.id, 'private A', 'private result A', 'child-a', true],
+      [responses[1]!.id, 'private B', 'private result B', 'child-b', undefined],
+    ])
+    expect(calls.map(row => row.loc.map(([start]) => start))).toEqual([
+      [entries[1]!.byteStart, entries[4]!.byteStart],
+      [entries[2]!.byteStart, entries[3]!.byteStart],
+    ])
+    expect(new Set(calls.map(row => row.id)).size).toBe(2)
+    expect(calls.map(row => row.toolUseId)).toEqual(['Agent:0', 'Agent:0'])
+    expect(tools(entries.slice(0, 3)).map(row => row.id)).toEqual(calls.map(row => row.id))
+    expect(tools(entries.slice(3)).map(row => [row.id, row.partial])).toEqual([[calls[1]!.id, true], [calls[0]!.id, true]])
+    const phone = projectPhoneTrajectory({
+      rows, olderCursor: null, tailToken: '', turnBase: 0, historyComplete: true, omittedOversizedEntries: 0,
+    })
+    expect(JSON.stringify(phone)).not.toMatch(/private|child-|a-02|b-03/)
+  })
+
+  it('leaves an off-page receipt separate and avoids guessing between outstanding legacy calls', () => {
+    const entries = page([
+      assistant('a-01', 'first', [call('local')]),
+      user('r-02', [result('older')], { sourceToolAssistantUUID: 'off-page', parentUuid: 'a-01' }),
+      user('r-03', [result('local result')], { sourceToolAssistantUUID: 'a-01' }),
+    ], 4096)
+    expect(tools(entries).map(row => [row.inputSummary, row.resultPreview, row.partial])).toEqual([
+      ['local', 'local result', undefined], [undefined, 'older', true],
+    ])
+
+    const legacy = tools(page([
+      assistant('a-01', 'first', [call('A')], { uuid: undefined }),
+      assistant('a-02', 'second', [call('B')], { uuid: undefined }),
+      user('r-03', [result('unknown')], { uuid: undefined }),
+      user('r-04', [result('also unknown')], { uuid: undefined }),
+    ]))
+    expect(legacy.map(row => [row.inputSummary, row.resultPreview, row.partial])).toEqual([
+      ['A', undefined, undefined], ['B', undefined, undefined],
+      [undefined, 'unknown', true], [undefined, 'also unknown', true],
+    ])
+    expect(new Set(legacy.map(row => row.id)).size).toBe(4)
+  })
+
+  it('preserves unambiguous legacy pairs and keeps sidechain results out of the main ledger', () => {
+    const entries = page([
+      assistant('a-01', 'first', [call('A')], { uuid: undefined }),
+      user('r-02', [result('first')], { uuid: undefined }),
+      assistant('a-03', 'second', [call('B')], { uuid: undefined }),
+      user('r-04', [result('side')], { isSidechain: true, agentId: 'other' }),
+      user('r-05', [result('second')], { uuid: undefined }),
+    ])
+    expect(tools(entries).map(row => [row.inputSummary, row.resultPreview, row.loc.length])).toEqual([
+      ['A', 'first', 2], ['B', 'second', 2],
+    ])
+    const side = projectTrajectoryRows(entries, { ...options, skipSidechain: false }).filter(row => row.kind === 'tool')
+    expect(side.map(row => [row.inputSummary, row.resultPreview])).toEqual([
+      ['A', 'first'], ['B', 'second'], [undefined, 'side'],
+    ])
+  })
+
+  it('separates sibling blocks of one reply and scopes oversized receipts to their subagent', () => {
+    const scope = { isSidechain: true, agentId: 'owner' }
+    const entries = page([
+      assistant('a-01', 'same', [call('A')], scope),
+      assistant('a-02', 'same', [call('B')], scope),
+      user('r-03', [result('unknown')], { ...scope, parentUuid: 'a-02' }),
+      user('r-04', [result('normal')], { ...scope, sourceToolAssistantUUID: 'a-01' }),
+    ])
+    const head = '{"isSidechain":true,"agentId":"owner","sourceToolAssistantUUID":"a-02","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"Agent:0","content":"...'
+    entries.push({ entry: oversizedProjectionEntry(head), byteStart: 4000, byteEnd: 9904000, oversizedBytes: 9900000 })
+    expect(tools(entries)).toEqual([])
+    const rows = projectTrajectoryRows(entries, { ...options, skipSidechain: false })
+    expect(rows.filter(row => row.kind === 'assistant')).toHaveLength(1)
+    expect(rows.filter(row => row.kind === 'tool').map(row =>
+      [row.parentId, row.inputSummary, row.resultPreview, row.resultOmittedBytes])).toEqual([
+      ['a:same', 'A', 'normal', undefined], ['a:same', 'B', undefined, 9900000],
+      [undefined, undefined, 'unknown', undefined],
+    ])
+  })
+
+  it('avoids sharing a structured child id among multiple receipts on one record', () => {
+    const rows = tools(page([
+      user('u-01', [result('agentId: child-a'), { ...result('other'), tool_use_id: 'Agent:1' }], {
+        toolUseResult: { agentId: 'unattributed' },
+      }),
+    ]))
+    expect(rows.map(row => row.agentId)).toEqual(['child-a', undefined])
+  })
+
+  it('checks the issuing call across all detail ranges and rejects sidechain locators on main', async () => {
+    const { getTrajectoryPage, getTrajectoryRowDetail, resetTrajectoryCachesForTests } = await import('./trajectoryService.js')
+    const config = await mkdtemp(join(tmpdir(), 'trajectory-owner-'))
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    const session = '11111111-2222-4333-8444-555555555555'
+    const dir = join(config, 'projects', '-tmp-trajectory-owner')
+    const entries = page([
+      assistant('a-01', 'first', [call('A')]),
+      assistant('a-02', 'second', [call('B')]),
+      user('r-03', [result('B result')], { sourceToolAssistantUUID: 'a-02' }),
+      user('r-04', [result('A result')], { sourceToolAssistantUUID: 'a-01' }),
+      user('r-05', [result('other')], { isSidechain: true }),
+      assistant('a-06', 'legacy-a', [call('legacy A')], { uuid: undefined }),
+      user('r-07', [result('legacy result A')], { uuid: undefined }),
+      assistant('a-08', 'legacy-b', [call('legacy B')], { uuid: undefined }),
+      user('r-09', [result('legacy result B')], { uuid: undefined }),
+    ])
+    const loc = (index: number) => [entries[index]!.byteStart, entries[index]!.byteEnd].join('-')
+    const mismatch = { statusCode: 409, code: 'TRAJECTORY_ROW_MISMATCH' }
+    try {
+      process.env.CLAUDE_CONFIG_DIR = config
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, session + '.jsonl'), entries.map(item => JSON.stringify(item.entry) + '\n').join(''))
+      await expect(getTrajectoryRowDetail(session, 'T:Agent:0', loc(0))).rejects.toMatchObject({ statusCode: 400 })
+      await expect(getTrajectoryRowDetail(session, 't:Agent:0', [loc(1), loc(3)].join(','))).rejects.toMatchObject(mismatch)
+      await expect(getTrajectoryRowDetail(session, 't:Agent:0', [loc(0), loc(1)].join(','))).rejects.toMatchObject(mismatch)
+      await expect(getTrajectoryRowDetail(session, 't:Agent:0', loc(4))).rejects.toMatchObject(mismatch)
+      const { rows } = await getTrajectoryPage(session)
+      const [first, second, legacy] = rows.filter(row => row.kind === 'tool')
+      const detail = (row: TrajectoryRow) => getTrajectoryRowDetail(session, row.id, row.loc.map(range => range.join('-')).join(','))
+      expect((await detail(first!)).entries.map(entry => entry.uuid)).toEqual(['a-01', 'r-04'])
+      expect((await detail(second!)).entries.map(entry => entry.uuid)).toEqual(['a-02', 'r-03'])
+      await expect(getTrajectoryRowDetail(session, first!.id, [loc(1), loc(2)].join(','))).rejects.toMatchObject(mismatch)
+      expect((await detail(legacy!)).entries).toEqual([entries[5]!.entry, entries[6]!.entry])
+      await expect(getTrajectoryRowDetail(session, first!.id, [loc(0), loc(6)].join(','))).rejects.toMatchObject(mismatch)
+      await expect(getTrajectoryRowDetail(session, legacy!.id, [loc(5), loc(8)].join(','))).rejects.toMatchObject(mismatch)
+    } finally {
+      resetTrajectoryCachesForTests()
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+      await rm(config, { recursive: true, force: true })
+    }
   })
 })
 

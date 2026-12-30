@@ -1531,6 +1531,38 @@ describe('MessageList nested tool calls', () => {
     expect(container.querySelector('.chat-render-item--navigation-target')).toBeNull()
   })
 
+  it('opens and aligns only the second call when a folded group reuses a tool id', async () => {
+    const messages: UIMessage[] = [
+      { id: 'ask', type: 'user_text', content: 'Inspect', timestamp: 1 },
+      { id: 'one-block-0', type: 'tool_use', toolName: 'Read', toolUseId: 'read', input: { file_path: '/a' }, timestamp: 2 },
+      { id: 'one-result', type: 'tool_result', toolUseId: 'read', content: 'a', isError: false, timestamp: 3 },
+      { id: 'two-block-1', type: 'tool_use', toolName: 'Read', toolUseId: 'read', input: { file_path: '/b' }, timestamp: 4 },
+      { id: 'two-result', type: 'tool_result', toolUseId: 'read', content: 'b', isError: false, timestamp: 5 },
+      { id: 'answer', type: 'assistant_text', content: 'Done.', timestamp: 6 },
+    ]
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const { container } = render(<MessageList />)
+    const measured: string[] = []
+    const realRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.toolUseId === 'read') {
+        measured.push(this.closest('[data-chat-anchor-id]')!.getAttribute('data-chat-anchor-id')!)
+      }
+      return realRect.call(this)
+    })
+    expect(screen.getByTestId('activity-group')).toHaveAttribute('data-expanded', 'false')
+    act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { toolUseId: 'read' }))
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    expect(screen.getByTestId('activity-group')).toHaveAttribute('data-expanded', 'false')
+    act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { toolUseId: 'read', uuids: ['two'] }))
+    await waitFor(() => expect(measured).toContain('two-block-1'))
+    expect(measured).not.toContain('one-block-0')
+    const marks = container.querySelectorAll('.chat-tool-navigation-target')
+    expect(marks).toHaveLength(1)
+    expect(marks[0]!.closest('[data-chat-anchor-id]')).toHaveAttribute('data-chat-anchor-id', 'two-block-1')
+  })
+
   it('opens a folded run onto the tool call a trajectory row locates, and marks that row', async () => {
     // Regression: the jump only scrolled to the run and tinted it, but a settled
     // run is folded to its summary line, so the call it was about stayed hidden.

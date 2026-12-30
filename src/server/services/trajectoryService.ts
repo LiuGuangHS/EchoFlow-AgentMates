@@ -22,12 +22,15 @@ import {
 import { normalizeTranscriptRole } from './sessionMetadataReader.js'
 import { sessionService } from './sessionService.js'
 import {
+  createTrajectoryToolKey,
   isProjectionSkipped,
   isRealUserPrompt,
   oversizedProjectionEntry,
   projectTrajectoryRecords,
+  scopedTrajectoryToolId,
   SESSION_MESSAGE_META_MARKER,
   START_TS_LOOKBACK,
+  type IndexedToolCall,
   type ProjectionEntry,
 } from './trajectoryProjection.js'
 import type {
@@ -55,12 +58,13 @@ export const TRAJECTORY_COST_STRING_CHARS = 2048
 const TRAJECTORY_COST_NODES = 20_000
 const TURN_CHECKPOINT_PROMPTS = 256
 const TURN_CHECKPOINT_BYTES = 4 * 1024 * 1024
+const MAX_INDEXED_TOOL_IDS = 16_384
 const ANCHOR_BYTES = 4096
 const CACHE_FILES = 8
 const SNAPSHOT_ROWS_PER_SCOPE = 2000
 const SNAPSHOT_BLOB_RE = /^[0-9a-f]{16}$/
 const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
-const ROW_ID_RE = /^([ucmatr]):(.{1,1024})$/s
+const ROW_ID_RE = /^([ucmatrT]):(.{1,1024})$/s
 const AGENT_METADATA_FILES = 4096
 const AGENT_METADATA_BYTES = 64 * 1024
 
@@ -219,6 +223,7 @@ type TurnIndex = {
   total: number
   /** `[lineStartOffset, promptsBefore]`, ascending; always starts with [0, 0]. */
   checkpoints: Array<[number, number]>
+  toolCalls: Map<string, IndexedToolCall>
   tooLarge?: boolean
 }
 
@@ -232,18 +237,52 @@ function parseTranscriptRecord(bytes: Buffer): Record<string, unknown> | null {
 const USER_TYPE_MARKER = Buffer.from('"user"')
 const META_MARKER = Buffer.from('"isMeta":true')
 const SESSION_MESSAGE_MARKER = Buffer.from(SESSION_MESSAGE_META_MARKER)
+const TOOL_USE_MARKER = Buffer.from('"tool_use"')
 
-function lineIsPrompt(bytes: Buffer | null, skipSidechain: boolean): boolean {
+// Legacy receipts and launch files lack an issuing UUID. Reuse the incremental
+// turn scan to catch collisions outside the requested page, retaining no bodies.
+function indexToolCalls(index: TurnIndex, entry: Record<string, unknown>, start: number) {
+  const message = entry.message as Record<string, unknown> | undefined
+  if (!Array.isArray(message?.content)) return
+  for (const block of message.content) {
+    if (entry.type === 'user' && block?.type === 'tool_result') {
+      const call = index.toolCalls.get(block.tool_use_id)
+      if (call?.pending !== undefined && (entry.sourceToolAssistantUUID == null || entry.sourceToolAssistantUUID === call.pending)) {
+        index.toolCalls.set(block.tool_use_id, { ...call, pending: undefined })
+      }
+      continue
+    }
+    if (entry.type !== 'assistant' || block?.type !== 'tool_use') continue
+    const id = str(block.id)
+    if (!id || id.length > 1024) continue
+    const previous = index.toolCalls.get(id)
+    if (!previous && index.toolCalls.size >= MAX_INDEXED_TOOL_IDS) continue
+    const uuid = str(entry.uuid)
+    index.toolCalls.set(id, {
+      first: previous?.first ?? start,
+      reused: !!previous,
+      pending: uuid && uuid.length <= 128 ? uuid : start,
+      overlap: previous?.overlap ?? (previous?.pending !== undefined ? start : undefined),
+    })
+  }
+}
+
+function readIndexEntry(bytes: Buffer | null, skipSidechain: boolean, includeTools = false) {
   // Legacy JSON may include whitespace around the separator. Check the
   // candidate's type and role after parsing, including delivered messages.
-  if (!bytes || !bytes.includes(USER_TYPE_MARKER) || (bytes.includes(META_MARKER) && !bytes.includes(SESSION_MESSAGE_MARKER))) return false
+  if (!bytes) return null
+  const user = bytes.includes(USER_TYPE_MARKER) && (!bytes.includes(META_MARKER) || bytes.includes(SESSION_MESSAGE_MARKER))
+  if (!user && !(includeTools && bytes.includes(TOOL_USE_MARKER))) return null
   const entry = parseTranscriptRecord(bytes)
-  return entry !== null && !isProjectionSkipped(entry, skipSidechain) && isRealUserPrompt(entry)
+  return entry && !isProjectionSkipped(entry, skipSidechain) ? entry : null
 }
 
 async function countPrompts(handle: FileHandle, start: number, end: number, skipSidechain: boolean, signal?: AbortSignal): Promise<number> {
   let count = 0
-  await scanLines(handle, start, end, (_s, _e, bytes) => { if (lineIsPrompt(bytes, skipSidechain)) count++ }, signal)
+  await scanLines(handle, start, end, (_s, _e, bytes) => {
+    const entry = readIndexEntry(bytes, skipSidechain)
+    if (entry && isRealUserPrompt(entry)) count++
+  }, signal)
   return count
 }
 
@@ -264,21 +303,27 @@ async function refreshTurnIndex(filePath: string, skipSidechain: boolean, signal
         if (!valid) { turnIndexes.delete(key); index = undefined }
       }
       if (index?.tooLarge) return null
-      const base: TurnIndex = index ?? { dev, ino, scannedTo: 0, prefixLength: 0, prefixHash: '', boundaryHash: '', total: 0, checkpoints: [[0, 0]] }
+      const base: TurnIndex = index ?? {
+        dev, ino, scannedTo: 0, prefixLength: 0, prefixHash: '', boundaryHash: '',
+        total: 0, checkpoints: [[0, 0]], toolCalls: new Map(),
+      }
       if (size - base.scannedTo > TURN_INDEX_MAX_SCAN_BYTES) {
         turnIndexes.set(key, { ...base, tooLarge: true })
         return null
       }
       if (size > base.scannedTo) {
         // Work on a copy; only a completed scan replaces the cached index.
-        const next: TurnIndex = { ...base, checkpoints: [...base.checkpoints] }
+        const next: TurnIndex = { ...base, checkpoints: [...base.checkpoints], toolCalls: new Map(base.toolCalls) }
         let [lastCheckpointOffset, lastCheckpointTotal] = next.checkpoints[next.checkpoints.length - 1]!
         next.scannedTo = await scanLines(handle, base.scannedTo, size, (lineStart, _end, bytes) => {
           if (next.total - lastCheckpointTotal >= TURN_CHECKPOINT_PROMPTS || lineStart - lastCheckpointOffset >= TURN_CHECKPOINT_BYTES) {
             next.checkpoints.push([lineStart, next.total])
             lastCheckpointOffset = lineStart; lastCheckpointTotal = next.total
           }
-          if (lineIsPrompt(bytes, skipSidechain)) next.total++
+          const entry = readIndexEntry(bytes, skipSidechain, true)
+          if (!entry) return
+          if (isRealUserPrompt(entry)) next.total++
+          indexToolCalls(next, entry, lineStart)
         }, signal)
         next.prefixLength = Math.min(ANCHOR_BYTES, next.scannedTo)
         next.prefixHash = await hashRange(handle, 0, next.prefixLength, signal)
@@ -299,14 +344,20 @@ async function refreshTurnIndex(filePath: string, skipSidechain: boolean, signal
  * line start. Null when the file is too large to index within budget.
  */
 export async function turnsBefore(filePath: string, byteOffset: number, signal?: AbortSignal, options: { skipSidechain?: boolean } = {}): Promise<number | null> {
-  const skipSidechain = options.skipSidechain ?? true
+  const { turnBase } = await trajectoryPosition(filePath, byteOffset, options.skipSidechain ?? true, signal)
+  return turnBase
+}
+
+async function trajectoryPosition(filePath: string, byteOffset: number, skipSidechain: boolean, signal?: AbortSignal) {
   return withHistoryReadBudget(signal, async () => {
     const index = await refreshTurnIndex(filePath, skipSidechain, signal)
-    if (!index) return null
+    if (!index) return { turnBase: null, toolCalls: undefined }
+    const { toolCalls } = index
     const handle = await open(filePath, 'r')
     try {
       if (byteOffset >= index.scannedTo) {
-        return index.total + (byteOffset > index.scannedTo ? await countPrompts(handle, index.scannedTo, byteOffset, skipSidechain, signal) : 0)
+        const extra = byteOffset > index.scannedTo ? await countPrompts(handle, index.scannedTo, byteOffset, skipSidechain, signal) : 0
+        return { turnBase: index.total + extra, toolCalls }
       }
       let low = 0
       let high = index.checkpoints.length - 1
@@ -316,7 +367,8 @@ export async function turnsBefore(filePath: string, byteOffset: number, signal?:
         else high = mid - 1
       }
       const [offset, before] = index.checkpoints[low]!
-      return before + await countPrompts(handle, offset, byteOffset, skipSidechain, signal)
+      const turnBase = before + await countPrompts(handle, offset, byteOffset, skipSidechain, signal)
+      return { turnBase, toolCalls }
     } finally { await handle.close() }
   }, 'metadata')
 }
@@ -627,9 +679,15 @@ async function precedingTimestamps(filePath: string, offset: number, skipSidecha
 
 // Running Agent/Task calls have no result to carry the child id. Read launch
 // metadata once per page, matching the parent as well as the tool id.
-async function attachAgentIds(source: Source, rows: TrajectoryRow[], signal?: AbortSignal): Promise<void> {
-  const pending = rows.filter(row => row.kind === 'tool' && !row.agentId && row.toolUseId &&
-    (row.toolName === 'Agent' || row.toolName === 'Task'))
+async function attachAgentIds(
+  source: Source, rows: TrajectoryRow[], toolCalls: ReadonlyMap<string, IndexedToolCall> | undefined, signal?: AbortSignal,
+): Promise<void> {
+  if (!toolCalls?.size) return
+  const pending = rows.filter(row => {
+    if (row.kind !== 'tool' || row.agentId || !row.toolUseId || (row.toolName !== 'Agent' && row.toolName !== 'Task')) return false
+    const call = toolCalls.get(row.toolUseId)
+    return call && !call.reused && call.first === row.loc[0]?.[0]
+  })
   if (!pending.length) return
   const directory = path.join(path.dirname(source.sidecarPath), 'subagents')
   const candidates = new Map<string, Array<{ id: string; owner?: string }>>()
@@ -683,6 +741,7 @@ async function attachAgentIds(source: Source, rows: TrajectoryRow[], signal?: Ab
     else if (owner && complete && matches.length === 1 && matches[0]!.owner === undefined) {
       row.agentId = matches[0]!.id
     }
+    if (row.agentId) row.agentIdFromMetadata = true
   }
 }
 
@@ -718,14 +777,14 @@ export async function getTrajectoryPage(
   const { page } = result
   const { entries, represented } = withOversized(result.entries, result.oversized)
   const firstOffset = entries[0]?.byteStart ?? Number(page.sourceVersion.split(':')[2] ?? 0)
-  const [turnBase, preceding] = await Promise.all([
-    turnsBefore(source.filePath, firstOffset, signal, { skipSidechain: source.skipSidechain }),
+  const [{ turnBase, toolCalls }, preceding] = await Promise.all([
+    trajectoryPosition(source.filePath, firstOffset, source.skipSidechain, signal),
     entries.length ? precedingTimestamps(source.filePath, firstOffset, source.skipSidechain, signal) : [],
   ])
   // A tool result shown as `resultOmittedBytes` is not missing from the ledger.
   const omitted = page.omittedOversizedEntries - represented
-  const projection = projectTrajectoryRecords(entries, { turnBase, skipSidechain: source.skipSidechain, precedingTimestamps: preceding })
-  await attachAgentIds(source, projection.rows, signal)
+  const projection = projectTrajectoryRecords(entries, { turnBase, toolCalls, skipSidechain: source.skipSidechain, precedingTimestamps: preceding })
+  await attachAgentIds(source, projection.rows, toolCalls, signal)
   return {
     ...projection,
     ...(snapshots ? { snapshots } : {}),
@@ -773,13 +832,13 @@ async function readAppend(source: Source, tokenValue: string, snapshots: Traject
       return { ...withOversized(entries, oversized), omitted, nextOffset, tailToken: await encodeTailToken(handle, dev, ino, nextOffset, signal) }
     } finally { await handle.close() }
   })
-  const [turnBase, preceding] = await Promise.all([
-    turnsBefore(source.filePath, token.offset, signal, { skipSidechain: source.skipSidechain }),
+  const [{ turnBase, toolCalls }, preceding] = await Promise.all([
+    trajectoryPosition(source.filePath, token.offset, source.skipSidechain, signal),
     read.entries.length ? precedingTimestamps(source.filePath, token.offset, source.skipSidechain, signal) : [],
   ])
   const omitted = read.omitted - read.represented
-  const projection = projectTrajectoryRecords(read.entries, { turnBase, skipSidechain: source.skipSidechain, precedingTimestamps: preceding })
-  await attachAgentIds(source, projection.rows, signal)
+  const projection = projectTrajectoryRecords(read.entries, { turnBase, toolCalls, skipSidechain: source.skipSidechain, precedingTimestamps: preceding })
+  await attachAgentIds(source, projection.rows, toolCalls, signal)
   return {
     ...projection,
     snapshots,
@@ -823,20 +882,37 @@ function belongsToRow(rowKind: string, rowKey: string, entry: Record<string, unk
       const id = str(message?.id) ?? str(entry.uuid) ?? `@${start}`
       return rowKind === 'a' ? rowKey === id : rowKey === JSON.stringify([id, str(entry.requestId)])
     }
-    case 't':
-      return Array.isArray(message?.content) && message.content.some(block => block && typeof block === 'object' &&
-        (((block as Record<string, unknown>).type === 'tool_use' && (block as Record<string, unknown>).id === rowKey) ||
-          ((block as Record<string, unknown>).type === 'tool_result' && (block as Record<string, unknown>).tool_use_id === rowKey)))
     default:
       return false
   }
 }
 
-/** Only tool rows reference oversized records (their omitted result). */
-function oversizedBelongsToRow(rowKind: string, rowKey: string, head: string): boolean {
-  if (rowKind !== 't') return false
-  const entry = oversizedProjectionEntry(head)
-  return entry.type === 'user' && (entry.toolUseIds as string[]).includes(rowKey)
+/** Validate one call across the sorted locators, including legacy t:<id> requests. */
+function createToolRowMatcher(rowId: string, ranges: Array<[number, number]>) {
+  const toolKey = createTrajectoryToolKey()
+  const scoped = rowId.startsWith('T:')
+  let owner: string | undefined
+  return (entry: Record<string, unknown>, start: number, oversized = false): boolean => {
+    const matches = (id: unknown) => {
+      if (typeof id !== 'string') return false
+      if (!scoped && rowId !== `t:${id}`) return false
+      const key = toolKey(id, entry, start)
+      if (owner !== undefined && owner !== key) return false
+      if (scoped) {
+        // A receipt without a source must match the original locator set.
+        const hasSource = entry.type === 'assistant' || str(entry.sourceToolAssistantUUID)
+        const bySource = hasSource && rowId === scopedTrajectoryToolId(key)
+        if (!bySource && rowId !== scopedTrajectoryToolId(key, ranges)) return false
+      }
+      owner = key
+      return true
+    }
+    if (oversized) return entry.type === 'user' && (entry.toolUseIds as string[]).some(matches)
+    const message = entry.message as Record<string, unknown> | undefined
+    return Array.isArray(message?.content) && message.content.some(block =>
+      (entry.type === 'assistant' && block?.type === 'tool_use' && matches(block.id)) ||
+      (entry.type === 'user' && block?.type === 'tool_result' && matches(block.tool_use_id)))
+  }
 }
 
 /** Bound every string (and the running total) without dropping structure. */
@@ -861,11 +937,12 @@ export async function getTrajectoryRowDetail(
   options: { agentId?: string; signal?: AbortSignal } = {},
 ): Promise<TrajectoryRowDetail> {
   const match = ROW_ID_RE.exec(rowId)
-  if (!match) throw ApiError.badRequest('Invalid trajectory row id')
+  if (!match || (match[1] === 'T' && !/^[0-9a-f]{64}$/.test(match[2]!))) throw ApiError.badRequest('Invalid trajectory row id')
   const [, rowKind, rowKey] = match as unknown as [string, string, string]
   const ranges = [...new Map(parseLocParam(locParam).map(range => [range[0], range])).values()].sort((a, b) => a[0] - b[0])
   const source = await resolveSource(sessionId, options.agentId)
   const { signal } = options
+  const matchesTool = rowKind === 't' || rowKind === 'T' ? createToolRowMatcher(rowId, ranges) : undefined
   return withHistoryReadBudget(signal, async () => {
     let handle: FileHandle
     try { handle = await open(source.filePath, 'r') } catch (error) {
@@ -884,7 +961,8 @@ export async function getTrajectoryRowDetail(
           const before = start > 0 ? (await readExact(handle, start - 1, 1, signal))[0] : 10
           const after = end < size ? (await readExact(handle, end, 1, signal))[0] : 10
           const head = (await readExact(handle, start, Math.min(HISTORY_OVERSIZED_HEAD_BYTES, end - start), signal)).toString('utf8')
-          if (before !== 10 || after !== 10 || !oversizedBelongsToRow(rowKind, rowKey, head)) {
+          const stub = oversizedProjectionEntry(head)
+          if (before !== 10 || after !== 10 || isProjectionSkipped(stub, source.skipSidechain) || !matchesTool?.(stub, start, true)) {
             throw new ApiError(409, 'Transcript record no longer matches this row; reload the trajectory', 'TRAJECTORY_ROW_MISMATCH')
           }
           state.truncated = true
@@ -900,7 +978,8 @@ export async function getTrajectoryRowDetail(
         const after = readEnd > end ? bytes[bytes.length - 1] : 10
         const trimmed = body[body.length - 1] === 10 ? body.subarray(0, body.length - 1) : body
         const entry = before === 10 && (after === 10 || trimmed !== body) ? parseTranscriptRecord(trimmed) : null
-        if (!entry || !belongsToRow(rowKind, rowKey, entry, start)) {
+        if (!entry || isProjectionSkipped(entry, source.skipSidechain) ||
+          !(matchesTool ? matchesTool(entry, start) : belongsToRow(rowKind, rowKey, entry, start))) {
           throw new ApiError(409, 'Transcript record no longer matches this row; reload the trajectory', 'TRAJECTORY_ROW_MISMATCH')
         }
         entries.push(boundDetailStrings(entry, state) as Record<string, unknown>)

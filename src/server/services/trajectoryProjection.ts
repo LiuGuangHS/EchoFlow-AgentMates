@@ -7,6 +7,7 @@
  * `/messages` surface stays untouched.
  */
 
+import { createHash } from 'node:crypto'
 import {
   parseSessionCollaborationEnvelope,
   SESSION_COLLABORATION_PROMPT_PREFIX,
@@ -25,11 +26,21 @@ export type ProjectionEntry = {
   oversizedBytes?: number
 }
 
+export type IndexedToolCall = {
+  first: number
+  reused: boolean
+  /** An unanswered launch, identified by UUID or its numeric legacy offset. */
+  pending?: string | number
+  /** The first launch that overlapped another call with this id. */
+  overlap?: number
+}
+
 export type ProjectionOptions = {
   /** Turns completed before the first entry; null when unknown (rows then carry relative turns). */
   turnBase: number | null
   /** Main transcripts skip `isSidechain` records; subagent transcripts are all sidechain. */
   skipSidechain: boolean
+  toolCalls?: ReadonlyMap<string, IndexedToolCall>
   /**
    * Timestamps of the projected records right before the first entry, in
    * file order. Lets a response that opens the page still get its `startTs`.
@@ -398,8 +409,19 @@ export function oversizedProjectionEntry(head: string): Rec {
   }
   const uuid = HEAD_UUID_RE.exec(head)?.[1]
   const timestamp = HEAD_TIMESTAMP_RE.exec(head)?.[1]
+  // Parse only the complete fields before the body. Nested result fields
+  // (notably toolUseResult.agentId) cannot establish the transcript owner.
+  const body = head.search(/"message"\s*:/)
+  let envelope: Rec = {}
+  if (body >= 0) {
+    try { envelope = JSON.parse(head.slice(0, body) + '"message":null}') } catch { /* incomplete envelope */ }
+  }
   return {
     type: HEAD_TYPE_RE.exec(head)?.[1] ?? 'unknown',
+    ...(envelope.isSidechain === true ? { isSidechain: true } : {}),
+    ...(str(envelope.agentId) ? { agentId: envelope.agentId } : {}),
+    ...(str(envelope.parent_tool_use_id) ? { parent_tool_use_id: envelope.parent_tool_use_id } : {}),
+    ...(str(envelope.sourceToolAssistantUUID) ? { sourceToolAssistantUUID: envelope.sourceToolAssistantUUID } : {}),
     ...(uuid ? { uuid } : {}),
     ...(timestamp ? { timestamp } : {}),
     toolUseIds,
@@ -554,6 +576,38 @@ export function attachmentPreview(attachment: Rec): string {
 
 type Turn = { value: number }
 
+/**
+ * A receipt names the UUID of the assistant block that issued the call.
+ * parentUuid can also be a sequential link. Legacy receipts can only consume
+ * a single outstanding call in the same transcript scope.
+ */
+export function createTrajectoryToolKey() {
+  const pending = new Map<string, Set<string | number>>()
+  return (toolUseId: string, entry: Rec, start: number, allowLegacy = true): string => {
+    const scope = JSON.stringify([toolUseId, entry.isSidechain === true, str(entry.agentId), str(entry.parent_tool_use_id)])
+    const open = pending.get(scope)
+    const call = entry.type === 'assistant'
+    const uuid = call ? entry.uuid : entry.sourceToolAssistantUUID
+    // Numeric offsets cannot collide with a string UUID, even in legacy data.
+    let owner = str(uuid) || start
+    if (call) {
+      if (open) open.add(owner)
+      else pending.set(scope, new Set([owner]))
+    } else if (open) {
+      if (allowLegacy && uuid == null && open.size === 1) owner = open.values().next().value!
+      open.delete(owner)
+    }
+    return JSON.stringify([scope, owner])
+  }
+}
+
+/** Phone pages keep ids. Hash the owner and bind legacy receipts to their exact record starts. */
+export function scopedTrajectoryToolId(key: string, legacyLoc?: TrajectoryLoc[]): string {
+  const hash = createHash('sha256').update(key)
+  if (legacyLoc) hash.update(JSON.stringify(legacyLoc.map(([start]) => start)))
+  return 'T:' + hash.digest('hex')
+}
+
 /** Project one page of transcript records into ledger rows in file order. */
 export function projectTrajectoryRows(entries: ProjectionEntry[], options: ProjectionOptions): TrajectoryRow[] {
   return projectTrajectoryRecords(entries, options).rows
@@ -564,7 +618,9 @@ export function projectTrajectoryRecords(entries: ProjectionEntry[], options: Pr
   const assistants = new Map<string, TrajectoryRow>()
   const messageIds = new Set<string>()
   const metrics = new Map<string, TrajectoryRequestMetrics>()
-  const tools = new Map<string, TrajectoryRow>()
+  const tools = new Map<string, Map<string, TrajectoryRow>>()
+  const toolKey = createTrajectoryToolKey()
+  const legacyReceipts = new Set<string>()
   const turn: Turn = { value: options.turnBase ?? 0 }
   const firstOffset = entries[0]?.byteStart
   // Timestamps of projected records seen so far (file order), seeded with
@@ -578,15 +634,29 @@ export function projectTrajectoryRecords(entries: ProjectionEntry[], options: Pr
     recent.push(ts)
     if (recent.length > START_TS_LOOKBACK * 2) recent.splice(0, recent.length - START_TS_LOOKBACK)
   }
-  const patchTool = (toolUseId: string, ts: string, loc: TrajectoryLoc, patch: Partial<TrajectoryRow>) => {
-    const existing = tools.get(toolUseId)
-    if (existing) {
-      Object.assign(existing, patch)
-      existing.loc.push(loc)
-    } else {
-      // The call itself is on an older page (or was never recorded).
-      tools.set(toolUseId, push({ id: `t:${toolUseId}`, kind: 'tool', turn: turn.value, ts, preview: '', loc: [loc], partial: true, toolUseId, ...patch }))
+  const patchTool = (toolUseId: string, entry: Rec, ts: string, loc: TrajectoryLoc, patch: Partial<TrajectoryRow>) => {
+    let group = tools.get(toolUseId)
+    if (!group) {
+      group = new Map()
+      tools.set(toolUseId, group)
     }
+    // A page cut can hide an outstanding sibling. The page-local pending
+    // set is sufficient when it includes the first launch.
+    const indexed = options.toolCalls?.get(toolUseId)
+    const hiddenSibling = indexed?.overlap !== undefined && indexed.first < (firstOffset ?? 0) && indexed.overlap <= loc[0]
+    const key = toolKey(toolUseId, entry, loc[0], !hiddenSibling)
+    if (entry.type === 'user' && !str(entry.sourceToolAssistantUUID)) legacyReceipts.add(key)
+    let row = group.get(key)
+    if (!row) {
+      row = push({ id: `t:${toolUseId}`, kind: 'tool', turn: turn.value, ts, preview: '', loc: [], toolUseId })
+      if (entry.type === 'user') row.partial = true
+      group.set(key, row)
+    } else if (entry.type === 'assistant') {
+      delete row.partial
+      row.ts = ts
+    }
+    Object.assign(row, patch)
+    row.loc.push(loc)
   }
 
   for (const item of entries) {
@@ -614,7 +684,7 @@ export function projectTrajectoryRecords(entries: ProjectionEntry[], options: Pr
       const toolUseIds = Array.isArray(entry.toolUseIds) ? entry.toolUseIds.filter((id): id is string => typeof id === 'string') : []
       if (entry.type === 'user') {
         for (const toolUseId of toolUseIds) {
-          patchTool(toolUseId, ts, loc, { resultOmittedBytes: item.oversizedBytes, ...(ts ? { resultTs: ts } : {}) })
+          patchTool(toolUseId, entry, ts, loc, { resultOmittedBytes: item.oversizedBytes, ...(ts ? { resultTs: ts } : {}) })
         }
       }
       remember(ts)
@@ -627,13 +697,13 @@ export function projectTrajectoryRecords(entries: ProjectionEntry[], options: Pr
       const content = message.content
       const results = Array.isArray(content) ? content.filter((block): block is Rec => isRecord(block) && block.type === 'tool_result') : []
       if (results.length) {
-        const toolUseResult = isRecord(entry.toolUseResult) ? entry.toolUseResult : undefined
+        const toolUseResult = results.length === 1 && isRecord(entry.toolUseResult) ? entry.toolUseResult : undefined
         for (const block of results) {
           const toolUseId = str(block.tool_use_id)
           if (!toolUseId) continue
           const text = resultText(block.content)
           const agentId = str(toolUseResult?.agentId) ?? extractAgentIdFromText(text)
-          patchTool(toolUseId, ts, loc, {
+          patchTool(toolUseId, entry, ts, loc, {
             resultPreview: toolResultPreview(block.content, text),
             resultTs: ts,
             ...(block.is_error === true ? { isError: true } : {}),
@@ -721,21 +791,13 @@ export function projectTrajectoryRecords(entries: ProjectionEntry[], options: Pr
       if (!inherited) applyMetrics(row, entry)
       for (const block of content) {
         if (block.type !== 'tool_use' || typeof block.id !== 'string') continue
-        const existing = tools.get(block.id)
         const name = str(block.name) ?? ''
         const inputSummary = toolInputSummary(name, block.input)
-        const fields: Partial<TrajectoryRow> = {
-          toolName: name, toolUseId: block.id, parentId: row.id,
+        patchTool(block.id, entry, ts, loc, {
+          toolName: name, parentId: row.id,
           inputPreview: compactJson(block.input), preview: name,
           ...(inputSummary ? { inputSummary } : {}),
-        }
-        if (existing) {
-          Object.assign(existing, fields)
-          existing.loc.unshift(loc)
-          existing.ts = ts
-        } else {
-          tools.set(block.id, push({ id: `t:${block.id}`, kind: 'tool', turn: turn.value, ts, loc: [loc], ...fields } as TrajectoryRow))
-        }
+        })
       }
       remember(ts)
       continue
@@ -782,10 +844,18 @@ export function projectTrajectoryRecords(entries: ProjectionEntry[], options: Pr
     }
   }
 
-  // Fill a tool call's end time from its result when both are on this page.
-  for (const row of tools.values()) {
-    if (row.resultTs && row.resultTs !== row.ts) row.endTs = row.resultTs
-    else delete row.endTs
+  // A page-local t:<id> link can collide with a different page's sole call.
+  // An isolated legacy result has no issuer to compare across pages.
+  for (const [id, group] of tools) {
+    const reused = group.size > 1 || options.toolCalls?.get(id)?.reused
+    for (const [key, row] of group) {
+      const legacy = legacyReceipts.has(key)
+      if (reused || !legacy || !row.partial) {
+        row.toolCallId = scopedTrajectoryToolId(key, legacy ? row.loc : undefined)
+        if (reused) row.id = row.toolCallId
+      }
+      if (row.resultTs && row.resultTs !== row.ts) row.endTs = row.resultTs
+    }
   }
   for (const row of assistants.values()) {
     if (row.requestId) {

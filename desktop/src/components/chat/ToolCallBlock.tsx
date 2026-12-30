@@ -86,6 +86,7 @@ type Props = {
   disclosureKey?: string
   /** Enables "view in trajectory" when rendered inside the main session's message list. */
   toolUseId?: string
+  issuerUuid?: string
   /** Briefly marks this call as the one a "locate in chat" jump landed on. */
   navigationHighlighted?: boolean
   /** A permission prompt for this call is waiting on the user. */
@@ -165,7 +166,7 @@ type ContentStats = {
   windowed?: boolean
 }
 
-export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, navigationHighlighted = false, awaitingApproval = false, running }: Props) {
+export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, result, compact = false, chrome = 'card', isPending = false, status, partialInput, defaultExpanded = false, durationMs, disclosureKey, toolUseId, issuerUuid, navigationHighlighted = false, awaitingApproval = false, running }: Props) {
   const isRow = chrome === 'row'
   const isExitPlanTool = isExitPlanModeTool(toolName)
   const isEnterPlanTool = isEnterPlanModeTool(toolName)
@@ -354,6 +355,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
         // `relative` lifts it above the disclosure's stretched overlay.
         <ViewInTrajectoryButton
           toolUseId={toolUseId}
+          issuerUuid={issuerUuid}
           className="relative -my-1 shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-hover/toolhead:opacity-100"
         />
       ) : null}

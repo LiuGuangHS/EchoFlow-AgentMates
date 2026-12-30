@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react'
 import { ListTree } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { IconButton } from '@/components/ui/IconButton'
+import { trajectoryConnectionId } from '../../lib/trajectory/sharedRead'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 
 /**
@@ -11,7 +12,25 @@ import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
  */
 export const TrajectoryLinkContext = createContext<{ sessionId: string } | null>(null)
 
-export function ViewInTrajectoryButton({ toolUseId, className }: { toolUseId: string; className?: string }) {
+// A cold chat can open the ledger before any opaque server row ids are known.
+// This lookup token travels only in the one-shot navigation request.
+const TOOL_LINK = 'tool?'
+
+export function readTrajectoryToolLink(rowId: string) {
+  if (!rowId.startsWith(TOOL_LINK)) return null
+  const params = new URLSearchParams(rowId.slice(TOOL_LINK.length))
+  return {
+    connection: params.get('connection'),
+    toolUseId: params.get('toolUseId'),
+    issuerUuid: params.get('issuerUuid'),
+  }
+}
+
+export function ViewInTrajectoryButton({ toolUseId, issuerUuid, className }: {
+  toolUseId: string
+  issuerUuid?: string
+  className?: string
+}) {
   const t = useTranslation()
   const link = useContext(TrajectoryLinkContext)
   const reveal = useTrajectoryViewStore((state) => state.revealInTrajectory)
@@ -27,7 +46,10 @@ export function ViewInTrajectoryButton({ toolUseId, className }: { toolUseId: st
       data-testid="view-in-trajectory"
       onClick={(event) => {
         event.stopPropagation()
-        reveal(link.sessionId, `t:${toolUseId}`)
+        const target = issuerUuid
+          ? TOOL_LINK + new URLSearchParams({ connection: String(trajectoryConnectionId()), toolUseId, issuerUuid })
+          : `t:${toolUseId}`
+        reveal(link.sessionId, target)
       }}
     />
   )

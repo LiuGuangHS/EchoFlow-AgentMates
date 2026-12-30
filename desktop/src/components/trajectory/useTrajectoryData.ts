@@ -3,9 +3,9 @@ import { projectPhoneTrajectory } from '../../../../src/shared/trajectory'
 import { ApiError } from '../../api/client'
 import { trajectoryApi } from '../../api/trajectory'
 import { getPhoneWorkspace, type PhoneWorkspace } from '../../lib/phoneWorkspace'
-import { mergeRows } from '../../lib/trajectory/mergeRows'
 import { createTrajectoryReader, trajectoryConnectionId } from '../../lib/trajectory/sharedRead'
 import type { TrajectoryPage, TrajectoryRequestMetrics, TrajectoryRow } from '../../types/trajectory'
+import { mergeLedgerRows } from './toolRows'
 
 export type TrajectoryDataState = {
   status: 'loading' | 'ready' | 'error'
@@ -79,8 +79,9 @@ function isAbort(error: unknown): boolean {
 function applyPage(state: TrajectoryDataState, page: TrajectoryPage, mode: 'tail' | 'older' | 'append'): TrajectoryDataState {
   const base = mode === 'tail' ? EMPTY_STATE : state
   const olderCursor = mode === 'append' ? state.olderCursor : page.olderCursor
+  const historyComplete = mode === 'append' ? state.historyComplete : page.historyComplete
   const olderError = olderCursor === state.olderCursor ? state.olderError : null
-  const rows = mergeRows(base.rows, page.rows)
+  const rows = mergeLedgerRows(base.rows, page.rows, !historyComplete || Boolean(olderCursor))
   const pendingMetrics = new Map(base.pendingMetrics)
   for (const metrics of page.requestMetrics ?? []) {
     pendingMetrics.set(metrics.requestId, { ...pendingMetrics.get(metrics.requestId), ...metrics })
@@ -103,7 +104,7 @@ function applyPage(state: TrajectoryDataState, page: TrajectoryPage, mode: 'tail
     snapshots: page.snapshots ?? base.snapshots,
     olderCursor,
     tailToken: mode === 'older' ? state.tailToken : page.tailToken,
-    historyComplete: mode === 'append' ? state.historyComplete : page.historyComplete,
+    historyComplete,
     sourceMissing: Boolean(page.sourceMissing),
     loadingOlder: mode === 'append' && state.loadingOlder,
     olderError: mode === 'older' && olderCursor === state.olderCursor ? '' : olderError,
@@ -323,5 +324,7 @@ export function useTrajectoryData(options: {
     return () => clearInterval(timer)
   }, [refresh, running, visible])
 
-  return { state, loadOlder, reload, retry }
+  // A link back to the main transcript can retire a worker before the
+  // scope-change effect has swapped its rows and cursor.
+  return { state: keyRef.current === key ? state : EMPTY_STATE, loadOlder, reload, retry }
 }

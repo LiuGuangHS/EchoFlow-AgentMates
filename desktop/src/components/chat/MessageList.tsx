@@ -83,7 +83,7 @@ import { formatDurationMs, hasRunningBackgroundTasks as hasAnyRunningBackgroundT
 import { buildTurnCompletionByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
 import type { TurnOutputEvidence } from '../../lib/assistantOutputTargets'
 import { isTouchH5Document } from '../../lib/touchH5'
-import { findChatRenderTarget, type ChatNavigationTarget } from '../../lib/trajectory/chatTarget'
+import { findChatRenderTarget, toolIssuerUuid, type ChatNavigationTarget, type ChatRenderTarget } from '../../lib/trajectory/chatTarget'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import {
   EMPTY_TEAM_LIFECYCLE_CURSOR,
@@ -2875,6 +2875,7 @@ export function MessageList({
     sessionId: string | null
     itemKey: string
     toolUseId?: string
+    toolMessageId?: string
     permission?: ChatNavigationTarget['permission']
   } | null>(null)
   const highlightedNavigationItemKey = navigationHighlight?.sessionId === resolvedSessionId &&
@@ -4216,7 +4217,7 @@ export function MessageList({
 
   const handleNavigateToConversationItem = useCallback((
     item: ConversationNavigationItem,
-    options: Pick<ChatNavigationTarget, 'toolUseId' | 'permission'> = {},
+    options: Omit<ChatRenderTarget, 'index'> & Pick<ChatNavigationTarget, 'permission'> = {},
   ) => {
     const container = scrollContainerRef.current
     const targetIsCurrent = () => lastSessionIdRef.current === resolvedSessionId && matchesNavigationPermission(
@@ -4271,7 +4272,9 @@ export function MessageList({
       // give it one more frame if the row is not in the DOM yet.
       const toolNode = options.toolUseId && itemNode
         ? Array.from(itemNode.querySelectorAll<HTMLElement>('[data-tool-use-id]'))
-          .find((node) => node.dataset.toolUseId === options.toolUseId)
+          .find((node) => node.dataset.toolUseId === options.toolUseId && (
+            !options.toolMessageId || node.closest<HTMLElement>('[data-chat-anchor-id]')?.dataset.chatAnchorId === options.toolMessageId
+          ))
         : undefined
       if (options.toolUseId && itemNode && !toolNode && retriesLeft > 0) {
         requestAnimationFrame(() => alignTarget(retriesLeft - 1))
@@ -4346,12 +4349,12 @@ export function MessageList({
       frame = requestAnimationFrame(() => {
         consumeTrajectoryNav(trajectoryNav.nonce)
         const items = conversationFindRenderItemsRef.current
-        const { index, toolUseId } = findChatRenderTarget(items, trajectoryNav.target)
+        const { index, toolUseId, toolMessageId } = findChatRenderTarget(items, trajectoryNav.target)
         if (index < 0) return
         const key = getRenderItemKey(items[index]!)
         handleNavigateToConversationItemRef.current(
           { id: key, renderItemKey: key, renderIndex: index, turnNumber: 0, preview: '', attachmentCount: 0 },
-          { toolUseId, permission: trajectoryNav.target.permission },
+          { toolUseId, toolMessageId, permission: trajectoryNav.target.permission },
         )
       })
     })
@@ -4543,6 +4546,7 @@ export function MessageList({
               isLive={chatState !== 'idle' && index === renderItems.length - 1 && !hasTrailingStreamingItem}
               disclosureKey={resolvedSessionId ? groupMountKeys.keys.get(item.id) : undefined}
               revealToolUseId={navigationToolUseIdFor(item)}
+              revealToolMessageId={highlightedNavigationItemKey === getRenderItemKey(item) ? navigationHighlight?.toolMessageId : undefined}
               activityPresentation={mobileLayout ? 'sheet' : 'inline'}
             />
           ) : item.kind === 'team_card' ? (
@@ -5030,6 +5034,7 @@ export const MessageBlock = memo(function MessageBlock({
           partialInput={message.partialInput}
           disclosureKey={messageDisclosureKey(sessionId, message)}
           toolUseId={message.parentToolUseId ? undefined : message.toolUseId}
+          issuerUuid={toolIssuerUuid(message)}
           navigationHighlighted={navigationHighlighted}
           agentTaskNotification={
             message.toolName === 'Agent'

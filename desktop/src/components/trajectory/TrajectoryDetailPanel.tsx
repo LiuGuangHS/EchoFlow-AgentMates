@@ -19,6 +19,7 @@ import { TRAJECTORY_DETAIL_WIDTH_DEFAULT, TRAJECTORY_DETAIL_WIDTH_MIN, clampDeta
 import type { TrajectoryRow } from '../../types/trajectory'
 import { KIND_LABEL_KEYS, KIND_TONES, KIND_VARIANTS, agentLabelFromInput, contextLabel, systemRowTitle, turnLabel } from './trajectoryLabels'
 import { useRowDetail } from './useTrajectoryDetail'
+import { TOOL_DETAIL_MISMATCH } from './toolRows'
 import { DetailSection, JsonBlock, MarkdownText, MetaList, PlainText, type MetaItem } from './detail/DetailBlocks'
 import { SnapshotDetail, snapshotTabs, type SnapshotTab } from './detail/SnapshotDetail'
 import { RawRequestTab } from './detail/RawRequestTab'
@@ -53,6 +54,7 @@ type Props = {
   sessionId: string
   agentId?: string
   row: TrajectoryRow
+  rows?: readonly TrajectoryRow[]
   width: number
   /** Widest the panel may get without squeezing the ledger below its minimum. */
   maxWidth: number
@@ -63,7 +65,7 @@ type Props = {
   running: boolean
   onWidthChange: (width: number) => void
   onClose: () => void
-  onLocateInChat: ((row: TrajectoryRow) => void) | null
+  onLocateInChat: ((row: TrajectoryRow, uuids: string[]) => void) | null
   onOpenAgent: (agentId: string, label: string) => void
   onSelectRow: (rowId: string) => void
 }
@@ -72,6 +74,7 @@ export function TrajectoryDetailPanel({
   sessionId,
   agentId,
   row,
+  rows,
   width,
   maxWidth,
   mode,
@@ -144,6 +147,7 @@ export function TrajectoryDetailPanel({
             sessionId={sessionId}
             agentId={agentId}
             row={row}
+            rows={rows}
             tab={tab as RowTab}
             running={running}
             onLocateInChat={onLocateInChat}
@@ -160,6 +164,7 @@ function RowDetail({
   sessionId,
   agentId,
   row,
+  rows,
   tab,
   running,
   onLocateInChat,
@@ -169,9 +174,10 @@ function RowDetail({
   sessionId: string
   agentId?: string
   row: TrajectoryRow
+  rows?: readonly TrajectoryRow[]
   tab: RowTab
   running: boolean
-  onLocateInChat: ((row: TrajectoryRow) => void) | null
+  onLocateInChat: Props['onLocateInChat']
   onOpenAgent: (agentId: string, label: string) => void
   onSelectRow: (rowId: string) => void
 }) {
@@ -182,14 +188,31 @@ function RowDetail({
     [detail.value, row],
   )
 
-  if (tab === 'overview') {
+  if (row.kind === 'tool' && detail.error === TOOL_DETAIL_MISMATCH) {
+    return <EmptyState description={t('trajectory.detail.notLoaded')} variant="dashed" size="sm" />
+  }
+  const needsValidation = row.kind === 'tool' && !row.toolCallId && row.loc.length > 1
+  if (tab === 'overview' && (!needsValidation || detail.status === 'ready')) {
+    const issuer = detail.value?.issuerUuid
+    const bareLink = row.id === `t:${row.toolUseId}` && row.toolName && !rows?.some(other =>
+      other.kind === 'tool' && other.id !== row.id && other.toolUseId === row.toolUseId)
+    const canLocate = row.kind !== 'tool' || (detail.status === 'ready' && (issuer || bareLink))
+    const locate = () => {
+      if (row.kind === 'tool') {
+        onLocateInChat?.(row, issuer ? [issuer] : [])
+        return
+      }
+      const uuids = new Set(detail.value?.entries.map(entry => entry.uuid).filter((uuid): uuid is string => typeof uuid === 'string'))
+      if (row.id.startsWith('u:')) uuids.add(row.id.slice(2))
+      onLocateInChat?.(row, [...uuids])
+    }
     return (
       <Overview
         row={row}
         content={content}
         running={running}
         loading={detail.status === 'loading'}
-        onLocateInChat={onLocateInChat}
+        onLocateInChat={onLocateInChat && canLocate ? locate : null}
         onOpenAgent={onOpenAgent}
         onSelectRow={onSelectRow}
       />
@@ -243,6 +266,7 @@ function RowDetail({
   }
   // preview
   const text = content.text || (content.attachment !== undefined ? attachmentText(content.attachment) : '')
+  const toolLinks = linkToolUses(row, rows, content.toolUses, detail.value.entries)
   return (
     <div className="flex flex-col gap-4">
       {truncatedNotice}
@@ -256,14 +280,15 @@ function RowDetail({
       {content.toolUses.length > 0 && (
         <DetailSection title={t('trajectory.table.toolCount', { count: content.toolUses.length })}>
           <div className="flex flex-wrap gap-1.5">
-            {content.toolUses.map((use) => (
+            {toolLinks.map(({ name, target }, index) => (
               <button
-                key={use.id}
+                key={index}
                 type="button"
-                onClick={() => onSelectRow(`t:${use.id}`)}
-                className="rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] px-2 py-0.5 font-mono text-[12px] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+                disabled={!target}
+                onClick={() => target && onSelectRow(target)}
+                className="rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] px-2 py-0.5 font-mono text-[12px] text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50"
               >
-                {use.name}
+                {name}
               </button>
             ))}
           </div>
@@ -274,6 +299,29 @@ function RowDetail({
       )}
     </div>
   )
+}
+
+function linkToolUses(
+  parent: TrajectoryRow,
+  rows: readonly TrajectoryRow[] | undefined,
+  uses: ReturnType<typeof extractDetailContent>['toolUses'],
+  entries: Record<string, unknown>[],
+) {
+  if (!uses.length) return []
+  const children = rows?.filter(child => child.kind === 'tool' && child.parentId === parent.id) ?? []
+  const counts = new Map<string, number>()
+  for (const use of uses) counts.set(use.id, (counts.get(use.id) ?? 0) + 1)
+  // The server returns entries in locator order. A repeated number within
+  // one response needs the exact issuing record, even after page merging.
+  const starts = counts.size < uses.length && entries.length === parent.loc.length
+    ? entries.flatMap((entry, i) => extractDetailContent(parent, [entry]).toolUses.map(() => parent.loc[i]![0]))
+    : []
+  return uses.map(({ id, name }, i) => {
+    const siblings = children.filter(child => child.toolUseId === id)
+    if (siblings.length !== counts.get(id)) return { name, target: undefined }
+    const matches = siblings.length === 1 ? siblings : siblings.filter(child => child.loc.some(([start]) => start === starts[i]))
+    return { name, target: matches.length === 1 ? matches[0]!.id : undefined }
+  })
 }
 
 function Overview({
@@ -289,7 +337,7 @@ function Overview({
   content: ReturnType<typeof extractDetailContent> | null
   running: boolean
   loading: boolean
-  onLocateInChat: ((row: TrajectoryRow) => void) | null
+  onLocateInChat: (() => void) | null
   onOpenAgent: (agentId: string, label: string) => void
   onSelectRow: (rowId: string) => void
 }) {
@@ -366,7 +414,7 @@ function Overview({
       {(onLocateInChat || row.agentId) && (
         <div className="flex flex-wrap gap-2">
           {onLocateInChat && (row.kind === 'user' || row.kind === 'assistant' || row.kind === 'tool') && (
-            <Button size="sm" variant="secondary" icon={<LocateFixed size={14} strokeWidth={1.75} />} onClick={() => onLocateInChat(row)}>
+            <Button size="sm" variant="secondary" icon={<LocateFixed size={14} strokeWidth={1.75} />} disabled={loading} onClick={onLocateInChat}>
               {t('trajectory.detail.locateInChat')}
             </Button>
           )}

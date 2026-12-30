@@ -67,6 +67,21 @@ test('phone request metrics retain only request IDs and finite durations, includ
   ])
 })
 
+test('phone tool identity accepts only the opaque call digest and drops launch provenance', () => {
+  const toolCallId = 'T:' + 'a'.repeat(64)
+  const row = {
+    ...at, kind: 'tool' as const, id: 't:1', toolUseId: 'private-tool', loc: [], preview: 'private command',
+    agentId: 'private-child', agentIdFromMetadata: true, toolCallId,
+  }
+  const safe = projectPhoneTrajectory({ ...paging, rows: [
+    row, { ...row, id: 't:2', toolCallId: 'T:private-owner' },
+  ] })
+  expect(safe.rows[0]?.toolCallId).toBe(toolCallId)
+  expect(safe.rows[1]?.toolCallId).toBeUndefined()
+  expect(JSON.stringify(safe)).not.toMatch(/private|agentIdFromMetadata|toolUseId/)
+  expect(projectPhoneTrajectory(safe)).toEqual(safe)
+})
+
 test('legacy phone pages default missing offsets and distinguish completed tools from pending ones', () => {
   const tool = { ...at, kind: 'tool', toolName: 'Write', preview: 'private command' }
   const legacy = {

@@ -42,13 +42,15 @@ export type TrajectorySnapshotRef = {
  *   c:<uuid>         context injection (attachment, isMeta user, compact summary, api error)
  *   a:<message.id>   one assistant API response (its block lines are merged)
  *   r:<[id,request]> another request reusing a message id on the same page
- *   t:<tool_use_id>  one tool call, paired with its tool_result
+ *   t:<tool_use_id>  legacy link for a tool id unique on the page
+ *   T:<digest>       one occurrence of a reused tool id
  *   m:<uuid>         compact / microcompact boundary
  *   s:<scope>:<n>    prompt snapshot change (system prompt / tools / user context)
  *
  * The server may emit the same id more than once (a page boundary splits an
  * assistant message, or a tool_result lands in a later page/append). Such
- * pieces are marked `partial` and the client merges them by id.
+ * pieces are marked `partial`. Tool pieces also carry an opaque toolCallId
+ * so two pages can distinguish calls even when each uses the legacy link.
  */
 export type TrajectoryRow = {
   id: string
@@ -77,6 +79,8 @@ export type TrajectoryRow = {
   // tool
   toolName?: string
   toolUseId?: string
+  /** Scoped detail id. Absent on old servers and unlinked legacy receipts. */
+  toolCallId?: string
   /** Id of the assistant response that issued this call. */
   parentId?: string
   inputPreview?: string
@@ -95,6 +99,8 @@ export type TrajectoryRow = {
   resultOmittedBytes?: number
   /** Subagent id launched by an Agent/Task tool call, when known. */
   agentId?: string
+  /** A launch-file match is provisional until the call's own receipt arrives. */
+  agentIdFromMetadata?: boolean
 
   // assistant
   messageId?: string
@@ -210,6 +216,8 @@ export function projectPhoneTrajectory(page: TrajectoryPage): TrajectoryPage {
           input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite,
         },
         toolName: row.toolName, resultTs: row.resultTs, resultOmittedBytes: row.resultOmittedBytes,
+        ...(row.kind === 'tool' && typeof row.toolCallId === 'string' && /^T:[0-9a-f]{64}$/.test(row.toolCallId)
+          ? { toolCallId: row.toolCallId } : {}),
         // A legacy result may have no timestamp. Preserve only its presence for toolHasResult.
         resultPreview: row.resultPreview && !row.resultTs ? '…' : undefined,
         isError: row.isError,

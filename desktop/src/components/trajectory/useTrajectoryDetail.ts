@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { trajectoryApi } from '../../api/trajectory'
 import { createTrajectoryReader, trajectoryConnectionId } from '../../lib/trajectory/sharedRead'
 import type { TrajectoryRow, TrajectoryRowDetail, TrajectorySnapshotBlob } from '../../types/trajectory'
+import { detailRowId, TOOL_DETAIL_MISMATCH, toolIssuer } from './toolRows'
 
 type Loadable<T> = { status: 'idle' | 'loading' | 'ready' | 'error'; value: T | null; error: string | null }
 
@@ -32,7 +33,8 @@ function lru<T>(limit: number) {
   }
 }
 
-const rowCache = lru<TrajectoryRowDetail>(48)
+type RowDetail = TrajectoryRowDetail & { issuerUuid?: string }
+const rowCache = lru<RowDetail>(48)
 const snapshotCache = lru<TrajectorySnapshotBlob>(24)
 
 export function clearTrajectoryDetailCache() {
@@ -41,45 +43,67 @@ export function clearTrajectoryDetailCache() {
 }
 
 function useCachedFetch<T>(key: string | null, cache: ReturnType<typeof lru<T>>, load: (signal: AbortSignal) => Promise<T>): Loadable<T> {
-  const [state, setState] = useState<Loadable<T>>(() => {
+  const [state, setState] = useState<Loadable<T> & { key: string | null }>(() => {
     const cached = key ? cache.get(key) : undefined
-    return cached ? { status: 'ready', value: cached, error: null } : key ? { status: 'loading', value: null, error: null } : IDLE
+    return cached ? { key, status: 'ready', value: cached, error: null } : { key, ...IDLE, status: key ? 'loading' : 'idle' }
   })
   useEffect(() => {
     if (!key) {
-      setState(IDLE)
+      setState({ key, ...IDLE })
       return
     }
     const cached = cache.get(key)
     if (cached) {
-      setState({ status: 'ready', value: cached, error: null })
+      setState({ key, status: 'ready', value: cached, error: null })
       return
     }
     const controller = new AbortController()
-    setState({ status: 'loading', value: null, error: null })
+    setState({ key, status: 'loading', value: null, error: null })
     cache.read(key, controller.signal, load).then(
       (value) => {
         if (controller.signal.aborted) return
         cache.set(key, value)
-        setState({ status: 'ready', value, error: null })
+        setState({ key, status: 'ready', value, error: null })
       },
       (error: unknown) => {
         if (controller.signal.aborted) return
-        setState({ status: 'error', value: null, error: error instanceof Error ? error.message : String(error) })
+        setState({ key, status: 'error', value: null, error: error instanceof Error ? error.message : String(error) })
       },
     )
     return () => controller.abort()
     // `load` is recreated per render; the key fully identifies the request.
   }, [key])
-  return state
+  // The previous row's result must not be actionable before the effect runs.
+  return state.key === key ? state : { ...IDLE, status: key ? 'loading' : 'idle' }
+}
+
+function rowRequest(sessionId: string, agentId: string | undefined, row: TrajectoryRow) {
+  const rowId = detailRowId(row)
+  const key = JSON.stringify([trajectoryConnectionId(), sessionId, agentId, rowId, row.toolCallId, row.requestId, row.loc])
+  const load = async (signal: AbortSignal): Promise<RowDetail> => {
+    const detail = await trajectoryApi.getRow(sessionId, rowId, row.loc, agentId, { signal })
+    if (row.kind !== 'tool' || !row.toolUseId) return detail
+    if (detail.rowId !== rowId) throw new Error(TOOL_DETAIL_MISMATCH)
+    return { ...detail, issuerUuid: toolIssuer(row, detail) }
+  }
+  return { key, load }
+}
+
+/** Resolve a chat link through the same validated, cancellable read as the panel. */
+export async function readToolIssuer(sessionId: string, row: TrajectoryRow, signal: AbortSignal) {
+  const { key, load } = rowRequest(sessionId, undefined, row)
+  const cached = rowCache.get(key)
+  if (cached) return cached.issuerUuid
+  const detail = await rowCache.read(key, signal, load)
+  signal.throwIfAborted()
+  rowCache.set(key, detail)
+  return detail.issuerUuid
 }
 
 /** Full records behind one row. The locator set is part of the key, so a row that grew a result refetches. */
 export function useRowDetail(sessionId: string, agentId: string | undefined, row: TrajectoryRow | null) {
-  const key = row && row.loc.length
-    ? JSON.stringify([trajectoryConnectionId(), sessionId, agentId, row.id, row.requestId, row.loc])
-    : null
-  return useCachedFetch(key, rowCache, (signal) => trajectoryApi.getRow(sessionId, row!.id, row!.loc, agentId, { signal }))
+  const request = row && row.loc.length ? rowRequest(sessionId, agentId, row) : null
+  return useCachedFetch(request?.key ?? null, rowCache, signal => request!.load(signal))
 }
 
 export function useSnapshotBlob(sessionId: string, hash: string | undefined) {

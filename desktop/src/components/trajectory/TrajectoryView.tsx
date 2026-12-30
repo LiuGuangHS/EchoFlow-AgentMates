@@ -26,13 +26,14 @@ import {
 } from '../../lib/trajectory/viewModel'
 import type { TrajectoryRow } from '../../types/trajectory'
 import { TrajectoryDetailPanel } from './TrajectoryDetailPanel'
+import { readTrajectoryToolLink } from './TrajectoryLinkContext'
 import { TrajectoryMinimap } from './TrajectoryMinimap'
 import { TrajectoryTable, type TableRange, type TableScrollRequest } from './TrajectoryTable'
 import { TrajectoryStopButton } from './TrajectoryStopButton'
 import { TrajectoryToolbar } from './TrajectoryToolbar'
 import { turnLabel } from './trajectoryLabels'
 import { trajectoryScopeKey, useTrajectoryData } from './useTrajectoryData'
-import { trajectoryApi } from '../../api/trajectory'
+import { readToolIssuer } from './useTrajectoryDetail'
 
 /** Search text is derived once per row object; merged rows are new objects. */
 const searchTextCache = new WeakMap<TrajectoryRow, string>()
@@ -104,7 +105,7 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
     activityKey,
   })
 
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selection, setSelection] = useState<TrajectoryRow | null>(null)
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [durationMode, setDurationMode] = useState(false)
@@ -145,6 +146,18 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
     [hasOlder, state.rows, state.snapshots],
   )
   const rowsById = useMemo(() => new Map(ordered.map((row) => [row.id, row])), [ordered])
+  // Loading a sibling can promote the selected t: link to a scoped row id.
+  const selectedRow = useMemo(() => {
+    if (!selection) return null
+    const selected = rowsById.get(selection.id)
+    if (selection.kind !== 'tool') return selected ?? null
+    const start = selection.loc[0]?.[0]
+    if (start === undefined || selected?.loc.some(loc => loc[0] === start)) return selected ?? null
+    const candidates = ordered.filter(row => row.kind === 'tool' && row.toolUseId === selection.toolUseId &&
+      row.loc.some(loc => loc[0] === start))
+    return candidates.length === 1 ? candidates[0]! : null
+  }, [ordered, rowsById, selection])
+  const selectedId = selectedRow?.id ?? null
   const items = useMemo(
     () => buildTrajectoryItems(ordered, { collapsedTurns, hideTools: toolsHidden, query: debouncedQuery }, cachedSearchText),
     [collapsedTurns, debouncedQuery, ordered, toolsHidden],
@@ -171,8 +184,8 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
 
   const selectRow = useCallback((rowId: string) => {
     if (nav) consumeNav(nav.nonce)
-    setSelectedId(rowId)
-  }, [consumeNav, nav])
+    setSelection(rowsById.get(rowId) ?? null)
+  }, [consumeNav, nav, rowsById])
 
   // Make a row visible even when folding or the tool filter hides it, then scroll to it.
   const reveal = useCallback((rowId: string, align: TableScrollRequest['align'] = 'center') => {
@@ -187,9 +200,13 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
       })
     }
     if (row.kind === 'tool' && toolsHidden) setToolsHidden(false)
+    if (terms.length && !matchesQuery(cachedSearchText(row), terms)) {
+      setQuery('')
+      setDebouncedQuery('')
+    }
     setPendingReveal({ rowId, align })
     return true
-  }, [collapsedTurns, rowsById, selectRow, toolsHidden])
+  }, [collapsedTurns, rowsById, selectRow, terms, toolsHidden])
 
   // Finish a reveal once the row has an index in the rendered list.
   useEffect(() => {
@@ -246,29 +263,78 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
 
   // Jump requests from the chat ("view in trajectory").
   const navAttempts = useRef({ nonce: 0, count: 0 })
+  const link = useMemo(() => nav?.to === 'trajectory' ? readTrajectoryToolLink(nav.rowId) : null, [nav])
+  const pendingLink = useRef<number | null>(null)
+  useEffect(() => {
+    if (!visible || !link || !nav) return
+    pendingLink.current = nav.nonce
+    return () => {
+      pendingLink.current = null
+      // A StrictMode effect replay immediately takes the same request back.
+      queueMicrotask(() => {
+        if (pendingLink.current !== nav.nonce) consumeNav(nav.nonce)
+      })
+    }
+  }, [consumeNav, link, nav, visible])
+
   useEffect(() => {
     if (!visible || !nav || nav.to !== 'trajectory') return
     if (agentStack.length) {
       setAgentStack([])
+      setSelection(null)
+      return
+    }
+    if (link && link.connection !== String(trajectoryConnectionId())) {
+      consumeNav(nav.nonce)
       return
     }
     if (state.version === 0) return
-    if (reveal(nav.rowId)) {
-      if (!drawer) focusTable()
-      return
-    }
     if (navAttempts.current.nonce !== nav.nonce) {
       navAttempts.current = { nonce: nav.nonce, count: 0 }
-      if (drawer) setSelectedId(null)
+      if (drawer || link) setSelection(null)
     }
-    if (state.loadingOlder || olderBlocked) return
-    if (state.olderCursor && navAttempts.current.count < NAV_PAGE_BUDGET) {
-      navAttempts.current.count++
-      void loadOlder()
-      return
+    const jump = (rowId?: string) => {
+      if (rowId && reveal(rowId)) {
+        if (!drawer) focusTable()
+        return
+      }
+      if (state.loadingOlder || olderBlocked) return
+      if (state.olderCursor && navAttempts.current.count < NAV_PAGE_BUDGET) {
+        navAttempts.current.count++
+        void loadOlder()
+        return
+      }
+      consumeNav(nav.nonce)
     }
-    consumeNav(nav.nonce)
-  }, [agentStack.length, consumeNav, drawer, focusTable, loadOlder, nav, olderBlocked, reveal, state.loadingOlder, state.olderCursor, state.version, visible])
+    if (!link) {
+      const target = rowsById.get(nav.rowId)
+      if (target?.kind === 'tool' && nav.rowId === `t:${target.toolUseId}` && ordered.some(row =>
+        row.kind === 'tool' && row !== target && row.toolUseId === target.toolUseId)) {
+        consumeNav(nav.nonce)
+        return
+      }
+      return jump(nav.rowId)
+    }
+    if (state.loadingOlder) return
+    const controller = new AbortController()
+    const resolve = async () => {
+      let match: string | undefined
+      for (const row of ordered) {
+        if (row.kind !== 'tool' || row.toolUseId !== link.toolUseId || !row.loc.length) continue
+        if (row.toolName === undefined && !row.parentId) continue
+        const uuid = await readToolIssuer(sessionId, row, controller.signal)
+        if (controller.signal.aborted || link.connection !== String(trajectoryConnectionId())) return
+        if (!uuid || uuid !== link.issuerUuid) continue
+        if (match) return consumeNav(nav.nonce)
+        match = row.id
+      }
+      if (useTrajectoryViewStore.getState().nav === nav) jump(match)
+    }
+    void resolve().catch(() => {
+      if (!controller.signal.aborted) consumeNav(nav.nonce)
+    })
+    return () => controller.abort()
+  }, [agentStack.length, consumeNav, drawer, focusTable, link, loadOlder, nav, olderBlocked, ordered, reveal, rowsById, sessionId, state.loadingOlder, state.olderCursor, state.version, visible])
 
   // Coming back from a subagent: reselect the row that opened it once the main rows are in.
   const [pendingRestore, setPendingRestore] = useState<string | null>(null)
@@ -276,8 +342,6 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
     if (!pendingRestore || agentId) return
     if (reveal(pendingRestore)) setPendingRestore(null)
   }, [agentId, pendingRestore, reveal])
-
-  const selectedRow = selectedId ? rowsById.get(selectedId) ?? null : null
 
   const handleLoadOlder = useCallback(async () => {
     // Anchor on the first transcript row in view, at its current distance from the top.
@@ -297,17 +361,7 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
     })
   }, [])
 
-  const handleLocateInChat = useCallback(async (row: TrajectoryRow) => {
-    let uuids: string[] = []
-    if (row.kind !== 'tool' && row.loc.length) {
-      try {
-        const detail = await trajectoryApi.getRow(sessionId, row.id, row.loc)
-        uuids = detail.entries.map((entry) => entry.uuid).filter((value): value is string => typeof value === 'string')
-      } catch {
-        // Without uuids the user row id still carries one.
-      }
-      if (row.id.startsWith('u:')) uuids.push(row.id.slice(2))
-    }
+  const handleLocateInChat = useCallback((row: TrajectoryRow, uuids: string[]) => {
     revealInChat(sessionId, { toolUseId: row.toolUseId, uuids })
   }, [revealInChat, sessionId])
 
@@ -340,7 +394,7 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
     wasDrawerOpen.current = drawerOpen
   }, [drawerOpen, focusTable, selectedRow, visible])
   const maxDetailWidth = Math.max(320, splitWidth - LEDGER_MIN_WIDTH)
-  const closeDetail = useCallback(() => setSelectedId(null), [])
+  const closeDetail = useCallback(() => setSelection(null), [])
   const missingSnapshots = !phone && ordered.some(row => row.kind === 'assistant') && !ordered.some(row => row.snapshot)
   const earlierSnapshots = missingSnapshots && hasOlder && state.snapshots.length > 0
   const showPageError = (state.status === 'error' && state.version === 0) || (!!phone && state.error !== null)
@@ -434,7 +488,7 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
         onExitAgent={() => {
           const parentSelection = agentStack[0]?.parentSelectedId ?? null
           setAgentStack([])
-          setSelectedId(null)
+          setSelection(null)
           if (parentSelection) setPendingRestore(parentSelection)
         }}
         actions={phone ? null : <TrajectoryStopButton sessionId={sessionId} />}
@@ -496,6 +550,7 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
             sessionId={sessionId}
             agentId={agentId}
             row={selectedRow}
+            rows={ordered}
             width={detailWidth}
             maxWidth={maxDetailWidth}
             mode={drawer ? 'drawer' : 'side'}
@@ -503,10 +558,10 @@ function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: 
             running={running && !agentId}
             onWidthChange={setDetailWidth}
             onClose={closeDetail}
-            onLocateInChat={agentId ? null : (row) => void handleLocateInChat(row)}
+            onLocateInChat={agentId || !visible ? null : handleLocateInChat}
             onOpenAgent={(id, label) => {
               setAgentStack((previous) => [...previous, { agentId: id, label, parentSelectedId: selectedId }])
-              setSelectedId(null)
+              setSelection(null)
             }}
             onSelectRow={(rowId) => { reveal(rowId) }}
           />
