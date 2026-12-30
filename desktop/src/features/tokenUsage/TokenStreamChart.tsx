@@ -29,16 +29,17 @@ type Props = {
   /** Sessions, messages and tool calls per date, for the day card. */
   activity: ReadonlyMap<string, DayActivity>
   locale: Locale
+  rangeLabel?: string
   className?: string
 }
 
 /**
- * The last 90 days, one column per day, stacked by model on a zero baseline. Height is the value,
+ * One column per day, stacked by model on a zero baseline. Height is the value,
  * read against the grid lines and the labelled peak; color is the model. Pointing at a day previews
  * its total and what each model spent; clicking pins a card with that day's detail, and clicking it
  * again (or Esc) puts it away.
  */
-export function TokenStreamChart({ days, models, activity, locale, className }: Props) {
+export function TokenStreamChart({ days, models, activity, locale, rangeLabel, className }: Props) {
   const t = useTranslation()
   const geometry = useMemo(() => buildColumnGeometry(days, models, WIDTH, HEIGHT), [days, models])
   const frameRef = useRef<HTMLDivElement | null>(null)
@@ -92,7 +93,7 @@ export function TokenStreamChart({ days, models, activity, locale, className }: 
     return (
       <div className={className}>
         <p className="border-y border-[var(--color-border)] py-10 text-center text-xs text-[var(--color-text-tertiary)]">
-          {t('settings.activity.streamEmpty')}
+          {rangeLabel ? `${rangeLabel} · ${t('settings.activity.tokenValue', { tokens: '0' })}` : t('settings.activity.streamEmpty')}
         </p>
       </div>
     )
@@ -147,7 +148,7 @@ export function TokenStreamChart({ days, models, activity, locale, className }: 
         <svg
           viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
           role="img"
-          aria-label={t('settings.activity.streamLabel')}
+          aria-label={rangeLabel ? `${t('settings.activity.heatmapLabel')} · ${rangeLabel}` : t('settings.activity.streamLabel')}
           className="block h-auto w-full overflow-visible"
         >
           {showHover ? (
@@ -274,7 +275,9 @@ export function TokenStreamChart({ days, models, activity, locale, className }: 
       </div>
 
       <div aria-hidden="true" className="relative h-5 font-mono text-[11px] text-[var(--color-text-tertiary)]">
-        {geometry.monthTicks.map((tick) => (
+        {rangeLabel && first ? (
+          <span className="absolute left-0 top-1.5 whitespace-nowrap">{formatShortDate(first.date, locale)}</span>
+        ) : geometry.monthTicks.map((tick) => (
           <span
             key={tick.date}
             className="absolute top-1.5 -translate-x-1/2 whitespace-nowrap"

@@ -97,16 +97,20 @@ export const activityStatsApi = {
     return api.get<RollingStats>(`/api/activity-stats/rolling?source=${source}`, { signal, timeout: 120_000 })
   },
 
-  async getStats(range: ActivityStatsRange = 'all', source: ActivityStatsSource = 'all'): Promise<ActivityStatsResponse> {
+  async getStats(
+    range: ActivityStatsRange = 'all',
+    source: ActivityStatsSource = 'all',
+    signal = connectionSignal(),
+  ): Promise<ActivityStatsResponse> {
     const suffix = range === 'all' ? '' : `/${range}`
     const query = source === 'all' ? '' : `?source=${source}`
     const response = await api.get<ActivityStatsApiResponse>(`/api/activity-stats${suffix}${query}`, {
-      timeout: 120_000, signal: connectionSignal(),
+      timeout: 120_000, signal,
     })
     return {
       ...response.stats,
       source: response.source ?? 'all',
-      range: response.range,
+      range: response.range ?? 'all',
       generatedAt: response.generatedAt,
     }
   },

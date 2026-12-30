@@ -71,7 +71,7 @@ function cellDetail(day: HeatmapDay, locale: Locale, t: Translate) {
   return `${sessions} · ${tokens} ${t('settings.activity.tokens')}`
 }
 
-export function TokenHeatmap({ stats, locale }: { stats: ActivityStatsResponse; locale: Locale }) {
+export function TokenHeatmap({ stats, locale, today }: { stats: ActivityStatsResponse; locale: Locale; today?: Date }) {
   const t = useTranslation()
   const measureRef = useRef<HTMLDivElement | null>(null)
   const tooltipRef = useRef<HTMLDivElement | null>(null)
@@ -102,7 +102,7 @@ export function TokenHeatmap({ stats, locale }: { stats: ActivityStatsResponse; 
     return () => window.removeEventListener('resize', update)
   }, [])
 
-  const days = useMemo(() => buildHeatmapDays(stats, mode), [mode, stats])
+  const days = useMemo(() => buildHeatmapDays(stats, mode, today), [mode, stats, today])
   const monthLabels = useMemo(() => buildMonthLabels(days, locale), [days, locale])
   const activeDate = hoveredDate ?? focusedDate
   const tooltipDay = days.find((day) => day.date === activeDate) ?? null

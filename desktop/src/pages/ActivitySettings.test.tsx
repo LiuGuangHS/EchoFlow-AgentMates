@@ -161,7 +161,7 @@ describe('ActivitySettings', () => {
     let late!: (value: typeof activityResponse) => void
     getStatsMock.mockImplementationOnce(() => new Promise(resolve => { late = resolve }))
     fireEvent.click(sources.getByRole('radio', { name: 'EchoFlow AgentMates' }))
-    expect(getStatsMock).toHaveBeenLastCalledWith('all', 'claude')
+    expect(getStatsMock).toHaveBeenLastCalledWith('all', 'claude', expect.any(AbortSignal))
     getStatsMock.mockResolvedValueOnce({
       ...activityResponse, source: 'antigravity',
       dailyModelTokens: [{ date: '2026-05-09', tokensByModel: { 'gemini-4-carbon': 5_000_000 } }],
@@ -169,7 +169,8 @@ describe('ActivitySettings', () => {
     })
     fireEvent.click(sources.getByRole('radio', { name: 'Antigravity' }))
     await flushActivityLoad()
-    expect(getStatsMock).toHaveBeenLastCalledWith('all', 'antigravity')
+    expect(getStatsMock).toHaveBeenLastCalledWith('all', 'antigravity', expect.any(AbortSignal))
+    expect(getStatsMock.mock.calls[1]![2].aborted).toBe(true)
     await act(async () => late(activityResponse))
     expect(screen.getByTestId('token-total-value')).toHaveTextContent('5')
     expect(screen.getAllByText('Gemini 4 Carbon').length).toBeGreaterThan(0)
@@ -270,6 +271,174 @@ describe('ActivitySettings', () => {
     vi.useRealTimers()
   })
 
+  describe('phone usage', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('requests the selected UTC window and source through the local phone transport', async () => {
+      const { activityStatsApi } = await vi.importActual<typeof import('../api/activityStats')>('../api/activityStats')
+      getStatsMock.mockImplementation(activityStatsApi.getStats)
+      getRollingMock.mockImplementation(activityStatsApi.getRolling)
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.projectRoot = '/app/project'
+      workspace.connected = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
+      vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+      const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected fetch'))
+      const request = vi.spyOn(workspace, 'request').mockImplementation(async (_, path) => {
+        const source = path.includes('source=antigravity') ? 'antigravity' : 'all'
+        if (path.startsWith('/api/activity-stats/rolling')) {
+          return Response.json({ source, windowHours: 5, totalTokens: 6500 })
+        }
+        const range = path.includes('/7d') ? '7d' : path.includes('/30d') ? '30d' : 'all'
+        const tokens = range === '7d' ? 7 : 30
+        const stats = range === 'all' ? activityResponse : {
+          ...activityWithoutSessions, activeDays: 1,
+          dailyModelTokens: [{ date: '2026-05-10', tokensByModel: { test: tokens } }],
+          modelUsage: { test: { inputTokens: tokens } },
+        }
+        return Response.json({ range, source, stats, generatedAt: '2026-05-10T00:01:00.000Z' })
+      })
+      render(<ActivitySettings browserMode />)
+      await flushActivityLoad()
+
+      const ranges = within(screen.getByRole('radiogroup', { name: 'Time' }))
+      expect(ranges.getByRole('radio', { name: 'All' })).toBeChecked()
+      expect(screen.getByTestId('token-total-value')).toHaveTextContent('2.9')
+      for (const [count, start] of [[7, 'May 4'], [30, 'Apr 11']] as const) {
+        fireEvent.click(ranges.getByRole('radio', { name: `Last ${count} days` }))
+        await flushActivityLoad()
+        expect(screen.getByTestId('token-total-value')).toHaveTextContent(String(count))
+        const days = screen.getAllByRole('button', { name: / · \S+ Tokens \(/ })
+        expect(days).toHaveLength(count)
+        expect(days[0]).toHaveAccessibleName(`${start}, 2026 · 0 Tokens (0)`)
+        expect(days.at(-1)).toHaveAccessibleName(`May 10, 2026 · ${count} Tokens (${count})`)
+        expect(screen.getByRole('img', { name: new RegExp(`Last ${count} days`) })).toBeInTheDocument()
+        expect(screen.queryByRole('grid')).toBeNull()
+        expect(screen.getByRole('status', { name: /5 hours ago/i })).toHaveTextContent('6.5k')
+      }
+      expect(getRollingMock).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('radio', { name: 'Antigravity' }))
+      await flushActivityLoad()
+      expect(ranges.getByRole('radio', { name: 'Last 30 days' })).toBeChecked()
+      let finish!: (response: Response) => void
+      request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      fireEvent.click(ranges.getByRole('radio', { name: 'Last 7 days' }))
+      const signal = request.mock.calls.at(-1)![2]
+      expect(screen.queryByTestId('token-total-value')).toBeNull()
+      expect(signal.aborted).toBe(false)
+      fireEvent.click(ranges.getByRole('radio', { name: 'All' }))
+      await flushActivityLoad()
+      expect(signal.aborted).toBe(true)
+      await act(async () => finish(Response.json({
+        range: '7d', source: 'antigravity', stats: { ...activityWithoutSessions, modelUsage: {} },
+      })))
+      expect(screen.getByTestId('token-total-value')).toHaveTextContent('2.9')
+      expect(within(screen.getByRole('grid')).getAllByRole('gridcell').at(-1)).toHaveAccessibleName(/^May 10, 2026:/)
+      const paths = request.mock.calls.map(([method, path]) => `${method} ${path}`)
+      expect(paths.filter(path => !path.includes('rolling'))).toEqual([
+        'GET /api/activity-stats', 'GET /api/activity-stats/7d', 'GET /api/activity-stats/30d',
+        'GET /api/activity-stats/30d?source=antigravity', 'GET /api/activity-stats/7d?source=antigravity',
+        'GET /api/activity-stats?source=antigravity',
+      ])
+      expect(paths.filter(path => path.includes('rolling'))).toEqual([
+        'GET /api/activity-stats/rolling?source=all', 'GET /api/activity-stats/rolling?source=antigravity',
+      ])
+      expect(getPreferencesMock).not.toHaveBeenCalled()
+      expect(getProfileMock).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('keeps paired usage read-only across empty results, failure and retry', async () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.remote = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      getStatsMock.mockResolvedValueOnce(activityResponse)
+        .mockResolvedValueOnce({ ...activityWithoutSessions, modelUsage: {}, range: '7d' })
+        .mockRejectedValueOnce(new Error('stats unavailable'))
+        .mockResolvedValueOnce({ ...activityWithoutSessions, totalSessions: 1, modelUsage: {}, range: '7d', source: 'claude' })
+      render(<ActivitySettings browserMode />)
+      await flushActivityLoad()
+      fireEvent.click(screen.getByRole('radio', { name: 'Last 7 days' }))
+      await flushActivityLoad()
+      expect(screen.getByText('No usage data yet')).toBeInTheDocument()
+      expect(screen.getByTestId('token-total-value')).toHaveTextContent('0')
+      expect(screen.getByRole('button', { name: 'Share image' })).toBeDisabled()
+      expect(screen.queryByRole('table')).toBeNull()
+      fireEvent.click(screen.getByRole('radio', { name: 'EchoFlow AgentMates' }))
+      await flushActivityLoad()
+      expect(screen.getByRole('alert')).toHaveTextContent('stats unavailable')
+      expect(screen.queryByTestId('token-total-value')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      await flushActivityLoad()
+      expect(getStatsMock).toHaveBeenLastCalledWith('7d', 'claude', expect.any(AbortSignal))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByText('Last 7 days · 0 Tokens')).toBeInTheDocument()
+      expect(screen.queryByText(/90 days/)).toBeNull()
+      expect(screen.getByRole('heading', { name: 'Connected profile' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Edit profile' })).toBeNull()
+      expect(getProfileMock).toHaveBeenCalledOnce()
+      expect(getPreferencesMock).not.toHaveBeenCalled()
+      expect(getRollingMock).not.toHaveBeenCalled()
+    })
+
+    it('rejects a different range or source returned for the current H5 request', async () => {
+      getStatsMock.mockResolvedValueOnce(activityResponse)
+        .mockResolvedValueOnce({ ...activityResponse, range: '30d' })
+        .mockResolvedValueOnce({ ...activityResponse, range: '7d', source: 'antigravity' })
+      render(<ActivitySettings browserMode />)
+      await flushActivityLoad()
+      for (const name of ['Last 7 days', 'EchoFlow AgentMates']) {
+        fireEvent.click(screen.getByRole('radio', { name }))
+        await flushActivityLoad()
+        expect(screen.getByRole('alert')).toHaveTextContent('Request failed')
+        expect(screen.queryByTestId('token-total-value')).toBeNull()
+        expect(screen.getByRole('button', { name: 'Share image' })).toBeDisabled()
+      }
+    })
+
+    it('cancels superseded reads and ignores late results across ranges, sources and reconnects', async () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      let oldProfile!: (value: unknown) => void
+      getProfileMock.mockImplementationOnce(() => new Promise(resolve => { oldProfile = resolve }))
+      const pending: Array<{ signal: AbortSignal; resolve: (value: unknown) => void; reject: (error: Error) => void }> = []
+      getStatsMock.mockImplementation((_, __, signal) => new Promise((resolve, reject) => {
+        pending.push({ signal, resolve, reject })
+      }))
+      const view = render(<ActivitySettings browserMode />)
+      fireEvent.click(screen.getByRole('radio', { name: 'Last 7 days' }))
+      fireEvent.click(screen.getByRole('radio', { name: 'Antigravity' }))
+      fireEvent.click(screen.getByRole('radio', { name: 'Last 30 days' }))
+      expect(getStatsMock).toHaveBeenLastCalledWith('30d', 'antigravity', expect.any(AbortSignal))
+      await act(async () => endConnection())
+      workspace.projectRoot = '/app/project'
+      await act(async () => endConnection())
+      expect(pending.map(read => read.signal.aborted)).toEqual([true, true, true, true, true, false])
+      expect(getStatsMock).toHaveBeenLastCalledWith('all', 'all', expect.any(AbortSignal))
+      expect(getRollingMock).toHaveBeenCalledOnce()
+      await act(async () => pending[5]!.resolve({ ...activityWithoutSessions, modelUsage: {} }))
+      await act(async () => {
+        pending[4]!.resolve(activityResponse)
+        pending[3]!.reject(new Error('retired host'))
+        pending[2]!.resolve({ ...activityResponse, source: 'antigravity', range: '7d' })
+        pending[1]!.reject(new Error('stale range'))
+        pending[0]!.resolve(activityResponse)
+        oldProfile({ profile: { displayName: 'Retired profile' } })
+      })
+      expect(screen.getByTestId('token-total-value')).toHaveTextContent('0')
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.queryByText(/Connected profile|Retired profile/)).toBeNull()
+      expect(getProfileMock).toHaveBeenCalledTimes(2)
+      expect(getPreferencesMock).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('radio', { name: 'Last 7 days' }))
+      view.unmount()
+      expect(pending[6]!.signal.aborted).toBe(true)
+    })
+  })
+
   it('shows local totals without requesting a computer profile from the Android service', async () => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     workspace.projectRoot = '/private/project'
@@ -277,7 +446,7 @@ describe('ActivitySettings', () => {
     try {
       render(<ActivitySettings browserMode />)
       await flushActivityLoad()
-      expect(getStatsMock).toHaveBeenCalledWith('all')
+      expect(getStatsMock).toHaveBeenCalledWith('all', 'all', expect.any(AbortSignal))
       expect(getPreferencesMock).not.toHaveBeenCalled()
       expect(getProfileMock).not.toHaveBeenCalled()
       expect(screen.queryByRole('button', { name: 'Edit profile' })).toBeNull()
@@ -291,7 +460,8 @@ describe('ActivitySettings', () => {
 
     await flushActivityLoad()
 
-    expect(getStatsMock).toHaveBeenCalledWith('all')
+    expect(getStatsMock).toHaveBeenCalledWith('all', 'all', expect.any(AbortSignal))
+    expect(screen.queryByRole('radiogroup', { name: 'Time' })).toBeNull()
     expect(screen.getByRole('heading', { name: 'Token usage' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'EchoFlow AgentMates' })).toBeInTheDocument()
     expect(screen.getByAltText('EchoFlow AgentMates avatar')).toHaveAttribute('src', '/app-icon.png')

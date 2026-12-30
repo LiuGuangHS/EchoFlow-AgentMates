@@ -117,8 +117,8 @@ function getBarLevel(value: number, maxValue: number) {
   return 1
 }
 
-export function buildHeatmapDays(stats: ActivityStatsResponse | null, mode: HeatmapMode): HeatmapDay[] {
-  const today = new Date()
+export function buildHeatmapDays(stats: ActivityStatsResponse | null, mode: HeatmapMode, now = new Date()): HeatmapDay[] {
+  const today = new Date(now)
   today.setHours(0, 0, 0, 0)
 
   const finalWeekStart = startOfWeek(today)

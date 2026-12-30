@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useReducer, useState } from 'react'
-import { subscribeConnection } from '../api/connectionLifetime'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { ChartNoAxesColumn, CircleAlert, Share2 } from 'lucide-react'
 
 import { getPhoneWorkspace } from '../lib/phoneWorkspace'
-import { activityStatsApi, type ActivityStatsResponse, type ActivityStatsSource, type RollingStats } from '../api/activityStats'
+import { activityStatsApi, type ActivityStatsRange, type ActivityStatsResponse, type ActivityStatsSource, type RollingStats } from '../api/activityStats'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
@@ -19,11 +19,11 @@ import { TokenHero } from '../features/tokenUsage/TokenHero'
 import { TokenSkills } from '../features/tokenUsage/TokenSkills'
 import { TokenStreamChart } from '../features/tokenUsage/TokenStreamChart'
 import { formatTokenAmount } from '../features/tokenUsage/formatTokenUnits'
-import { DATE_LOCALES, getDailyTokenMap } from '../features/tokenUsage/heatmapModel'
+import { DATE_LOCALES, getDailyTokenMap, parseLocalDate } from '../features/tokenUsage/heatmapModel'
 import { getProfileAvatarSource, useActivityProfile } from '../features/tokenUsage/useActivityProfile'
 import { buildDailyModelSeries, rankModels } from '../features/tokenUsage/usageModel'
 
-const STREAM_DAYS = 90
+const STREAM_DAYS = { '7d': 7, '30d': 30, all: 90 }
 
 function RollingUsage({ source, locale }: { source: ActivityStatsSource; locale: Locale }) {
   const t = useTranslation()
@@ -123,8 +123,8 @@ function LoadingSkeleton() {
 
 export function ActivitySettings({ browserMode = false }: { browserMode?: boolean }) {
   const [connection, refresh] = useReducer((version: number) => version + 1, 0)
-  useLayoutEffect(() => subscribeConnection(refresh), [connection])
-  return <ActivityReport key={connection} browserMode={browserMode} />
+  useLayoutEffect(() => subscribeConnection(refresh), [])
+  return <ActivityReport key={`${connection}:${browserMode}`} browserMode={browserMode} />
 }
 
 function ActivityReport({ browserMode }: { browserMode: boolean }) {
@@ -134,37 +134,43 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
   const localPhone = !!getPhoneWorkspace()?.projectRoot
   const [stats, setStats] = useState<ActivityStatsResponse | null>(null)
   const [source, setSource] = useState<ActivityStatsSource>('all')
-  const [isLoading, setIsLoading] = useState(true)
+  const [range, setRange] = useState<ActivityStatsRange>('all')
+  const [attempt, retry] = useReducer((version: number) => version + 1, 0)
   const [error, setError] = useState<string | null>(null)
   const [shareOpen, setShareOpen] = useState(false)
 
-  useEffect(() => {
-    let cancelled = false
-    setIsLoading(true)
+  useLayoutEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const cancel = () => controller.abort()
+    connectionSignal().addEventListener('abort', cancel, { signal })
     setError(null)
     setStats(null)
     setShareOpen(false)
 
-    const request = source === 'all' ? activityStatsApi.getStats('all') : activityStatsApi.getStats('all', source)
-    request
+    activityStatsApi.getStats(range, source, signal)
       .then((nextStats) => {
-        if (!cancelled) setStats(nextStats)
+        if (signal.aborted) return
+        if (nextStats.range !== range || (nextStats.source ?? 'all') !== source) {
+          setError('')
+          return
+        }
+        setStats(nextStats)
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoading(false)
+        if (!signal.aborted) setError(err instanceof Error ? err.message : String(err))
       })
 
-    return () => {
-      cancelled = true
-    }
-  }, [source])
+    return cancel
+  }, [range, source, attempt])
 
   const otherLabel = t('settings.activity.otherModels')
   const models = useMemo(() => rankModels(stats, otherLabel), [stats, otherLabel])
-  const daily = useMemo(() => buildDailyModelSeries(stats, models, STREAM_DAYS, new Date()), [stats, models])
+  // The host groups by UTC date. Keep its calendar day when the phone is in another time zone.
+  const today = useMemo(() => browserMode && stats?.generatedAt
+    ? parseLocalDate(stats.generatedAt.slice(0, 10))
+    : new Date(), [browserMode, stats])
+  const daily = useMemo(() => buildDailyModelSeries(stats, models, STREAM_DAYS[range], today), [stats, models, range, today])
   const dayActivity = useMemo(() => new Map((stats?.dailyActivity ?? []).map((day) => [day.date, day])), [stats])
   const totalTokens = useMemo(
     () => [...getDailyTokenMap(stats).values()].reduce((sum, tokens) => sum + tokens, 0),
@@ -180,7 +186,11 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
     totalTokens > 0 ||
     models.some((model) => model.reportedCosts || (model.estimatedCostUSD ?? 0) > 0)
   ))
-  const ready = Boolean(stats) && !isLoading && !error
+  const rangeItems = [
+    { value: '7d', label: t('sidebar.timeGroup.last7days') },
+    { value: '30d', label: t('sidebar.timeGroup.last30days') },
+    { value: 'all', label: t('trace.filter.all') },
+  ] as const
 
   const tiles: StatTile[] = []
   if (stats) {
@@ -216,7 +226,7 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
           <Button
             variant="secondary"
             size="base"
-            disabled={!ready || !hasUsage}
+            disabled={!hasUsage}
             onClick={() => setShareOpen(true)}
             icon={<Share2 size={14} strokeWidth={1.75} aria-hidden="true" />}
           >
@@ -225,6 +235,16 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
         }
       />
 
+      {browserMode && (
+        <SegmentedControl<ActivityStatsRange>
+          className="mt-5"
+          layout="fill"
+          label={t('trajectory.detail.time')}
+          value={range}
+          onChange={setRange}
+          items={rangeItems}
+        />
+      )}
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
         <SegmentedControl<ActivityStatsSource>
           className="max-w-full"
@@ -240,15 +260,16 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
         />
         {(!browserMode || localPhone) && <RollingUsage key={source} source={source} locale={locale} />}
       </div>
-      {isLoading ? (
+      {!stats && error === null ? (
         <LoadingSkeleton />
-      ) : error ? (
+      ) : error !== null ? (
         <div
           role="alert"
           className="mt-10 flex items-start gap-2 rounded-[var(--radius-md)] bg-[var(--color-error-container)] px-3 py-2 text-xs text-[var(--color-on-error-container)]"
         >
           <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="mt-px shrink-0" />
-          <span className="min-w-0 break-words">{error}</span>
+          <span className="min-w-0 flex-1 break-words">{error || t('settings.providers.requestFailed')}</span>
+          {browserMode && <Button variant="secondary" onClick={retry}>{t('common.retry')}</Button>}
         </div>
       ) : stats ? (
         <>
@@ -258,11 +279,20 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
 
           {hasUsage ? (
             <>
-              <TokenStreamChart days={daily} models={models} activity={dayActivity} locale={locale} className="mt-10 @[560px]:mt-14" />
+              <TokenStreamChart
+                days={daily}
+                models={models}
+                activity={dayActivity}
+                locale={locale}
+                rangeLabel={range === 'all' ? undefined : rangeItems.find(item => item.value === range)?.label}
+                className="mt-10 @[560px]:mt-14"
+              />
               <StatsRow tiles={tiles} />
-              <div className="mt-14">
-                <TokenHeatmap stats={stats} locale={locale} />
-              </div>
+              {range === 'all' && (
+                <div className="mt-14">
+                  <TokenHeatmap stats={stats} locale={locale} today={today} />
+                </div>
+              )}
               <ModelDetails models={models} locale={locale} />
               <TokenSkills stats={stats} />
             </>
@@ -271,8 +301,8 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
               size="md"
               className="mt-14"
               icon={<ChartNoAxesColumn size={18} strokeWidth={1.75} />}
-              title={t('settings.activity.emptyTitle')}
-              description={t('settings.activity.emptyBody')}
+              title={t(browserMode ? 'slash.inspector.usage.emptyTitle' : 'settings.activity.emptyTitle')}
+              description={browserMode ? undefined : t('settings.activity.emptyBody')}
             />
           )}
         </>
