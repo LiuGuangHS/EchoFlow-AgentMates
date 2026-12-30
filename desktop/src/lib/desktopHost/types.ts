@@ -646,7 +646,7 @@ export type DesktopHost = {
     setBadgeCount?(count: number): Promise<void>
     permissionState(): Promise<NotificationPermissionState>
     requestPermission(): Promise<NotificationPermissionState>
-    send(options: DesktopNotificationOptions): Promise<void>
+    send(options: DesktopNotificationOptions): Promise<boolean | void>
     onAction(handler: (payload: unknown) => void): Promise<DesktopHostUnlisten>
     ackAction(payload: unknown): Promise<boolean>
   }

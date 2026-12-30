@@ -1222,7 +1222,9 @@ function unsupported(name: string): never {
 }
 
 function emitNotificationAction(payload: unknown) {
-  requestMainWindow()
+  // The renderer checks the pending approval or sending connection before focusing.
+  const extra = (payload as { extra?: Record<string, unknown> } | null)?.extra
+  if (!extra?.agentMatesApprovalKey && !extra?.agentMatesScheduled) requestMainWindow()
   mainWindow?.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)
 }
 
@@ -1671,7 +1673,11 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.windowClose, event => currentWindow(event).close())
   registerHandler(ELECTRON_IPC_CHANNELS.windowStartDragging, () => undefined)
   registerHandler(ELECTRON_IPC_CHANNELS.windowRequestAttention, event => currentWindow(event).flashFrame(true))
-  registerHandler(ELECTRON_IPC_CHANNELS.windowFocus, event => currentWindow(event).focus())
+  registerHandler(ELECTRON_IPC_CHANNELS.windowFocus, event => {
+    const window = currentWindow(event)
+    if (window === mainWindow) requestMainWindow()
+    else window.focus()
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.windowIsMaximized, event => currentWindow(event).isMaximized())
   registerHandler(ELECTRON_IPC_CHANNELS.terminalSpawn, (event, payload) =>
     getTerminalService().spawn((payload ?? {}) as TerminalSpawnInput, event.sender))

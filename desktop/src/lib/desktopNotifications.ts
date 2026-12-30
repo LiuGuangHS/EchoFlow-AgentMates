@@ -1,11 +1,19 @@
+import { getBaseUrl } from '../api/client'
 import { connectionSignal } from '../api/connectionLifetime'
 import { useSettingsStore } from '../stores/settingsStore'
 import { getDesktopHost } from './desktopHost'
+import { randomRequestId } from './requestId'
 
 const DEFAULT_COOLDOWN_MS = 750
 // Keep recent deduplication and ID-only plugin click fallbacks without retaining
 // every turn for the lifetime of the desktop. Payloads also embed their target.
 const NOTIFICATION_HISTORY_LIMIT = 1024
+
+type Approval = {
+  permissionType: 'tool' | 'computer_use'
+  requestId: string
+  requestInstanceId?: string
+}
 
 export type DesktopNotificationOptions = {
   title: string
@@ -14,12 +22,15 @@ export type DesktopNotificationOptions = {
   cooldownScope?: string
   cooldownMs?: number
   requestAttention?: boolean
+  approval?: Approval
   target?: DesktopNotificationTarget
 }
 
 export type DesktopNotificationTarget =
-  | { type: 'session'; sessionId: string; title?: string }
+  | { type: 'session'; sessionId: string; title?: string; approval?: Approval & { server: string } }
   | { type: 'scheduled' }
+
+type NativeTarget = DesktopNotificationTarget & { scheduledConnection?: string }
 
 type NativeNotificationPayload = {
   title: string
@@ -39,6 +50,7 @@ const pendingKeys = new Set<string>()
 const lastNotificationAtByScope = new Map<string, number>()
 const pendingCooldownScopes = new Set<string>()
 const notificationTargetById = new Map<number, DesktopNotificationTarget>()
+let scheduledClickOwner: { signal: AbortSignal; id: string } | undefined
 let overrideNativeNotificationSender: NativeNotificationSender | null = null
 let nextNotificationId = 1
 
@@ -155,10 +167,27 @@ function isNotificationTarget(value: unknown): value is DesktopNotificationTarge
   const target = value as Partial<DesktopNotificationTarget>
   if (target.type === 'scheduled') return true
   if (target.type === 'session') {
+    const approval = target.approval
+    if (approval !== undefined && (!approval ||
+      (approval.permissionType !== 'tool' && approval.permissionType !== 'computer_use') ||
+      typeof approval.requestId !== 'string' || !approval.requestId ||
+      typeof approval.server !== 'string' || !approval.server ||
+      (approval.requestInstanceId !== undefined && (typeof approval.requestInstanceId !== 'string' || !approval.requestInstanceId))
+    )) return false
     return typeof target.sessionId === 'string' && target.sessionId.length > 0 &&
       (target.title === undefined || typeof target.title === 'string')
   }
   return false
+}
+
+// Run IDs and session IDs can coincide on two hosts. Keep the connection
+// identity on every native payload (including macOS JSON and ID fallback)
+// without sending server addresses or credentials to the notification bridge.
+function nativeTarget(target: DesktopNotificationTarget, dedupeKey?: string): NativeTarget {
+  if (!dedupeKey?.startsWith('scheduled-task:')) return target
+  const signal = connectionSignal()
+  if (scheduledClickOwner?.signal !== signal) scheduledClickOwner = { signal, id: randomRequestId() }
+  return { ...target, scheduledConnection: scheduledClickOwner.id }
 }
 
 function parseTargetJson(value: unknown): DesktopNotificationTarget | null {
@@ -171,7 +200,7 @@ function parseTargetJson(value: unknown): DesktopNotificationTarget | null {
   }
 }
 
-function notificationTargetFromPayload(payload: unknown): DesktopNotificationTarget | null {
+function notificationTargetFromPayload(payload: unknown): NativeTarget | null {
   if (isNotificationTarget(payload)) return payload
   const jsonTarget = parseTargetJson(payload)
   if (jsonTarget) return jsonTarget
@@ -203,23 +232,15 @@ function notificationTargetFromPayload(payload: unknown): DesktopNotificationTar
   return cachedTarget ?? null
 }
 
-function buildNativeNotificationPayload(options: {
-  title: string
-  body?: string
-  target?: DesktopNotificationTarget
-}): NativeNotificationPayload {
-  const payload: NativeNotificationPayload = {
-    title: options.title,
-    body: options.body,
-  }
+function buildNativeNotificationPayload(options: NativeNotificationPayload): NativeNotificationPayload {
+  const payload = { ...options }
 
   if (options.target) {
     const id = nextNotificationId++
     notificationTargetById.set(id, options.target)
     trimNotificationHistory(notificationTargetById)
     payload.id = id
-    payload.extra = { [TARGET_EXTRA_KEY]: JSON.stringify(options.target) }
-    payload.target = options.target
+    payload.extra = { ...options.extra, [TARGET_EXTRA_KEY]: JSON.stringify(options.target) }
   }
 
   return payload
@@ -229,8 +250,7 @@ async function sendMacNotification(options: NativeNotificationPayload): Promise<
   try {
     const target = options.target ? JSON.stringify(options.target) : undefined
     const sent = await getDesktopHost().commands.invoke<boolean>('macos_send_notification', {
-      title: options.title,
-      body: options.body,
+      ...options,
       ...(target ? { target } : {}),
     })
     return typeof sent === 'boolean' ? sent : false
@@ -341,7 +361,13 @@ async function sendNativeNotification(options: NativeNotificationPayload, releas
 
   const payload = buildNativeNotificationPayload(options)
   try {
-    await getDesktopHost().notifications.send(payload)
+    // Electron explicitly rejects a duplicate or unsupported notification.
+    // The browser host resolves successful sends without a return value.
+    const sent = await getDesktopHost().notifications.send(payload)
+    if (sent === false) {
+      if (payload.id !== undefined) notificationTargetById.delete(payload.id)
+      return false
+    }
   } catch (err) {
     if (payload.id !== undefined) notificationTargetById.delete(payload.id)
     throw err
@@ -367,14 +393,17 @@ async function focusCurrentWindow(): Promise<void> {
 }
 
 export async function installDesktopNotificationClickListener(
-  onTarget: (target: DesktopNotificationTarget) => void,
+  onTarget: (target: DesktopNotificationTarget) => boolean | void,
 ): Promise<() => void> {
   const cleanups: Array<() => void> = []
   const handlePayload = (payload: unknown) => {
-    const target = notificationTargetFromPayload(payload)
-    if (!target) return
+    const received = notificationTargetFromPayload(payload)
+    if (!received) return
+    const { scheduledConnection, ...target } = received
+    if (scheduledConnection !== undefined && (!scheduledClickOwner || scheduledClickOwner.signal.aborted ||
+        scheduledConnection !== scheduledClickOwner.id)) return
+    if (onTarget(target) === false) return
     void focusCurrentWindow()
-    onTarget(target)
     void getDesktopHost().notifications.ackAction({ target, payload }).catch(() => {})
   }
 
@@ -405,6 +434,15 @@ export function onCompletion(listener: Completion) {
   return () => { completionListeners.delete(listener) }
 }
 
+export function notificationServer(): string | null {
+  try {
+    const url = new URL(getBaseUrl())
+    return url.origin + url.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
 export async function notifyDesktop(options: DesktopNotificationOptions): Promise<boolean> {
   // A local chime and unread state are independent of OS notification permission.
   if (options.cooldownScope === 'agent-completion' && options.target?.type === 'session' && options.dedupeKey) {
@@ -414,7 +452,17 @@ export async function notifyDesktop(options: DesktopNotificationOptions): Promis
     return false
   }
 
-  const { dedupeKey, cooldownScope } = options
+  const { approval, target } = options
+  const server = options.cooldownScope === 'permission-prompt' && target?.type === 'session'
+    ? notificationServer() : undefined
+  if (server === null) return false
+  const approvalKey = server && target?.type === 'session' && options.dedupeKey
+    ? JSON.stringify([server, target.sessionId, options.dedupeKey, approval?.requestInstanceId])
+    : undefined
+  // Only the main process sees asynchronous OS failures and all renderer windows.
+  const nativeApproval = !!approvalKey && !overrideNativeNotificationSender && getDesktopHost().kind === 'electron'
+  const dedupeKey = approvalKey ?? options.dedupeKey
+  const cooldownScope = nativeApproval ? undefined : options.cooldownScope
   if (dedupeKey && (notifiedKeys.has(dedupeKey) || pendingKeys.has(dedupeKey))) {
     return false
   }
@@ -439,20 +487,30 @@ export async function notifyDesktop(options: DesktopNotificationOptions): Promis
     if (cooldownScope) pendingCooldownScopes.delete(cooldownScope)
   }
 
-  if (options.requestAttention) {
+  if (options.requestAttention && !nativeApproval) {
     void requestWindowAttention()
   }
 
   try {
+    const destination = approval && target?.type === 'session' && server
+      ? { ...target, approval: { ...approval, server } }
+      : target
+    const clickTarget = destination && nativeTarget(destination, dedupeKey)
     const payload = {
       title: options.title,
       body: options.body,
-      ...(options.target ? { target: options.target } : {}),
+      ...(clickTarget && { target: clickTarget }),
+      ...(clickTarget?.scheduledConnection && { extra: { agentMatesScheduled: true } }),
+      ...(nativeApproval && { extra: {
+        agentMatesApprovalKey: approvalKey,
+        agentMatesApprovalCooldownMs: options.cooldownMs ?? DEFAULT_COOLDOWN_MS,
+      } }),
     }
     const sent = await (overrideNativeNotificationSender
       ? overrideNativeNotificationSender(payload)
       : sendNativeNotification(payload, releasePending))
-    if (sent && dedupeKey) {
+    if (sent && nativeApproval && options.requestAttention) void requestWindowAttention()
+    if (sent && dedupeKey && !nativeApproval) {
       notifiedKeys.add(dedupeKey)
       trimNotificationHistory(notifiedKeys)
     }
@@ -460,7 +518,7 @@ export async function notifyDesktop(options: DesktopNotificationOptions): Promis
       lastNotificationAtByScope.set(cooldownScope, Date.now())
       trimNotificationHistory(lastNotificationAtByScope)
     }
-    if (!sent && pending && typeof console !== 'undefined') {
+    if (!sent && pending && !nativeApproval && typeof console !== 'undefined') {
       console.warn('[desktopNotifications] native notification permission was not granted')
     }
     return sent
@@ -480,6 +538,7 @@ export function resetDesktopNotificationsForTests(): void {
   lastNotificationAtByScope.clear()
   pendingCooldownScopes.clear()
   notificationTargetById.clear()
+  scheduledClickOwner = undefined
   overrideNativeNotificationSender = null
   nextNotificationId = 1
 }

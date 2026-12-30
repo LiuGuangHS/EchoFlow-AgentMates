@@ -1,4 +1,6 @@
+import { renderHook } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { sendDesktopNotification } from '../../electron/services/notifications'
 
 const notificationPluginMock = vi.hoisted(() => ({
   isPermissionGranted: vi.fn(),
@@ -54,7 +56,10 @@ import {
 
 import { browserHost } from './desktopHost/browserHost'
 
-import { setAuthToken } from '../api/client'
+import { getBaseUrl, setAuthToken, setBaseUrl } from '../api/client'
+import { tasksApi } from '../api/tasks'
+import { useScheduledTaskDesktopNotifications } from '../hooks/useScheduledTaskDesktopNotifications'
+import * as desktopRuntime from './desktopRuntime'
 import { useSettingsStore } from '../stores/settingsStore'
 
 function deferredResult() {
@@ -547,6 +552,119 @@ describe('desktopNotifications', () => {
     })
   })
 
+  function installNotificationService() {
+    const show = vi.fn()
+    const failures: Array<() => void> = []
+    class TestNotification {
+      static isSupported() { return true }
+      show = show
+      on(event: string, handler: () => void) {
+        if (event === 'failed') failures.push(handler)
+        return this
+      }
+    }
+    const deliver = (options: unknown) => sendDesktopNotification({
+      NotificationClass: TestNotification, options, onAction: vi.fn(),
+    })
+    notificationPluginMock.isPermissionGranted.mockResolvedValue(true)
+    notificationPluginMock.sendNotification.mockImplementation(deliver)
+    coreApiMock.invoke.mockImplementation((command, options) =>
+      command === 'plugin:notification|is_permission_granted' ? true : deliver(options))
+    return { show, failures }
+  }
+
+  it.each(['Linux x86_64', 'MacIntel', 'Win32'])('keeps two approvals at two notifications after a renderer reload on %s', async (platform) => {
+    vi.useFakeTimers()
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: platform })
+    const { show } = installNotificationService()
+    const prompt = (sessionId: string, requestId: string) => notifyDesktop({
+      title: 'Permission required',
+      body: 'Write',
+      target: { type: 'session', sessionId },
+      requestAttention: true,
+      cooldownScope: 'permission-prompt',
+      dedupeKey: `permission:${platform}-${requestId}`,
+    })
+
+    await prompt('A', 'first')
+    vi.advanceTimersByTime(751)
+    await prompt('B', 'second')
+    expect(show).toHaveBeenCalledTimes(2)
+    resetDesktopNotificationsForTests()
+    await prompt('B', 'second')
+    vi.advanceTimersByTime(751)
+    await prompt('A', 'first')
+    expect(show).toHaveBeenCalledTimes(2)
+    expect(requestUserAttentionMock).toHaveBeenCalledTimes(2)
+    // A replay must not start the cooldown for a fresh request.
+    await expect(prompt('A', 'new')).resolves.toBe(true)
+    await expect(prompt('B', 'next')).resolves.toBe(false)
+    expect(show).toHaveBeenCalledTimes(3)
+    vi.advanceTimersByTime(751)
+    await expect(prompt('B', 'next')).resolves.toBe(true)
+    expect(show).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['Linux x86_64', 'Win32', 'MacIntel'])('allows a rejected scheduled delivery to retry on %s', async platform => {
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: platform })
+    notificationPluginMock.isPermissionGranted.mockResolvedValue(true)
+    coreApiMock.invoke.mockResolvedValue(true)
+    const send = platform === 'MacIntel' ? coreApiMock.invoke : notificationPluginMock.sendNotification
+    send.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const options = { title: 'Done', dedupeKey: 'scheduled-task:retry', target: { type: 'scheduled' as const } }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await expect(notifyDesktop(options)).resolves.toBe(false)
+      await expect(notifyDesktop(options)).resolves.toBe(true)
+      await expect(notifyDesktop(options)).resolves.toBe(false)
+      expect(send).toHaveBeenCalledTimes(2)
+      const payload = send.mock.calls[1]![platform === 'MacIntel' ? 1 : 0]
+      expect(payload).toMatchObject({ extra: { agentMatesScheduled: true } })
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('retries after async failure and distinguishes sessions, request kinds and owner instances', async () => {
+    const { show, failures } = installNotificationService()
+    const prompt = (sessionId: string, requestInstanceId?: string, computer = false) => notifyDesktop({
+      title: 'Review',
+      target: { type: 'session', sessionId },
+      approval: { permissionType: computer ? 'computer_use' : 'tool', requestId: 'reused', requestInstanceId },
+      cooldownScope: 'permission-prompt',
+      cooldownMs: 0,
+      dedupeKey: computer ? 'computer-use-permission:reused' : 'permission:reused',
+    })
+    await expect(prompt('A', 'first')).resolves.toBe(true)
+    failures[0]!()
+    await expect(prompt('A', 'first')).resolves.toBe(true)
+    await expect(prompt('A', 'first')).resolves.toBe(false)
+    await expect(prompt('B', 'first')).resolves.toBe(true)
+    await expect(prompt('B', 'second')).resolves.toBe(true)
+    await expect(prompt('B')).resolves.toBe(true)
+    await expect(prompt('B', undefined, true)).resolves.toBe(true)
+    expect(show).toHaveBeenCalledTimes(6)
+  })
+
+  it('forgets the host cooldown on failure without releasing a newer delivery', async () => {
+    vi.useFakeTimers()
+    vi.advanceTimersByTime(750)
+    const { failures } = installNotificationService()
+    const prompt = (id: string) => notifyDesktop({
+      title: 'Review', target: { type: 'session', sessionId: 'failure' },
+      approval: { permissionType: 'tool', requestId: id },
+      cooldownScope: 'permission-prompt', dedupeKey: `permission:${id}`,
+    })
+    await expect(prompt('one')).resolves.toBe(true)
+    failures[0]!()
+    await expect(prompt('one')).resolves.toBe(true)
+    failures[0]!()
+    await expect(prompt('two')).resolves.toBe(false)
+    vi.advanceTimersByTime(750)
+    await expect(prompt('two')).resolves.toBe(true)
+    vi.useRealTimers()
+  })
+
   it('bounds dedupe history while keeping recent notifications deduplicated', async () => {
     const sender = vi.fn(async () => true)
     setNativeNotificationSenderForTests(sender)
@@ -582,6 +700,81 @@ describe('desktopNotifications', () => {
     click(first)
     expect(onTarget).toHaveBeenCalledTimes(2)
     cleanup()
+  })
+
+  it('keeps scheduled notification clicks with the sending host when both hosts reuse the same run and session IDs', async () => {
+    const previous = getBaseUrl()
+    const previousEnabled = useSettingsStore.getState().desktopNotificationsEnabled
+    const first = 'https://first.invalid/workspace'
+    const second = 'https://second.invalid/workspace'
+    function connect(base: string) {
+      setBaseUrl(base)
+      // A connection change clears the previous host's notification preference.
+      // Both fixtures independently opted in when their settings loaded.
+      useSettingsStore.setState({ desktopNotificationsEnabled: true })
+    }
+    const ready = vi.spyOn(desktopRuntime, 'whenDesktopServerReady').mockResolvedValue(undefined)
+    const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [{
+      id: 'plan', name: 'Plan', cron: '* * * * *', prompt: 'Fixture', createdAt: 1,
+      notification: { enabled: true, channels: ['desktop'] },
+    }] })
+    const run = {
+      id: 'run', taskId: 'plan', sessionId: 'shared', taskName: 'Plan', prompt: 'Fixture',
+      startedAt: new Date().toISOString(), completedAt: '', status: 'completed' as const,
+    }
+    const page = vi.spyOn(tasksApi, 'getRecentRuns').mockImplementation(async (_, options) => {
+      if (options?.nonterminalOnly) return { runs: [] }
+      run.completedAt = new Date().toISOString()
+      return { runs: [{ ...run }] }
+    })
+    const detail = vi.spyOn(tasksApi, 'getRunDetail').mockResolvedValue({ run })
+    notificationPluginMock.isPermissionGranted.mockResolvedValue(true)
+    eventApiMock.listen.mockResolvedValue(() => {})
+    let click!: (event: unknown) => void
+    notificationPluginMock.onAction.mockImplementation(async handler => {
+      click = handler
+      return () => {}
+    })
+    const navigate = vi.fn()
+    let unlisten: (() => void) | undefined
+    let unmount: (() => void) | undefined
+    try {
+      unlisten = await installDesktopNotificationClickListener(navigate)
+      connect(first)
+      unmount = renderHook(useScheduledTaskDesktopNotifications).unmount
+      const sends = notificationPluginMock.sendNotification
+      await vi.waitFor(() => expect(sends).toHaveBeenCalledTimes(1))
+      connect(second)
+      await vi.waitFor(() => expect(sends).toHaveBeenCalledTimes(2))
+      const old = sends.mock.calls[0]![0]
+      const current = sends.mock.calls[1]![0]
+      for (const payload of [old, current]) {
+        expect(payload).toMatchObject({
+          id: expect.any(Number), extra: expect.any(Object),
+          target: { type: 'session', sessionId: 'shared' },
+        })
+      }
+      click({ id: old.id })
+      click({ extra: old.extra })
+      click({ payload: { target: JSON.stringify(old.target) } })
+      expect(navigate).not.toHaveBeenCalled()
+      click(current)
+      expect(navigate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'session', sessionId: 'shared' }))
+    } finally {
+      unmount?.()
+      unlisten?.()
+      setBaseUrl(previous)
+      useSettingsStore.setState({ desktopNotificationsEnabled: previousEnabled })
+      ready.mockRestore()
+      list.mockRestore()
+      page.mockRestore()
+      detail.mockRestore()
+      for (const base of [first, second]) {
+        const scope = ':' + encodeURIComponent(base)
+        localStorage.removeItem('agentmates.notifiedDesktopTaskRuns.v1' + scope)
+        localStorage.removeItem('agentmates.scheduledTaskNotificationScan.v1' + scope)
+      }
+    }
   })
 
   it('does not retain the ID of a failed native send', async () => {
@@ -649,6 +842,27 @@ describe('desktopNotifications', () => {
     cleanup()
     expect(unlistenNative).toHaveBeenCalledTimes(1)
     expect(pluginListener.unregister).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores malformed approval targets instead of treating them as completion links', async () => {
+    eventApiMock.listen.mockResolvedValue(() => {})
+    const onTarget = vi.fn()
+    let click!: (payload: unknown) => void
+    notificationPluginMock.onAction.mockImplementation(async handler => {
+      click = handler
+      return () => {}
+    })
+    const cleanup = await installDesktopNotificationClickListener(onTarget)
+    try {
+      const target = { type: 'session', sessionId: 'work' }
+      for (const approval of [null, {}, { permissionType: 'other', requestId: 'x' }]) {
+        click({ target: { ...target, approval } })
+      }
+      expect(onTarget).not.toHaveBeenCalled()
+      expect(window.desktopHost!.window.focus).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
   })
 
   it('requests OS-level window attention for blocking prompts', async () => {

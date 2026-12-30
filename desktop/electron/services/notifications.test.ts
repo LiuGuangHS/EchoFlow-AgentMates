@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { ScriptTarget, transpile } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import {
   notificationPermissionState,
@@ -24,6 +28,36 @@ function fakeNotificationClass(supported = true) {
 }
 
 describe('Electron notification service', () => {
+  it('defers restoring the main window for approvals and scheduled runs until the renderer accepts the click', () => {
+    const main = readFileSync(resolve(__dirname, '../main.ts'), 'utf8')
+    const action = main.slice(main.indexOf('function emitNotificationAction('), main.indexOf('function broadcastLocaleChanged('))
+    const focus = main.slice(main.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.windowFocus,'),
+      main.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.windowIsMaximized,'))
+    const mainWindow = { webContents: { send: vi.fn() }, focus: vi.fn() }
+    const requestMainWindow = vi.fn()
+    const registerHandler = vi.fn()
+    const emit = runInNewContext(transpile(action + '\n' + focus + '\nemitNotificationAction', { target: ScriptTarget.ES2022 }), {
+      mainWindow, requestMainWindow, registerHandler,
+      currentWindow: (window: unknown) => window,
+      ELECTRON_EVENT_CHANNELS: { notificationAction: 'click' },
+      ELECTRON_IPC_CHANNELS: { windowFocus: 'focus' },
+    }) as (payload: unknown) => void
+    for (const extra of [{ agentMatesApprovalKey: 'approval' }, { agentMatesScheduled: true }]) {
+      emit({ extra })
+      expect(mainWindow.webContents.send).toHaveBeenLastCalledWith('click', { extra })
+      expect(requestMainWindow).not.toHaveBeenCalled()
+    }
+    const focusWindow = registerHandler.mock.calls[0]![1]
+    focusWindow(mainWindow)
+    expect(requestMainWindow).toHaveBeenCalledTimes(1)
+    const auxiliary = { focus: vi.fn() }
+    focusWindow(auxiliary)
+    expect(auxiliary.focus).toHaveBeenCalledOnce()
+    expect(requestMainWindow).toHaveBeenCalledTimes(1)
+    emit({ target: { type: 'session', sessionId: 'ordinary' } })
+    expect(requestMainWindow).toHaveBeenCalledTimes(2)
+  })
+
   it('reports Electron notification support as host permission state', () => {
     expect(notificationPermissionState(fakeNotificationClass(true).NotificationClass)).toBe('granted')
     expect(requestNotificationPermission(fakeNotificationClass(false).NotificationClass)).toBe('denied')
@@ -96,6 +130,58 @@ describe('Electron notification service', () => {
 
     handlers.get('failed')?.()
     expect(onLifecycle).toHaveBeenCalledWith('failed')
+  })
+
+  it('keeps the original approval clickable when the renderer replays it with a new local ID', () => {
+    const { NotificationClass, handlers, show } = fakeNotificationClass()
+    const target = { type: 'session', sessionId: 'session-1' }
+    const extra = { agentMatesApprovalKey: 'original', agentMatesTarget: JSON.stringify(target) }
+    const onAction = vi.fn()
+    const send = (id: number) => sendDesktopNotification({
+      NotificationClass, options: { id, title: 'Write', target, extra }, onAction,
+    })
+
+    send(1)
+    send(2)
+    expect(show).toHaveBeenCalledTimes(1)
+    handlers.get('click')?.()
+    handlers.get('click')?.()
+    expect(onAction).toHaveBeenCalledTimes(1)
+    expect(onAction).toHaveBeenCalledWith({ id: 1, target, extra, action: 'click' })
+    send(3)
+    expect(show).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows another delivery after a failed approval notification or a throwing show', () => {
+    const { NotificationClass, handlers, show } = fakeNotificationClass()
+    const send = () => sendDesktopNotification({
+      NotificationClass, options: { title: 'Write', extra: { agentMatesApprovalKey: 'retry' } }, onAction: vi.fn(),
+    })
+    show.mockImplementationOnce(() => { throw new Error('show failed') })
+    expect(send).toThrow('show failed')
+    send()
+    const fail = handlers.get('failed')
+    fail?.()
+    send()
+    fail?.()
+    send()
+    expect(show).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps dismissed approvals in a bounded history, without suppressing other notifications', () => {
+    const { NotificationClass, handlers, show } = fakeNotificationClass()
+    const send = (key?: string) => sendDesktopNotification({
+      NotificationClass, options: { title: 'Review', extra: { agentMatesApprovalKey: key } }, onAction: vi.fn(),
+    })
+    for (let index = 0; index <= 1024; index++) {
+      expect(send('dismissed-' + index)).toBe(true)
+      handlers.get('close')?.()
+    }
+    expect(send('dismissed-1024')).toBe(false)
+    expect(send('dismissed-0')).toBe(true)
+    expect(send()).toBe(true)
+    expect(send()).toBe(true)
+    expect(show).toHaveBeenCalledTimes(1028)
   })
 
   it('does not construct notifications when the platform does not support them', () => {

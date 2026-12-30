@@ -7643,6 +7643,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             dedupeKey: msg.requestInstanceId
               ? JSON.stringify(['permission', sessionId, msg.requestId, msg.requestInstanceId])
               : `permission:${msg.requestId}`,
+            approval: {
+              permissionType: 'tool',
+              requestId: msg.requestId,
+              requestInstanceId: msg.requestInstanceId,
+            },
             cooldownScope: 'permission-prompt',
             requestAttention: true,
             title: t('notification.approvalRequired'),
@@ -7730,6 +7735,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'computer_use_permission_request':
         notifyDesktop({
           dedupeKey: `computer-use-permission:${msg.requestId}`,
+          approval: { permissionType: 'computer_use', requestId: msg.requestId },
           cooldownScope: 'permission-prompt',
           requestAttention: true,
           title: t('notification.approvalRequired'),

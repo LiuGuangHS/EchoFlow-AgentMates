@@ -11,6 +11,11 @@ export type ElectronNotificationConstructor = {
 }
 
 const activeNotifications = new Set<ElectronNotificationInstance>()
+// A click or dismissal can leave the approval pending across renderer reloads.
+// Keep only recent delivery identities, without retaining finished notifications.
+const recentApprovals = new Map<string, symbol>()
+const APPROVAL_HISTORY_LIMIT = 1024
+let lastApproval: { at: number, delivery: symbol } | undefined
 
 export function validateNotificationOptions(value: unknown): value is DesktopNotificationOptions {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -51,6 +56,16 @@ export function sendDesktopNotification({
   }
   if (!NotificationClass.isSupported()) return false
 
+  const key = options.extra?.agentMatesApprovalKey
+  const approvalKey = typeof key === 'string' && key ? key : undefined
+  if (approvalKey && recentApprovals.has(approvalKey)) return false
+  // A replay must finish its identity check before competing with a new prompt.
+  const cooldown = options.extra?.agentMatesApprovalCooldownMs
+  if (approvalKey && lastApproval && typeof cooldown === 'number') {
+    const elapsed = Date.now() - lastApproval.at
+    if (elapsed >= 0 && elapsed < cooldown) return false
+  }
+
   const notification = new NotificationClass({
     title: options.title,
     body: options.body,
@@ -61,23 +76,47 @@ export function sendDesktopNotification({
   const cleanup = () => {
     activeNotifications.delete(notification)
   }
+  const delivery = Symbol()
+  let clicked = false
+  let deliveryFailed = false
+  const failed = () => {
+    deliveryFailed = true
+    if (approvalKey && recentApprovals.get(approvalKey) === delivery) recentApprovals.delete(approvalKey)
+    if (lastApproval?.delivery === delivery) lastApproval = undefined
+    cleanup()
+  }
   notification.on('click', () => {
+    if (clicked || deliveryFailed) return
+    clicked = true
+    cleanup()
     onAction({
       id: options.id,
       extra: options.extra,
       target: options.target,
       action: 'click',
     })
-    cleanup()
   })
   notification.on('close', () => {
     onLifecycle?.('close')
     cleanup()
   })
   notification.on('failed', () => {
+    if (clicked || deliveryFailed) return
+    failed()
     onLifecycle?.('failed')
-    cleanup()
   })
-  notification.show()
-  return true
+  if (approvalKey) {
+    recentApprovals.set(approvalKey, delivery)
+    lastApproval = { at: Date.now(), delivery }
+    if (recentApprovals.size > APPROVAL_HISTORY_LIMIT) {
+      recentApprovals.delete(recentApprovals.keys().next().value!)
+    }
+  }
+  try {
+    notification.show()
+  } catch (error) {
+    failed()
+    throw error
+  }
+  return !deliveryFailed
 }

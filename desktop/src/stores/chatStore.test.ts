@@ -2233,6 +2233,7 @@ describe('chatStore session CLI runtime', () => {
       receive({ ...request, requestInstanceId: 'b' })
       expect(notifyDesktopMock).toHaveBeenCalledOnce()
       expect(notifyDesktopMock).toHaveBeenCalledWith(expect.objectContaining({
+        approval: { permissionType: 'tool', requestId: request.requestId, requestInstanceId: 'b' },
         cooldownScope: 'permission-prompt', requestAttention: true, target: { type: 'session', sessionId: id },
       }))
       bindInboxHost(owner, 'other')
@@ -15052,6 +15053,7 @@ describe('chatStore history mapping', () => {
     })
     expect(notifyDesktopMock).toHaveBeenCalledWith({
       dedupeKey: 'permission:perm-ask-1',
+      approval: { permissionType: 'tool', requestId: 'perm-ask-1' },
       cooldownScope: 'permission-prompt',
       requestAttention: true,
       title: 'EchoFlow AgentMates needs your approval',
@@ -20918,6 +20920,7 @@ describe('chatStore history mapping', () => {
     ).toBe('permission_pending')
     expect(notifyDesktopMock).toHaveBeenCalledWith({
       dedupeKey: 'computer-use-permission:cu-1',
+      approval: { permissionType: 'computer_use', requestId: 'cu-1' },
       cooldownScope: 'permission-prompt',
       requestAttention: true,
       title: 'EchoFlow AgentMates needs your approval',
