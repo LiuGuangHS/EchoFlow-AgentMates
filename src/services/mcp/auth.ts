@@ -4,6 +4,7 @@ import {
   discoverOAuthServerInfo,
   type OAuthClientProvider,
   type OAuthDiscoveryState,
+  type OAuthServerInfo,
   auth as sdkAuth,
   refreshAuthorization as sdkRefreshAuthorization,
 } from '@modelcontextprotocol/sdk/client/auth.js'
@@ -17,7 +18,7 @@ import {
 import {
   type AuthorizationServerMetadata,
   type OAuthClientInformation,
-  type OAuthClientInformationFull,
+  type OAuthClientInformationMixed,
   type OAuthClientMetadata,
   OAuthErrorResponseSchema,
   OAuthMetadataSchema,
@@ -43,6 +44,7 @@ import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import { clearKeychainCache } from '../../utils/secureStorage/macOsKeychainHelpers.js'
 import type {
   McpOAuthClientConfig,
+  McpOAuthEntry,
   SecureStorage,
   SecureStorageData,
 } from '../../utils/secureStorage/types.js'
@@ -53,7 +55,7 @@ import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 
 import { buildRedirectUri, findAvailablePort } from './oauthPort.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from './types.js'
 import { getLoggingSafeMcpBaseUrl } from './utils.js'
-import { performCrossAppAccess, XaaTokenExchangeError } from './xaa.js'
+import { performCrossAppAccess, type XaaResult, XaaTokenExchangeError } from './xaa.js'
 import {
   acquireIdpIdToken,
   clearIdpIdToken,
@@ -258,13 +260,13 @@ function createAuthFetch(): FetchLike {
  * URL itself). The HTTPS requirement here is defense-in-depth beyond schema validation
  * — RFC 8414 mandates OAuth metadata retrieval over TLS.
  */
-async function fetchAuthServerMetadata(
+async function fetchAuthServerInfo(
   serverName: string,
   serverUrl: string,
   configuredMetadataUrl: string | undefined,
   fetchFn?: FetchLike,
   resourceMetadataUrl?: URL,
-): Promise<Awaited<ReturnType<typeof discoverAuthorizationServerMetadata>>> {
+): Promise<OAuthServerInfo | undefined> {
   if (configuredMetadataUrl) {
     if (!configuredMetadataUrl.startsWith('https://')) {
       throw new Error(
@@ -276,7 +278,8 @@ async function fetchAuthServerMetadata(
       headers: { Accept: 'application/json' },
     })
     if (response.ok) {
-      return OAuthMetadataSchema.parse(await response.json())
+      const metadata = OAuthMetadataSchema.parse(await response.json())
+      return { authorizationServerUrl: metadata.issuer, authorizationServerMetadata: metadata }
     }
     throw new Error(
       `HTTP ${response.status} fetching configured auth server metadata from ${configuredMetadataUrl}`,
@@ -284,16 +287,14 @@ async function fetchAuthServerMetadata(
   }
 
   try {
-    const { authorizationServerMetadata } = await discoverOAuthServerInfo(
+    const info = await discoverOAuthServerInfo(
       serverUrl,
       {
         ...(fetchFn && { fetchFn }),
         ...(resourceMetadataUrl && { resourceMetadataUrl }),
       },
     )
-    if (authorizationServerMetadata) {
-      return authorizationServerMetadata
-    }
+    if (info.authorizationServerMetadata) return info
   } catch (err) {
     // Any error from the RFC 9728 → RFC 8414 chain (5xx from the root or
     // resolved-AS probe, schema parse failure, network error) — fall through
@@ -310,9 +311,10 @@ async function fetchAuthServerMetadata(
   if (url.pathname === '/') {
     return undefined
   }
-  return discoverAuthorizationServerMetadata(url, {
+  const authorizationServerMetadata = await discoverAuthorizationServerMetadata(url, {
     ...(fetchFn && { fetchFn }),
   })
+  return { authorizationServerUrl: url.href, authorizationServerMetadata }
 }
 
 export class AuthenticationCancelledError extends Error {
@@ -380,7 +382,7 @@ export function clearMcpDiscoveryWithoutTokens(
   const data = storage.read()
   const serverKey = getServerKey(serverName, serverConfig)
   const entry = data?.mcpOAuth?.[serverKey]
-  if (!entry?.discoveryState || entry.accessToken || entry.refreshToken) return
+  if (!data || !entry?.discoveryState || entry.accessToken || entry.refreshToken) return
 
   storage.update({
     ...data,
@@ -493,7 +495,9 @@ function compactDiscoveryState(
   state: OAuthDiscoveryState,
   previous?: OAuthDiscoveryState,
 ) {
-  const sameIssuer = previous?.authorizationServerUrl === state.authorizationServerUrl
+  const sameIssuer =
+    previous?.authorizationServerUrl &&
+    matchesIssuer(previous.authorizationServerUrl, state.authorizationServerUrl)
   const compact = {
     ...(sameIssuer ? previous : undefined),
     ...state,
@@ -504,11 +508,112 @@ function compactDiscoveryState(
   return compact
 }
 
+// The SDK checks these stamps inside auth(), but not in refreshAuthorization()
+// or when we revoke directly. Match its URL and single trailing slash rules.
+function matchesIssuer(stamp: string | undefined, issuer: string): boolean {
+  if (typeof stamp !== 'string') return true // Pre-1.32.3 grant
+  let left = stamp
+  let right = issuer
+  if (URL.canParse(stamp) && URL.canParse(issuer)) {
+    left = new URL(stamp).href
+    right = new URL(issuer).href
+  }
+  return left === right || left === right + '/' || right === left + '/'
+}
+
+function matchesGrantIssuer(entry: McpOAuthEntry, issuer: string): boolean {
+  return matchesIssuer(entry.clientIssuer, issuer) && matchesIssuer(entry.tokenIssuer, issuer)
+}
+
+function sameAuthorization(current: McpOAuthEntry, original: McpOAuthEntry): boolean {
+  return (
+    current.accessToken === original.accessToken &&
+    current.refreshToken === original.refreshToken &&
+    current.tokenIssuer === original.tokenIssuer &&
+    current.expiresAt === original.expiresAt &&
+    current.scope === original.scope &&
+    current.clientId === original.clientId &&
+    current.clientSecret === original.clientSecret &&
+    current.clientIssuer === original.clientIssuer &&
+    current.discoveryState?.authorizationServerUrl ===
+      original.discoveryState?.authorizationServerUrl
+  )
+}
+
+function storedTokens(entry: McpOAuthEntry, omitRefresh = false): OAuthTokens {
+  return {
+    access_token: entry.accessToken,
+    refresh_token: omitRefresh ? undefined : entry.refreshToken,
+    expires_in: (entry.expiresAt - Date.now()) / 1000,
+    scope: entry.scope,
+    token_type: 'Bearer',
+    issuer: typeof entry.tokenIssuer === 'string' ? entry.tokenIssuer : undefined,
+  }
+}
+
+function usableTokens(entry?: McpOAuthEntry): OAuthTokens | undefined {
+  return entry?.accessToken && entry.expiresAt > Date.now() ? storedTokens(entry) : undefined
+}
+
 // Registration and token exchange require a durable result. Optional discovery
 // and step-up caches can still fall back to probing the server.
 function saveMcpCredentials(storage: SecureStorage, data: SecureStorageData): void {
   if (!storage.update(data).success) {
     throw new Error('Failed to save MCP OAuth credentials')
+  }
+}
+
+// Both XAA paths obtain the client and grant together. The issuer is the
+// discovered AS, distinct from the upstream IdP issuing the ID token.
+function saveXaaTokens(
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+  clientId: string,
+  clientSecret: string,
+  tokens: XaaResult,
+): OAuthTokens {
+  const storage = getSecureStorage()
+  const data = storage.read()
+  const key = getServerKey(serverName, serverConfig)
+  const previous = data?.mcpOAuth?.[key]
+  const issuer = tokens.authorizationServerUrl
+  // A JWT bearer exchange can omit refresh_token. Carry one forward only
+  // for the same client and AS, including pre-stamp XAA discovery records.
+  const previousIssuer =
+    previous?.tokenIssuer ?? previous?.discoveryState?.authorizationServerUrl
+  const sameClient =
+    previous?.clientId === clientId &&
+    typeof previousIssuer === 'string' &&
+    matchesIssuer(previousIssuer, issuer) &&
+    matchesIssuer(previous.clientIssuer, issuer)
+  const refreshToken = tokens.refresh_token ?? (sameClient ? previous.refreshToken : undefined)
+  saveMcpCredentials(storage, {
+    ...data,
+    mcpOAuth: {
+      ...data?.mcpOAuth,
+      [key]: {
+        ...previous,
+        serverName,
+        serverUrl: serverConfig.url,
+        clientId,
+        clientSecret,
+        clientIssuer: issuer,
+        accessToken: tokens.access_token,
+        refreshToken,
+        tokenIssuer: issuer,
+        expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
+        scope: tokens.scope,
+        discoveryState: compactDiscoveryState({ authorizationServerUrl: issuer }, previous?.discoveryState),
+      },
+    },
+  })
+  return {
+    access_token: tokens.access_token,
+    refresh_token: refreshToken,
+    token_type: 'Bearer',
+    expires_in: tokens.expires_in,
+    scope: tokens.scope,
+    issuer,
   }
 }
 
@@ -544,16 +649,20 @@ export async function revokeServerTokens(
     try {
       // For XAA (and any PRM-discovered auth), the AS is at a different host
       // than the MCP URL — use the persisted discoveryState if we have it.
-      const asUrl =
-        tokenData.discoveryState?.authorizationServerUrl ?? serverConfig.url
-      const metadata = await fetchAuthServerMetadata(
-        serverName,
-        asUrl,
-        serverConfig.oauth?.authServerMetadataUrl,
-      )
+      const authorizationServerUrl = tokenData.discoveryState?.authorizationServerUrl
+      const metadataUrl = serverConfig.oauth?.authServerMetadataUrl
+      const info = authorizationServerUrl && !metadataUrl
+        ? {
+            authorizationServerUrl,
+            authorizationServerMetadata: await discoverAuthorizationServerMetadata(authorizationServerUrl),
+          }
+        : await fetchAuthServerInfo(serverName, serverConfig.url, metadataUrl)
+      const metadata = info?.authorizationServerMetadata
 
-      if (!metadata) {
+      if (!info || !metadata) {
         logMCPDebug(serverName, 'No OAuth metadata found')
+      } else if (!matchesGrantIssuer(tokenData, info.authorizationServerUrl)) {
+        logMCPDebug(serverName, 'Skipping revocation for a different authorization server')
       } else {
         const revocationEndpoint =
           'revocation_endpoint' in metadata
@@ -640,17 +749,7 @@ export async function revokeServerTokens(
   }
 
   const current = data?.mcpOAuth?.[serverKey]
-  if (
-    !current ||
-    current.accessToken !== tokenData.accessToken ||
-    current.refreshToken !== tokenData.refreshToken ||
-    current.expiresAt !== tokenData.expiresAt ||
-    current.scope !== tokenData.scope ||
-    current.clientId !== tokenData.clientId ||
-    current.clientSecret !== tokenData.clientSecret ||
-    current.discoveryState?.authorizationServerUrl !==
-      tokenData.discoveryState?.authorizationServerUrl
-  ) {
+  if (!data || !current || !sameAuthorization(current, tokenData)) {
     return localFailure('MCP authorization changed during revocation')
   }
 
@@ -665,9 +764,11 @@ export async function revokeServerTokens(
       expiresAt: 0,
     }
     delete retained.refreshToken
+    delete retained.tokenIssuer
     delete retained.scope
     delete retained.clientId
     delete retained.clientSecret
+    delete retained.clientIssuer
     if (current.discoveryState) {
       retained.discoveryState = compactDiscoveryState(current.discoveryState)
     }
@@ -690,9 +791,8 @@ export async function revokeServerTokens(
 function invalidateStoredCredentials(
   serverKey: string,
   scope: 'all' | 'client' | 'tokens' | 'discovery',
+  data = getSecureStorage().read(),
 ): boolean {
-  const storage = getSecureStorage()
-  const data = storage.read()
   const entry = data?.mcpOAuth?.[serverKey]
   if (!entry) return false
 
@@ -703,16 +803,20 @@ function invalidateStoredCredentials(
       delete mcpOAuth[serverKey]
       break
     case 'client':
-      mcpOAuth[serverKey] = { ...entry, clientId: undefined, clientSecret: undefined }
+      mcpOAuth[serverKey] = {
+        ...entry, clientId: undefined, clientSecret: undefined, clientIssuer: undefined,
+      }
       break
     case 'tokens':
-      mcpOAuth[serverKey] = { ...entry, accessToken: '', refreshToken: undefined, expiresAt: 0 }
+      mcpOAuth[serverKey] = {
+        ...entry, accessToken: '', refreshToken: undefined, tokenIssuer: undefined, expiresAt: 0,
+      }
       break
     case 'discovery':
       mcpOAuth[serverKey] = { ...entry, discoveryState: undefined, stepUpScope: undefined }
       break
   }
-  return storage.update({ ...data, mcpOAuth }).success
+  return getSecureStorage().update({ ...data, mcpOAuth }).success
 }
 
 export function clearServerTokensFromLocalStorage(
@@ -882,38 +986,7 @@ async function performMCPXaaAuth(
       throw e
     }
 
-    // Save tokens via the same storage path as normal OAuth. We write directly
-    // (instead of ClaudeAuthProvider.saveTokens) to avoid instantiating the
-    // whole provider just to write the same keys.
-    const storage = getSecureStorage()
-    const existingData = storage.read() || {}
-    const serverKey = getServerKey(serverName, serverConfig)
-    const prev = existingData.mcpOAuth?.[serverKey]
-    saveMcpCredentials(storage, {
-      ...existingData,
-      mcpOAuth: {
-        ...existingData.mcpOAuth,
-        [serverKey]: {
-          ...prev,
-          serverName,
-          serverUrl: serverConfig.url,
-          accessToken: tokens.access_token,
-          // AS may omit refresh_token on jwt-bearer — preserve any existing one
-          refreshToken: tokens.refresh_token ?? prev?.refreshToken,
-          expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
-          scope: tokens.scope,
-          clientId,
-          clientSecret,
-          // Persist the AS URL so _doRefresh and revokeServerTokens can locate
-          // the token/revocation endpoints when MCP URL ≠ AS URL (the common
-          // XAA topology).
-          discoveryState: compactDiscoveryState(
-            { authorizationServerUrl: tokens.authorizationServerUrl },
-            prev?.discoveryState,
-          ),
-        },
-      },
-    })
+    saveXaaTokens(serverName, serverConfig, clientId, clientSecret, tokens)
 
     logMCPDebug(serverName, 'XAA: tokens saved')
     logEvent('tengu_mcp_oauth_flow_success', {
@@ -1069,16 +1142,16 @@ export async function performMCPOAuthFlow(
 
     // Fetch and store OAuth metadata for scope information
     try {
-      const metadata = await fetchAuthServerMetadata(
+      const info = await fetchAuthServerInfo(
         serverName,
         serverConfig.url,
         serverConfig.oauth?.authServerMetadataUrl,
         undefined,
         wwwAuthParams.resourceMetadataUrl,
       )
-      if (metadata) {
-        // Store metadata in provider for scope information
-        provider.setMetadata(metadata)
+      const metadata = info?.authorizationServerMetadata
+      if (info && metadata) {
+        provider.setMetadata(metadata, info.authorizationServerUrl)
         logMCPDebug(
           serverName,
           `Fetched OAuth metadata with scope: ${getScopeFromMetadata(metadata) || 'NONE'}`,
@@ -1458,9 +1531,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   private _authorizationUrl?: string
   private _state?: string
   private _scopes?: string
-  private _metadata?: Awaited<
-    ReturnType<typeof discoverAuthorizationServerMetadata>
-  >
+  private _metadata?: AuthorizationServerMetadata
+  private _metadataIssuer?: string
   private _refreshInProgress?: Promise<OAuthTokens | undefined>
   private _pendingStepUpScope?: string
   private onAuthorizationUrlCallback?: (url: string) => void
@@ -1527,10 +1599,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
     return MCP_CLIENT_METADATA_URL
   }
 
-  setMetadata(
-    metadata: Awaited<ReturnType<typeof discoverAuthorizationServerMetadata>>,
-  ): void {
+  setMetadata(metadata: AuthorizationServerMetadata | undefined, issuer?: string): void {
     this._metadata = metadata
+    this._metadataIssuer = issuer
   }
 
   /**
@@ -1556,8 +1627,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   }
 
   async clientInformation(): Promise<OAuthClientInformation | undefined> {
-    const storage = getSecureStorage()
-    const data = storage.read()
+    return this.readClientInformation(getSecureStorage().read())
+  }
+
+  private readClientInformation(data: SecureStorageData | null): OAuthClientInformation | undefined {
     const serverKey = getServerKey(this.serverName, this.serverConfig)
 
     // Check session credentials first (from DCR or previous auth)
@@ -1567,6 +1640,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       return {
         client_id: storedInfo.clientId,
         client_secret: storedInfo.clientSecret,
+        issuer: typeof storedInfo.clientIssuer === 'string' ? storedInfo.clientIssuer : undefined,
       }
     }
 
@@ -1587,7 +1661,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   }
 
   async saveClientInformation(
-    clientInformation: OAuthClientInformationFull,
+    clientInformation: OAuthClientInformationMixed,
   ): Promise<void> {
     const storage = getSecureStorage()
     const existingData = storage.read() || {}
@@ -1603,6 +1677,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           serverUrl: this.serverConfig.url,
           clientId: clientInformation.client_id,
           clientSecret: clientInformation.client_secret,
+          clientIssuer: clientInformation.issuer,
           // Provide default values for required fields if not present
           accessToken: existingData.mcpOAuth?.[serverKey]?.accessToken || '',
           expiresAt: existingData.mcpOAuth?.[serverKey]?.expiresAt || 0,
@@ -1743,15 +1818,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       }
 
       try {
-        const refreshed = await this._refreshInProgress
-        if (refreshed) {
-          logMCPDebug(this.serverName, `Token refreshed successfully`)
-          return refreshed
-        }
-        logMCPDebug(
-          this.serverName,
-          `Token refresh failed, returning current tokens`,
-        )
+        // An invalidated or replaced grant must not fall back to the snapshot
+        // read before waiting for the refresh lock.
+        return await this._refreshInProgress
       } catch (error) {
         logMCPDebug(
           this.serverName,
@@ -1761,13 +1830,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
     }
 
     // Return current tokens (may be expired if refresh failed or not needed yet)
-    const tokens = {
-      access_token: tokenData.accessToken,
-      refresh_token: needsStepUp ? undefined : tokenData.refreshToken,
-      expires_in: expiresIn,
-      scope: tokenData.scope,
-      token_type: 'Bearer',
-    }
+    const tokens = storedTokens(tokenData, needsStepUp)
 
     logMCPDebug(this.serverName, `Returning tokens`)
     logMCPDebug(this.serverName, `Token length: ${tokens.access_token?.length}`)
@@ -1778,8 +1841,14 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    const storage = getSecureStorage()
-    const existingData = storage.read() || {}
+    this.storeTokens(tokens, getSecureStorage().read() ?? {})
+  }
+
+  private storeTokens(
+    tokens: OAuthTokens,
+    existingData: SecureStorageData,
+    client?: OAuthClientInformation,
+  ): void {
     const serverKey = getServerKey(this.serverName, this.serverConfig)
 
     logMCPDebug(this.serverName, `Saving tokens`)
@@ -1796,13 +1865,19 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           serverUrl: this.serverConfig.url,
           accessToken: tokens.access_token,
           refreshToken: tokens.refresh_token,
+          tokenIssuer: tokens.issuer,
+          ...(client && {
+            clientId: client.client_id,
+            clientSecret: client.client_secret,
+            clientIssuer: client.issuer,
+          }),
           expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
           scope: tokens.scope,
         },
       },
     }
 
-    saveMcpCredentials(storage, updatedData)
+    saveMcpCredentials(getSecureStorage(), updatedData)
     this._pendingStepUpScope = undefined
   }
 
@@ -1877,43 +1952,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         },
         this.serverName,
       )
-      // Write directly (not via saveTokens) so clientId + clientSecret land in
-      // storage even when this is the first write for serverKey. saveTokens
-      // only spreads existing data; if no prior performMCPXaaAuth ran,
-      // revokeServerTokens would later read tokenData.clientId as undefined
-      // and send a client_id-less RFC 7009 request that strict ASes reject.
-      const storage = getSecureStorage()
-      const existingData = storage.read() || {}
-      const serverKey = getServerKey(this.serverName, this.serverConfig)
-      const prev = existingData.mcpOAuth?.[serverKey]
-      saveMcpCredentials(storage, {
-        ...existingData,
-        mcpOAuth: {
-          ...existingData.mcpOAuth,
-          [serverKey]: {
-            ...prev,
-            serverName: this.serverName,
-            serverUrl: this.serverConfig.url,
-            accessToken: tokens.access_token,
-            refreshToken: tokens.refresh_token ?? prev?.refreshToken,
-            expiresAt: Date.now() + (tokens.expires_in || 3600) * 1000,
-            scope: tokens.scope,
-            clientId,
-            clientSecret: clientConfig.clientSecret,
-            discoveryState: compactDiscoveryState(
-              { authorizationServerUrl: tokens.authorizationServerUrl },
-              prev?.discoveryState,
-            ),
-          },
-        },
-      })
-      return {
-        access_token: tokens.access_token,
-        token_type: 'Bearer',
-        expires_in: tokens.expires_in,
-        scope: tokens.scope,
-        refresh_token: tokens.refresh_token,
-      }
+      return saveXaaTokens(
+        this.serverName, this.serverConfig, clientId, clientConfig.clientSecret, tokens,
+      )
     } catch (e) {
       if (e instanceof XaaTokenExchangeError && e.shouldClearIdToken) {
         clearIdpIdToken(idp.issuer)
@@ -2049,6 +2090,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       return
     }
 
+    if (scope === 'discovery' || scope === 'all') this.setMetadata(undefined)
     const serverKey = getServerKey(this.serverName, this.serverConfig)
     if (invalidateStoredCredentials(serverKey, scope)) {
       logMCPDebug(this.serverName, `Invalidated credentials (scope: ${scope})`)
@@ -2126,17 +2168,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         `Fetching metadata from configured URL: ${metadataUrl}`,
       )
       try {
-        const metadata = await fetchAuthServerMetadata(
-          this.serverName,
-          this.serverConfig.url,
-          metadataUrl,
-        )
-        if (metadata) {
-          return {
-            authorizationServerUrl: metadata.issuer,
-            authorizationServerMetadata: metadata,
-          }
-        }
+        return await fetchAuthServerInfo(this.serverName, this.serverConfig.url, metadataUrl)
       } catch (error) {
         logMCPDebug(
           this.serverName,
@@ -2202,27 +2234,15 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       const storage = getSecureStorage()
       const data = storage.read()
       const tokenData = data?.mcpOAuth?.[serverKey]
-      if (tokenData) {
-        const expiresIn = (tokenData.expiresAt - Date.now()) / 1000
-        if (expiresIn > 300) {
-          logMCPDebug(
-            this.serverName,
-            `Another process already refreshed tokens (expires in ${Math.floor(expiresIn)}s)`,
-          )
-          return {
-            access_token: tokenData.accessToken,
-            refresh_token: tokenData.refreshToken,
-            expires_in: expiresIn,
-            scope: tokenData.scope,
-            token_type: 'Bearer',
-          }
-        }
-        // Use the freshest refresh token from storage
-        if (tokenData.refreshToken) {
-          refreshToken = tokenData.refreshToken
-        }
+      if (!tokenData) return undefined
+      const expiresIn = (tokenData.expiresAt - Date.now()) / 1000
+      if (expiresIn > 300 || !tokenData.refreshToken) {
+        return usableTokens(tokenData)
       }
-      return await this._doRefresh(refreshToken)
+      if (tokenData.refreshToken !== refreshToken) {
+        logMCPDebug(this.serverName, 'Using the refresh token rotated while waiting for the lock')
+      }
+      return await this._doRefresh(tokenData.refreshToken, tokenData)
     } finally {
       if (release) {
         try {
@@ -2237,8 +2257,16 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
   private async _doRefresh(
     refreshToken: string,
+    original: McpOAuthEntry,
   ): Promise<OAuthTokens | undefined> {
     const MAX_ATTEMPTS = 3
+    const serverKey = getServerKey(this.serverName, this.serverConfig)
+    const readCurrent = () => {
+      clearKeychainCache()
+      const data = getSecureStorage().read() ?? {}
+      const entry = data.mcpOAuth?.[serverKey]
+      return { data, entry, unchanged: entry && sameAuthorization(entry, original) }
+    }
 
     const mcpServerBaseUrl = getLoggingSafeMcpBaseUrl(this.serverConfig)
     const emitRefreshEvent = (
@@ -2273,69 +2301,57 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         logMCPDebug(this.serverName, `Starting token refresh`)
         const authFetch = createAuthFetch()
 
-        // Reuse cached metadata from the initial OAuth flow if available,
-        // since metadata (token endpoint URL, etc.) is static per auth server.
-        // Priority:
-        // 1. In-memory cache (same-session refreshes)
-        // 2. Persisted discovery state from initial auth (cross-session) —
-        //    avoids re-running RFC 9728 discovery on every refresh.
-        // 3. Full RFC 9728 → RFC 8414 re-discovery via fetchAuthServerMetadata.
-        let metadata = this._metadata
-        if (!metadata) {
-          const cached = await this.discoveryState()
-          if (cached?.authorizationServerMetadata) {
-            logMCPDebug(
-              this.serverName,
-              `Using persisted auth server metadata for refresh`,
-            )
-            metadata = cached.authorizationServerMetadata
-          } else if (cached?.authorizationServerUrl) {
-            logMCPDebug(
-              this.serverName,
-              `Re-discovering metadata from persisted auth server URL: ${cached.authorizationServerUrl}`,
-            )
-            metadata = await discoverAuthorizationServerMetadata(
-              cached.authorizationServerUrl,
-              { fetchFn: authFetch },
-            )
-          }
+        // Use the discovery URL as the binding key, never the issuer claimed
+        // by a response. Cached endpoints are only reusable for that URL.
+        const cached = original.discoveryState
+        let issuer = cached?.authorizationServerUrl
+        let metadata = cached?.authorizationServerMetadata
+        if (issuer) {
+          if (!matchesGrantIssuer(original, issuer)) return undefined
+          if (issuer === this._metadataIssuer) metadata ??= this._metadata
+          metadata ??= await discoverAuthorizationServerMetadata(issuer, { fetchFn: authFetch })
         }
-        if (!metadata) {
-          metadata = await fetchAuthServerMetadata(
+        if (!issuer || !metadata) {
+          const info = await fetchAuthServerInfo(
             this.serverName,
             this.serverConfig.url,
             this.serverConfig.oauth?.authServerMetadataUrl,
             authFetch,
           )
+          issuer = info?.authorizationServerUrl
+          metadata = info?.authorizationServerMetadata
         }
-        if (!metadata) {
+        const current = readCurrent()
+        if (!current.unchanged) return usableTokens(current.entry)
+        if (!issuer || !metadata) {
           logMCPDebug(this.serverName, `Failed to discover OAuth metadata`)
           emitRefreshEvent('failure', 'metadata_discovery_failed')
-          return undefined
+          return storedTokens(original)
         }
-        // Cache for future refreshes
-        this._metadata = metadata
+        if (!matchesGrantIssuer(original, issuer)) return undefined
+        this.setMetadata(metadata, issuer)
 
-        const clientInfo = await this.clientInformation()
+        const clientInfo = this.readClientInformation(current.data)
         if (!clientInfo) {
           logMCPDebug(this.serverName, `No client information available`)
           emitRefreshEvent('failure', 'no_client_info')
-          return undefined
+          return storedTokens(original)
         }
+        const response = await sdkRefreshAuthorization(issuer, {
+          metadata,
+          clientInformation: clientInfo,
+          refreshToken,
+          resource: new URL(this.serverConfig.url),
+          fetchFn: authFetch,
+        })
 
-        const newTokens = await sdkRefreshAuthorization(
-          new URL(this.serverConfig.url),
-          {
-            metadata,
-            clientInformation: clientInfo,
-            refreshToken,
-            resource: new URL(this.serverConfig.url),
-            fetchFn: authFetch,
-          },
-        )
-
-        if (newTokens) {
-          await this.saveTokens(newTokens)
+        if (response) {
+          const latest = readCurrent()
+          if (!latest.unchanged) return usableTokens(latest.entry)
+          const newTokens = { ...response, issuer }
+          // Like SDK auth(), bind a legacy registration on first acceptance.
+          const registration = clientInfo.issuer === undefined ? { ...clientInfo, issuer } : undefined
+          this.storeTokens(newTokens, latest.data, registration)
           logMCPDebug(this.serverName, `Token refresh successful`)
           emitRefreshEvent('success')
           return newTokens
@@ -2343,7 +2359,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
         logMCPDebug(this.serverName, `Token refresh returned no tokens`)
         emitRefreshEvent('failure', 'no_tokens_returned')
-        return undefined
+        return storedTokens(original)
       } catch (error) {
         // Invalid grant means the refresh token itself is invalid/revoked/expired.
         // But another process may have already refreshed successfully — check first.
@@ -2352,35 +2368,13 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             this.serverName,
             `Token refresh failed with invalid_grant: ${error.message}`,
           )
-          clearKeychainCache()
-          const storage = getSecureStorage()
-          const data = storage.read()
-          const serverKey = getServerKey(this.serverName, this.serverConfig)
-          const tokenData = data?.mcpOAuth?.[serverKey]
-          if (tokenData) {
-            const expiresIn = (tokenData.expiresAt - Date.now()) / 1000
-            if (expiresIn > 300) {
-              logMCPDebug(
-                this.serverName,
-                `Another process refreshed tokens, using those`,
-              )
-              // Not emitted as success: this process did not perform a
-              // refresh, and the winning process already emitted its own
-              // success event. Emitting here would double-count.
-              return {
-                access_token: tokenData.accessToken,
-                refresh_token: tokenData.refreshToken,
-                expires_in: expiresIn,
-                scope: tokenData.scope,
-                token_type: 'Bearer',
-              }
-            }
-          }
+          const latest = readCurrent()
+          if (!latest.unchanged) return usableTokens(latest.entry)
           logMCPDebug(
             this.serverName,
             `No valid tokens in storage, clearing stored tokens`,
           )
-          await this.invalidateCredentials('tokens')
+          invalidateStoredCredentials(serverKey, 'tokens', latest.data)
           emitRefreshEvent('failure', 'invalid_grant')
           return undefined
         }
@@ -2404,7 +2398,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             'failure',
             isRetryable ? 'transient_retries_exhausted' : 'request_failed',
           )
-          return undefined
+          const latest = readCurrent()
+          return latest.unchanged ? storedTokens(original) : usableTokens(latest.entry)
         }
 
         const delayMs = 1000 * Math.pow(2, attempt - 1) // 1s, 2s, 4s

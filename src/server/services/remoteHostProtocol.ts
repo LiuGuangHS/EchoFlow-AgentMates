@@ -2,6 +2,11 @@
 export const REMOTE_HOST_PROTOCOL = 1
 export const REMOTE_HOST_HEADER = 'X-EchoFlow-Host'
 export const REMOTE_PROTOCOL_HEADER = 'X-EchoFlow-Protocol'
+// Local sidecars without catalog support return their legacy one-shot export.
+export const SYNC_CATALOG_HEADER = 'X-EchoFlow-Sync-Catalog'
+export const SYNC_CATALOG_PAGE_SIZE = 32
+export const SYNC_CATALOG_CURSOR = /^([a-f0-9]{64}):([1-9]\d{0,9})$/
+export const SYNC_BATCH_LIMIT = 100
 
 /** Device lifetimes can exceed the maximum delay of a Node timer. */
 export function watchRemoteExpiry(expiresAt: number, expire: () => void) {
@@ -51,6 +56,7 @@ export type RemoteHostHello = {
     imReconnect?: boolean
     extensions: boolean
     mcpAddRollback?: boolean
+    skillVersionBinding?: boolean
     localRuntimeControl: false
   }
   diagnostics: {

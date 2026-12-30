@@ -570,6 +570,53 @@ function enqueueControl(input: Stream<string>, requestId: string, request: Recor
   input.enqueue(`${JSON.stringify({ type: 'control_request', request_id: requestId, request })}\n`)
 }
 
+test('a reconnect releases the new transport when its enablement check fails', async () => {
+  const input = new Stream<string>()
+  const { output, getState } = startHeadless(input, connectedClient())
+  const config = await import('../services/mcp/config.js')
+  try {
+    enqueueControl(input, 'check', { subtype: 'mcp_reconnect', serverName: 'test-server' })
+    await Bun.sleep(0)
+    using check = spyOn(config, 'isMcpServerDisabledForExecution').mockImplementationOnce(() => {
+      throw new Error('Cannot read MCP settings')
+    })
+    resolveReconnect?.(reconnectResult(connectedClient(), true))
+    expect(await nextControlResponse(output)).toMatchObject({ response: { subtype: 'error' } })
+    expect(cleanup).toHaveBeenCalledTimes(1)
+    expect(getState().mcp.clients[0]?.type).toBe('failed')
+    expect(getState().mcp.tools).toEqual([])
+  } finally {
+    input.done()
+  }
+})
+
+test('direct reconnect replaces the startup pool and keeps a longer server name intact', async () => {
+  const input = new Stream<string>()
+  const startup = { ...MCPTool, name: 'mcp__test-server__startup' }
+  const { output, getState, setState } = startHeadless(input, connectedClient(), [startup])
+  const state = getState()
+  const peer = {
+    ...MCPTool, name: 'mcp__test-server__peer__lookup',
+    mcpInfo: { serverName: 'test-server__peer', toolName: 'lookup' },
+  }
+  setState({ ...state, mcp: { ...state.mcp, tools: [...state.mcp.tools, peer] } })
+  const next = await controlReader(output)
+  try {
+    for (const withAssets of [true, false]) {
+      enqueueControl(input, 'reconnect', { subtype: 'mcp_reconnect', serverName: 'test-server' })
+      await Bun.sleep(0)
+      resolveReconnect?.(reconnectResult(connectedClient(), withAssets))
+      expect(await next()).toMatchObject({ response: { subtype: 'success' } })
+      enqueueControl(input, 'pool', { subtype: 'get_context_usage', estimateOnly: true })
+      const names = toolNames(await next()).filter(name => name.startsWith('mcp__test-server__'))
+      expect(names).toEqual(withAssets ? ['mcp__test-server__lookup', peer.name] : [peer.name])
+      expect(getState().mcp.tools).toContain(peer)
+    }
+  } finally {
+    input.done()
+  }
+})
+
 test('removes startup and dynamic tools after disable and restores only fresh tools on enable', async () => {
   const input = new Stream<string>()
   const { output } = startHeadless(input, connectedClient(), [{ ...MCPTool, name: 'mcp__test-server__startup' }])
@@ -656,4 +703,39 @@ test.each([false, true])('cleans SDK tools and transports when initialization fi
   enqueueControl(input, 'sdk-pool', { subtype: 'get_context_usage', estimateOnly: true })
   expect(toolNames(await next())).not.toContain('unprefixed-sdk-tool')
   input.done()
+})
+
+test('idle stream EOF retires its SDK transport and pending deliveries without consuming unrelated input', async () => {
+  const { dequeueAllMatching, enqueue, getCommandQueue } = await import('../utils/messageQueueManager.js')
+  const { isPendingSessionMessage, sessionMessageUuid } = await import('../utils/sessionMessageInbox.js')
+  const input = new Stream<string>()
+  const messageId = crypto.randomUUID()
+  const uuid = sessionMessageUuid(messageId)
+  const other = crypto.randomUUID()
+  sdkSetupEnabled = true
+  const { output } = startHeadless(input)
+  try {
+    resolveSdkSetup?.()
+    enqueueControl(input, 'peer', {
+      subtype: 'enqueue_session_message', text: 'Work from peer', sender_session_id: 'source', message_id: messageId,
+    })
+    const frames = []
+    for await (const frame of output) {
+      if (frame.type === 'control_response' && frame.response.request_id === 'peer') {
+        expect(frame.response).toMatchObject({ subtype: 'success', response: { status: 'queued' } })
+        expect(isPendingSessionMessage(uuid)).toBe(true)
+        enqueue({ mode: 'prompt', value: 'Unrelated draft', uuid: other })
+        input.done()
+      }
+      if (frame.type === 'system' && frame.subtype === 'session_message_receipt') frames.push(frame)
+    }
+    expect(sdkCleanup).toHaveBeenCalledTimes(1)
+    expect(frames).toEqual([])
+    expect(isPendingSessionMessage(uuid)).toBe(false)
+    expect(getCommandQueue().some(command => command.uuid === uuid)).toBe(false)
+    expect(getCommandQueue().some(command => command.uuid === other)).toBe(true)
+  } finally {
+    input.done()
+    dequeueAllMatching(command => command.uuid === other || command.uuid === uuid)
+  }
 })

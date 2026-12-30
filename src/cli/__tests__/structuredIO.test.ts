@@ -315,6 +315,43 @@ test('SDK control transport rejects an acknowledgement-only callback for a reque
   }
 })
 
+test('cancelling MCP discovery retires just its pending control request', async () => {
+  const input = new Stream<string>()
+  const io = new StructuredIO(input)
+  const reading = Array.fromAsync(io.structuredInput)
+  const controller = new AbortController()
+  const rpc = { jsonrpc: '2.0', id: 0, method: 'tools/list' } as const
+  const pending = io.sendMcpMessage('docs', rpc, controller.signal)
+  try {
+    const frame = await io.outbound.next()
+    if (frame.done === true || frame.value.type !== 'control_request') throw Error('Missing MCP request')
+    controller.abort()
+    const responses = Promise.allSettled([pending, io.sendMcpMessage('docs', rpc)])
+    const cancelled = await io.outbound.next()
+    expect(cancelled.value).toEqual({ type: 'control_cancel_request', request_id: frame.value.request_id })
+    const next = await io.outbound.next()
+    if (next.done === true || next.value.type !== 'control_request') throw Error('Missing replacement request')
+    for (const request of [frame.value, next.value]) {
+      input.enqueue(JSON.stringify({
+        type: 'control_response',
+        response: { subtype: 'success', request_id: request.request_id, response: {
+          mcp_response: { jsonrpc: '2.0', id: 0, result: { current: request === next.value } },
+        } },
+      }) + '\n')
+    }
+    input.done()
+    await reading
+    expect(await responses).toMatchObject([
+      { status: 'rejected', reason: { name: 'AbortError' } },
+      { status: 'fulfilled', value: { result: { current: true } } },
+    ])
+  } finally {
+    input.done()
+    io.outbound.done()
+    await reading
+  }
+})
+
 test('MCP acknowledgements are notification-only and requests require the matching result or error', async () => {
   const input = new Stream<string>()
   const io = new StructuredIO(input)

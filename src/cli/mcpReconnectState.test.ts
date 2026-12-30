@@ -4,9 +4,40 @@ import type { Command } from '../commands.js'
 import type { ConnectedMCPServer, MCPServerConnection } from '../services/mcp/types.js'
 import type { AppState } from '../state/AppStateStore.js'
 import { MCPTool } from '../tools/MCPTool/MCPTool.js'
+import { filterToolsByServer } from '../services/mcp/utils.js'
 import { disableStaleMcpReconnect, type DynamicMcpState } from './mcpReconnectState.js'
 
 describe('disableStaleMcpReconnect', () => {
+  test('drops unprefixed SDK tools and retains a neighboring server during late cleanup', () => {
+    const config = { type: 'sdk', name: 'board', scope: 'dynamic' } as const
+    const client = { type: 'disabled', name: 'board', config } as const
+    const sdk = { ...MCPTool, name: 'Read', mcpInfo: { serverName: 'board', toolName: 'Read' } }
+    const peer = {
+      ...MCPTool, name: 'mcp__board__peer__lookup',
+      mcpInfo: { serverName: 'board__peer', toolName: 'lookup' },
+    }
+    const state = { clients: [client], tools: [sdk, peer], commands: [], resources: {}, pluginReconnectKey: 0 }
+    const updated = disableStaleMcpReconnect('board', config, client, state, {
+      clients: [client], tools: Object.freeze([sdk, peer]), configs: { board: config },
+    })
+    expect(updated.mcp.tools).toEqual([peer])
+    expect(updated.dynamic.tools).toEqual([peer])
+    const legacy = { ...MCPTool, name: 'mcp__board__legacy' }
+    const builtin = { ...MCPTool, name: 'Read' }
+    expect(filterToolsByServer([builtin, sdk, peer, legacy], new Set(['board']))).toEqual([sdk, legacy])
+  })
+
+  test('late disable never invents a dynamic registration for a process server', () => {
+    const client = {
+      name: 'board',
+      type: 'disabled',
+      config: { type: 'stdio', command: 'fixture', args: [], scope: 'user' },
+    } satisfies MCPServerConnection
+    const dynamic = { clients: [], tools: [], configs: {} }
+    const state = { clients: [], tools: [], commands: [], resources: {}, pluginReconnectKey: 1 }
+    expect(disableStaleMcpReconnect('board', client.config, client, state, dynamic).dynamic).toEqual(dynamic)
+  })
+
   test('closes only the stale connection and removes its state', () => {
     const cleanup = mock(async () => {})
     const staleClient: ConnectedMCPServer = {

@@ -10,16 +10,18 @@ type ClaudeOAuthEntry = Pick<StoredOAuthTokens, 'accessToken'> &
     [field: string]: unknown
   }
 
-type McpOAuthEntry = Readonly<{
+export type McpOAuthEntry = Readonly<{
   serverName: string
   serverUrl: string
   // Registration and discovery can precede a grant (empty token, expiry 0).
   accessToken: string
   expiresAt: number
   refreshToken?: string
+  tokenIssuer?: string
   scope?: string
   clientId?: string
   clientSecret?: string
+  clientIssuer?: string
   stepUpScope?: string
   discoveryState?: OAuthDiscoveryState & Record<string, unknown>
   [field: string]: unknown

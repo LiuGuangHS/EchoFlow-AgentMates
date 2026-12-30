@@ -153,7 +153,10 @@ function handleMessages(record: RecordedRequest, replyFor: (request: MockRequest
   })
 }
 
-export function startMockLlmServer(replyFor = decideReply): MockLlmServer {
+export function startMockLlmServer(
+  replyFor = decideReply,
+  countTokens: (body: MockRequest) => number = () => 12,
+): MockLlmServer {
   const requests: RecordedRequest[] = []
   const imageRequests: MockLlmServer['imageRequests'] = []
   const searchRequests: MockLlmServer['searchRequests'] = []
@@ -204,7 +207,7 @@ export function startMockLlmServer(replyFor = decideReply): MockLlmServer {
 
       const body = (await req.json().catch(() => ({}))) as MockRequest & { stream?: boolean }
       if (path.endsWith('/v1/messages/count_tokens')) {
-        return Response.json({ input_tokens: 12 })
+        return Response.json({ input_tokens: countTokens(body) })
       }
       if (path.endsWith('/v1/messages')) {
         const record: RecordedRequest = { path, stream: body.stream === true, body, receivedAt: Date.now(), outcome: 'pending' }

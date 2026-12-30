@@ -1,5 +1,5 @@
 import type { RemoteHostHello, RemoteLoginProvider, RemoteSyncEntry, RemoteSyncStatus, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
-import { isImPlatform, isImPlatformList, type RemoteImPlatform } from '../../../../src/server/services/remoteHostProtocol'
+import { isImPlatform, isImPlatformList, SYNC_BATCH_LIMIT, type RemoteImPlatform } from '../../../../src/server/services/remoteHostProtocol'
 import { normalizePublicAccessOrigin } from './publicAccessConfiguration'
 
 export type RemoteProfile = {
@@ -29,8 +29,9 @@ export type RemoteSyncChoice = {
   id: string
   kind: RemoteSyncEntry['kind']
   name: string
-  status: RemoteSyncStatus | 'unknown' | 'skipped' | 'matched'
+  status: RemoteSyncStatus | 'unknown' | 'skipped' | 'matched' | 'changed'
   sameName?: boolean
+  manualInstall?: { source: 'clawhub' | 'skillhub'; skill: string; version: string }
 }
 export type RemoteMcpAction = 'preflight' | 'apply' | 'replace' | 'rollback'
 export type RemoteMcpCheck = 'command' | 'dependency' | 'environment' | 'network' | 'connection'
@@ -155,7 +156,7 @@ export function isRemoteHostRequest(value: unknown): value is RemoteHostRequest 
     case 'syncSkill': return keys(...target, 'candidate', 'operation') && validRemoteId(input.candidate) &&
       (input.operation === 'upload' || input.operation === 'replace' || input.operation === 'rollback' || input.operation === 'cancel')
     case 'apply': return keys(...target, 'selection') && Array.isArray(input.selection) && input.selection.length > 0 &&
-      input.selection.length <= 100 && input.selection.every(validRemoteId) && new Set(input.selection).size === input.selection.length
+      input.selection.length <= SYNC_BATCH_LIMIT && input.selection.every(validRemoteId) && new Set(input.selection).size === input.selection.length
     case 'bounds': {
       if (!keys(...target, 'bounds')) return false
       if (input.bounds === null) return true

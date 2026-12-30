@@ -6,7 +6,7 @@ import { remoteHostDiagnostics, remoteHostIdentity } from '../services/remoteHos
 import { remoteImRequest } from '../services/remoteHostIm.js'
 import type { StandaloneIm } from '../services/standaloneIm.js'
 import {
-  REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER, watchRemoteExpiry,
+  REMOTE_HOST_HEADER, REMOTE_HOST_PROTOCOL, REMOTE_PROTOCOL_HEADER, SYNC_CATALOG_HEADER, watchRemoteExpiry,
   type RemoteHostGrant, type RemoteHostHello,
 } from '../services/remoteHostProtocol.js'
 
@@ -37,7 +37,7 @@ type Device = {
   lifetime: AbortController
   expiresAt: number
   grants: Map<RemoteHostGrant, AbortController>
-  mcp?: { signal: AbortSignal; check: () => boolean }
+  sync?: { signal: AbortSignal; check: () => boolean }
 }
 
 async function body(request: Request, limit = 16 * 1024): Promise<unknown> {
@@ -95,14 +95,24 @@ export function createRemoteHostApi(deps: {
     if (!isLocalAccessAuthorized(request)) return denied()
     if (path === '/sync/export' && request.method === 'GET') {
       await deps.skillRecovery?.()
-      const { exportRemoteSync } = await import('../services/remoteHostSync.js')
-      return json({ items: await exportRemoteSync() })
+      const { exportRemoteSync, exportSyncPage } = await import('../services/remoteHostSync.js')
+      const cursor = request.headers.get(SYNC_CATALOG_HEADER)
+      if (cursor === null) return json({ items: await exportRemoteSync(request.signal) })
+      return json(await exportSyncPage(cursor, request.signal))
     }
     if (path === '/sync/skill-export' && request.method === 'POST') {
-      const selection = z.strictObject({ name: z.string().min(1).max(100), confirmed: z.literal(true) })
-      const { name, confirmed } = selection.parse(await body(request))
+      const selection = z.strictObject({
+        name: z.string().min(1).max(100), confirmed: z.literal(true),
+        digest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+      })
+      const { name, confirmed, digest } = selection.parse(await body(request))
       await deps.skillRecovery?.()
-      const { exportSkillBundle } = await import('../services/remoteHostSkillSync.js')
+      const { exportSkillBundle, readSkillDocument } = await import('../services/remoteHostSkillSync.js')
+      if (digest) {
+        const file = await readSkillDocument(name, request.signal)
+        if (file?.digest !== digest) return json({ changed: true })
+        return json({ item: { kind: 'skill', name, data: file.text } })
+      }
       return json({ items: await exportSkillBundle(name, confirmed, request.signal) })
     }
     if (path !== '/grants' || !['GET', 'PUT'].includes(request.method)) return denied()
@@ -144,7 +154,7 @@ export function createRemoteHostApi(deps: {
         }
         const status = await diagnostics.result
         if (devices.get(id) !== device || expiresAt <= Date.now() || request.signal.aborted) return denied()
-        device.mcp?.check()
+        device.sync?.check()
         const extensions = device.grants.has('extensions')
         return json({
           protocol: REMOTE_HOST_PROTOCOL, hostId, deviceId: id, expiresAt,
@@ -152,7 +162,7 @@ export function createRemoteHostApi(deps: {
           capabilities: {
             projects: true, git: true, browser: true, settings: true, localRuntimeControl: false,
             login: device.grants.has('login'), extensions,
-            ...(extensions && { mcpAddRollback: true }),
+            ...(extensions && { mcpAddRollback: true, skillVersionBinding: true }),
             im: device.grants.has('im') && Boolean(deps.standaloneIm || deps.im || process.connected && process.send),
             ...(device.grants.has('im') && deps.standaloneIm && { imControl: true, imSelection: true, imReconnect: true }),
           },
@@ -168,31 +178,32 @@ export function createRemoteHostApi(deps: {
         return json(await inspectRemoteWorkspace(sessionService, active))
       }
       if (path.startsWith('/sync/')) {
-        const extensions = device.grants.get('extensions')?.signal
-        const input = await body(request, 2 * 1024 * 1024)
         // Capture the grant before waiting. Re-approval cannot authorize a stale request.
-        if (input && typeof input === 'object' && 'kind' in input && input.kind === 'skill') {
-          await deps.skillRecovery?.()
-        }
-        const mcp = input && typeof input === 'object' && 'kind' in input && input.kind === 'mcp'
-        let grant = extensions
+        const extensions = device.grants.get('extensions')?.signal
+        const sameTarget = () => devices.get(id) === device && expiresAt > Date.now() &&
+          hostId === identity() && version === hostVersion()
+        const input = await body(request, 2 * 1024 * 1024)
+        const item = input && typeof input === 'object' && 'kind' in input ? input : undefined
+        const mcp = item?.kind === 'mcp'
+        if (item?.kind === 'skill') await deps.skillRecovery?.()
         if (mcp) {
-          if (!extensions || extensions.aborted || 'scope' in input) return denied()
-          const data = 'data' in input ? input.data : undefined
+          if (!extensions || extensions.aborted || 'scope' in item) return denied()
+          const data = 'data' in item ? item.data : undefined
           if (data && typeof data === 'object' && ('action' in data || 'scope' in data) &&
               (!('scope' in data) || data.scope !== 'user')) return denied()
-          if (data && typeof data === 'object' && 'action' in data) {
-            const { createMcpSyncGrant } = await import('../services/remoteHostMcpSync.js')
-            if (extensions.aborted || active.aborted || expiresAt <= Date.now()) return denied()
-            const sameTarget = () => hostId === identity() && version === hostVersion() && expiresAt > Date.now()
-            if (!sameTarget()) return hostChanged()
-            if (!device.mcp?.check()) device.mcp = createMcpSyncGrant(extensions, sameTarget)
-            grant = device.mcp.signal
-          }
+        }
+        // Skill chunks and rollback receipts share the MCP grant's target lifetime.
+        let sync: Device['sync']
+        if ((mcp || item?.kind === 'skill') && extensions && !extensions.aborted) {
+          const { createMcpSyncGrant } = await import('../services/remoteHostMcpSync.js')
+          if (extensions.aborted || active.aborted || expiresAt <= Date.now()) return denied()
+          if (!sameTarget()) return hostChanged()
+          if (!device.sync?.check()) device.sync = createMcpSyncGrant(extensions, sameTarget)
+          sync = device.sync
         }
         const { applyRemoteSync } = await import('../services/remoteHostSync.js')
-        const result = await applyRemoteSync(path === '/sync/apply', input, active, grant)
-        return mcp && grant?.aborted ? denied() : json(result)
+        const result = await applyRemoteSync(path === '/sync/apply', input, active, sync?.signal, sync?.check ?? sameTarget)
+        return mcp && sync?.signal.aborted ? denied() : json(result)
       }
       const login = path.startsWith('/login/')
       const grant = device.grants.get(login ? 'login' : 'im')

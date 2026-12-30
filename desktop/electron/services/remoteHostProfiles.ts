@@ -167,8 +167,11 @@ export class RemoteHostProfiles {
     this.commit(this.saved.profiles.map(it => it.id === id ? profile({ ...it, ...patch }) : it), this.activeId)
   }
 
-  recordSync(key: string, status?: SyncResult) {
+  recordSync(key: string, status?: SyncResult, legacyKey?: string) {
     const syncResults = { ...this.get(this.activeId)?.syncResults }
+    // Move verified file identities atomically. Older clients still need the
+    // whole-file key to block a write whose outcome is unknown.
+    if (legacyKey && syncResults[legacyKey] === 'added') delete syncResults[legacyKey]
     if (status) syncResults[key] = status
     else delete syncResults[key]
     this.update(this.activeId, { syncResults })

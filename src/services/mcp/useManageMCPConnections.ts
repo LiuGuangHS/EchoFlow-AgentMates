@@ -7,14 +7,12 @@ import type { Tool } from '../../Tool.js'
 import { clearSkillIndexCache } from '../skillSearch/runtime.js'
 import {
   clearServerCache,
-  fetchCommandsForClient,
-  fetchMcpSkillsForClient,
-  fetchResourcesForClient,
-  fetchToolsForClient,
   getMcpToolsCommandsAndResources,
-  getMcpClientCacheKey,
+  isMcpConnectionClosed,
   reconnectMcpServerImpl,
   setMcpConnectionClosedHandler,
+  watchMcpMetadata,
+  watchToolList,
 } from './client.js'
 import type {
   MCPServerConnection,
@@ -23,13 +21,6 @@ import type {
   ServerResource,
 } from './types.js'
 
-import {
-  PromptListChangedNotificationSchema,
-  ResourceListChangedNotificationSchema,
-  ToolListChangedNotificationSchema,
-} from '@modelcontextprotocol/sdk/types.js'
-import omit from 'lodash-es/omit.js'
-import reject from 'lodash-es/reject.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -72,8 +63,12 @@ import {
   fetchClaudeAIMcpConfigsIfEligible,
 } from './claudeai.js'
 import { registerElicitationHandler } from './elicitationHandler.js'
-import { getMcpPrefix } from './mcpStringUtils.js'
-import { commandBelongsToServer, excludeStalePluginClients } from './utils.js'
+import {
+  excludeCommandsByServer,
+  excludeResourcesByServer,
+  excludeStalePluginClients,
+  serverToolMatcher,
+} from './utils.js'
 
 // Constants for reconnection with exponential backoff
 const MAX_RECONNECT_ATTEMPTS = 5
@@ -82,61 +77,17 @@ const MAX_BACKOFF_MS = 30000
 
 type DisabledConnectionUpdate = Extract<MCPServerConnection, { type: 'disabled' }>
 
+type ListSubscription = Pick<ConnectedMCPServer, 'client'> & {
+  stopTools?: () => void
+  stopMetadata?: () => void
+}
+
 function replaceServerTools(existing: Tool[], name: string, tools: Tool[]): Tool[] {
-  const prefix = getMcpPrefix(name)
-  // SDK overrides can omit the prefix and another server can extend it.
-  const owned = (tool: Tool) => tool.mcpInfo
-    ? tool.mcpInfo.serverName === name
-    : tool.name.startsWith(prefix)
+  const owned = serverToolMatcher(name)
   const index = existing.findIndex(owned)
   if (index === -1) return [...existing, ...tools]
   // Keep this server's place in the tool pool when names overlap.
-  return [...existing.slice(0, index), ...tools, ...reject(existing.slice(index), owned)]
-}
-
-function watchToolList(
-  client: ConnectedMCPServer,
-  active: (mcp?: AppState['mcp']) => boolean,
-  publish: (tools: Tool[], isCurrent: (mcp: AppState['mcp']) => boolean) => void,
-) {
-  const key = getMcpClientCacheKey(client)
-  let refreshing = false
-  let revision = 0
-  client.client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-    revision++
-    if (refreshing) return
-    refreshing = true
-    let requested = 0
-    try {
-      // Only another notification during the request can schedule a trailing read.
-      while (requested !== revision && active()) {
-        const current = revision
-        requested = current
-        try {
-          const previous = fetchToolsForClient.cache.get(key)
-          fetchToolsForClient.cache.delete(key)
-          const tools = await fetchToolsForClient(client)
-          const isCurrent = (mcp?: AppState['mcp']) => current === revision && active(mcp)
-          if (!isCurrent()) continue
-          publish(tools, isCurrent)
-          const report = (previousTools?: Tool[]) => logEvent('tengu_mcp_list_changed', {
-            type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-            previousCount: previousTools?.length,
-            newCount: tools.length,
-          })
-          if (previous) void previous.then(report, () => report())
-          else report()
-        } catch (error) {
-          logMCPError(
-            client.name,
-            `Failed to refresh tools after list_changed notification: ${errorMessage(error)}`,
-          )
-        }
-      }
-    } finally {
-      refreshing = false
-    }
-  })
+  return [...existing.slice(0, index), ...tools, ...existing.slice(index).filter(tool => !owned(tool))]
 }
 
 export function discardConnectionAttemptIfDisabled(
@@ -224,16 +175,13 @@ export function useManageMCPConnections(
   // Track active reconnection attempts to allow cancellation
   const reconnectTimersRef = useRef<Map<string, NodeJS.Timeout>>(new Map())
   const reconnectAttempts = useRef(new Map<string, symbol>())
-  const listListeners = useRef(new Map<string, Pick<ConnectedMCPServer, 'client' | 'capabilities'>>())
+  const listListeners = useRef(new Map<string, ListSubscription>())
   const stopListListeners = useCallback((name: string) => {
     const listener = listListeners.current.get(name)
     if (!listener) return
     listListeners.current.delete(name)
-    for (const kind of ['tools', 'prompts', 'resources'] as const) {
-      if (listener.capabilities?.[kind]?.listChanged) {
-        listener.client.removeNotificationHandler(`notifications/${kind}/list_changed`)
-      }
-    }
+    listener.stopTools?.()
+    listener.stopMetadata?.()
   }, [])
 
   // Dedup the --channels blocked warning per skip kind so that a user who
@@ -380,22 +328,14 @@ export function useManageMCPConnections(
         const updatedCommands =
           commands === undefined
             ? mcp.commands
-            : [
-                ...reject(mcp.commands, c =>
-                  commandBelongsToServer(c, client.name),
-                ),
-                ...commands,
-              ]
+            : [...excludeCommandsByServer(mcp.commands, client.name), ...commands]
 
         const updatedResources =
           resources === undefined
             ? mcp.resources
-            : {
-                ...mcp.resources,
-                ...(resources.length > 0
-                  ? { [client.name]: resources }
-                  : omit(mcp.resources, client.name)),
-              }
+            : resources.length > 0
+              ? { ...mcp.resources, [client.name]: resources }
+              : excludeResourcesByServer(mcp.resources, client.name)
 
         mcp = {
           ...mcp,
@@ -456,7 +396,12 @@ export function useManageMCPConnections(
         return
       }
 
-      updateServer({ ...client, tools, commands, resources })
+      if (client.type === 'connected' && isMcpConnectionClosed(client)) {
+        updateServer({ name: client.name, config: client.config, type: 'failed' })
+        return
+      }
+      // Full discovery omits empty resources. Partial updates preserve omitted fields.
+      updateServer({ ...client, tools, commands, resources: resources ?? [] })
 
       // Handle side effects based on client state
       switch (client.type) {
@@ -617,107 +562,23 @@ export function useManageMCPConnections(
           // These allow the server to notify us when tools, prompts, or resources change
           if (listListeners.current.has(client.name)) break
           // A reconnect can reuse a transport, but never its old subscription.
-          const subscription = { client: client.client, capabilities: client.capabilities }
+          const subscription: ListSubscription = { client: client.client }
           listListeners.current.set(client.name, subscription)
           const isCurrent = (mcp?: AppState['mcp']) =>
             listListeners.current.get(client.name) === subscription &&
             currentConnection(client.name, mcp)?.client === client.client &&
+            !isMcpConnectionClosed(client) &&
             !isMcpServerDisabled(client.name)
           if (client.capabilities?.tools?.listChanged) {
-            watchToolList(client, isCurrent, (tools, isLatestList) => {
+            subscription.stopTools = watchToolList(client, isCurrent, (tools, isLatestList) => {
               updateServer({ ...client, tools, isCurrent: isLatestList })
             })
           }
 
-          if (client.capabilities?.prompts?.listChanged) {
-            client.client.setNotificationHandler(
-              PromptListChangedNotificationSchema,
-              async () => {
-                if (!isCurrent()) return
-                logMCPDebug(
-                  client.name,
-                  `Received prompts/list_changed notification, refreshing prompts`,
-                )
-                logEvent('tengu_mcp_list_changed', {
-                  type: 'prompts' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                })
-                try {
-                  // Skills come from resources, not prompts — don't invalidate their
-                  // cache here. fetchMcpSkillsForClient returns the cached result.
-                  fetchCommandsForClient.cache.delete(getMcpClientCacheKey(client))
-                  const [mcpPrompts, mcpSkills] = await Promise.all([
-                    fetchCommandsForClient(client),
-                    fetchMcpSkillsForClient?.(client) ?? [],
-                  ])
-                  if (!isCurrent()) return
-                  updateServer({
-                    ...client,
-                    isCurrent,
-                    commands: [...mcpPrompts, ...mcpSkills],
-                  })
-                  // MCP skills changed — invalidate skill-search index so
-                  // next discovery rebuilds with the new set.
-                  clearSkillIndexCache()
-                } catch (error) {
-                  logMCPError(
-                    client.name,
-                    `Failed to refresh prompts after list_changed notification: ${errorMessage(error)}`,
-                  )
-                }
-              },
-            )
-          }
-
-          if (client.capabilities?.resources?.listChanged) {
-            client.client.setNotificationHandler(
-              ResourceListChangedNotificationSchema,
-              async () => {
-                if (!isCurrent()) return
-                logMCPDebug(
-                  client.name,
-                  `Received resources/list_changed notification, refreshing resources`,
-                )
-                logEvent('tengu_mcp_list_changed', {
-                  type: 'resources' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                })
-                try {
-                  fetchResourcesForClient.cache.delete(getMcpClientCacheKey(client))
-                  if (fetchMcpSkillsForClient) {
-                    // Skills are discovered from resources, so refresh them too.
-                    // Invalidate prompts cache as well: we write commands here,
-                    // and a concurrent prompts/list_changed could otherwise have
-                    // us stomp its fresh result with our cached stale one.
-                    fetchMcpSkillsForClient.cache.delete(client.name)
-                    fetchCommandsForClient.cache.delete(getMcpClientCacheKey(client))
-                    const [newResources, mcpPrompts, mcpSkills] =
-                      await Promise.all([
-                        fetchResourcesForClient(client),
-                        fetchCommandsForClient(client),
-                        fetchMcpSkillsForClient(client),
-                      ])
-                    if (!isCurrent()) return
-                    updateServer({
-                      ...client,
-                      isCurrent,
-                      resources: newResources,
-                      commands: [...mcpPrompts, ...mcpSkills],
-                    })
-                    // MCP skills changed — invalidate skill-search index so
-                    // next discovery rebuilds with the new set.
-                    clearSkillIndexCache()
-                  } else {
-                    const newResources = await fetchResourcesForClient(client)
-                    if (isCurrent()) updateServer({ ...client, resources: newResources, isCurrent })
-                  }
-                } catch (error) {
-                  logMCPError(
-                    client.name,
-                    `Failed to refresh resources after list_changed notification: ${errorMessage(error)}`,
-                  )
-                }
-              },
-            )
-          }
+          subscription.stopMetadata = watchMcpMetadata(client, isCurrent, change => {
+            updateServer({ ...client, ...change, isCurrent })
+            if (change.commands) clearSkillIndexCache()
+          })
           break
         }
 
@@ -753,13 +614,7 @@ export function useManageMCPConnections(
         // config, or any server whose config hash changed (edited .mcp.json).
         // Stale servers get re-added as 'pending' below since their name is
         // now absent from mcpWithoutStale.clients.
-        // Filter tools by their actual owner below; the legacy helper only
-        // knows the normalized prefix, which can match other servers.
-        let tools = prevState.mcp.tools
-        const { stale, ...mcpWithoutStale } = excludeStalePluginClients(
-          { ...prevState.mcp, tools: [] },
-          configs,
-        )
+        const { stale, ...mcpWithoutStale } = excludeStalePluginClients(prevState.mcp, configs)
         // Clean up stale connections. Fire-and-forget — state updaters must
         // be synchronous. Three hazards to defuse before calling cleanup:
         //   1. Pending reconnect timer would fire with the OLD config.
@@ -772,7 +627,6 @@ export function useManageMCPConnections(
         //      cache is empty → real connect attempt → spawn/OAuth just to
         //      immediately kill it. Only connected servers need cleanup.
         for (const s of stale) {
-          tools = replaceServerTools(tools, s.name, [])
           reconnectAttempts.current.delete(s.name)
           stopListListeners(s.name)
           const timer = reconnectTimersRef.current.get(s.name)
@@ -808,7 +662,6 @@ export function useManageMCPConnections(
           mcp: {
             ...prevState.mcp,
             ...mcpWithoutStale,
-            tools,
             clients: [...mcpWithoutStale.clients, ...newClients],
           },
         }
@@ -1029,7 +882,7 @@ export function useManageMCPConnections(
   // Reads mcp.clients via store.getState() so this callback stays stable
   // across client state transitions (no need to re-create on every connect).
   const reconnectMcpServer = useCallback(
-    async (serverName: string) => {
+    async (serverName: string): ReturnType<typeof reconnectMcpServerImpl> => {
       const client = store
         .getState()
         .mcp.clients.find(c => c.name === serverName)
@@ -1053,8 +906,20 @@ export function useManageMCPConnections(
         flushPendingUpdates()
       }
 
-      // Don't throw, just let UI handle the client type in case the reconnect failed
-      // (Detailed logs are within the reconnectMcpServerImpl via --debug)
+      // The reconnect menu reports this result directly. A superseded or
+      // disabled handshake must not report success or return its stale tools.
+      if (result.client.type === 'connected') {
+        const active = store.getState().mcp.clients.find(c => c.name === serverName)
+        if (active?.type === 'disabled' || active?.type === 'failed') {
+          return { client: active, tools: [], commands: [] }
+        }
+        if (active?.type !== 'connected' || active.client !== result.client.client) {
+          return {
+            client: { name: serverName, type: 'failed', config: client.config, error: 'MCP connection superseded' },
+            tools: [], commands: [],
+          }
+        }
+      }
       return result
     },
     [store, onConnectionAttempt, beginReconnect, flushPendingUpdates],
@@ -1200,10 +1065,10 @@ export function useManageMCPConnections(
 
   // Register the close handler while this session manages connections;
   // unregister on unmount so shutdown closes don't reconnect.
-  useEffect(() => {
-    setMcpConnectionClosedHandler(handleConnectionClosed)
-    return () => setMcpConnectionClosedHandler(undefined)
-  }, [handleConnectionClosed])
+  useEffect(
+    () => setMcpConnectionClosedHandler(handleConnectionClosed),
+    [handleConnectionClosed],
+  )
 
   // Expose function to toggle server enabled/disabled state
   const toggleMcpServer = useCallback(

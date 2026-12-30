@@ -44,6 +44,7 @@ export async function importMcpServers(
   action: 'preview' | 'apply',
   body: Record<string, unknown>,
   checkHost: CheckHost,
+  canWriteUserConfig?: () => boolean,
 ): Promise<Response> {
   const { scope, config } = body
   if (scope !== 'local' && scope !== 'project' && scope !== 'user') throw ApiError.badRequest('Invalid MCP scope')
@@ -75,7 +76,9 @@ export async function importMcpServers(
     for (const [name, raw] of entries) {
       const entry = await validateEntry(name, raw, checkHost).catch(() => undefined)
       const transport = entry ? entry.type ?? 'stdio' : undefined
-      if (!entry) {
+      if (scope === 'user' && canWriteUserConfig?.() === false) {
+        items.push({ name, status: 'failed' })
+      } else if (!entry) {
         items.push({ name, status: 'invalid' })
       } else if (Object.hasOwn(before, name)) {
         items.push({ name, transport, status: 'conflict' })
@@ -85,7 +88,7 @@ export async function importMcpServers(
         // Registration may succeed even when a later step fails. Read the
         // exact scope again, without the effective view's precedence rules.
         try {
-          await addMcpConfig(name, entry, scope)
+          await addMcpConfig(name, entry, scope, canWriteUserConfig)
         } catch {
           // The file can already be committed when project registration fails.
         }

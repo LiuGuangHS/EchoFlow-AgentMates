@@ -56,3 +56,13 @@ export const ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX = `The user is answering th
 // transcript — same precedent as the /model switch breadcrumbs.
 export const PLAN_EXECUTION_CONTINUE_MESSAGE =
   'The plan is approved. Continue with the implementation.'
+
+// Preserve the host's decision on the visible user record, including when the
+// SDK splits a batch into prompt segments. Older records only have the text.
+export const PLAN_EXECUTION_ORIGIN = { kind: 'channel', server: 'plan-execution' } as const
+
+export function isPlanExecutionContent(content: unknown): boolean {
+  return content === PLAN_EXECUTION_CONTINUE_MESSAGE ||
+    (Array.isArray(content) && content.length === 1 &&
+      content[0]?.type === 'text' && content[0].text === PLAN_EXECUTION_CONTINUE_MESSAGE)
+}

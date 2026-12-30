@@ -1,13 +1,19 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { isImPlatform, isImPlatformList, watchRemoteExpiry, type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry } from '../../../src/server/services/remoteHostProtocol'
+import {
+  isImPlatform, isImPlatformList, SYNC_BATCH_LIMIT, watchRemoteExpiry,
+  type RemoteHostHello, type RemoteLoginProvider, type RemoteSyncEntry,
+} from '../../../src/server/services/remoteHostProtocol'
+import { MARKET_OWNER_PATTERN, parseSkillId } from '../../../src/server/services/market/types'
 import { PRODUCT_NAME } from '../../src/lib/productIdentity.generated'
 import {
   canKeepSeparatePairing, readRemotePairLink, validRemoteId, type RemoteConnection, type RemoteError, type RemoteHostRequest,
   type RemoteHostResult, type RemoteImRequest, type RemoteImStatus, type RemoteSyncChoice,
 } from '../../src/lib/desktopHost/remoteHosts'
 import { RemoteHostProfiles, isNativeToken } from './remoteHostProfiles'
-import { RemoteHostFault, RemoteSyncNotExecuted, hostRequest, negotiateHost, type HostCredential, type HostFetch } from './remoteHostConnection'
+import {
+  RemoteHostFault, RemoteSyncNotExecuted, hostRequest, negotiateHost, readLocalSyncCatalog, type HostCredential, type HostFetch,
+} from './remoteHostConnection'
 import { relayRemoteLogin, type ManualLogin } from './remoteHostLogin'
 import { RemoteSkillTransfer } from './remoteSkillTransfer'
 import { RemoteMcpTransfer } from './remoteMcpTransfer'
@@ -76,11 +82,27 @@ const revokedIm = { im: false, imControl: false, imSelection: false, imReconnect
 
 function marketVerification(source: unknown) {
   if (!source || typeof source !== 'object' || !('id' in source) || typeof source.id !== 'string') return
+  const owner = source.id.startsWith('clawhub:') && 'owner' in source ? source.owner : undefined
   return {
     action: 'verify', marketId: source.id,
     version: 'version' in source ? source.version : undefined,
-    owner: source.id.startsWith('clawhub:') && 'owner' in source ? source.owner : undefined,
+    owner: typeof owner === 'string' && MARKET_OWNER_PATTERN.test(owner) ? owner : undefined,
   }
+}
+
+function manualInstall(market: NonNullable<ReturnType<typeof marketVerification>>): RemoteSyncChoice['manualInstall'] {
+  const identity = parseSkillId(market.marketId)
+  if (!identity || typeof market.version !== 'string' || !market.version.trim()) return
+  const skill = market.owner ? market.owner + '/' + identity.slug : identity.slug
+  return { source: identity.source, skill, version: market.version }
+}
+
+function catalogFileDigest(data: unknown) {
+  if (!data || typeof data !== 'object' || !('action' in data) || data.action !== 'file') return
+  if (!('digest' in data) || typeof data.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.digest)) {
+    throw new RemoteHostFault('failed')
+  }
+  return data.digest
 }
 
 function imSnapshot(result: Record<string, unknown>, capabilities: RemoteHostHello['capabilities'], status: boolean): RemoteImStatus {
@@ -203,7 +225,8 @@ export class RemoteHostManager {
             connection.im = undefined
           }
           if (previous.settings !== next.settings || previous.extensions !== next.extensions ||
-              previous.mcpAddRollback !== next.mcpAddRollback || connection.hello.version !== hello.version) {
+              previous.mcpAddRollback !== next.mcpAddRollback || previous.skillVersionBinding !== next.skillVersionBinding ||
+              connection.hello.version !== hello.version) {
             connection.sync?.abort()
             connection.sync = undefined
             connection.batch = undefined
@@ -333,14 +356,24 @@ export class RemoteHostManager {
     return this.profiles?.get(this.activeId)?.syncResults?.[key]
   }
 
+  private catalogCandidate(connection: Connection, item: RemoteSyncEntry): SyncCandidate {
+    if (item.kind !== 'skill' || typeof item.data !== 'string') return syncCandidate(connection, item)
+    // The one-shot sidecar supplies the document, so both receipt formats are known.
+    const digest = createHash('sha256').update(item.data).digest('hex')
+    const compact = syncCandidate(connection, { kind: 'skill', name: item.name, data: { action: 'file', digest } })
+    const legacy = syncCandidate(connection, item)
+    const previous = this.syncResult(legacy)
+    if (previous === 'unknown' || (previous && !this.syncResult(compact))) return legacy
+    return { item, key: compact.key }
+  }
+
   private async checkSkillResult(connection: Connection, item: RemoteSyncEntry, choice: RemoteSyncChoice, signal: AbortSignal) {
     const saved = choice.status
     choice.status = 'unknown'
     if (signal.aborted) return
     const source = item.data
-    const data = typeof source === 'string'
-      ? { action: 'verify', digest: createHash('sha256').update(source).digest('hex') }
-      : marketVerification(source)
+    const digest = typeof source === 'string' ? createHash('sha256').update(source).digest('hex') : catalogFileDigest(source)
+    const data = digest ? { action: 'verify', digest } : marketVerification(source)
     if (!data) return
     const result = await this.operation(connection, '/sync/preview', { kind: 'skill', name: item.name, data }, signal)
       .catch(() => undefined)
@@ -387,7 +420,8 @@ export class RemoteHostManager {
       } else {
         const list = catalog.providers
         if (!Array.isArray(list)) continue
-        const exists = list.some(entry => entry?.name === item.name)
+        const name = item.name.trim()
+        const exists = list.some(entry => typeof entry?.name === 'string' && entry.name.trim() === name)
         if (choice.status === 'unknown' && exists) choice.sameName = true
         if (choice.status === 'added' && !exists) choice.status = 'ready'
       }
@@ -405,21 +439,21 @@ export class RemoteHostManager {
     const signal = AbortSignal.any([connection.lifetime.signal, connection.sync.signal])
     const reading = AbortSignal.any([signal, preview.signal])
     try {
-      const { baseUrl, token } = await this.deps.local()
-      const { items } = await hostRequest(this.deps.transport, baseUrl, '/api/remote-host/sync/export',
-        reading, undefined, undefined, token)
-      if (!Array.isArray(items)) throw new RemoteHostFault('failed')
+      const items = await readLocalSyncCatalog(this.deps.transport, await this.deps.local(), reading)
+      reading.throwIfAborted()
       const entries = new Map<string, SyncCandidate>()
       const prior = new Map<RemoteSyncChoice, SyncCandidate>()
       const saved = this.profiles?.get(this.activeId)?.syncResults
       const current = new Set<string>()
+      let unlinkedFiles = false
       const names: string[] = []
       const servers: RemoteSyncEntry[] = []
-      for (const item of items as RemoteSyncEntry[]) {
+      const { extensions, skillVersionBinding } = connection.hello.capabilities
+      for (const item of items) {
         const id = randomUUID()
         const market = item.kind === 'skill' ? marketVerification(item.data) : undefined
         const blocked = !item.data || (market?.marketId.startsWith('clawhub:') && !market.owner) ||
-          ((item.kind === 'mcp' || item.kind === 'skill') && !connection.hello.capabilities.extensions)
+          ((item.kind === 'mcp' || item.kind === 'skill') && !extensions)
         if (!blocked && item.kind === 'mcp') {
           servers.push(item)
           continue
@@ -430,21 +464,35 @@ export class RemoteHostManager {
           continue
         }
         const choice: RemoteSyncChoice = { id, kind: item.kind, name: item.name, status: 'unsupported' }
-        if (!blocked) {
-          const candidate = syncCandidate(connection, item)
-          choice.status = saved?.[candidate.key] ?? 'ready'
-          if (choice.status === 'ready') entries.set(id, candidate)
-          else prior.set(choice, candidate)
-        } else if (saved && item.kind === 'skill' && item.data) {
-          current.add(syncCandidate(connection, item).key)
-        }
         choices.push(choice)
+        if (blocked && !(saved && item.kind === 'skill' && item.data)) continue
+        const candidate = this.catalogCandidate(connection, item)
+        const receipt = saved?.[candidate.key]
+        if (item.kind === 'skill' && catalogFileDigest(item.data) && !receipt) unlinkedFiles = true
+        if (blocked || (market?.version !== undefined && !skillVersionBinding)) {
+          if (receipt) current.add(candidate.key)
+          if (!blocked && market) {
+            if (receipt === 'unknown') choice.status = 'unknown'
+            else choice.manualInstall = manualInstall(market)
+          }
+          continue
+        }
+        choice.status = receipt ?? 'ready'
+        if (receipt) prior.set(choice, candidate)
+        else entries.set(id, candidate)
       }
       if (prior.size) await this.checkSyncResults(connection, prior, reading)
       reading.throwIfAborted()
+      // A v1 HMAC cannot be attributed to a compact file until the user selects
+      // it. Keep opaque successes across restarts, except confirmed deletions.
+      if (unlinkedFiles && saved) {
+        for (const key of Object.keys(saved)) current.add(key)
+      }
       for (const [choice, candidate] of prior) {
-        if (choice.status === 'ready') entries.set(choice.id, candidate)
-        else current.add(candidate.key)
+        if (choice.status === 'ready') {
+          current.delete(candidate.key)
+          entries.set(choice.id, candidate)
+        } else current.add(candidate.key)
       }
       if (!connection.batch && saved && saved === this.profiles?.get(this.activeId)?.syncResults) {
         this.storage(store => store.retainSyncResults(current))
@@ -468,9 +516,39 @@ export class RemoteHostManager {
     }
   }
 
+  private async confirmSkillFile(
+    connection: Connection, candidate: SyncCandidate, digest: string, choice: RemoteSyncChoice, signal: AbortSignal,
+  ): Promise<RemoteSyncEntry | undefined> {
+    const local = await this.deps.local()
+    if (!local.token) throw new RemoteHostFault('failed')
+    const { name } = candidate.item
+    const { item, changed } = await hostRequest(this.deps.transport, local.baseUrl, '/api/remote-host/sync/skill-export',
+      signal, { name, confirmed: true, digest }, undefined, local.token)
+    signal.throwIfAborted()
+    if (changed || !item || typeof item !== 'object' || !('kind' in item) || item.kind !== 'skill' ||
+        !('name' in item) || item.name !== name || !('data' in item) || typeof item.data !== 'string' ||
+        createHash('sha256').update(item.data).digest('hex') !== digest) {
+      choice.status = 'changed'
+      return
+    }
+    const file: RemoteSyncEntry = { kind: 'skill', name, data: item.data }
+    const legacy = syncCandidate(connection, file)
+    const previous = this.syncResult(legacy)
+    if (!previous) return file
+
+    // Only a confirmed absence permits this selection to proceed to a write.
+    this.storage(store => store.recordSync(candidate.key, previous, legacy.key))
+    const checked: RemoteSyncChoice = { ...choice, status: previous }
+    await this.checkSkillResult(connection, candidate.item, checked, signal)
+    signal.throwIfAborted()
+    if (checked.status === 'ready') return file
+    Object.assign(choice, checked)
+  }
+
   private async applySync(connection: Connection, selection: string[]): Promise<Partial<RemoteHostResult>> {
     const entries = connection.selection
-    if (!entries || !connection.sync || connection.batch || !selection.length || selection.some(id => !entries.has(id))) {
+    if (!entries || !connection.sync || connection.batch || !selection.length ||
+        selection.length > SYNC_BATCH_LIMIT || selection.some(id => !entries.has(id))) {
       throw new RemoteHostFault('failed')
     }
     const candidates = selection.map(id => entries.get(id)!)
@@ -489,9 +567,13 @@ export class RemoteHostManager {
     try {
       for (const [index, candidate] of candidates.entries()) {
         signal.throwIfAborted()
-        const { key, item } = candidate
+        const { key } = candidate
         const choice = choices[index]!
         processing = choice
+        const digest = candidate.item.kind === 'skill' && catalogFileDigest(candidate.item.data)
+        const item = digest ? await this.confirmSkillFile(connection, candidate, digest, choice, signal) : candidate.item
+        signal.throwIfAborted()
+        if (!item) continue
         // Older hosts silently drop the publisher during apply. Their strict verify command rejects owner.
         const check = item.kind === 'skill' && marketVerification(item.data)
         if (check && check.marketId.startsWith('clawhub:')) {

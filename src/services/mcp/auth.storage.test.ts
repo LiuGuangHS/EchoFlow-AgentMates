@@ -1,5 +1,6 @@
 import '../../../preload.ts'
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { auth as sdkAuth } from '@modelcontextprotocol/sdk/client/auth.js'
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js'
 import axios, { AxiosError } from 'axios'
 import * as log from '../../utils/log.js'
@@ -80,6 +81,257 @@ function mockRevocationMetadata() {
     revocation_endpoint_auth_methods_supported: ['client_secret_post'],
   }))
 }
+
+const issuer = 'https://auth.invalid/tenant'
+const otherIssuer = 'https://auth.invalid/other'
+const stamped = { ...grant, clientIssuer: issuer, tokenIssuer: issuer, discoveryState: undefined }
+const transport: { fetch: FetchLike } = globalThis
+
+// Exercise the installed SDK's discovery, registration and token parsing in memory.
+function mockOAuth(
+  posts: string[],
+  server = issuer,
+  tokenResponse = () => Response.json({
+    access_token: 'rotated', token_type: 'Bearer', expires_in: 3600, issuer: 'https://response.invalid/',
+  }),
+) {
+  return spyOn(transport, 'fetch').mockImplementation(async (input, init) => {
+    const { pathname } = new URL(input)
+    if (init?.method === 'POST') {
+      posts.push(pathname)
+      if (pathname === '/token') return tokenResponse()
+      if (pathname === '/register') {
+        return Response.json({
+          client_id: 'registered', redirect_uris: ['https://fixture.invalid/callback'],
+          issuer: 'https://response.invalid/',
+        })
+      }
+    } else if (pathname.includes('/.well-known/oauth-protected-resource')) {
+      return Response.json({ resource: config.url, authorization_servers: [server] })
+    } else if (pathname.includes('/.well-known/oauth-authorization-server')) {
+      return Response.json({
+        issuer: 'https://metadata.invalid/',
+        authorization_endpoint: 'https://auth.invalid/authorize',
+        registration_endpoint: 'https://auth.invalid/register',
+        token_endpoint: 'https://auth.invalid/token',
+        response_types_supported: ['code'],
+      })
+    }
+    throw new Error('Unexpected OAuth request')
+  })
+}
+
+test('registration and grant keep independent issuers through step-up, discovery and scoped invalidation', async () => {
+  using backend = useStorage({ mcpOAuth: { [key]: grant, other: grant }, future: true })
+  const provider = new ClaudeAuthProvider(name, config)
+  expect((await provider.clientInformation())?.issuer).toBeUndefined()
+  expect((await provider.tokens())?.issuer).toBeUndefined()
+  await provider.saveClientInformation({ client_id: 'minimal', issuer })
+  const tokens = { access_token: 'access', token_type: 'Bearer', refresh_token: 'refresh' }
+  await provider.saveTokens({ ...tokens, issuer: otherIssuer })
+  const reloaded = new ClaudeAuthProvider(name, config)
+  await reloaded.invalidateCredentials('discovery')
+  await reloaded.invalidateCredentials('verifier')
+  expect(await reloaded.clientInformation()).toMatchObject({ client_id: 'minimal', issuer })
+  expect(await reloaded.tokens()).toMatchObject({ ...tokens, issuer: otherIssuer })
+  reloaded.markStepUpPending('write')
+  expect(await reloaded.tokens()).toMatchObject({ issuer: otherIssuer, refresh_token: undefined })
+  await reloaded.invalidateCredentials('client')
+  expect((await reloaded.tokens())?.issuer).toBe(otherIssuer)
+  const store = storage.getSecureStorage()
+  expect(store.read()?.mcpOAuth?.[key]?.clientIssuer).toBeUndefined()
+  await reloaded.saveClientInformation({ client_id: 'next', issuer })
+  await reloaded.invalidateCredentials('tokens')
+  expect(await reloaded.tokens()).toBeUndefined()
+  expect(store.read()?.mcpOAuth?.[key]?.tokenIssuer).toBeUndefined()
+  expect(await reloaded.clientInformation()).toMatchObject({ client_id: 'next', issuer })
+  expect(store.read()).toMatchObject({ mcpOAuth: { [key]: { future: true }, other: grant }, future: true })
+  await reloaded.saveClientInformation({ client_id: 'legacy' })
+  await reloaded.saveTokens({ ...tokens, issuer: otherIssuer })
+  await reloaded.saveTokens(tokens)
+  expect((await reloaded.clientInformation())?.issuer).toBeUndefined()
+  expect((await reloaded.tokens())?.issuer).toBeUndefined()
+})
+
+test('SDK binds registration and token exchange to discovery and repeats registration on an issuer change', async () => {
+  using backend = useStorage(null)
+  const posts: string[] = []
+  const provider = new ClaudeAuthProvider(name, config)
+  {
+    using requests = mockOAuth(posts, issuer, () => Response.json({
+      access_token: 'access', refresh_token: 'refresh', token_type: 'Bearer', issuer: 'https://response.invalid/',
+    }))
+    const options = { serverUrl: config.url, fetchFn: transport.fetch }
+    expect(await sdkAuth(provider, options)).toBe('REDIRECT')
+    expect(await sdkAuth(provider, { ...options, authorizationCode: 'code' })).toBe('AUTHORIZED')
+  }
+  const reloaded = new ClaudeAuthProvider(name, config)
+  await reloaded.invalidateCredentials('discovery')
+  using requests = mockOAuth(posts, otherIssuer)
+  expect(await sdkAuth(reloaded, { serverUrl: config.url, fetchFn: transport.fetch })).toBe('REDIRECT')
+  expect(posts).toEqual(['/register', '/token', '/register'])
+  expect((await reloaded.clientInformation())?.issuer).toBe(otherIssuer)
+  expect((await reloaded.tokens())?.issuer).toBe(issuer)
+})
+
+test.each(['legacy', 'equivalent'])('proactive refresh binds the %s grant to the discovered URL', async mode => {
+  const binding = mode === 'legacy' ? undefined : 'https://AUTH.invalid:443/tenant/'
+  const original = { ...stamped, clientIssuer: binding, tokenIssuer: binding, expiresAt: 0 }
+  using backend = useStorage({ mcpOAuth: { [key]: original, other: grant }, future: 'kept' })
+  const posts: string[] = []
+  using requests = mockOAuth(posts)
+  const provider = new ClaudeAuthProvider(name, config)
+  const expected = { issuer, access_token: 'rotated', refresh_token: grant.refreshToken }
+  expect(await provider.tokens()).toMatchObject(expected)
+  expect(posts).toEqual(['/token'])
+  const reloaded = new ClaudeAuthProvider(name, config)
+  expect(await reloaded.tokens()).toMatchObject(expected)
+  expect((await reloaded.clientInformation())?.issuer).toBe(binding ?? issuer)
+  expect(storage.getSecureStorage().read()).toMatchObject({
+    mcpOAuth: { [key]: { future: true }, other: grant }, future: 'kept',
+  })
+})
+
+test.each(['clientIssuer', 'tokenIssuer'])('proactive refresh never posts a mismatched %s', async field => {
+  const original = { mcpOAuth: { [key]: { ...stamped, [field]: otherIssuer, expiresAt: 0 } } }
+  using backend = useStorage(structuredClone(original))
+  const posts: string[] = []
+  using requests = mockOAuth(posts)
+  expect(await new ClaudeAuthProvider(name, config).tokens()).toBeUndefined()
+  expect(posts).toEqual([])
+  expect(storage.getSecureStorage().read()).toEqual(original)
+})
+
+test('a changed discovery URL supersedes in-memory metadata before another proactive refresh', async () => {
+  using backend = useStorage({ mcpOAuth: { [key]: {
+    ...stamped, expiresAt: 0, discoveryState: { authorizationServerUrl: issuer },
+  } } })
+  const posts: string[] = []
+  using requests = mockOAuth(posts)
+  const provider = new ClaudeAuthProvider(name, config)
+  await provider.tokens()
+  expect(posts).toEqual(['/token'])
+  await provider.saveTokens({
+    access_token: 'expiring', refresh_token: 'refresh', token_type: 'Bearer', expires_in: 20, issuer,
+  })
+  await provider.saveDiscoveryState({ authorizationServerUrl: otherIssuer })
+  await provider.tokens()
+  expect(posts).toEqual(['/token'])
+})
+
+test.each(['success', 'invalid_grant'])('a late proactive %s cannot replace a newly bound grant', async outcome => {
+  using backend = useStorage({ mcpOAuth: { [key]: { ...stamped, expiresAt: 0 } } })
+  const store = storage.getSecureStorage()
+  const replacement = {
+    mcpOAuth: { [key]: { ...stamped, clientIssuer: otherIssuer, tokenIssuer: otherIssuer, accessToken: 'peer' } },
+  }
+  const posts: string[] = []
+  using requests = mockOAuth(posts, issuer, () => {
+    store.update(replacement)
+    return outcome === 'success'
+      ? Response.json({ access_token: 'late', token_type: 'Bearer' })
+      : Response.json({ error: 'invalid_grant' }, { status: 400 })
+  })
+  const tokens = await new ClaudeAuthProvider(name, config).tokens()
+  expect(posts).toEqual(['/token'])
+  expect(store.read()).toEqual(replacement)
+  expect(tokens).toMatchObject({ access_token: 'peer', issuer: otherIssuer })
+})
+
+test('a refresh-only grant that rotated while waiting uses the latest token and issuer', async () => {
+  const rotated = { ...stamped, accessToken: '', refreshToken: 'peer-refresh', expiresAt: 0 }
+  using backend = useStorage({ mcpOAuth: { [key]: rotated } })
+  using stale = spyOn(storage.getSecureStorage(), 'readAsync').mockResolvedValueOnce({
+    mcpOAuth: { [key]: { ...grant, expiresAt: 0 } },
+  })
+  const posts: string[] = []
+  using requests = mockOAuth(posts)
+  expect(await new ClaudeAuthProvider(name, config).tokens()).toMatchObject({
+    access_token: 'rotated', refresh_token: rotated.refreshToken, issuer,
+  })
+  expect(posts).toEqual(['/token'])
+})
+
+test('invalidation while waiting for refresh prevents posting the old token', async () => {
+  using backend = useStorage({ mcpOAuth: { other: grant } })
+  using stale = spyOn(storage.getSecureStorage(), 'readAsync').mockResolvedValueOnce({
+    mcpOAuth: { [key]: { ...stamped, expiresAt: 0 } },
+  })
+  const posts: string[] = []
+  using requests = mockOAuth(posts)
+  expect(await new ClaudeAuthProvider(name, config).tokens()).toBeUndefined()
+  expect(posts).toEqual([])
+  expect(storage.getSecureStorage().read()).toEqual({ mcpOAuth: { other: grant } })
+})
+
+test.each(['SDK', 'proactive'])('%s invalid_grant clears only tokens and never returns the rejected grant', async mode => {
+  const entry = { ...stamped, expiresAt: mode === 'SDK' ? grant.expiresAt : 0 }
+  using backend = useStorage({ mcpOAuth: { [key]: entry } })
+  const posts: string[] = []
+  using requests = mockOAuth(posts, issuer, () => Response.json({ error: 'invalid_grant' }, { status: 400 }))
+  const provider = new ClaudeAuthProvider(name, config)
+  if (mode === 'SDK') {
+    expect(await sdkAuth(provider, { serverUrl: config.url, fetchFn: transport.fetch })).toBe('REDIRECT')
+  }
+  expect(await provider.tokens()).toBeUndefined()
+  expect(posts).toEqual(['/token'])
+  const saved = storage.getSecureStorage().read()?.mcpOAuth?.[key]
+  expect(saved?.tokenIssuer).toBeUndefined()
+  expect(saved?.refreshToken).toBeUndefined()
+  expect(saved).toMatchObject({ clientIssuer: issuer, clientId: grant.clientId, future: true })
+})
+
+test.each(['invalid_client', 'unauthorized_client'])('SDK %s clears the old grant and registers again without reusing its token', async error => {
+  using backend = useStorage({ mcpOAuth: { [key]: stamped, other: grant } })
+  const posts: string[] = []
+  using requests = mockOAuth(posts, issuer, () => Response.json({ error }, { status: 400 }))
+  const provider = new ClaudeAuthProvider(name, config)
+  expect(await sdkAuth(provider, { serverUrl: config.url, fetchFn: transport.fetch })).toBe('REDIRECT')
+  expect(posts).toEqual(['/token', '/register'])
+  expect(await provider.clientInformation()).toMatchObject({ client_id: 'registered', issuer })
+  expect(await provider.tokens()).toBeUndefined()
+  expect(storage.getSecureStorage().read()?.mcpOAuth?.other).toEqual(grant)
+})
+
+test('a failed proactive write keeps the entire legacy grant unbound', async () => {
+  const original = { mcpOAuth: { [key]: { ...grant, expiresAt: Date.now() + 60_000 } } }
+  using backend = useStorage(structuredClone(original))
+  const store = storage.getSecureStorage()
+  using update = spyOn(store, 'update').mockReturnValue({ success: false })
+  const posts: string[] = []
+  using requests = mockOAuth(posts, grant.discoveryState.authorizationServerUrl)
+  const provider = new ClaudeAuthProvider(name, config)
+  expect(await provider.tokens()).toMatchObject({ access_token: grant.accessToken, issuer: undefined })
+  expect(posts).toEqual(['/token'])
+  expect(update).toHaveBeenCalledTimes(1)
+  expect(store.read()).toEqual(original)
+})
+
+test('equivalent discovery URLs preserve legacy extensions without changing either stored stamp', async () => {
+  const state = { authorizationServerUrl: 'https://AUTH.invalid:443/tenant/', extension: 'retained' }
+  using backend = useStorage({ mcpOAuth: { [key]: { ...stamped, discoveryState: state } } })
+  await new ClaudeAuthProvider(name, config).saveDiscoveryState({ authorizationServerUrl: issuer })
+  expect(storage.getSecureStorage().read()?.mcpOAuth?.[key]).toEqual({
+    ...stamped, discoveryState: { ...state, authorizationServerUrl: issuer },
+  })
+})
+
+test.each(['clientIssuer', 'tokenIssuer'])('revocation skips mismatched %s and clears both bindings locally', async field => {
+  const entry = { ...grant, clientIssuer: 'https://auth.invalid', tokenIssuer: 'https://auth.invalid', [field]: issuer }
+  using backend = useStorage({ mcpOAuth: { [key]: entry } })
+  using metadata = mockRevocationMetadata()
+  const posts: string[] = []
+  axios.defaults.adapter = async request => {
+    posts.push(String(request.url))
+    throw new Error('Unexpected revocation')
+  }
+  expect(await revokeServerTokens(name, revokeConfig, { preserveStepUpState: true })).toBe(true)
+  expect(posts).toEqual([])
+  expect(storage.getSecureStorage().read()?.mcpOAuth?.[key]).toEqual({
+    serverName: name, serverUrl: config.url, accessToken: '', expiresAt: 0,
+    stepUpScope: 'read', discoveryState: grant.discoveryState, future: true,
+  })
+})
 
 test.each(['clear', 'reauth'])('a late %s cannot clear a new login on the same connection', async mode => {
   const preserveStepUpState = mode === 'reauth'
@@ -260,7 +512,7 @@ test('an explicit client secret save reports a failed write', () => {
   expect(store.read()).toBeNull()
 })
 
-test.each(['interactive', 'silent'])('a failed %s XAA save cannot publish an unpersisted grant', async mode => {
+test.each(['interactive', 'silent'])('a failed %s XAA save cannot publish an unpersisted grant and a retry binds the AS', async mode => {
   const issuer = 'https://idp.invalid/'
   const server = { ...config, oauth: { clientId: 'client', xaa: true } }
   const original = {
@@ -272,7 +524,7 @@ test.each(['interactive', 'silent'])('a failed %s XAA save cannot publish an unp
   using update = spyOn(store, 'update').mockReturnValue({ success: false })
   using enabled = spyOn(idp, 'isXaaEnabled').mockReturnValue(true)
   using settings = spyOn(idp, 'getXaaIdpSettings').mockReturnValue({ issuer, clientId: 'idp-client' })
-  using metadata = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+  using metadata = spyOn(transport, 'fetch').mockImplementation(async () => Response.json({
     issuer, authorization_endpoint: issuer + 'authorize', token_endpoint: issuer + 'token',
     jwks_uri: issuer + 'keys', response_types_supported: ['code'], subject_types_supported: ['public'],
     id_token_signing_alg_values_supported: ['RS256'],
@@ -289,6 +541,18 @@ test.each(['interactive', 'silent'])('a failed %s XAA save cannot publish an unp
   expect(exchange).toHaveBeenCalledTimes(1)
   expect(update).toHaveBeenCalledTimes(1)
   expect(store.read()).toEqual(original)
+
+  const asUrl = grant.discoveryState.authorizationServerUrl
+  update.mockRestore()
+  const provider = new ClaudeAuthProvider(name, server)
+  if (mode === 'interactive') {
+    store.update({ ...original, mcpOAuth: { [key]: { ...stamped, tokenIssuer: otherIssuer } } })
+    await performMCPOAuthFlow(name, server, () => {}, undefined, { skipBrowserOpen: true })
+  }
+  expect(await provider.tokens()).toMatchObject({ access_token: 'fixture-xaa', issuer: asUrl })
+  expect((await provider.clientInformation())?.issuer).toBe(asUrl)
+  expect(store.read()?.mcpOAuth?.[key]?.tokenIssuer).toBe(asUrl)
+  expect(store.read()?.mcpOAuth?.[key]?.refreshToken).toBeUndefined()
 })
 
 test('replacing an MCP client secret preserves extension fields and other accounts', () => {

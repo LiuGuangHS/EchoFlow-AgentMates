@@ -50,6 +50,9 @@ mock.module('./client.js', () => ({
   ...clientModule,
   setMcpConnectionClosedHandler: (handler: typeof closeHandler) => {
     closeHandler = handler
+    return () => {
+      if (closeHandler === handler) closeHandler = undefined
+    }
   },
   getMcpToolsCommandsAndResources: async () => {},
   reconnectMcpServerImpl,
@@ -294,6 +297,18 @@ describe('useManageMCPConnections close lifecycle', () => {
 
     expect(closeHandler).toBeUndefined()
   })
+
+  test('unmount leaves a newer close handler registered', async () => {
+    await using app = renderTestTerminal(<Harness />)
+    await Bun.sleep(0)
+    expect(closeHandler).toBeDefined()
+    const replacement = mock(() => {})
+    closeHandler = replacement
+    await app.unmount()
+    expect(closeHandler).toBe(replacement)
+    reportClose()
+    expect(replacement).toHaveBeenCalledTimes(1)
+  })
 })
 
 
@@ -420,6 +435,10 @@ describe('MCP list change notification cache isolation', () => {
             ? state.mcp.commands
             : state.mcp.resources['test-server']
         expect(published?.[0]?.name).toContain('first-v2')
+        if (kind === 'prompts') {
+          expect(firstBefore[0]).toMatchObject({ mcpServerName: first.client.name })
+          expect(published?.[0]).toMatchObject({ mcpServerName: first.client.name })
+        }
       } finally {
         notificationSpy?.mockRestore()
         await Promise.all(connections.map(connection => connection.cleanup()))

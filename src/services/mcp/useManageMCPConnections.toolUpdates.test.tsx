@@ -1,7 +1,6 @@
 import '../../../preload.ts'
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
-import { render } from 'ink'
-import { PassThrough } from 'node:stream'
+import { renderTestTerminal } from '../../../tests/fixtures/terminal.js'
 import { AppStoreContext, type AppStateStore, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import type { Tool } from '../../Tool.js'
@@ -14,7 +13,7 @@ import { useManageMCPConnections } from './useManageMCPConnections.js'
 const name = 'inventory'
 let store: AppStateStore
 let actions: ReturnType<typeof useManageMCPConnections>
-let app: ReturnType<typeof render>
+let app: ReturnType<typeof renderTestTerminal>
 const clients: ConnectedMCPServer[] = []
 
 function Harness() {
@@ -33,18 +32,20 @@ function names() {
 }
 
 async function connect(initial = 'initial', server = name, pluginSource?: string) {
-  // Explicit reconnect invalidates the original inventory before handshaking.
-  for (const old of clients) mcp.fetchToolsForClient.cache.delete(mcp.getMcpClientCacheKey(old))
-  let list = async () => [initial]
-  let resources = async (): Promise<string[]> => []
+  let list: () => Promise<string[] | null> = async () => [initial]
+  let resources = async (): Promise<string[]> => [initial]
   let requests = 0
   const result = await mcp.setupSdkMcpClients(
     { [server]: { type: 'sdk', name: server } },
     async (_server, message) => {
-      if (!('method' in message) || !('id' in message)) return message
+      if (!('method' in message) || !('id' in message)) return undefined
       if (message.method === 'tools/list') {
         requests++
-        const tools = (await list()).map(tool => ({ name: tool, inputSchema: { type: 'object' } }))
+        const names = await list()
+        if (names === null) {
+          return { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'List unavailable' } }
+        }
+        const tools = names.map(tool => ({ name: tool, inputSchema: { type: 'object' } }))
         return { jsonrpc: '2.0', id: message.id, result: { tools } }
       }
       if (message.method === 'resources/list') {
@@ -71,7 +72,7 @@ async function connect(initial = 'initial', server = name, pluginSource?: string
   return {
     result: { client, tools: result.tools, commands: [] },
     requests: () => requests,
-    notify(next: () => Promise<string[]>) {
+    notify(next: () => Promise<string[] | null>) {
       list = next
       client.client.transport?.onmessage?.({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
     },
@@ -101,22 +102,15 @@ beforeEach(async () => {
       clients: [{ name, type: 'pending', config: { type: 'sdk', name, scope: 'user' } }],
     },
   }))
-  app = render(<AppStoreContext.Provider value={store}><Harness /></AppStoreContext.Provider>, {
-    stdout: new PassThrough() as unknown as NodeJS.WriteStream,
-    stderr: new PassThrough() as unknown as NodeJS.WriteStream,
-    stdin: new PassThrough() as unknown as NodeJS.ReadStream,
-    exitOnCtrlC: false,
-    patchConsole: false,
-  })
+  app = renderTestTerminal(<AppStoreContext.Provider value={store}><Harness /></AppStoreContext.Provider>)
   await Bun.sleep(0)
 })
 
 afterEach(async () => {
-  app.unmount()
-  for (const client of clients.splice(0)) {
-    mcp.fetchToolsForClient.cache.delete(mcp.getMcpClientCacheKey(client))
-    mcp.fetchResourcesForClient.cache.delete(mcp.getMcpClientCacheKey(client))
-    await client.cleanup()
+  try {
+    await app.unmount()
+  } finally {
+    for (const client of clients.splice(0)) await client.cleanup()
   }
 })
 
@@ -139,12 +133,30 @@ test('a refresh replaces only its owner, including unprefixed SDK tools and a va
   expect(store.getState().mcp.tools[1]).toBe(builtIn)
 })
 
+test('RPC -32603 preserves the accepted list and cache until a valid empty response', async () => {
+  const board = await connect()
+  await publish(board)
+  const { client } = board.result
+  const accepted = await mcp.fetchToolsForClient(client)
+  board.notify(async () => null)
+  await waitFor(() => board.requests() === 2)
+  await Bun.sleep(40)
+  expect(names()).toEqual(['mcp__inventory__initial'])
+  expect(await mcp.fetchToolsForClient(client)).toBe(accepted)
+  board.notify(async () => [])
+  await waitFor(() => names().length === 0)
+  expect(await mcp.fetchToolsForClient(client)).toEqual([])
+  expect(board.requests()).toBe(3)
+})
+
 test('a rejected connector policy keeps the published list and a later filtered empty result clears it', async () => {
   const board = await connect('initial', 'plugin:office-inventory:service', 'office-inventory@echoflow-connectors')
   const client = board.result.client
   store.setState(prev => ({
     ...prev, mcp: { ...prev.mcp, clients: [{ type: 'pending', name: client.name, config: client.config }] },
   }))
+  expect(await mcp.fetchConnectorToolNames(client)).toEqual(['initial'])
+  const before = board.requests()
   using policy = spyOn(connectorPolicy, 'connectorToolPolicy')
     .mockImplementationOnce(() => { throw new Error('Cannot read connector tool settings') })
     .mockReturnValue({ enabled: true, disabled: new Set(['hidden']) })
@@ -153,9 +165,12 @@ test('a rejected connector policy keeps the published list and a later filtered 
   await waitFor(() => policy.mock.calls.length === 1)
   await Bun.sleep(40)
   expect(names()).toEqual(['mcp__plugin_office-inventory_service__initial'])
+  expect(await mcp.fetchConnectorToolNames(client)).toEqual(['initial'])
   board.notify(async () => ['hidden'])
   await waitFor(() => names().length === 0)
   expect(policy).toHaveBeenCalledTimes(2)
+  expect(await mcp.fetchConnectorToolNames(client)).toEqual(['hidden'])
+  expect(board.requests()).toBe(before + 2)
 })
 
 test('coalesces a burst behind one in-flight list and publishes only the trailing result', async () => {
@@ -183,12 +198,125 @@ test('coalesces a burst behind one in-flight list and publishes only the trailin
   }
 })
 
+test('early notifications coalesce after inventory eviction and subscription', async () => {
+  const board = await connect()
+  for (let i = 0; i < 10; i++) board.notify(async () => ['fresh'])
+  await Bun.sleep(0)
+  expect(board.requests()).toBe(1)
+  const { client } = board.result
+  mcp.fetchToolsForClient.cache.delete(mcp.getMcpClientCacheKey(client))
+  await publish(board)
+  await waitFor(() => names().includes('mcp__inventory__fresh'))
+  expect(await mcp.fetchToolsForClient(client)).toEqual(store.getState().mcp.tools)
+  expect(board.requests()).toBe(2)
+})
+
+test('a queued notification reaches the listener taking over after discovery', async () => {
+  const board = await connect()
+  using reconnect = spyOn(mcp, 'reconnectMcpServerImpl').mockResolvedValue(board.result)
+  const pending = actions.reconnectMcpServer(name)
+  // The SDK picks the handler synchronously and dispatches it in a microtask.
+  board.notify(async () => ['fresh'])
+  await pending
+  await waitFor(() => names().includes('mcp__inventory__fresh'))
+  expect(board.requests()).toBe(2)
+})
+
+test('eviction during an in-flight refresh preserves the accepted result in the cache', async () => {
+  const board = await connect()
+  await publish(board)
+  const { client } = board.result
+  const pending = Promise.withResolvers<string[]>()
+  try {
+    board.notify(() => pending.promise)
+    await waitFor(() => board.requests() === 2)
+    mcp.fetchToolsForClient.cache.delete(mcp.getMcpClientCacheKey(client))
+    pending.resolve(['current'])
+    await waitFor(() => names().includes('mcp__inventory__current'))
+    expect(await mcp.fetchToolsForClient(client)).toEqual(store.getState().mcp.tools)
+    expect(board.requests()).toBe(2)
+  } finally {
+    pending.resolve([])
+  }
+})
+
+test('a failed in-flight read runs exactly one requested trailing refresh', async () => {
+  const board = await connect()
+  await publish(board)
+  const first = Promise.withResolvers<null>()
+  try {
+    board.notify(() => first.promise)
+    await waitFor(() => board.requests() === 2)
+    for (let i = 0; i < 10; i++) board.notify(async () => ['current'])
+    await Bun.sleep(0)
+    expect(board.requests()).toBe(2)
+    first.resolve(null)
+    await waitFor(() => names().includes('mcp__inventory__current'))
+    expect(board.requests()).toBe(3)
+  } finally {
+    first.resolve(null)
+  }
+})
+
+test('resource notification during startup survives the gap before the first publication', async () => {
+  const board = await connect('first')
+  const initial = await mcp.fetchMcpMetadata(board.result.client)
+  expect(initial.resources[0]?.name).toBe('first')
+  board.notifyResources(async () => ['second'])
+  await Bun.sleep(0)
+  await publish(board)
+  await waitFor(() => store.getState().mcp.resources[name]?.[0]?.name === 'second')
+  expect((await mcp.fetchResourcesForClient(board.result.client))[0]?.name).toBe('second')
+})
+
 test('a successful reconnect exposes the replacement inventory before the command returns', async () => {
   await publish(await connect('old'))
   const current = await connect('new')
   using reconnect = spyOn(mcp, 'reconnectMcpServerImpl').mockResolvedValue(current.result)
   await actions.reconnectMcpServer(name)
   expect(names()).toEqual(['mcp__inventory__new'])
+})
+
+test('a client that closed before reconnect publication cannot restore its tools', async () => {
+  const board = await connect()
+  await board.result.client.client.close()
+  using reconnect = spyOn(mcp, 'reconnectMcpServerImpl').mockResolvedValue(board.result)
+  const result = await actions.reconnectMcpServer(name)
+  expect(store.getState().mcp.clients[0]?.type).toBe('failed')
+  expect(result.client.type).toBe('failed')
+  expect(result.tools).toEqual([])
+  expect(names()).toEqual([])
+})
+
+test('a manual reconnect reports a disable that wins during discovery', async () => {
+  const board = await connect()
+  const pending = Promise.withResolvers<typeof board.result>()
+  using reconnect = spyOn(mcp, 'reconnectMcpServerImpl').mockImplementationOnce(() => pending.promise)
+  const result = actions.reconnectMcpServer(name)
+  using disabled = spyOn(config, 'isMcpServerDisabled').mockReturnValue(true)
+  pending.resolve(board.result)
+  const outcome = await result
+  expect(outcome.client.type).toBe('disabled')
+  expect(outcome.tools).toEqual([])
+  expect(outcome.commands).toEqual([])
+  expect(store.getState().mcp.clients[0]?.type).toBe('disabled')
+  expect(mcp.isMcpConnectionClosed(board.result.client)).toBe(true)
+  expect(names()).toEqual([])
+})
+
+test('unmount releases a late reconnect without publishing its early notification', async () => {
+  const board = await connect()
+  const pending = Promise.withResolvers<typeof board.result>()
+  using reconnect = spyOn(mcp, 'reconnectMcpServerImpl').mockImplementationOnce(() => pending.promise)
+  const result = actions.reconnectMcpServer(name)
+  board.notify(async () => ['stale'])
+  await app.unmount()
+  const before = store.getState().mcp
+  pending.resolve(board.result)
+  expect((await result).client.type).toBe('failed')
+  expect(mcp.isMcpConnectionClosed(board.result.client)).toBe(true)
+  expect(board.requests()).toBe(1)
+  expect(store.getState().mcp).toBe(before)
 })
 
 test('applies a notification delivered immediately after reconnect', async () => {
@@ -253,13 +381,49 @@ test('a late manual reconnect cannot replace the newer client or its listener', 
   const slow = actions.reconnectMcpServer(name)
   await actions.reconnectMcpServer(name)
   pending.resolve(first.result)
-  await slow
+  expect((await slow).client.type).toBe('failed')
   await Bun.sleep(40)
   expect(names()).toEqual(['mcp__inventory__second'])
   expect(cleanup).toHaveBeenCalledTimes(1)
   second.notify(async () => ['fresh'])
   await waitFor(() => names().includes('mcp__inventory__fresh'))
 })
+
+test('unmount does not clear a replacement close registration', async () => {
+  const board = await connect()
+  const received: string[] = []
+  mcp.setMcpConnectionClosedHandler(server => received.push(server))
+  try {
+    await app.unmount()
+    mcp.notifyMcpConnectionClosed(name, board.result.client.client)
+    expect(received).toEqual([name])
+  } finally {
+    mcp.setMcpConnectionClosedHandler(undefined)
+  }
+})
+
+test.each(['notification', 'reconnect'] as const)(
+  'an empty resource list removes its key and preserves its neighbor on %s',
+  async source => {
+    const board = await connect()
+    await publish(board)
+    const peer = 'inventory__peer'
+    const neighbor = [{ name: 'kept', uri: 'fixture://kept', server: peer }]
+    store.setState(prev => ({
+      ...prev, mcp: { ...prev.mcp, resources: { ...prev.mcp.resources, [peer]: neighbor } },
+    }))
+    board.notifyResources(async () => ['old'])
+    await waitFor(() => store.getState().mcp.resources[name]?.[0]?.name === 'old')
+    const previous = store.getState().mcp.resources
+    // Full discovery omits empty resources; a notification returns an empty array.
+    if (source === 'reconnect') await publish(await connect('new'))
+    else board.notifyResources(async () => [])
+    await waitFor(() => store.getState().mcp.resources !== previous)
+    const resources = store.getState().mcp.resources
+    expect(resources[peer]).toEqual(neighbor)
+    expect(Object.hasOwn(resources, name)).toBe(false)
+  },
+)
 
 test('an old resource response cannot restore its client and block tool updates', async () => {
   const first = await connect()
@@ -324,7 +488,7 @@ test.each(['reconnect', 'disable', 'unmount'] as const)(
         await actions.toggleMcpServer(name)
         await waitFor(() => store.getState().mcp.clients[0]?.type === 'disabled')
       } else {
-        app.unmount()
+        await app.unmount()
         await Bun.sleep(0)
       }
       const before = store.getState().mcp

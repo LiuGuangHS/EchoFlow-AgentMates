@@ -258,6 +258,44 @@ function seedOldConfig() {
   }))
 }
 
+for (const transport of ['http', 'sse', 'stdio'] as const) {
+  test.each(['reapproval', 'host'] as const)(`legacy ${transport} MCP import respects %s during validation`, async change => {
+    let host = 'initial'
+    const client = await authorizedClient(() => host)
+    const data = transport === 'stdio'
+      ? { command: config.command, args: config.args }
+      : { type: transport, url: 'https://fixture.example/mcp' }
+    const input = { kind: 'mcp', name, data }
+    expect(await (await client.call('/sync/preview', input)).json()).toEqual({ status: 'ready' })
+    const policy = await import('../../services/mcp/config.js')
+    const validate = policy.validateMcpConfigForWrite
+    const checking = spyOn(policy, 'validateMcpConfigForWrite').mockImplementationOnce(async (...args) => {
+      const result = await validate(...args)
+      if (change === 'reapproval') {
+        await client.allow(false)
+        await client.allow(true)
+      } else {
+        host = 'other'
+      }
+      return result
+    })
+    try {
+      const stale = await client.call('/sync/apply', input)
+      expect(checking).toHaveBeenCalled()
+      expect(stored()).toBeUndefined()
+      if (change === 'reapproval') expect(stale.status).toBe(403)
+      else expect(await stale.json()).not.toMatchObject({ status: 'added' })
+    } finally {
+      checking.mockRestore()
+    }
+    // A fresh explicit action is still supported on the original host.
+    host = 'initial'
+    expect(await (await client.call('/sync/apply', input)).json()).toEqual({ status: 'added' })
+    expect(stored()).toEqual(data)
+    expect(await (await client.call('/sync/apply', input)).json()).toEqual({ status: 'conflict' })
+  })
+}
+
 test('reconnecting to the same host recovers only a confirmed replacement without replay', async () => {
   seedOldConfig()
   const { call, preview, allow } = remoteClient()
@@ -322,22 +360,27 @@ test('a legacy receipt cannot bypass a later restriction on the added MCP', asyn
   }
 })
 
-test('a rollback waiting for its body rechecks the target before committing', async () => {
-  let host = 'host'
-  const client = await authorizedClient(() => host)
-  const first = await (await client.recover()).json()
-  expect(await (await client.submit(first.receipt)).json()).toEqual({ status: 'added' })
+function delayedRollback(client: ReturnType<typeof remoteClient>, receipt: string) {
   let finish!: () => void
   const pending = client.call('/sync/apply', new ReadableStream<Uint8Array>({
     start(controller) {
       finish = () => {
         controller.enqueue(new TextEncoder().encode(JSON.stringify({
-          kind: 'mcp', name, data: { action: 'rollback', scope: 'user', receipt: first.receipt },
+          kind: 'mcp', name, data: { action: 'rollback', scope: 'user', receipt },
         })))
         controller.close()
       }
     },
   }))
+  return { pending, finish }
+}
+
+test('a rollback waiting for its body rechecks the target before committing', async () => {
+  let host = 'host'
+  const client = await authorizedClient(() => host)
+  const first = await (await client.recover()).json()
+  expect(await (await client.submit(first.receipt)).json()).toEqual({ status: 'added' })
+  const { pending, finish } = delayedRollback(client, first.receipt)
   host = 'new-host'
   finish()
   expect((await pending).status).toBe(409)
@@ -452,38 +495,80 @@ test('a replacement cannot undo an identical addition by another device after lo
   expect(stored()).toBeUndefined()
 })
 
+test('a local edit during rollback validation invalidates the replacement even with identical fields', async () => {
+  seedOldConfig()
+  const owner = await authorizedClient()
+  const first = await (await owner.recover()).json()
+  expect((await (await owner.submit(first.receipt, 'replace')).json()).status).toBe('added')
+  const policy = await import('../../services/mcp/config.js')
+  const validate = policy.validateMcpConfigForWrite
+  const checking = spyOn(policy, 'validateMcpConfigForWrite').mockImplementationOnce(async (...args) => {
+    const result = await validate(...args)
+    saveGlobalConfig(current => ({ ...current, mcpServers: { ...current.mcpServers, [name]: structuredClone(config) } }))
+    return result
+  })
+  try {
+    expect((await (await owner.submit(first.receipt, 'rollback')).json()).status).toBe('conflict')
+    expect(stored()).toEqual(config)
+    expect(await (await owner.recover()).json()).not.toHaveProperty('receipt')
+  } finally {
+    checking.mockRestore()
+  }
+})
+
 test('a rollback waiting for validation cannot undo a different grant after the receipt was consumed', async () => {
+  seedOldConfig()
+  const other = await authorizedClient()
+  const preview = await sync('preflight')
+  const receipt = 'receipt' in preview ? preview.receipt : undefined
+  expect((await sync('replace', receipt)).status).toBe('added')
+  const { syncRemoteMcp } = await import('./remoteHostMcpSync.js')
+  const policy = await import('../../services/mcp/config.js')
+  const validate = policy.validateMcpConfigForWrite
+  let nextReceipt: string | undefined
+  const checking = spyOn(policy, 'validateMcpConfigForWrite').mockImplementationOnce(async (...args) => {
+    expect((await sync('rollback', receipt)).status).toBe('restored')
+    const next = await (await other.recover()).json()
+    nextReceipt = next.receipt
+    expect((await (await other.submit(next.receipt, 'replace')).json()).status).toBe('added')
+    return validate(...args)
+  })
+  try {
+    // Drive the delayed operation below the API's serial write queue so
+    // the second rollback can consume this receipt during validation.
+    const input = { action: 'rollback', scope: 'user', receipt }
+    const delayed = await syncRemoteMcp(true, name, input, signal, grant.signal)
+    expect(delayed.status).toBe('conflict')
+    expect(stored()).toEqual(config)
+    expect(nextReceipt).toBeString()
+    expect((await (await other.recover()).json()).receipt).toBe(nextReceipt)
+  } finally {
+    checking.mockRestore()
+  }
+}, 15_000)
+
+test('a late rollback cannot undo a different grant after the receipt was consumed', async () => {
   seedOldConfig()
   const owner = await authorizedClient()
   const other = await authorizedClient()
   const first = await (await owner.recover()).json()
   expect((await (await owner.submit(first.receipt, 'replace')).json()).status).toBe('added')
-  const policy = await import('../../services/mcp/config.js')
-  const validate = policy.validateMcpConfigForWrite
-  let start!: () => void
-  let resume!: () => void
-  const started = new Promise<void>(resolve => { start = resolve })
-  const waiting = new Promise<void>(resolve => { resume = resolve })
-  const checking = spyOn(policy, 'validateMcpConfigForWrite').mockImplementationOnce(async (...args) => {
-    start()
-    await waiting
-    return validate(...args)
-  })
-  const delayed = owner.submit(first.receipt, 'rollback')
+  // The host serializes writes after decoding the request. Let the first
+  // request finish arriving only after a second device made its own change.
+  const { pending, finish } = delayedRollback(owner, first.receipt)
+  let nextReceipt: string
   try {
-    await started
     expect((await (await owner.submit(first.receipt, 'rollback')).json()).status).toBe('restored')
     const next = await (await other.recover()).json()
-    expect((await (await other.submit(next.receipt, 'replace')).json()).status).toBe('added')
-    resume()
-    expect((await (await delayed).json()).status).toBe('conflict')
-    expect(stored()).toEqual(config)
-    expect((await (await other.recover()).json()).receipt).toBe(next.receipt)
+    nextReceipt = next.receipt
+    expect((await (await other.submit(nextReceipt, 'replace')).json()).status).toBe('added')
   } finally {
-    resume()
-    checking.mockRestore()
-    await delayed
+    finish()
+    await pending
   }
+  expect((await (await pending).json()).status).toBe('conflict')
+  expect(stored()).toEqual(config)
+  expect((await (await other.recover()).json()).receipt).toBe(nextReceipt)
 }, 15_000)
 
 test('concurrent same-name additions give rollback only to the writer and never replay a stale apply', async () => {

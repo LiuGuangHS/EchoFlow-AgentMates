@@ -77,6 +77,7 @@ export class SdkControlClientTransport implements Transport {
     }
 
     const response = await this.sendMcpMessage(this.serverName, message)
+    if (this.isClosed) return
     if (response !== undefined) {
       this.onmessage?.(response)
     } else if ('id' in message) {

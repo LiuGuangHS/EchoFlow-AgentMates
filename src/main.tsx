@@ -151,7 +151,8 @@ import { initBuiltinPlugins } from './plugins/bundled/index.js';
 
 import { checkQuotaStatus } from './services/claudeAiLimits.js';
 
-import { getMcpToolsCommandsAndResources, prefetchAllMcpResources } from './services/mcp/client.js';
+import { prefetchAllMcpResources } from './services/mcp/client.js';
+import { bindHeadlessMcp } from './cli/headlessMcp.js';
 
 import { VALID_INSTALLABLE_SCOPES, VALID_UPDATE_SCOPES } from './services/plugins/pluginCliCommands.js';
 
@@ -2822,39 +2823,9 @@ async function run(): Promise<CommanderCommand> {
       // Only store allowed betas (filters by allowlist and subscriber status)
       setSdkBetas(filterAllowedSdkBetas(betas));
 
-      // Print-mode MCP: per-server incremental push into headlessStore.
-      // Mirrors useManageMCPConnections — push pending first (so ToolSearch's
-      // pending-check at ToolSearchTool.ts:334 sees them), then replace with
-      // connected/failed as each server settles.
-      const connectMcpBatch = (configs: Record<string, ScopedMcpServerConfig>, label: string): Promise<void> => {
-        if (Object.keys(configs).length === 0) return Promise.resolve();
-        headlessStore.setState(prev => ({
-          ...prev,
-          mcp: {
-            ...prev.mcp,
-            clients: [...prev.mcp.clients, ...Object.entries(configs).map(([name, config]) => ({
-              name,
-              type: 'pending' as const,
-              config
-            }))]
-          }
-        }));
-        return getMcpToolsCommandsAndResources(({
-          client,
-          tools,
-          commands
-        }) => {
-          headlessStore.setState(prev => ({
-            ...prev,
-            mcp: {
-              ...prev.mcp,
-              clients: prev.mcp.clients.some(c => c.name === client.name) ? prev.mcp.clients.map(c => c.name === client.name ? client : c) : [...prev.mcp.clients, client],
-              tools: uniqBy([...prev.mcp.tools, ...tools], 'name'),
-              commands: uniqBy([...prev.mcp.commands, ...commands], 'name')
-            }
-          }));
-        }, configs).catch(err => logForDebugging(`[MCP] ${label} connect error: ${err}`));
-      };
+      const headlessMcp = bindHeadlessMcp(headlessStore);
+      const connectMcpBatch = (configs: Record<string, ScopedMcpServerConfig>, label: string) =>
+        headlessMcp.connect(configs).catch(err => logForDebugging(`[MCP] ${label} connect error: ${err}`));
       const getDesktopMcpStartupTimeoutMs = (): number => {
         const raw = readLegacyProductEnv('DESKTOP_AWAIT_MCP_TIMEOUT_MS');
         if (raw === undefined) return 5_000;
@@ -2998,7 +2969,9 @@ async function run(): Promise<CommanderCommand> {
         runHeadless
       } = await import('src/cli/print.js');
       profileCheckpoint('after_print_import');
-      void runHeadless(inputPrompt, () => headlessStore.getState(), headlessStore.setState, commandsHeadless, tools, sdkMcpConfigs, agentDefinitions.activeAgents, {
+      void runHeadless(inputPrompt, headlessStore.getState, headlessStore.setState, commandsHeadless, tools, sdkMcpConfigs, agentDefinitions.activeAgents, {
+        headlessMcp,
+        disableSlashCommands,
         continue: options.continue,
         resume: options.resume,
         verbose: verbose,
@@ -3029,7 +3002,7 @@ async function run(): Promise<CommanderCommand> {
         workload: options.workload,
         setupTrigger: setupTrigger ?? undefined,
         sessionStartHooksPromise
-      });
+      }).finally(headlessMcp.dispose);
       return;
     }
 

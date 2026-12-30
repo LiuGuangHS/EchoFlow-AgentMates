@@ -3,7 +3,7 @@ import { join } from 'path'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
 import type { AgentMcpServerInfo } from '../../components/mcp/types.js'
-import type { Tool } from '../../Tool.js'
+import type { Tool, Tools } from '../../Tool.js'
 import type { AgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import { getCwd } from '../../utils/cwd.js'
 import { getGlobalClaudeFile } from '../../utils/env.js'
@@ -14,7 +14,7 @@ import {
 } from '../../utils/settings/settings.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import { getEnterpriseMcpFilePath, getMcpConfigByName } from './config.js'
-import { mcpInfoFromString } from './mcpStringUtils.js'
+import { getMcpPrefix, mcpInfoFromString } from './mcpStringUtils.js'
 import { normalizeNameForMCP } from './normalization.js'
 import {
   type ConfigScope,
@@ -29,16 +29,18 @@ import {
   type ServerResource,
 } from './types.js'
 
-/**
- * Filters tools by MCP server name
- *
- * @param tools Array of tools to filter
- * @param serverName Name of the MCP server
- * @returns Tools belonging to the specified server
- */
-export function filterToolsByServer(tools: Tool[], serverName: string): Tool[] {
-  const prefix = `mcp__${normalizeNameForMCP(serverName)}__`
-  return tools.filter(tool => tool.name?.startsWith(prefix))
+export function serverToolMatcher(server: string | ReadonlySet<string>) {
+  const names = typeof server === 'string' ? new Set([server]) : server
+  const prefixes = Array.from(names, getMcpPrefix)
+  // SDK tools may be unprefixed, and different owners can share a wire name.
+  // Older tools without metadata still use their normalized prefix.
+  return (tool: Tool) => tool.mcpInfo
+    ? names.has(tool.mcpInfo.serverName)
+    : prefixes.some(prefix => tool.name?.startsWith(prefix))
+}
+
+export function filterToolsByServer(tools: Tools, serverName: string | ReadonlySet<string>): Tool[] {
+  return tools.filter(serverToolMatcher(serverName))
 }
 
 /**
@@ -53,6 +55,9 @@ export function commandBelongsToServer(
   command: Command,
   serverName: string,
 ): boolean {
+  if (command.mcpServerName !== undefined) {
+    return command.mcpServerName === serverName
+  }
   const normalized = normalizeNameForMCP(serverName)
   const name = command.name
   if (!name) return false
@@ -113,11 +118,11 @@ export function filterResourcesByServer(
  * @returns Tools not belonging to the specified server
  */
 export function excludeToolsByServer(
-  tools: Tool[],
-  serverName: string,
+  tools: Tools,
+  serverName: string | ReadonlySet<string>,
 ): Tool[] {
-  const prefix = `mcp__${normalizeNameForMCP(serverName)}__`
-  return tools.filter(tool => !tool.name?.startsWith(prefix))
+  const belongsToServer = serverToolMatcher(serverName)
+  return tools.filter(tool => !belongsToServer(tool))
 }
 
 /**

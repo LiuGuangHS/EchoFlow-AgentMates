@@ -124,10 +124,31 @@ test('checks market installations against their source and version, not installa
   expect(await verify()).toEqual({ status: 'failed' })
   writeFileSync(file, JSON.stringify({ ...meta, version: '1.0' }))
   expect(await verify()).toEqual({ status: 'matched' })
+  writeFileSync(join(source, '.unexpected'), 'added after the download')
+  expect(await verify()).toEqual({ status: 'conflict' })
+  rmSync(join(source, '.unexpected'))
   writeFileSync(file, JSON.stringify({ ...meta, version: '2.0' }))
   expect(await verify()).toEqual({ status: 'conflict' })
   writeFileSync(file, JSON.stringify({ ...meta, source: 'clawhub', id: 'clawhub:example', version: '1.0' }))
   expect(await verify()).toEqual({ status: 'conflict' })
+})
+
+test('sync upgrade reserves the same name for a live market writer while other skills can still be added', async () => {
+  const { withInstallationLock } = await import('./market/installationIdentity.js')
+  const [bundle] = await exportSkillBundle('example', true, signal)
+  const single = { kind: 'skill', name: 'example', data: 'selected' }
+  process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+  const apply = (item: unknown) => applyRemoteSync(true, item, signal, signal)
+  const results = await withInstallationLock('example', async () => [
+    await apply(single),
+    await apply(bundle),
+    await apply({ ...single, name: 'independent' }),
+  ])
+  expect(results).toEqual([{ status: 'failed' }, { status: 'failed' }, { status: 'added' }])
+  expect(existsSync(target)).toBe(false)
+  expect(await apply(bundle)).toMatchObject({ status: 'added' })
+  expect(await apply(single)).toEqual({ status: 'conflict' })
+  expect(readFileSync(join(target, 'SKILL.md'), 'utf8')).toBe('# Example')
 })
 
 test('a running host leaves live replacements alone and restores the skill after the writer exits', async () => {
@@ -391,11 +412,11 @@ test('a fresh process recovers a killed replacement without overwriting an exter
   }
 }, 30000)
 
-function skillClient(skillRecovery?: () => Promise<void>) {
+function skillClient(skillRecovery?: () => Promise<void>, identity = () => 'fixture') {
   const device = new AbortController()
   const handler = createRemoteHostApi({
     skillRecovery,
-    identity: () => 'fixture',
+    identity,
     diagnostics: async () => ({ headless: true, systemBrowser: false, chineseFonts: 'missing' }),
   })
   const context = {
@@ -408,7 +429,7 @@ function skillClient(skillRecovery?: () => Promise<void>) {
       method: path === '/grants' ? 'PUT' : body ? 'POST' : 'GET',
       headers: {
         Authorization: local ? 'Bearer fixture-local' : 'Bearer native_' + 'x'.repeat(43),
-        [REMOTE_PROTOCOL_HEADER]: '1', [REMOTE_HOST_HEADER]: 'fixture',
+        [REMOTE_PROTOCOL_HEADER]: '1', [REMOTE_HOST_HEADER]: identity(),
       },
       body: JSON.stringify(body),
     }), url, local ? {} : context)
@@ -552,6 +573,45 @@ test('confirmed directory transfers resume through remote-host routes and stop a
       expect(Bun.spawnSync([join(target, 'scripts', 'run')], { cwd: target }).stdout.toString()).toBe('fixture\n')
     }
   } finally {
+    device.abort()
+  }
+})
+
+test.each(['host', 'version'])('reconnecting after a %s change retires skill chunks and rollback receipts', async change => {
+  const originalVersion = process.env.APP_VERSION
+  let host = 'fixture'
+  const { device, request, grant } = skillClient(undefined, () => host)
+  try {
+    const [update] = await exportSkillBundle('example', true, signal)
+    writeFileSync(join(source, 'asset.bin'), Buffer.alloc(800000, 255))
+    const [first, last] = await exportSkillBundle('example', true, signal)
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'remote')
+    mkdirSync(target, { recursive: true })
+    const document = join(target, 'SKILL.md')
+    writeFileSync(document, 'original')
+    const [original] = await exportSkillBundle('example', true, signal)
+    const previous = original.data.version
+    const version = update.data.version
+    const rollback = { ...update, data: { action: 'rollback', confirmed: true, version: previous, replace: version } }
+    await request('')
+    await grant(true)
+    const replacement = { ...update, data: { ...update.data, replace: previous } }
+    expect(await request('/sync/apply', replacement)).toEqual({ status: 'added', version, previous })
+    expect(await request('/sync/apply', { ...first, name: 'other' })).toEqual({ status: 'ready', next: 1 })
+    await request('')
+    const remaining = { ...last, name: 'other' }
+    expect(await request('/sync/preview', remaining)).toEqual({ status: 'ready', next: 1 })
+    expect(await request('/sync/preview', rollback)).toEqual({ status: 'ready', next: 0 })
+
+    if (change === 'host') host = 'other-host'
+    else process.env.APP_VERSION = 'updated-fixture'
+    await request('')
+    expect(await request('/sync/preview', remaining)).toEqual({ status: 'ready', next: 0 })
+    expect(await request('/sync/apply', rollback)).toEqual({ status: 'conflict' })
+    expect(readFileSync(document, 'utf8')).toBe('# Example')
+  } finally {
+    if (originalVersion === undefined) delete process.env.APP_VERSION
+    else process.env.APP_VERSION = originalVersion
     device.abort()
   }
 })

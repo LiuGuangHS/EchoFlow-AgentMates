@@ -1,5 +1,6 @@
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { SdkControlClientTransport } from './SdkControlTransport.js'
 import {
   notifyMcpConnectionClosed,
   setMcpConnectionClosedHandler,
@@ -12,6 +13,32 @@ afterEach(() => {
 })
 
 describe('MCP connection close handler', () => {
+  test('a late unsubscribe leaves the new close handler active', () => {
+    const unregister = setMcpConnectionClosedHandler(mock(() => {}))
+    const replacement = mock(() => {})
+    const stop = setMcpConnectionClosedHandler(replacement)
+    unregister()
+    notifyMcpConnectionClosed('board', client)
+    stop()
+    notifyMcpConnectionClosed('board', client)
+    expect(replacement).toHaveBeenCalledTimes(1)
+  })
+
+  test('a late control reply cannot reach a closed SDK transport', async () => {
+    const pending = Promise.withResolvers<void>()
+    const transport = new SdkControlClientTransport('board', async () => {
+      await pending.promise
+      return { jsonrpc: '2.0', id: 3, result: { tools: [] } }
+    })
+    const receive = mock(() => {})
+    transport.onmessage = receive
+    const sent = transport.send({ jsonrpc: '2.0', id: 3, method: 'tools/list' })
+    await transport.close()
+    pending.resolve()
+    await sent
+    expect(receive).not.toHaveBeenCalled()
+  })
+
   test('notifies the registered session handler', () => {
     const handler = mock(() => {})
     setMcpConnectionClosedHandler(handler)
@@ -28,7 +55,8 @@ describe('MCP connection close handler', () => {
     setMcpConnectionClosedHandler(activeHandler)
 
     notifyMcpConnectionClosed('test-server', client)
-    setMcpConnectionClosedHandler(undefined)
+    // Existing React cleanup functions return this expression directly.
+    expect(setMcpConnectionClosedHandler(undefined)).toBeUndefined()
     notifyMcpConnectionClosed('test-server', client)
 
     expect(staleHandler).not.toHaveBeenCalled()

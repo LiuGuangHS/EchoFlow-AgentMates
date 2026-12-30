@@ -1,10 +1,12 @@
-import { afterEach, expect, mock, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { createHash, randomUUID } from 'node:crypto'
+import * as fs from 'node:fs/promises'
 import { EventEmitter } from 'node:events'
 import type { Worker } from 'node:worker_threads'
 import { StandaloneIm } from '../services/standaloneIm.js'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { RemoteHostManager } from '../../../desktop/electron/services/remoteHostManager.js'
 import { RemoteHostProfiles } from '../../../desktop/electron/services/remoteHostProfiles.js'
 import { createRemoteHostApi, isRemoteHostRoute } from './remoteHost.js'
@@ -215,21 +217,168 @@ test('IM selection never falls back to a sidecar restart', async () => {
   expect(im).not.toHaveBeenCalled()
 })
 
-test('skill export requires local credentials and explicit confirmation for the exact directory', async () => {
-  const { dir, call } = fixture()
+function syncFixture() {
+  const host = fixture()
   const previous = process.env.CLAUDE_CONFIG_DIR
-  process.env.CLAUDE_CONFIG_DIR = dir
+  process.env.CLAUDE_CONFIG_DIR = host.dir
   cleanups.push(() => {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
     else process.env.CLAUDE_CONFIG_DIR = previous
   })
+  return { ...host, headers: { Authorization: 'Bearer fixture-local' } }
+}
+
+test('sync upgrade advertises version binding only for an active extension grant', async () => {
+  const { call, grant } = syncFixture()
+  const capabilities = async () => (await (await call()).json()).capabilities
+  expect(await capabilities()).not.toHaveProperty('skillVersionBinding')
+  expect((await grant(true, 'extensions')).ok).toBe(true)
+  expect(await capabilities()).toMatchObject({ settings: true, extensions: true, skillVersionBinding: true })
+  expect((await grant(false, 'extensions')).ok).toBe(true)
+  expect(await capabilities()).not.toHaveProperty('skillVersionBinding')
+})
+
+test('sync upgrade keeps legacy GET and binds local digest pages to one inventory', async () => {
+  const { dir, call, headers } = syncFixture()
+  const root = join(dir, 'skills')
+  const file = join(root, 'z-last', 'SKILL.md')
+  const text = '# Private single file'
+  mkdirSync(join(root, 'z-last'), { recursive: true })
+  writeFileSync(file, text)
+  const route = '/sync/export'
+  const page = (cursor: string) => call(route, { headers: { ...headers, 'X-EchoFlow-Sync-Catalog': cursor } }, {})
+  const legacy = await (await call(route, { headers }, {})).json()
+  expect(legacy).not.toHaveProperty('catalog')
+  expect(legacy.items).toContainEqual({ kind: 'skill', name: 'z-last', data: text })
+  const oldSelection = await call('/sync/skill-export', {
+    method: 'POST', headers, body: JSON.stringify({ name: 'z-last', confirmed: true }),
+  }, {})
+  expect(await oldSelection.json()).toMatchObject({ items: [{ name: 'z-last', data: { action: 'upload', count: 1 } }] })
+  const catalogHeader = { 'X-EchoFlow-Sync-Catalog': '1' }
+  expect((await call(route, { headers: catalogHeader }, {})).status).toBe(403)
+  expect((await call(route, { headers: { ...headers, ...catalogHeader } })).status).toBe(403)
+  for (let i = 0; i < 32; i++) mkdirSync(join(root, 'entry-' + i))
+  const first = await (await page('1')).json()
+  expect(first).toMatchObject({ catalog: 1, total: legacy.items.length + 32 })
+  expect(first.items).toHaveLength(32)
+  expect(first.revision).toMatch(/^[a-f0-9]{64}$/)
+  expect(first.next).toBe(first.revision + ':32')
+  const last = await (await page(first.next)).json()
+  expect(last.revision).toBe(first.revision)
+  expect(last.next).toBeUndefined()
+  expect(first.items.length + last.items.length).toBe(first.total)
+  expect(last.items).toContainEqual({
+    kind: 'skill', name: 'z-last', data: { action: 'file', digest: createHash('sha256').update(text).digest('hex') },
+  })
+  expect(JSON.stringify([first, last])).not.toContain(text)
+  for (const cursor of ['0', first.revision + ':01', first.revision + ':' + first.total]) {
+    expect((await page(cursor)).status).toBe(400)
+  }
+  mkdirSync(join(root, 'new'))
+  expect((await page(first.next)).status).toBe(400)
+  const expanded = await (await page('1')).json()
+  await fs.rmdir(join(root, 'new'))
+  expect((await page(expanded.next)).status).toBe(400)
+})
+
+test('sync upgrade exports only the confirmed single file and discards changed or linked content', async () => {
+  const { dir, call, headers } = syncFixture()
+  const folder = join(dir, 'skills', 'single')
+  const file = join(folder, 'SKILL.md')
+  const text = '---\nuser-invocable: false\n---\n# Private'
+  const digest = createHash('sha256').update(text).digest('hex')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(file, text)
+  const route = '/sync/skill-export'
+  const selection = { name: 'single', confirmed: true, digest }
+  const init = { method: 'POST', headers, body: JSON.stringify(selection) }
+  const read = async () => (await call(route, init, {})).json()
+  expect((await call(route, init)).status).toBe(403)
+  expect((await call(route, { ...init, headers: {} }, {})).status).toBe(403)
+  for (const invalid of [{ confirmed: false }, { digest: 'bad' }, { name: '../single' }]) {
+    expect((await call(route, { ...init, body: JSON.stringify({ ...selection, ...invalid }) }, {})).status).toBe(400)
+  }
+  expect(await read()).toEqual({ item: { kind: 'skill', name: 'single', data: text } })
+  writeFileSync(file, 'later edit')
+  expect(await read()).toEqual({ changed: true })
+  writeFileSync(file, text)
+  writeFileSync(join(folder, '.extra'), 'private')
+  expect(await read()).toEqual({ changed: true })
+  await fs.unlink(join(folder, '.extra'))
+  const original = join(dir, 'original')
+  await fs.rename(file, original)
+  await fs.link(original, file)
+  expect(await read()).toEqual({ changed: true })
+  await fs.unlink(file)
+  await fs.symlink(original, file)
+  expect(await read()).toEqual({ changed: true })
+  expect(readFileSync(original, 'utf8')).toBe(text)
+  await fs.unlink(file)
+  writeFileSync(file, Buffer.from([0xff]))
+  expect(await read()).toEqual({ changed: true })
+  const catalog = await call('/sync/export', { headers: { ...headers, 'X-EchoFlow-Sync-Catalog': '1' } }, {})
+  expect((await catalog.json()).items).toContainEqual({ kind: 'skill', name: 'single', data: null })
+})
+
+test('local skill selection discards a document replaced during its read or cancelled before returning', async () => {
+  const { dir, call, headers } = syncFixture()
+  const skill = join(dir, 'skills', 'fixture')
+  mkdirSync(skill, { recursive: true })
+  writeFileSync(join(skill, 'SKILL.md'), 'fixture')
+  const digest = createHash('sha256').update('fixture').digest('hex')
+  const body = JSON.stringify({ name: 'fixture', confirmed: true, digest })
+  const path = '/sync/skill-export'
+  const controller = new AbortController()
+  const select = () => call(path, { method: 'POST', headers, body, signal: controller.signal }, {})
+  const original = fs.open
+  const file = join(skill, 'SKILL.md')
+  let reads = 0
+  const opened = spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await original(...args)
+    if (args[0] === file) {
+      if (++reads === 1) {
+        await fs.rename(file, join(skill, '..', 'earlier'))
+        writeFileSync(file, 'edited after selection')
+      } else controller.abort()
+    }
+    return handle
+  })
+  try {
+    expect(await (await select()).json()).toEqual({ changed: true })
+    expect((await select()).ok).toBe(false)
+    expect(reads).toBe(2)
+    expect(readFileSync(file, 'utf8')).toBe('edited after selection')
+  } finally {
+    opened.mockRestore()
+  }
+})
+
+test('sync upgrade counts one catalog entry for an escaped document and keeps its confirmed bundle available', async () => {
+  const { dir, call, headers } = syncFixture()
+  const folder = join(dir, 'skills', 'escaped')
+  const file = join(folder, 'SKILL.md')
+  const text = '# Large\n' + '\u0001'.repeat(360 * 1024)
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(file, text)
+  const response = await call('/sync/export', { headers: { ...headers, 'X-EchoFlow-Sync-Catalog': '1' } }, {})
+  const page = await response.json()
+  expect(page.total).toBe(page.items.length)
+  expect(page.items).toContainEqual({ kind: 'skill', name: 'escaped', data: { action: 'select' } })
+  expect(JSON.stringify(page)).not.toContain('# Large')
+  const selected = await call('/sync/skill-export', {
+    method: 'POST', headers, body: JSON.stringify({ name: 'escaped', confirmed: true }),
+  }, {})
+  expect(await selected.json()).toMatchObject({ items: [{ name: 'escaped', data: { action: 'upload' } }] })
+})
+
+test('skill export requires local credentials and explicit confirmation for the exact directory', async () => {
+  const { dir, call, headers } = syncFixture()
   const skill = join(dir, 'skills', 'fixture')
   mkdirSync(skill, { recursive: true })
   writeFileSync(join(skill, 'SKILL.md'), 'fixture')
   writeFileSync(join(skill, 'extra'), 'fixture asset')
   const path = '/sync/skill-export'
   const selected = { name: 'fixture', confirmed: true }
-  const headers = { Authorization: 'Bearer fixture-local' }
   const init = { method: 'POST', headers, body: JSON.stringify(selected) }
   expect((await call(path, { ...init, headers: {} })).status).toBe(403)
   expect((await call(path, { ...init, headers: {} }, {})).status).toBe(403)
@@ -242,6 +391,258 @@ test('skill export requires local credentials and explicit confirmation for the 
   expect(await response.json()).toMatchObject({
     items: [{ name: 'fixture', kind: 'skill', data: { action: 'upload', count: 1, confirmed: true } }],
   })
+})
+
+test('a paired desktop selects one file from a catalog above 16 MiB and rechecks the exact content before sending', async () => {
+  const { dir, call, grant, identity, context } = fixture()
+  const old = process.env.CLAUDE_CONFIG_DIR
+  const source = join(dir, 'source')
+  const destination = join(dir, 'destination')
+  process.env.CLAUDE_CONFIG_DIR = destination
+  cleanups.push(() => {
+    if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = old
+  })
+  const names = Array.from({ length: 35 }, (_, index) => 'manual-' + String(index).padStart(2, '0'))
+  const text = (name: string) => ('# private-content-' + name + '\n').padEnd(512 * 1024, '"')
+  const document = (root: string, name: string) => join(root, 'skills', name, 'SKILL.md')
+  for (const name of names) {
+    mkdirSync(join(source, 'skills', name), { recursive: true })
+    writeFileSync(document(source, name), text(name))
+  }
+  const pages: number[] = []
+  let exposed = false
+  const reads: string[] = []
+  const uploads: string[] = []
+  const store = new RemoteHostProfiles(dir, {
+    isEncryptionAvailable: () => false, encryptString: () => { throw new Error() }, decryptString: () => { throw new Error() },
+  })
+  const local = 'http://127.0.0.1:8321'
+  const manager = new RemoteHostManager({
+    store: () => store, view: () => { throw new Error() }, open: async () => {}, changed: () => {},
+    local: async () => ({ baseUrl: local, token: 'fixture-local' }),
+    transport: async (address, init) => {
+      const path = new URL(address).pathname.slice('/api/remote-host'.length)
+      if (new URL(address).origin !== local) {
+        if (path === '/sync/apply') uploads.push(JSON.parse(String(init.body)).name)
+        return call(path, init)
+      }
+      process.env.CLAUDE_CONFIG_DIR = source
+      try {
+        const response = await call(path, init, {})
+        if (path === '/sync/export') {
+          const body = await response.clone().text()
+          pages.push(Buffer.byteLength(body))
+          exposed ||= body.includes('private-content')
+        } else {
+          expect(path).toBe('/sync/skill-export')
+          reads.push(JSON.parse(String(init.body)).name)
+        }
+        return response
+      } finally {
+        process.env.CLAUDE_CONFIG_DIR = destination
+      }
+    },
+  })
+  cleanups.push(() => manager.reset())
+  const id = store.pair({
+    name: 'Target', baseUrl: 'https://fixture.test', hostId: identity(),
+    deviceId: context.remoteDeviceId, expiresAt: context.remoteDeviceExpiresAt,
+  }, 'native_' + 'x'.repeat(43))
+  const target = () => ({ id, generation: manager.status().generation })
+  await manager.request({ ...target(), action: 'switch' })
+  expect((await grant(true, 'extensions')).ok).toBe(true)
+  await manager.request({ ...target(), action: 'reconnect' })
+  const preview = async () => {
+    const result = await manager.request({ ...target(), action: 'preview' })
+    expect(result.error).toBeUndefined()
+    expect(JSON.stringify(result)).not.toContain('private-content')
+    return result.choices!.filter(choice => choice.kind === 'skill')
+  }
+  const apply = (selection: string[]) => manager.request({ ...target(), action: 'apply', selection })
+  const list = await preview()
+  expect(exposed).toBe(false)
+  expect(list.map(item => item.name)).toEqual(names)
+  expect(pages.length).toBeGreaterThan(1)
+  expect(Math.max(...pages)).toBeLessThan(64 * 1024)
+  expect(reads).toEqual([])
+  const selected = list.at(-1)!
+  const stale = list[1]!
+  writeFileSync(document(source, stale.name), text('replaced'))
+  const result = await apply([stale.id, selected.id])
+  expect(result.choices?.map(choice => choice.status)).toEqual(['changed', 'added'])
+  expect(reads).toEqual([stale.name, selected.name])
+  expect(uploads).toEqual([selected.name])
+  expect(await fs.readdir(join(destination, 'skills'))).toEqual([selected.name])
+  expect(readFileSync(document(destination, selected.name), 'utf8') === text(selected.name)).toBe(true)
+  expect((await apply([selected.id])).error).toBe('failed')
+  await manager.request({ ...target(), action: 'reconnect' })
+  expect((await preview()).at(-1)?.status).toBe('added')
+  expect(reads).toEqual([stale.name, selected.name])
+  expect(uploads).toEqual([selected.name])
+}, 20_000)
+
+test.each(['document', 'bundle'] as const)('sync upgrade checks the original host after staging a %s', async kind => {
+  const { dir, call, identity, grant } = syncFixture()
+  const folder = join(dir, 'skills', 'selected')
+  let data: unknown = '# Selected'
+  if (kind === 'bundle') {
+    const { exportSkillBundle } = await import('../services/remoteHostSkillSync.js')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'SKILL.md'), '# Selected')
+    writeFileSync(join(folder, 'extra'), 'asset')
+    data = (await exportSkillBundle('selected', true, new AbortController().signal))[0]!.data
+    await fs.rename(folder, join(dir, 'source'))
+  }
+  expect((await call()).ok).toBe(true)
+  expect((await grant(true, 'extensions')).ok).toBe(true)
+  const init = {
+    method: 'POST', headers: { [REMOTE_HOST_HEADER]: identity() },
+    body: JSON.stringify({ kind: 'skill', name: 'selected', data }),
+  }
+  expect(await (await call('/sync/preview', init)).json()).toMatchObject({ status: 'ready' })
+  const write = fs.writeFile
+  let switched = false
+  const staging = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+    await write(...args)
+    const file = String(args[0])
+    if (!switched && (dirname(file) === folder || file.endsWith(join('new', 'SKILL.md')))) {
+      switched = true
+      writeFileSync(join(dir, 'remote-host-id'), randomUUID())
+    }
+  })
+  try {
+    const response = await call('/sync/apply', init)
+    expect(switched).toBe(true)
+    expect(await response.json()).toEqual({ status: 'failed' })
+  } finally {
+    staging.mockRestore()
+  }
+  await expect(fs.lstat(folder)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect((await call('/sync/apply', init)).status).toBe(409)
+})
+
+test.each(['device', 'host', 'request'] as const)('sync upgrade cancels staged preferences on %s change', async change => {
+  const { dir, call, device, identity } = syncFixture()
+  const settingsPath = join(dir, 'settings.json')
+  const original = JSON.stringify({ language: 'zh', future: { keep: true } })
+  writeFileSync(settingsPath, original)
+  const request = new AbortController()
+  const init = {
+    method: 'POST', headers: { [REMOTE_HOST_HEADER]: identity() }, signal: request.signal,
+    body: JSON.stringify({ kind: 'settings', name: 'preferences', data: { language: 'en' } }),
+  }
+  expect((await call()).ok).toBe(true)
+  expect(await (await call('/sync/preview', init)).json()).toEqual({ status: 'ready' })
+  let staged = false
+  const write = fs.writeFile
+  const pending = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+    await write(...args)
+    if (!String(args[0]).startsWith(settingsPath + '.tmp.')) return
+    staged = true
+    if (change === 'host') writeFileSync(join(dir, 'remote-host-id'), randomUUID())
+    else if (change === 'device') device.abort()
+    else request.abort()
+  })
+  try {
+    const response = await call('/sync/apply', init)
+    expect(staged).toBe(true)
+    expect(await response.json()).toEqual({ status: 'failed' })
+  } finally {
+    pending.mockRestore()
+  }
+  expect(readFileSync(settingsPath, 'utf8')).toBe(original)
+  expect((await fs.readdir(dir)).some(file => file.startsWith('settings.json.tmp.'))).toBe(false)
+  if (change === 'request') {
+    expect(await (await call('/sync/apply', { ...init, signal: undefined })).json()).toEqual({ status: 'added' })
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({ language: 'en', future: { keep: true } })
+  }
+})
+
+function providerImport(hostId: string) {
+  const data = {
+    presetId: 'custom', name: 'Imported', apiKey: 'fixture-key', baseUrl: 'https://fixture.invalid',
+    models: { main: 'fixture', sonnet: '', opus: '', haiku: '' },
+  }
+  const init = {
+    method: 'POST', headers: { [REMOTE_HOST_HEADER]: hostId },
+    body: JSON.stringify({ kind: 'provider', name: data.name, data }),
+  }
+  return { data, init }
+}
+
+test.each(['Imported', '  Imported  '])('sync upgrade preserves a same-name local provider %j committed between preview and the queued import', async localName => {
+  const { call, identity } = syncFixture()
+  const { ProviderService } = await import('../services/providerService.js')
+  const { data, init } = providerImport(identity())
+  expect((await call()).ok).toBe(true)
+  expect(await (await call('/sync/preview', init)).json()).toEqual({ status: 'ready' })
+  const local = new ProviderService()
+  const insert = ProviderService.prototype.importProviders
+  const concurrent = spyOn(ProviderService.prototype, 'importProviders').mockImplementationOnce(async (...args) => {
+    await insert.call(local, [{ ...data, name: localName, apiKey: 'local-fixture' }])
+    return insert.call(local, ...args)
+  })
+  try {
+    expect(await (await call('/sync/apply', init)).json()).toEqual({ status: 'conflict' })
+  } finally {
+    concurrent.mockRestore()
+  }
+  const stored = await local.listProviders()
+  expect(stored.providers.map(provider => [provider.name, provider.apiKey])).toEqual([[localName, 'local-fixture']])
+  expect(stored.activeId).toBeNull()
+})
+
+test('sync upgrade lets only one concurrent provider apply win without changing the active model', async () => {
+  const { call, identity } = syncFixture()
+  const { ProviderService } = await import('../services/providerService.js')
+  const { data, init } = providerImport(identity())
+  const service = new ProviderService()
+  const active = await service.addProvider({ ...data, name: 'Active', models: { ...data.models, main: 'original' } })
+  await service.activateProvider(active.id)
+  expect((await call()).ok).toBe(true)
+  const apply = async () => (await (await call('/sync/apply', init)).json()).status
+  expect((await Promise.all([apply(), apply()])).sort()).toEqual(['added', 'conflict'])
+  expect(await apply()).toBe('conflict')
+  const reopened = await new ProviderService().listProviders()
+  expect(reopened.providers.map(item => item.name)).toEqual(['Active', 'Imported'])
+  expect(reopened.activeId).toBe(active.id)
+  expect(reopened.providers[0]?.models.main).toBe('original')
+  // The local import command still permits intentionally duplicated names.
+  expect(await service.importProviders([data, data])).toHaveLength(2)
+})
+
+test.each(['device', 'host'] as const)('sync upgrade cancels a staged provider import on %s change', async change => {
+  const { dir, call, device, identity } = syncFixture()
+  const { ProviderService } = await import('../services/providerService.js')
+  const service = new ProviderService()
+  const { data, init } = providerImport(identity())
+  const active = await service.addProvider({ ...data, name: 'Active' })
+  await service.activateProvider(active.id)
+  expect((await call()).ok).toBe(true)
+  expect(await (await call('/sync/preview', init)).json()).toEqual({ status: 'ready' })
+  let staged = false
+  let stagedPath = ''
+  const write = fs.writeFile
+  const pending = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+    await write(...args)
+    if (!String(args[0]).includes('providers.json.tmp.')) return
+    staged = true
+    stagedPath = String(args[0])
+    if (change === 'device') device.abort()
+    else writeFileSync(join(dir, 'remote-host-id'), randomUUID())
+  })
+  try {
+    const response = await call('/sync/apply', init)
+    expect(staged).toBe(true)
+    expect(await response.json()).toEqual({ status: 'failed' })
+  } finally {
+    pending.mockRestore()
+  }
+  const saved = await new ProviderService().listProviders()
+  expect(await fs.readdir(dirname(stagedPath))).not.toContainEqual(expect.stringContaining('providers.json.tmp.'))
+  expect(saved.providers.map(provider => provider.name)).toEqual(['Active'])
+  expect(saved.activeId).toBe(active.id)
 })
 
 test('gateway exposes only exact remote actions, local export and grants stay local', () => {

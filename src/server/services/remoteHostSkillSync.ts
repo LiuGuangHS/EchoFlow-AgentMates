@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, open, opendir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import { z } from 'zod/v4'
-import { getMarketSkillsDir, MARKET_META_FILENAME, matchesMarketInstall, parseMarketMeta } from './market/marketService.js'
-import { MARKET_OWNER_PATTERN, sanitizeDirName } from './market/types.js'
+import { assertHeld } from '../../utils/lockfile.js'
+import { getMarketSkillsDir, MARKET_META_FILENAME, matchesMarketInstall } from './market/marketService.js'
+import { MARKET_OWNER_PATTERN } from './market/types.js'
 import type { RemoteSyncStatus } from './remoteHostProtocol.js'
 
 const maxEntries = 256
@@ -122,10 +123,41 @@ async function readSkillFile(path: string, limit: number, signal: AbortSignal) {
       if (!bytesRead) break
       offset += bytesRead
     }
-    check(offset === stat.size)
+    const current = await lstat(path)
+    check(offset === stat.size && current.isFile() && current.nlink === 1 &&
+      current.ino === stat.ino && current.dev === stat.dev && current.size === stat.size &&
+      current.ctimeMs === stat.ctimeMs && current.mtimeMs === stat.mtimeMs)
+    signal.throwIfAborted()
     return { bytes: bytes.subarray(0, offset), executable: Boolean(stat.mode & 0o111) }
   } finally {
     await handle.close()
+  }
+}
+
+/** The legacy one-file format is lossless only for a standalone UTF-8 document. */
+export async function readSkillDocument(name: string, signal: AbortSignal) {
+  check(portableSkillName(name))
+  signal.throwIfAborted()
+  const root = getMarketSkillsDir()
+  const folder = join(root, name)
+  const file = join(folder, 'SKILL.md')
+  try {
+    await directory(root)
+    const before = await lstat(folder)
+    check(before.isDirectory())
+    const entries = await readdir(folder)
+    check(entries.length === 1 && entries[0] === 'SKILL.md')
+    const { bytes } = await readSkillFile(file, 512 * 1024, signal)
+    await directory(root)
+    const after = await lstat(folder)
+    check(root === getMarketSkillsDir() && before.dev === after.dev && before.ino === after.ino &&
+      before.ctimeMs === after.ctimeMs && after.isDirectory())
+    const text = bytes.toString('utf8')
+    if (text.trim() && Buffer.from(text).equals(bytes)) return { text, digest: hash(bytes) }
+  } catch {
+    return
+  } finally {
+    signal.throwIfAborted()
   }
 }
 
@@ -189,6 +221,8 @@ async function verifySkill(name: string, input: z.infer<typeof verification>, si
   const folder = join(root, name)
   if (!await exists(folder)) {
     await assertNoPendingSkillReplacement(root, name)
+    const { assertNoPendingMarketRemoval } = await import('./market/installationIdentity.js')
+    await assertNoPendingMarketRemoval(name)
     return 'missing'
   }
   await directory(folder)
@@ -203,10 +237,9 @@ async function verifySkill(name: string, input: z.infer<typeof verification>, si
   if (!await exists(metadata)) return 'conflict'
   const document = await lstat(join(folder, 'SKILL.md'))
   check(document.isFile() && document.nlink === 1 && document.size > 0)
-  const { bytes } = await readSkillFile(metadata, 64 * 1024, signal)
-  const meta = parseMarketMeta(JSON.parse(bytes.toString('utf8')))
-  check(meta && sanitizeDirName(meta.slug) === name)
-  if (!input.marketId || !matchesMarketInstall(meta, input.marketId, input.owner)) return 'conflict'
+  const { readMarketSyncMeta } = await import('./market/installationIdentity.js')
+  const meta = await readMarketSyncMeta(name, signal)
+  if (!meta || !input.marketId || !matchesMarketInstall(meta, input.marketId, input.owner)) return 'conflict'
   if (!meta.version?.trim() || !input.version?.trim()) return 'failed'
   return meta.version === input.version ? 'matched' : 'conflict'
 }
@@ -331,6 +364,8 @@ async function recoverWorkspace(root: string, entry: PendingReplacement, signal:
   if (await exists(old)) {
     check(hash(await snapshot(old, signal)) === version)
     if (staged && !await exists(target)) {
+      const { assertNoPendingMarketRemoval } = await import('./market/installationIdentity.js')
+      await assertNoPendingMarketRemoval(name)
       const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
       signal.throwIfAborted()
       await directory(root, true)
@@ -355,10 +390,19 @@ export async function recoverInterruptedSkillPublishes(signal: AbortSignal) {
   await recoverInterruptedPublish(getMarketSkillsDir(), undefined, signal)
 }
 
-async function publish(root: string, name: string, bytes: Buffer, previous: string | undefined, signal: AbortSignal) {
+function checkDestination(root: string, signal: AbortSignal, isCurrent?: () => boolean) {
+  signal.throwIfAborted()
+  check(root === getMarketSkillsDir() && isCurrent?.() !== false)
+  assertHeld()
+}
+
+async function publish(
+  root: string, name: string, bytes: Buffer, previous: string | undefined, signal: AbortSignal, isCurrent?: () => boolean,
+) {
   const files = manifest.parse(JSON.parse(bytes.toString()))
   check(encode(files).equals(bytes))
   const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
+  checkDestination(root, signal, isCurrent)
   const storage = join(dirname(root), '.skill-sync')
   await directory(root, true)
   await directory(storage, true)
@@ -392,12 +436,12 @@ async function publish(root: string, name: string, bytes: Buffer, previous: stri
       await writeFile(marker, '', {
         mode: 0o600, flag: 'wx', signal,
       })
-      signal.throwIfAborted()
+      checkDestination(root, signal, isCurrent)
       await rename(target, destination)
       displaced = destination
       check(hash(await snapshot(displaced, signal)) === previous)
     }
-    signal.throwIfAborted()
+    checkDestination(root, signal, isCurrent)
     await rename(staging, target)
   } catch (error) {
     if (displaced) {
@@ -437,7 +481,7 @@ async function readBackup(root: string, name: string, version: string, signal: A
 }
 
 export async function syncSkillBundle(
-  name: string, data: unknown, apply: boolean, signal: AbortSignal, grant: AbortSignal,
+  name: string, data: unknown, apply: boolean, signal: AbortSignal, grant: AbortSignal, isCurrent?: () => boolean,
 ): Promise<Result> {
   const parsed = command.safeParse(data)
   if (!portableSkillName(name) || !parsed.success || signal.aborted || grant.aborted) return { status: 'unsupported' }
@@ -446,6 +490,7 @@ export async function syncSkillBundle(
     if (apply) return { status: 'unsupported' }
     const status = await verifySkill(name, input, signal)
     signal.throwIfAborted()
+    check(isCurrent?.() !== false)
     return { status }
   }
   const transfer = transfers.get(grant)
@@ -455,6 +500,9 @@ export async function syncSkillBundle(
     return { status: apply ? 'added' : 'ready' }
   }
   const root = getMarketSkillsDir()
+  const { assertNoPendingMarketRemoval, withInstallationLock } = await import('./market/installationIdentity.js')
+  await assertNoPendingMarketRemoval(name)
+  checkDestination(root, signal, isCurrent)
   if (apply) await recoverInterruptedPublish(root, name, signal)
   const installed = await currentVersion(root, name, signal)
   let previous = installed
@@ -462,7 +510,7 @@ export async function syncSkillBundle(
     if (apply) await assertNoPendingSkillReplacement(root, name)
     else previous = await previewDisplacedVersion(root, name, signal)
   }
-  signal.throwIfAborted()
+  checkDestination(root, signal, isCurrent)
   const receipt = replacements.get(grant)?.get(name)
   const replacement = receipt?.root === root && receipt.current === previous ? receipt : undefined
   if (previous === input.version) {
@@ -509,7 +557,11 @@ export async function syncSkillBundle(
     check(encode(manifest.parse(JSON.parse(bytes.toString()))).equals(bytes))
     return { status: 'ready', next: matches ? transfer.chunks.length : 0 }
   }
-  if (!await publish(root, name, bytes, previous, signal)) return { status: 'conflict' }
+  // New names also belong to the market installer. Existing replacements
+  // have their own recoverable marker across the two renames.
+  const write = () => publish(root, name, bytes, previous, signal, isCurrent)
+  const published = previous ? await write() : await withInstallationLock(name.toLowerCase(), write, 'sync', signal)
+  if (!published) return { status: 'conflict' }
   if (matches) transfers.delete(grant)
   if (input.action === 'upload' && previous && !grant.aborted) {
     watchGrant(grant)

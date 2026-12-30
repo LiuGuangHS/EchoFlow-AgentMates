@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { McpServerConfigForProcessTransport } from '../../entrypoints/sdk/coreTypes.js'
 import {
+  addMcpConfig,
   filterMcpServersByPolicy,
   getMcpServerSignature,
   isMcpServerDisabledForExecution,
@@ -15,7 +16,9 @@ import { getGlobalClaudeFile } from '../../utils/env.js'
 import {
   _setGlobalConfigCacheForTesting,
   DEFAULT_GLOBAL_CONFIG,
+  getGlobalConfig,
   getProjectPathForConfig,
+  saveGlobalConfig,
 } from '../../utils/config.js'
 import { getFsImplementation, setFsImplementation } from '../../utils/fsOperations.js'
 import * as platform from '../../utils/platform.js'
@@ -107,6 +110,73 @@ describe('MCP project configuration reads', () => {
 })
 
 describe('MCP execution policy freshness', () => {
+  test('user MCP addition preserves earlier entries with and without a write guard', async () => {
+    const prior = getGlobalConfig().mcpServers
+    const first = { type: 'http', url: 'https://existing.invalid/mcp' } as const
+    const next = { type: 'sse', url: 'https://incoming.invalid/mcp' } as const
+    const authorize = mock(() => true)
+    try {
+      await addMcpConfig('existing', first, 'user')
+      await addMcpConfig('incoming', next, 'user', authorize)
+      expect(authorize).toHaveBeenCalledTimes(1)
+      expect(getGlobalConfig().mcpServers).toEqual({ ...prior, existing: first, incoming: next })
+    } finally {
+      saveGlobalConfig(config => ({ ...config, mcpServers: prior }))
+    }
+  })
+
+  test.each(['cancelled', 'concurrent'] as const)('user MCP addition rechecks a %s write inside the config update', async change => {
+    const cfg = await import('../../utils/config.js')
+    const save = cfg.saveGlobalConfig
+    const prior = getGlobalConfig().mcpServers
+    const legacy = { type: 'http', url: 'https://existing.invalid/mcp' } as const
+    const incoming = { type: 'sse', url: 'https://incoming.invalid/mcp' } as const
+    let current = true
+    const guard = spyOn(cfg, 'saveGlobalConfig').mockImplementationOnce(update => {
+      if (change === 'concurrent') save(config => ({ ...config, mcpServers: { ...config.mcpServers, fixture: legacy } }))
+      else current = false
+      save(update)
+    })
+    try {
+      await expect(addMcpConfig('fixture', incoming, 'user', () => current)).rejects.toThrow()
+      expect(getGlobalConfig().mcpServers?.fixture).toEqual(change === 'concurrent' ? legacy : undefined)
+    } finally {
+      guard.mockRestore()
+      saveGlobalConfig(config => ({ ...config, mcpServers: prior }))
+    }
+  })
+
+  test.each([null, [], 'invalid', 0].map(value => ({ value })))('user MCP addition preserves a malformed server map (%j)', async ({ value: malformed }) => {
+    const cfg = await import('../../utils/config.js')
+    const fixture = { ...getGlobalConfig(), mcpServers: malformed }
+    const current = fixture as unknown as ReturnType<typeof getGlobalConfig>
+    let proposed: typeof current | undefined
+    using guard = spyOn(cfg, 'saveGlobalConfig').mockImplementationOnce(update => {
+      proposed = update(current)
+    })
+    const incoming = { type: 'sse', url: 'https://incoming.invalid/mcp' }
+    await expect(addMcpConfig('fixture', incoming, 'user')).rejects.toThrow('Invalid user MCP configuration')
+    expect(guard).toHaveBeenCalledTimes(1)
+    expect(proposed).toBe(current)
+    expect(fixture.mcpServers).toBe(malformed)
+  })
+
+  test('user MCP addition rechecks a failed authorization without retrying a write', async () => {
+    const cfg = await import('../../utils/config.js')
+    const current = getGlobalConfig()
+    const authorize = mock(() => { throw new Error('Target unavailable') })
+    const attempts: typeof current[] = []
+    using guard = spyOn(cfg, 'saveGlobalConfig').mockImplementationOnce(update => {
+      attempts.push(update(current), update(current))
+    })
+    const incoming = { type: 'sse', url: 'https://incoming.invalid/mcp' }
+    await expect(addMcpConfig('fixture', incoming, 'user', authorize)).rejects.toThrow('no longer authorized')
+    expect(guard).toHaveBeenCalledTimes(1)
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(attempts).toHaveLength(2)
+    for (const proposed of attempts) expect(proposed).toBe(current)
+  })
+
   test('reads another process write immediately even when the global cache still permits it', async () => {
     // Make the projects independent even when the temporary directory is in a checkout.
     await mkdir(join(root, '.git'))

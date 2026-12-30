@@ -37,6 +37,7 @@ import {
 } from 'src/utils/diagLogs.js'
 import { toolMatchesName, type Tool, type Tools } from 'src/Tool.js'
 import { EXIT_PLAN_MODE_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
+import { isPlanExecutionContent, PLAN_EXECUTION_ORIGIN } from '../constants/messages.js'
 import {
   type AgentDefinition,
   isBuiltInAgent,
@@ -142,8 +143,6 @@ import { isExternalPermissionMode } from 'src/utils/permissions/PermissionMode.j
 import type { PermissionMode as InternalPermissionMode } from 'src/types/permissions.js'
 import { cwd } from 'process'
 import { getCwd } from 'src/utils/cwd.js'
-import omit from 'lodash-es/omit.js'
-import reject from 'lodash-es/reject.js'
 import { isPolicyAllowed } from 'src/services/policyLimits/index.js'
 import type { ReplBridgeHandle } from 'src/bridge/replBridge.js'
 import { getRemoteSessionUrl } from 'src/constants/product.js'
@@ -245,8 +244,9 @@ import {
 } from 'src/utils/sessionStorage.js'
 import { incrementPromptCount } from 'src/utils/commitAttribution.js'
 import {
-  setupSdkMcpClients,
   connectToServer,
+  fetchMcpMetadata,
+  isMcpConnectionClosed,
   clearServerCache,
   fetchToolsForClient,
   areMcpConfigsEqual,
@@ -276,7 +276,14 @@ import {
   ElicitRequestSchema,
   ElicitationCompleteNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { disableStaleMcpReconnect, type DynamicMcpState } from './mcpReconnectState.js'
+import { bindHeadlessMcp, bindSdkMcp } from './headlessMcp.js'
+import {
+  disableStaleMcpReconnect,
+  removeMcpConnection,
+  replaceMcpConnection,
+  type DynamicMcpState,
+  type McpInventory,
+} from './mcpReconnectState.js'
 import {
   computerUsePermissionContext,
   computerUseUnavailableMessage,
@@ -285,13 +292,13 @@ import {
 } from './computerUseMcpRefresh.js'
 import { COMPUTER_USE_MCP_SERVER_NAME, isComputerUseMCPServer, isComputerUseRuntimeTool } from '../utils/computerUse/common.js'
 import { requiresComputerUse } from '../utils/computerUse/turnIntent.js'
-import { getMcpPrefix } from 'src/services/mcp/mcpStringUtils.js'
 import {
-  commandBelongsToServer,
+  excludeCommandsByServer,
+  excludeToolsByServer,
   filterToolsByServer,
+  isMcpTool,
   isStdioConfig,
 } from 'src/services/mcp/utils.js'
-import { setupVscodeSdkMcp } from 'src/services/mcp/vscodeSdkMcp.js'
 import { getAllMcpConfigs } from 'src/services/mcp/config.js'
 import { refreshGlobalConfigFromDisk } from 'src/utils/config.js'
 import {
@@ -772,6 +779,8 @@ export async function runHeadless(
   sdkMcpConfigs: Record<string, McpSdkServerConfig>,
   agents: AgentDefinition[],
   options: {
+    headlessMcp?: ReturnType<typeof bindHeadlessMcp>
+    disableSlashCommands?: boolean
     continue: boolean | undefined
     resume: string | boolean | undefined
     resumeSessionAt: string | undefined
@@ -1111,13 +1120,6 @@ export async function runHeadless(
     return
   }
 
-  // Filter out MCP tools that are in the deny list
-  const allowedMcpTools = filterToolsByDenyRules(
-    appState.mcp.tools,
-    appState.toolPermissionContext,
-  )
-  let filteredTools = [...tools, ...allowedMcpTools]
-
   // When using SDK URL, always use stdio permission prompting to delegate to the SDK
   const effectivePermissionPromptToolName = options.sdkUrl
     ? 'stdio'
@@ -1143,12 +1145,6 @@ export async function runHeadless(
     () => getAppState().mcp.tools,
     onPermissionPrompt,
   )
-  if (options.permissionPromptToolName) {
-    // Remove the permission prompt tool from the list of available tools.
-    filteredTools = filteredTools.filter(
-      tool => !toolMatchesName(tool, options.permissionPromptToolName!),
-    )
-  }
 
   headlessProfilerCheckpoint('after_loadInitialMessages')
 
@@ -1183,8 +1179,8 @@ export async function runHeadless(
   for await (const message of runHeadlessStreaming(
     structuredIO,
     appState.mcp.clients,
-    [...commands, ...appState.mcp.commands],
-    filteredTools,
+    commands,
+    tools,
     initialMessages,
     canUseTool,
     sdkMcpConfigs,
@@ -1377,6 +1373,8 @@ function runHeadlessStreaming(
   setAppState: (f: (prev: AppState) => AppState) => void,
   agents: AgentDefinition[],
   options: {
+    headlessMcp?: ReturnType<typeof bindHeadlessMcp>
+    disableSlashCommands?: boolean
     verbose: boolean | undefined
     jsonSchema: Record<string, unknown> | undefined
     permissionPromptToolName: string | undefined
@@ -1558,7 +1556,7 @@ function runHeadlessStreaming(
   if (
     turnInterruptionState &&
     turnInterruptionState.kind !== 'none' &&
-    resumeInterruptedTurnEnv
+    resumeInterruptedTurnEnv && !isEnvDefinedFalsy(resumeInterruptedTurnEnv)
   ) {
     logForDebugging(
       `[print.ts] Auto-resuming interrupted turn (kind: ${turnInterruptionState.kind})`,
@@ -1572,6 +1570,8 @@ function runHeadlessStreaming(
     enqueue({
       mode: 'prompt',
       value: turnInterruptionState.message.message.content,
+      ...(turnInterruptionState.message.origin?.kind === 'human'
+        ? { origin: turnInterruptionState.message.origin } : {}),
       uuid: randomUUID(),
     })
   }
@@ -1650,12 +1650,9 @@ function runHeadlessStreaming(
     }
   }
 
-  // Cache SDK MCP clients to avoid reconnecting on each run
-  let sdkClients: MCPServerConnection[] = []
-  let sdkTools: Tools = []
-
-  // Track which MCP clients have had elicitation handlers registered
-  const elicitationRegistered = new Set<string>()
+  const headlessMcp = options.headlessMcp ?? bindHeadlessMcp({ getState: getAppState, setState: setAppState })
+  const sdkMcp = bindSdkMcp(headlessMcp, sdkMcpConfigs, structuredIO)
+  const elicitationRegistered = new WeakSet<MCPServerConnection>()
 
   /**
    * Register elicitation request/completion handlers on connected MCP clients
@@ -1668,7 +1665,7 @@ function runHeadlessStreaming(
     for (const connection of clients) {
       if (
         connection.type !== 'connected' ||
-        elicitationRegistered.has(connection.name)
+        elicitationRegistered.has(connection)
       ) {
         continue
       }
@@ -1782,7 +1779,7 @@ function runHeadlessStreaming(
           },
         )
 
-        elicitationRegistered.add(serverName)
+        elicitationRegistered.add(connection)
       } catch {
         // setRequestHandler throws if the client wasn't created with
         // elicitation capability — skip silently
@@ -1790,91 +1787,7 @@ function runHeadlessStreaming(
     }
   }
 
-  async function updateSdkMcp() {
-    // Check if SDK MCP servers need to be updated (new servers added or removed)
-    const currentServerNames = new Set(Object.keys(sdkMcpConfigs))
-    const connectedServerNames = new Set(sdkClients.map(c => c.name))
-
-    // Check if there are any differences (additions or removals)
-    const hasNewServers = Array.from(currentServerNames).some(
-      name => !connectedServerNames.has(name),
-    )
-    const hasRemovedServers = Array.from(connectedServerNames).some(
-      name => !currentServerNames.has(name),
-    )
-    // Check if any SDK clients are pending and need to be upgraded
-    const hasPendingSdkClients = sdkClients.some(c => c.type === 'pending')
-    // Check if any SDK clients failed their handshake and need to be retried.
-    // Without this, a client that lands in 'failed' (e.g. handshake timeout on
-    // a WS reconnect race) stays failed forever — its name satisfies the
-    // connectedServerNames diff but it contributes zero tools.
-    const hasFailedSdkClients = sdkClients.some(c => c.type === 'failed')
-
-    const haveServersChanged =
-      hasNewServers ||
-      hasRemovedServers ||
-      hasPendingSdkClients ||
-      hasFailedSdkClients
-
-    if (haveServersChanged) {
-      // Clean up removed servers
-      for (const client of sdkClients) {
-        if (!currentServerNames.has(client.name)) {
-          if (client.type === 'connected') {
-            await client.cleanup()
-          }
-        }
-      }
-
-      // Re-initialize all SDK MCP servers with current config
-      const sdkSetup = await setupSdkMcpClients(
-        Object.fromEntries(Object.entries(sdkMcpConfigs).filter(([name]) =>
-          !isMcpServerDisabledForExecution(name),
-        )),
-        (serverName, message) =>
-          structuredIO.sendMcpMessage(serverName, message),
-      )
-      const disabledSdkNames = new Set(sdkSetup.clients
-        .filter(client => isMcpServerDisabledForExecution(client.name))
-        .map(client => client.name))
-      sdkClients = sdkSetup.clients.map(client => {
-        if (!disabledSdkNames.has(client.name)) return client
-        if (client.type === 'connected') void client.cleanup()
-        return { name: client.name, type: 'disabled' as const, config: client.config }
-      })
-      sdkTools = sdkSetup.tools.filter(tool =>
-        !(tool.mcpInfo && disabledSdkNames.has(tool.mcpInfo.serverName)) &&
-        ![...disabledSdkNames].some(name => tool.name.startsWith(getMcpPrefix(name))),
-      )
-
-      // Store SDK MCP tools in appState so subagents can access them via
-      // assembleToolPool. Only tools are stored here — SDK clients are already
-      // merged separately in the query loop (allMcpClients) and mcp_status handler.
-      // Use both old (connectedServerNames) and new (currentServerNames) to remove
-      // stale SDK tools when servers are added or removed.
-      const allSdkNames = uniq([...connectedServerNames, ...currentServerNames])
-      setAppState(prev => ({
-        ...prev,
-        mcp: {
-          ...prev.mcp,
-          tools: [
-            ...prev.mcp.tools.filter(
-              t =>
-                !allSdkNames.some(name =>
-                  t.name.startsWith(getMcpPrefix(name)),
-                ),
-            ),
-            ...sdkTools,
-          ],
-        },
-      }))
-
-      // Set up the special internal VSCode MCP server if necessary.
-      setupVscodeSdkMcp(sdkClients)
-    }
-  }
-
-  void updateSdkMcp()
+  void sdkMcp.update().catch(logError)
 
   // State for dynamically added MCP servers (via mcp_set_servers control message)
   // These are separate from SDK MCP servers and support all transport types
@@ -1914,35 +1827,30 @@ function runHeadlessStreaming(
     onError: error => logForDebugging(`[Computer Use MCP] Refresh failed: ${errorMessage(error)}`),
   })
 
-  // Shared tool assembly for ask() and the get_context_usage control request.
-  // Closes over the mutable sdkTools/dynamicMcpState bindings so both call
-  // sites see late-connecting servers.
+  // The store is the current inventory. Capturing startup MCP objects here
+  // would resurrect removed tools and hide a changed schema for the same name.
+  const startupTools = tools.filter(tool => !isMcpTool(tool) && !tool.mcpInfo && !isComputerUseRuntimeTool(tool))
   const buildAllTools = (appState: AppState): Tools => {
-    const assembledTools = assembleToolPool(
-      appState.toolPermissionContext,
-      [...appState.mcp.tools.filter(tool => !isComputerUseRuntimeTool(tool)), ...computerUseMcp.tools()],
-    )
-    let allTools = uniqBy(
-      mergeAndFilterTools(
-        [...tools, ...sdkTools, ...dynamicMcpState.tools].filter(tool => !isComputerUseRuntimeTool(tool)),
-        assembledTools,
-        appState.toolPermissionContext.mode,
-      ),
-      'name',
-    )
+    const { mcp, toolPermissionContext } = appState
     const serverNames = uniq([
-      ...[
-        ...mcpClients, ...sdkClients, ...dynamicMcpState.clients, ...appState.mcp.clients,
-      ].map(client => client.name),
-      ...allTools.flatMap(tool => tool.mcpInfo ? [tool.mcpInfo.serverName] : []),
+      ...mcp.clients.map(client => client.name),
+      ...mcp.tools.flatMap(tool => tool.mcpInfo ? [tool.mcpInfo.serverName] : []),
     ])
-    const disabledServers = new Set(
-      serverNames.filter(name => isMcpServerDisabledForExecution(name)),
-    )
-    const disabledPrefixes = [...disabledServers].map(getMcpPrefix)
-    allTools = allTools.filter(tool =>
-      !(tool.mcpInfo && disabledServers.has(tool.mcpInfo.serverName)) &&
-      !disabledPrefixes.some(prefix => tool.name.startsWith(prefix)),
+    const disabled = new Set(serverNames.filter(name => isMcpServerDisabledForExecution(name)))
+    const available = excludeToolsByServer(mcp.tools, disabled).filter(tool => !isComputerUseRuntimeTool(tool))
+    const assembled = assembleToolPool(toolPermissionContext, [...available, ...computerUseMcp.tools()])
+    // A no-prefix SDK tool can replace a built-in. Apply policy before
+    // choosing a winner in registration order, independent of handshake order.
+    const sdkTools = Object.keys(sdkMcpConfigs).flatMap(name => {
+      const client = mcp.clients.find(c => c.name === name)
+      return client?.type === 'connected' && client.config.type === 'sdk'
+        ? filterToolsByServer(available, name)
+        : []
+    })
+    let allTools = mergeAndFilterTools(
+      [...filterToolsByDenyRules(sdkTools, toolPermissionContext), ...startupTools],
+      assembled,
+      toolPermissionContext.mode,
     )
     if (options.permissionPromptToolName) {
       allTools = allTools.filter(
@@ -1992,7 +1900,7 @@ function runHeadlessStreaming(
 
   // Helper to apply MCP server changes - used by both mcp_set_servers control message
   // and background plugin installation.
-  // NOTE: Nested function required - mutates closure state (sdkMcpConfigs, sdkClients, etc.)
+  // Process and SDK configuration changes share one serialization point.
   let mcpChangesPromise: Promise<{
     response: SDKControlMcpSetServersResponse
     sdkServersChanged: boolean
@@ -2018,7 +1926,6 @@ function runHeadlessStreaming(
       response: SDKControlMcpSetServersResponse
       sdkServersChanged: boolean
     }> => {
-      const oldSdkClientNames = new Set(sdkClients.map(c => c.name))
       if (scope === 'echoflow-browser') {
         const target = servers[scope]
         const conflict = getAppState().mcp.clients.some(client =>
@@ -2035,6 +1942,7 @@ function runHeadlessStreaming(
           servers, { configs: {}, clients: [], tools: [] }, browserMcpState, setAppState,
         )
         browserMcpState = result.newDynamicState
+        headlessMcp.sync()
         if (target && !browserMcpState.clients.some(client => client.type === 'connected')) {
           result.response.errors[scope] = 'Cannot connect the browser bridge'
         }
@@ -2047,43 +1955,37 @@ function runHeadlessStreaming(
         }
       }
 
+      const previous = getAppState().mcp
+      const configs = { ...sdkMcpConfigs }
+      const sdkNames = new Set(Object.keys(configs))
+      const removed = [...sdkNames].filter(name => servers[name]?.type !== 'sdk')
+      for (const name of removed) {
+        delete sdkMcpConfigs[name]
+        sdkMcp.retire(name)
+      }
+      if (removed.length) {
+        setAppState(prev => ({
+          ...prev,
+          mcp: removed.reduce(removeMcpConnection, prev.mcp),
+        }))
+      }
       const result = await handleMcpSetServers(
         servers,
-        { configs: sdkMcpConfigs, clients: sdkClients, tools: sdkTools },
+        {
+          configs,
+          clients: previous.clients.filter(c => c.config.type === 'sdk' && sdkNames.has(c.name)),
+          tools: filterToolsByServer(previous.tools, sdkNames),
+        },
         dynamicMcpState,
         setAppState,
       )
-
-      // Update SDK state (need to mutate sdkMcpConfigs since it's shared)
-      for (const key of Object.keys(sdkMcpConfigs)) {
-        delete sdkMcpConfigs[key]
+      // Retained clients can finish discovery while process connections are
+      // changing. Keep the live store and the original registration objects.
+      for (const [name, config] of Object.entries(result.newSdkState.configs)) {
+        if (!Object.hasOwn(sdkMcpConfigs, name)) sdkMcpConfigs[name] = config
       }
-      Object.assign(sdkMcpConfigs, result.newSdkState.configs)
-      sdkClients = result.newSdkState.clients
-      sdkTools = result.newSdkState.tools
       dynamicMcpState = result.newDynamicState
-
-      // Keep appState.mcp.tools in sync so subagents can see SDK MCP tools.
-      // Use both old and new SDK client names to remove stale tools.
-      if (result.sdkServersChanged) {
-        const newSdkClientNames = new Set(sdkClients.map(c => c.name))
-        const allSdkNames = uniq([...oldSdkClientNames, ...newSdkClientNames])
-        setAppState(prev => ({
-          ...prev,
-          mcp: {
-            ...prev.mcp,
-            tools: [
-              ...prev.mcp.tools.filter(
-                t =>
-                  !allSdkNames.some(name =>
-                    t.name.startsWith(getMcpPrefix(name)),
-                  ),
-              ),
-              ...sdkTools,
-            ],
-          },
-        }))
-      }
+      headlessMcp.sync()
 
       return {
         response: result.response,
@@ -2095,24 +1997,10 @@ function runHeadlessStreaming(
     return mcpChangesPromise
   }
 
-  // Build McpServerStatus[] for control responses. Shared by mcp_status and
-  // reload_plugins handlers. Reads closure state: sdkClients, dynamicMcpState.
+  // Status and the next turn read the same live inventory.
   function buildMcpServerStatuses(): McpServerStatus[] {
-    const currentAppState = getAppState()
-    const currentMcpClients = currentAppState.mcp.clients
-    const allMcpTools = uniqBy(
-      [...currentAppState.mcp.tools, ...dynamicMcpState.tools],
-      'name',
-    )
-    const existingNames = new Set([
-      ...currentMcpClients.map(c => c.name),
-      ...sdkClients.map(c => c.name),
-    ])
-    return [
-      ...currentMcpClients,
-      ...sdkClients,
-      ...dynamicMcpState.clients.filter(c => !existingNames.has(c.name)),
-    ].map(current => {
+    const { tools: allMcpTools, clients } = getAppState().mcp
+    return clients.map(current => {
       const connection = isMcpServerDisabledForExecution(current.name)
         ? { name: current.name, type: 'disabled' as const, config: current.config }
         : current
@@ -2188,7 +2076,7 @@ function runHeadlessStreaming(
     })
   }
 
-  // NOTE: Nested function required - needs closure access to applyMcpServerChanges and updateSdkMcp
+  // Plugin installation and manual reload share the same MCP reconciliation.
   async function installPluginsAndApplyMcpInBackground(): Promise<void> {
     try {
       // Join point for user settings (fired at runHeadless entry) and managed
@@ -2238,6 +2126,17 @@ function runHeadlessStreaming(
   let currentCommands = filterCommandsForHeadlessMode(commands)
   let currentAgents = agents
 
+  function liveCommands(mcp = getAppState().mcp) {
+    if (options.disableSlashCommands) return []
+    let prompts = mcp.commands
+    for (const client of mcp.clients) {
+      if (prompts.length && isMcpServerDisabledForExecution(client.name)) {
+        prompts = excludeCommandsByServer(prompts, client.name)
+      }
+    }
+    return uniqBy([...currentCommands, ...filterCommandsForHeadlessMode(prompts)], 'name')
+  }
+
   // Clear all plugin-related caches, reload commands/agents/hooks.
   // Called after CLAUDE_CODE_SYNC_PLUGIN_INSTALL completes (before first query)
   // and after non-sync background install finishes.
@@ -2275,8 +2174,6 @@ function runHeadlessStreaming(
   // Re-diff MCP configs after plugin state changes. Filters to
   // process-transport-supported types and carries SDK-mode servers through
   // so applyMcpServerChanges' diff doesn't close their transports.
-  // Nested: needs closure access to sdkMcpConfigs, applyMcpServerChanges,
-  // updateSdkMcp.
   async function applyPluginMcpDiff(): Promise<void> {
     const { servers: newConfigs } = await getAllMcpConfigs()
     const supportedConfigs: Record<string, McpServerConfigForProcessTransport> =
@@ -2298,9 +2195,7 @@ function runHeadlessStreaming(
     }
     const { response, sdkServersChanged } =
       await applyMcpServerChanges(supportedConfigs)
-    if (sdkServersChanged) {
-      void updateSdkMcp()
-    }
+    if (sdkServersChanged) void sdkMcp.update().catch(logError)
     logForDebugging(
       `Headless MCP refresh: added=${response.added.length}, removed=${response.removed.length}`,
     )
@@ -2361,7 +2256,7 @@ function runHeadlessStreaming(
     headlessProfilerCheckpoint('run_entry')
     // TODO(custom-tool-refactor): Should move to the init message, like browser
 
-    await updateSdkMcp()
+    await sdkMcp.update().catch(logError)
     headlessProfilerCheckpoint('after_updateSdkMcp')
 
     // Resolve deferred plugin installation (CLAUDE_CODE_SYNC_PLUGIN_INSTALL).
@@ -2524,11 +2419,7 @@ function runHeadlessStreaming(
             continue
           }
           const appState = getAppState()
-          const allMcpClients = [
-            ...appState.mcp.clients,
-            ...sdkClients.filter(client => !isComputerUseMCPServer(client.name)),
-            ...dynamicMcpState.clients.filter(client => !isComputerUseMCPServer(client.name)),
-          ]
+          const allMcpClients = appState.mcp.clients
           registerElicitationHandlers(allMcpClients)
           // Channel handlers for servers allowlisted via --channels at
           // construction time (or enableChannel() mid-session). Runs every
@@ -2627,10 +2518,7 @@ function runHeadlessStreaming(
             : undefined
           await runWithWorkload(cmd.workload ?? options.workload, async () => {
             for await (const message of ask({
-              commands: uniqBy(
-                [...currentCommands, ...appState.mcp.commands],
-                'name',
-              ),
+              commands: liveCommands(appState.mcp),
               prompt: input,
               promptUuid: cmd.uuid,
               onInputStart,
@@ -3149,23 +3037,34 @@ function runHeadlessStreaming(
         enqueue(createShutdownTeamPrompt())
         void run()
       } else {
-        outputClosing = true
-        // Wait for any in-flight push suggestion before closing the output stream.
-        if (suggestionState.inflightPromise) {
-          await Promise.race([suggestionState.inflightPromise, sleep(5000)])
-        }
-        suggestionState.abortController?.abort()
-        suggestionState.abortController = null
-        await finalizePendingAsyncHooks()
-        unsubscribeSkillChanges()
-        unsubscribeAuthStatus?.()
-        statusListeners.delete(rateLimitListener)
-        unsubscribeTaskNotifications()
-        removeAgentRunMessageSink()
-        stopTrackingMemorySession()
-        sessionMessageInbox.dispose()
-        output.done()
+        await finishOutput()
       }
+    }
+  }
+
+  // The input can close while idle or while the last turn is draining.
+  // Both exits own the same inbox registrations and SDK requests.
+  async function finishOutput() {
+    outputClosing = true
+    try {
+      if (suggestionState.inflightPromise) {
+        await Promise.race([suggestionState.inflightPromise, sleep(5000)])
+      }
+      suggestionState.abortController?.abort()
+      suggestionState.abortController = null
+      await finalizePendingAsyncHooks()
+    } finally {
+      unsubscribeSkillChanges()
+      unsubscribeAuthStatus?.()
+      statusListeners.delete(rateLimitListener)
+      unsubscribeTaskNotifications()
+      removeAgentRunMessageSink()
+      stopTrackingMemorySession()
+      sessionMessageInbox.cancelQueued(dequeueAllMatching)
+      sessionMessageInbox.dispose()
+      for (const controller of activeOAuthFlows.values()) controller.abort()
+      sdkMcp.dispose()
+      output.done()
     }
   }
 
@@ -3224,8 +3123,8 @@ function runHeadlessStreaming(
 
   const buildControlContext = (messages: Message[]) => buildSideQuestionFallbackParams({
     tools: buildAllTools(getAppState()),
-    commands: currentCommands,
-    mcpClients: [...getAppState().mcp.clients, ...sdkClients, ...dynamicMcpState.clients],
+    commands: liveCommands(),
+    mcpClients: getAppState().mcp.clients,
     messages,
     readFileState,
     getAppState,
@@ -3290,6 +3189,62 @@ function runHeadlessStreaming(
       },
     })
   })
+
+  function getServerConfig(name: string): ScopedMcpServerConfig | null {
+    const current = headlessMcp.getClient(name)
+    if (Object.hasOwn(sdkMcpConfigs, name)) return { ...sdkMcpConfigs[name]!, scope: 'dynamic' }
+    if (Object.hasOwn(dynamicMcpState.configs, name) || Object.hasOwn(browserMcpState.configs, name)) {
+      return current?.config ?? null
+    }
+    return getMcpConfigByName(name) ?? current?.config ?? null
+  }
+
+  function markDisabled(name: string, config: ScopedMcpServerConfig, stale?: MCPServerConnection) {
+    const disabled = { type: 'disabled' as const, name, config }
+    sdkMcp.retire(name)
+    setAppState(prev => {
+      const next = disableStaleMcpReconnect(name, config, stale ?? disabled, prev.mcp, dynamicMcpState)
+      dynamicMcpState = next.dynamic
+      return { ...prev, mcp: next.mcp }
+    })
+    headlessMcp.sync()
+    return disabled
+  }
+
+  async function reconnectServer(name: string, config: ScopedMcpServerConfig) {
+    if (config.type === 'sdk') {
+      sdkMcp.retire(name)
+      if (isMcpServerDisabledForExecution(name)) return markDisabled(name, config, headlessMcp.getClient(name))
+      return sdkMcp.ensure(name)
+    }
+    const pending = { name, type: 'pending' as const, config }
+    headlessMcp.publish({ client: pending, tools: [], commands: [] })
+    const result = await reconnectMcpServerImpl(name, config)
+    // settle owns the final policy read and cleanup for a live transport.
+    if (result.client.type !== 'connected' && headlessMcp.getClient(name) === pending &&
+        isMcpServerDisabledForExecution(name)) {
+      return markDisabled(name, config)
+    }
+    const client = headlessMcp.settle(pending, result)
+    if (!client) return
+    const refreshDynamic = (state: DynamicMcpState) => {
+      if (!Object.hasOwn(state.configs, name)) return state
+      const names = new Set(Object.keys(state.configs))
+      const { mcp } = getAppState()
+      return {
+        configs: state.configs,
+        clients: mcp.clients.filter(c => names.has(c.name)),
+        tools: filterToolsByServer(mcp.tools, names),
+      }
+    }
+    dynamicMcpState = refreshDynamic(dynamicMcpState)
+    browserMcpState = refreshDynamic(browserMcpState)
+    if (client.type === 'connected') {
+      registerElicitationHandlers([client])
+      reregisterChannelHandlerAfterReconnect(client)
+    }
+    return client
+  }
 
   // Track active OAuth flows per server so we can abort a previous flow
   // when a new mcp_authenticate request arrives for the same server.
@@ -3441,17 +3396,10 @@ function runHeadlessStreaming(
           }
           // SDK MCP server names from the initialize message
           // Populated by both browser and ProcessTransport sessions
-          if (
-            message.request.sdkMcpServers &&
-            message.request.sdkMcpServers.length > 0
-          ) {
+          if (!initialized && message.request.sdkMcpServers) {
             for (const serverName of message.request.sdkMcpServers) {
-              // Create placeholder config for SDK MCP servers
-              // The actual server connection is managed by the SDK Query class
-              sdkMcpConfigs[serverName] = {
-                type: 'sdk',
-                name: serverName,
-              }
+              if (Object.hasOwn(sdkMcpConfigs, serverName)) continue
+              sdkMcpConfigs[serverName] = { type: 'sdk', name: serverName }
             }
           }
 
@@ -3460,7 +3408,7 @@ function runHeadlessStreaming(
             message.request_id,
             initialized,
             output,
-            commands,
+            liveCommands(),
             modelInfos,
             structuredIO,
             !!options.enableAuthStatus,
@@ -3486,6 +3434,7 @@ function runHeadlessStreaming(
             setSdkAgentProgressSummariesEnabled(true)
           }
 
+          if (!initialized && message.request.sdkMcpServers?.length) void sdkMcp.update().catch(logError)
           initialized = true
 
           // If the auto-resume logic pre-enqueued a command, drain it now
@@ -3572,20 +3521,7 @@ function runHeadlessStreaming(
             sendControlResponseError(message, errorMessage(error))
           }
         } else if (message.request.subtype === 'mcp_message') {
-          // Handle MCP notifications from SDK servers
-          const mcpRequest = message.request
-          const sdkClient = sdkClients.find(
-            client => client.name === mcpRequest.server_name,
-          )
-          // Check client exists - dynamically added SDK servers may have
-          // placeholder clients with null client until updateSdkMcp() runs
-          if (
-            sdkClient &&
-            sdkClient.type === 'connected' &&
-            sdkClient.client?.transport?.onmessage
-          ) {
-            sdkClient.client.transport.onmessage(mcpRequest.message)
-          }
+          sdkMcp.receive(message.request.server_name, message.request.message)
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'rewind_files') {
           const appState = getAppState()
@@ -3660,9 +3596,7 @@ function runHeadlessStreaming(
           sendControlResponseSuccess(message, response)
 
           // Connect SDK servers AFTER response to avoid deadlock
-          if (sdkServersChanged) {
-            void updateSdkMcp()
-          }
+          if (sdkServersChanged) void sdkMcp.update().catch(logError)
         } else if (message.request.subtype === 'reload_plugins') {
           try {
             if (
@@ -3712,7 +3646,7 @@ function runHeadlessStreaming(
             }
 
             sendControlResponseSuccess(message, {
-              commands: currentCommands
+              commands: liveCommands()
                 .filter(cmd => cmd.userInvocable !== false)
                 .map(cmd => ({
                   name: getCommandName(cmd),
@@ -3731,285 +3665,62 @@ function runHeadlessStreaming(
           } catch (error) {
             sendControlResponseError(message, errorMessage(error))
           }
-        } else if (message.request.subtype === 'mcp_reconnect') {
-          refreshGlobalConfigFromDisk()
-          const currentAppState = getAppState()
-          const { serverName } = message.request
-          elicitationRegistered.delete(serverName)
-          // Config-existence gate must cover the SAME sources as the
-          // operations below. SDK-injected servers (query({mcpServers:{...}}))
-          // and dynamically-added servers were missing here, so
-          // toggleMcpServer/reconnect returned "Server not found" even though
-          // the disconnect/reconnect would have worked (gh-31339 / CC-314).
-          const config =
-            getMcpConfigByName(serverName) ??
-            mcpClients.find(c => c.name === serverName)?.config ??
-            sdkClients.find(c => c.name === serverName)?.config ??
-            dynamicMcpState.clients.find(c => c.name === serverName)?.config ??
-            currentAppState.mcp.clients.find(c => c.name === serverName)
-              ?.config ??
-            null
-          if (!config) {
-            sendControlResponseError(message, `Server not found: ${serverName}`)
-          } else {
-            const result = await reconnectMcpServerImpl(serverName, config)
-            // If the server was disabled while the reconnect was in flight,
-            // close any fresh connection and keep the disabled state
-            if (isMcpServerDisabledForExecution(serverName)) {
-              if (result.client.type === 'connected') {
-                void result.client.cleanup()
+        } else if (message.request.subtype === 'mcp_reconnect' || message.request.subtype === 'mcp_toggle') {
+          const request = message.request
+          const { serverName } = request
+          try {
+            if (request.subtype === 'mcp_reconnect') refreshGlobalConfigFromDisk()
+            const config = getServerConfig(serverName)
+            if (!config) {
+              sendControlResponseError(message, `Server not found: ${serverName}`)
+              continue
+            }
+            if (request.subtype === 'mcp_toggle') {
+              // A delayed control message must honor the latest persisted setting.
+              const enabled = request.alreadyPersisted
+                ? !isMcpServerDisabledForExecution(serverName)
+                : request.enabled
+              if (!request.alreadyPersisted) setMcpServerEnabled(serverName, enabled)
+              if (!enabled) {
+                const previous = headlessMcp.getClient(serverName)
+                markDisabled(serverName, config)
+                await Promise.all([
+                  clearServerCache(serverName, config),
+                  previous?.type === 'connected' && previous.config.type === 'sdk' ? previous.cleanup() : undefined,
+                ])
+                sendControlResponseSuccess(message)
+                continue
               }
-              const prefix = getMcpPrefix(serverName)
-              setAppState(prev => ({
-                ...prev,
-                mcp: {
-                  ...prev.mcp,
-                  clients: prev.mcp.clients.map(c =>
-                    c.name === serverName
-                      ? { name: serverName, type: 'disabled' as const, config }
-                      : c,
-                  ),
-                  tools: reject(prev.mcp.tools, t =>
-                    t.name?.startsWith(prefix),
-                  ),
-                  commands: reject(prev.mcp.commands, c =>
-                    commandBelongsToServer(c, serverName),
-                  ),
-                  resources: omit(prev.mcp.resources, serverName),
-                },
-              }))
-              dynamicMcpState = {
-                ...dynamicMcpState,
-                clients: [
-                  ...dynamicMcpState.clients.filter(
-                    c => c.name !== serverName,
-                  ),
-                  { name: serverName, type: 'disabled' as const, config },
-                ],
-                tools: dynamicMcpState.tools.filter(
-                  t => !t.name?.startsWith(prefix),
-                ),
-              }
-              sendControlResponseSuccess(message)
-            } else {
-              // Update appState.mcp with the new client, tools, commands, and resources
-              const prefix = getMcpPrefix(serverName)
-              setAppState(prev => ({
-                ...prev,
-                mcp: {
-                  ...prev.mcp,
-                  clients: prev.mcp.clients.map(c =>
-                    c.name === serverName ? result.client : c,
-                  ),
-                  tools: [
-                    ...reject(prev.mcp.tools, t =>
-                      t.name?.startsWith(prefix),
-                    ),
-                    ...result.tools,
-                  ],
-                  commands: [
-                    ...reject(prev.mcp.commands, c =>
-                      commandBelongsToServer(c, serverName),
-                    ),
-                    ...result.commands,
-                  ],
-                  resources:
-                    result.resources && result.resources.length > 0
-                      ? {
-                          ...prev.mcp.resources,
-                          [serverName]: result.resources,
-                        }
-                      : omit(prev.mcp.resources, serverName),
-                },
-              }))
-              // Also update dynamicMcpState so run() picks up the new tools
-              // on the next turn (run() reads dynamicMcpState, not appState)
-              dynamicMcpState = {
-                ...dynamicMcpState,
-                clients: [
-                  ...dynamicMcpState.clients.filter(
-                    c => c.name !== serverName,
-                  ),
-                  result.client,
-                ],
-                tools: [
-                  ...dynamicMcpState.tools.filter(
-                    t => !t.name?.startsWith(prefix),
-                  ),
-                  ...result.tools,
-                ],
-              }
-              if (result.client.type === 'connected') {
-                registerElicitationHandlers([result.client])
-                reregisterChannelHandlerAfterReconnect(result.client)
+            }
+
+            const reconnect = reconnectServer(serverName, config).then(client => {
+              if (headlessMcp.closed) return
+              if (!client) {
+                sendControlResponseError(message, 'MCP connection superseded')
+              } else if (client.type === 'connected' || client.type === 'disabled') {
                 sendControlResponseSuccess(message)
               } else {
-                const errorMessage =
-                  result.client.type === 'failed'
-                    ? (result.client.error ?? 'Connection failed')
-                    : `Server status: ${result.client.type}`
-                sendControlResponseError(message, errorMessage)
+                sendControlResponseError(message, client.type === 'failed'
+                  ? (client.error ?? 'Connection failed')
+                  : `Server status: ${client.type}`)
               }
-            }
-          }
-        } else if (message.request.subtype === 'mcp_toggle') {
-          const currentAppState = getAppState()
-          const { serverName, alreadyPersisted } = message.request
-          // API requests already wrote project settings. A delayed control
-          // request must apply current state rather than undo a newer toggle.
-          const enabled = alreadyPersisted
-            ? !isMcpServerDisabledForExecution(serverName)
-            : message.request.enabled
-          elicitationRegistered.delete(serverName)
-          // Gate must match the client-lookup spread below (which
-          // includes sdkClients and dynamicMcpState.clients). Same fix as
-          // mcp_reconnect above (gh-31339 / CC-314).
-          const config =
-            getMcpConfigByName(serverName) ??
-            mcpClients.find(c => c.name === serverName)?.config ??
-            sdkClients.find(c => c.name === serverName)?.config ??
-            dynamicMcpState.clients.find(c => c.name === serverName)?.config ??
-            currentAppState.mcp.clients.find(c => c.name === serverName)
-              ?.config ??
-            null
-
-          const markDisabled = (cfg: NonNullable<typeof config>) => {
-            const prefix = getMcpPrefix(serverName)
-            const keepTool = (tool: Tool) =>
-              tool.mcpInfo?.serverName !== serverName && !tool.name?.startsWith(prefix)
-            tools = tools.filter(keepTool)
-            sdkTools = sdkTools.filter(keepTool)
-            const disabled = { name: serverName, type: 'disabled' as const, config: cfg }
-            mcpClients = mcpClients.map(client => client.name === serverName ? disabled : client)
-            sdkClients = sdkClients.map(client => client.name === serverName ? disabled : client)
-            dynamicMcpState = {
-              ...dynamicMcpState,
-              clients: [...dynamicMcpState.clients.filter(client => client.name !== serverName), disabled],
-              tools: dynamicMcpState.tools.filter(keepTool),
-            }
-            setAppState(prev => ({
-              ...prev,
-              mcp: {
-                ...prev.mcp,
-                clients: prev.mcp.clients.map(c =>
-                  c.name === serverName
-                    ? { name: serverName, type: 'disabled' as const, config: cfg }
-                    : c,
-                ),
-                tools: prev.mcp.tools.filter(keepTool),
-                commands: reject(prev.mcp.commands, c =>
-                  commandBelongsToServer(c, serverName),
-                ),
-                resources: omit(prev.mcp.resources, serverName),
-              },
-            }))
-          }
-
-          if (!config) {
-            sendControlResponseError(message, `Server not found: ${serverName}`)
-          } else if (!enabled) {
-            // Disabling: persist + disconnect (matches TUI toggleMcpServer behavior)
-            if (!alreadyPersisted) setMcpServerEnabled(serverName, false)
-            const sdkConnections = sdkClients.filter(client => client.name === serverName)
-            markDisabled(config)
-            // Pending transports also need invalidation: they may finish their
-            // handshake after the disabled state has already been published.
-            await Promise.all([
-              clearServerCache(serverName, config),
-              ...sdkConnections.map(client => client.type === 'connected' ? client.cleanup() : undefined),
-            ])
-            sendControlResponseSuccess(message)
-          } else {
-            // Enabling: persist + reconnect
-            if (!alreadyPersisted) setMcpServerEnabled(serverName, true)
-            const result = await reconnectMcpServerImpl(serverName, config)
-            // If the server was disabled while the reconnect was in flight,
-            // close any fresh connection and keep the disabled state
-            if (isMcpServerDisabledForExecution(serverName)) {
-              if (result.client.type === 'connected') {
-                void result.client.cleanup()
-              }
-              markDisabled(config)
-              sendControlResponseSuccess(message)
-            } else {
-              // Update appState.mcp with the new client, tools, commands, and resources
-              // This ensures the LLM sees updated tools after enabling the server
-              const prefix = getMcpPrefix(serverName)
-              setAppState(prev => ({
-                ...prev,
-                mcp: {
-                  ...prev.mcp,
-                  clients: prev.mcp.clients.map(c =>
-                    c.name === serverName ? result.client : c,
-                  ),
-                  tools: [
-                    ...reject(prev.mcp.tools, t =>
-                      t.name?.startsWith(prefix),
-                    ),
-                    ...result.tools,
-                  ],
-                  commands: [
-                    ...reject(prev.mcp.commands, c =>
-                      commandBelongsToServer(c, serverName),
-                    ),
-                    ...result.commands,
-                  ],
-                  resources:
-                    result.resources && result.resources.length > 0
-                      ? {
-                          ...prev.mcp.resources,
-                          [serverName]: result.resources,
-                        }
-                      : omit(prev.mcp.resources, serverName),
-                },
-              }))
-              dynamicMcpState = {
-                ...dynamicMcpState,
-                clients: [...dynamicMcpState.clients.filter(client => client.name !== serverName), result.client],
-                tools: [
-                  ...dynamicMcpState.tools.filter(tool =>
-                    tool.mcpInfo?.serverName !== serverName && !tool.name?.startsWith(prefix),
-                  ),
-                  ...result.tools,
-                ],
-              }
-              mcpClients = mcpClients.map(client => client.name === serverName ? result.client : client)
-              sdkClients = sdkClients.map(client => client.name === serverName ? result.client : client)
-              if (result.client.type === 'connected') {
-                registerElicitationHandlers([result.client])
-                reregisterChannelHandlerAfterReconnect(result.client)
-                sendControlResponseSuccess(message)
-              } else {
-                const errorMessage =
-                  result.client.type === 'failed'
-                    ? (result.client.error ?? 'Connection failed')
-                    : `Server status: ${result.client.type}`
-                sendControlResponseError(message, errorMessage)
-              }
-            }
+            })
+            // SDK replies arrive on this same reader. Keep the control ID alive
+            // until its handshake ends while continuing to consume the stream.
+            if (config.type === 'sdk') {
+              void reconnect.catch(error => {
+                if (!headlessMcp.closed) sendControlResponseError(message, errorMessage(error))
+              })
+            } else await reconnect
+          } catch (error) {
+            sendControlResponseError(message, errorMessage(error))
           }
         } else if (message.request.subtype === 'channel_enable') {
-          const currentAppState = getAppState()
-          handleChannelEnable(
-            message.request_id,
-            message.request.serverName,
-            // Pool spread matches mcp_status — all three client sources.
-            [
-              ...currentAppState.mcp.clients,
-              ...sdkClients,
-              ...dynamicMcpState.clients,
-            ],
-            output,
-          )
+          handleChannelEnable(message.request_id, message.request.serverName, getAppState().mcp.clients, output)
         } else if (message.request.subtype === 'mcp_authenticate') {
           const { serverName } = message.request
-          const currentAppState = getAppState()
-          const config =
-            getMcpConfigByName(serverName) ??
-            mcpClients.find(c => c.name === serverName)?.config ??
-            currentAppState.mcp.clients.find(c => c.name === serverName)
-              ?.config ??
-            null
+          const authClient = headlessMcp.getClient(serverName)
+          const config = getServerConfig(serverName)
           if (!config) {
             sendControlResponseError(message, `Server not found: ${serverName}`)
           } else if (config.type !== 'sse' && config.type !== 'http') {
@@ -4072,84 +3783,12 @@ function runHeadlessStreaming(
               // (which also updates dynamicMcpState for tool registration).
               const fullFlowPromise = oauthPromise
                 .then(async () => {
-                  // Don't reconnect if the server was disabled during the OAuth flow
-                  if (isMcpServerDisabledForExecution(serverName)) {
-                    return
-                  }
-                  // Skip reconnect if the manual callback path was used —
-                  // handleAuthDone will do it via mcp_reconnect (which
-                  // updates dynamicMcpState for tool registration).
-                  if (oauthManualCallbackUsed.has(serverName)) {
-                    return
-                  }
-                  // Reconnect the server after successful auth
-                  const result = await reconnectMcpServerImpl(
-                    serverName,
-                    config,
-                  )
-                  // If the server was disabled while the reconnect was in
-                  // flight, close any fresh connection and keep the disabled
-                  // state
-                  if (isMcpServerDisabledForExecution(serverName)) {
-                    setAppState(prev => {
-                      const disabled = disableStaleMcpReconnect(
-                        serverName,
-                        config,
-                        result.client,
-                        prev.mcp,
-                        dynamicMcpState,
-                      )
-                      dynamicMcpState = disabled.dynamic
-                      return { ...prev, mcp: disabled.mcp }
-                    })
-                    return
-                  }
-                  const prefix = getMcpPrefix(serverName)
-                  setAppState(prev => ({
-                    ...prev,
-                    mcp: {
-                      ...prev.mcp,
-                      clients: prev.mcp.clients.map(c =>
-                        c.name === serverName ? result.client : c,
-                      ),
-                      tools: [
-                        ...reject(prev.mcp.tools, t =>
-                          t.name?.startsWith(prefix),
-                        ),
-                        ...result.tools,
-                      ],
-                      commands: [
-                        ...reject(prev.mcp.commands, c =>
-                          commandBelongsToServer(c, serverName),
-                        ),
-                        ...result.commands,
-                      ],
-                      resources:
-                        result.resources && result.resources.length > 0
-                          ? {
-                              ...prev.mcp.resources,
-                              [serverName]: result.resources,
-                            }
-                          : omit(prev.mcp.resources, serverName),
-                    },
-                  }))
-                  // Also update dynamicMcpState so run() picks up the new tools
-                  // on the next turn (run() reads dynamicMcpState, not appState)
-                  dynamicMcpState = {
-                    ...dynamicMcpState,
-                    clients: [
-                      ...dynamicMcpState.clients.filter(
-                        c => c.name !== serverName,
-                      ),
-                      result.client,
-                    ],
-                    tools: [
-                      ...dynamicMcpState.tools.filter(
-                        t => !t.name?.startsWith(prefix),
-                      ),
-                      ...result.tools,
-                    ],
-                  }
+                  // Manual callbacks reconnect through a separate control request.
+                  if (headlessMcp.closed || controller.signal.aborted ||
+                      activeOAuthFlows.get(serverName) !== controller ||
+                      oauthManualCallbackUsed.has(serverName) || isMcpServerDisabledForExecution(serverName) ||
+                      headlessMcp.getClient(serverName) !== authClient) return
+                  await reconnectServer(serverName, config)
                 })
                 .catch(error => {
                   logForDebugging(
@@ -4358,13 +3997,7 @@ function runHeadlessStreaming(
           }
         } else if (message.request.subtype === 'mcp_clear_auth') {
           const { serverName } = message.request
-          const currentAppState = getAppState()
-          const config =
-            getMcpConfigByName(serverName) ??
-            mcpClients.find(c => c.name === serverName)?.config ??
-            currentAppState.mcp.clients.find(c => c.name === serverName)
-              ?.config ??
-            null
+          const config = getServerConfig(serverName)
           if (!config) {
             sendControlResponseError(message, `Server not found: ${serverName}`)
           } else if (config.type !== 'sse' && config.type !== 'http') {
@@ -4378,34 +4011,7 @@ function runHeadlessStreaming(
               `Could not clear authentication for ${serverName}.`,
             )
           } else {
-            const result = await reconnectMcpServerImpl(serverName, config)
-            const prefix = getMcpPrefix(serverName)
-            setAppState(prev => ({
-              ...prev,
-              mcp: {
-                ...prev.mcp,
-                clients: prev.mcp.clients.map(c =>
-                  c.name === serverName ? result.client : c,
-                ),
-                tools: [
-                  ...reject(prev.mcp.tools, t => t.name?.startsWith(prefix)),
-                  ...result.tools,
-                ],
-                commands: [
-                  ...reject(prev.mcp.commands, c =>
-                    commandBelongsToServer(c, serverName),
-                  ),
-                  ...result.commands,
-                ],
-                resources:
-                  result.resources && result.resources.length > 0
-                    ? {
-                        ...prev.mcp.resources,
-                        [serverName]: result.resources,
-                      }
-                    : omit(prev.mcp.resources, serverName),
-              },
-            }))
+            await reconnectServer(serverName, config)
             sendControlResponseSuccess(message, {})
           }
         } else if (message.request.subtype === 'apply_flag_settings') {
@@ -4536,12 +4142,8 @@ function runHeadlessStreaming(
               getLastCacheSafeParams(),
               () => buildSideQuestionFallbackParams({
                 tools: buildAllTools(getAppState()),
-                commands: currentCommands,
-                mcpClients: [
-                  ...getAppState().mcp.clients,
-                  ...sdkClients,
-                  ...dynamicMcpState.clients,
-                ],
+                commands: liveCommands(),
+                mcpClients: getAppState().mcp.clients,
                 messages: mutableMessages,
                 readFileState,
                 getAppState,
@@ -4866,6 +4468,9 @@ function runHeadlessStreaming(
       // the lead after this turn, alongside whatever the user now wants.
       leadMailboxPoll.held = false
       const expertise = promptExpertise(message, expertiseSessionId)
+      const desktopInput = readLegacyProductEnv('SESSION_ID') && !message.isSynthetic
+      // Legacy input has no marker. A matching human prompt has an explicit false.
+      const planExecution = 'planExecution' in message ? message.planExecution : undefined
       enqueue({
         mode: 'prompt' as const,
         // file_attachments rides the protobuf catchall from the web composer.
@@ -4877,8 +4482,9 @@ function runHeadlessStreaming(
         priority: message.priority,
         ...(message.isSynthetic ? { isSynthetic: true } : {}),
         ...(expertise && { expertise }),
-        ...(readLegacyProductEnv('SESSION_ID') && !message.isSynthetic && message.ultracode === true
-          ? { ultracode: true } : {}),
+        ...(desktopInput && typeof planExecution === 'boolean' && isPlanExecutionContent(message.message.content)
+          ? { origin: planExecution ? PLAN_EXECUTION_ORIGIN : { kind: 'human' as const } } : {}),
+        ...(desktopInput && message.ultracode === true ? { ultracode: true } : {}),
       })
       // Increment prompt count for attribution tracking and save snapshot
       // The snapshot persists promptCount so it survives compaction
@@ -4898,22 +4504,7 @@ function runHeadlessStreaming(
     promptOptimizer.close()
     cronScheduler?.stop()
     if (!running && !outputClosing && mailboxPolls === 0) {
-      outputClosing = true
-      // If a push-suggestion is in-flight, wait for it to emit before closing
-      // the output stream (5 s safety timeout to prevent hanging).
-      if (suggestionState.inflightPromise) {
-        await Promise.race([suggestionState.inflightPromise, sleep(5000)])
-      }
-      suggestionState.abortController?.abort()
-      suggestionState.abortController = null
-      await finalizePendingAsyncHooks()
-      unsubscribeSkillChanges()
-      unsubscribeAuthStatus?.()
-      statusListeners.delete(rateLimitListener)
-      unsubscribeTaskNotifications()
-      removeAgentRunMessageSink()
-      stopTrackingMemorySession()
-      output.done()
+      await finishOutput()
     }
   })()
 
@@ -6161,15 +5752,13 @@ export async function handleMcpSetServers(
         await client.cleanup()
       }
       newSdkClients = newSdkClients.filter(c => c.name !== name)
-      const prefix = `mcp__${name}__`
-      newSdkTools = newSdkTools.filter(t => !t.name.startsWith(prefix))
+      newSdkTools = excludeToolsByServer(newSdkTools, name)
       delete newSdkConfigs[name]
       sdkRemoved.push(name)
     }
   }
 
-  // Add new SDK servers as pending - they'll be upgraded to connected
-  // when updateSdkMcp() runs on the next query
+  // The control stream starts SDK discovery after acknowledging the request.
   for (const [name, config] of Object.entries(sdkServers)) {
     if (!currentSdkNames.has(name)) {
       newSdkConfigs[name] = config
@@ -6238,117 +5827,94 @@ export async function reconcileMcpServers(
   const added: string[] = []
   const errors: Record<string, string> = {}
 
-  let newClients = [...currentState.clients]
-  let newTools = [...currentState.tools]
-
-  // Remove old servers (including ones being replaced)
-  for (const name of [...toRemove, ...toReplace]) {
-    const client = newClients.find(c => c.name === name)
-    const config = currentState.configs[name]
-    if (client && config) {
-      if (client.type === 'connected') {
-        try {
-          await client.cleanup()
-        } catch (e) {
-          logError(e)
-        }
-      }
-      // Clear the memoization cache
-      await clearServerCache(name, config)
-    }
-
-    // Plugin identities contain colons; tools use the normalized MCP prefix.
-    const prefix = getMcpPrefix(name)
-    newTools = newTools.filter(t => !t.name.startsWith(prefix))
-
-    // Remove from clients list
-    newClients = newClients.filter(c => c.name !== name)
-
-    // Track removal (only for actually removed, not replaced)
-    if (toRemove.includes(name)) {
-      removed.push(name)
-    }
+  const newConfigs: Record<string, ScopedMcpServerConfig> = {}
+  for (const [name, config] of Object.entries(desiredConfigs)) newConfigs[name] = toScopedConfig(config)
+  const pending = new Map<string, MCPServerConnection>()
+  for (const name of [...toAdd, ...toReplace]) {
+    const config = newConfigs[name]
+    if (!config) continue
+    if (config.type === 'sdk') added.push(name)
+    else pending.set(name, { name, type: 'pending', config })
   }
 
-  // Add new servers (including replacements)
-  for (const name of [...toAdd, ...toReplace]) {
-    const config = desiredConfigs[name]
-    if (!config) continue
-    const scopedConfig = toScopedConfig(config)
-
-    // SDK servers are managed by the SDK process, not the CLI.
-    // Just track them without trying to connect.
-    if (config.type === 'sdk') {
-      added.push(name)
-      continue
-    }
-
-    try {
-      const client = await connectToServer(name, scopedConfig)
-      newClients.push(client)
-
-      if (client.type === 'connected') {
-        const serverTools = await fetchToolsForClient(client)
-        newTools.push(...serverTools)
-      } else if (client.type === 'failed') {
-        errors[name] = client.error || 'Connection failed'
+  // Withdraw all assets at the same time, before awaiting transport cleanup.
+  // Record the store's live clients: an explicit reconnect may have superseded
+  // the snapshot taken when the dynamic server was first registered.
+  const previous = new Map(currentState.clients.map(c => [c.name, c]))
+  if (pending.size || toRemove.length) {
+    setAppState(prev => {
+      let mcp = prev.mcp
+      for (const client of mcp.clients) previous.set(client.name, client)
+      for (const name of toRemove) mcp = removeMcpConnection(mcp, name)
+      for (const client of pending.values()) {
+        mcp = replaceMcpConnection(mcp, { client, tools: [], commands: [] })
       }
+      return { ...prev, mcp }
+    })
+  }
+  for (const name of [...toRemove, ...pending.keys()]) {
+    const old = previous.get(name)
+    if (old?.type === 'connected') await old.cleanup().catch(logError)
+    if (old) await clearServerCache(name, old.config)
+  }
+  removed.push(...toRemove)
 
+  const inventories: McpInventory[] = []
+  for (const [name, attempt] of pending) {
+    const { config } = attempt
+    try {
+      const client = await connectToServer(name, config)
+      if (client.type === 'connected') {
+        const [tools, metadata] = await Promise.all([
+          fetchToolsForClient(client), fetchMcpMetadata(client),
+        ])
+        inventories.push({ client, tools, ...metadata })
+      } else {
+        if (client.type === 'failed') errors[name] = client.error || 'Connection failed'
+        inventories.push({ client, tools: [], commands: [] })
+      }
       added.push(name)
-    } catch (e) {
-      const err = toError(e)
+    } catch (error) {
+      const err = toError(error)
       errors[name] = err.message
       logError(err)
+      inventories.push({ client: { name, type: 'failed', error: err.message, config }, tools: [], commands: [] })
     }
   }
 
-  // Build new configs
-  const newConfigs: Record<string, ScopedMcpServerConfig> = {}
-  for (const name of desiredNames) {
-    const config = desiredConfigs[name]
-    if (config) {
-      newConfigs[name] = toScopedConfig(config)
-    }
-  }
-
-  const newState: DynamicMcpState = {
-    clients: newClients,
-    tools: newTools,
-    configs: newConfigs,
-  }
-
-  // Update AppState with the new tools
+  const newState: DynamicMcpState = { clients: [], tools: [], configs: newConfigs }
+  const retired: MCPServerConnection[] = []
   setAppState(prev => {
-    // Get all dynamic server names (current + new)
-    const allDynamicServerNames = new Set([
-      ...Object.keys(currentState.configs),
-      ...Object.keys(newConfigs),
-    ])
-
-    // Remove old dynamic tools
-    const nonDynamicTools = prev.mcp.tools.filter(t => {
-      for (const serverName of allDynamicServerNames) {
-        if (t.name.startsWith(getMcpPrefix(serverName))) {
-          return false
+    // Other servers can refresh or disconnect during discovery. Commit only
+    // the reservations this request still owns, against the latest inventory.
+    let mcp = prev.mcp
+    for (const inventory of inventories) {
+      const { client } = inventory
+      const { name } = client
+      const current = mcp.clients.find(c => c.name === name)
+      if (current !== pending.get(name)) {
+        if (client.type === 'connected' && !(current?.type === 'connected' && current.client === client.client)) {
+          retired.push(client)
         }
+        continue
       }
-      return true
-    })
-
-    // Remove old dynamic clients
-    const nonDynamicClients = prev.mcp.clients.filter(c => {
-      return !allDynamicServerNames.has(c.name)
-    })
-
-    return {
-      ...prev,
-      mcp: {
-        ...prev.mcp,
-        tools: [...nonDynamicTools, ...newTools],
-        clients: [...nonDynamicClients, ...newClients],
-      },
+      if (client.type === 'connected' && isMcpConnectionClosed(client)) {
+        errors[name] = 'Connection closed during discovery'
+        mcp = replaceMcpConnection(mcp, {
+          client: { name, type: 'failed', config: client.config, error: errors[name] },
+          tools: [], commands: [],
+        })
+      } else {
+        mcp = replaceMcpConnection(mcp, inventory)
+      }
     }
+    newState.clients = mcp.clients.filter(c => desiredNames.has(c.name))
+    newState.tools = filterToolsByServer(mcp.tools, desiredNames)
+    return mcp === prev.mcp ? prev : { ...prev, mcp }
   })
+  for (const client of retired) {
+    if (client.type === 'connected') void client.cleanup().catch(logError)
+  }
 
   return {
     response: { added, removed, errors },

@@ -843,6 +843,7 @@ export class StructuredIO {
   async sendMcpMessage(
     serverName: string,
     message: JSONRPCMessage,
+    signal?: AbortSignal,
   ): Promise<JSONRPCMessage | undefined> {
     const response = await this.sendRequest(
       {
@@ -853,6 +854,7 @@ export class StructuredIO {
       isJSONRPCNotification(message)
         ? mcpNotificationResponseSchema()
         : SDKControlMcpMessageResponseSchema(),
+      signal,
     )
     const reply = response?.mcp_response
     if (

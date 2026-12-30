@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../constants/messages.js'
+import type { Message } from '../types/message.js'
 import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import type { ToolUseContext } from '../Tool.js'
@@ -28,7 +30,8 @@ const queryModule = await import('../query.js')
 const queryContext = await import('../utils/queryContext.js')
 const inputProcessing = await import('../utils/processUserInput/processUserInput.js')
 const storage = await import('../utils/sessionStorage.js')
-const { createAssistantMessage } = await import('../utils/messages.js')
+const { createAssistantMessage, createUserMessage } = await import('../utils/messages.js')
+const { deserializeMessagesWithInterruptDetection } = await import('../utils/conversationRecovery.js')
 const { setIsInteractive, getIsInteractive } = await import('../bootstrap/state.js')
 const wasInteractive = getIsInteractive()
 setIsInteractive(false)
@@ -43,6 +46,84 @@ afterAll(() => {
 })
 
 const peer = { subtype: 'enqueue_session_message', message_id: 'stop-queued', sender_session_id: 'peer', text: 'pending work' }
+
+function streamWithHistory(input: AsyncIterable<string>, history: Message[]) {
+  let state = getDefaultAppState()
+  const restored = deserializeMessagesWithInterruptDetection(history)
+  return __runHeadlessStreamingForTests(
+    new StructuredIO(input), [], [], [], restored.messages, unexpectedToolCall,
+    {}, () => state, update => { state = update(state) }, [],
+    { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
+    restored.turnInterruptionState,
+  )
+}
+
+async function resumedQueue(history: Message[], flag: string) {
+  const saved = process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
+  const input = new Stream<string>()
+  clearCommandQueue()
+  try {
+    process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN = flag
+    const output = streamWithHistory(input, history)
+    // Inspect the actual queue before initialize would start the model.
+    const queued = [...getCommandQueue()]
+    clearCommandQueue()
+    input.done()
+    for await (const frame of output) expect(frame.type).not.toBe('result')
+    return queued
+  } finally {
+    input.done()
+    clearCommandQueue()
+    if (saved === undefined) delete process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
+    else process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN = saved
+  }
+}
+
+test.each([true, false])('SDK plan execution source survives the first transcript write (%j)', async planExecution => {
+  clearCommandQueue()
+  const input = new Stream<string>()
+  const uuid = crypto.randomUUID()
+  let firstWrite: Message[] | undefined
+  const record = spyOn(storage, 'recordTranscript').mockImplementation(async messages => {
+    firstWrite ??= JSON.parse(JSON.stringify(messages))
+    return null
+  })
+  const query = spyOn(queryModule, 'query').mockImplementation(async function* () {
+    yield createAssistantMessage({ content: 'fixture reply' })
+    return { reason: 'completed' } as const
+  })
+  try {
+    const output = streamWithHistory(input, [])
+    input.enqueue(JSON.stringify({
+      type: 'user', uuid, planExecution, session_id: '', parent_tool_use_id: null,
+      message: { role: 'user', content: [{ type: 'text', text: PLAN_EXECUTION_CONTINUE_MESSAGE }] },
+    }) + '\n')
+    input.done()
+    for await (const frame of output) {
+      if (frame.type === 'result') expect(frame.is_error).toBe(false)
+    }
+    expect(query).toHaveBeenCalledTimes(1)
+    const user = firstWrite?.find(m => m.type === 'user' && m.uuid === uuid)
+    expect(user).toMatchObject({
+      origin: planExecution ? { kind: 'channel', server: 'plan-execution' } : { kind: 'human' },
+    })
+    expect(user?.isMeta).not.toBe(true)
+    const restored = deserializeMessagesWithInterruptDetection(firstWrite!)
+    expect(restored.turnInterruptionState.kind).toBe(planExecution ? 'none' : 'interrupted_prompt')
+    const queued = await resumedQueue(firstWrite!, '1')
+    expect(queued.map(command => command.origin)).toEqual(planExecution ? [] : [{ kind: 'human' }])
+  } finally {
+    input.done()
+    clearCommandQueue()
+    query.mockRestore()
+    record.mockRestore()
+  }
+})
+
+test.each(['0', '1'])('interrupted turn launch flag %s controls ordinary prompt requeue', async flag => {
+  const queued = await resumedQueue([createUserMessage({ content: 'ordinary input' })], flag)
+  expect(queued.map(command => command.value)).toEqual(flag === '1' ? ['ordinary input'] : [])
+})
 
 test('headless interrupt removes pending peer work and allows an explicit fresh redelivery', async () => {
   clearCommandQueue()

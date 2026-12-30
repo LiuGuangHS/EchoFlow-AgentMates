@@ -28,13 +28,17 @@ import {
   ErrorCode,
   type ListPromptsResult,
   ListPromptsResultSchema,
+  type ListResourcesResult,
   ListResourcesResultSchema,
   ListRootsRequestSchema,
   type ListToolsResult,
   ListToolsResultSchema,
   McpError,
+  PromptListChangedNotificationSchema,
   type PromptMessage,
   type ResourceLink,
+  ResourceListChangedNotificationSchema,
+  ToolListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import mapValues from 'lodash-es/mapValues.js'
 import memoize from 'lodash-es/memoize.js'
@@ -202,13 +206,22 @@ class McpSessionExpiredError extends Error {
  * base Result type and is valid on error results.
  */
 export class McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS extends TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS {
+  // Extra server output belongs to the tool result, not to logs or serialized errors.
+  readonly #toolResultText: string
+
   constructor(
     message: string,
     telemetryMessage: string,
     readonly mcpMeta?: { _meta?: Record<string, unknown> },
+    toolResultText = message,
   ) {
     super(message, telemetryMessage)
     this.name = 'McpToolCallError'
+    this.#toolResultText = toolResultText
+  }
+
+  get toolResultText(): string {
+    return this.#toolResultText
   }
 }
 
@@ -608,7 +621,8 @@ function isIncludedMcpTool(tool: Tool): boolean {
 // cleared by then). useManageMCPConnections registers it to update AppState
 // and decide whether to reconnect; it is unregistered on unmount so that
 // shutdown closes never trigger reconnection.
-let onMcpConnectionClosed: ((name: string, client: Client) => void) | undefined
+type McpConnectionClosedHandler = (name: string, client: Client) => void
+let onMcpConnectionClosed: McpConnectionClosedHandler | undefined
 
 // A delayed close belongs to its connection attempt, not whichever connection
 // currently has the same server name (including a changed configuration).
@@ -619,10 +633,14 @@ type ConnectionAttempt = {
 }
 const connectionAttempts = new Map<string, ConnectionAttempt>()
 
-export function setMcpConnectionClosedHandler(
-  handler: ((name: string, client: Client) => void) | undefined,
-): void {
+export function setMcpConnectionClosedHandler(handler: McpConnectionClosedHandler): () => void
+export function setMcpConnectionClosedHandler(handler: McpConnectionClosedHandler | undefined): void
+export function setMcpConnectionClosedHandler(handler: McpConnectionClosedHandler | undefined) {
   onMcpConnectionClosed = handler
+  if (!handler) return
+  return () => {
+    if (onMcpConnectionClosed === handler) onMcpConnectionClosed = undefined
+  }
 }
 
 export function notifyMcpConnectionClosed(name: string, client: Client): void {
@@ -1220,6 +1238,7 @@ const connectToServerMemoized = memoize(
         await client.close().catch(() => {})
         await closeInProcess?.()
       })
+      toolConnectionOrder.set(client, ++nextToolConnection)
       const connectPromise = client.connect(transport)
       const timeoutPromise = new Promise<never>((_, reject) => {
         const timeoutId = setTimeout(() => {
@@ -1562,6 +1581,7 @@ const connectToServerMemoized = memoize(
           `${transportType.toUpperCase()} connection closed after ${Math.floor(uptime / 1000)}s (${hasErrorOccurred ? 'with errors' : 'cleanly'})`,
         )
 
+        closeToolDiscovery(client)
         originalOnclose?.()
         if (connectionAttempts.get(attempt.key) !== attempt) return
         connectionAttempts.delete(attempt.key)
@@ -1575,6 +1595,7 @@ const connectToServerMemoized = memoize(
       const cleanup = once(async () => {
         unregisterCleanup()
         closingIntentionally = true
+        closeToolDiscovery(client)
         if (closeInProcess) await closeInProcess()
         stderr?.off('data', stderrHandler)
 
@@ -1937,22 +1958,95 @@ export function mcpToolInputToAutoClassifierInput(
     : toolName
 }
 
-const fetchToolInventory = memoizeWithLRU(
-  async (client: MCPServerConnection): Promise<Tool[]> => {
-    if (client.type !== 'connected') return []
+type ToolInventory = {
+  owner: Client | undefined
+  cached?: Promise<Tool[]>
+  read(signal?: AbortSignal): Promise<Tool[]>
+}
 
-    try {
-      if (!client.capabilities?.tools) {
-        return []
-      }
+type ToolListener = {
+  pending: boolean
+  refresh?: () => Promise<void>
+  request?: AbortController
+}
 
-      const result = (await client.client.request(
-        { method: 'tools/list' },
-        ListToolsResultSchema,
-      )) as ListToolsResult
+// The same cache key can span multiple handshakes. Order them at connect time,
+// and keep listener lifetime independent of eviction from the bounded cache.
+const toolConnectionOrder = new WeakMap<Client, number>()
+let nextToolConnection = 0
+const toolListeners = new WeakMap<Client, ToolListener>()
+const closedMcpClients = new WeakSet<Client>()
 
-      // Sanitize tool data from MCP server
-      const toolsToProcess = recursivelySanitizeUnicode(result.tools)
+export function isMcpConnectionClosed(client: ConnectedMCPServer): boolean {
+  return closedMcpClients.has(client.client)
+}
+
+function stopToolListener(client: Client): void {
+  const listener = toolListeners.get(client)
+  if (!listener) return
+  toolListeners.delete(client)
+  client.removeNotificationHandler('notifications/tools/list_changed')
+  listener.request?.abort()
+}
+
+function closeToolDiscovery(client: Client): void {
+  closedMcpClients.add(client)
+  stopToolListener(client)
+  metadataSubscriptions.get(client)?.()
+}
+
+function bufferToolChanges(client: Client): void {
+  if (toolListeners.has(client)) return
+  const listener: ToolListener = { pending: false }
+  toolListeners.set(client, listener)
+  client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+    // The SDK may have queued this handler just before the subscriber took over.
+    if (listener.refresh) return listener.refresh()
+    listener.pending = true
+  })
+}
+
+/** Only complete snapshots can replace the accepted list. A failed read
+ * discards its cursor; the next notification starts from the first page. */
+async function readMcpPages<Page extends { nextCursor?: string }, Item>(
+  read: (params: { cursor: string } | undefined, signal: AbortSignal) => Promise<Page>,
+  entries: (page: Page) => Item[],
+  cancel?: AbortSignal,
+): Promise<Item[]> {
+  const timeout = AbortSignal.timeout(MCP_REQUEST_TIMEOUT_MS)
+  const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
+  const seen = new Set<string>()
+  const all: Item[] = []
+  let params: { cursor: string } | undefined
+  while (true) {
+    signal.throwIfAborted()
+    const page = await read(params, signal)
+    signal.throwIfAborted()
+    for (const item of entries(page)) all.push(item)
+    if (page.nextCursor === undefined) return all
+    if (seen.has(page.nextCursor)) throw new Error('Repeated MCP pagination cursor')
+    seen.add(page.nextCursor)
+    params = { cursor: page.nextCursor }
+    // In-process servers can resolve every page synchronously. Give pending
+    // cancellations and the overall timeout a turn on long cursor chains.
+    if (seen.size % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
+
+function createToolInventory(client: MCPServerConnection): ToolInventory {
+  return {
+    owner: client.type === 'connected' ? client.client : undefined,
+    async read(signal?: AbortSignal): Promise<Tool[]> {
+      if (client.type !== 'connected' || !client.capabilities?.tools) return []
+
+      const tools = await readMcpPages(
+        (params, signal) => client.client.request(
+          { method: 'tools/list', params }, ListToolsResultSchema, { signal },
+        ) as Promise<ListToolsResult>,
+        page => page.tools,
+        signal,
+      )
+      const toolsToProcess = recursivelySanitizeUnicode(tools)
 
       // Check if we should skip the mcp__ prefix for SDK MCP servers
       const skipPrefix =
@@ -2188,14 +2282,44 @@ const fetchToolInventory = memoizeWithLRU(
           }
         })
         .filter(isIncludedMcpTool)
-    } catch (error) {
-      logMCPError(client.name, `Failed to fetch tools: ${errorMessage(error)}`)
-      return []
-    }
-  },
+    },
+  }
+}
+
+const toolInventories = memoizeWithLRU(
+  createToolInventory,
   getMcpClientCacheKey,
   MCP_FETCH_CACHE_SIZE,
 )
+
+function currentInventory(client: MCPServerConnection): ToolInventory | undefined {
+  const inventory = toolInventories(client)
+  if (client.type !== 'connected' || !inventory.owner || inventory.owner === client.client) {
+    return inventory
+  }
+  const order = toolConnectionOrder.get(client.client) ?? 0
+  if (order <= (toolConnectionOrder.get(inventory.owner) ?? 0)) return undefined
+  stopToolListener(inventory.owner)
+  toolInventories.cache.delete(getMcpClientCacheKey(client))
+  return toolInventories(client)
+}
+
+function fetchToolInventory(client: MCPServerConnection): Promise<Tool[]> {
+  if (client.type === 'connected' && isMcpConnectionClosed(client)) return Promise.resolve([])
+  const current = currentInventory(client)
+  if (current?.cached) return current.cached
+  if (current && client.type === 'connected' && client.capabilities?.tools?.listChanged) {
+    // Prompts/resources can still be pending when the first tools/list returns.
+    bufferToolChanges(client.client)
+  }
+  // A late initializer may complete its own discovery without owning the cache.
+  const inventory = current ?? createToolInventory(client)
+  inventory.cached = inventory.read().catch(error => {
+    logMCPError(client.name, `Failed to fetch tools: ${errorMessage(error)}`)
+    return []
+  })
+  return inventory.cached
+}
 
 function assertConnectorToolEnabled(name: string, source: string | undefined, tool: string) {
   const policy = connectorToolPolicy(name, source)
@@ -2208,126 +2332,348 @@ export async function fetchConnectorToolNames(client: MCPServerConnection): Prom
   return tools.map(tool => tool.mcpInfo?.toolName ?? tool.name)
 }
 
+function hasConnectorPolicy(client: MCPServerConnection): boolean {
+  return client.type === 'connected' && !!client.config.pluginSource && client.name.startsWith('plugin:office-')
+}
+
+function visibleTools(client: MCPServerConnection, tools: Tool[]): Tool[] {
+  const disabled = connectorToolPolicy(client.name, client.config.pluginSource)?.disabled
+  return disabled?.size ? tools.filter(tool => !disabled.has(tool.mcpInfo?.toolName ?? tool.name)) : tools
+}
+
 export const fetchToolsForClient = Object.assign(
   (client: MCPServerConnection): Promise<Tool[]> => {
     const inventory = fetchToolInventory(client)
-    if (client.type !== 'connected' || !client.config.pluginSource || !client.name.startsWith('plugin:office-')) return inventory
-    return inventory.then(tools => {
-      const disabled = connectorToolPolicy(client.name, client.config.pluginSource)?.disabled
-      return disabled?.size ? tools.filter(tool => !disabled.has(tool.mcpInfo?.toolName ?? tool.name)) : tools
+    return hasConnectorPolicy(client) ? inventory.then(tools => visibleTools(client, tools)) : inventory
+  },
+  {
+    cache: {
+      ...toolInventories.cache,
+      get: (key: string) => toolInventories.cache.get(key)?.cached,
+    },
+  },
+)
+
+/** A batched publisher must recheck isCurrent against the state it updates. */
+export function watchToolList(
+  client: ConnectedMCPServer,
+  active: (mcp?: AppState['mcp']) => boolean,
+  publish: (tools: Tool[], isCurrent: (mcp?: AppState['mcp']) => boolean) => void,
+): () => void {
+  if (!client.capabilities?.tools?.listChanged || isMcpConnectionClosed(client)) return () => {}
+  const transport = client.client
+  if (toolListeners.get(transport)?.refresh) stopToolListener(transport)
+  const listener: ToolListener = toolListeners.get(transport) ?? { pending: false }
+  const listening = (mcp?: AppState['mcp']) => toolListeners.get(transport) === listener && active(mcp)
+  let accepted = 0
+
+  async function refresh() {
+    listener.pending = true
+    if (listener.request) return
+    while (listener.pending && listening()) {
+      listener.pending = false
+      const inventory = currentInventory(client)
+      if (!inventory) return
+      const request = createAbortController()
+      listener.request = request
+      try {
+        logMCPDebug(client.name, 'Received tools/list_changed notification, refreshing tools')
+        // Keep the last accepted list readable through RPC and policy failures.
+        const raw = await inventory.read(request.signal)
+        if (listener.pending || !listening()) continue
+        const tools = hasConnectorPolicy(client) ? visibleTools(client, raw) : raw
+        // A live connection can lose its LRU entry while the read is in flight.
+        const latest = currentInventory(client)
+        if (!latest) return
+        const previous = latest.cached
+        latest.cached = Promise.resolve(raw)
+        // A subsequent failure must not invalidate a success queued for a frame.
+        const version = ++accepted
+        publish(tools, mcp => version === accepted && listening(mcp))
+        const report = (previousTools?: Tool[]) => logEvent('tengu_mcp_list_changed', {
+          type: 'tools' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          previousCount: previousTools?.length,
+          newCount: raw.length,
+        })
+        if (previous) void previous.then(report, () => report())
+        else report()
+      } catch (error) {
+        if (!request.signal.aborted) {
+          logMCPError(client.name, `Failed to refresh tools after list_changed notification: ${errorMessage(error)}`)
+        }
+      } finally {
+        listener.request = undefined
+      }
+    }
+  }
+
+  listener.refresh = refresh
+  toolListeners.set(transport, listener)
+  transport.setNotificationHandler(ToolListChangedNotificationSchema, refresh)
+  if (listener.pending) void refresh().catch(error => logMCPError(client.name, errorMessage(error)))
+  return () => {
+    if (toolListeners.get(transport) === listener) stopToolListener(transport)
+  }
+}
+
+// Keep the accepted snapshot readable during a refresh, including on RPC
+// failure. Only the subscription owning the transport can replace the cache.
+function cachedMcpList<T>(
+  kind: 'prompts' | 'resources',
+  read: (client: ConnectedMCPServer, signal?: AbortSignal) => Promise<T[]>,
+) {
+  type Snapshot = { owner: Client | undefined; value?: Promise<T[]> }
+  const entries = memoizeWithLRU(
+    (client: MCPServerConnection): Snapshot => ({
+      owner: client.type === 'connected' ? client.client : undefined,
+    }),
+    getMcpClientCacheKey,
+    MCP_FETCH_CACHE_SIZE,
+  )
+
+  function snapshot(client: ConnectedMCPServer): Snapshot | undefined {
+    const entry = entries(client)
+    if (!entry.owner || entry.owner === client.client) return entry
+    const order = toolConnectionOrder.get(client.client) ?? 0
+    if (order <= (toolConnectionOrder.get(entry.owner) ?? 0)) return
+    metadataSubscriptions.get(entry.owner)?.()
+    entries.cache.delete(getMcpClientCacheKey(client))
+    return entries(client)
+  }
+
+  function fetch(client: MCPServerConnection): Promise<T[]> {
+    if (client.type !== 'connected' || isMcpConnectionClosed(client)) return Promise.resolve([])
+    const entry = snapshot(client)
+    if (entry?.value) return entry.value
+    if (!client.capabilities?.[kind]) return Promise.resolve([])
+    const result = read(client).catch(error => {
+      logMCPError(client.name, `Failed to fetch ${kind}: ${errorMessage(error)}`)
+      return []
+    })
+    if (entry) entry.value = result
+    return result
+  }
+
+  return Object.assign(fetch, {
+    cache: {
+      ...entries.cache,
+      get: (key: string) => entries.cache.get(key)?.value,
+    },
+    retire(client: ConnectedMCPServer) {
+      const key = getMcpClientCacheKey(client)
+      if (entries.cache.get(key)?.owner === client.client) entries.cache.delete(key)
+    },
+    async refresh(client: ConnectedMCPServer, signal: AbortSignal, current: () => boolean) {
+      const next = await read(client, signal)
+      if (signal.aborted || !current()) return
+      const entry = snapshot(client)
+      if (!entry) return
+      entry.value = Promise.resolve(next)
+      return next
+    },
+  })
+}
+
+export const fetchResourcesForClient = cachedMcpList<ServerResource>(
+  'resources',
+  async (client, signal) => {
+    const resources = await readMcpPages(
+      (params, signal) => client.client.request(
+        { method: 'resources/list', params }, ListResourcesResultSchema, { signal },
+      ) as Promise<ListResourcesResult>,
+      page => page.resources,
+      signal,
+    )
+    return resources.map(resource => ({ ...resource, server: client.name }))
+  },
+)
+
+export const fetchCommandsForClient = cachedMcpList<Command>(
+  'prompts',
+  async (client, signal) => {
+    const prompts = await readMcpPages(
+      (params, signal) => client.client.request(
+        { method: 'prompts/list', params }, ListPromptsResultSchema, { signal },
+      ) as Promise<ListPromptsResult>,
+      page => page.prompts,
+      signal,
+    )
+    const promptsToProcess = recursivelySanitizeUnicode(prompts)
+
+    // Convert MCP prompts to our Command format
+    return promptsToProcess.map(prompt => {
+      const argNames = Object.values(prompt.arguments ?? {}).map(k => k.name)
+      return {
+        type: 'prompt' as const,
+        name: 'mcp__' + normalizeNameForMCP(client.name) + '__' + prompt.name,
+        mcpServerName: client.name,
+        description: prompt.description ?? '',
+        hasUserSpecifiedDescription: !!prompt.description,
+        contentLength: 0, // Dynamic MCP content
+        isEnabled: () => true,
+        isHidden: false,
+        isMcp: true,
+        progressMessage: 'running',
+        userFacingName() {
+          // Use prompt.name (programmatic identifier) not prompt.title (display name)
+          // to avoid spaces breaking slash command parsing
+          return `${client.name}:${prompt.name} (MCP)`
+        },
+        argNames,
+        source: 'mcp',
+        async getPromptForCommand(args: string) {
+          const argsArray = args.split(' ')
+          try {
+            const connectedClient = await ensureConnectedClient(client)
+            const result = await connectedClient.client.getPrompt({
+              name: prompt.name,
+              arguments: zipObject(argNames, argsArray),
+            })
+            const transformed = await Promise.all(
+              result.messages.map(message =>
+                transformResultContent(message.content, connectedClient.name),
+              ),
+            )
+            return transformed.flat()
+          } catch (error) {
+            logMCPError(
+              client.name,
+              `Error running command '${prompt.name}': ${errorMessage(error)}`,
+            )
+            throw error
+          }
+        },
+      }
     })
   },
-  { cache: fetchToolInventory.cache },
 )
 
-export const fetchResourcesForClient = memoizeWithLRU(
-  async (client: MCPServerConnection): Promise<ServerResource[]> => {
-    if (client.type !== 'connected') return []
+export async function fetchMcpMetadata(client: ConnectedMCPServer) {
+  bufferMetadataChanges(client)
+  const supportsResources = !!client.capabilities?.resources
+  const [prompts, skills, resources] = await Promise.all([
+    fetchCommandsForClient(client),
+    supportsResources && fetchMcpSkillsForClient ? fetchMcpSkillsForClient(client) : [],
+    supportsResources ? fetchResourcesForClient(client) : [],
+  ])
+  return { commands: [...prompts, ...skills], resources }
+}
 
-    try {
-      if (!client.capabilities?.resources) {
-        return []
-      }
+type ListKind = 'prompts' | 'resources'
+const metadataSubscriptions = new WeakMap<Client, () => void>()
+type MetadataBuffer = { pending: Set<ListKind>; forward?: (kind: ListKind) => Promise<void> }
+const metadataBuffers = new WeakMap<Client, MetadataBuffer>()
 
-      const result = await client.client.request(
-        { method: 'resources/list' },
-        ListResourcesResultSchema,
-      )
+// Discovery can finish before all of the other lists. Capture notifications
+// from that window even if the SDK dispatches their callbacks a turn later.
+function bufferMetadataChanges(client: ConnectedMCPServer) {
+  const transport = client.client
+  if (metadataSubscriptions.has(transport) || isMcpConnectionClosed(client)) return
+  if (!client.capabilities.prompts?.listChanged && !client.capabilities.resources?.listChanged) return
+  const buffer: MetadataBuffer = { pending: new Set() }
+  const notify = (kind: ListKind) => {
+    if (buffer.forward) return buffer.forward(kind)
+    buffer.pending.add(kind)
+  }
+  if (client.capabilities.prompts?.listChanged) {
+    transport.setNotificationHandler(PromptListChangedNotificationSchema, () => notify('prompts'))
+  }
+  if (client.capabilities.resources?.listChanged) {
+    transport.setNotificationHandler(ResourceListChangedNotificationSchema, () => notify('resources'))
+  }
+  metadataBuffers.set(transport, buffer)
+  metadataSubscriptions.set(transport, () => {
+    metadataBuffers.delete(transport)
+    metadataSubscriptions.delete(transport)
+    removeMetadataHandlers(client)
+  })
+}
 
-      if (!result.resources) return []
-
-      // Add server name to each resource
-      return result.resources.map(resource => ({
-        ...resource,
-        server: client.name,
-      }))
-    } catch (error) {
-      logMCPError(
-        client.name,
-        `Failed to fetch resources: ${errorMessage(error)}`,
-      )
-      return []
+function removeMetadataHandlers(client: ConnectedMCPServer) {
+  for (const kind of ['prompts', 'resources'] as const) {
+    if (client.capabilities[kind]?.listChanged) {
+      client.client.removeNotificationHandler(`notifications/${kind}/list_changed`)
     }
-  },
-  getMcpClientCacheKey,
-  MCP_FETCH_CACHE_SIZE,
-)
+  }
+}
 
-export const fetchCommandsForClient = memoizeWithLRU(
-  async (client: MCPServerConnection): Promise<Command[]> => {
-    if (client.type !== 'connected') return []
+/** Serialize the two metadata streams because MCP skills are resources but
+ * share the command palette with prompts. A late reply cannot revive a client. */
+export function watchMcpMetadata(
+  client: ConnectedMCPServer,
+  active: () => boolean,
+  publish: (change: { commands?: Command[]; resources?: ServerResource[] }) => void,
+) {
+  const transport = client.client
+  const buffered = metadataBuffers.get(transport)
+  metadataSubscriptions.get(transport)?.()
+  if (isMcpConnectionClosed(client) ||
+      (!client.capabilities?.prompts?.listChanged && !client.capabilities?.resources?.listChanged)) {
+    return () => {}
+  }
+  const controller = createAbortController()
+  const { signal } = controller
+  const pending = new Set<ListKind>()
+  let refreshing = false
 
+  async function refresh(kind: ListKind) {
+    if (signal.aborted || !active()) return
+    pending.add(kind)
+    if (refreshing) return
+    refreshing = true
     try {
-      if (!client.capabilities?.prompts) {
-        return []
-      }
-
-      // Request prompts list from client
-      const result = (await client.client.request(
-        { method: 'prompts/list' },
-        ListPromptsResultSchema,
-      )) as ListPromptsResult
-
-      if (!result.prompts) return []
-
-      // Sanitize prompt data from MCP server
-      const promptsToProcess = recursivelySanitizeUnicode(result.prompts)
-
-      // Convert MCP prompts to our Command format
-      return promptsToProcess.map(prompt => {
-        const argNames = Object.values(prompt.arguments ?? {}).map(k => k.name)
-        return {
-          type: 'prompt' as const,
-          name: 'mcp__' + normalizeNameForMCP(client.name) + '__' + prompt.name,
-          description: prompt.description ?? '',
-          hasUserSpecifiedDescription: !!prompt.description,
-          contentLength: 0, // Dynamic MCP content
-          isEnabled: () => true,
-          isHidden: false,
-          isMcp: true,
-          progressMessage: 'running',
-          userFacingName() {
-            // Use prompt.name (programmatic identifier) not prompt.title (display name)
-            // to avoid spaces breaking slash command parsing
-            return `${client.name}:${prompt.name} (MCP)`
-          },
-          argNames,
-          source: 'mcp',
-          async getPromptForCommand(args: string) {
-            const argsArray = args.split(' ')
-            try {
-              const connectedClient = await ensureConnectedClient(client)
-              const result = await connectedClient.client.getPrompt({
-                name: prompt.name,
-                arguments: zipObject(argNames, argsArray),
-              })
-              const transformed = await Promise.all(
-                result.messages.map(message =>
-                  transformResultContent(message.content, connectedClient.name),
-                ),
-              )
-              return transformed.flat()
-            } catch (error) {
-              logMCPError(
-                client.name,
-                `Error running command '${prompt.name}': ${errorMessage(error)}`,
-              )
-              throw error
-            }
-          },
+      for (const field of pending) {
+        pending.delete(field)
+        const current = () => !signal.aborted && !pending.has(field) && active()
+        if (!current()) return
+        logEvent('tengu_mcp_list_changed', {
+          type: field as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        })
+        try {
+          if (field === 'resources') {
+            const resources = await fetchResourcesForClient.refresh(client, signal, current)
+            if (!resources || !current()) continue
+            publish({ resources })
+            if (!fetchMcpSkillsForClient) continue
+            fetchMcpSkillsForClient.cache.delete(client.name)
+          }
+          const [prompts, skills] = await Promise.all([
+            field === 'prompts'
+              ? fetchCommandsForClient.refresh(client, signal, current)
+              : fetchCommandsForClient(client),
+            fetchMcpSkillsForClient?.(client) ?? [],
+          ])
+          if (prompts && current()) publish({ commands: [...prompts, ...skills] })
+        } catch (error) {
+          if (!signal.aborted) logMCPError(client.name, `Failed to refresh ${field}: ${errorMessage(error)}`)
         }
-      })
-    } catch (error) {
-      logMCPError(
-        client.name,
-        `Failed to fetch commands: ${errorMessage(error)}`,
-      )
-      return []
+      }
+    } finally {
+      refreshing = false
     }
-  },
-  getMcpClientCacheKey,
-  MCP_FETCH_CACHE_SIZE,
-)
+  }
+
+  if (client.capabilities.prompts?.listChanged) {
+    transport.setNotificationHandler(PromptListChangedNotificationSchema, () => refresh('prompts'))
+  }
+  if (client.capabilities.resources?.listChanged) {
+    transport.setNotificationHandler(ResourceListChangedNotificationSchema, () => refresh('resources'))
+  }
+  function stop() {
+    if (metadataSubscriptions.get(transport) !== stop) return
+    metadataSubscriptions.delete(transport)
+    controller.abort()
+    pending.clear()
+    removeMetadataHandlers(client)
+  }
+  metadataSubscriptions.set(transport, stop)
+  if (buffered) {
+    buffered.forward = refresh
+    for (const kind of buffered.pending) void refresh(kind).catch(error => logMCPError(client.name, errorMessage(error)))
+    buffered.pending.clear()
+  }
+  return stop
+}
 
 /**
  * Call an IDE tool directly as an RPC
@@ -2391,15 +2737,10 @@ export async function reconnectMcpServerImpl(
 
     const supportsResources = !!client.capabilities?.resources
 
-    const [tools, mcpCommands, mcpSkills, resources] = await Promise.all([
-      fetchToolsForClient(client),
-      fetchCommandsForClient(client),
-      supportsResources && fetchMcpSkillsForClient
-        ? fetchMcpSkillsForClient(client)
-        : Promise.resolve([]),
-      supportsResources ? fetchResourcesForClient(client) : Promise.resolve([]),
+    const [tools, { commands, resources }] = await Promise.all([
+      fetchToolsForClient(client), fetchMcpMetadata(client),
     ])
-    const commands = [...mcpCommands, ...mcpSkills]
+    if (isMcpConnectionClosed(client)) throw new Error('MCP connection closed during discovery')
 
     // Check if we need to add resource tools
     const resourceTools: Tool[] = []
@@ -2572,19 +2913,10 @@ export async function getMcpToolsCommandsAndResources(
 
       const supportsResources = !!client.capabilities?.resources
 
-      const [tools, mcpCommands, mcpSkills, resources] = await Promise.all([
-        fetchToolsForClient(client),
-        fetchCommandsForClient(client),
-        // Discover skills from skill:// resources
-        supportsResources && fetchMcpSkillsForClient
-          ? fetchMcpSkillsForClient(client)
-          : Promise.resolve([]),
-        // Fetch resources if supported
-        supportsResources
-          ? fetchResourcesForClient(client)
-          : Promise.resolve([]),
+      const [tools, { commands, resources }] = await Promise.all([
+        fetchToolsForClient(client), fetchMcpMetadata(client),
       ])
-      const commands = [...mcpCommands, ...mcpSkills]
+      if (isMcpConnectionClosed(client)) throw new Error('MCP connection closed during discovery')
 
       // If this server resources and we haven't added resource tools yet,
       // include our resource tools with this client's tools
@@ -2873,9 +3205,9 @@ export type TransformedMCPResult = {
  * content value — either byte-identical serialization or a JSON-equivalent
  * parse (servers commonly pretty-print the JSON in TextContent).
  */
-function jsonTextMatches(text: string, structuredContent: unknown): boolean {
+function jsonTextMatches(text: string, structuredContent: unknown, serialized: string): boolean {
   const trimmed = text.trim()
-  if (trimmed === jsonStringify(structuredContent)) return true
+  if (trimmed === serialized) return true
   try {
     return jsonDeepEqual(JSON.parse(trimmed), structuredContent)
   } catch {
@@ -2955,7 +3287,7 @@ export async function transformMCPResult(
       const alreadySerialized =
         serialized !== undefined &&
         transformedContent.some(
-          block => block.type === 'text' && jsonTextMatches(block.text, structuredContent),
+          block => block.type === 'text' && jsonTextMatches(block.text, structuredContent, serialized),
         )
       if (serialized !== undefined && !alreadySerialized) {
         transformedContent.push({
@@ -3528,29 +3860,30 @@ async function callMCPTool({
     })
 
     if ('isError' in result && result.isError) {
-      let errorDetails = 'Unknown error'
-      if (
-        'content' in result &&
-        Array.isArray(result.content) &&
-        result.content.length > 0
-      ) {
-        const firstContent = result.content[0]
-        if (
-          firstContent &&
-          typeof firstContent === 'object' &&
-          'text' in firstContent
-        ) {
-          errorDetails = firstContent.text
+      const blocks = Array.isArray(result.content) ? result.content : []
+      const first = blocks[0]
+      const errorDetails = typeof first?.text === 'string'
+        ? first.text
+        : !blocks.length && 'error' in result ? String(result.error) : 'Unknown error'
+      const diagnostics: string[] = []
+      for (const block of blocks) {
+        if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          diagnostics.push(block.text)
         }
-      } else if ('error' in result) {
-        // Fallback for legacy error format
-        errorDetails = String(result.error)
+      }
+      const structured = result.structuredContent
+      if (structured !== undefined) {
+        const serialized = jsonStringify(structured)
+        if (!diagnostics.some(text => jsonTextMatches(text, structured, serialized))) {
+          diagnostics.push(serialized)
+        }
       }
       logMCPError(name, errorDetails)
       throw new McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
         errorDetails,
         'MCP tool returned error',
         '_meta' in result && result._meta ? { _meta: result._meta } : undefined,
+        diagnostics.join('\n') || errorDetails,
       )
     }
     const elapsed = Date.now() - toolStartTime
@@ -3708,6 +4041,7 @@ export async function setupSdkMcpClients(
 
       try {
         // Connect the client
+        toolConnectionOrder.set(client, ++nextToolConnection)
         await client.connect(transport)
 
         connectionProjects.set(client, getCwd())
@@ -3715,30 +4049,33 @@ export async function setupSdkMcpClients(
         const capabilities = client.getServerCapabilities()
 
         // Create the connected client object
-        const connectedClient: MCPServerConnection = {
+        const connectedClient: ConnectedMCPServer = {
           type: 'connected',
           name,
           capabilities: capabilities || {},
           client,
           config: { ...config, scope: 'dynamic' as const },
-          cleanup: async () => {
+          cleanup: once(async () => {
+            retire()
             await client.close()
-          },
+          }),
         }
 
-        // Fetch tools if the server has them
-        const serverTools: Tool[] = []
-        if (capabilities?.tools) {
-          const sdkTools = await fetchToolsForClient(connectedClient)
-          serverTools.push(...sdkTools)
+        function retire() {
+          closeToolDiscovery(client)
+          const key = getMcpClientCacheKey(connectedClient)
+          if (toolInventories.cache.get(key)?.owner === client) toolInventories.cache.delete(key)
+          fetchCommandsForClient.retire(connectedClient)
+          fetchResourcesForClient.retire(connectedClient)
         }
+        client.onclose = retire
 
-        return {
-          client: connectedClient,
-          tools: serverTools,
-        }
+        // Claim the new inventory even if this server no longer offers tools.
+        const tools = await fetchToolsForClient(connectedClient)
+        if (isMcpConnectionClosed(connectedClient)) throw new Error('MCP connection closed during discovery')
+        return { client: connectedClient, tools }
       } catch (error) {
-        // If connection fails, return failed server
+        await client.close().catch(() => {})
         logMCPError(name, `Failed to connect SDK MCP server: ${error}`)
         return {
           client: {

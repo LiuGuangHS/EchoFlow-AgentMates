@@ -796,6 +796,7 @@ export async function addMcpConfig(
   name: string,
   config: unknown,
   scope: ConfigScope,
+  canWriteUserConfig?: () => boolean,
 ): Promise<void> {
   const validatedConfig = await validateMcpConfigForWrite(name, config)
 
@@ -856,13 +857,33 @@ export async function addMcpConfig(
     }
 
     case 'user': {
-      saveGlobalConfig(current => ({
-        ...current,
-        mcpServers: {
-          ...current.mcpServers,
-          [name]: validatedConfig,
-        },
-      }))
+      // Recheck the grant and the name against the latest on-disk config.
+      // Returning the same object skips the write and its retry path.
+      let refused: string | undefined
+      saveGlobalConfig(current => {
+        if (refused) return current
+        if (canWriteUserConfig) {
+          let authorized = false
+          try {
+            authorized = canWriteUserConfig()
+          } catch {
+            // A failed target lookup cannot authorize this write or its fallback.
+          }
+          if (!authorized) {
+            refused = 'MCP import is no longer authorized for this target'
+            return current
+          }
+        }
+        const servers = current.mcpServers
+        if (servers !== undefined && !isJsonObject(servers)) {
+          refused = 'Invalid user MCP configuration'
+        } else if (Object.hasOwn(servers ?? {}, name)) {
+          refused = `MCP server ${name} already exists in user config`
+        }
+        if (refused) return current
+        return { ...current, mcpServers: { ...servers, [name]: validatedConfig } }
+      })
+      if (refused) throw new Error(refused)
       break
     }
 

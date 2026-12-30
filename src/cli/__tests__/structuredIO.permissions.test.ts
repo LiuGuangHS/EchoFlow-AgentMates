@@ -1,12 +1,12 @@
 import { feature } from 'bun:bundle'
 import { expect, mock, test } from 'bun:test'
+import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
 import { SDKControlRequestSchema } from '../../entrypoints/sdk/controlSchemas.js'
 import {
   createSyntheticAssistantMessage,
   createToolStub,
 } from '../../remote/remotePermissionBridge.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
-import type { ToolUseContext } from '../../Tool.js'
 import { createReadRuleSuggestion } from '../../utils/permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js'
 import { getSessionState, notifySessionStateChanged } from '../../utils/sessionState.js'
@@ -83,23 +83,31 @@ test('mailbox asks preserve scope and order through the SDK without granting the
   expect(io.getPendingPermissionRequests()).toHaveLength(0)
 })
 
+test('a tool available only on the remote host can describe a request but cannot execute locally', async () => {
+  const tool = createToolStub('RemoteTool')
+  const context = createToolUseContext(getDefaultAppState())
+  const args = { name: 'review', details: { steps: 2 } }
+  expect(tool.isEnabled()).toBe(false)
+  expect(tool.inputSchema.parse(args)).toEqual(args)
+  expect(tool.inputSchema.safeParse(null).success).toBe(false)
+  expect(await tool.checkPermissions(args, context)).toMatchObject({ behavior: 'deny' })
+  const callTool = await loadToolCaller()
+  await expect(callTool(tool, args, context)).rejects.toThrow('only available in the remote session')
+})
+
 async function liveAsk(suggestions: PermissionUpdate[]) {
   const previous = getSessionState()
   const channel = new Stream<string>()
   const io = new StructuredIO(channel)
   const setAppState = mock(() => {})
-  const context: Partial<ToolUseContext> = {
-    abortController: new AbortController(),
-    getAppState: getDefaultAppState,
-    setAppState,
-  }
+  const context = { ...createToolUseContext(getDefaultAppState()), setAppState }
   const request = { subtype: 'can_use_tool' as const, tool_name: 'Read', tool_use_id: 'tool', input }
   try {
     const promptShown = mock(() => {})
     const decision = io.createCanUseTool(promptShown)(
       createToolStub('Read'),
       input,
-      context as ToolUseContext,
+      context,
       createSyntheticAssistantMessage(request, 'id'),
       'tool',
       { behavior: 'ask', message: 'Read?', suggestions, blockedPath: input.file_path },

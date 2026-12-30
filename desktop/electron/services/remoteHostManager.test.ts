@@ -1,8 +1,10 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { SYNC_CATALOG_HEADER } from '../../../src/server/services/remoteHostProtocol'
 import { RemoteHostManager } from './remoteHostManager'
 import { RemoteHostProfiles } from './remoteHostProfiles'
 import { RemoteHostFault, type HostFetch } from './remoteHostConnection'
@@ -959,6 +961,327 @@ describe('paired workspace lifecycle', () => {
     expect(readdirSync(dir)).toEqual(['server-profiles.json'])
   })
 
+  it('cancels a superseded catalog page without reusing its selections or forwarding local credentials', async () => {
+    const revision = 'b'.repeat(64)
+    const next = revision + ':1'
+    let finish!: (response: Response) => void
+    let start!: (signal: AbortSignal) => void
+    const waiting = new Promise<Response>(resolve => { finish = resolve })
+    const started = new Promise<AbortSignal>(resolve => { start = resolve })
+    const uploaded: string[] = []
+    let version = 'first'
+    const host = fixture(async (url, init) => {
+      const headers = new Headers(init.headers)
+      if (url.endsWith('/remote-host')) return Response.json(hello('a'))
+      if (url.endsWith('/sync/export')) {
+        const cursor = headers.get(SYNC_CATALOG_HEADER)
+        if (cursor === next) {
+          start(init.signal!)
+          return waiting
+        }
+        return Response.json({
+          catalog: 1, revision, total: version === 'first' ? 2 : 1,
+          items: [{ kind: 'provider', name: version, data: { name: version } }],
+          next: version === 'first' ? next : undefined,
+        })
+      }
+      if (headers.get(SYNC_CATALOG_HEADER) || headers.get('Authorization') !== 'Bearer ' + native('a')) {
+        throw new Error('Unexpected remote headers')
+      }
+      if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
+      uploaded.push(JSON.parse(String(init.body)).name)
+      return Response.json({ status: 'added' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = () => host.manager.request({ ...host.target(), action: 'preview' })
+    const early = preview()
+    const signal = await Promise.race([started, early.then(() => undefined)])
+    version = 'reselected'
+    const latest = await preview()
+    expect(signal?.aborted).toBe(true)
+    finish(Response.json({ catalog: 1, revision, total: 2, items: [{ kind: 'provider', name: 'late', data: {} }] }))
+    expect((await early).choices).toBeUndefined()
+    expect(latest.choices?.map(item => item.name)).toEqual(['reselected'])
+    const result = await host.manager.request({ ...host.target(), action: 'apply', selection: [latest.choices![0]!.id] })
+    expect(result.choices?.[0]?.status).toBe('added')
+    expect(uploaded).toEqual(['reselected'])
+  })
+
+  describe('desktop sync catalog', () => {
+    const revision = 'a'.repeat(64)
+    const source = { kind: 'skill', name: 'hidden', data: '# private fixture before upgrade' }
+    const digest = createHash('sha256').update(source.data).digest('hex')
+    const compact = { ...source, data: { action: 'file', digest } }
+    // The previous desktop keyed this fixture by the entire document on host a.
+    const v1Receipt = 'fb09aa1a3535c9d57335477b4b583abe4c0517c5248080069ff9c40d18138b12'
+    function peer() {
+      const response = hello('a')
+      response.capabilities.extensions = true
+      return Response.json(response)
+    }
+
+    it.each([
+      ['added', 'matched', 'added'],
+      ['added', 'conflict', 'conflict'],
+      ['added', 'missing', 'added'],
+      ['added', 'failed', 'unknown'],
+      ['unknown', 'missing', 'unknown'],
+      ['new', 'timeout', 'unknown'],
+    ] as const)('honors a %s receipt through pagination, restart and downgrade with %s', async (saved, status, expected) => {
+      const dir = directory()
+      const cursors: Array<string | null> = []
+      const reads: unknown[] = []
+      const previews: unknown[] = []
+      const writes: unknown[] = []
+      const wrongHeaders: string[] = []
+      let legacy = false
+      let verification: string = status
+      const transport: HostFetch = async (url, init) => {
+        const headers = new Headers(init.headers)
+        const cursor = headers.get(SYNC_CATALOG_HEADER)
+        const local = new URL(url).origin === 'http://127.0.0.1:8321'
+        const token = local ? 'local-credential' : native('a')
+        if (headers.get('Authorization') !== 'Bearer ' + token || (cursor && !url.endsWith('/sync/export'))) {
+          wrongHeaders.push(url)
+        }
+        if (url.endsWith('/remote-host')) return peer()
+        if (url.endsWith('/sync/export')) {
+          if (!local) wrongHeaders.push(url)
+          cursors.push(cursor)
+          if (legacy) return Response.json({ items: [source] })
+          const other = { ...compact, name: 'unselected', data: { action: 'file', digest: 'b'.repeat(64) } }
+          const first = cursor !== revision + ':1'
+          return Response.json({
+            catalog: 1, revision, total: 2, items: [first ? other : compact], next: first ? revision + ':1' : undefined,
+          })
+        }
+        const item = JSON.parse(String(init.body))
+        if (url.endsWith('/sync/skill-export')) {
+          if (!local) wrongHeaders.push(url)
+          reads.push(item)
+          return Response.json({ item: { ...source, extra: 'local-only' } })
+        }
+        if (local) wrongHeaders.push(url)
+        if (url.endsWith('/sync/preview')) {
+          previews.push(item)
+          return Response.json({ status: item.data.action === 'verify' ? verification : 'ready' })
+        }
+        if (!url.endsWith('/sync/apply')) throw new Error('Unexpected request')
+        writes.push(item)
+        verification = 'matched'
+        if (status === 'timeout') throw new DOMException('Timed out', 'TimeoutError')
+        return Response.json({ status: 'added' })
+      }
+      const open = () => fixture(transport, new RemoteHostProfiles(dir, cipher))
+      const preview = async (host: ReturnType<typeof open>) => {
+        const reply = await host.manager.request({ ...host.target(), action: 'preview' })
+        expect(reply.choices?.map(item => item.name)).toEqual(legacy ? ['hidden'] : ['unselected', 'hidden'])
+        expect(JSON.stringify(reply)).not.toContain(source.data)
+        return reply.choices!.at(-1)!
+      }
+      const first = open()
+      await first.select(first.store.pair(record('a'), native('a')))
+      if (saved !== 'new') first.store.update(first.manager.activeId, { syncResults: { [v1Receipt]: saved } })
+      expect((await preview(first)).status).toBe('ready')
+      first.manager.reset()
+      const host = open()
+      await host.manager.request({ action: 'status' })
+      const choice = await preview(host)
+      expect(choice.status).toBe('ready')
+      expect(cursors).toEqual(['1', revision + ':1', '1', revision + ':1'])
+      expect({ reads, previews, writes }).toEqual({ reads: [], previews: [], writes: [] })
+      const applied = await host.manager.request({ ...host.target(), action: 'apply', selection: [choice.id] })
+      const verify = { ...source, data: { action: 'verify', digest } }
+      const send = saved === 'new' || (saved === 'added' && status === 'missing')
+      expect(previews).toEqual([...(saved === 'new' ? [] : [verify]), ...(send ? [source] : [])])
+      expect(applied.choices?.[0]?.status).toBe(expected)
+      if (saved === 'new') {
+        host.manager.reset()
+        const restarted = open()
+        await restarted.manager.request({ action: 'status' })
+        legacy = true
+        const locked = await preview(restarted)
+        expect(locked.status).toBe('unknown')
+        expect((await restarted.manager.request({ ...restarted.target(), action: 'apply', selection: [locked.id] })).error).toBe('failed')
+      } else {
+        expect((await preview(host)).status).toBe(expected)
+        legacy = true
+        expect((await preview(host)).status).toBe(expected)
+        verification = 'matched'
+        expect((await preview(host)).status).toBe(saved)
+      }
+      expect(reads).toEqual([{ name: source.name, confirmed: true, digest }])
+      expect(writes).toEqual(send ? [source] : [])
+      expect(wrongHeaders).toEqual([])
+      expect(readFileSync(join(dir, 'server-profiles.json'), 'utf8')).not.toContain(source.data)
+    })
+
+    it.each(['revision', 'short', 'repeat', 'legacy', 'malformed', 'inflated', 'extended'])('discards the entire selection on a %s continuation', async reason => {
+      let pages = 0
+      const host = fixture(async url => {
+        if (url.endsWith('/remote-host')) return peer()
+        const total = reason === 'short' || reason === 'repeat' ? 3 : 2
+        const page = { catalog: 1, revision, total, items: [{ ...compact, name: 'file-' + pages }] }
+        if (++pages === 1) return Response.json({ ...page, next: revision + ':1' })
+        if (pages > 2) throw new Error('Repeated cursor')
+        if (reason === 'legacy') return Response.json({ items: page.items })
+        if (reason === 'malformed') return Response.json({ ...page, next: 'other' })
+        if (reason === 'inflated') return Response.json({ ...page, total: 3, next: revision + ':2' })
+        if (reason === 'extended') return Response.json({ ...page, next: revision + ':2' })
+        if (reason === 'revision') return Response.json({ ...page, revision: 'c'.repeat(64) })
+        return Response.json({ ...page, next: reason === 'repeat' ? revision + ':1' : undefined })
+      })
+      await host.select(host.store.pair(record('a'), native('a')))
+      const result = await host.manager.request({ ...host.target(), action: 'preview' })
+      expect(result.error).toBe('failed')
+      expect(result.choices).toBeUndefined()
+      expect(pages).toBe(2)
+    })
+
+    it.each(['changed', 'digest', 'wrong name', 'switch', 'cancel', 'reconnect'])('checks the confirmed file and active host before sending it on %s', async mode => {
+      let start!: (signal: AbortSignal) => void
+      let finish!: (response: Response) => void
+      const started = new Promise<AbortSignal>(resolve => { start = resolve })
+      const file = new Promise<Response>(resolve => { finish = resolve })
+      const sent: string[] = []
+      const host = fixture(async (url, init) => {
+        if (url.endsWith('/remote-host')) return peer()
+        if (url.endsWith('/sync/export')) return Response.json({ catalog: 1, revision, total: 1, items: [compact] })
+        if (url.endsWith('/sync/skill-export')) {
+          start(init.signal!)
+          return file
+        }
+        sent.push(url)
+        return Response.json({ status: url.endsWith('/sync/preview') ? 'ready' : 'added' })
+      })
+      const id = host.store.pair(record('a'), native('a'))
+      await host.select(id)
+      const list = await host.manager.request({ ...host.target(), action: 'preview' })
+      const candidate = list.choices![0]!.id
+      const apply = host.manager.request({ ...host.target(), action: 'apply', selection: [candidate] })
+      const signal = await Promise.race([started, apply.then(() => undefined)])
+      if (mode === 'switch') await host.select('local')
+      if (mode === 'cancel') await host.manager.request({ ...host.target(), action: 'cancelSync', candidate })
+      if (mode === 'reconnect') await host.manager.request({ ...host.target(), action: 'reconnect' })
+      finish(Response.json(mode === 'changed' ? { changed: true } : {
+        item: {
+          ...source,
+          name: mode === 'wrong name' ? 'other' : source.name,
+          data: mode === 'digest' ? 'different' : source.data,
+        },
+      }))
+      const result = await apply
+      expect(sent).toEqual([])
+      if (mode === 'switch' || mode === 'cancel' || mode === 'reconnect') expect(signal?.aborted).toBe(true)
+      else expect(result.choices?.[0]?.status).toBe('changed')
+      expect(host.store.get(id)?.syncResults).toBeUndefined()
+    })
+
+    it('releases a stalled local page on reconnect', async () => {
+      let start!: () => void
+      const reading = new Promise<void>(resolve => { start = resolve })
+      const cancel = vi.fn()
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      const host = fixture(async url => {
+        if (url.endsWith('/remote-host')) return peer()
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { stream = controller },
+          pull() { start() },
+          cancel,
+        }, { highWaterMark: 0 }))
+      })
+      await host.select(host.store.pair(record('a'), native('a')))
+      const pending = host.manager.request({ ...host.target(), action: 'preview' })
+      await Promise.race([reading, pending])
+      await host.manager.request({ ...host.target(), action: 'reconnect' })
+      if (!cancel.mock.calls.length) stream.close()
+      expect((await pending).choices).toBeUndefined()
+      expect(cancel).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('desktop sync negotiates version binding independently of MCP rollback under both required grants', async () => {
+    const response = hello('a')
+    const host = fixture(async () => Response.json(response))
+    const id = host.store.pair(record('a'), native('a'))
+    for (const [settings, extensions, binding, rollback] of [
+      [true, true, true, false], [true, true, false, true], [false, true, true, true],
+      [true, false, true, true], [true, true, 'true', true],
+    ] as const) {
+      Object.assign(response.capabilities, { settings, extensions, skillVersionBinding: binding, mcpAddRollback: rollback })
+      const caps = (await host.select(id)).connection.hello!.capabilities
+      expect(caps.skillVersionBinding).toBe(settings && extensions && binding === true ? true : undefined)
+      expect(caps.mcpAddRollback).toBe(settings && extensions && rollback ? true : undefined)
+    }
+  })
+
+  it('desktop sync limits an older target to explicitly chosen unversioned sources', async () => {
+    const source = (name: string, source: string, version?: string) => ({
+      kind: 'skill', name, data: {
+        id: source + ':' + name, source, slug: name, version, installedAt: 'fixture', fileCount: 1,
+        owner: source === 'clawhub' ? 'alice' : undefined,
+      },
+    })
+    const items = [source('pin', 'clawhub', '2'), source('guide', 'skillhub', '1'), source('legacy', 'clawhub'), source('older', 'skillhub')]
+    const sent: unknown[] = []
+    const host = fixture(async (url, init) => {
+      if (url.endsWith('/remote-host')) {
+        const peer = hello('a')
+        Object.assign(peer.capabilities, { extensions: true, mcpAddRollback: true })
+        return Response.json(peer)
+      }
+      if (url.endsWith('/sync/export')) return Response.json({ items })
+      const item = JSON.parse(String(init.body))
+      sent.push(item)
+      if (url.endsWith('/sync/apply')) return Response.json({ status: 'added' })
+      return Response.json({ status: item.data.action === 'verify' ? 'missing' : 'ready' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const { choices } = await host.manager.request({ ...host.target(), action: 'preview' })
+    expect(choices).toMatchObject([
+      { status: 'unsupported', manualInstall: { source: 'clawhub', skill: 'alice/pin', version: '2' } },
+      { status: 'unsupported', manualInstall: { source: 'skillhub', skill: 'guide', version: '1' } },
+      { status: 'ready' }, { status: 'ready' },
+    ])
+    const apply = (selection: string[]) => host.manager.request({ ...host.target(), action: 'apply', selection })
+    for (const item of choices!.slice(0, 2)) expect((await apply([item.id])).error).toBe('failed')
+    expect(sent).toEqual([])
+    const result = await apply(choices!.slice(2).map(choice => choice.id))
+    expect(result.choices?.map(choice => choice.status)).toEqual(['added', 'added'])
+    expect(sent).toEqual([
+      { kind: 'skill', name: 'legacy', data: { action: 'verify', marketId: 'clawhub:legacy', owner: 'alice' } },
+      items[2], items[2], items[3], items[3],
+    ])
+  })
+
+  it('desktop sync retires the versioned selection across withdrawal and restoration on the same host', async () => {
+    vi.useFakeTimers()
+    const peer = hello('a')
+    const caps = Object.assign(peer.capabilities, { extensions: true, skillVersionBinding: true, mcpAddRollback: true })
+    const writes: string[] = []
+    const host = fixture(async url => {
+      if (url.endsWith('/remote-host')) return Response.json(peer)
+      if (url.endsWith('/sync/export')) return Response.json({ items: [{
+        kind: 'skill', name: 'versioned', data: { id: 'skillhub:versioned', source: 'skillhub', version: '1' },
+      }] })
+      writes.push(url)
+      return Response.json({ status: url.endsWith('/sync/apply') ? 'added' : 'ready' })
+    })
+    await host.select(host.store.pair(record('a'), native('a')))
+    const preview = async () => (await host.manager.request({ ...host.target(), action: 'preview' })).choices![0]!
+    const first = await preview()
+    expect(first.status).toBe('ready')
+    caps.skillVersionBinding = false
+    await advanceTime(20_000)
+    expect(host.manager.status().hello?.capabilities.mcpAddRollback).toBe(true)
+    caps.skillVersionBinding = true
+    await advanceTime(20_000)
+    const stale = await host.manager.request({ ...host.target(), action: 'apply', selection: [first.id] })
+    expect(stale.error).toBe('failed')
+    expect(writes).toEqual([])
+    expect((await preview()).status).toBe('ready')
+  })
+
   it('requires an owner-aware host before copying ClawHub skills and rechecks the same author after restart', async () => {
     const dir = directory()
     const data = { id: 'clawhub:demo', source: 'clawhub', slug: 'demo', version: '2', owner: 'alice', installedAt: 'x', fileCount: 1 }
@@ -970,7 +1293,7 @@ describe('paired workspace lifecycle', () => {
     const transport: HostFetch = async (url, init) => {
       if (url.endsWith('/remote-host')) {
         const response = hello('a')
-        response.capabilities.extensions = true
+        Object.assign(response.capabilities, { extensions: true, skillVersionBinding: true })
         return Response.json(response)
       }
       if (url.endsWith('/sync/export')) return Response.json({ items: [item, legacy] })
@@ -1023,7 +1346,7 @@ describe('paired workspace lifecycle', () => {
     const transport: HostFetch = async (url, init) => {
       if (url.endsWith('/remote-host')) {
         const response = hello('a')
-        response.capabilities.extensions = allowed
+        Object.assign(response.capabilities, { extensions: allowed, skillVersionBinding: allowed })
         return Response.json(response)
       }
       if (url.endsWith('/sync/export')) return Response.json({ items })
@@ -1170,7 +1493,7 @@ describe('paired workspace lifecycle', () => {
     expect(Object.values(host.store.get(host.manager.activeId)!.syncResults!)).toEqual(['unknown'])
   })
 
-  it('keeps partial receipts across reconnects and only retries explicitly reselected, unsent versions', async () => {
+  it.each(['exact', 'padded'])('keeps partial receipts across reconnects with %s provider names and retries only reselected items', async variant => {
     const items = ['first', 'second', 'third'].map(name => ({ kind: 'provider', name, data: { apiKey: 'fixture-secret' } }))
     const written: string[] = []
     const reads: string[] = []
@@ -1180,7 +1503,9 @@ describe('paired workspace lifecycle', () => {
       if (url.endsWith('/api/providers')) {
         reads.push(url)
         expect(init.method).toBe('GET')
-        return Response.json({ providers: written.map(name => ({ name, hasApiKey: true })) })
+        return Response.json({ providers: written.map(name => ({
+          name: variant === 'padded' ? '  ' + name + ' ' : name, hasApiKey: true,
+        })) })
       }
       if (url.endsWith('/sync/preview')) return Response.json({ status: 'ready' })
       const { name } = JSON.parse(String(init.body))
@@ -1236,7 +1561,7 @@ describe('paired workspace lifecycle', () => {
     expect(writes).toHaveBeenCalledOnce()
   })
 
-  it.each(['gateway', 'proxy', 'stale', 'wrong-status', 'storage'])('requires a current pre-dispatch receipt to retry a limited sync: %s', async reason => {
+  it.each(['gateway', 'cleanup', 'proxy', 'stale', 'wrong-status', 'storage'])('requires a current pre-dispatch receipt to retry a limited sync: %s', async reason => {
     const dir = directory()
     let blocked = false
     const store = new RemoteHostProfiles(dir, cipher, (from, to) => {
@@ -1257,7 +1582,10 @@ describe('paired workspace lifecycle', () => {
       if (attempts.length !== 2) return Response.json({ status: 'added' })
       blocked = reason === 'storage'
       const receipt = reason === 'stale' ? attempts[0] : attempt
-      return Response.json({ error: 'Too many requests' }, {
+      const body = reason === 'cleanup'
+        ? new ReadableStream<Uint8Array>({ cancel() { throw new Error('Response body already closed') } })
+        : JSON.stringify({ error: 'Too many requests' })
+      return new Response(body, {
         status: reason === 'wrong-status' ? 503 : 429,
         headers: reason === 'proxy' || !receipt ? {} : { 'X-EchoFlow-Sync-Not-Executed': receipt },
       })
@@ -1268,7 +1596,7 @@ describe('paired workspace lifecycle', () => {
     const selection = (await preview()).map(choice => choice.id)
     const batch = await apply(selection)
     blocked = false
-    const retry = reason === 'gateway'
+    const retry = reason === 'gateway' || reason === 'cleanup'
     expect(batch.choices?.map(choice => choice.status)).toEqual(['added', retry ? 'failed' : 'unknown', 'skipped'])
     expect(batch.error).toBe(reason === 'storage' ? 'storage' : reason === 'wrong-status' ? 'offline' : 'failed')
     expect((await apply([selection[1]!])).error).toBe('failed')
