@@ -1,12 +1,13 @@
 import type { Message } from '../../types/message.js'
+import { assistantResponseKey, isHumanTurn } from '../../utils/messagePredicates.js'
 
 /**
  * Groups messages at API-round boundaries: one group per API round-trip.
  * A boundary fires when a NEW assistant response begins (different
- * message.id from the prior assistant). For well-formed conversations
+ * response key or a new human turn). For well-formed conversations
  * this is an API-safe split point — the API contract requires every
  * tool_use to be resolved before the next assistant turn, so pairing
- * validity falls out of the assistant-id boundary. For malformed inputs
+ * validity follows from the response boundary. For malformed inputs
  * (dangling tool_use after resume/truncation) the fork's
  * ensureToolResultPairing repairs the split at API time.
  *
@@ -22,17 +23,12 @@ import type { Message } from '../../types/message.js'
 export function groupMessagesByApiRound(messages: Message[]): Message[][] {
   const groups: Message[][] = []
   let current: Message[] = []
-  // message.id of the most recently seen assistant. This is the sole
-  // boundary gate: streaming chunks from the same API response share an
-  // id, so boundaries only fire at the start of a genuinely new round.
-  // normalizeMessages yields one AssistantMessage per content block, and
-  // StreamingToolExecutor interleaves tool_results between chunks live
-  // (yield order, not concat order — see query.ts:613). The id check
-  // correctly keeps `[tu_A(id=X), result_A, tu_B(id=X)]` in one group.
-  let lastAssistantId: string | undefined
+  // StreamingToolExecutor can yield a result between two blocks of a
+  // single response. Restored results may only have the wire block.
+  let lastResponse: string | undefined
 
   // In a well-formed conversation the API contract guarantees every
-  // tool_use is resolved before the next assistant turn, so lastAssistantId
+  // tool_use is resolved before the next assistant turn, so lastResponse
   // alone is a sufficient boundary gate. Tracking unresolved tool_use IDs
   // would only do work when the conversation is malformed (dangling tool_use
   // after resume-from-partial-batch or max_tokens truncation) — and in that
@@ -41,19 +37,17 @@ export function groupMessagesByApiRound(messages: Message[]): Message[][] {
   // ensureToolResultPairing at claude.ts:1136 repairs the dangling tu at
   // API time.
   for (const msg of messages) {
-    if (
-      msg.type === 'assistant' &&
-      msg.message.id !== lastAssistantId &&
-      current.length > 0
-    ) {
-      groups.push(current)
-      current = [msg]
-    } else {
-      current.push(msg)
-    }
     if (msg.type === 'assistant') {
-      lastAssistantId = msg.message.id
+      const key = assistantResponseKey(msg)
+      if (key !== lastResponse && current.length > 0) {
+        groups.push(current)
+        current = []
+      }
+      lastResponse = key
+    } else if (isHumanTurn(msg)) {
+      lastResponse = undefined
     }
+    current.push(msg)
   }
 
   if (current.length > 0) {

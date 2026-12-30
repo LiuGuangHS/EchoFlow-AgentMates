@@ -65,6 +65,7 @@ import {
 } from '../../utils/hooks.js'
 import { logError } from '../../utils/log.js'
 import { MEMORY_TYPE_VALUES } from '../../utils/memory/types.js'
+import { assistantResponseKey } from '../../utils/messagePredicates.js'
 import {
   createCompactBoundaryMessage,
   createUserMessage,
@@ -516,11 +517,14 @@ export async function compactConversation(
   recompactionInfo?: RecompactionInfo,
 ): Promise<CompactionResult> {
   try {
-    if (messages.length === 0) {
+    // A text-only 413 may have stripped media from the summary input. The
+    // original history still owns the transcript and the boundary's parent.
+    const { forkContextMessages } = cacheSafeParams
+    if (messages.length === 0 || forkContextMessages.length === 0) {
       throw new Error(ERROR_MESSAGE_NOT_ENOUGH_MESSAGES)
     }
 
-    const preCompactTokenCount = tokenCountWithEstimation(messages)
+    const preCompactTokenCount = tokenCountWithEstimation(forkContextMessages)
 
     const appState = context.getAppState()
     void logPermissionContextForAnts(appState.toolPermissionContext, 'summary')
@@ -565,12 +569,12 @@ export async function compactConversation(
     })
     const apiAttemptBudget = createCompactApiAttemptBudget()
 
-    let messagesToSummarize = messages
     let retryCacheSafeParams = cacheSafeParams
     let summaryResponse: AssistantMessage
     let summary: string | null
     let ptlAttempts = 0
     for (;;) {
+      const messagesToSummarize = retryCacheSafeParams.forkContextMessages
       summaryResponse = await streamCompactSummary({
         messages: messagesToSummarize,
         summaryRequest,
@@ -597,7 +601,7 @@ export async function compactConversation(
               messagesToSummarize,
               summaryResponse,
               inferCompactRequestCounts(
-                messages,
+                forkContextMessages,
                 preCompactTokenCount,
                 context.options.mainLoopModel,
               ),
@@ -618,9 +622,7 @@ export async function compactConversation(
         droppedMessages: messagesToSummarize.length - truncated.length,
         remainingMessages: truncated.length,
       })
-      messagesToSummarize = truncated
-      // The forked-agent path reads from cacheSafeParams.forkContextMessages,
-      // not the messages param — thread the truncated set through both paths.
+      // The fork and the streaming fallback share the same trimmed history.
       retryCacheSafeParams = {
         ...retryCacheSafeParams,
         forkContextMessages: truncated,
@@ -1305,7 +1307,7 @@ function selectCompactSummaryResponse(
     block => block.type !== 'text' || block.text.trim() !== '',
   )) return next
   if (current.isApiErrorMessage) return current
-  if (current.message.id !== next.message.id || current.requestId !== next.requestId) return next
+  if (assistantResponseKey(current) !== assistantResponseKey(next)) return next
   // message_delta updates only the last block. Keep its terminal metadata with
   // the selected text, without changing the fork's messages or transcript.
   return { ...current, message: { ...next.message, content: current.message.content } }

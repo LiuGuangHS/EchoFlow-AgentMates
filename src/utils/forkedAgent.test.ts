@@ -243,4 +243,16 @@ describe('runForkedAgent usage', () => {
       input_tokens: 7, output_tokens: 9, cache_read_input_tokens: 0,
     })
   })
+
+  test('keeps a provider receipt on an interrupted opening frame and replaces it on later deltas', async () => {
+    const opening = start(normalizeUsage({ input_tokens: 31, cost_usd: 0.5 }))
+    const correction = delta(normalizeUsage({ output_tokens: 2, cost_usd: 0.2 }))
+    const { totalUsage } = await replay(
+      request, opening, createSystemStreamingFallbackMessage('stream_retry'),
+      opening, correction, correction, stop, stop,
+    )
+    expect(totalUsage).toMatchObject({
+      input_tokens: 62, output_tokens: 2, cost: { amount: 0.7, currency: 'USD' },
+    })
+  })
 })

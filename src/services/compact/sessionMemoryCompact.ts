@@ -7,6 +7,7 @@ import type { HookResultMessage, Message } from '../../types/message.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
+import { assistantResponseKey, isHumanTurn } from '../../utils/messagePredicates.js'
 import {
   createCompactBoundaryMessage,
   createUserMessage,
@@ -187,14 +188,13 @@ function hasToolUseWithIds(message: Message, toolUseIds: Set<string>): boolean {
 
 /**
  * Adjust the start index to ensure we don't split tool_use/tool_result pairs
- * or thinking blocks that share the same message.id with kept assistant messages.
+ * or thinking blocks that belong to a kept assistant response.
  *
  * If ANY message we're keeping contains tool_result blocks, we need to
  * include the preceding assistant message(s) that contain the matching tool_use blocks.
  *
- * Additionally, if ANY assistant message in the kept range has the same message.id
- * as a preceding assistant message (which may contain thinking blocks), we need to
- * include those messages so they can be properly merged by normalizeMessagesForAPI.
+ * If a response spans the cut, keep its earlier blocks so they can be merged by
+ * normalizeMessagesForAPI. A reused ID from a previous turn is independent.
  *
  * This handles the case where streaming yields separate messages per content block
  * (thinking, tool_use, etc.) with the same message.id but different uuids. If the
@@ -285,27 +285,18 @@ export function adjustIndexToPreserveAPIInvariants(
     }
   }
 
-  // Step 2: Handle thinking blocks that share message.id with kept assistant messages
-  // Collect all message.ids from assistant messages in the kept range
-  const messageIdsInKeptRange = new Set<string>()
+  // Only responses in the human turn containing the cut can straddle it.
+  const keptResponses = new Set<string>()
   for (let i = adjustedIndex; i < messages.length; i++) {
-    const msg = messages[i]!
-    if (msg.type === 'assistant' && msg.message.id) {
-      messageIdsInKeptRange.add(msg.message.id)
-    }
+    const message = messages[i]!
+    if (isHumanTurn(message)) break
+    if (message.type === 'assistant') keptResponses.add(assistantResponseKey(message))
   }
 
-  // Look backwards for assistant messages with the same message.id that are not in the kept range
-  // These may contain thinking blocks that need to be merged by normalizeMessagesForAPI
   for (let i = adjustedIndex - 1; i >= 0; i--) {
     const message = messages[i]!
-    if (
-      message.type === 'assistant' &&
-      message.message.id &&
-      messageIdsInKeptRange.has(message.message.id)
-    ) {
-      // This message has the same message.id as one in the kept range
-      // Include it so thinking blocks can be properly merged
+    if (isHumanTurn(message)) break
+    if (message.type === 'assistant' && keptResponses.has(assistantResponseKey(message))) {
       adjustedIndex = i
     }
   }

@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { normalizeUsage } from '../../services/api/emptyUsage.js'
+import { createAssistantMessage, createUserMessage } from '../messages.js'
 import {
   getCurrentUsage,
   getTokenCountFromUsage,
@@ -175,6 +177,45 @@ describe('tokenCountWithEstimation', () => {
     })] as never
 
     expect(tokenCountWithEstimation(messages)).toBeGreaterThan(1_000)
+  })
+
+  test('a reused response ID cannot pull older requests into the current usage estimate', () => {
+    const prior = createAssistantMessage({ content: 'old'.repeat(500) })
+    const next = createAssistantMessage({ content: 'new', usage: normalizeUsage(realUsage) })
+    prior.message.model = next.message.model = 'gateway'
+    prior.message.id = next.message.id = 'reused'
+    prior.requestId = 'request-1'
+    next.requestId = 'request-2'
+    const result = createUserMessage({
+      content: [{ type: 'tool_result', tool_use_id: 'first', content: 'result'.repeat(100) }],
+    })
+    expect(tokenCountWithEstimation([prior, result, next])).toBe(241_000)
+    next.message.usage = normalizeUsage({ ...realUsage, output_tokens: 0 })
+    expect(tokenCountWithEstimation([prior, result, next])).toBe(tokenCountWithEstimation([next]))
+
+    delete prior.requestId
+    delete next.requestId
+    const prompt = createUserMessage({ content: 'continue'.repeat(100) })
+    expect(tokenCountWithEstimation([prior, prompt, next])).toBe(tokenCountWithEstimation([next]))
+  })
+
+  test('estimates unreported fragments on both sides of a prompt-only usage record', () => {
+    const reply = createAssistantMessage({
+      content: 'response', usage: normalizeUsage({ ...realUsage, output_tokens: 0 }),
+    })
+    const fragment = createAssistantMessage({ content: 'fragment'.repeat(100) })
+    reply.message.model = fragment.message.model = 'gateway'
+    fragment.message.id = reply.message.id
+    delete fragment.message.usage
+    const before = tokenCountWithEstimation([fragment, reply])
+    expect(before).toBeGreaterThan(tokenCountWithEstimation([reply]))
+    expect(tokenCountWithEstimation([reply, fragment])).toBe(before)
+
+    reply.message.usage = normalizeUsage(realUsage)
+    expect(tokenCountWithEstimation([reply, fragment])).toBe(241_000)
+    const prompt = createUserMessage({ content: 'next turn' })
+    expect(tokenCountWithEstimation([reply, prompt, fragment]))
+      .toBeGreaterThan(tokenCountWithEstimation([reply, prompt]))
   })
 
   test('counts interleaved tool results without recounting assistant siblings', () => {

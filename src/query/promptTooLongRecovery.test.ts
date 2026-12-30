@@ -157,6 +157,7 @@ async function run(options: {
   const sentToModel: number[] = []
   const rejectedBodies: string[] = []
   const compactedInputs: number[] = []
+  let summaryContext: QueryParams['messages'] | undefined
   const callModel: NonNullable<QueryParams['deps']>['callModel'] = async function* (request) {
     sentToModel.push(request.messages.length)
     const next = responses.shift()
@@ -180,8 +181,13 @@ async function run(options: {
     }
     yield OUTCOMES[next]()
   }
-  const compactAfterPromptTooLong: NonNullable<QueryParams['deps']>['compactAfterPromptTooLong'] = async ({ messages, toolUseContext }) => {
+  const compactAfterPromptTooLong: NonNullable<QueryParams['deps']>['compactAfterPromptTooLong'] = async ({
+    messages,
+    toolUseContext,
+    cacheSafeParams,
+  }) => {
     compactedInputs.push(messages.length)
+    summaryContext = cacheSafeParams.forkContextMessages
     if (options.compaction === 'fails') return null
     if (options.compaction === 'stopped') {
       // The user presses Stop while the summary is being written.
@@ -219,7 +225,10 @@ async function run(options: {
   const tooLongErrors = output.filter(message => message.type === 'assistant' && ['prompt_too_long', 'request_too_large'].includes((message as { businessErrorCode?: string }).businessErrorCode ?? ''))
   const boundaries = output.filter(message => message.type === 'system' && (message as { subtype?: string }).subtype === 'compact_boundary')
   const interruptions = output.filter(message => message.type === 'user' && JSON.stringify((message as { message?: unknown }).message).includes('interrupted'))
-  return { terminal, sentToModel, rejectedBodies, compactedInputs, tooLongErrors, boundaries, interruptions }
+  return {
+    terminal, sentToModel, rejectedBodies, compactedInputs, summaryContext,
+    tooLongErrors, boundaries, interruptions,
+  }
 }
 
 describe('query recovery from a provider prompt-too-long rejection', () => {
@@ -313,6 +322,17 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
     expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(rejectedTokens)
   })
 
+  test('learns a relay limit after a measured text-only 413 on a large request', async () => {
+    const history = historyMessages({ answered: true })
+    const result = await run({ history, responses: ['http_413', 'reply'] })
+
+    expect(result.terminal).toEqual({ reason: 'completed' })
+    expect(result.rejectedBodies).toHaveLength(1)
+    expect(result.boundaries).toHaveLength(1)
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k'))
+      .toBe(tokensModule.tokenCountWithEstimation(history))
+  })
+
   test('leaves a 413 on a request carrying media to the media stripping of the next turn', async () => {
     const result = await run({ responses: ['too_large'], history: historyMessages({ image: true }) })
 
@@ -320,7 +340,7 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
     expect(result.tooLongErrors).toHaveLength(1)
   })
 
-  test('surfaces a 413 once when an @-mentioned file adds an image to a text prompt', async () => {
+  async function historyWithMentionedImage() {
     const { createAttachmentMessage } = await import('../utils/attachments.js')
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
     const history = historyMessages({ answered: true })
@@ -337,6 +357,11 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
       }),
     )
 
+    return history
+  }
+
+  test('surfaces a 413 once when an @-mentioned file adds an image to a text prompt', async () => {
+    const history = await historyWithMentionedImage()
     const result = await run({ history, responses: ['http_413', 'reply'] })
 
     expect(result.rejectedBodies).toHaveLength(1)
@@ -348,8 +373,31 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
     expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
   })
 
+  test('keeps a stripped @-mentioned image out of the summary after a text-only 413', async () => {
+    const history = await historyWithMentionedImage()
+    history.push(
+      tooLarge(),
+      messagesModule.createUserMessage({ content: 'continue with the text' }),
+    )
+    const original = structuredClone(history)
+
+    const result = await run({ history, responses: ['http_413', 'reply'] })
+
+    expect(result.rejectedBodies[0]).toContain('[image]')
+    expect(result.compactedInputs).toEqual([history.length])
+    const summary = JSON.stringify(result.summaryContext)
+    expect(summary).toContain('describe @shot.png')
+    expect(summary).toContain('[image]')
+    expect(summary).not.toContain('"type":"image"')
+    expect(history).toEqual(original)
+    expect(result.terminal).toEqual({ reason: 'completed' })
+  })
+
   test('recovers once from a text-only 413 after an older rejection stripped the screenshot', async () => {
     const history = historyMessages({ answered: true, image: true })
+    const prior = history.find(message => message.type === 'assistant')
+    if (!prior) throw new Error('Missing earlier usage')
+    prior.message.usage = normalizeUsage({ input_tokens: 14_500, output_tokens: 50 })
     history.push(
       messagesModule.createAssistantAPIErrorMessage({
         content: 'Request too large (max 20MB). Try with a smaller file.',
@@ -362,6 +410,9 @@ describe('query recovery from a provider prompt-too-long rejection', () => {
     expect(result.rejectedBodies).toHaveLength(1)
     expect(result.rejectedBodies[0]).toContain('[image]')
     expect(result.rejectedBodies[0]).not.toContain('"type":"image"')
+    // Only the original screenshot pushes the estimate past the 16K learning floor.
+    expect(tokensModule.tokenCountWithEstimation(history)).toBeGreaterThan(16_000)
+    expect(contextModule.getEffectiveModelContextWindow('custom-200k')).toBe(200_000)
     expect(result.compactedInputs).toEqual([history.length])
     expect(result.sentToModel).toEqual([history.length, 2])
     expect(result.tooLongErrors).toHaveLength(0)

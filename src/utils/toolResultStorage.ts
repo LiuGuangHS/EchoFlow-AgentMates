@@ -20,6 +20,7 @@ import { logForDebugging } from './debug.js'
 import { getErrnoCode, toError } from './errors.js'
 import { formatFileSize } from './format.js'
 import { logError } from './log.js'
+import { assistantResponseKey, isHumanTurn } from './messagePredicates.js'
 import { getProjectDir } from './sessionStorage.js'
 import { jsonStringify } from './slowOperations.js'
 
@@ -608,10 +609,8 @@ function collectCandidatesByMessage(
     current = []
   }
 
-  // Track all assistant message.ids seen so far — same-ID fragments are
-  // merged by normalizeMessagesForAPI (messages.ts ~2126 walks back PAST
-  // different-ID assistants via `continue`), so any re-appearance of a
-  // previously-seen ID must NOT create a group boundary. Two scenarios:
+  // Within one human turn, normalizeMessagesForAPI can merge fragments
+  // even when another response or a tool result separates them.
   //   • Consecutive: streamingToolExecution yields one AssistantMessage per
   //     content_block_stop (same id); a fast tool drains between blocks;
   //     abort/hook-stop leaves [asst(X), user(trA), asst(X), user(trB)].
@@ -620,14 +619,16 @@ function collectCandidatesByMessage(
   // In both, normalizeMessagesForAPI merges the X fragments into one wire
   // assistant, and their following tool_results merge into one wire user
   // message — so the budget must see them as one group too.
-  const seenAsstIds = new Set<string>()
+  const seenResponses = new Set<string>()
   for (const message of messages) {
     if (message.type === 'user') {
+      if (isHumanTurn(message)) seenResponses.clear()
       current.push(...collectCandidatesFromMessage(message))
     } else if (message.type === 'assistant') {
-      if (!seenAsstIds.has(message.message.id)) {
+      const key = assistantResponseKey(message)
+      if (!seenResponses.has(key)) {
         flush()
-        seenAsstIds.add(message.message.id)
+        seenResponses.add(key)
       }
     }
     // progress / attachment / system are filtered or merged by

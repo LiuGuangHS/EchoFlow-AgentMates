@@ -1,7 +1,11 @@
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { contextCacheCreationTokens } from '../services/api/emptyUsage.js'
-import { roughTokenCountEstimationForMessages } from '../services/tokenEstimation.js'
+import {
+  roughTokenCountEstimationForMessage,
+  roughTokenCountEstimationForMessages,
+} from '../services/tokenEstimation.js'
 import type { AssistantMessage, Message } from '../types/message.js'
+import { assistantResponseKey, isHumanTurn } from './messagePredicates.js'
 import { SYNTHETIC_MESSAGES, SYNTHETIC_MODEL } from './messages.js'
 import { jsonStringify } from './slowOperations.js'
 
@@ -21,18 +25,12 @@ export function getTokenUsage(message: Message): Usage | undefined {
 }
 
 /**
- * Get the API response id for an assistant message with real (non-synthetic) usage.
- * Used to identify split assistant records that came from the same API response —
- * when parallel tool calls are streamed, each content block becomes a separate
- * AssistantMessage record, but they all share the same message.id.
+ * A streamed response can report usage on just one of its content blocks.
+ * Its other blocks still share the response key.
  */
-function getAssistantMessageId(message: Message): string | undefined {
-  if (
-    message?.type === 'assistant' &&
-    'id' in message.message &&
-    message.message.model !== SYNTHETIC_MODEL
-  ) {
-    return message.message.id
+function getUsageResponseKey(message: Message): string | undefined {
+  if (message.type === 'assistant' && message.message.model !== SYNTHETIC_MODEL) {
+    return assistantResponseKey(message)
   }
   return undefined
 }
@@ -285,67 +283,50 @@ export function getAssistantMessageContentLength(
  *
  * Implementation note on parallel tool calls: when the model makes multiple
  * tool calls in one response, the streaming code emits a SEPARATE assistant
- * record per content block (all sharing the same message.id and usage), and
+ * record per content block (all sharing a response key), and
  * the query loop interleaves each tool_result immediately after its tool_use.
  * So the messages array looks like:
  *   [..., assistant(id=A), user(result), assistant(id=A), user(result), ...]
  * If we stop at the LAST assistant record, we only estimate the one tool_result
  * after it and miss all the earlier interleaved tool_results — which will ALL
  * be in the next API request. To avoid undercounting, after finding a usage-
- * bearing record we walk back to the FIRST sibling with the same message.id
+ * bearing record we walk back to the FIRST sibling from the same response
  * so every interleaved tool_result is included in the rough estimate.
  */
 export function tokenCountWithEstimation(messages: readonly Message[]): number {
-  let i = messages.length - 1
-  while (i >= 0) {
+  for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
     const usage = message ? getTokenUsage(message) : undefined
-    // Placeholder all-zero usage must not anchor the count: it would report
-    // the whole conversation as ~empty and auto-compact would never fire.
-    // Skip it so the anchor falls back to an earlier real usage (the skipped
-    // messages are then covered by the rough estimation slice below).
-    if (message && usage && isUsableContextUsage(usage)) {
-      // Walk back past any earlier sibling records split from the same API
-      // response (same message.id) so interleaved tool_results between them
-      // are included in the estimation slice.
-      const responseId = getAssistantMessageId(message)
-      let messagesAfterUsage: readonly Message[] = messages.slice(i + 1)
-      if (responseId) {
-        let j = i - 1
-        while (j >= 0) {
-          const prior = messages[j]
-          const priorId = prior ? getAssistantMessageId(prior) : undefined
-          if (priorId === responseId) {
-            // Earlier split of the same API response — anchor here instead.
-            i = j
-          } else if (priorId !== undefined) {
-            // Hit a different API response — stop walking.
-            break
-          }
-          // priorId === undefined: a user/tool_result/attachment message,
-          // possibly interleaved between splits — keep walking.
-          j--
-        }
-        messagesAfterUsage = messages
-          .slice(i + 1)
-          .filter(candidate => getAssistantMessageId(candidate) !== responseId)
+    // Zero placeholders and output-only records belong to the estimate
+    // following the last reliable prompt count.
+    if (!message || !usage || !isUsableContextUsage(usage)) continue
+
+    const responseKey = getUsageResponseKey(message)
+    let first = i
+    if (responseKey) {
+      for (let j = i - 1; j >= 0; j--) {
+        const prior = messages[j]!
+        if (isHumanTurn(prior)) break
+        const priorKey = getUsageResponseKey(prior)
+        if (priorKey === responseKey) first = j
+        else if (priorKey !== undefined) break
       }
-      const unreportedOutputEstimate = usage.output_tokens === 0
-        ? roughTokenCountEstimationForMessages(
-            responseId
-              ? messages.filter(
-                  candidate => getAssistantMessageId(candidate) === responseId,
-                )
-              : [message],
-          )
-        : 0
-      return (
-        getTokenCountFromUsage(usage) +
-        unreportedOutputEstimate +
-        roughTokenCountEstimationForMessages(messagesAfterUsage)
-      )
     }
-    i--
+
+    // Count all interleaved results and any output omitted by the relay.
+    // A later human prompt can start a fresh response with the same ID.
+    let total = getTokenCountFromUsage(usage)
+    let sameTurn = true
+    for (let j = first; j < messages.length; j++) {
+      const candidate = messages[j]!
+      if (isHumanTurn(candidate)) sameTurn = false
+      const sibling = j === i ||
+        (sameTurn && responseKey && getUsageResponseKey(candidate) === responseKey)
+      if (!sibling || usage.output_tokens === 0) {
+        total += roughTokenCountEstimationForMessage(candidate)
+      }
+    }
+    return total
   }
   return roughTokenCountEstimationForMessages(messages)
 }

@@ -41,6 +41,25 @@ describe('side questions with a restored per-test fork spy', async () => {
     const completed = createUserMessage({ content: [{ type: 'tool_result', tool_use_id: 'pending', content: 'real result' }] })
     expect(prepareSideQuestionContext([user, tool, completed])).toHaveLength(3)
   })
+  test('removes only the unfinished response when a gateway reuses or omits IDs', () => {
+    const completed = createAssistantMessage({ content: 'previous response' })
+    const partial = createAssistantMessage({ content: 'unfinished' })
+    partial.message.stop_reason = null
+    partial.message.id = completed.message.id
+    completed.requestId = 'prior'
+    partial.requestId = 'pending'
+    const tail = { ...partial, uuid: crypto.randomUUID() }
+    expect(prepareSideQuestionContext([completed, partial, tail])).toEqual([completed])
+
+    delete completed.requestId
+    delete partial.requestId
+    const prompt = createUserMessage({ content: 'continue' })
+    expect(prepareSideQuestionContext([completed, prompt, partial])).toEqual([completed, prompt])
+
+    delete completed.message.id
+    delete partial.message.id
+    expect(prepareSideQuestionContext([completed, partial])).toEqual([completed])
+  })
   test('uses most recent 20 history pairs, independent cancellation, one turn and no transcript', async () => {
     output = [createAssistantMessage({ content: 'answer' })]
     const controller = new AbortController()

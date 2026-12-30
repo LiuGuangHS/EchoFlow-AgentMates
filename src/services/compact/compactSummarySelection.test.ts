@@ -6,14 +6,16 @@ import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { openaiResponsesStreamToAnthropic } from '../../server/proxy/streaming/openaiResponsesStreamToAnthropic.js'
 import type { ToolUseContext } from '../../Tool.js'
-import type { AssistantMessage } from '../../types/message.js'
+import type { AssistantMessage, Message, SystemCompactBoundaryMessage } from '../../types/message.js'
+import { normalizeUsage } from '../api/emptyUsage.js'
 
 const originalEnvironment = { ...process.env }
 const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
 const originalMacro = globals.MACRO
 let sandbox: string
 let server: ReturnType<typeof Bun.serve>
-let input: string | string[]
+let input: string | Array<string | Response>
+let requestBodies: string[]
 let requests: number
 let responseId: (request: number) => string
 let includeRequestId: boolean
@@ -63,9 +65,12 @@ beforeAll(async () => {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: '0',
   }, originalEnvironment))
-  server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
+  server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
     requests++
     const body = Array.isArray(input) ? input[Math.min(requests - 1, input.length - 1)]! : input
+    const payload = await request.json() as { messages: unknown }
+    requestBodies.push(JSON.stringify(payload.messages))
+    if (body instanceof Response) return body
     const bytes = new TextEncoder().encode(event('response.created', {
       response: { id: responseId(requests), model: 'fixture-model' },
     }) + body)
@@ -112,6 +117,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   requests = 0
+  requestBodies = []
   input = summary
   responseId = request => `fixture_response_${request}`
   includeRequestId = true
@@ -303,15 +309,117 @@ for (const useCache of [true, false]) {
   test(`compactConversation keeps terminal usage when it recovers a summary before an empty tail (cache sharing=${useCache})`, async () => {
     cacheSharing = useCache
     input = blankStart + summary
-    const source = [messages.createUserMessage({ content: 'History with a completed summary.' })]
+    const { tokenCountWithEstimation } = await import('../../utils/tokens.js')
+    const original = messages.createUserMessage({ content: 'History with a completed summary.' })
+    const source = [original]
     forkSpy.mockImplementation(params => actualRunForkedAgent(params))
     const result = await compact.compactConversation(source, context, {
       systemPrompt: [] as never, userContext: {}, systemContext: {}, toolUseContext: context,
       forkContextMessages: source,
     }, true, undefined, true)
-    expect(result.boundaryMarker.subtype).toBe('compact_boundary')
+    const preTokens = tokenCountWithEstimation(source)
+    expect(result.preCompactTokenCount).toBe(preTokens)
+    expect(result.boundaryMarker).toMatchObject({
+      subtype: 'compact_boundary', logicalParentUuid: original.uuid, compactMetadata: { preTokens },
+    })
     expect(result.compactionUsage).toMatchObject({ input_tokens: 5, output_tokens: 3 })
     expect(requests).toBe(1)
+  })
+}
+
+test('empty history or an empty summary context stops compaction before any request', async () => {
+  const { asSystemPrompt } = await import('../../utils/systemPromptType.js')
+  const history = [messages.createUserMessage({ content: 'original history' })]
+  const run = (source: Message[], forkContextMessages: Message[]) => compact.compactConversation(source, context, {
+    systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {}, toolUseContext: context,
+    forkContextMessages,
+  }, true, undefined, true)
+
+  await expect(run([], history)).rejects.toThrow(compact.ERROR_MESSAGE_NOT_ENOUGH_MESSAGES)
+  await expect(run(history, [])).rejects.toThrow(compact.ERROR_MESSAGE_NOT_ENOUGH_MESSAGES)
+  expect(forkSpy).not.toHaveBeenCalled()
+  expect(requests).toBe(0)
+})
+
+for (const path of ['fork', 'fallback']) {
+  test(`a text-only 413 keeps media out of the ${path} summary and its size retry`, async () => {
+    const { query } = await import('../../query.js')
+    const { createAttachmentMessage } = await import('../../utils/attachments.js')
+    const { asSystemPrompt } = await import('../../utils/systemPromptType.js')
+    const { tokenCountWithEstimation } = await import('../../utils/tokens.js')
+    const { resetImageInputRefusalsForTests } = await import('../api/imageInputRefusals.js')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+    const attachment = createAttachmentMessage({
+      type: 'file', filename: join(sandbox, 'shot.png'), displayPath: 'shot.png',
+      content: {
+        type: 'image',
+        file: { type: 'image/png', base64: png, originalSize: Buffer.byteLength(png, 'base64') },
+      },
+    })
+    const history = [
+      messages.createUserMessage({ content: 'oldest request' }),
+      summaryMessage('first answer'),
+      messages.createUserMessage({ content: 'recent request' }),
+      summaryMessage('recent answer'),
+      messages.createUserMessage({ content: 'describe @shot.png' }),
+      attachment,
+    ]
+    const original = structuredClone(history)
+    const contexts: Message[][] = []
+    forkSpy.mockImplementation(async params => {
+      contexts.push(params.cacheSafeParams.forkContextMessages)
+      if (path === 'fallback') throw new Error('summary fork unavailable')
+      return actualRunForkedAgent(params)
+    })
+    const tooLarge = () => Response.json({
+      type: 'error', error: { type: 'request_too_large', message: 'Request body too large' },
+    }, { status: 413 })
+    input = [
+      Response.json({
+        type: 'error', error: { type: 'invalid_request_error', message: 'This model does not support image input' },
+      }, { status: 400 }),
+      tooLarge(),
+      tooLarge(),
+      summary,
+      summary.replaceAll('valid summary', 'finished'),
+    ]
+    const boundaries: SystemCompactBoundaryMessage[] = []
+    const replies: Array<string | null> = []
+    // The summary gets one initial attempt and one retry after trimming.
+    process.env.CLAUDE_CODE_MAX_RETRIES = '1'
+    try {
+      for await (const message of query({
+        messages: history, toolUseContext: context, querySource: 'sdk',
+        systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
+        canUseTool: async (_tool, args) => ({ behavior: 'allow', updatedInput: args }),
+      })) {
+        if (message.type === 'assistant') replies.push(messages.getAssistantMessageText(message))
+        if (message.type === 'system' && message.subtype === 'compact_boundary') boundaries.push(message)
+      }
+    } finally {
+      process.env.CLAUDE_CODE_MAX_RETRIES = '0'
+      resetImageInputRefusalsForTests()
+    }
+
+    expect(requestBodies).toHaveLength(5)
+    expect(requestBodies[0]).toContain(png)
+    expect(requestBodies[1]).toContain('Image omitted')
+    expect(requestBodies[2]).toContain('oldest request')
+    expect(requestBodies[3]).not.toContain('oldest request')
+    for (const body of requestBodies.slice(2, 4)) {
+      expect(body).toContain('describe @shot.png')
+      expect(body).toContain('[image]')
+      expect(body).not.toContain(png)
+    }
+    expect(requestBodies[4]).toContain('valid summary')
+    expect(replies).toEqual(['finished'])
+    expect(contexts).toHaveLength(2)
+    const preTokens = tokenCountWithEstimation(contexts[0]!)
+    expect(preTokens).toBeLessThan(tokenCountWithEstimation(history))
+    expect(boundaries).toMatchObject([{
+      logicalParentUuid: attachment.uuid, compactMetadata: { preTokens },
+    }])
+    expect(history).toEqual(original)
   })
 }
 
@@ -320,7 +428,7 @@ test('recovering same-response terminal metadata does not mutate source messages
   original.message.stop_reason = null
   const tail = blankAfter(original)
   tail.message.stop_reason = 'end_turn'
-  tail.message.usage = { ...tail.message.usage, input_tokens: 5, output_tokens: 3 }
+  tail.message.usage = normalizeUsage({ ...tail.message.usage, input_tokens: 5, output_tokens: 3 })
   const before = structuredClone([original, tail])
   forkSpy.mockImplementation(async () => ({ messages: [original, tail],
     totalUsage: { input_tokens: 5, output_tokens: 3 } }) as never)
@@ -344,6 +452,21 @@ test('a blank-only fork still falls back while carrying its shared budget and ab
   expect(requests).toBe(1)
   expect(budget).toBe(originalBudget)
   expect(budget.remaining).toBe(0)
+})
+
+test('a blank continuation with no response identifiers cannot revive a previous summary', async () => {
+  cacheSharing = false
+  const partial = summaryMessage('partial summary')
+  const blank = summaryMessage('')
+  delete partial.message.id
+  delete blank.message.id
+  streamSpy = spyOn(claudeApi, 'queryModelWithStreaming').mockImplementation(async function* () {
+    yield partial
+    yield blank
+  })
+
+  expect(await summarize()).toBe(blank)
+  expect(streamSpy).toHaveBeenCalledTimes(1)
 })
 
 test('a blank-only streaming response is returned once for the caller to reject', async () => {

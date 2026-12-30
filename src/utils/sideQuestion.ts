@@ -10,6 +10,7 @@ import { formatAPIError } from '../services/api/errorUtils.js'
 import type { NonNullableUsage } from '../services/api/logging.js'
 import type { Message, SystemAPIErrorMessage } from '../types/message.js'
 import { type CacheSafeParams, runForkedAgent } from './forkedAgent.js'
+import { assistantResponseKey, isHumanTurn } from './messagePredicates.js'
 import { createAssistantMessage, createUserMessage, extractTextContent, getMessagesAfterCompactBoundary } from './messages.js'
 
 // Pattern to detect "/btw" at start of input (case-insensitive, word boundary)
@@ -49,7 +50,11 @@ export function prepareSideQuestionContext(messages: Message[]): Message[] {
   if (last?.type === 'assistant' && last.message.stop_reason == null) {
     // A response is split into one message per content block. Remove its whole
     // unfinished group, not merely the last text/thinking block.
-    snapshot = snapshot.filter(message => message.type !== 'assistant' || message.message.id !== last.message.id)
+    const unfinished = assistantResponseKey(last)
+    const prompt = snapshot.findLastIndex(isHumanTurn)
+    snapshot = snapshot.filter((message, index) =>
+      index <= prompt || message.type !== 'assistant' || assistantResponseKey(message) !== unfinished,
+    )
   }
   const pending = new Set<string>()
   for (const message of snapshot) {

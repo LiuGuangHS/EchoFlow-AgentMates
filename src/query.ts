@@ -32,7 +32,7 @@ import {
 import { BUSINESS_ERROR_CODES } from './constants/businessErrors.js'
 import { ImageSizeError } from './utils/imageValidation.js'
 import { ImageResizeError } from './utils/imageResizer.js'
-import { findToolByName, type ToolUseContext } from './Tool.js'
+import { findToolByName, type Tools, type ToolUseContext } from './Tool.js'
 import { asSystemPrompt, type SystemPrompt } from './utils/systemPromptType.js'
 import { isUserStartedCommand } from './types/textInputTypes.js'
 import type {
@@ -48,13 +48,17 @@ import type {
 import { logError } from './utils/log.js'
 import {
   PROMPT_TOO_LONG_ERROR_MESSAGE,
+  didRejectedRequestContainMedia,
   isPromptTooLongMessage,
 } from './services/api/errors.js'
 import { logAntError, logForDebugging } from './utils/debug.js'
 import {
   createUserMessage,
   createUserInterruptionMessage,
+  normalizeAttachmentForAPI,
   normalizeMessagesForAPI,
+  reorderAttachmentsForAPI,
+  replaceMediaWithPlaceholders,
   createSystemMessage,
   createAssistantAPIErrorMessage,
   getMessagesAfterCompactBoundary,
@@ -190,6 +194,32 @@ function isWithheldMaxOutputTokens(
   msg: Message | StreamEvent | undefined,
 ): msg is AssistantMessage {
   return msg?.type === 'assistant' && msg.apiError === 'max_output_tokens'
+}
+
+// A measured text-only 413 can follow a request that already stripped media.
+// Estimate and summarize that text while keeping the original history and UUIDs.
+function getRejectedRequestMessages(
+  rejection: AssistantMessage,
+  messages: Message[],
+  tools: Tools,
+): Message[] {
+  if (didRejectedRequestContainMedia(rejection) !== false) return messages
+
+  return reorderAttachmentsForAPI(messages).flatMap<Message>(message => {
+    if (message.type === 'user') return replaceMediaWithPlaceholders(message)
+    if (message.type !== 'attachment') return message
+
+    let expanded: UserMessage[]
+    try {
+      expanded = normalizeAttachmentForAPI(message.attachment, tools)
+    } catch {
+      // API normalization also skips malformed attachments from resumed sessions.
+      return []
+    }
+    const stripped = expanded.map(item => replaceMediaWithPlaceholders(item))
+    const hadMedia = stripped.some((item, index) => item !== expanded[index])
+    return hadMedia ? stripped : message
+  })
 }
 
 export type QueryParams = {
@@ -1235,15 +1265,20 @@ async function* queryLoop(
         lastMessage &&
         isRecoverableContextRejection(lastMessage, messagesForQuery)
       ) {
+        const rejectedMessages = getRejectedRequestMessages(
+          lastMessage,
+          messagesForQuery,
+          toolUseContext.options.tools,
+        )
         const rejectedCacheSafeParams = {
           systemPrompt,
           userContext,
           systemContext,
           toolUseContext,
-          forkContextMessages: messagesForQuery,
+          forkContextMessages: rejectedMessages,
         }
         const rejectedRequestTokens = estimateRejectedRequestTokens(
-          messagesForQuery,
+          rejectedMessages,
           rejectedCacheSafeParams,
         )
         const compacted = await (

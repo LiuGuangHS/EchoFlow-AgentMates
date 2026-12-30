@@ -52,6 +52,7 @@ function makePreservedAssistant(content = 'old reply kept after compact'): Assis
       cache_creation_input_tokens: 2_000,
       cache_read_input_tokens: 120_000,
       service_tier: 'standard',
+      cost: { amount: 0.25, currency: 'CNY' },
     }),
   })
   kept.uuid = '00000000-0000-0000-0000-000000000003'
@@ -92,14 +93,17 @@ describe('buildPostCompactMessages stale-usage stripping (#743)', () => {
       cache_read_input_tokens: 0,
     })
     // Non-token usage metadata survives the strip.
-    expect(assistant.message.usage.service_tier).toBe('standard')
+    expect(assistant.message.usage).toMatchObject({
+      service_tier: 'standard',
+      cost: { amount: 0.25, currency: 'CNY' },
+    })
   })
 
   test('does not mutate the original preserved message', () => {
     const kept = makePreservedAssistant()
     buildPostCompactMessages(makeResult([kept]))
 
-    expect(kept.message.usage.input_tokens).toBe(150_000)
+    expect(kept.message.usage?.input_tokens).toBe(150_000)
   })
 
   test('keeps ordering and passes non-assistant messages through untouched', () => {
