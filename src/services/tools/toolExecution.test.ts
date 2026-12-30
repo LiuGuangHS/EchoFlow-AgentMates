@@ -8,51 +8,86 @@ import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environ
 import { createToolUseContext, permissionTool } from '../../../tests/fixtures/toolUseContext.js'
 import { buildTool, type ValidationResult } from '../../Tool.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
-import { asAgentId } from '../../types/ids.js'
+import { asAgentId, type AgentId } from '../../types/ids.js'
 
 const childScenario = readLegacyProductEnv('TOOL_INPUT_GUARD_SCENARIO')
+const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
+const offlineEnvironment = {
+  CLAUDE_CODE_SIMPLE: '1',
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  ANTHROPIC_API_KEY: 'offline-fixture-key',
+}
 
-// Importing the executor loads the full tools/permissions/MCP graph. Isolate
-// those caches from shared-process suites that install their own module mocks.
-async function runScenario(root: string, source: string) {
-  ;(globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }).MACRO = { BUILD_TIME: '' }
-  const { z } = await import('zod/v4')
+// Child process coverage is separate. Run tool failures in the test runner
+// with a temporary home and project, then restore the caller's paths.
+async function withToolSandbox(run: () => Promise<void>) {
+  const originalEnv = { ...process.env }
+  const processCwd = process.cwd()
+  const needsMacro = globals.MACRO === undefined
   const bootstrap = await import('../../bootstrap/state.js')
-  bootstrap.setCwdState(root)
-  bootstrap.setOriginalCwd(root)
-  bootstrap.setProjectRoot(root)
-  process.chdir(root)
-  const { createAssistantMessage, normalizeContentFromAPI } = await import('../../utils/messages.js')
-  const { createUnparsedToolInput } = await import('../../utils/unparsedToolInput.js')
+  const previousPaths = {
+    cwd: bootstrap.getCwdState(),
+    originalCwd: bootstrap.getOriginalCwd(),
+    projectRoot: bootstrap.getProjectRoot(),
+  }
+  const root = await mkdtemp(join(tmpdir(), 'tool-failure-'))
+  try {
+    const env = createSandboxedTestEnvironment(root, offlineEnvironment)
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, env)
+    globals.MACRO ??= { BUILD_TIME: '' }
+    bootstrap.setCwdState(root)
+    bootstrap.setOriginalCwd(root)
+    bootstrap.setProjectRoot(root)
+    process.chdir(root)
+    await run()
+  } finally {
+    process.chdir(processCwd)
+    bootstrap.setCwdState(previousPaths.cwd)
+    bootstrap.setOriginalCwd(previousPaths.originalCwd)
+    bootstrap.setProjectRoot(previousPaths.projectRoot)
+    if (needsMacro) delete globals.MACRO
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, originalEnv)
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+async function runFailedTool(error: Error, agentId?: AgentId) {
+  const { createAssistantMessage } = await import('../../utils/messages.js')
   const { runToolUse } = await import('./toolExecution.js')
   const { getDefaultAppState } = await import('../../state/AppStateStore.js')
-  if (source === 'mcp') {
-    const { enableConfigs } = await import('../../utils/config.js')
+  const tool = {
+    ...permissionTool({ name: 'mcp__fixture__echo', permissionDecision: { behavior: 'allow', updatedInput: {} } }),
+    isMcp: true,
+    async call() { throw error },
+  }
+  const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+  const block: ToolUseBlock = {
+    type: 'tool_use', name: tool.name, id: 'failed-call', input: {}, caller: { type: 'direct' },
+  }
+  const assistant = createAssistantMessage({ content: [block] })
+  const updates = runToolUse(block, assistant, async () => ({ behavior: 'allow', updatedInput: {} }), {
+    ...context, agentId,
+  })
+  const results = []
+  for await (const { message } of updates) {
+    if (message.type === 'user') results.push(message)
+  }
+  return { results, block, assistant }
+}
+
+if (!childScenario) {
+  test('MCP failures retain bounded diagnostics and expose metadata only to the main caller', () => withToolSandbox(async () => {
     const { McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS: McpError } = await import('../mcp/client.js')
-    enableConfigs()
     const meta = { _meta: { traceId: 'private-trace' } }
     const head = 'Invalid field\n'.padEnd(5000, 'a')
     const tail = '{"code":"LIMIT"}'.padStart(5000, 'b')
     const diagnostic = head + 'omitted' + tail
     const expected = head + '\n\n... [7 characters truncated] ...\n\n' + tail
-    const tool = {
-      ...permissionTool({ name: 'mcp__fixture__echo', permissionDecision: { behavior: 'allow', updatedInput: {} } }),
-      isMcp: true,
-      async call() { throw new McpError('Invalid field', 'MCP tool returned error', meta, diagnostic) },
-    }
     for (const agentId of [undefined, asAgentId('fixture')]) {
-      const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
-      const block: ToolUseBlock = {
-        type: 'tool_use', name: tool.name, id: 'failed-call', input: {}, caller: { type: 'direct' },
-      }
-      const assistant = createAssistantMessage({ content: [block] })
-      const updates = runToolUse(block, assistant, async () => ({ behavior: 'allow', updatedInput: {} }), {
-        ...context, agentId,
-      })
-      const results = []
-      for await (const { message } of updates) {
-        if (message.type === 'user') results.push(message)
-      }
+      const error = new McpError('Invalid field', 'MCP tool returned error', meta, diagnostic)
+      const { results, block, assistant } = await runFailedTool(error, agentId)
       expect(results).toHaveLength(1)
       expect(results[0]!.toolUseResult).toContain('Invalid field')
       expect(results[0]!.mcpMeta).toEqual(agentId ? undefined : meta)
@@ -63,8 +98,37 @@ async function runScenario(root: string, source: string) {
       expect(results[0]!.toolUseResult).toBe(`Error: ${expected}`)
       expect(results[0]!.sourceToolAssistantUUID).toBe(assistant.uuid)
     }
-    return
-  }
+  }), 20_000)
+
+  test('plain errors from an MCP tool use the ordinary error text and omit metadata', () => withToolSandbox(async () => {
+    const error = Object.assign(new Error('Transport failed'), {
+      stderr: 'Connection closed',
+      mcpMeta: { _meta: { traceId: 'private-trace' } },
+      toolResultText: 'untrusted diagnostic',
+    })
+    const { results, block, assistant } = await runFailedTool(error)
+    expect(results).toHaveLength(1)
+    expect(results[0]!.message.content).toEqual([{
+      type: 'tool_result', tool_use_id: block.id, is_error: true, content: 'Transport failed\nConnection closed',
+    }])
+    expect(results[0]!.toolUseResult).toBe('Error: Transport failed\nConnection closed')
+    expect(results[0]!.mcpMeta).toBeUndefined()
+    expect(results[0]!.sourceToolAssistantUUID).toBe(assistant.uuid)
+  }), 20_000)
+}
+
+async function runScenario(root: string, source: string) {
+  globals.MACRO = { BUILD_TIME: '' }
+  const { z } = await import('zod/v4')
+  const bootstrap = await import('../../bootstrap/state.js')
+  bootstrap.setCwdState(root)
+  bootstrap.setOriginalCwd(root)
+  bootstrap.setProjectRoot(root)
+  process.chdir(root)
+  const { createAssistantMessage, normalizeContentFromAPI } = await import('../../utils/messages.js')
+  const { createUnparsedToolInput } = await import('../../utils/unparsedToolInput.js')
+  const { runToolUse } = await import('./toolExecution.js')
+  const { getDefaultAppState } = await import('../../state/AppStateStore.js')
   const raw = '{"path":' + 'x'.repeat(3000)
   const marker = createUnparsedToolInput(raw)
   const normalized = normalizeContentFromAPI([{ type: 'tool_use', id: 'bad-call', name: 'OptionalTool', input: raw }], [])[0]!
@@ -117,11 +181,9 @@ async function runScenario(root: string, source: string) {
 
 }
 
-for (const scenario of ['provider', 'history', 'mcp']) {
+for (const scenario of ['provider', 'history']) {
   if (childScenario && childScenario !== scenario) continue
-  const title = scenario === 'mcp'
-    ? 'MCP failures retain bounded diagnostics and expose metadata only to the main caller'
-    : `rejects ${scenario} markers before permissive schema, permission checks or tool side effects`
+  const title = `rejects ${scenario} markers before permissive schema, permission checks or tool side effects`
   test(title, async () => {
     if (childScenario) {
       await runScenario(process.env.HOME!, scenario)
@@ -131,11 +193,9 @@ for (const scenario of ['provider', 'history', 'mcp']) {
     const child = Bun.spawn([process.execPath, '--no-env-file', 'test', fileURLToPath(import.meta.url)], {
       cwd: root,
       env: createSandboxedTestEnvironment(root, {
+        ...offlineEnvironment,
         ECHOFLOW_TOOL_INPUT_GUARD_SCENARIO: scenario,
         NODE_ENV: 'production',
-        CLAUDE_CODE_SIMPLE: '1',
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-        ANTHROPIC_API_KEY: 'offline-fixture-key',
       }),
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
     })
