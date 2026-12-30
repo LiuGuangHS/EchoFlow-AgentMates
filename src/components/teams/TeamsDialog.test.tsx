@@ -337,6 +337,7 @@ function panel(members: Member[] = [a, b, c], columns = 96, options: {
   spyOn(registry, 'getBackendByType').mockReturnValue({ killPane: kill } as never)
   const backend = spyOn(registry, 'getCachedBackend').mockReturnValue({ supportsHideShow: true } as never)
   spyOn(detection, 'isInsideTmuxSync').mockReturnValue(false)
+  const lifecycle = spyOn(tasks, 'withTaskListLifecycleLock')
   const unassign = spyOn(tasks, 'unassignTeammateTasks')
   const shutdown = spyOn(mailbox, 'sendShutdownRequestToMailbox')
     .mockImplementation(async target => ({ requestId: 'shutdown', target }))
@@ -387,6 +388,9 @@ function panel(members: Member[] = [a, b, c], columns = 96, options: {
       await Bun.sleep(key === '\x1b' ? 65 : 0)
     }
     await tick()
+    // A render can finish before the roster write and task cleanup. Let the
+    // transaction finish while this panel still owns its directory and spies.
+    await Promise.all(lifecycle.mock.results.map(result => result.value))
   }
   return {
     press, screen, replace, respawn, register, backend, kill, unassign, shutdown, send, focus, done, store,
