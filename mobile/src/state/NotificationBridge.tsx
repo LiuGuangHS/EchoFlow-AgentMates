@@ -311,15 +311,21 @@ export function NotificationBridge() {
       const key = notificationResponseKey(response)
       const hadPendingTap = pendingNotificationHost() || pendingLocation.current
       const target = tapTarget(response)
+      const liveResult = live && isResultNotification(data, response.notification.request.content.categoryIdentifier)
       if (target && !handled.current.has(key)) {
         const latest = Notifications.getLastNotificationResponse()
         const latestKey = latest && notificationResponseKey(latest)
-        // An already observed, unavailable result can remain cached while a new live result opens.
-        const previousView = latestKey === deferredTap.current?.key && !deferredTap.current?.decision &&
-          !target.action && live && isResultNotification(data, response.notification.request.content.categoryIdentifier)
-        if (latestKey && latestKey !== key && !previousView) {
-          discard(key)
-          return
+        if (latest && latestKey !== key) {
+          // Only a result for a known missing host may yield to a live tap.
+          // A view waiting for navigation or device recovery still owns the cache.
+          const cached = notificationData(latest.notification.request)
+          const unavailableResult = ready && latestKey === deferredTap.current?.key &&
+            typeof cached?.hostId === 'string' && !hostIds.has(cached.hostId) && !waitingForPhone(cached.hostId) &&
+            isResultNotification(cached, latest.notification.request.content.categoryIdentifier)
+          if (!unavailableResult || !liveResult || !hostIds.has(target.hostId)) {
+            discard(key)
+            return
+          }
         }
         if (deferredTap.current?.key !== key) {
           if (deferredTap.current) discard(deferredTap.current.key)
@@ -332,9 +338,8 @@ export function NotificationBridge() {
       const unavailablePhone = data?.hostId === phoneId && !hostIds.has(phoneId)
       if (data?.eventType !== 'host_address') {
         // Only a live body tap may return to the workspace. Explicit buttons stay native.
-        const resultTap = live && !hadPendingTap &&
-          response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER && data?.requestInstanceId === undefined &&
-          isResultNotification(data, response.notification.request.content.categoryIdentifier)
+        const resultTap = liveResult && !hadPendingTap &&
+          response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER && data?.requestInstanceId === undefined
         routeNotificationResponse(response, {
           ready,
           hostIds,

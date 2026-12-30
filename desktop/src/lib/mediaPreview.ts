@@ -29,6 +29,7 @@ export function serverMediaUrl(src: string): URL | null {
 /** A browser media element cannot attach a bearer header. A fallback download
  * needs a byte cap even for chunked responses and must never follow a redirect. */
 export async function fetchMediaBlob(src: string, signal: AbortSignal): Promise<Blob> {
+  signal.throwIfAborted()
   const url = serverMediaUrl(src)
   if (!url) throw new Error('Invalid media URL')
   const token = getAuthToken()
@@ -36,17 +37,24 @@ export async function fetchMediaBlob(src: string, signal: AbortSignal): Promise<
     signal, redirect: 'error', cache: 'no-store', credentials: 'same-origin',
     headers: token ? { Authorization: 'Bearer ' + token } : {},
   })
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {})
+    signal.throwIfAborted()
+  }
   if (!response.ok || !response.body || Number(response.headers.get('content-length')) > MAX_BUFFERED_MEDIA_BYTES) {
     await response.body?.cancel()
     throw new Error('Media is unavailable')
   }
   const reader = response.body.getReader()
+  // A bridged response can outlive fetch's signal while a read is pending.
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
   let size = 0
   const parts: BlobPart[] = []
   try {
     for (;;) {
-      signal.throwIfAborted()
       const { value, done } = await reader.read()
+      signal.throwIfAborted()
       if (done) break
       size += value.byteLength
       if (size > MAX_BUFFERED_MEDIA_BYTES) {
@@ -55,9 +63,9 @@ export async function fetchMediaBlob(src: string, signal: AbortSignal): Promise<
       }
       parts.push(new Uint8Array(value))
     }
-    signal.throwIfAborted()
     return new Blob(parts, { type: response.headers.get('content-type') ?? '' })
   } finally {
+    signal.removeEventListener('abort', cancel)
     reader.releaseLock()
   }
 }

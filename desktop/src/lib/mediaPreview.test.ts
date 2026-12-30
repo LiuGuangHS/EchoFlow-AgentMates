@@ -33,6 +33,20 @@ describe('server media fallback', () => {
     }))
   })
 
+  it.each(['before headers', 'during a pending read'])('cancels a detached media stream %s', async phase => {
+    setBaseUrl(base)
+    const cancel = vi.fn()
+    const body = new ReadableStream({ cancel })
+    const request = new AbortController()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)))
+    const pending = fetchMediaBlob(url, request.signal)
+    if (phase === 'during a pending read') await vi.waitFor(() => expect(body.locked).toBe(true))
+    request.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(body.locked).toBe(false)
+  })
+
   it('bounds announced and unannounced bodies and closes either rejected stream', async () => {
     setBaseUrl(base)
     const cancel = vi.fn()

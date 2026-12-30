@@ -908,6 +908,37 @@ test.each(['waiting', 'ready'])('an older callback cannot replace the latest dec
   `)
 })
 
+test.each(['navigator', 'failed push', 'registry', 'phone startup'])(
+  'a delayed result cannot displace a newer view waiting for %s',
+  wait => {
+    runBridge(sessionSetup + `
+      const wait = ${JSON.stringify(wait)}
+      const latest = notice('latest', { sessionId: 'latest' }, 'open')
+      const stale = notice('older', { hostId: 'desk', sessionId: 'older' })
+      navigationReady = wait !== 'navigator'
+      navigationFails = wait === 'failed push'
+      app.phoneBusy = wait === 'phone startup'
+      if (wait === 'registry') app.error = 'Device list unavailable'
+      if (app.phoneBusy || app.error) app.registry = { selectedId: '@phone', hosts: hosts.slice(1) }
+      response = latest
+      render(NotificationBridge)
+      deliver(stale)
+      assert.equal(response, latest)
+      assert.deepEqual(opened, [])
+
+      app.registry = { selectedId: '@phone', hosts }
+      app.error = ''
+      app.phoneBusy = navigationFails = false
+      navigationReady = true
+      render(NotificationBridge)
+      deliver(stale)
+      deliver(latest)
+      assert.equal(response, null)
+      assert.deepEqual(opened, [chat({ id: 'latest' })])
+    `)
+  },
+)
+
 test('a delayed callback cannot supersede a cached decision already waiting for navigation', () => {
   runBridge(`
     const { NotificationBridge } = await import('./src/state/NotificationBridge')
