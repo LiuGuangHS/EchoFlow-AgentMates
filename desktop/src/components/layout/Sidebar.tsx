@@ -70,6 +70,8 @@ import { getDesktopHost } from '../../lib/desktopHost'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { collectAttentionIds, useTeamReviewIds } from '../../lib/sessionAttention'
 import type { LiveActivityMap } from '../mobile/useLiveSessionActivity'
+import { useMobileWaitingSessions } from '../mobile/mobileSessionStatus'
+import { showMobileSessionChat } from '../mobile/mobileNavigation'
 import { getSessionWorkspaceState, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
 import { detectPlatform } from '../../lib/workspace/shortcuts'
 import { SessionAttentionMark } from './SessionAttentionMark'
@@ -443,6 +445,7 @@ export function Sidebar({
     })
     return { runningSessionIds, permissionSessionIds }
   }, [activity, attentionSessionIdList, runningChatSessionIds, tabs])
+  useMobileWaitingSessions(workspace?.connected ? permissionSessionIds : undefined, storedHidden)
   // A team plan can outlive the turn. Its marker alone must not block archive.
   const attentionSessionIds = useMemo(() => teamReviewIds.size
     ? new Set([...permissionSessionIds, ...teamReviewIds])
@@ -1174,6 +1177,13 @@ export function Sidebar({
       return
     }
     const item = isTaskView && inbox.items.get(session.id)
+    if (workspace && permissionSessionIds.has(session.id)) {
+      if (menuOwner.aborted || workspace !== getPhoneWorkspace() || !workspace.connected) return
+      const state = useSessionStore.getState()
+      const row = state.sessions.find(candidate => candidate.id === session.id)
+      if (row?.archived || state.archivedSessionIds.has(session.id) || (!row && !item)) return
+      if (row) showMobileSessionChat(row.id)
+    }
     if (item) {
       void openInboxTask(item, item.decisions[0] ?? (item.reviewCount ? 'review' : undefined))
       return
@@ -1181,7 +1191,7 @@ export function Sidebar({
     useSessionStore.getState().openHistoricalSession(session)
     useChatStore.getState().connectToSession(session.id)
     onNavigate?.()
-  }, [handleBatchSessionClick, inbox.items, isBatchMode, isTaskView, onNavigate, openInboxTask])
+  }, [handleBatchSessionClick, inbox.items, isBatchMode, isTaskView, menuOwner, onNavigate, openInboxTask, permissionSessionIds, workspace])
 
   const handleExitBatchMode = useCallback(() => {
     exitBatchMode()

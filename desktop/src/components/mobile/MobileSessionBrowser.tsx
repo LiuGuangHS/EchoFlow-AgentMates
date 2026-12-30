@@ -22,7 +22,7 @@ import {
   normalizeSidebarProjectPreferences,
   readCachedSidebarProjectPreferences,
 } from '../layout/sidebarProjectPreferenceStorage'
-import { getSessionProjectKey, getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
+import { getSessionProjectCompareKey, getSessionWorkspaceLabel, normalizePathKey } from '../layout/sidebarTaskGroups'
 import { MobileSessionList } from './MobileSessionList'
 import { openMobileSession } from './mobileNavigation'
 import { resolveNewTaskWorkDir } from './mobileNewTask'
@@ -31,7 +31,7 @@ import {
   filterMobileSessions,
   listMobileProjectFilters,
 } from './mobileSessionGroups'
-import { useMobileSessionStatus } from './mobileSessionStatus'
+import { useMobileSessionStatus, useMobileWaitingSessions } from './mobileSessionStatus'
 import { useLiveSessionActivity } from './useLiveSessionActivity'
 
 type Props = {
@@ -69,6 +69,7 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
   const pins = useSessionPins(preferencesRequest)
   const live = useLiveSessionActivity()
   const { runningIds, attentionIds } = useMobileSessionStatus(tabs, chatSessions, live)
+  useMobileWaitingSessions(attentionIds, hiddenProjectKeys)
   const [searchOpen, setSearchOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [projectKey, setProjectKey] = useState<string | null>(null)
@@ -81,7 +82,7 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
     [projectDisplayNameRevision],
   )
   const visibleSessions = useMemo(
-    () => sessions.filter((session) => !session.archived && !hiddenProjectKeys.has(getSessionProjectKey(session))),
+    () => sessions.filter((session) => !session.archived && !hiddenProjectKeys.has(getSessionProjectCompareKey(session))),
     [hiddenProjectKeys, sessions],
   )
   const projectFilters = useMemo(
@@ -248,7 +249,7 @@ function useHiddenProjectKeys(
   preferencesRequest: Promise<DesktopUiPreferencesResponse> | null,
 ): ReadonlySet<string> {
   const [hidden, setHidden] = useState<ReadonlySet<string>>(
-    () => new Set(readCachedSidebarProjectPreferences().hiddenProjects),
+    () => new Set(readCachedSidebarProjectPreferences().hiddenProjects.map(normalizePathKey)),
   )
 
   useEffect(() => {
@@ -258,7 +259,7 @@ function useHiddenProjectKeys(
       .then((response) => {
         if (cancelled || !response.exists) return
         const preferences = normalizeSidebarProjectPreferences(response.preferences.sidebar)
-        setHidden(new Set(preferences.hiddenProjects))
+        setHidden(new Set(preferences.hiddenProjects.map(normalizePathKey)))
       })
       .catch(() => undefined)
     return () => {

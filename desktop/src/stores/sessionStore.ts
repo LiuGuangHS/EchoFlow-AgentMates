@@ -62,6 +62,7 @@ export type ArchiveSessionsResult = { successes: string[]; failures: ArchiveSess
 
 type SessionStore = {
   sessions: SessionListItem[]
+  archivedSessionIds: ReadonlySet<string>
   teamReviews: SidebarTeamReview[]
   activeSessionId: string | null
   isLoading: boolean
@@ -126,6 +127,7 @@ const pendingSessionWorkDirs = new Map<string, string>()
 
 export const useSessionStore = create<SessionStore>((set, get) => ({
   sessions: [],
+  archivedSessionIds: new Set(),
   teamReviews: [],
   activeSessionId: null,
   isLoading: false,
@@ -211,6 +213,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         syncedSessions = sessions
         return {
           sessions,
+          archivedSessionIds: archivedIds ?? state.archivedSessionIds,
           teamReviews,
           historicalSessionIds,
           recentSessionIds: new Set([
@@ -660,6 +663,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       sessions: archived
         ? state.sessions.map((session) => changed.has(session.id) ? { ...session, archived } : session)
         : mergeSessionList([...restoredSessions, ...state.sessions.filter((session) => !changed.has(session.id))], state.sessions),
+      archivedSessionIds: archived
+        ? new Set([...state.archivedSessionIds, ...successes])
+        : new Set([...state.archivedSessionIds].filter(id => !changed.has(id))),
       recentSessionIds: archived ? removeIdsFromSet(state.recentSessionIds, successes) : state.recentSessionIds,
       teamReviews: state.teamReviews.filter(review => !changed.has(review.sessionId)),
       historicalSessionIds: successes.some((id) => openIds.has(id))
@@ -767,12 +773,56 @@ subscribeConnection(() => {
   pendingSessionTitles.clear()
   pendingSessionWorkDirs.clear()
   useSessionStore.setState({
-    sessions, teamReviews: [], activeSessionId: null, isBatchMode: false, selectedSessionIds: new Set(),
+    sessions, archivedSessionIds: new Set(), teamReviews: [], activeSessionId: null, isBatchMode: false, selectedSessionIds: new Set(),
     isLoading: false, indexStatus: null, projectHistory: {},
     historicalSessionIds: new Set(), recentSessionIds: new Set(), recentProjectBoundaries: {},
     projectSessionTotals: {}, projectArchivedTotals: {},
   })
 })
+
+// A native jump or a waiting ID is only a hint. Unlike saved queue recovery,
+// neither can infer a session from messages when the summary is unavailable.
+export async function readMobileSessionSummary(id: string, signal: AbortSignal) {
+  if (signal.aborted || !isPhoneWorkspaceSession(id) || useSessionStore.getState().archivedSessionIds.has(id)) return
+  const timeout = 5_000
+  const expiresAt = Date.now() + timeout
+  let row: SessionListItem
+  try {
+    row = await sessionsApi.getSummary(id, { signal, timeout })
+  } catch {
+    return
+  }
+  if (signal.aborted || Date.now() >= expiresAt || row?.id !== id || (row.archived !== undefined && row.archived !== false)) return
+  if (typeof row.title !== 'string' || typeof row.projectPath !== 'string' ||
+      (row.workDir !== null && typeof row.workDir !== 'string') ||
+      (row.projectRoot != null && typeof row.projectRoot !== 'string') ||
+      !(row.projectRoot || row.workDir || row.projectPath).trim() ||
+      typeof row.workDirExists !== 'boolean' || typeof row.createdAt !== 'string' ||
+      typeof row.modifiedAt !== 'string' || !Number.isSafeInteger(row.messageCount) || row.messageCount < 0 ||
+      (row.runtimeModelId !== undefined && typeof row.runtimeModelId !== 'string') ||
+      (row.runtimeProviderId != null && typeof row.runtimeProviderId !== 'string')) return
+  const state = useSessionStore.getState()
+  if (state.archivedSessionIds.has(id) || state.sessions.some(session => session.id === id && session.archived)) return
+  return row
+}
+
+/** Drop only rows borrowed for a phone marker. Opening or paging a row takes ownership. */
+export function releaseMobileWaitingSessions(rows: ReadonlySet<SessionListItem>) {
+  if (!rows.size) return
+  const state = useSessionStore.getState()
+  const keep = new Set([
+    ...getOpenSessionIds(), ...state.recentSessionIds, ...getProjectHistorySessionIds(state.projectHistory),
+    ...state.teamReviews.map(review => review.sessionId), ...(getPhoneWorkspace()?.recoverableSessionIds() ?? []),
+  ])
+  const removed = state.sessions.filter(row => rows.has(row) && !keep.has(row.id) &&
+    row.id !== state.activeSessionId && !pendingCreatedSessionIds.has(row.id)).map(row => row.id)
+  if (!removed.length) return
+  useSessionStore.setState({
+    sessions: state.sessions.filter(row => !removed.includes(row.id)),
+    historicalSessionIds: removeIdsFromSet(state.historicalSessionIds, removed),
+    selectedSessionIds: removeIdsFromSet(state.selectedSessionIds, removed),
+  })
+}
 
 function removeIdsFromSet(selected: Set<string>, ids: string[]): Set<string> {
   if (ids.length === 0) return selected

@@ -1,6 +1,6 @@
 import { ContentRouter } from './ContentRouter'
 import { useSessionPins } from './useSessionPins'
-import { getBaseUrl, setBaseUrl } from '@/api/client'
+import { ApiError, getBaseUrl, setBaseUrl } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { reviewApi } from '@/api/review'
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
@@ -8,6 +8,7 @@ import * as phone from '@/lib/phoneWorkspace'
 import type { WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
 import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
 import { usePhoneWorkspaceBack } from '../mobile/mobileNavigation'
+import { MobileAttentionDot } from './MobileAttentionDot'
 vi.mock('../../pages/ActiveSession', () => ({ ActiveSession: () => null }))
 vi.mock('../../pages/Settings', () => ({ Settings: () => null }))
 vi.mock('../../pages/ScheduledTasks', () => ({ ScheduledTasks: () => null }))
@@ -277,6 +278,8 @@ import { browserHost } from '@/lib/desktopHost/browserHost'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useUIStore } from '../../stores/uiStore'
 import {
   captureProjectDisplayNameHydrationRevision,
@@ -484,6 +487,7 @@ describe('Sidebar', () => {
     sessionsApiMock.create.mockReset()
     sessionsApiMock.getFullHistory.mockReset()
     sessionsApiMock.getAttention.mockReset().mockImplementation(() => new Promise(() => {}))
+    sessionsApiMock.getSummary.mockReset()
     sessionsApiMock.list.mockReset()
     sessionsApiMock.listProjectHistory.mockReset()
     sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [], nextCursor: null })
@@ -523,6 +527,7 @@ describe('Sidebar', () => {
     useUIStore.setState({ newSessionDraft: null, activeSettingsTab: 'providers', pendingSettingsTab: null })
     useSessionStore.setState({
       sessions: [],
+      archivedSessionIds: new Set(),
       teamReviews: [],
       projectHistory: {},
       projectSessionTotals: {},
@@ -2481,6 +2486,110 @@ describe('Sidebar', () => {
       expect(connectToSession).toHaveBeenCalledExactlyOnceWith(lead.id)
       expect(useTabStore.getState().activeTabId).toBe(lead.id)
       expect(navigate).toHaveBeenCalledOnce()
+    })
+
+    it('resolves an off-preview phone approval without connecting until the marked row is tapped', async ({ onTestFinished }) => {
+      phone.getPhoneWorkspace()!.connected = true
+      const waiting = makeSession('7d28cbfc-601a-456b-be67-d2aa729605cd', 'Older approval', '/repo', '2025-02-01')
+      const recent = Array.from({ length: 6 }, (_, i) => makeSession('recent-' + i, 'Recent ' + i, '/repo', '2026-01-0' + (6 - i)))
+      sessionsApiMock.list.mockResolvedValueOnce({ sessions: recent, total: 7, projects: [{ projectRoot: '/repo', total: 7 }] })
+      await useSessionStore.getInitialState().fetchSessions()
+      const summary = createDeferred<SessionListItem>()
+      sessionsApiMock.getSummary.mockReturnValue(summary.promise)
+      const files = useWorkspaceStore.getState()
+      const trajectory = useTrajectoryViewStore.getState()
+      onTestFinished(() => {
+        useWorkspaceStore.setState(files, true)
+        useTrajectoryViewStore.setState(trajectory, true)
+      })
+      files.openTarget(waiting.id, { kind: 'file', path: 'notes.md' })
+      trajectory.setMode(waiting.id, 'trajectory')
+      const navigate = vi.fn()
+      const live = new Map([[waiting.id, 'waiting'], ['missing', 'waiting'], [recent[0]!.id, 'running']] as const)
+      render(<>
+        <MobileAttentionDot activeSessionId={null} liveActivity={live} />
+        <Sidebar onNavigate={navigate} liveActivity={live} />
+      </>)
+      expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+      expect(sessionsApiMock.getSummary).toHaveBeenCalledExactlyOnceWith(waiting.id, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+      await act(async () => summary.resolve(waiting))
+      expect(screen.getByTestId('mobile-attention-dot')).toBeVisible()
+      const row = screen.getByTitle(waiting.title)
+      expect(within(row).getByLabelText('Waiting for your approval')).toBeVisible()
+      expect(useSessionStore.getState().recentProjectBoundaries['/repo']).toEqual({
+        beforeId: recent[5]!.id, beforeModifiedAt: recent[5]!.modifiedAt,
+      })
+      expect(useSessionStore.getState().recentSessionIds.size).toBe(6)
+      expect(sessionsApiMock.listProjectHistory).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBeNull()
+      expect(connectToSession).not.toHaveBeenCalled()
+      expect(files.getSession(waiting.id).layout).toBe('split')
+      expect(useTrajectoryViewStore.getState().modes[waiting.id]).toBe('trajectory')
+      fireEvent.click(row)
+      expect(files.getSession(waiting.id).layout).toBe('hidden')
+      expect(useTrajectoryViewStore.getState().modes[waiting.id]).toBe('chat')
+      expect(useSessionStore.getState().activeSessionId).toBe(waiting.id)
+      expect(useTabStore.getState().activeTabId).toBe(waiting.id)
+      expect(connectToSession).toHaveBeenCalledExactlyOnceWith(waiting.id)
+      expect(navigate).toHaveBeenCalledOnce()
+    })
+
+    it('keeps invalid, hidden, archived and unauthorized waits out of the phone drawer', async () => {
+      phone.getPhoneWorkspace()!.connected = true
+      window.localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(['d:/hidden/']))
+      const ids = Array.from({ length: 6 }, (_, i) => i + 'd28cbfc-601a-456b-be67-d2aa729605cd')
+      sessionsApiMock.list.mockResolvedValueOnce({ sessions: [session], total: 7, archivedSessionIds: [ids[5]] })
+      await useSessionStore.getInitialState().fetchSessions()
+      sessionsApiMock.getSummary
+        .mockResolvedValueOnce(makeSession(ids[0]!, 'Hidden', 'D:/Hidden', '2025-01-01'))
+        .mockResolvedValueOnce({ ...session, id: ids[1], archived: true })
+        .mockResolvedValueOnce({ ...session, id: ids[4] })
+        .mockResolvedValueOnce({ id: ids[3] })
+        .mockRejectedValueOnce(new ApiError(403, null))
+      const live = new Map([...ids, '../bad', '__settings__'].map(id => [id, 'waiting'] as const))
+      await act(async () => {
+        render(<>
+          <MobileAttentionDot activeSessionId={null} liveActivity={live} />
+          <Sidebar liveActivity={live} />
+        </>)
+      })
+      expect(sessionsApiMock.getSummary.mock.calls.map(([id]) => id)).toEqual(ids.slice(0, 5))
+      expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+      expect(useSessionStore.getState().sessions).toEqual([session])
+      expect(connectToSession).not.toHaveBeenCalled()
+    })
+
+    it.each(['answer', 'disconnect', 'device change'])('drops an off-preview summary arriving after %s', async event => {
+      phone.getPhoneWorkspace()!.connected = true
+      const waiting = makeSession('7d28cbfc-601a-456b-be67-d2aa729605cd', 'Late approval', '/repo', '2025-02-01')
+      const summary = createDeferred<SessionListItem>()
+      sessionsApiMock.getSummary.mockReturnValue(summary.promise)
+      const { rerender } = render(<Sidebar liveActivity={new Map([[waiting.id, 'waiting']])} />)
+      expect(sessionsApiMock.getSummary).toHaveBeenCalledOnce()
+      if (event === 'answer') rerender(<Sidebar liveActivity={new Map()} />)
+      if (event === 'disconnect') act(() => endConnection())
+      if (event === 'device change') vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+      await act(async () => summary.resolve(waiting))
+      expect(screen.queryByTitle(waiting.title)).toBeNull()
+      expect(useSessionStore.getState().historicalSessionIds.has(waiting.id)).toBe(false)
+      expect(connectToSession).not.toHaveBeenCalled()
+    })
+
+    it('releases an off-preview row once the request is answered unless the user has opened it', async () => {
+      phone.getPhoneWorkspace()!.connected = true
+      const waiting = makeSession('7d28cbfc-601a-456b-be67-d2aa729605cd', 'Older approval', '/repo', '2025-02-01')
+      sessionsApiMock.getSummary.mockResolvedValue(waiting)
+      const live = new Map([[waiting.id, 'waiting']] as const)
+      const { rerender } = render(<Sidebar liveActivity={live} />)
+      expect(await screen.findByTitle(waiting.title)).toBeVisible()
+      rerender(<Sidebar liveActivity={new Map()} />)
+      expect(screen.queryByTitle(waiting.title)).toBeNull()
+      expect(useSessionStore.getState().historicalSessionIds.has(waiting.id)).toBe(false)
+      rerender(<Sidebar liveActivity={live} />)
+      fireEvent.click(await screen.findByTitle(waiting.title))
+      rerender(<Sidebar liveActivity={new Map()} />)
+      expect(screen.getByTitle(waiting.title)).toHaveAttribute('aria-current', 'page')
+      expect(connectToSession).toHaveBeenCalledExactlyOnceWith(waiting.id)
     })
 
     it('marks a collapsed phone project and rail only for a visible pending tool approval', () => {

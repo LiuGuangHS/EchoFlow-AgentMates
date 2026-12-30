@@ -173,6 +173,23 @@ describe('MobileShell', () => {
     expect(screen.queryByTestId('mobile-top-bar')).not.toBeInTheDocument()
   })
 
+  it('opens a verified off-preview H5 wait only on tap and ignores an already answered socket', async ({ onTestFinished }) => {
+    const waiting = session('7d28cbfc-601a-456b-be67-d2aa729605cd', 'Waiting elsewhere', 90)
+    const answered = '8d28cbfc-601a-456b-be67-d2aa729605cd'
+    mocks.live = [waiting.id, answered].map(id => ({ id, activityState: 'waiting' }))
+    useChatStore.setState({ sessions: { [answered]: { ...createDefaultSessionState(), connectionState: 'connected' } } })
+    const summary = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValue(waiting)
+    onTestFinished(() => { summary.mockRestore() })
+    renderShell()
+    const group = await screen.findByRole('region', { name: 'mobile.group.attention · 1' })
+    expect(summary).toHaveBeenCalledExactlyOnceWith(waiting.id, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(connectToSession).not.toHaveBeenCalled()
+    fireEvent.click(within(group).getByText(waiting.title))
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith(waiting.id)
+    expect(useSessionStore.getState().activeSessionId).toBe(waiting.id)
+    expect(useTabStore.getState().activeTabId).toBe(waiting.id)
+  })
+
   it('keeps a viewed archived session out of the mobile default list and project filters', async () => {
     seed({ sessions: [session('active', 'Active conversation'), { ...session('archived', 'Archived conversation', 90, '/work/archive-only'), archived: true }] })
     renderShell()

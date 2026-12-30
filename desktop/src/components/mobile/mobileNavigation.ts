@@ -3,6 +3,8 @@ import { getPhoneWorkspace, type PhoneWorkspace } from '../../lib/phoneWorkspace
 import { useTabStore, type Tab } from '../../stores/tabStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useChatStore } from '../../stores/chatStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 
 /**
  * Where the phone shell is. Home is the session list; a session, Settings and
@@ -52,6 +54,12 @@ export function isMobileRoutableTab(tab: Tab | undefined): boolean {
 
 export function goMobileHome(): void {
   useTabStore.getState().setActiveTab(null)
+}
+
+/** An explicit phone jump must expose the chat even on an already open tab. */
+export function showMobileSessionChat(sessionId: string) {
+  useWorkspaceStore.getState().setLayout(sessionId, 'hidden')
+  useTrajectoryViewStore.getState().setMode(sessionId, 'chat')
 }
 
 export function openMobileSession(sessionId: string): void {

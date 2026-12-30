@@ -2,16 +2,21 @@ import { useId, useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client'
+import { endConnection } from '../../api/connectionLifetime'
 import { sessionsApi, type SessionsResponse } from '../../api/sessions'
 import { useDismissable } from '../../hooks/useDismissable'
 import * as desktopRuntime from '../../lib/desktopRuntime'
 import * as phone from '../../lib/phoneWorkspace'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useTaskStore } from '../../stores/taskStore'
 import { useUIStore } from '../../stores/uiStore'
+import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { ComposerReferenceMenu } from '../chat/ComposerReferenceMenu'
 import { MentionComposer } from '../chat/MentionComposer'
 import { SlashCommandMenu } from '../chat/SlashCommandMenu'
@@ -96,6 +101,7 @@ function InlineComposer({ trigger, onSelect, disabled }: { trigger: '@' | '/'; o
 
 describe('Android workspace back navigation', () => {
   beforeEach(async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Offline workspace')))
     window.history.replaceState(null, '', '/')
     backEnabled = false
     const workspace = new phone.PhoneWorkspace({
@@ -133,10 +139,90 @@ describe('Android workspace back navigation', () => {
     useUIStore.setState(useUIStore.getInitialState())
     useTabStore.setState(useTabStore.getInitialState())
     useSessionStore.setState(useSessionStore.getInitialState())
+    useSessionRuntimeStore.setState({ selections: {} })
+    useTrajectoryViewStore.setState(useTrajectoryViewStore.getInitialState())
+    useWorkspaceStore.setState(useWorkspaceStore.getInitialState())
     useChatStore.setState(useChatStore.getInitialState())
     useSettingsStore.setState(useSettingsStore.getInitialState())
     useTaskStore.setState(useTaskStore.getInitialState())
     localStorage.clear()
+  })
+
+  describe('native history target', () => {
+    const seventh = {
+      id: '7d28cbfc-601a-456b-be67-d2aa729605cd', title: 'Seventh conversation',
+      createdAt: '2026-01-01', modifiedAt: '2026-01-02', messageCount: 7,
+      projectPath: '/repo', projectRoot: '/repo', workDir: '/repo/sub', workDirExists: true,
+      runtimeProviderId: 'fixture-provider', runtimeModelId: 'fixture-model',
+    }
+    const target = { type: 'target', target: { type: 'session', sessionId: seventh.id, title: 'Old title' } }
+
+    it('hydrates the seventh row, project and runtime before opening the chat once', async () => {
+      const recent = Array.from({ length: 6 }, (_, i) => ({
+        ...seventh, id: 'recent-' + i, title: 'Recent ' + i, modifiedAt: '2026-01-1' + (6 - i),
+      }))
+      vi.spyOn(sessionsApi, 'list').mockResolvedValue({ sessions: recent, total: 7 })
+      await act(() => useSessionStore.getInitialState().fetchSessions())
+      const { recentProjectBoundaries } = useSessionStore.getState()
+      const summary = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValue(seventh)
+      const connect = vi.fn(() => {
+        expect(useSessionStore.getState().activeSessionId).toBe(seventh.id)
+        expect(useSessionStore.getState().sessions).toContainEqual(seventh)
+        expect(useSessionRuntimeStore.getState().selections[seventh.id]).toMatchObject({
+          providerId: seventh.runtimeProviderId, modelId: seventh.runtimeModelId,
+        })
+      })
+      useChatStore.setState({ connectToSession: connect })
+      await act(async () => { receive(target) })
+      expect(summary).toHaveBeenCalledExactlyOnceWith(seventh.id, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+      expect(useTabStore.getState().tabs).toMatchObject([{ sessionId: seventh.id, title: seventh.title }])
+      expect(connect).toHaveBeenCalledExactlyOnceWith(seventh.id)
+      expect(useSessionStore.getState().historicalSessionIds.has(seventh.id)).toBe(true)
+      expect(useSessionStore.getState().recentProjectBoundaries).toBe(recentProjectBoundaries)
+      expect(openDrawer().getByTitle(seventh.title)).toHaveAttribute('aria-current', 'page')
+    })
+
+    it.each(['archived', 'mismatched', 'id only', 401, 403, 404, 405])('rejects unavailable summaries (%s) without opening a tab or replaying history', async reason => {
+      const summary = vi.spyOn(sessionsApi, 'getSummary')
+      if (reason === 'archived') summary.mockResolvedValue({ ...seventh, archived: true })
+      else if (reason === 'mismatched') summary.mockResolvedValue({ ...seventh, id: 'one' })
+      else if (reason === 'id only') summary.mockResolvedValue({ id: seventh.id } as typeof seventh)
+      else summary.mockRejectedValue(new ApiError(Number(reason), null))
+      const history = vi.spyOn(sessionsApi, 'getHistoryPage')
+      openDrawer()
+      await act(async () => { receive(target) })
+      expect(summary).toHaveBeenCalledOnce()
+      expect(screen.getByTestId('sidebar-shell')).toBeVisible()
+      expect(useTabStore.getState().tabs).toHaveLength(0)
+      expect(useTrajectoryViewStore.getState().modes[seventh.id]).toBeUndefined()
+      expect(useSessionStore.getState().historicalSessionIds.size).toBe(0)
+      expect(history).not.toHaveBeenCalled()
+      expect(useChatStore.getState().connectToSession).not.toHaveBeenCalled()
+    })
+
+    it.each(['another target', 'tab round trip', 'connection', 'device change', 'background', 'archive', 'expiry'])('drops a late result after %s', async event => {
+      let finish!: (row: typeof seventh) => void
+      vi.spyOn(sessionsApi, 'getSummary').mockReturnValue(new Promise(resolve => { finish = resolve }))
+      act(() => { receive(target) })
+      expect(useChatStore.getState().connectToSession).not.toHaveBeenCalled()
+      await act(async () => {
+        if (event === 'another target') receive({ type: 'target', target: { type: 'new', workDir: '/new' } })
+        if (event === 'tab round trip') {
+          useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+          useTabStore.getState().setActiveTab(null)
+        }
+        if (event === 'connection') endConnection()
+        if (event === 'device change') vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+        if (event === 'background') receive({ type: 'visibility', active: false })
+        if (event === 'archive') useSessionStore.setState({ sessions: [{ ...seventh, archived: true }] })
+        if (event === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000)
+        finish(seventh)
+      })
+      expect(useSessionStore.getState().historicalSessionIds.has(seventh.id)).toBe(false)
+      expect(useSessionRuntimeStore.getState().selections[seventh.id]).toBeUndefined()
+      expect(useTabStore.getState().activeTabId).toBeNull()
+      expect(useChatStore.getState().connectToSession).not.toHaveBeenCalled()
+    })
   })
 
   it('dismisses inline @ over the root draft and releases Android back without editing the text', async () => {

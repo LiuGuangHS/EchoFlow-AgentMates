@@ -37,20 +37,20 @@ import { TabBar } from './TabBar'
 import { WorkspaceHeaderProvider } from './WorkspaceHeaderContext'
 import { WorkspaceHandoffInbox } from '@/components/workbench/WorkspaceHandoffInbox'
 import { StartupErrorView } from './StartupErrorView'
-import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
+import { getTabNavigationVersion, useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { isSessionTabId } from '../../stores/tabClose'
 import { useChatStore } from '../../stores/chatStore'
-import { useSessionStore } from '../../stores/sessionStore'
-import { useWorkspaceStore } from '../../stores/workspaceStore'
-import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
+import { readMobileSessionSummary, useSessionStore } from '../../stores/sessionStore'
+import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useTranslation } from '../../i18n'
 import { H5ConnectionView } from './H5ConnectionView'
 import { MobileShell } from '../mobile/MobileShell'
 import { useLiveSessionActivity } from '../mobile/useLiveSessionActivity'
 import { deriveMobileSessionStatus } from '../mobile/mobileSessionStatus'
 import { MobileWorkspaceBar } from '../mobile/MobileTopBar'
-import { usePhoneWorkspaceBack } from '../mobile/mobileNavigation'
+import { showMobileSessionChat, usePhoneWorkspaceBack } from '../mobile/mobileNavigation'
 import { getPhoneWorkspace, isPhoneWorkspaceMode } from '../../lib/phoneWorkspace'
+import { isPhoneWorkspaceSession, type PhoneWorkspaceTarget } from '../../../../src/shared/phoneWorkspace'
 import { useMobileShellLayout } from '../mobile/mobileShellLayout'
 import { phoneAppCanAuthenticate, useMobileH5Handoff } from '../mobile/mobileH5Handoff'
 import { getAuthToken, getBaseUrl } from '../../api/client'
@@ -264,8 +264,9 @@ export function AppShell() {
     let unlisten: (() => void) | undefined
     const owner = connectionSignal()
     const isCurrent = () => !disposed && (!workspace || (!owner.aborted && getPhoneWorkspace() === workspace))
-    const releaseTarget = workspace?.onNativeTarget(target => {
-      if (!isCurrent() || (target.type === 'session' && !isSessionTabId(target.sessionId))) return
+    let opening: AbortController | undefined
+    const cancelOpening = () => opening?.abort()
+    const openTarget = (target: PhoneWorkspaceTarget) => {
       if (drawer) closeDrawer()
       if (target.type === 'new') {
         useUIStore.getState().startNewSessionDraft(target.workDir)
@@ -273,15 +274,47 @@ export function AppShell() {
         useTabStore.getState().setActiveTab(null)
         return
       }
-      // A native jump can target the active tab. Reveal its chat only on this event.
-      if (target.type === 'session') {
-        useWorkspaceStore.getState().setLayout(target.sessionId, 'hidden')
-        useTrajectoryViewStore.getState().setMode(target.sessionId, 'chat')
-      }
+      if (target.type === 'session') showMobileSessionChat(target.sessionId)
       openDesktopNotificationTarget(target)
+    }
+    const releaseTarget = workspace?.onNativeTarget(target => {
+      if (!isCurrent() || workspace.connected === false) return
+      cancelOpening()
+      if (target.type !== 'session') return openTarget(target)
+      const id = target.sessionId
+      const state = useSessionStore.getState()
+      const known = state.sessions.find(row => row.id === id)
+      if (!isSessionTabId(id) || known?.archived || state.archivedSessionIds.has(id)) return
+      // Legacy named socket channels have no transcript or summary route.
+      if (known || !isPhoneWorkspaceSession(id)) return openTarget(target)
+
+      const request = new AbortController()
+      opening = request
+      const visit = getTabNavigationVersion()
+      const draft = useUIStore.getState().newSessionDraft
+      const selections = useSessionRuntimeStore.getState().selections
+      void readMobileSessionSummary(id, request.signal).then(summary => {
+        if (opening === request) opening = undefined
+        if (request.signal.aborted || !isCurrent() || !workspace.connected ||
+            visit !== getTabNavigationVersion() || draft !== useUIStore.getState().newSessionDraft) return
+        if (!summary) {
+          useUIStore.getState().addToast({ type: 'warning', message: t('inbox.unavailable') })
+          return
+        }
+        const [session] = state.hydrateHistoricalSessions([summary], selections)
+        if (!session || session.archived || !isCurrent()) return
+        state.setActiveSession(id)
+        openTarget({ ...target, title: session.title })
+      })
     })
+    if (workspace) {
+      window.addEventListener('phone-background', cancelOpening)
+      window.addEventListener('click', cancelOpening, true)
+      owner.addEventListener('abort', cancelOpening)
+    }
     host.window.onNativeMenuNavigate((target) => {
       if (!isCurrent()) return
+      cancelOpening()
       let destination: SettingsTab
       switch (target) {
         case 'about': destination = 'about'; break
@@ -304,6 +337,10 @@ export function AppShell() {
       .catch(() => { if (isCurrent()) workspace?.startup('failed') })
     return () => {
       disposed = true
+      cancelOpening()
+      window.removeEventListener('phone-background', cancelOpening)
+      window.removeEventListener('click', cancelOpening, true)
+      owner.removeEventListener('abort', cancelOpening)
       releaseTarget?.()
       unlisten?.()
     }

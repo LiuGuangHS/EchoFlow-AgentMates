@@ -10,6 +10,7 @@ vi.mock('../../api/sessions', () => ({
 
 import { LIVE_ACTIVITY_POLL_MS, useLiveSessionActivity } from './useLiveSessionActivity'
 import { endConnection } from '../../api/connectionLifetime'
+import { ApiError } from '../../api/client'
 
 function Probe({ enabled = true }: { enabled?: boolean }) {
   const activity = useLiveSessionActivity(enabled)
@@ -56,6 +57,26 @@ describe('useLiveSessionActivity', () => {
 
     expect(getLiveStatus).toHaveBeenCalledTimes(2)
     expect(screen.getByTestId('activity')).toHaveTextContent('a=waiting')
+  })
+
+  it.each([401, 403])('withdraws a wait immediately when authorization fails with %i', async status => {
+    getLiveStatus.mockResolvedValueOnce({ sessions: [{ id: 'lead', activityState: 'waiting' }] })
+      .mockRejectedValueOnce(new ApiError(status, null))
+    render(<Probe />)
+    await flush()
+    expect(screen.getByTestId('activity')).toHaveTextContent('lead=waiting')
+    await act(async () => { vi.advanceTimersByTime(LIVE_ACTIVITY_POLL_MS) })
+    expect(screen.getByTestId('activity')).toBeEmptyDOMElement()
+  })
+
+  it('expires an unconfirmed wait when later polls never finish', async () => {
+    getLiveStatus.mockResolvedValueOnce({ sessions: [{ id: 'lead', activityState: 'waiting' }] })
+      .mockReturnValue(new Promise(() => {}))
+    render(<Probe />)
+    await flush()
+    expect(screen.getByTestId('activity')).toHaveTextContent('lead=waiting')
+    await act(async () => { vi.advanceTimersByTime(LIVE_ACTIVITY_POLL_MS * 3) })
+    expect(screen.getByTestId('activity')).toBeEmptyDOMElement()
   })
 
   it('drops the old snapshot and in-flight response when a connection reuses a session ID', async () => {

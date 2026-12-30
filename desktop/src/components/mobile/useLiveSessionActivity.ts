@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ApiError } from '../../api/client'
 import { sessionsApi, type LiveSessionActivity } from '../../api/sessions'
 import { subscribeConnection } from '../../api/connectionLifetime'
 import { isDocumentVisible } from '../../hooks/useSessionListAutoRefresh'
@@ -15,8 +16,8 @@ const EMPTY: LiveActivityMap = new Map()
  * about connected sessions, so a session started on the desktop and parked on
  * an approval would otherwise sit in "earlier" on the phone.
  *
- * Polls while the page is visible. A failed poll keeps the last answer: one
- * dropped request on a phone network should not make every badge blink off.
+ * Keep the last answer across a transient failure, but retire unconfirmed
+ * waits and clear the whole snapshot when access is revoked.
  */
 export function useLiveSessionActivity(enabled = true): LiveActivityMap {
   const [activity, setActivity] = useState<LiveActivityMap>(EMPTY)
@@ -28,6 +29,7 @@ export function useLiveSessionActivity(enabled = true): LiveActivityMap {
     }
     let cancelled = false
     let controller: AbortController | null = null
+    let expiry: number | undefined
 
     const poll = () => {
       if (!isDocumentVisible()) return
@@ -37,13 +39,27 @@ export function useLiveSessionActivity(enabled = true): LiveActivityMap {
       void sessionsApi.getLiveStatus(current.signal)
         .then(({ sessions }) => {
           if (cancelled || current.signal.aborted) return
-          setActivity(new Map(sessions.map((entry) => [entry.id, entry.activityState])))
+          const snapshot = new Map(sessions.map((entry) => [entry.id, entry.activityState]))
+          setActivity(snapshot)
+          window.clearTimeout(expiry)
+          if (sessions.some(entry => entry.activityState === 'waiting')) {
+            expiry = window.setTimeout(() => {
+              setActivity(new Map([...snapshot].filter(([, state]) => state !== 'waiting')))
+            }, LIVE_ACTIVITY_POLL_MS * 3)
+          }
         })
-        .catch(() => undefined)
+        .catch(error => {
+          if (cancelled || current.signal.aborted) return
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+            window.clearTimeout(expiry)
+            setActivity(EMPTY)
+          }
+        })
     }
 
     const unsubscribe = subscribeConnection(() => {
       controller?.abort()
+      window.clearTimeout(expiry)
       setActivity(EMPTY)
     })
     poll()
@@ -53,6 +69,7 @@ export function useLiveSessionActivity(enabled = true): LiveActivityMap {
       cancelled = true
       unsubscribe()
       controller?.abort()
+      window.clearTimeout(expiry)
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', poll)
     }
